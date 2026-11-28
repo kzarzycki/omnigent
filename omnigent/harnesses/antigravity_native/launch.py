@@ -35,6 +35,7 @@ Key design points:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -298,8 +299,8 @@ def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
     """Parse ``agy models`` stdout into host model-options picker rows.
 
     ``agy models`` writes one ``<model_id>\\t<display_name>`` line per model
-    when stdout is piped (or multi-space padded columns on a TTY). Blank lines,
-    ANSI escapes, and non-model status text are ignored.
+    when stdout is piped. Blank lines, ANSI escapes, and non-model status text
+    are ignored. Only tab-separated rows are accepted.
 
     :param output: Raw stdout from ``agy models``.
     :returns: Ordered picker rows with ``id``, ``model``, ``displayName``, and
@@ -312,12 +313,10 @@ def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
         cleaned = _ANSI_ESCAPE_RE.sub("", raw_line).replace("\r", "").strip()
         if not cleaned:
             continue
-        if "\t" in cleaned:
-            raw_id, raw_name = cleaned.split("\t", 1)
-        else:
-            parts = re.split(r"\s{2,}", cleaned, maxsplit=1)
-            raw_id = parts[0]
-            raw_name = parts[1] if len(parts) > 1 else ""
+        # Only accept tab-separated rows (pipe output format).
+        if "\t" not in cleaned:
+            continue
+        raw_id, raw_name = cleaned.split("\t", 1)
         model_id = raw_id.strip()
         if not _AGY_MODEL_ID_RE.fullmatch(model_id) or model_id in seen:
             continue
@@ -378,3 +377,95 @@ def list_antigravity_cli_model_options(
         env=run_env,
     )
     return parse_antigravity_cli_model_options(completed.stdout)
+
+
+def _antigravity_catalog_fingerprint(
+    *,
+    profile: str | None = None,
+    base_url: str | None = None,
+) -> str:
+    """The launch fingerprint keying antigravity's shared model catalog.
+
+    One formula for every consumer (host boot probe, runner launch, live
+    write-back), so they read and write the same catalog file.
+
+    The agy executable is part of the key. The catalog holds that binary's
+    own answer, so an upgraded CLI must re-probe instead of serving model
+    names the previous release printed. The Databricks profile and base URL
+    are also included so repointing credentials is a miss.
+
+    :param profile: Optional Databricks profile name.
+    :param base_url: Optional Gemini base URL override.
+    :returns: A stable fingerprint string.
+    """
+    from omnigent.models.model_catalog_store import binary_identity, fingerprint_of
+
+    return fingerprint_of(
+        "antigravity-native",
+        "picker-v1",
+        profile,
+        base_url,
+        binary_identity(agy_binary_path()),
+    )
+
+
+async def _probe_antigravity_model_options(
+    *,
+    profile: str | None = None,
+    base_url: str | None = None,
+) -> list[dict[str, object]] | None:
+    """Probe the installed ``agy`` CLI for its available model catalog.
+
+    Resolves credentials matching the given profile/base_url and runs
+    ``agy models``. Failures are logged and return ``None`` (never crash).
+
+    :param profile: Optional Databricks profile name.
+    :param base_url: Optional Gemini base URL override.
+    :returns: Catalog rows, or ``None`` when the probe failed.
+    """
+    import logging
+
+    _logger = logging.getLogger(__name__)
+
+    try:
+        # Build env matching the given fingerprint facets.
+        if profile is not None or base_url is not None:
+            # Use provided facets directly; skip credential resolution.
+            env = dict(os.environ)
+            if profile is not None:
+                env["OMNIGENT_AGY_DATABRICKS_PROFILE"] = profile
+            if base_url is not None:
+                env["GOOGLE_GEMINI_BASE_URL"] = base_url
+            rows = await asyncio.to_thread(list_antigravity_cli_model_options, env=env)
+        else:
+            # No explicit facets; use full credential resolution.
+            rows = await asyncio.to_thread(list_antigravity_cli_model_options)
+        return rows
+    except Exception:  # no catalog, never a crash
+        _logger.warning("Antigravity model catalog probe failed", exc_info=True)
+        return None
+
+
+async def antigravity_launch_catalog(
+    *,
+    profile: str | None = None,
+    base_url: str | None = None,
+) -> list[dict[str, object]] | None:
+    """
+    The shared antigravity catalog: store, then probe.
+
+    Reads the on-disk catalog for the given fingerprint; a miss pays one probe
+    and persists the answer for every later consumer.
+
+    :param profile: Optional Databricks profile name.
+    :param base_url: Optional Gemini base URL override.
+    :returns: Catalog rows, or ``None`` when no catalog could be obtained.
+    """
+    from omnigent.models import model_catalog_store
+
+    fingerprint = _antigravity_catalog_fingerprint(profile=profile, base_url=base_url)
+
+    async def _resolve() -> list[dict[str, object]] | None:
+        return await _probe_antigravity_model_options(profile=profile, base_url=base_url)
+
+    return await model_catalog_store.ensure_catalog("antigravity-native", fingerprint, _resolve)

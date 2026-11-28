@@ -4724,12 +4724,14 @@ class HostProcess:
 
     async def _probed_antigravity_model_options(self) -> ModelOptionsResult | None:
         """Probe the installed ``agy`` CLI for its available model catalog."""
-        from omnigent.harnesses.antigravity_native.launch import list_antigravity_cli_model_options
+        from omnigent.harnesses.antigravity_native.launch import antigravity_launch_catalog
 
         try:
-            rows = await asyncio.to_thread(list_antigravity_cli_model_options)
+            rows = await antigravity_launch_catalog()
         except Exception:  # no catalog, never a crash
             _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+            return None
+        if rows is None:
             return None
         routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
         return ModelOptionsResult(models=rows, routable_models=routable)

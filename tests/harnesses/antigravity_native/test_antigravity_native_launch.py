@@ -420,11 +420,11 @@ class TestShouldSkipPermissions:
 class TestAntigravityModelOptions:
     """Tests for :func:`parse_antigravity_cli_model_options` and CLI listing."""
 
-    def test_parses_tab_and_space_padded_rows_ignoring_noise(self) -> None:
+    def test_parses_tab_separated_rows_ignoring_noise(self) -> None:
         raw = (
             "\r\x1b[2KFetching available models...\n"
             "gemini-4-neon-high\tGemini 4 Neon (High)\n"
-            "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
             "gemini-4-neon-high\tDuplicate Ignored\n"
             "\n"
         )
@@ -469,4 +469,94 @@ class TestAntigravityModelOptions:
                 "displayName": "Gemini 4 Neon (High)",
                 "isDefault": True,
             }
+        ]
+
+
+class TestAntigravityCatalogCaching:
+    """Tests for the antigravity model catalog caching (issue #1040)."""
+
+    def test_fingerprint_changes_with_profile_and_base_url(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Fingerprint differs when profile or base_url changes."""
+        from omnigent.harnesses.antigravity_native.launch import (
+            _antigravity_catalog_fingerprint,
+            agy_binary_path,
+        )
+
+        # Monkeypatch the binary path to a stable fake
+        fake_agy = str(tmp_path / "agy")
+        monkeypatch.setattr("omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: fake_agy)
+
+        fp1 = _antigravity_catalog_fingerprint(profile=None, base_url=None)
+        fp2 = _antigravity_catalog_fingerprint(profile="databricks", base_url=None)
+        fp3 = _antigravity_catalog_fingerprint(profile=None, base_url="https://custom.example.com")
+
+        assert fp1 != fp2, "Different profile must produce different fingerprint"
+        assert fp1 != fp3, "Different base_url must produce different fingerprint"
+        assert fp2 != fp3, "Different profile and base_url must produce different fingerprint"
+
+    def test_fingerprint_changes_with_binary(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Fingerprint differs when the agy binary changes."""
+        from omnigent.harnesses.antigravity_native.launch import _antigravity_catalog_fingerprint
+
+        binary1 = str(tmp_path / "agy-v1")
+        binary2 = str(tmp_path / "agy-v2")
+        Path(binary1).touch(mode=0o755)
+        Path(binary2).touch(mode=0o755)
+
+        monkeypatch.setattr("omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: binary1)
+        fp1 = _antigravity_catalog_fingerprint()
+
+        monkeypatch.setattr("omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: binary2)
+        fp2 = _antigravity_catalog_fingerprint()
+
+        assert fp1 != fp2, "Different binary must produce different fingerprint"
+
+    @pytest.mark.asyncio
+    async def test_antigravity_launch_catalog_caches_results(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The catalog caches results on disk and reuses them."""
+        from omnigent.harnesses.antigravity_native.launch import (
+            antigravity_launch_catalog,
+            _probe_antigravity_model_options,
+        )
+
+        # Monkeypatch data dir to isolated tmp_path
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+        # Monkeypatch binary path
+        fake_agy = str(tmp_path / "agy")
+        monkeypatch.setattr("omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: fake_agy)
+
+        probe_count = 0
+
+        async def _fake_probe(*, profile: str | None = None, base_url: str | None = None):
+            nonlocal probe_count
+            probe_count += 1
+            return [
+                {"id": f"model-{probe_count}", "model": f"model-{probe_count}", "displayName": f"Model {probe_count}", "isDefault": True}
+            ]
+
+        monkeypatch.setattr("omnigent.harnesses.antigravity_native.launch._probe_antigravity_model_options", _fake_probe)
+
+        # First call should probe
+        rows1 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows1 == [
+            {"id": "model-1", "model": "model-1", "displayName": "Model 1", "isDefault": True}
+        ]
+
+        # Second call should use cache (no additional probe)
+        rows2 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows2 == rows1
+
+        # Different fingerprint should probe again
+        rows3 = await antigravity_launch_catalog(profile="databricks")
+        assert probe_count == 2
+        assert rows3 == [
+            {"id": "model-2", "model": "model-2", "displayName": "Model 2", "isDefault": True}
         ]
