@@ -2916,6 +2916,17 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
     )
 
 
+def _expand_withheld(value: str, withheld: dict[str, str]) -> str:
+    """Substitute ``$VAR`` / ``${VAR}`` for the host-resolved *withheld* names only."""
+    if not withheld:
+        return value
+    return re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+        lambda match: withheld.get(match[1] or match[2], match[0]),
+        value,
+    )
+
+
 def expand_env_vars(
     mapping: dict[str, str],
 ) -> dict[str, str]:
@@ -2935,9 +2946,14 @@ def expand_env_vars(
     :raises OmnigentError: If a value contains an unresolved
         environment variable reference after expansion.
     """
+    from omnigent.host.mcp_secrets import resolved_values
+
+    # A variable the host withheld from this process still expands for an agent's
+    # own MCP headers: the host resolved it into the runner's private file.
+    withheld = {k: v for k, v in resolved_values().items() if k not in os.environ}
     result: dict[str, str] = {}
     for key, value in mapping.items():
-        expanded = os.path.expandvars(value)
+        expanded = os.path.expandvars(_expand_withheld(value, withheld))
         check_unresolved_env_vars(key, expanded)
         result[key] = expanded
     return result

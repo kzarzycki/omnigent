@@ -170,6 +170,7 @@ from omnigent.host.identity import (
     load_stale_runner_replacement,
 )
 from omnigent.host.maintenance import HostMaintenanceJanitor
+from omnigent.host.mcp_secrets import RESOLVED_FILE_ENV_VAR, McpSecretPlan, plan_mcp_secrets
 from omnigent.host.resources import sample_host_resources
 from omnigent.host.runner_registry import (
     RUNNER_HOST_REGISTRY_ENV_VAR,
@@ -1060,6 +1061,7 @@ def _build_runner_env(
     harness_tmp_parent: Path | None = None,
     inference_config: dict[str, object] | None = None,
     session_env: Mapping[str, str] | None = None,
+    mcp_secret_names: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -1097,6 +1099,11 @@ def _build_runner_env(
         host janitor. ``None`` preserves the standalone runner default.
     :param session_env: Variables the launching CLI forwarded for this
         session only. They bypass the allowlist but not the runner wiring.
+    :param mcp_secret_names: Variables only MCP server headers use. The host
+        resolves those headers itself (see :mod:`omnigent.host.mcp_secrets`), so
+        they stay out of the runner even when
+        :data:`RUNNER_ENV_PASSTHROUGH_ENV_VAR` names them. A name in
+        *session_env* is the session's explicit choice and is kept.
     :returns: The runner subprocess environment.
     """
     extra_names = {
@@ -1132,6 +1139,8 @@ def _build_runner_env(
         or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
         or key in forwarded
     }
+    for name in mcp_secret_names:
+        env.pop(name, None)
     # Runners start in the session workspace, so resolve a relative override here.
     if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
         env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
@@ -1175,6 +1184,41 @@ def _build_runner_env(
     if interactive_shells is not None:
         env[RUNNER_INTERACTIVE_SHELLS_ENV_VAR] = json.dumps(interactive_shells)
     return env
+
+
+def _plan_mcp_secrets(base_env: Mapping[str, str], workspace: Path) -> McpSecretPlan:
+    """Resolve MCP header secrets; a failure here keeps the old behaviour rather than a launch."""
+    try:
+        return plan_mcp_secrets(base_env, workspace, keep_names=HARNESS_CREDENTIAL_ENV_VARS)
+    except Exception:
+        _logger.exception("Could not resolve MCP header secrets; passing the environment through")
+        return McpSecretPlan()
+
+
+def _log_forwarded_env_names(
+    session_id: str | None,
+    runner_env: Mapping[str, str],
+    base_env: Mapping[str, str],
+    session_env: Mapping[str, str] | None,
+    withheld: frozenset[str],
+) -> None:
+    """Log which operator-chosen names reached this runner, and which MCP names it did not get.
+
+    Names only, never values.
+    """
+    passthrough = {
+        name.strip()
+        for name in base_env.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
+        if name.strip()
+    } & set(runner_env)
+    _logger.info(
+        "Runner env for session %s: passthrough names forwarded=%s, session env names=%s, "
+        "MCP header names withheld=%s",
+        session_id or "<unknown>",
+        sorted(passthrough),
+        sorted(session_env or ()),
+        sorted(withheld),
+    )
 
 
 def _write_runner_session_config(
@@ -2333,6 +2377,7 @@ class HostProcess:
             if frame.session_id
             else {}
         )
+        mcp_plan = await asyncio.to_thread(_plan_mcp_secrets, os.environ, workspace)
         env = _build_runner_env(
             os.environ,
             server_url=self._server_url,
@@ -2341,6 +2386,7 @@ class HostProcess:
             workspace=str(workspace),
             parent_pid=os.getpid(),
             initial_auth_token=initial_auth_token,
+            mcp_secret_names=mcp_plan.names,
             host_id=self._identity.host_id,
             harness=frame.harness,
             mcp_disabled_servers_active_harnesses=frame.mcp_disabled_servers_active_harnesses,
@@ -2351,6 +2397,18 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
         )
+        _log_forwarded_env_names(frame.session_id, env, os.environ, session_env, mcp_plan.names)
+        if mcp_plan.names:
+            try:
+                mcp_path = await asyncio.to_thread(
+                    _write_runner_session_config,
+                    frame.session_id or runner_id,
+                    mcp_plan.payload(),
+                    "session-mcp",
+                )
+            except OSError as exc:
+                return self._launch_failed(frame, f"Cannot install session MCP headers: {exc}")
+            env[RESOLVED_FILE_ENV_VAR] = str(mcp_path)
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
