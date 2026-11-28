@@ -235,6 +235,8 @@ async def test_project_session_create_persists_launch_env(
         "OMNIGENT",
         "OMNIGENT_RUNNER_TOKEN",
         "OMNIGENT_SESSION_LAUNCH_ENV",
+        "HARNESS_CLAUDE_SDK_GATEWAY",
+        "HARNESS_CLAUDE_SDK_MODEL",
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
@@ -335,3 +337,32 @@ async def test_resumed_and_forked_sessions_keep_same_launch_env(
     assert fork_stored.launch_env == expected_env
     fork_init_payload = build_runner_session_init_payload(fork_stored, server_version="1.0.0")
     assert fork_init_payload["session_init"]["snapshot"]["launch_env"] == expected_env  # type: ignore[index]
+
+
+@pytest.mark.asyncio
+async def test_fork_route_redacts_launch_env_validation_errors(
+    client: httpx.AsyncClient,
+) -> None:
+    """FastAPI RequestValidationError handler redacts launch_env values on fork 422s."""
+    agent = await create_test_agent(client, name="fork-redact-launch-env-agent")
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+
+    path_secret = "fork-secret-path-never-echo"
+    resp_forbidden = await client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"launch_env": {"PATH": path_secret}},
+    )
+    assert resp_forbidden.status_code == 422, resp_forbidden.text
+    assert "PATH" in resp_forbidden.text
+    assert path_secret not in resp_forbidden.text
+
+    non_string_secret = "fork-secret-non-string-never-echo"
+    resp_non_string = await client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"launch_env": {"NON_STRING_VAR": [non_string_secret]}},
+    )
+    assert resp_non_string.status_code == 422, resp_non_string.text
+    assert "NON_STRING_VAR" in resp_non_string.text
+    assert non_string_secret not in resp_non_string.text

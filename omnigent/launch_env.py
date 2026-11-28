@@ -50,7 +50,7 @@ _FORBIDDEN_EXACT_NAMES: frozenset[str] = frozenset(
         "OMNIGENT",
     }
 )
-_FORBIDDEN_PREFIXES: tuple[str, ...] = ("OMNIGENT_", "DYLD_")
+_FORBIDDEN_PREFIXES: tuple[str, ...] = ("OMNIGENT_", "DYLD_", "HARNESS_")
 
 _REGISTRY_LOCK = threading.Lock()
 _SESSION_LAUNCH_ENV: dict[str, dict[str, str]] = {}
@@ -218,7 +218,17 @@ def _resolve_launch_env(
         if cached is not None:
             return cached
     if read_wire_env:
-        return decode_session_launch_env(wire_source)
+        wire_env = os.environ if wire_source is None else wire_source
+        decoded = decode_session_launch_env(wire_env)
+        # Inside a harness subprocess, the runner already merged launch_env
+        # underneath Omnigent's spawn env and sandbox/egress setup may have
+        # overlaid proxy or CA vars onto os.environ. Keep only wire entries
+        # that the harness environment did not override.
+        return {
+            key: value
+            for key, value in decoded.items()
+            if key not in wire_env or wire_env[key] == value
+        }
     return {}
 
 
@@ -239,7 +249,8 @@ def merge_launch_env(
     1. *base_env* (host or allowlist-filtered environment)
     2. Session ``launch_env`` (resolved via *launch_env*, *session_init*,
        runner session registry for *session_id*, or *wire_source* when
-       *read_wire_env* is ``True``)
+       *read_wire_env* is ``True`` — wire entries overridden in the harness
+       environment are omitted so Omnigent-set egress/proxy/CA vars win)
     3. *omnigent_env* (Omnigent-owned credentials, relay tokens, bridge paths,
        ``HOME``, etc.)
 
@@ -262,5 +273,11 @@ def merge_launch_env(
     if omnigent_env:
         merged.update(omnigent_env)
     if carry_wire_env and resolved:
-        merged.update(encode_session_launch_env(resolved))
+        wire_payload = (
+            {key: value for key, value in resolved.items() if key not in omnigent_env}
+            if omnigent_env
+            else resolved
+        )
+        if wire_payload:
+            merged.update(encode_session_launch_env(wire_payload))
     return merged

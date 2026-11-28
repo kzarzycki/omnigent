@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.codex_executor import _clean_codex_env
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -41,9 +42,11 @@ from omnigent.launch_env import (
     SESSION_LAUNCH_ENV_WIRE_VAR,
     clear_session_launch_env,
     encode_session_launch_env,
+    get_session_launch_env,
     merge_launch_env,
     set_session_launch_env,
 )
+from omnigent.runner import create_runner_app
 from omnigent.runner.app import _build_spawn_env_from_spec
 from omnigent.runner.native.orchestration import (
     _auto_create_antigravity_terminal,
@@ -58,13 +61,16 @@ from omnigent.runner.native.orchestration import (
     _CodexNativeLaunchConfig,
     _launch_codex_native_tui,
 )
-from omnigent.runner.resource_registry import SessionResourceView
+from omnigent.runner.resource_registry import SessionResourceRegistry, SessionResourceView
 from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
     SESSION_INIT_PROTOCOL_VERSION,
     RunnerSessionInitEnvelope,
     RunnerSessionInitSnapshot,
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
+from tests.runner.helpers import NullServerClient
 
 
 def _make_envelope(
@@ -170,6 +176,7 @@ def test_merge_launch_env_precedence_and_defensive_strip() -> None:
             "OMNIGENT_SET": "attempt-override",
             "HOME": "/evil/home",
             "OMNIGENT_SECRET": "attempt-inject",
+            "HARNESS_CLAUDE_SDK_GATEWAY": "true",
             "LD_PRELOAD": "/evil.so",
         },
         omnigent_env={
@@ -184,6 +191,7 @@ def test_merge_launch_env_precedence_and_defensive_strip() -> None:
     assert merged["BRIDGE_DIR"] == "/tmp/bridge"
     assert merged["HOME"] == "/real/home"
     assert "OMNIGENT_SECRET" not in merged
+    assert "HARNESS_CLAUDE_SDK_GATEWAY" not in merged
     assert "LD_PRELOAD" not in merged
     assert SESSION_LAUNCH_ENV_WIRE_VAR not in merged
 
@@ -861,27 +869,34 @@ def test_build_spawn_env_from_spec_merges_launch_env_under_omnigent_vars(
     tmp_path: Path,
     _managed_session_id: str,
 ) -> None:
-    """_build_spawn_env_from_spec merges launch_env under HARNESS_* and carries wire var."""
+    """_build_spawn_env_from_spec merges launch_env under Omnigent vars and strips HARNESS_*."""
     spec = AgentSpec(
         spec_version=1,
         name="sdk-agent",
         executor=ExecutorSpec(type="claude-sdk", model="claude-sonnet-4-6"),
     )
 
+    class _SurfaceRegistry:
+        def client_surface_env(self, _session_id: str) -> dict[str, str]:
+            return {"SURFACE_OVERRIDE": "omnigent-surface"}
+
     plain = _build_spawn_env_from_spec(
         spec,
         "claude-sdk",
         cwd=tmp_path,
         session_id=_managed_session_id,
+        resource_registry=_SurfaceRegistry(),  # type: ignore[arg-type]
     )
     assert plain is not None
     assert "CUSTOM_SDK_OPT" not in plain
+    assert plain["SURFACE_OVERRIDE"] == "omnigent-surface"
     assert SESSION_LAUNCH_ENV_WIRE_VAR not in plain
 
     set_session_launch_env(
         _managed_session_id,
         {
             "CUSTOM_SDK_OPT": "enabled",
+            "SURFACE_OVERRIDE": "session-attempt",
             "HARNESS_CLAUDE_SDK_MODEL": "session-attempt-model",
         },
     )
@@ -890,13 +905,15 @@ def test_build_spawn_env_from_spec_merges_launch_env_under_omnigent_vars(
         "claude-sdk",
         cwd=tmp_path,
         session_id=_managed_session_id,
+        resource_registry=_SurfaceRegistry(),  # type: ignore[arg-type]
     )
     assert with_env is not None
     assert with_env["CUSTOM_SDK_OPT"] == "enabled"
+    assert with_env["SURFACE_OVERRIDE"] == "omnigent-surface"
     assert with_env["HARNESS_CLAUDE_SDK_MODEL"] == "claude-sonnet-4-6"
+    # Overridden Omnigent vars and forbidden HARNESS_* names are omitted from the wire var.
     assert json.loads(with_env[SESSION_LAUNCH_ENV_WIRE_VAR]) == {
         "CUSTOM_SDK_OPT": "enabled",
-        "HARNESS_CLAUDE_SDK_MODEL": "session-attempt-model",
     }
 
     # In-process SDK harness (openai-agents) inherits launch_env directly without wire var.
@@ -914,6 +931,81 @@ def test_build_spawn_env_from_spec_merges_launch_env_under_omnigent_vars(
     assert oa_env is not None
     assert oa_env["CUSTOM_SDK_OPT"] == "enabled"
     assert SESSION_LAUNCH_ENV_WIRE_VAR not in oa_env
+
+
+@pytest.mark.asyncio
+async def test_runner_session_init_registers_launch_env_and_teardown_clears_it(
+    tmp_path: Path,
+    _managed_session_id: str,
+) -> None:
+    """Runner POST /v1/sessions records envelope launch_env and DELETE clears it."""
+    agent_id = "ag_runner_init_launch_env"
+    expected_launch_env = {
+        "AGY_CLI_AUTO_COMPACT_OVERRIDE": "120000",
+        "CUSTOM_RUNNER_FLAG": "from-envelope",
+    }
+
+    async def _spec_resolver(resolved_agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del resolved_agent_id, session_id
+        return AgentSpec(
+            spec_version=1,
+            name="runner-init-launch-env-agent",
+            executor=ExecutorSpec(type="claude-sdk", model="claude-sonnet-4-6"),
+        )
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(terminal_registry=None),
+    )
+
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="1.0.0",
+        session_id=_managed_session_id,
+        agent_id=agent_id,
+        snapshot=RunnerSessionInitSnapshot(
+            created_at=1700000000,
+            updated_at=1700000000,
+            workspace=str(tmp_path),
+            launch_env=expected_launch_env,
+        ),
+    )
+
+    assert get_session_launch_env(_managed_session_id) is None
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": _managed_session_id,
+                "agent_id": agent_id,
+                SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+            },
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        assert get_session_launch_env(_managed_session_id) == expected_launch_env
+
+        # Registry-reading launchers see the registered launch_env without manual seeding.
+        spawn_env = _build_spawn_env_from_spec(
+            AgentSpec(
+                spec_version=1,
+                name="runner-init-launch-env-agent",
+                executor=ExecutorSpec(type="claude-sdk", model="claude-sonnet-4-6"),
+            ),
+            "claude-sdk",
+            cwd=tmp_path,
+            session_id=_managed_session_id,
+        )
+        assert spawn_env is not None
+        assert spawn_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "120000"
+        assert spawn_env["CUSTOM_RUNNER_FLAG"] == "from-envelope"
+
+        delete_resp = await client.delete(f"/v1/sessions/{_managed_session_id}")
+        assert delete_resp.status_code == 200, delete_resp.text
+
+    assert get_session_launch_env(_managed_session_id) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1080,3 +1172,76 @@ async def test_inner_cli_executors_merge_launch_env_under_omnigent_overrides(
     assert "INNER_LAUNCH_VAR" not in hermes._build_spawn_env()
     assert "INNER_LAUNCH_VAR" not in kimi._build_spawn_env()
     assert "INNER_LAUNCH_VAR" not in await qwen._build_spawn_env()
+
+
+@pytest.mark.asyncio
+async def test_inner_executors_preserve_omnigent_egress_env_over_launch_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omnigent-set proxy and CA vars in the harness env win over session launch_env."""
+    wire = encode_session_launch_env(
+        {
+            "HTTP_PROXY": "http://session-proxy.example.com:3128",
+            "HTTPS_PROXY": "http://session-proxy.example.com:3128",
+            "SSL_CERT_FILE": "/session/ca.pem",
+            "NODE_EXTRA_CA_CERTS": "/session/node-ca.pem",
+            "INNER_LAUNCH_VAR": "from-session",
+        }
+    )
+    harness_source = {
+        "HTTP_PROXY": "http://127.0.0.1:41001",
+        "HTTPS_PROXY": "http://127.0.0.1:41001",
+        "SSL_CERT_FILE": "/omnigent/egress-ca.pem",
+        "NODE_EXTRA_CA_CERTS": "/omnigent/egress-ca.pem",
+        # Realistic harness env: runner already placed launch_env vars in os.environ.
+        "INNER_LAUNCH_VAR": "from-session",
+        SESSION_LAUNCH_ENV_WIRE_VAR: wire[SESSION_LAUNCH_ENV_WIRE_VAR],
+    }
+
+    cleaned = clean_agent_env(source=harness_source)
+    assert cleaned["HTTP_PROXY"] == "http://127.0.0.1:41001"
+    assert cleaned["HTTPS_PROXY"] == "http://127.0.0.1:41001"
+    assert cleaned["SSL_CERT_FILE"] == "/omnigent/egress-ca.pem"
+    assert cleaned["NODE_EXTRA_CA_CERTS"] == "/omnigent/egress-ca.pem"
+    assert cleaned["INNER_LAUNCH_VAR"] == "from-session"
+    assert SESSION_LAUNCH_ENV_WIRE_VAR not in cleaned
+
+    # ClaudeSDKExecutor overlays options.env on top of os.environ; it must not carry
+    # launch_env values that would overwrite Omnigent-set proxy/CA vars in os.environ.
+    for key, value in harness_source.items():
+        monkeypatch.setenv(key, value)
+
+    executor = ClaudeSDKExecutor(cwd=str(tmp_path), gateway=False)
+
+    class _FakeSdk:
+        def ClaudeAgentOptions(self, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(**kwargs)
+
+    import omnigent.inner.claude_sdk_executor as claude_sdk_mod
+
+    monkeypatch.setattr(claude_sdk_mod, "_ensure_sdk", lambda: _FakeSdk())
+    captured: dict[str, Any] = {}
+
+    async def _stop_after_options(_sdk: Any, *, session_key: str, options: Any, model: Any) -> Any:
+        del session_key, model
+        captured["options"] = options
+        raise RuntimeError("stop after options built")
+
+    monkeypatch.setattr(executor, "_get_or_create_client", _stop_after_options)
+    with pytest.raises(RuntimeError, match="stop after options built"):
+        async for _ in executor.run_turn(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "",
+            ExecutorConfig(model="claude-sonnet-4-6"),
+        ):
+            pass
+
+    sdk_options_env = captured["options"].env
+    assert "HTTP_PROXY" not in sdk_options_env
+    assert "HTTPS_PROXY" not in sdk_options_env
+    assert "SSL_CERT_FILE" not in sdk_options_env
+    assert "NODE_EXTRA_CA_CERTS" not in sdk_options_env
+    assert sdk_options_env["INNER_LAUNCH_VAR"] == "from-session"
+    assert SESSION_LAUNCH_ENV_WIRE_VAR not in sdk_options_env
