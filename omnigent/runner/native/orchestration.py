@@ -81,6 +81,7 @@ from omnigent.harnesses.launch_args import (
 from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
 from omnigent.inference_config import ModelNotAllowedError
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
+from omnigent.launch_env import merge_launch_env
 from omnigent.models.model_override import validate_model_override
 from omnigent.native.failure_telemetry import (
     FailureContext,
@@ -2228,10 +2229,14 @@ async def _auto_create_opencode_terminal(
                 ),
                 command=tui_argv[0],
                 args=tui_argv[1:],
-                env=opencode_terminal_env(
-                    server.auth_secret,
-                    xdg_data_home=server.xdg_data_home,
-                    xdg_config_home=server.xdg_config_home,
+                env=merge_launch_env(
+                    base_env={},
+                    session_id=session_id,
+                    omnigent_env=opencode_terminal_env(
+                        server.auth_secret,
+                        xdg_data_home=server.xdg_data_home,
+                        xdg_config_home=server.xdg_config_home,
+                    ),
                 ),
                 scrollback=100_000,
                 tmux_allow_passthrough=True,
@@ -3109,6 +3114,7 @@ async def _auto_create_pi_terminal(
             "This session has a configured Pi provider. Select its model in the composer "
             "and remove --provider, --model, and --api-key from terminal arguments."
         )
+    pi_env = merge_launch_env(base_env={}, session_id=session_id, omnigent_env=pi_env)
     if not _pi_args_have_provider(launch_config.terminal_launch_args or []):
         from omnigent.harnesses.pi_native.credentials import (
             pi_native_provider_launch,
@@ -3623,7 +3629,7 @@ async def _auto_create_cursor_terminal(
             ),
             command=cursor_command,
             args=cursor_args,
-            env={},
+            env=merge_launch_env(base_env={}, session_id=session_id, omnigent_env={}),
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -3853,7 +3859,7 @@ async def _auto_create_goose_terminal(
             # would otherwise block the headless pane on a fresh install;
             # GOOSE_MODE=smart_approve turns on Goose's own in-TUI approval. Goose's
             # provider/model come from the user's own `goose configure` (KTD4).
-            env=goose_env,
+            env=merge_launch_env(base_env={}, session_id=session_id, omnigent_env=goose_env),
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -4116,7 +4122,9 @@ async def _auto_create_hermes_terminal(
             ),
             command=hermes_command,
             args=hermes_args,
-            env=_hermes_terminal_env,
+            env=merge_launch_env(
+                base_env={}, session_id=session_id, omnigent_env=_hermes_terminal_env
+            ),
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -4875,6 +4883,7 @@ async def _auto_create_qwen_terminal(
             ),
             command=qwen_command,
             args=qwen_args,
+            env=merge_launch_env(base_env={}, session_id=session_id, omnigent_env={}),
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -5104,7 +5113,7 @@ async def _auto_create_kimi_terminal(
             ),
             command=kimi_command,
             args=kimi_args,
-            env=kimi_env,
+            env=merge_launch_env(base_env={}, session_id=session_id, omnigent_env=kimi_env),
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -5212,6 +5221,7 @@ async def _launch_codex_native_tui(
     thread_id: str | None,
     agent_spec: AgentSpec | ResolvedSpec | None,
     login_required: bool = False,
+    session_init: RunnerSessionInitEnvelope | None = None,
 ) -> _CodexNativeTuiLaunch:
     """Attach a terminal to an app-server without owning its lifecycle."""
     from omnigent.harnesses.codex_native.app_server import (
@@ -5331,7 +5341,12 @@ async def _launch_codex_native_tui(
             ),
             command=codex_command,
             args=codex_launch_args,
-            env=codex_terminal_env(app_server),
+            env=merge_launch_env(
+                base_env={},
+                session_id=session_id,
+                session_init=session_init,
+                omnigent_env=codex_terminal_env(app_server),
+            ),
             # Match the local ``omnigent codex`` terminal scrollback.
             scrollback=100_000,
             # Preserve the final frame and exit status until lifecycle cleanup.
@@ -5528,6 +5543,7 @@ async def _auto_create_codex_terminal(
             bridge_dir=bridge_dir,
             thread_id=bridge_state.thread_id,
             agent_spec=agent_spec,
+            session_init=session_init,
         )
         return launched.view
     # Route across all offerings: a configured provider (omnigent setup),
@@ -6274,6 +6290,7 @@ async def _auto_create_codex_terminal(
             thread_id=launch_config.external_session_id,
             agent_spec=agent_spec,
             login_required=_codex_launch.login_required,
+            session_init=session_init,
         )
         terminal_view = launched.view
         terminal_instance = launched.terminal_instance
@@ -7335,7 +7352,11 @@ async def _auto_create_antigravity_terminal(
     await asyncio.to_thread(
         ensure_agy_feedback_survey_disabled,
         agy_home_dir(bridge_dir),
-        launch_env={**os.environ, **env_overrides},
+        launch_env=merge_launch_env(
+            base_env=os.environ,
+            session_id=session_id,
+            omnigent_env=env_overrides,
+        ),
     )
     argv = [argv[0], f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *argv[1:]]
     from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
@@ -7417,7 +7438,11 @@ async def _auto_create_antigravity_terminal(
             ),
             command=argv[0],
             args=list(argv[1:]),
-            env=env_overrides,
+            env=merge_launch_env(
+                base_env={},
+                session_id=session_id,
+                omnigent_env=env_overrides,
+            ),
             # Match the local ``omnigent antigravity`` terminal scrollback.
             scrollback=100_000,
             # Let agy's full-screen TUI escape sequences reach the web xterm.
@@ -10419,14 +10444,19 @@ async def _auto_create_claude_terminal(
         # Tool Search env plus ucode gateway env (ANTHROPIC_BASE_URL
         # etc.) when derived. Empty provider config still forces
         # ENABLE_TOOL_SEARCH=true so MCP schemas are loaded on demand.
-        env={
-            **build_native_claude_terminal_env(
-                claude_config,
-                client_surface=resource_registry.client_surface(session_id),
-            ),
-            **claude_terminal_relay_env(bridge_dir),
-            **claude_auto_memory_env,
-        },
+        env=merge_launch_env(
+            base_env={},
+            session_id=session_id,
+            session_init=session_init,
+            omnigent_env={
+                **build_native_claude_terminal_env(
+                    claude_config,
+                    client_surface=resource_registry.client_surface(session_id),
+                ),
+                **claude_terminal_relay_env(bridge_dir),
+                **claude_auto_memory_env,
+            },
+        ),
         # Names to strip (see ``_claude_terminal_env_unset``). Dropping
         # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
         # inherit this env and several build ``WorkspaceClient`` without pinning

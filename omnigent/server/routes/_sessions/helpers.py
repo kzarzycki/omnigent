@@ -10774,7 +10774,16 @@ def _parse_session_create_metadata(metadata: str) -> SessionCreateMetadata:
         return parsed.model_copy(
             update={"reasoning_effort": reasoning_effort, "model_override": model_override}
         )
-    except (ValidationError, ValueError) as exc:
+    except ValidationError as exc:
+        messages = "; ".join(
+            str(err.get("msg", "validation error"))
+            for err in exc.errors(include_context=False, include_input=False)
+        )
+        raise OmnigentError(
+            f"invalid session metadata: {messages}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    except ValueError as exc:
         raise OmnigentError(
             f"invalid session metadata: {exc}",
             code=ErrorCode.INVALID_INPUT,
@@ -11880,6 +11889,7 @@ def _persist_stored_session_bundle(
             workspace=metadata.workspace,
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
+            launch_env=metadata.launch_env,
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
@@ -11962,6 +11972,7 @@ def _persist_session_for_uploaded_agent(
             workspace=metadata.workspace,
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
+            launch_env=metadata.launch_env,
             project_id=metadata.project_id,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,

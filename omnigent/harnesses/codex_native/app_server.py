@@ -4493,26 +4493,27 @@ def build_codex_native_server(
             "nvm-managed bin dir), set OMNIGENT_CODEX_PATH=/path/to/codex."
         )
     env = _clean_codex_env()
+    omnigent_env: dict[str, str] = {}
     # The app-server runs the agent's shell; its tools read which session called them.
     # ponytail: these two are fixed at app-server launch, so a native /clear rotation
     # leaves them naming the old session. The identity file named below follows the
     # rotation; per-thread env (Codex shell_environment_policy.set) would lift this.
     if primary_session_id:
-        env[PRIMARY_SESSION_ID_ENV_VAR] = primary_session_id
+        omnigent_env[PRIMARY_SESSION_ID_ENV_VAR] = primary_session_id
     if session_id:
-        env[SESSION_ID_ENV_VAR] = session_id
+        omnigent_env[SESSION_ID_ENV_VAR] = session_id
         write_shell_identity(
             bridge_dir,
             session_id=session_id,
             primary_session_id=primary_session_id or session_id,
         )
-        env[IDENTITY_FILE_ENV_VAR] = str(identity_file_for_bridge_dir(bridge_dir))
+        omnigent_env[IDENTITY_FILE_ENV_VAR] = str(identity_file_for_bridge_dir(bridge_dir))
     config_overrides: list[str] = []
     pinned_model = model
     if profile is not None:
         databricks = _databricks_launch_materialization(model=model, profile=profile)
         config_overrides.extend(databricks.config_overrides)
-        env["DATABRICKS_HOST"] = databricks.host
+        omnigent_env["DATABRICKS_HOST"] = databricks.host
         # A launch that names no model still routes through the profile's
         # resolved model via ``-c model=``, which outranks the config.toml
         # copied from the user's shared home. Pin that model in codex's own
@@ -4530,11 +4531,18 @@ def build_codex_native_server(
     if otel_attributes:
         from omnigent.config import otel_key_values
 
-        env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(
+        omnigent_env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(
             item
             for item in (env.get("OTEL_RESOURCE_ATTRIBUTES"), otel_key_values(otel_attributes))
             if item
         )
+    from omnigent.launch_env import merge_launch_env
+
+    env = merge_launch_env(
+        base_env=env,
+        session_id=session_id,
+        omnigent_env=omnigent_env,
+    )
     config_overrides.extend(codex_model_window_overrides(terminal_launch_args))
     if thinking_summaries:
         config_overrides.extend(codex_reasoning_summary_overrides(terminal_launch_args))
