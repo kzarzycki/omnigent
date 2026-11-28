@@ -55,8 +55,11 @@ Env vars read at startup:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import signal
+from pathlib import Path
 
 from fastapi import FastAPI
 
@@ -162,7 +165,23 @@ def _build_acp_executor(extension: AcpExtension | None = None) -> Executor:
         cwd=cwd,
         os_env=_resolve_os_env(),
         extension=extension if extension is not None else generic_acp_extension(),
+        on_idle_exit=_end_this_worker,
     )
+
+
+def _end_this_worker() -> None:
+    """End this harness process, as a SIGTERM would, so an idle session holds no worker.
+
+    Called when an agent that declared an idle exit (the claude-cloud bridge) has left between
+    turns. The runner starts a worker again for the next message.
+    """
+    # Tell the process manager first: until this process is gone its socket is still open but
+    # it refuses new work, so the manager must wait for the exit instead of sending to it.
+    marker = os.environ.get("OMNIGENT_HARNESS_ENDING_FILE")
+    if marker:
+        with contextlib.suppress(OSError):
+            Path(marker).touch()
+    signal.raise_signal(signal.SIGTERM)
 
 
 def create_app(extension: AcpExtension | None = None) -> FastAPI:
