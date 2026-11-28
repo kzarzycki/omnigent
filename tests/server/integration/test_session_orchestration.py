@@ -1837,6 +1837,9 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
         if placement == "other-host":
             host_id = uuid4().hex
             _register_online_host(auth_app, host_id, "alice")
+        auth_app.state.scripted_host_policy = load_scripted_host_policy(
+            {"scripted_host_policy": {"rules": [{"host_id": host_id, "agents": ["*"]}]}}
+        )
         arguments.update(placement="host", host_id=host_id, workspace="/tmp")
     if requested_mode is not None:
         arguments["permission_mode"] = requested_mode

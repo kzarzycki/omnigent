@@ -80,6 +80,22 @@ def _with_origin_default_branch(root: Path) -> None:
     _git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
 
+@pytest.fixture(autouse=True)
+def _own_git_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Commit as the test repository's configured identity, not one the environment sets.
+
+    The gate's runner exports GIT_AUTHOR_NAME, which overrides a repository's user.name
+    and so the author these tests assert on.
+    """
+    for name in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _commit_on_head(root: Path, message: str) -> None:
     """Add one commit with HEAD's tree, without running hooks, and move HEAD to it."""
     environment = {
