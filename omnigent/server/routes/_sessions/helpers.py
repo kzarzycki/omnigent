@@ -11834,11 +11834,16 @@ def _inherited_parent_permission_launch_args(
     :param spec: The child's own agent spec, when it loaded.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
+    from omnigent.server.session_defaults import spec_names_harness
+
     if parent is None or harness is None:
         return None
-    if spec is not None and _spec_harness(spec) == harness:
-        if any(spec.executor.config.get(key) is not None for key in _SPEC_PERMISSION_KEYS):
-            return None
+    if (
+        spec is not None
+        and (not spec_names_harness(spec) or _spec_harness(spec) == harness)
+        and _spec_declares_stance(spec)
+    ):
+        return None
     live = _session_live_permission_mode(parent)
     if live is None:
         return None
@@ -11852,9 +11857,9 @@ def _inherited_parent_permission_launch_args(
 
 
 def _spec_declares_stance(spec: AgentSpec) -> bool:
-    """Whether the spec names a permission mode or a ``yolo`` flag, whatever its harness."""
+    """Whether the spec names a permission mode, exec mode or ``yolo`` flag, whatever its harness."""
     config = spec.executor.config
-    return config.get("permission_mode") is not None or config.get("yolo") is not None
+    return any(config.get(key) is not None for key in _SPEC_PERMISSION_KEYS)
 
 
 def _agent_default_permission_mode(

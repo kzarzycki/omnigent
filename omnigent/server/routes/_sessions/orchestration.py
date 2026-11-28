@@ -14782,14 +14782,6 @@ async def _create_session_from_existing_agent(
                 f"invalid terminal_launch_args in agent spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-    # A sub-agent nothing above configured starts in its parent's current mode.
-    if needs_launch_args_from_spec and validated_launch_args is None:
-        validated_launch_args = await asyncio.to_thread(
-            _inherited_parent_permission_launch_args,
-            _parent_for_routing,
-            selected_harness,
-            own_spec,
-        )
 
     # The codex default bypass is a fallback, not a choice: a creator's mode outranks it
     # when the spec leaves the mode open.

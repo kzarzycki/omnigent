@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 
-// Kept for HostUpdateBanner: upstream removed the shutdown banner (#14400) but this
+// Kept for HostUpdateBanner: upstream removed the shutdown banner but this
 // fork's host-update nudge still reuses the copy-command chip.
 export function CommandCopyButton({ command }: { command: string }) {
   const [copied, setCopied] = useState(false);
