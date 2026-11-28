@@ -224,33 +224,39 @@ def _claude_config_path(home: Path) -> Path:
 
 def claude_workspace_servers(
     workspace: Path | None, home: Path | None = None
-) -> dict[str, Mapping[str, object]]:
+) -> list[tuple[str, Mapping[str, object]]]:
     """Claude Code's project (``.mcp.json``) and local-scope servers for *workspace*.
 
     Claude Code prefers either over a same-named user server, so such a user server is
-    not the one Claude Code runs.
+    not the one Claude Code runs. Every entry is kept, a name defined twice (in
+    ``.mcp.json`` and local scope, or under both the workspace's path and its resolved
+    path) included, since each copy's variables stay on the environment.
     """
     if workspace is None:
-        return {}
-    out: dict[str, Mapping[str, object]] = {}
+        return []
+    out: list[tuple[str, Mapping[str, object]]] = []
     for name, entry in _read_json_servers(workspace / ".mcp.json").items():
         if isinstance(entry, Mapping):
-            out[name] = entry
+            out.append((name, entry))
     data = _read_json(_claude_config_path(home or Path.home()))
     projects = data.get("projects") if isinstance(data, dict) else None
     if isinstance(projects, Mapping):
-        keys = {str(workspace), str(workspace.resolve(strict=False))}
+        keys = dict.fromkeys((str(workspace), str(workspace.resolve(strict=False))))
         for key in keys:
             project = projects.get(key)
             servers = project.get("mcpServers") if isinstance(project, Mapping) else None
             for name, entry in servers.items() if isinstance(servers, Mapping) else ():
                 if isinstance(name, str) and isinstance(entry, Mapping):
-                    out[name] = entry
+                    out.append((name, entry))
     return out
 
 
-def _codex_profile_servers() -> dict[str, Mapping[str, object]]:
-    """Servers any Codex profile defines or overrides (profile tables and files)."""
+def _codex_profile_servers() -> list[tuple[str, Mapping[str, object]]]:
+    """Servers any Codex profile defines or overrides (profile tables and files).
+
+    Every profile's entry is kept, so two profiles defining one name each keep their
+    own variables on the environment.
+    """
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
     source = _codex_home_config_source_from_env()
@@ -271,11 +277,11 @@ def _codex_profile_servers() -> dict[str, Mapping[str, object]]:
             tables.append(tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             continue
-    out: dict[str, Mapping[str, object]] = {}
+    out: list[tuple[str, Mapping[str, object]]] = []
     for table in tables:
         for name, entry in table.items() if isinstance(table, Mapping) else ():
             if isinstance(name, str) and isinstance(entry, Mapping):
-                out[name] = entry
+                out.append((name, entry))
     return out
 
 
@@ -294,6 +300,8 @@ def collect_header_servers(
     home = home or Path.home()
     claude_shadows = claude_workspace_servers(workspace, home)
     codex_profiles = _codex_profile_servers()
+    claude_shadow_names = {name for name, _ in claude_shadows}
+    codex_profile_names = {name for name, _ in codex_profiles}
     out: list[McpHeaderServer] = []
     for configured in configured_mcp_servers():
         summary = configured.summary
@@ -301,13 +309,13 @@ def collect_header_servers(
         if harness not in ("claude", "codex", "cursor", "pi"):
             continue
         name = summary["name"]
-        shadows = claude_shadows if harness == "claude" else codex_profiles
+        shadows = claude_shadow_names if harness == "claude" else codex_profile_names
         # A plugin's server, an enterprise-managed one, one a project, local scope or
         # profile can replace, and the other harnesses' servers stay on the environment.
         served = _is_overridable(summary) and name not in shadows
         out.append(McpHeaderServer(harness, name, configured.config, served))
-    out += [McpHeaderServer("claude", n, c, False) for n, c in claude_shadows.items()]
-    out += [McpHeaderServer("codex", n, c, False) for n, c in codex_profiles.items()]
+    out += [McpHeaderServer("claude", n, c, False) for n, c in claude_shadows]
+    out += [McpHeaderServer("codex", n, c, False) for n, c in codex_profiles]
     agy_path = home / ".gemini" / "config" / "mcp_config.json"
     for name, config in _read_json_servers(agy_path).items():
         if isinstance(config, Mapping):
@@ -446,7 +454,7 @@ def claude_user_overrides(
 
     if not resolved_servers("claude", environ):
         return {}
-    shadows = claude_workspace_servers(workspace)
+    shadows = {name for name, _ in claude_workspace_servers(workspace)}
     user: dict[str, Mapping[str, object]] = {
         configured.summary["name"]: configured.config
         for configured in configured_mcp_servers()

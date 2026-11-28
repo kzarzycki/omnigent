@@ -452,6 +452,60 @@ def test_local_scope_and_codex_profiles_are_not_served(
     assert plan == McpSecretPlan()
 
 
+def test_same_named_codex_profile_servers_each_keep_their_variable(
+    host: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two profiles defining one server name keep both entries: profile a reads
+    ``MCP_TOKEN`` from the environment even though profile b, defined later, does not."""
+    home = Path(str(host["home"]))
+    config = home / ".codex" / "config.toml"
+    config.write_text(
+        config.read_text()
+        + '[profiles.a.mcp_servers.shared]\nurl = "https://a.example/mcp"\n'
+        + 'bearer_token_env_var = "MCP_TOKEN"\n'
+        + '[profiles.b.mcp_servers.shared]\nurl = "https://b.example/mcp"\n'
+        + 'bearer_token_env_var = "TOKEN_B"\n'
+    )
+    base_env = host["base_env"]
+    assert isinstance(base_env, dict)
+
+    plan = _plan_mcp_secrets(base_env, Path(str(host["workspace"])))
+
+    assert "MCP_TOKEN" not in plan.names
+
+
+def test_claude_local_scope_keeps_both_workspace_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workspace listed under its own path and its resolved path keeps both entries,
+    in a fixed order, whatever a set's iteration order would have picked."""
+    from omnigent.host.mcp_secrets import claude_workspace_servers
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+    home = tmp_path / "home"
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    _write_json(
+        home / ".claude.json",
+        {
+            "projects": {
+                str(link): {"mcpServers": {"local": {"url": URL, "headers": {"H": "${LINK_T}"}}}},
+                str(real): {"mcpServers": {"local": {"url": URL, "headers": {"H": "${REAL_T}"}}}},
+            }
+        },
+    )
+
+    servers = claude_workspace_servers(link, home)
+
+    assert [(name, entry["headers"]) for name, entry in servers] == [
+        ("local", {"H": "${LINK_T}"}),
+        ("local", {"H": "${REAL_T}"}),
+    ]
+
+
 def test_codex_native_start_keeps_the_resolved_headers(
     host: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
