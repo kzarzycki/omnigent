@@ -599,6 +599,178 @@ async def test_model_options_unsupported_harness_is_501(
     assert "unsupported for harness" in resp.text
 
 
+async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown_model(
+    fs_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Antigravity returns a 200 catalog (not 501), and unknown --model is refused."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.antigravity_native import launch as agy_launch
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.identity import HostIdentity
+
+    app, registry, _hs, _cs = fs_app
+    monkeypatch.setattr(agy_launch, "agy_binary_path", lambda: "/fake/bin/agy")
+    monkeypatch.setattr(
+        agy_launch.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(
+            stdout=(
+                "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+                "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            )
+        ),
+    )
+
+    host = HostProcess(
+        identity=HostIdentity(host_id=_HOST_ID, name=_HOST_NAME),
+        server_url="http://test",
+    )
+    comm = ApplicationCommunicator(app, _websocket_scope(f"/v1/hosts/{_HOST_ID}/tunnel"))
+    await comm.send_input({"type": "websocket.connect"})
+    accepted = await comm.receive_output(timeout=1.0)
+    assert accepted["type"] == "websocket.accept"
+    await comm.send_input({"type": "websocket.receive", "text": _hello_text()})
+    while registry.get(_HOST_ID) is None:
+        await asyncio.sleep(0.01)
+
+    async def _dispatch_host_frames() -> None:
+        while True:
+            output = await comm.receive_output(timeout=None)
+            if output.get("type") != "websocket.send":
+                continue
+            text = output.get("text")
+            if not isinstance(text, str):
+                continue
+            frame = decode_host_frame(text)
+            if isinstance(frame, HostModelOptionsFrame):
+                reply = await host._handle_model_options(frame)
+                await comm.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(reply)}
+                )
+
+    drain = asyncio.create_task(_dispatch_host_frames())
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get(
+                f"/v1/hosts/{_HOST_ID}/harnesses/antigravity-native/model-options"
+            )
+    finally:
+        drain.cancel()
+        with suppress(asyncio.CancelledError):
+            await drain
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=1.0)
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload == {
+        "models": [
+            {
+                "id": "gemini-4-neon-high",
+                "model": "gemini-4-neon-high",
+                "displayName": "Gemini 4 Neon (High)",
+                "isDefault": True,
+            },
+            {
+                "id": "gemini-4-neon-medium",
+                "model": "gemini-4-neon-medium",
+                "displayName": "Gemini 4 Neon (Medium)",
+                "isDefault": False,
+            },
+        ],
+        "routable_models": ["gemini-4-neon-high", "gemini-4-neon-medium"],
+        "error": None,
+    }
+
+    # Verify the same start-time check other harnesses use now refuses an unknown agy model.
+    script_path = (
+        Path(__file__).resolve().parents[3]
+        / ".agents"
+        / "plugins"
+        / "omnigent"
+        / "skills"
+        / "omnigent-agents"
+        / "scripts"
+        / "omnigent_agent.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_omnigent_agent_agy", script_path)
+    assert spec is not None and spec.loader is not None
+    omnigent_agent = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = omnigent_agent
+    spec.loader.exec_module(omnigent_agent)
+
+    created: list[tuple[str, str | None]] = []
+    sent: list[str] = []
+
+    class _RouteBackedOmnigent(omnigent_agent.Omnigent):
+        def __init__(self) -> None:
+            self.host_id = _HOST_ID
+            self.base = "http://test"
+            self.headers: dict[str, str] = {}
+            self._harnesses = {"antigravity-native-ui": "antigravity-native"}
+
+        def hosts(self) -> dict[str, str]:
+            return {_HOST_ID: _HOST_NAME}
+
+        def call(self, method: str, path: str, body: object = None) -> dict[str, Any]:
+            assert (method, path) == (
+                "GET",
+                f"/v1/hosts/{_HOST_ID}/harnesses/antigravity-native/model-options",
+            )
+            return payload
+
+        def create(
+            self,
+            agent: str,
+            title: str,
+            model: str | None = None,
+            *_rest: object,
+        ) -> str:
+            created.append((agent, model))
+            return "sess_agy_1"
+
+        def send(self, _sid: str, message: str) -> None:
+            sent.append(message)
+
+        def items(self, _sid: str, *_args: object, **_kwargs: object) -> list[dict[str, Any]]:
+            return [{"type": "user_message", "text": sent[-1]}] if sent else []
+
+        def info(self, _sid: str) -> dict[str, Any]:
+            return {"model": created[-1][1], "reasoning_effort": None}
+
+    og = _RouteBackedOmnigent()
+    with pytest.raises(omnigent_agent.Fail, match=r"lists no such model.*gemini-4-neon-high"):
+        omnigent_agent.start(
+            og,
+            "antigravity-native-ui",
+            "t",
+            "do X",
+            tmp_path / "r.md",
+            None,
+            0,
+            model="no-such-agy-model",
+        )
+    assert created == []
+
+    omnigent_agent.start(
+        og,
+        "antigravity-native-ui",
+        "t",
+        "do X",
+        tmp_path / "r.md",
+        None,
+        0,
+        model="gemini-4-neon-medium",
+    )
+    assert created == [("antigravity-native-ui", "gemini-4-neon-medium")]
+
+
 async def test_list_filesystem_returns_paginated_entries(
     fs_setup: tuple[
         FastAPI,

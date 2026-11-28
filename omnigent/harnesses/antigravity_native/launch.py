@@ -36,8 +36,12 @@ Key design points:
 from __future__ import annotations
 
 import logging
+import os
+import re
 import secrets
 import shutil
+import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -283,3 +287,94 @@ def build_agy_launch(
     argv.extend(extra_args)
 
     return argv, launch.extra_env
+
+
+_AGY_MODEL_LIST_TIMEOUT_S = 15.0
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_AGY_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+
+
+def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
+    """Parse ``agy models`` stdout into host model-options picker rows.
+
+    ``agy models`` writes one ``<model_id>\\t<display_name>`` line per model
+    when stdout is piped (or multi-space padded columns on a TTY). Blank lines,
+    ANSI escapes, and non-model status text are ignored.
+
+    :param output: Raw stdout from ``agy models``.
+    :returns: Ordered picker rows with ``id``, ``model``, ``displayName``, and
+        ``isDefault`` (first listed model).
+    :raises ValueError: When *output* contains no valid model rows.
+    """
+    options: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        cleaned = _ANSI_ESCAPE_RE.sub("", raw_line).replace("\r", "").strip()
+        if not cleaned:
+            continue
+        if "\t" in cleaned:
+            raw_id, raw_name = cleaned.split("\t", 1)
+        else:
+            parts = re.split(r"\s{2,}", cleaned, maxsplit=1)
+            raw_id = parts[0]
+            raw_name = parts[1] if len(parts) > 1 else ""
+        model_id = raw_id.strip()
+        if not _AGY_MODEL_ID_RE.fullmatch(model_id) or model_id in seen:
+            continue
+        seen.add(model_id)
+        display_name = raw_name.strip() or model_id
+        options.append(
+            {
+                "id": model_id,
+                "model": model_id,
+                "displayName": display_name,
+                "isDefault": not options,
+            }
+        )
+    if not options:
+        raise ValueError("agy models output did not contain any valid models")
+    return options
+
+
+def list_antigravity_cli_model_options(
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = _AGY_MODEL_LIST_TIMEOUT_S,
+) -> list[dict[str, object]]:
+    """Discover Antigravity model options by probing ``agy models``.
+
+    :param env: Optional process environment for the ``agy`` subprocess. When
+        ``None``, inherits the host environment plus any configured Omnigent
+        Gemini provider credentials.
+    :param timeout_s: Subprocess timeout in seconds.
+    :returns: Picker rows parsed by :func:`parse_antigravity_cli_model_options`.
+    :raises RuntimeError: When the ``agy`` executable cannot be found.
+    :raises subprocess.SubprocessError: When ``agy models`` fails or times out.
+    :raises ValueError: When ``agy models`` emits no parseable model rows.
+    """
+    executable = agy_binary_path()
+    run_env: dict[str, str] | None
+    if env is not None:
+        run_env = dict(env)
+    else:
+        from omnigent.harnesses.antigravity_native.credentials import (
+            resolve_antigravity_credentials,
+        )
+
+        extra_env: dict[str, str] = {}
+        try:
+            credentials = resolve_antigravity_credentials()
+        except OmnigentError:
+            credentials = None
+        if credentials is not None:
+            extra_env = credentials.environment()
+        run_env = {**os.environ, **extra_env} if extra_env else None
+    completed = subprocess.run(
+        [executable, "models"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        env=run_env,
+    )
+    return parse_antigravity_cli_model_options(completed.stdout)

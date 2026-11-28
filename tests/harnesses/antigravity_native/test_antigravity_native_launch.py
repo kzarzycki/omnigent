@@ -15,6 +15,8 @@ from omnigent.harnesses.antigravity_native.launch import (
     NativeAntigravityLaunch,
     agy_binary_path,
     build_agy_launch,
+    list_antigravity_cli_model_options,
+    parse_antigravity_cli_model_options,
     resolve_native_antigravity_launch,
     should_skip_permissions,
 )
@@ -413,3 +415,58 @@ class TestShouldSkipPermissions:
     def test_none_mode_headless_true(self) -> None:
         """``None`` mode + headless skips (headless wins regardless of mode)."""
         assert should_skip_permissions(permission_mode=None, headless=True) is True
+
+
+class TestAntigravityModelOptions:
+    """Tests for :func:`parse_antigravity_cli_model_options` and CLI listing."""
+
+    def test_parses_tab_and_space_padded_rows_ignoring_noise(self) -> None:
+        raw = (
+            "\r\x1b[2KFetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
+            "gemini-4-neon-high\tDuplicate Ignored\n"
+            "\n"
+        )
+        assert parse_antigravity_cli_model_options(raw) == [
+            {
+                "id": "gemini-4-neon-high",
+                "model": "gemini-4-neon-high",
+                "displayName": "Gemini 4 Neon (High)",
+                "isDefault": True,
+            },
+            {
+                "id": "gemini-4-neon-medium",
+                "model": "gemini-4-neon-medium",
+                "displayName": "Gemini 4 Neon (Medium)",
+                "isDefault": False,
+            },
+        ]
+
+    def test_raises_when_no_models_present(self) -> None:
+        with pytest.raises(ValueError, match="no"):
+            parse_antigravity_cli_model_options("Fetching available models...\n")
+
+    def test_list_antigravity_cli_model_options_invokes_agy_models(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        seen_cmd: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kwargs: object) -> object:
+            seen_cmd.append(cmd)
+            return SimpleNamespace(stdout="gemini-4-neon-high\tGemini 4 Neon (High)\n")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", lambda: "/fake/agy")
+        monkeypatch.setattr(_mod.subprocess, "run", _fake_run)
+        rows = list_antigravity_cli_model_options(env={"PATH": "/bin"})
+        assert seen_cmd == [["/fake/agy", "models"]]
+        assert rows == [
+            {
+                "id": "gemini-4-neon-high",
+                "model": "gemini-4-neon-high",
+                "displayName": "Gemini 4 Neon (High)",
+                "isDefault": True,
+            }
+        ]
