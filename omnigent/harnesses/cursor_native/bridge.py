@@ -45,9 +45,13 @@ _HOOKS_CONFIG_FILE = "hooks.json"
 _USAGE_HOOK_MODULE = "omnigent.harnesses.cursor_native.usage"
 _MCP_SERVER_NAME = "omnigent"
 #: Relay tools Cursor withholds from ``autoApprove`` / CLI allowlists, mapped
-#: to each exclusion's reason. Empty: Omnigent's server-side TOOL_CALL policy
-#: and elicitation gate still govern every call.
-CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {}
+#: to each exclusion's reason. All other relay tools remain governed by
+#: Omnigent's server-side TOOL_CALL policy and elicitation gate.
+CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
+    "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
+    "sys_session_share": "Changes session access permissions; requires explicit approval.",
+}
 _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2

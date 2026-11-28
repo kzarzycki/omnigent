@@ -370,9 +370,13 @@ _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
 #: Relay tools agy withholds from ``enabledTools`` auto-approval, mapped to
-#: each exclusion's reason. Empty: Omnigent's server-side TOOL_CALL policy and
-#: elicitation gate still govern every call.
-AGY_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {}
+#: each exclusion's reason. All other relay tools remain governed by
+#: Omnigent's server-side TOOL_CALL policy and elicitation gate.
+AGY_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
+    "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
+    "sys_session_share": "Changes session access permissions; requires explicit approval.",
+}
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
