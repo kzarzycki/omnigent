@@ -67,8 +67,8 @@ def without_flags_before_separator(
     :param flags: Flag names to drop, e.g. ``("--resume", "-r")``. Both ``flag value``
         and ``flag=value`` forms are dropped.
     :param value_may_be_flag: When ``False``, a token after a bare flag that starts
-        with ``-`` is re-checked against ``flags`` (so a repeated dropped flag is
-        removed). Otherwise it is kept as a value.
+        with ``-`` is not consumed as its value; it is re-checked as a regular token
+        (dropped if it matches ``flags``, otherwise kept).
     :param on_drop: Called with each dropped token and its kind: ``"flag"`` (bare flag),
         ``"value"`` (the token after it) or ``"inline"`` (a ``flag=value`` token).
     :returns: The args without the flags ahead of the separator.
@@ -84,19 +84,6 @@ def without_flags_before_separator(
                 if on_drop is not None:
                     on_drop(arg, "value")
                 continue
-            # value_may_be_flag=False and arg looks like a flag: re-check inline/bare
-            # but do not set expect_value for a bare flag found in value position
-            if arg.startswith(inline_prefixes):
-                if on_drop is not None:
-                    on_drop(arg, "inline")
-                continue
-            if arg in flags:
-                if on_drop is not None:
-                    on_drop(arg, "flag")
-                continue
-            # Not a flag we're dropping: keep it
-            kept.append(arg)
-            continue
         if arg in flags:
             expect_value = True
             if on_drop is not None:

@@ -8125,8 +8125,6 @@ def _strip_claude_tools_args(args: Sequence[str]) -> list[str]:
     :param args: Claude launch args.
     :returns: Args without any ``--tools`` flag or its value before the separator.
     """
-    # value_may_be_flag=False: a token after --tools that looks like a flag
-    # is re-checked, so ['--tools', '--tools', 'Bash'] drops both --tools.
     return without_flags_before_separator(args, ("--tools",), value_may_be_flag=False)
 
 
