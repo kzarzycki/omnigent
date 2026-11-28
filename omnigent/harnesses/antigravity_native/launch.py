@@ -35,11 +35,8 @@ Key design points:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
 import logging
 import os
 import re
@@ -49,6 +46,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.models.model_catalog_store import (
@@ -57,6 +55,9 @@ from omnigent.models.model_catalog_store import (
     fingerprint_of,
 )
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
+
+if TYPE_CHECKING:
+    from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
 
 _logger = logging.getLogger(__name__)
 
@@ -365,16 +366,20 @@ async def antigravity_launch_catalog() -> list[dict[str, object]] | None:
 
     :returns: Catalog rows, or ``None`` when no catalog could be obtained.
     """
-    fingerprint = antigravity_catalog_fingerprint()
+    try:
+        fingerprint = antigravity_catalog_fingerprint()
+    except RuntimeError:
+        _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+        return None
     return await ensure_catalog(
-        "antigravity-native", fingerprint, lambda: _probe_antigravity_model_catalog()
+        "antigravity-native", fingerprint, _probe_antigravity_model_catalog
     )
 
 
-def _probe_antigravity_model_catalog() -> list[dict[str, object]] | None:
-    """Probe agy models and return parsed rows, or None on failure."""
+async def _probe_antigravity_model_catalog() -> list[dict[str, object]] | None:
+    """Probe agy models off the event loop and return parsed rows, or None on failure."""
     try:
-        return list_antigravity_cli_model_options()
+        return await asyncio.to_thread(list_antigravity_cli_model_options)
     except Exception:  # no catalog, never a crash
         _logger.warning("Antigravity model catalog unavailable", exc_info=True)
         return None
@@ -384,7 +389,7 @@ def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
     """Parse ``agy models`` stdout into host model-options picker rows.
 
     ``agy models`` writes one ``<model_id>\\t<display_name>`` line per model
-    when stdout is piped (or multi-space padded columns on a TTY). Blank lines,
+    when stdout is piped. Only tab-separated rows are accepted; blank lines,
     ANSI escapes, and non-model status text are ignored.
 
     :param output: Raw stdout from ``agy models``.
