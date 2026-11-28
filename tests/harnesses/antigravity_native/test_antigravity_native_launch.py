@@ -179,17 +179,14 @@ class TestBuildAgyLaunch:
         assert paths[0] != paths[1]
 
     def test_each_launch_has_a_fresh_csrf_token(self, fake_agy: str) -> None:
-        from omnigent.process_logging import redact_log_text
-
         tokens = []
         for resume in (False, True):
-            argv, _ = build_agy_launch(
+            argv, env = build_agy_launch(
                 conversation_id="existing-conversation", model=None, resume=resume
             )
-            flag = next(arg for arg in argv if arg.startswith("--csrf_token="))
-            token = flag.partition("=")[2]
+            assert not any(arg.startswith("--csrf_token") for arg in argv)
+            token = env["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
             assert len(token) >= 32
-            assert token not in redact_log_text(flag)
             tokens.append(token)
         assert tokens[0] != tokens[1]
 
@@ -197,8 +194,11 @@ class TestBuildAgyLaunch:
     def test_explicit_csrf_token_is_not_duplicated(
         self, fake_agy: str, args: tuple[str, ...]
     ) -> None:
-        argv, _ = build_agy_launch(conversation_id=None, model=None, resume=False, extra_args=args)
+        argv, env = build_agy_launch(
+            conversation_id=None, model=None, resume=False, extra_args=args
+        )
         assert sum(arg.startswith("--csrf_token") for arg in argv) == 1
+        assert "ANTIGRAVITY_SERVER_CSRF_TOKEN" not in env
 
     def test_argv_starts_with_binary(self, fake_agy: str) -> None:
         """argv[0] is the agy binary path."""
@@ -213,14 +213,14 @@ class TestBuildAgyLaunch:
     # Fresh-session path (resume=False)
     # ------------------------------------------------------------------
 
-    def test_fresh_env_is_empty(self, fake_agy: str) -> None:
-        """Fresh session emits no env overrides (agy ignores all knobs)."""
+    def test_fresh_env_has_only_csrf_token(self, fake_agy: str) -> None:
+        """Fresh session emits only the CSRF token env override (agy ignores other knobs)."""
         _, env = build_agy_launch(
             conversation_id=None,
             model=None,
             resume=False,
         )
-        assert env == {}
+        assert list(env) == ["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
 
     def test_fresh_env_has_no_conversation_id(self, fake_agy: str) -> None:
         """Fresh session does NOT set ANTIGRAVITY_CONVERSATION_ID (agy ignores it)."""

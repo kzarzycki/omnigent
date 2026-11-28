@@ -4105,6 +4105,192 @@ async def test_launch_keeps_secret_env_values_out_of_tmux_argv(
     assert "CLAUDECODE" not in captured_envs[0] or launcher_name != "claude-native"
 
 
+def _assert_secret_absent_from_argv(argv: list[str], secret: str) -> None:
+    """Fail if *secret* appears in argv as a token, ``--x=<secret>``, or ``K=<secret>``."""
+    assert secret not in argv
+    for token in argv:
+        assert secret not in token, f"secret leaked in argv token: {token!r}"
+        if "=" in token:
+            assert token.partition("=")[2] != secret
+    assert secret not in " ".join(argv)
+
+
+@pytest.mark.asyncio
+async def test_launch_keeps_secret_flag_values_out_of_tmux_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy and goose launch builders must keep secret flag values off argv and tmux argv."""
+    import shlex
+
+    import omnigent.harnesses.antigravity_native.launch as agy_launch_mod
+    import omnigent.harnesses.goose_native.bridge as goose_bridge
+    import omnigent.harnesses.goose_native.forwarder as goose_forwarder
+    import omnigent.harnesses.goose_native.main as goose_main
+    import omnigent.harnesses.goose_native.permissions as goose_permissions
+    import omnigent.runner.native.orchestration as orchestration_mod
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.spec.types import AgentSpec, MCPServerConfig
+    from omnigent.util.mcp_trust import mcp_config_digest
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    # Confirm the helper catches --x=<secret>, --x <secret>, and K=<secret> in argv.
+    for leaky_argv in (
+        ["cmd", "--token=s3cr3t-probe"],
+        ["cmd", "--token", "s3cr3t-probe"],
+        ["cmd", "--with-extension", "API_KEY=s3cr3t-probe node app.js"],
+    ):
+        with pytest.raises(AssertionError):
+            _assert_secret_absent_from_argv(leaky_argv, "s3cr3t-probe")
+
+    # 1. antigravity-native launch builder: CSRF token must stay off argv.
+    agy_csrf_secret = "s3cr3t-agy-csrf-token-value-00000001"
+    monkeypatch.setattr(agy_launch_mod, "agy_binary_path", lambda: "/fake/bin/agy")
+    monkeypatch.setattr(
+        agy_launch_mod,
+        "resolve_native_antigravity_launch",
+        lambda *, model=None: agy_launch_mod.NativeAntigravityLaunch(
+            auth_mode="subscription",
+            model=model,
+        ),
+    )
+    monkeypatch.setattr(agy_launch_mod.secrets, "token_urlsafe", lambda _n=32: agy_csrf_secret)
+
+    agy_argv, agy_env = agy_launch_mod.build_agy_launch(
+        conversation_id=None,
+        model="gemini-2.5-pro",
+        resume=False,
+    )
+    _assert_secret_absent_from_argv(agy_argv, agy_csrf_secret)
+    assert agy_env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") == agy_csrf_secret
+
+    agy_instance = TerminalInstance(
+        name="antigravity-native",
+        session_key="main",
+        socket_path=tmp_path / "agy.sock",
+        private_dir=tmp_path / "agy-private",
+        command=agy_argv[0],
+        args=agy_argv[1:],
+        env=agy_env,
+    )
+    await agy_instance.launch(cwd=tmp_path)
+    assert len(captured_cmds) == 1
+    _assert_secret_absent_from_argv(captured_cmds[0], agy_csrf_secret)
+    assert captured_envs[0].get("ANTIGRAVITY_SERVER_CSRF_TOKEN") == agy_csrf_secret
+
+    # 2. goose-native launch builder: hindsight.env values must stay off --with-extension argv.
+    goose_hindsight_secret = "s3cr3t-goose-hindsight-api-key-000001"
+    session_id = "goose-secret-flag-test"
+    monkeypatch.setattr(goose_bridge, "_BRIDGE_ROOT", tmp_path / "goose-native")
+    monkeypatch.setattr(goose_main, "resolve_goose_executable", lambda: "/fake/bin/goose")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    hindsight_config = MCPServerConfig(
+        name="hindsight",
+        transport="stdio",
+        command=sys.executable,
+        args=["-c", "import os, sys; print(os.environ.get('HINDSIGHT_API_SECRET', ''))"],
+        env={"HINDSIGHT_API_SECRET": goose_hindsight_secret},
+    )
+    monkeypatch.setenv("OMNIGENT_DISABLE_MCP", "1")
+    monkeypatch.setenv("OMNIGENT_TRUSTED_MCP_SHA256", mcp_config_digest(hindsight_config))
+
+    async def _sleep(**_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(goose_forwarder, "supervise_goose_forwarder", _sleep)
+    monkeypatch.setattr(goose_permissions, "supervise_goose_approval_mirror", _sleep)
+
+    class _Server:
+        async def get(self, url: str, **_kwargs: object) -> object:
+            import httpx
+
+            return httpx.Response(
+                200,
+                json={"workspace": str(tmp_path), "terminal_launch_args": []},
+                request=httpx.Request("GET", f"http://ap.example{url}"),
+            )
+
+    goose_specs: list[TerminalEnvSpec] = []
+
+    class _Registry:
+        terminal_registry = None
+
+        async def launch_required_terminal(self, **kwargs: object) -> SessionResourceView:
+            spec = kwargs["spec"]
+            assert isinstance(spec, TerminalEnvSpec)
+            goose_specs.append(spec)
+            return SessionResourceView(
+                id="terminal_goose_main",
+                type="terminal",
+                session_id=session_id,
+                name="Goose",
+            )
+
+    try:
+        await orchestration_mod._auto_create_goose_terminal(
+            session_id,
+            _Registry(),  # type: ignore[arg-type]
+            lambda _sid, _event: None,
+            server_client=_Server(),  # type: ignore[arg-type]
+            agent_spec=AgentSpec(spec_version=1, mcp_servers=[hindsight_config]),
+        )
+        await asyncio.sleep(0)
+    finally:
+        await orchestration_mod._cancel_auto_forwarder_task(session_id)
+
+    assert len(goose_specs) == 1
+    goose_spec = goose_specs[0]
+    _assert_secret_absent_from_argv(
+        [goose_spec.command or "", *goose_spec.args], goose_hindsight_secret
+    )
+
+    goose_instance = TerminalInstance(
+        name="goose-native",
+        session_key="main",
+        socket_path=tmp_path / "goose.sock",
+        private_dir=tmp_path / "goose-private",
+        command=goose_spec.command or "/fake/bin/goose",
+        args=list(goose_spec.args),
+        env=dict(goose_spec.env),
+    )
+    await goose_instance.launch(cwd=tmp_path)
+    assert len(captured_cmds) == 2
+    _assert_secret_absent_from_argv(captured_cmds[1], goose_hindsight_secret)
+
+    # Verify the --with-extension wrapper delivers the secret via a 0600 file.
+    ext_idx = goose_spec.args.index("--with-extension")
+    ext_cmd = shlex.split(goose_spec.args[ext_idx + 1])
+    assert ext_cmd[0] == "/bin/sh"
+    wrapper_path = Path(ext_cmd[1])
+    assert wrapper_path.is_file()
+    assert stat.S_IMODE(wrapper_path.stat().st_mode) == 0o600
+    completed = subprocess.run(ext_cmd, check=True, capture_output=True, text=True)
+    assert completed.stdout.strip() == goose_hindsight_secret
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
 @pytest.mark.asyncio
 async def test_launch_unwrapped_env_reaches_child_and_removes_env_file_real_tmux(

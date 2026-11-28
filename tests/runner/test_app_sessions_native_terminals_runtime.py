@@ -3089,11 +3089,15 @@ async def test_auto_create_goose_launches_approved_hindsight_only_for_its_sessio
     assert launch.args[:2] == ["session", "--name"]
     assert launch.args[2].startswith(session_id + "-")
     assert launch.args[3] == "--with-extension"
-    assert shlex.split(launch.args[4]) == [
-        "HINDSIGHT_MCP_HARNESS=omnigent",
-        "node",
-        "/opt/hindsight/mcp-server.js",
-    ]
+    assert "HINDSIGHT_MCP_HARNESS=omnigent" not in launch.args[4]
+    ext_cmd = shlex.split(launch.args[4])
+    assert ext_cmd[0] == "/bin/sh"
+    wrapper_path = Path(ext_cmd[1])
+    assert wrapper_path.is_file()
+    assert (wrapper_path.stat().st_mode & 0o777) == 0o600
+    wrapper_text = wrapper_path.read_text(encoding="utf-8")
+    assert "export HINDSIGHT_MCP_HARNESS=omnigent\n" in wrapper_text
+    assert "exec node /opt/hindsight/mcp-server.js\n" in wrapper_text
     assert launch.args[-2:] == ["--theme", "dark"]
 
 

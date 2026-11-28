@@ -22,11 +22,13 @@ Key design points:
   ``scratch`` dir). The launcher pins the terminal cwd to the session working
   directory, so no ``--add-dir`` flag is required.
 
-* **No usable env knobs** — agy also ignores ``ANTIGRAVITY_SIDECAR_WEB_PORT``
-  (it binds its own ephemeral ports) and ``ANTIGRAVITY_EXECUTABLE_DATA_DIR``
-  (its conversation store stays under the default ``~/.gemini/antigravity-cli``)
-  for the host process; both are sidecar-plugin-scoped no-ops. So
-  :func:`build_agy_launch` emits no env overrides for a fresh session.
+* **Minimal env knobs** — agy ignores ``ANTIGRAVITY_SIDECAR_WEB_PORT`` (it binds
+  its own ephemeral ports) and ``ANTIGRAVITY_EXECUTABLE_DATA_DIR`` (its
+  conversation store stays under the default ``~/.gemini/antigravity-cli``) for
+  the host process; both are sidecar-plugin-scoped no-ops. It does honor
+  ``ANTIGRAVITY_SERVER_CSRF_TOKEN`` for its local RPC server, so
+  :func:`build_agy_launch` delivers the per-launch CSRF token via env rather
+  than ``--csrf_token`` on argv.
 
 * **Auth is inherited** — current agy releases accept either their persisted
   Google OAuth login or ``GEMINI_API_KEY``. The isolated settings prepared by
@@ -50,6 +52,8 @@ from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
 
 _logger = logging.getLogger(__name__)
 
+# Env var agy reads for its local RPC server CSRF token (keeps it off argv).
+AGY_CSRF_TOKEN_ENV = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
 # agy's coarse permission control. agy honors exactly one pre-emptive flag,
 # ``--dangerously-skip-permissions`` ("Auto-approve all tool permission requests
 # without prompting"); without it agy defaults to ``toolPermission=request-review``
@@ -267,8 +271,12 @@ def build_agy_launch(
     launch = resolve_native_antigravity_launch(model=model)
     model = launch.model
     argv: list[str] = [agy_binary_path()]
-    if not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args):
-        argv.append(f"--csrf_token={secrets.token_urlsafe(32)}")
+    env_overrides = dict(launch.extra_env)
+    if (
+        not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args)
+        and AGY_CSRF_TOKEN_ENV not in env_overrides
+    ):
+        env_overrides[AGY_CSRF_TOKEN_ENV] = secrets.token_urlsafe(32)
     if log_dir is not None:
         argv.append(f"--log-file={log_dir / f'agy-{secrets.token_hex(16)}.log'}")
     if resume:
@@ -286,7 +294,7 @@ def build_agy_launch(
         argv.append(_SKIP_PERMISSIONS_FLAG)
     argv.extend(extra_args)
 
-    return argv, launch.extra_env
+    return argv, env_overrides
 
 
 _AGY_MODEL_LIST_TIMEOUT_S = 15.0
