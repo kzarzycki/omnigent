@@ -45,6 +45,9 @@ from omnigent.host.connect import (
     _RunnerHandle,
     run_host_process,
 )
+from omnigent.host.connect import (
+    _install_child_subreaper as _REAL_INSTALL_CHILD_SUBREAPER,
+)
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -219,6 +222,17 @@ def _no_real_host_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
             return None
 
     monkeypatch.setattr(HostMaintenanceJanitor, "for_host", lambda **_kwargs: _NoOpJanitor())
+
+
+@pytest.fixture(autouse=True)
+def _no_real_child_subreaper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host-loop tests from marking the pytest worker as a subreaper.
+
+    ``HostProcess.run()`` calls ``prctl(PR_SET_CHILD_SUBREAPER, 1)``, which
+    persists for the xdist worker's lifetime and causes orphaned grandchildren
+    from later tests (such as tmux relays) to reparent here as unreaped zombies.
+    """
+    monkeypatch.setattr("omnigent.host.connect._install_child_subreaper", lambda: False)
 
 
 def _write_discovery_skill(root: Path, name: str, *, visible: bool = True) -> None:
@@ -5945,14 +5959,26 @@ def test_install_child_subreaper_is_safe_to_call() -> None:
     ``True`` on Linux where ``prctl`` set the bit; ``False`` on non-Linux or
     when ``prctl`` is unavailable — both are acceptable, non-fatal outcomes.
     """
-    import sys
+    import ctypes
 
-    from omnigent.host.connect import _install_child_subreaper
+    libc: ctypes.CDLL | None = None
+    previous = ctypes.c_int(0)
+    restore_subreaper = False
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, AttributeError):
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            # PR_GET_CHILD_SUBREAPER = 37; restore so the pytest worker does not
+            # keep adopting orphaned grandchildren from later tests as zombies.
+            restore_subreaper = libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
 
-    result = _install_child_subreaper()
-    assert isinstance(result, bool)
-    if sys.platform != "linux":
-        assert result is False
+    try:
+        result = _REAL_INSTALL_CHILD_SUBREAPER()
+        assert isinstance(result, bool)
+        if sys.platform != "linux":
+            assert result is False
+    finally:
+        if restore_subreaper and libc is not None:
+            libc.prctl(36, previous.value, 0, 0, 0)
 
 
 def test_host_spawned_runner_has_parent_pid_env(
