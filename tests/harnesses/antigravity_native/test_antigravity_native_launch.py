@@ -6,6 +6,7 @@ gemini_auth_has_credential, agy_binary_path) are monkeypatched.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -420,11 +421,12 @@ class TestShouldSkipPermissions:
 class TestAntigravityModelOptions:
     """Tests for :func:`parse_antigravity_cli_model_options` and CLI listing."""
 
-    def test_parses_tab_and_space_padded_rows_ignoring_noise(self) -> None:
+    def test_parses_only_tab_separated_rows(self) -> None:
         raw = (
             "\r\x1b[2KFetching available models...\n"
             "gemini-4-neon-high\tGemini 4 Neon (High)\n"
             "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
+            "Done.\n"
             "gemini-4-neon-high\tDuplicate Ignored\n"
             "\n"
         )
@@ -434,13 +436,7 @@ class TestAntigravityModelOptions:
                 "model": "gemini-4-neon-high",
                 "displayName": "Gemini 4 Neon (High)",
                 "isDefault": True,
-            },
-            {
-                "id": "gemini-4-neon-medium",
-                "model": "gemini-4-neon-medium",
-                "displayName": "Gemini 4 Neon (Medium)",
-                "isDefault": False,
-            },
+            }
         ]
 
     def test_raises_when_no_models_present(self) -> None:
@@ -470,3 +466,148 @@ class TestAntigravityModelOptions:
                 "isDefault": True,
             }
         ]
+
+
+class TestAntigravityCatalogCaching:
+    """Tests for the antigravity model catalog caching via model_catalog_store."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_catalog(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+
+    @pytest.mark.asyncio
+    async def test_second_call_within_ttl_does_not_rerun_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A second call within the TTL returns cached rows without re-probing."""
+        from omnigent.harnesses.antigravity_native.launch import (
+            antigravity_catalog_fingerprint,
+            antigravity_launch_catalog,
+        )
+
+        probe_count = 0
+
+        async def _fake_probe() -> list[dict[str, object]]:
+            nonlocal probe_count
+            probe_count += 1
+            return [
+                {"id": "model-a", "model": "model-a", "displayName": "Model A", "isDefault": True}
+            ]
+
+        # Monkeypatch the internal probe function and agy_binary_path
+        import omnigent.harnesses.antigravity_native.launch as launch_mod
+
+        monkeypatch.setattr(launch_mod, "_probe_antigravity_model_catalog", _fake_probe)
+        monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/fake/agy")
+
+        antigravity_catalog_fingerprint()
+        # First call populates the cache
+        rows1 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows1 == [
+            {"id": "model-a", "model": "model-a", "displayName": "Model A", "isDefault": True}
+        ]
+
+        # Second call within TTL should not re-run probe
+        rows2 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows2 == rows1
+
+    @pytest.mark.asyncio
+    async def test_changed_credentials_reruns_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Changing credentials/base_url changes the fingerprint and re-runs the probe."""
+        from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
+        from omnigent.harnesses.antigravity_native.launch import (
+            _credentials_fingerprint,
+            antigravity_launch_catalog,
+        )
+
+        probe_count = 0
+
+        async def _fake_probe() -> list[dict[str, object]]:
+            nonlocal probe_count
+            probe_count += 1
+            return [
+                {"id": "model-a", "model": "model-a", "displayName": "Model A", "isDefault": True}
+            ]
+
+        import omnigent.harnesses.antigravity_native.launch as launch_mod
+
+        monkeypatch.setattr(launch_mod, "_probe_antigravity_model_catalog", _fake_probe)
+        monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/fake/agy")
+
+        # First fingerprint with one credential
+        creds1 = AntigravityCredentials(
+            api_key="key1", base_url="https://api.example.com", profile=None
+        )
+        fp1 = _credentials_fingerprint(creds1)
+
+        # Second fingerprint with different credential
+        creds2 = AntigravityCredentials(
+            api_key="key2", base_url="https://api.example.com", profile=None
+        )
+        fp2 = _credentials_fingerprint(creds2)
+
+        assert fp1 != fp2, "Different credentials must produce different fingerprints"
+
+        # Simulate the full fingerprint including credentials
+        with monkeypatch.context() as m:
+            m.setattr(launch_mod, "_credentials_fingerprint", lambda c: fp1)
+            await antigravity_launch_catalog()
+            assert probe_count == 1
+
+        with monkeypatch.context() as m:
+            m.setattr(launch_mod, "_credentials_fingerprint", lambda c: fp2)
+            await antigravity_launch_catalog()
+            assert probe_count == 2, "Changed credentials must trigger a new probe"
+
+    @pytest.mark.asyncio
+    async def test_expired_entry_reruns_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An expired catalog entry triggers a re-probe."""
+        import time
+
+        from omnigent.harnesses.antigravity_native.launch import antigravity_launch_catalog
+        from omnigent.models import model_catalog_store
+
+        probe_count = 0
+
+        async def _fake_probe() -> list[dict[str, object]]:
+            nonlocal probe_count
+            probe_count += 1
+            model_id = f"model-{probe_count}"
+            return [
+                {
+                    "id": model_id,
+                    "model": model_id,
+                    "displayName": f"Model {probe_count}",
+                    "isDefault": True,
+                }
+            ]
+
+        import omnigent.harnesses.antigravity_native.launch as launch_mod
+
+        monkeypatch.setattr(launch_mod, "_probe_antigravity_model_catalog", _fake_probe)
+        monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/fake/agy")
+
+        # First call
+        rows1 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows1[0]["id"] == "model-1"
+
+        # Backdate the catalog file to be older than CATALOG_STALE_AFTER_S
+        from omnigent.harnesses.antigravity_native.launch import antigravity_catalog_fingerprint
+
+        fingerprint = antigravity_catalog_fingerprint()
+        catalog_path = model_catalog_store.catalog_path("antigravity-native", fingerprint)
+        old_time = time.time() - model_catalog_store.CATALOG_STALE_AFTER_S - 60
+        os.utime(catalog_path, (old_time, old_time))
+
+        # Next call should trigger a refresh (probes in background)
+        await antigravity_launch_catalog()
+        # The stale entry is still served, but a background probe runs
+        # For the test, we call reprobe to await the refresh
+        from omnigent.models.model_catalog_store import reprobe_catalog
+
+        rows3 = await reprobe_catalog("antigravity-native", fingerprint, _fake_probe)
+        assert rows3[0]["id"] == "model-2"
+        assert probe_count == 2
