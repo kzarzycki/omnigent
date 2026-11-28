@@ -696,29 +696,23 @@ def seed_isolated_agy_home(
     return {}
 
 
-# First-run settings keys verified against agy 1.5.19: ``colorScheme``
-# (CliSetting.ColorScheme, valid values include "dark") and ``enableTelemetry``
-# (recognized in ParseSettingsFields; telemetry stays off unless explicitly on).
+# First-run theme key verified against agy 1.5.19: ``colorScheme``
+# (CliSetting.ColorScheme, valid values include "dark"). Interaction data
+# sharing is stored server-side on the Google account and has no local setting
+# or interactive CLI flag in agy 1.5.19.
 _AGY_COLOR_SCHEME_SETTING = "colorScheme"
 _AGY_DEFAULT_COLOR_SCHEME = "dark"
-_AGY_ENABLE_TELEMETRY_SETTING = "enableTelemetry"
-_AGY_ONBOARDING_COMPLETE_FLAGS: dict[str, bool] = {
-    "consumerOnboardingComplete": True,
-    "enterpriseOnboardingComplete": True,
-    "onboardingComplete": True,
-}
 
 
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the isolated ``settings.json`` from the user's real settings plus first-run defaults.
+    """Seed the isolated ``settings.json`` from the user's real settings plus first-run theme.
 
     The real settings carry backend config agy needs at turn time — notably the
     ``gcp`` block (project + location) for GCP/enterprise logins, without which
-    every turn fails server-side with ``invalid location: ""``. First-run defaults
-    (a default ``colorScheme`` and ``enableTelemetry: false``) are layered in so
-    a fresh host never stops on the theme or interaction-data-sharing prompts.
-    Values the user's real settings already set win, except ``enableTelemetry``
-    which stays ``false`` unless explicitly ``true`` in the real settings.
+    every turn fails server-side with ``invalid location: ""``. A default
+    ``colorScheme`` is layered in when unset. When the real file exists but
+    cannot be parsed as a JSON object (e.g. JSONC with comments), its raw bytes
+    are copied verbatim so backend config such as ``gcp`` is never lost.
     Written only when the isolated file is absent so a re-seed never clobbers
     per-session edits. Best-effort and never modifies the real ``~/.gemini``.
 
@@ -732,20 +726,33 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
     data: dict[str, object] = {}
     if real_settings.is_file():
         try:
-            loaded = json.loads(real_settings.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw_bytes = real_settings.read_bytes()
+        except OSError:
             _logger.warning(
-                "Could not parse user agy settings at %s; seeding isolated defaults",
+                "Could not read user agy settings at %s; seeding isolated defaults",
                 real_settings,
                 exc_info=True,
             )
         else:
+            try:
+                loaded = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                loaded = None
             if isinstance(loaded, dict):
                 data = loaded
+            else:
+                _logger.warning(
+                    "Could not parse user agy settings at %s; copying bytes verbatim",
+                    real_settings,
+                )
+                with contextlib.suppress(OSError):
+                    iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    iso_settings.write_bytes(raw_bytes)
+                    os.chmod(iso_settings, 0o600)
+                return
     existing_scheme = data.get(_AGY_COLOR_SCHEME_SETTING)
     if not (isinstance(existing_scheme, str) and existing_scheme.strip()):
         data[_AGY_COLOR_SCHEME_SETTING] = _AGY_DEFAULT_COLOR_SCHEME
-    data[_AGY_ENABLE_TELEMETRY_SETTING] = data.get(_AGY_ENABLE_TELEMETRY_SETTING) is True
     with contextlib.suppress(OSError):
         iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_json(iso_settings, data)
@@ -753,30 +760,26 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the onboarding-complete marker so the first-run wizard never blocks.
+    """Copy the user's real onboarding marker into the isolated cache when present.
 
-    The user's real marker is preferred: it carries auth-flow state the
-    synthetic default lacks (``previousAuthMethod``), without which an
-    enterprise/GCP login re-enters the first-run wizard and blocks TUI
-    injection. Any real marker keys are preserved while all three completion
-    flags are forced ``True`` so a partial first-run cache on a fresh host
-    cannot re-open the theme or data-sharing screens. Re-written on every seed
-    so the freshest real-home auth-flow state wins.
+    The real marker carries the user's completed onboarding and auth-flow state
+    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), which avoids
+    re-opening the wizard on hosts where the user already completed first run.
+    When no real marker exists, nothing is synthesized: ``agy`` has no local
+    setting or interactive CLI flag to turn interaction data sharing off, so
+    synthesizing a completed marker would silently skip the data-use screen.
+    Re-copied on every seed so the freshest real-home state wins.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
     real_onboarding = real_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
-    state: dict[str, object] = dict(_AGY_ONBOARDING_COMPLETE_FLAGS)
-    if real_onboarding.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            loaded = json.loads(real_onboarding.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                state = {**loaded, **_AGY_ONBOARDING_COMPLETE_FLAGS}
+    if not real_onboarding.is_file():
+        return
     with contextlib.suppress(OSError):
         onboarding.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_write_json(onboarding, state)
+        onboarding.write_bytes(real_onboarding.read_bytes())
 
 
 def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:
