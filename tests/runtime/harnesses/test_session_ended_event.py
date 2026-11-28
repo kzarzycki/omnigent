@@ -34,7 +34,7 @@ class _Executor(Executor):
 
 
 @pytest.mark.asyncio
-async def test_the_adapter_tells_its_executor_the_session_ended(caplog) -> None:
+async def test_the_adapter_tells_its_executor_the_session_ended() -> None:
     executor = _Executor()
     adapter = ExecutorAdapter(lambda: executor, session_key="key")
     response = await adapter._post_session_event(

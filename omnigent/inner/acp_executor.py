@@ -62,6 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
+from omnigent._platform import stable_user_id
 from omnigent.debug_logging import current_session_id, debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
@@ -421,7 +422,7 @@ def _unattended_auth_method_id(initialize_result: _AcpJsonObject) -> str | None:
 def _idle_handoff_path(session_key: str) -> Path:
     """Where a worker that left idle notes its ACP session for the worker that is told the end."""
     digest = hashlib.sha256(session_key.encode()).hexdigest()[:32]
-    return Path(tempfile.gettempdir()) / f"omnigent-acp-idle-{os.getuid()}" / f"{digest}.json"
+    return Path(tempfile.gettempdir()) / f"omnigent-acp-idle-{stable_user_id()}" / f"{digest}.json"
 
 
 def _write_idle_handoff(session_key: str, method: str, acp_session_id: str | None) -> None:

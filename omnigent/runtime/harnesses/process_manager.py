@@ -1780,8 +1780,9 @@ async def stream_event(
 ) -> AsyncIterator[httpx.Response]:
     """Open a streaming POST like :func:`post_event`, resending once if undelivered.
 
-    Resends only before the stream is accepted (a ``ConnectError``, or a non-200 status
-    from a worker that left); once a 200 is yielded nothing is resent.
+    Resends only before the stream is accepted (a ``ConnectError``, or an error status
+    (>= 400) from a worker that left); any status below 400 (a 200 stream, or a 204 for an
+    event the worker took) is accepted and nothing is resent.
     """
     for attempt in range(2):
         async with contextlib.AsyncExitStack() as stack:
@@ -1798,7 +1799,7 @@ async def stream_event(
                     raise
             else:
                 if (
-                    resp.status_code == 200
+                    resp.status_code < 400
                     or attempt
                     or not _worker_left(manager, conversation_id, client)
                 ):

@@ -71,6 +71,22 @@ async def test_stream_on_a_client_closed_by_cleanup_is_resent_exactly_once() -> 
 
 
 @pytest.mark.asyncio
+async def test_stream_accepted_with_204_from_a_worker_that_then_left_is_not_resent() -> None:
+    manager = _Manager()
+    manager.worker_left = lambda conversation_id, client: True  # type: ignore[attr-defined]
+
+    def took_it(request: httpx.Request) -> httpx.Response:
+        manager.delivered += 1
+        return httpx.Response(204)
+
+    worker1 = httpx.AsyncClient(transport=httpx.MockTransport(took_it), base_url="http://w1")
+    async with stream_event(manager, "c", "acp", worker1, URL, json={"type": "message"}) as resp:  # type: ignore[arg-type]
+        assert resp.status_code == 204
+    assert manager.delivered == 1
+    assert manager.get_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_a_runtime_error_from_an_open_client_is_not_resent() -> None:
     manager = _Manager()
 
