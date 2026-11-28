@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -4008,3 +4009,175 @@ async def test_close_stops_relay_and_child_that_ignore_hangup_real_tmux(
         await asyncio.sleep(0.02)
     assert not terminal_mod._process_alive(relay_pid)
     assert not terminal_mod._process_alive(child_pid)
+
+
+@pytest.mark.parametrize(
+    ("launcher_name", "command", "args"),
+    [
+        (
+            "claude-native",
+            "env",
+            [
+                "-u",
+                "CLAUDECODE",
+                "API_SECRET_TOKEN=s3cr3t-claude-val",
+                "claude",
+                "--model",
+                "opus",
+            ],
+        ),
+        (
+            "codex-native",
+            "env",
+            ["-S", "AUTH_PASSWORD=s3cr3t-codex-val codex --remote ws://127.0.0.1:9999"],
+        ),
+        (
+            "antigravity-native",
+            "/usr/bin/env",
+            ["ACCESS_COOKIE_KEY=s3cr3t-agy-val", "agy", "--model", "gemini-2.5-pro"],
+        ),
+        (
+            "terminal",
+            "env",
+            ["SESSION_SECRET=s3cr3t-shell-val", "bash", "-l"],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_launch_keeps_secret_env_values_out_of_tmux_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launcher_name: str,
+    command: str,
+    args: list[str],
+) -> None:
+    """No launcher path may expose secret-like env values in tmux new-session argv."""
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+    secret_from_spec_env = "spec-env-secret-token-value"
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    instance = TerminalInstance(
+        name=launcher_name,
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command=command,
+        args=args,
+        env={"SESSION_AUTH_TOKEN": secret_from_spec_env},
+    )
+    await instance.launch(cwd=tmp_path)
+
+    assert len(captured_cmds) == 1
+    argv_joined = " ".join(captured_cmds[0])
+    for secret in (
+        "s3cr3t-claude-val",
+        "s3cr3t-codex-val",
+        "s3cr3t-agy-val",
+        "s3cr3t-shell-val",
+        secret_from_spec_env,
+    ):
+        assert secret not in argv_joined
+        assert secret not in captured_cmds[0]
+
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "CLAUDECODE" not in captured_envs[0] or launcher_name != "claude-native"
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.asyncio
+async def test_launch_unwrapped_env_reaches_child_and_removes_env_file_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path
+) -> None:
+    """An unwrapped env assignment reaches the inner process via a 0600 file that is deleted."""
+    output = tmp_path / "result.json"
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    script = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'secret': os.environ.get('TEST_ACCESS_SECRET'), "
+        "'env_file_exists': pathlib.Path(sys.argv[2]).exists()"
+        "}))"
+    )
+    instance = TerminalInstance(
+        name="antigravity",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=[
+            "TEST_ACCESS_SECRET=real-tmux-secret-value",
+            sys.executable,
+            "-c",
+            script,
+            str(output),
+            str(env_file),
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        data = json.loads(output.read_text())
+        assert data["secret"] == "real-tmux-secret-value"
+        assert data["env_file_exists"] is False
+        assert not env_file.exists()
+        assert instance.last_exit_status() == 0
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_removes_env_file_when_tmux_spawn_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed tmux launch must not leave the 0600 launch.env file behind."""
+
+    async def failing_spawn(*_args: object, **_kwargs: object) -> _ProcessWithStdout:
+        return _ProcessWithStdout(returncode=1, stderr=b"boom")
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=failing_spawn,
+            subprocess=asyncio.subprocess,
+            to_thread=asyncio.to_thread,
+        ),
+    )
+    instance = TerminalInstance(
+        name="antigravity",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=["TEST_SECRET_KEY=must-be-cleaned", "agy"],
+    )
+    with pytest.raises(RuntimeError, match="tmux launch failed"):
+        await instance.launch(cwd=tmp_path)
+
+    assert not (tmp_path / terminal_mod._LAUNCH_ENV_FILENAME).exists()
