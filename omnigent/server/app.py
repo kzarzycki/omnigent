@@ -72,6 +72,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.host_capabilities import CLOUD_KIND_CAPABILITIES
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runtime import (
@@ -322,6 +323,9 @@ class ServerInfoResponse(BaseModel):
     # ``{"agent_sandbox": "Keep your laptop signed in."}``. The automation form
     # shows the run target's notice. Providers without one are absent.
     sandbox_provider_automation_notices: dict[str, str] = {}
+    # Capability tags each cloud sandbox kind declares, e.g.
+    # ``{"claude-cloud": ["os:linux"]}``; matched against a start's ``needs``.
+    cloud_kind_capabilities: dict[str, list[str]] = {}
     enabled_connections: list[str]
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
@@ -394,6 +398,8 @@ class ServerInfoResponse(BaseModel):
     # Session creates accept ``workflow_id``; older servers ignore it.
     session_create_workflow_id: bool = True
     scripted_sessions: bool = False
+    # A `scripted_host_policy` is loaded; `placement="host"` is refused without one.
+    scripted_host_policy: bool = False
     # Scheduled tasks accept explicit modes that skip approval; servers that omit
     # this may reject them, so clients hide those modes.
     scheduled_task_approval_skipping_modes: bool = True
@@ -2856,6 +2862,9 @@ def create_app(
     from omnigent.server.orchestration_hosts import OrchestrationHosts, OrchestrationLaunchGuard
 
     app.state.orchestration_hosts = OrchestrationHosts.from_env()
+    from omnigent.server.scripted_host_policy import load_scripted_host_policy
+
+    app.state.scripted_host_policy = load_scripted_host_policy(resolved_server_config)
     if app.state.orchestration_hosts is not None:
         orchestration_guard = OrchestrationLaunchGuard(
             app.state.orchestration_hosts, host_store, agent_store, agent_cache
@@ -4323,6 +4332,9 @@ def create_app(
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
                 "sandbox_provider_automation_notices": sandbox_provider_automation_notices,
+                "cloud_kind_capabilities": {
+                    kind: list(tags) for kind, tags in CLOUD_KIND_CAPABILITIES.items()
+                },
                 "enabled_connections": enabled_connections,
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,
@@ -4342,6 +4354,7 @@ def create_app(
                 "project_mute": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
+                "scripted_host_policy": app.state.scripted_host_policy is not None,
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
                 "session_nest_moves": True,
                 "request_managed_sandbox_host_id": True,

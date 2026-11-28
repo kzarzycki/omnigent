@@ -4628,6 +4628,18 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
+    async def _probed_antigravity_model_options(self) -> ModelOptionsResult | None:
+        """Probe the installed ``agy`` CLI for its available model catalog."""
+        from omnigent.harnesses.antigravity_native.launch import list_antigravity_cli_model_options
+
+        try:
+            rows = await asyncio.to_thread(list_antigravity_cli_model_options)
+        except Exception:  # no catalog, never a crash
+            _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+            return None
+        routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
+        return ModelOptionsResult(models=rows, routable_models=routable)
+
     async def _handle_model_options(
         self,
         frame: HostModelOptionsFrame,
@@ -4772,6 +4784,20 @@ class HostProcess:
             )
         if harness == "acp":
             return self._acp_model_options(frame)
+        if harness in ("antigravity-native", "antigravity"):
+            probed = await self._probed_antigravity_model_options()
+            if probed is not None:
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    models=probed.models,
+                    routable_models=probed.routable_models,
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error="the antigravity model probe failed — see the host log",
+            )
         if harness != "claude-native":
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
@@ -6191,6 +6217,20 @@ class HostProcess:
         else:
             await diagnostics.send(ws.send, data)
 
+    def _host_capability_tags(self) -> list[str]:
+        """Tags from ``host.capabilities`` plus the detected ``os:`` tag.
+
+        A malformed config is logged and ignored: the host still connects, with
+        its ``os:`` tag only, so a typo cannot take the machine offline.
+        """
+        from omnigent.host_capabilities import detected_os_tag, load_host_capability_tags
+
+        try:
+            return load_host_capability_tags(self._config_path)
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            _logger.warning("Ignoring host.capabilities: %s", exc)
+            return [detected_os_tag()]
+
     async def _serve_frames(
         self, ws: websockets.asyncio.client.ClientConnection, *, connection_id: str | None = None
     ) -> None:
@@ -6222,6 +6262,7 @@ class HostProcess:
             harness_accounts=self._harness_accounts,
             gateway_inference=self._gateway_inference,
             interactive_shells=self._interactive_shells,
+            host_capabilities=await asyncio.to_thread(self._host_capability_tags),
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
             capabilities=list(HOST_CAPABILITIES),

@@ -7093,6 +7093,22 @@
             "default": null,
             "title": "Model Override"
           },
+          "needs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Needs"
+          },
           "parent_session_id": {
             "anyOf": [
               {
@@ -8423,6 +8439,17 @@
           "branding": {
             "$ref": "#/components/schemas/BrandingInfo"
           },
+          "cloud_kind_capabilities": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {},
+            "title": "Cloud Kind Capabilities",
+            "type": "object"
+          },
           "codex_nonblocking_decline": {
             "default": false,
             "title": "Codex Nonblocking Decline",
@@ -8674,6 +8701,11 @@
           "scheduled_task_worktrees": {
             "default": true,
             "title": "Scheduled Task Worktrees",
+            "type": "boolean"
+          },
+          "scripted_host_policy": {
+            "default": false,
+            "title": "Scripted Host Policy",
             "type": "boolean"
           },
           "scripted_sessions": {
@@ -9975,6 +10007,22 @@
             ],
             "default": null,
             "title": "Model Override"
+          },
+          "needs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Needs"
           },
           "parent_session_id": {
             "anyOf": [
