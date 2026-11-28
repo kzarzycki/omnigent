@@ -3871,6 +3871,133 @@ def test_create_duplicate_title_under_same_parent_raises(
         )
 
 
+def test_archived_subagent_child_found_by_lookup_helpers(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    Archived sub-agent children are found by the lookup helpers.
+
+    The store's duplicate check (create_conversation) counts archived rows,
+    so a repeat POST with the same sub-agent title raises NameAlreadyExistsError.
+    The lookup helpers (_find_claude_native_subagent_child, etc.) must include
+    archived rows so they can find the existing child and return it instead of
+    letting the request fall through to create_conversation and raise 500.
+
+    This test creates sub-agent children for each harness type, archives them,
+    then verifies that all lookup helpers find the archived children.
+    """
+    from omnigent.server.routes._sessions.helpers import (
+        _find_claude_native_subagent_child,
+        _find_acp_subagent_child,
+        _find_subagent_child_by_title,
+        _find_codex_native_subagent_child,
+        _find_devin_native_subagent_child,
+        _CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY,
+        _ACP_SUBAGENT_ID_LABEL_KEY,
+        _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+        _DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY,
+    )
+    from omnigent.stores.conversation_store import NameAlreadyExistsError
+
+    parent = conversation_store.create_conversation()
+
+    # Test 1: claude-native sub-agent
+    claude_child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="Explore:a5c7effac5a9a35ab",
+        parent_conversation_id=parent.id,
+        labels={_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: "a5c7effac5a9a35ab"},
+    )
+    claude_child_id = claude_child.id
+    conversation_store.update_conversation(claude_child_id, archived=True)
+
+    # The store's duplicate check still sees the archived row
+    with pytest.raises(NameAlreadyExistsError):
+        conversation_store.create_conversation(
+            kind="sub_agent",
+            title="Explore:a5c7effac5a9a35ab",
+            parent_conversation_id=parent.id,
+        )
+
+    # The lookup helper should find the archived child
+    found = _find_claude_native_subagent_child(conversation_store, parent.id, "a5c7effac5a9a35ab")
+    assert found is not None, "Archived claude-native child must be found by helper"
+    assert found.id == claude_child_id
+
+    # Test 2: ACP sub-agent
+    acp_child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="acp:a0ac9364",
+        parent_conversation_id=parent.id,
+        labels={_ACP_SUBAGENT_ID_LABEL_KEY: "a0ac9364"},
+    )
+    acp_child_id = acp_child.id
+    conversation_store.update_conversation(acp_child_id, archived=True)
+
+    found = _find_acp_subagent_child(conversation_store, parent.id, "a0ac9364")
+    assert found is not None, "Archived ACP child must be found by helper"
+    assert found.id == acp_child_id
+
+    # Test 3: title-based lookup (used as fallback for all native harnesses)
+    title_child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="title-fallback:unique-title-123",
+        parent_conversation_id=parent.id,
+    )
+    title_child_id = title_child.id
+    conversation_store.update_conversation(title_child_id, archived=True)
+
+    found = _find_subagent_child_by_title(
+        conversation_store, parent.id, "title-fallback:unique-title-123"
+    )
+    assert found is not None, "Archived child must be found by title lookup"
+    assert found.id == title_child_id
+
+    # Test 4: codex-native sub-agent
+    codex_child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="codex-native-ui-subagent:019e8720-98d7-7b23-ac0a-bfb0eb02e0c9",
+        parent_conversation_id=parent.id,
+        labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "019e8720-98d7-7b23-ac0a-bfb0eb02e0c9"},
+    )
+    codex_child_id = codex_child.id
+    conversation_store.update_conversation(codex_child_id, archived=True)
+
+    found = _find_codex_native_subagent_child(
+        conversation_store, parent.id, "019e8720-98d7-7b23-ac0a-bfb0eb02e0c9"
+    )
+    assert found is not None, "Archived codex-native child must be found by helper"
+    assert found.id == codex_child_id
+
+    # Test 5: devin-native sub-agent
+    devin_child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="devin-native-ui-subagent:690d786b",
+        parent_conversation_id=parent.id,
+        labels={_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: "690d786b"},
+    )
+    devin_child_id = devin_child.id
+    conversation_store.update_conversation(devin_child_id, archived=True)
+
+    found = _find_devin_native_subagent_child(conversation_store, parent.id, "690d786b")
+    assert found is not None, "Archived devin-native child must be found by helper"
+    assert found.id == devin_child_id
+
+    # Verify default (include_archived=False) does NOT find archived children
+    # by checking the store directly (the helpers now include archived)
+    not_found = conversation_store.list_conversations(
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        include_archived=False,
+    )
+    found_ids = {c.id for c in not_found.data}
+    assert claude_child_id not in found_ids
+    assert acp_child_id not in found_ids
+    assert title_child_id not in found_ids
+    assert codex_child_id not in found_ids
+    assert devin_child_id not in found_ids
+
+
 def test_create_same_title_under_different_parents_succeeds(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
