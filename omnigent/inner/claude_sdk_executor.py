@@ -3789,6 +3789,19 @@ class ClaudeSDKExecutor(Executor):
             "extra_args": {"no-session-persistence": None},
             "max_buffer_size": 10 * 1024 * 1024,
         }
+        if not managed_mcp:
+            from omnigent.host.mcp_secrets import write_claude_sdk_mcp_config
+
+            # The host withheld these user servers' header variables, so Claude Code
+            # reads their finished headers from an owner-only file, never argv. Repeated
+            # ``--mcp-config`` flags add up, so the SDK's own relay entry still loads.
+            try:
+                override = write_claude_sdk_mcp_config(pathlib.Path(self._cwd or os.getcwd()))
+            except OSError:
+                logger.warning("Could not write the session's resolved MCP servers")
+                override = None
+            if override is not None:
+                options_kwargs["extra_args"]["mcp-config"] = str(override)
         if self._system_prompt_preset == "claude_code":
             options_kwargs["system_prompt"] = {
                 "type": "preset",

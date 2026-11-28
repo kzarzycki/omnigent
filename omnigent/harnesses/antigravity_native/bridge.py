@@ -602,15 +602,13 @@ def write_mcp_config(
     config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = config_dir / _MCP_CONFIG_FILE
     relay = build_mcp_config(bridge_dir, python_executable=python_executable)["mcpServers"]
-    from omnigent.host.mcp_secrets import overlay_json_server, resolved_headers
+    from omnigent.host.mcp_secrets import overlay_json_servers
 
     user_servers = _load_user_mcp_servers(Path.home())
     # The host resolved these servers' headers, so the file carries finished values
-    # and agy needs no variable in its environment.
-    for name, headers in resolved_headers("agy").items():
-        entry = user_servers.get(name)
-        if isinstance(entry, dict):
-            user_servers[name] = overlay_json_server(entry, headers)
+    # and agy needs no variable in its environment. Only the server (same name and
+    # URL) the headers were resolved for gets them.
+    user_servers.update(overlay_json_servers("agy", user_servers))
     servers = {**user_servers, **cast("dict[str, object]", relay)}
     # Inherited server env blocks can hold credentials; this writes owner-only.
     atomic_write_json(path, {"mcpServers": servers})

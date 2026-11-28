@@ -2500,50 +2500,30 @@ def _write_mcp_config_file(
     """Write the session's ``--mcp-config`` file, owner-only, when it carries a secret.
 
     Claude Code reads the file, so no header value reaches argv or the environment. A
-    server the host resolved headers for (see :mod:`omnigent.host.mcp_secrets`) replaces
-    the same-named user or project server with its finished headers: a ``--mcp-config``
-    server outranks a project ``.mcp.json`` one of the same name.
+    user-scope server the host resolved headers for (see :mod:`omnigent.host.mcp_secrets`)
+    is replaced by its finished copy. A workspace ``.mcp.json`` server is never put
+    here: that would skip Claude Code's own approval of project servers. Nor is a user
+    server a project or local one of the same name shadows.
 
     :param bridge_dir: Bridge directory the file lands in.
     :param mcp_config: The relay config from :func:`build_mcp_config`.
-    :param workspace: Session workspace, whose ``.mcp.json`` and the user's config supply
-        the server entries to replace.
+    :param workspace: Session workspace, whose project and local servers shadow user ones.
     :returns: The file's path, or ``None`` when no server has resolved headers (the relay
         alone is passed inline, as before).
     """
-    from omnigent.host.mcp_secrets import overlay_json_server, resolved_headers
+    from omnigent.host.mcp_secrets import claude_user_overrides
 
     servers = dict(cast("dict[str, object]", mcp_config["mcpServers"]))
-    finished = resolved_headers("claude")
-    replaced = False
-    for name, entry in _claude_http_servers(workspace).items() if finished else ():
-        if name in finished and name not in servers:
-            servers[name] = overlay_json_server(entry, finished[name])
-            replaced = True
-    if not replaced:
+    overrides = {
+        name: entry
+        for name, entry in claude_user_overrides(workspace).items()
+        if name not in servers
+    }
+    if not overrides:
         return None
     path = bridge_dir / _MCP_CONFIG_FILE
-    _write_json_file(path, {"mcpServers": servers})
+    _write_json_file(path, {"mcpServers": {**servers, **overrides}})
     return path
-
-
-def _claude_http_servers(workspace: Path | None) -> dict[str, Mapping[str, object]]:
-    """User-scope and project-scope Claude Code servers by name; the project's wins."""
-    from omnigent.host.mcp_inventory import configured_mcp_servers
-    from omnigent.host.mcp_secrets import _read_json_servers
-
-    out: dict[str, Mapping[str, object]] = {
-        configured.summary["name"]: configured.config
-        for configured in configured_mcp_servers()
-        if configured.summary["harness"] == "claude"
-        and "plugin" not in configured.summary
-        and configured.summary.get("managed") != "true"
-    }
-    if workspace is not None:
-        for name, entry in _read_json_servers(workspace / ".mcp.json").items():
-            if isinstance(entry, Mapping):
-                out[name] = entry
-    return out
 
 
 def _serve_mcp_entry(

@@ -1372,9 +1372,9 @@ def _populate_codex_home_config(
     # The session's private copy, never the user's file, carries each server's finished
     # headers, so Codex needs neither the variable nor a ``-c`` flag. A reused home is
     # rewritten too: the rewrite is idempotent.
-    from omnigent.host.mcp_secrets import apply_to_codex_config, resolved_headers
+    from omnigent.host.mcp_secrets import apply_to_codex_config
 
-    apply_to_codex_config(target_dir / "config.toml", resolved_headers("codex"))
+    apply_to_codex_config(target_dir / "config.toml")
 
 
 def materialize_codex_provider_config(
