@@ -2402,19 +2402,20 @@ def _validate_claude_managed_config(
 def _client_cli_sandbox(
     base: SandboxPolicy,
     *,
-    managed_config_dirs: Sequence[pathlib.Path],
+    read_paths: Sequence[pathlib.Path],
     bridge_dir: pathlib.Path | None,
     socket_dir: pathlib.Path | None = None,
 ) -> SandboxPolicy:
-    """The CLI sandbox for one client under an enterprise MCP config.
+    """The CLI sandbox for one client: its own config reads plus its relay's directories.
 
     Bubblewrap gives the CLI a private ``/tmp`` and a fixed set of ``/etc`` paths, and
-    Seatbelt denies writes outside its grants, so the managed config is granted
-    read-only and this client's relay bridge and control-socket directory read-write.
+    Seatbelt denies writes outside its grants, so *read_paths* (the enterprise managed
+    config, or the session's ``--mcp-config`` file) are granted read-only and this
+    client's relay bridge and control-socket directory read-write.
     Neither shared root is granted: they hold every other session's relay token and
     socket. A bwrap bind keeps the socket on the host, where it can be reached.
     """
-    policy = with_additional_read_roots(base, managed_config_dirs)
+    policy = with_additional_read_roots(base, read_paths)
     relay_dirs = [path for path in (bridge_dir, socket_dir) if path is not None]
     if relay_dirs:
         policy = with_additional_write_roots(policy, relay_dirs)
@@ -3067,7 +3068,10 @@ class ClaudeSDKExecutor(Executor):
         return dispatch
 
     def _build_managed_cli_launcher(
-        self, options: SdkOptions, relay: _ManagedMcpRelay | None
+        self,
+        options: SdkOptions,
+        relay: _ManagedMcpRelay | None,
+        extra_read_paths: Sequence[pathlib.Path] = (),
     ) -> str:
         assert self._cli_sandbox is not None and self._real_cli_path is not None
         access = self._prepared_cli.model_access if self._prepared_cli is not None else None
@@ -3076,7 +3080,7 @@ class ClaudeSDKExecutor(Executor):
             _validate_claude_managed_config(managed_dirs, access.source_env_names)
         policy = _client_cli_sandbox(
             self._cli_sandbox,
-            managed_config_dirs=managed_dirs,
+            read_paths=[*managed_dirs, *extra_read_paths],
             bridge_dir=relay.bridge_dir if relay is not None else None,
             socket_dir=relay.socket_dir if relay is not None else None,
         )
@@ -3094,8 +3098,29 @@ class ClaudeSDKExecutor(Executor):
             env_overrides=overrides,
         )
 
+    def _prepare_override_cli(self, options: SdkOptions, override: pathlib.Path) -> str | None:
+        """Give a new sandboxed CLI its own launcher that can read *override*.
+
+        The ``--mcp-config`` file lives under the host's data directory, which neither
+        sandbox exposes, so that one file is granted read-only: never a directory, since
+        its parent holds every other session's resolved servers.
+
+        :returns: The launcher, or ``None`` when the CLI runs unsandboxed.
+        """
+        if self._cli_sandbox is None or self._real_cli_path is None:
+            return None
+        launcher = create_exec_launcher(
+            self._real_cli_path,
+            _client_cli_sandbox(self._cli_sandbox, read_paths=[override], bridge_dir=None),
+        )
+        options.cli_path = launcher
+        return launcher
+
     async def _prepare_managed_cli(
-        self, options: SdkOptions, relay_tools: list[ToolSpec] | None
+        self,
+        options: SdkOptions,
+        relay_tools: list[ToolSpec] | None,
+        extra_read_paths: Sequence[pathlib.Path] = (),
     ) -> tuple[_ManagedMcpRelay | None, str | None]:
         """Point a new CLI's managed relay entry at its own relay, or at nothing.
 
@@ -3126,7 +3151,7 @@ class ClaudeSDKExecutor(Executor):
         if self._cli_sandbox is None or self._real_cli_path is None:
             return relay, None
         build_task = asyncio.create_task(
-            asyncio.to_thread(self._build_managed_cli_launcher, options, relay)
+            asyncio.to_thread(self._build_managed_cli_launcher, options, relay, extra_read_paths)
         )
         try:
             with harness_sandbox_preparation():
@@ -4122,6 +4147,8 @@ class ClaudeSDKExecutor(Executor):
         managed_relay_tools: list[ToolSpec] | None = None
         omnigent_tools_reachable = bool(tools)
         managed_mcp = claude_code_managed_mcp_present()
+        # The resolved-servers file a new client's CLI reads through ``--mcp-config``.
+        mcp_override: pathlib.Path | None = None
         if tools and managed_mcp:
             # Claude Code refuses --mcp-config while an enterprise MCP config exists.
             if not managed_mcp_relay_configured():
@@ -4301,6 +4328,20 @@ class ClaudeSDKExecutor(Executor):
             "extra_args": {"no-session-persistence": None},
             "max_buffer_size": 10 * 1024 * 1024,
         }
+        if not managed_mcp:
+            from omnigent.host.mcp_secrets import write_claude_sdk_mcp_config
+
+            # The host withheld these user servers' header variables, so Claude Code
+            # reads their finished headers from an owner-only file, never argv. Repeated
+            # ``--mcp-config`` flags add up, so the SDK's own relay entry still loads.
+            try:
+                override = write_claude_sdk_mcp_config(pathlib.Path(self._cwd or os.getcwd()))
+            except OSError:
+                logger.warning("Could not write the session's resolved MCP servers")
+                override = None
+            if override is not None:
+                options_kwargs["extra_args"]["mcp-config"] = str(override)
+                mcp_override = override
         if self._system_prompt_preset == "claude_code":
             options_kwargs["system_prompt"] = {
                 "type": "preset",
@@ -4514,11 +4555,16 @@ class ClaudeSDKExecutor(Executor):
 
         mcp_relay = None
         cli_launcher = None
-        # Freeze the full turn environment before a new contained CLI starts.
+        # Freeze the full turn environment before a new contained CLI starts; only a new CLI
+        # reads the relay environment or the --mcp-config file, a live one keeps its own.
         if (managed_mcp or brokered) and session_key not in self._clients:
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
-                options, managed_relay_tools if managed_mcp else None
+                options,
+                managed_relay_tools if managed_mcp else None,
+                extra_read_paths=[mcp_override] if mcp_override is not None else [],
             )
+        elif mcp_override is not None and session_key not in self._clients:
+            cli_launcher = self._prepare_override_cli(options, mcp_override)
         try:
             client = await self._get_or_create_client(
                 sdk,

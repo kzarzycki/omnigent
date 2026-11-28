@@ -1044,7 +1044,14 @@ def _inject_mcp_server_config(
         else tomlkit.document()
     )
     # Replace, rather than merge, so deleted servers and fields do not survive.
-    servers = {name: config for name, config in mcp_servers.items() if name != "omnigent"}
+    servers = {
+        name: copy.deepcopy(config) for name, config in mcp_servers.items() if name != "omnigent"
+    }
+    # The inventory is the user's raw config: give the servers the host resolved their
+    # finished headers again, or this replacement would undo the private copy's.
+    from omnigent.host.mcp_secrets import overlay_codex_servers
+
+    overlay_codex_servers(servers)
     document.pop("mcp_servers", None)
     if servers:
         document["mcp_servers"] = servers
