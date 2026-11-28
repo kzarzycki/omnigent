@@ -696,64 +696,87 @@ def seed_isolated_agy_home(
     return {}
 
 
+# First-run settings keys verified against agy 1.5.19: ``colorScheme``
+# (CliSetting.ColorScheme, valid values include "dark") and ``enableTelemetry``
+# (recognized in ParseSettingsFields; telemetry stays off unless explicitly on).
+_AGY_COLOR_SCHEME_SETTING = "colorScheme"
+_AGY_DEFAULT_COLOR_SCHEME = "dark"
+_AGY_ENABLE_TELEMETRY_SETTING = "enableTelemetry"
+_AGY_ONBOARDING_COMPLETE_FLAGS: dict[str, bool] = {
+    "consumerOnboardingComplete": True,
+    "enterpriseOnboardingComplete": True,
+    "onboardingComplete": True,
+}
+
+
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the user's real ``settings.json`` as the base of the isolated one.
+    """Seed the isolated ``settings.json`` from the user's real settings plus first-run defaults.
 
     The real settings carry backend config agy needs at turn time — notably the
     ``gcp`` block (project + location) for GCP/enterprise logins, without which
-    every turn fails server-side with ``invalid location: ""``. Copied only when
-    the isolated file is absent so a re-seed never clobbers per-session edits
-    (the trust / survey seeders then merge their keys on top). Best-effort: a
-    failed copy only means agy runs without the user's settings.
+    every turn fails server-side with ``invalid location: ""``. First-run defaults
+    (a default ``colorScheme`` and ``enableTelemetry: false``) are layered in so
+    a fresh host never stops on the theme or interaction-data-sharing prompts.
+    Values the user's real settings already set win, except ``enableTelemetry``
+    which stays ``false`` unless explicitly ``true`` in the real settings.
+    Written only when the isolated file is absent so a re-seed never clobbers
+    per-session edits. Best-effort and never modifies the real ``~/.gemini``.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     real_settings = real_home / ".gemini" / "antigravity-cli" / "settings.json"
     iso_settings = iso_gemini / "antigravity-cli" / "settings.json"
-    if real_settings.is_file() and not iso_settings.exists():
-        with contextlib.suppress(OSError):
-            iso_settings.write_bytes(real_settings.read_bytes())
-            os.chmod(iso_settings, 0o600)
+    if iso_settings.exists():
+        return
+    data: dict[str, object] = {}
+    if real_settings.is_file():
+        try:
+            loaded = json.loads(real_settings.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _logger.warning(
+                "Could not parse user agy settings at %s; seeding isolated defaults",
+                real_settings,
+                exc_info=True,
+            )
+        else:
+            if isinstance(loaded, dict):
+                data = loaded
+    existing_scheme = data.get(_AGY_COLOR_SCHEME_SETTING)
+    if not (isinstance(existing_scheme, str) and existing_scheme.strip()):
+        data[_AGY_COLOR_SCHEME_SETTING] = _AGY_DEFAULT_COLOR_SCHEME
+    data[_AGY_ENABLE_TELEMETRY_SETTING] = data.get(_AGY_ENABLE_TELEMETRY_SETTING) is True
+    with contextlib.suppress(OSError):
+        iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(iso_settings, data)
+        os.chmod(iso_settings, 0o600)
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
     """Seed the onboarding-complete marker so the first-run wizard never blocks.
 
     The user's real marker is preferred: it carries auth-flow state the
-    synthetic default lacks (``enterpriseOnboardingComplete``,
-    ``previousAuthMethod``), without which an enterprise/GCP login re-enters
-    the first-run wizard and blocks TUI injection. The marker is intentionally
-    re-written on every seed (unlike the guarded settings copy): it is a
-    regenerable, non-secret wizard gate that agy does not meaningfully edit
-    per-session, so the freshest real-home state always wins.
-
-    The synthetic fallback (no real marker, e.g. a cleared agy cache) marks
-    BOTH onboarding flows complete: the marker's only job here is suppressing
-    an unhookable wizard on a headless launch, and ``enterpriseOnboardingComplete:
-    false`` verifiably re-triggers the wizard for enterprise/GCP accounts.
+    synthetic default lacks (``previousAuthMethod``), without which an
+    enterprise/GCP login re-enters the first-run wizard and blocks TUI
+    injection. Any real marker keys are preserved while all three completion
+    flags are forced ``True`` so a partial first-run cache on a fresh host
+    cannot re-open the theme or data-sharing screens. Re-written on every seed
+    so the freshest real-home auth-flow state wins.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
     real_onboarding = real_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    state: dict[str, object] = dict(_AGY_ONBOARDING_COMPLETE_FLAGS)
+    if real_onboarding.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(real_onboarding.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = {**loaded, **_AGY_ONBOARDING_COMPLETE_FLAGS}
     with contextlib.suppress(OSError):
-        if real_onboarding.is_file():
-            onboarding.write_bytes(real_onboarding.read_bytes())
-        else:
-            onboarding.write_text(
-                json.dumps(
-                    {
-                        "consumerOnboardingComplete": True,
-                        "enterpriseOnboardingComplete": True,
-                        "onboardingComplete": True,
-                    },
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+        onboarding.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(onboarding, state)
 
 
 def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:

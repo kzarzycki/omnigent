@@ -2007,6 +2007,89 @@ def test_seed_isolated_agy_home_tolerates_absent_real_settings_json(
         assert "gcp" not in json.loads(iso_settings.read_text(encoding="utf-8"))
 
 
+def test_seed_isolated_agy_home_seeds_first_run_theme_and_telemetry_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty real home seeds theme + telemetry OFF; real theme and explicit opt-in win."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: empty_home))
+
+    bridge_empty = tmp_path / "bridge-empty"
+    bridge_empty.mkdir()
+    seed_isolated_agy_home(bridge_empty)
+
+    empty_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_empty) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert empty_iso_settings["colorScheme"] == "dark"
+    assert empty_iso_settings["enableTelemetry"] is False
+    assert not (empty_home / ".gemini").exists()
+
+    # User's real theme is kept while unspecified sharing stays OFF; real file untouched.
+    themed_home = tmp_path / "themed-home"
+    real_settings = themed_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"colorScheme": "tokyo night"}), encoding="utf-8")
+    real_onboarding = themed_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    real_onboarding.parent.mkdir(parents=True)
+    real_onboarding.write_text(
+        json.dumps(
+            {
+                "consumerOnboardingComplete": False,
+                "enterpriseOnboardingComplete": False,
+                "onboardingComplete": False,
+                "previousAuthMethod": "gcp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: themed_home))
+
+    bridge_themed = tmp_path / "bridge-themed"
+    bridge_themed.mkdir()
+    seed_isolated_agy_home(bridge_themed)
+
+    themed_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_themed) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert themed_iso_settings["colorScheme"] == "tokyo night"
+    assert themed_iso_settings["enableTelemetry"] is False
+    assert json.loads(real_settings.read_text(encoding="utf-8")) == {"colorScheme": "tokyo night"}
+
+    themed_iso_onboarding = json.loads(
+        (
+            agy_gemini_dir(bridge_themed) / "antigravity-cli" / "cache" / "onboarding.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert themed_iso_onboarding == {
+        "consumerOnboardingComplete": True,
+        "enterpriseOnboardingComplete": True,
+        "onboardingComplete": True,
+        "previousAuthMethod": "gcp",
+    }
+
+    # Explicit opt-in in real settings is preserved.
+    real_settings.write_text(
+        json.dumps({"colorScheme": "light", "enableTelemetry": True}), encoding="utf-8"
+    )
+    bridge_optin = tmp_path / "bridge-optin"
+    bridge_optin.mkdir()
+    seed_isolated_agy_home(bridge_optin)
+
+    optin_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_optin) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert optin_iso_settings["colorScheme"] == "light"
+    assert optin_iso_settings["enableTelemetry"] is True
+
+
 def test_seed_isolated_agy_home_synthetic_onboarding_does_not_downgrade_enterprise_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
