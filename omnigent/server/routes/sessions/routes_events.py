@@ -533,6 +533,10 @@ async def _raise_if_runner_on_another_replica(
     :raises WrongReplicaError: When the routing host is live on another
         replica.
     """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if not _deployment_is_sharded():
+        return
     host_registry = getattr(app_state, "host_registry", None)
     host_store = getattr(app_state, "host_store", None)
     if host_registry is None or host_store is None:
@@ -2203,9 +2207,12 @@ def register_events_routes(
                 # the message path) so the client re-addresses with the key it
                 # names, rather than getting a false "reconnect" 503 for a session that
                 # is actually wakeable on another replica.
+                from omnigent.server.routes._host_launch import _deployment_is_sharded
+
                 _host_store = getattr(_app_state, "host_store", None)
                 if (
-                    _host_reg is not None
+                    _deployment_is_sharded()
+                    and _host_reg is not None
                     and _host_store is not None
                     and _host_reg.get(wake_conv.host_id) is None
                 ):

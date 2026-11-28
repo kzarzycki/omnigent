@@ -6487,9 +6487,12 @@ async def _maybe_relaunch_managed_sandbox(
     # nothing to re-address — no host binding, no registry wired (single replica,
     # nothing can misroute), the tunnel IS here, or the host is dead everywhere
     # rather than merely elsewhere.
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
     local_host_registry = getattr(app_state, "host_registry", None)
     if (
-        conv.host_id is not None
+        _deployment_is_sharded()
+        and conv.host_id is not None
         and local_host_registry is not None
         and local_host_registry.get(conv.host_id) is None
         and await asyncio.to_thread(host_store.is_online, conv.host_id)
