@@ -622,6 +622,8 @@ _TERMINAL_FAILURE_TAIL_LINES = 12
 _TERMINAL_FAILURE_TAIL_CHARS = 800
 _TERMINAL_FAILURE_TAIL_PREFIX = " Last terminal output:\n"
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
+# The session's ``--mcp-config`` file, owner-only, so a resolved header never reaches argv.
+_MCP_CONFIG_FILE = "claude-mcp.json"
 
 ToolExecutor = Callable[[str, _JsonObject], Awaitable[object]]
 
@@ -2492,6 +2494,38 @@ def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) 
     }
 
 
+def _write_mcp_config_file(
+    bridge_dir: Path, mcp_config: _JsonObject, workspace: Path | None
+) -> Path | None:
+    """Write the session's ``--mcp-config`` file, owner-only, when it carries a secret.
+
+    Claude Code reads the file, so no header value reaches argv or the environment. A
+    user-scope server the host resolved headers for (see :mod:`omnigent.host.mcp_secrets`)
+    is replaced by its finished copy. A workspace ``.mcp.json`` server is never put
+    here: that would skip Claude Code's own approval of project servers. Nor is a user
+    server a project or local one of the same name shadows.
+
+    :param bridge_dir: Bridge directory the file lands in.
+    :param mcp_config: The relay config from :func:`build_mcp_config`.
+    :param workspace: Session workspace, whose project and local servers shadow user ones.
+    :returns: The file's path, or ``None`` when no server has resolved headers (the relay
+        alone is passed inline, as before).
+    """
+    from omnigent.host.mcp_secrets import claude_user_overrides
+
+    servers = dict(cast("dict[str, object]", mcp_config["mcpServers"]))
+    overrides = {
+        name: entry
+        for name, entry in claude_user_overrides(workspace).items()
+        if name not in servers
+    }
+    if not overrides:
+        return None
+    path = bridge_dir / _MCP_CONFIG_FILE
+    _write_json_file(path, {"mcpServers": {**servers, **overrides}})
+    return path
+
+
 def _serve_mcp_entry(
     python: str, bridge_dir: str, tmpdir: str, *, socket_dir: str | None = None
 ) -> _JsonObject:
@@ -3302,9 +3336,10 @@ def augment_claude_args(
             _logger.warning(MANAGED_MCP_RELAY_MISSING_WARNING)
     else:
         mcp_config = build_mcp_config(bridge_dir, python_executable=python_executable)
-        args = insert_before_separator(
-            args, ["--mcp-config", json.dumps(mcp_config, separators=(",", ":"))]
-        )
+        mcp_path = _write_mcp_config_file(bridge_dir, mcp_config, workspace)
+        # Inline JSON holds only the relay; a file carries resolved headers off argv.
+        mcp_arg = str(mcp_path) if mcp_path else json.dumps(mcp_config, separators=(",", ":"))
+        args = insert_before_separator(args, ["--mcp-config", mcp_arg])
     args = insert_before_separator(args, ["--settings", str(settings_path)])
     args = _merge_append_system_prompt(args, append_system_prompt, bridge_dir=bridge_dir)
     # Imported here: bundle-skills parsing rides the spec graph; launch-only.

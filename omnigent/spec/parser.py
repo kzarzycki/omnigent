@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -2916,6 +2916,28 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
     )
 
 
+#: The references :func:`os.path.expandvars` substitutes on POSIX.
+_EXPANDVARS_RE = re.compile(r"\$(\w+|\{[^}]*\})", re.ASCII)
+
+
+def _expand_once(key: str, value: str, lookup: Mapping[str, str]) -> str:
+    """Substitute *value*'s ``$VAR`` / ``${VAR}`` references from *lookup* in one pass.
+
+    Only the template is scanned: a substituted value is never expanded again or searched
+    for references, so a secret holding ``$`` stays intact and never reaches an error.
+
+    :raises OmnigentError: If the template references a variable *lookup* lacks.
+    """
+
+    def name(match: re.Match[str]) -> str:
+        return match[1][1:-1] if match[1].startswith("{") else match[1]
+
+    # A space, not nothing, so removing a resolved reference never forms a new one.
+    unresolved = _EXPANDVARS_RE.sub(lambda m: " " if name(m) in lookup else m[0], value)
+    check_unresolved_env_vars(key, unresolved)
+    return _EXPANDVARS_RE.sub(lambda m: lookup.get(name(m), m[0]), value)
+
+
 def expand_env_vars(
     mapping: dict[str, str],
 ) -> dict[str, str]:
@@ -2935,12 +2957,12 @@ def expand_env_vars(
     :raises OmnigentError: If a value contains an unresolved
         environment variable reference after expansion.
     """
-    result: dict[str, str] = {}
-    for key, value in mapping.items():
-        expanded = os.path.expandvars(value)
-        check_unresolved_env_vars(key, expanded)
-        result[key] = expanded
-    return result
+    from omnigent.host.mcp_secrets import resolved_values
+
+    # A variable the host withheld from this process still expands for an agent's
+    # own MCP headers: the host resolved it into the runner's private file.
+    lookup = {**resolved_values(), **os.environ}
+    return {key: _expand_once(key, value, lookup) for key, value in mapping.items()}
 
 
 # Matches $VAR or ${VAR} patterns that survived expansion.
