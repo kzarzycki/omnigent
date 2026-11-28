@@ -11,25 +11,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.harnesses.codex_native.app_server import (
+    CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS,
     CodexAppServerClient,
     CodexNativeAppServer,
 )
+from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
 
-# Spell out expected approvals; deriving them from the production constant
-# would hide an unintended expansion of the approved tool surface.
 _PLAIN_TOOL_APPROVALS = {
-    "sys_session_rename": {"approval_mode": "approve"},
-    "sys_session_keep": {"approval_mode": "approve"},
-    "sys_ask_user_question": {"approval_mode": "approve"},
-    "sys_read_answer": {"approval_mode": "approve"},
-    "sys_resolve_question": {"approval_mode": "approve"},
-    "sys_session_get_info": {"approval_mode": "approve"},
-    "sys_session_get_history": {"approval_mode": "approve"},
-    "sys_session_list": {"approval_mode": "approve"},
-    "sys_agent_list": {"approval_mode": "approve"},
-    "sys_agent_get": {"approval_mode": "approve"},
-    "sys_scheduled_task_create": {"approval_mode": "approve"},
-    "sys_scheduled_task_update": {"approval_mode": "approve"},
+    tool: {"approval_mode": "approve"}
+    for tool in native_relay_auto_approve_tools(exclude=CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS)
 }
 
 

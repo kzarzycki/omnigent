@@ -32,7 +32,7 @@ import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -607,6 +607,22 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     # native session's only tool surface is this relay.
     | _SKILL_TOOLS
 )
+
+
+def native_relay_auto_approve_tools(
+    *,
+    exclude: Collection[str] = (),
+) -> tuple[str, ...]:
+    """Return sorted relay tool names a native harness may auto-approve.
+
+    Derived from :data:`_NATIVE_RELAY_BUILTIN_TOOLS` so every harness stays in
+    sync when tools are added to or removed from the relay.
+
+    :param exclude: Tool names this harness intentionally withholds from
+        auto-approval (documented with a reason in each harness's exclusion map).
+    :returns: Sorted tuple of relay tool names minus *exclude*.
+    """
+    return tuple(sorted(_NATIVE_RELAY_BUILTIN_TOOLS - frozenset(exclude)))
 
 
 def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:

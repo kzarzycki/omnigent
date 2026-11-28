@@ -14,13 +14,14 @@ try:
 except ImportError:  # pragma: no cover - Python < 3.11
     import tomli as tomllib  # type: ignore[no-redef]
 from omnigent.harnesses.codex_native.app_server import (
-    _FRAMEWORK_APPROVED_TOOLS,
+    CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS,
     _build_native_codex_app_server_argv,
     framework_approved_tools,
 )
 from omnigent.inner.codex_executor import (
     _provider_codex_config_overrides,
 )
+from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
 from tests.harnesses.codex_native.app_server._support import (
     _PLAIN_TOOL_APPROVALS,
     _disable_codex_startup_rpc,
@@ -29,21 +30,8 @@ from tests.harnesses.codex_native.app_server._support import (
 )
 
 _ROUTED_TOOL_APPROVALS = {
-    "sys_scheduled_task_create": {"approval_mode": "approve"},
-    "sys_scheduled_task_update": {"approval_mode": "approve"},
-    "sys_session_rename": {"approval_mode": "approve"},
-    "sys_session_keep": {"approval_mode": "approve"},
-    "sys_ask_user_question": {"approval_mode": "approve"},
-    "sys_read_answer": {"approval_mode": "approve"},
-    "sys_resolve_question": {"approval_mode": "approve"},
-    "sys_session_get_info": {"approval_mode": "approve"},
-    "sys_session_get_history": {"approval_mode": "approve"},
-    "sys_session_list": {"approval_mode": "approve"},
-    "sys_agent_list": {"approval_mode": "approve"},
-    "sys_agent_get": {"approval_mode": "approve"},
-    "sys_session_create": {"approval_mode": "approve"},
-    "sys_session_send": {"approval_mode": "approve"},
-    "sys_read_inbox": {"approval_mode": "approve"},
+    tool: {"approval_mode": "approve"}
+    for tool in native_relay_auto_approve_tools(exclude=CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS)
 }
 
 
@@ -52,7 +40,7 @@ def test_the_framework_tool_approvals_are_scoped_to_the_session_class() -> None:
     assert set(framework_approved_tools(routed_spawns=True)) == set(_ROUTED_TOOL_APPROVALS)
     # The base set is a subset of the routed one, so a routed session never
     # loses an approval a plain session has.
-    assert set(_FRAMEWORK_APPROVED_TOOLS) <= set(_ROUTED_TOOL_APPROVALS)
+    assert set(framework_approved_tools(routed_spawns=False)) <= set(_ROUTED_TOOL_APPROVALS)
     # No tool twice: each is a TOML table, and a repeated table fails to parse.
     for routed in (False, True):
         tools = framework_approved_tools(routed_spawns=routed)

@@ -322,58 +322,43 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
-#: The keep marks a scheduled run worth reading, and nobody watches a scheduled run.
-#: The question only posts a card, and a prompt before it would block the turn.
-#: The rest only read session and agent state, and under auto_review each ask
-#: is a reviewer model call. The list settles a dead runner's stale status, as
-#: every reader's list does. ``sys_read_inbox`` marks messages read, so it asks.
-#: Automation mutations still require Omnigent's server-side human approval.
-_FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
-    "sys_session_rename",
-    "sys_session_keep",
-    "sys_ask_user_question",
-    "sys_read_answer",
-    "sys_resolve_question",
-    "sys_session_get_info",
-    "sys_session_get_history",
-    "sys_session_list",
-    "sys_agent_list",
-    "sys_agent_get",
-    "sys_scheduled_task_create",
-    "sys_scheduled_task_update",
-)
+#: Relay tools codex withholds from pre-approval even in a Smart Routing
+#: session, mapped to each exclusion's reason.
+CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "sys_session_close": "Destructive session close requires interactive approval in codex.",
+}
 
-#: Additionally pre-approved for an auto-harness Smart Routing session, whose
-#: spawns the router may move onto the counterpart harness family: these four
-#: carry out that cross-harness redirect end to end — discover the agent, start
-#: the routed child, deliver the task, collect its result. Without the last one
-#: the redirect stalls on an approval prompt nobody is watching. A plain or
-#: pinned session can never receive a redirect, so it gets none of them and its
-#: approval surface stays a plain codex session's. Mirrors the claude-native
-#: ``_ROUTED_SPAWN_ALLOWED_TOOLS`` gate.
-_ROUTED_SPAWN_APPROVED_TOOLS: tuple[str, ...] = (
-    "sys_session_create",
-    "sys_agent_list",
-    "sys_session_send",
-    "sys_read_inbox",
-)
+#: Relay tools a plain (non-routed) codex session withholds from pre-approval,
+#: mapped to each exclusion's reason. Smart Routing sessions pre-approve the
+#: cross-harness redirect tools (create/send/read_inbox) so routed spawns do
+#: not stall on an interactive prompt nobody is watching.
+CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    **CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS,
+    "sys_session_create": "Plain codex sessions prompt before spawning a child session.",
+    "sys_session_send": "Plain codex sessions prompt before dispatching a child turn.",
+    "sys_read_inbox": "Marks inbox messages read, so plain codex sessions prompt.",
+}
 
 
 def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
     """
     Name the Omnigent tools this session pre-approves in codex.
 
+    Derived from the shared native relay tool registry minus codex's explicit
+    exclusion set so new relay tools reach codex without a second edit.
+
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
-        which also needs the cross-harness redirect toolkit.
+        which also pre-approves the cross-harness redirect toolkit.
     :returns: Tool names, in the order their approval tables are written.
     """
-    if not routed_spawns:
-        return _FRAMEWORK_APPROVED_TOOLS
-    # dict.fromkeys drops sys_agent_list's repeat: a TOML table can't be written twice.
-    return tuple(dict.fromkeys((*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)))
+    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
+
+    excluded = (
+        CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS
+        if routed_spawns
+        else CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS
+    )
+    return native_relay_auto_approve_tools(exclude=excluded)
 
 
 def _codex_mcp_server_config_section(
