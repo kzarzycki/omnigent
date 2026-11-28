@@ -454,9 +454,15 @@ def _evict_sqlite_entries_added_since(
 
     Entries that were in a snapshot, and entries whose URI is not ``sqlite…``, are kept.
     """
+
+    def _is_sqlite(key: object) -> bool:
+        # A store keyed by (uri, option) names its URI first.
+        uri = key[0] if isinstance(key, tuple) else key
+        return isinstance(uri, str) and uri.startswith("sqlite")
+
     for stores, known in zip(store_dicts, stores_before, strict=True):
-        for uri in [u for u in stores if u not in known and u.startswith("sqlite")]:
-            stores.pop(uri, None)
+        for key in [k for k in stores if k not in known and _is_sqlite(k)]:
+            stores.pop(key, None)
     with engine_lock:
         created = [
             uri for uri in engine_cache if uri not in engines_before and uri.startswith("sqlite")
