@@ -77,6 +77,7 @@ from omnigent.harnesses.launch_args import (
     has_flag_before_separator,
     insert_before_separator,
     with_default_flag_value,
+    without_flags_before_separator,
 )
 from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
 from omnigent.inference_config import ModelNotAllowedError
@@ -8124,24 +8125,9 @@ def _strip_claude_tools_args(args: Sequence[str]) -> list[str]:
     :param args: Claude launch args.
     :returns: Args without any ``--tools`` flag or its value before the separator.
     """
-    out: list[str] = []
-    skip_value = False
-    for index, arg in enumerate(args):
-        if arg == "--":
-            out.extend(args[index:])
-            break
-        if skip_value:
-            skip_value = False
-            # An empty value is legal (``--tools ""``); a following flag is not its value.
-            if not arg.startswith("-"):
-                continue
-        if arg == "--tools":
-            skip_value = True
-            continue
-        if arg.startswith("--tools="):
-            continue
-        out.append(arg)
-    return out
+    # value_may_be_flag=False: a token after --tools that looks like a flag
+    # is re-checked, so ['--tools', '--tools', 'Bash'] drops both --tools.
+    return without_flags_before_separator(args, ("--tools",), value_may_be_flag=False)
 
 
 def _native_startup_instructions_from_spec(

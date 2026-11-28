@@ -40,3 +40,23 @@ def test_flag_like_value_kept_when_not_allowed() -> None:
         ("--drop", "flag"),
         ("v", "value"),
     ]
+
+
+def test_repeated_dropped_flag_removed_when_value_may_be_flag_false() -> None:
+    """With ``value_may_be_flag=False`` a repeated bare dropped flag is also removed."""
+    # ['--tools', '--tools', 'Bash'] should drop both --tools, leaving ['Bash']
+    # (original _strip_claude_tools_args dropped Bash too; this is the fixed behavior)
+    result = without_flags_before_separator(
+        ["--tools", "--tools", "Bash"],
+        ("--tools",),
+        value_may_be_flag=False,
+    )
+    assert result == ["Bash"]
+
+    # Bare flag followed by inline form also works (original behavior preserved)
+    result = without_flags_before_separator(
+        ["--tools", "--tools=foo", "Bash"],
+        ("--tools",),
+        value_may_be_flag=False,
+    )
+    assert result == ["Bash"]
