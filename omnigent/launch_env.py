@@ -181,7 +181,7 @@ def decode_session_launch_env(source: Mapping[str, str] | None = None) -> dict[s
     return _sanitize_launch_env(parsed)
 
 
-def _sanitize_launch_env(raw: Mapping[object, object] | None) -> dict[str, str]:
+def _sanitize_launch_env(raw: Mapping[Any, object] | None) -> dict[str, str]:
     """Defensively drop any invalid or forbidden entry without logging values."""
     if not raw:
         return {}
