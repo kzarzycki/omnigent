@@ -40,3 +40,15 @@ def test_flag_like_value_kept_when_not_allowed() -> None:
         ("--drop", "flag"),
         ("v", "value"),
     ]
+
+
+def test_repeated_flag_dropped_when_value_may_be_flag_false() -> None:
+    """With ``value_may_be_flag=False`` a repeated dropped flag is also removed (and its value)."""
+    # This mirrors the _strip_claude_tools_args behavior: ['--tools', '--tools', 'Bash'] -> []
+    # (second --tools is dropped, and Bash is its value)
+    result = without_flags_before_separator(
+        ["--tools", "--tools", "Bash"],
+        ("--tools",),
+        value_may_be_flag=False,
+    )
+    assert result == []
