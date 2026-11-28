@@ -529,7 +529,10 @@ def _claude_auto_parent() -> Conversation:
 def test_unpinned_spec_stance_outranks_parent_inheritance(child_harness: str) -> None:
     """An unpinned spec declaring ``plan`` keeps it under a Claude Code ``auto`` parent."""
     spec = _spec_with_config({"permission_mode": "plan"})
-    assert _inherited_parent_permission_launch_args(_claude_auto_parent(), child_harness, spec) is None
+    assert (
+        _inherited_parent_permission_launch_args(_claude_auto_parent(), child_harness, spec)
+        is None
+    )
     assert _derive_terminal_launch_args_from_spec(
         spec, headless_defaults=False, harness="claude-native"
     ) == ["--permission-mode", "plan"]

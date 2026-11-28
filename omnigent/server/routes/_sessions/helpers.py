@@ -11857,7 +11857,7 @@ def _inherited_parent_permission_launch_args(
 
 
 def _spec_declares_stance(spec: AgentSpec) -> bool:
-    """Whether the spec names a permission mode, exec mode or ``yolo`` flag, whatever its harness."""
+    """Whether the spec names a permission mode, exec mode or ``yolo`` flag, any harness."""
     config = spec.executor.config
     return any(config.get(key) is not None for key in _SPEC_PERMISSION_KEYS)
 
