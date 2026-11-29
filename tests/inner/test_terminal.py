@@ -4102,7 +4102,8 @@ async def test_launch_keeps_secret_env_values_out_of_tmux_argv(
     env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
     assert env_file.is_file()
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    assert "CLAUDECODE" not in captured_envs[0] or launcher_name != "claude-native"
+    if launcher_name == "claude-native":
+        assert "unset CLAUDECODE" in env_file.read_text(encoding="utf-8").splitlines()
 
 
 def _assert_secret_absent_from_argv(argv: list[str], secret: str) -> None:
@@ -4367,3 +4368,119 @@ async def test_launch_removes_env_file_when_tmux_spawn_fails(
         await instance.launch(cwd=tmp_path)
 
     assert not (tmp_path / terminal_mod._LAUNCH_ENV_FILENAME).exists()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize(
+    ("env_args", "expected_path"),
+    [
+        (["-i", "TEST_ACCESS_SECRET=cleared-env-secret"], None),
+        (["PATH=/nonexistent", "TEST_ACCESS_SECRET=override-path-secret"], "/nonexistent"),
+    ],
+    ids=["env-i", "path-override"],
+)
+@pytest.mark.asyncio
+async def test_launch_unwrapped_env_removes_env_file_when_path_cleared_or_overridden_real_tmux(
+    tmp_path: Path,
+    short_tmp_parent: Path,
+    env_args: list[str],
+    expected_path: str | None,
+) -> None:
+    """Clearing or overriding PATH via ``env`` must still remove ``launch.env``."""
+    output = tmp_path / "result.json"
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    script = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'secret': os.environ.get('TEST_ACCESS_SECRET'), "
+        "'path': os.environ.get('PATH'), "
+        "'env_file_exists': pathlib.Path(sys.argv[2]).exists()"
+        "}))"
+    )
+    instance = TerminalInstance(
+        name="cleared-path",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=[
+            *env_args,
+            sys.executable,
+            "-c",
+            script,
+            str(output),
+            str(env_file),
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        assert instance.last_exit_status() == 0
+        data = json.loads(output.read_text())
+        assert data["secret"] == env_args[-1].partition("=")[2]
+        assert data["path"] == expected_path
+        assert data["env_file_exists"] is False
+        assert not env_file.exists()
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_env_unset_path_preserves_tmux_lookup_and_unsets_in_launch_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``env -u PATH`` must not strip PATH from tmux's own lookup or spawn environment."""
+    custom_bin = tmp_path / "custom-bin"
+    custom_bin.mkdir()
+    fake_tmux = custom_bin / "tmux"
+    fake_tmux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_tmux.chmod(0o755)
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    instance = TerminalInstance(
+        name="unset-path",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=["-u", "PATH", "/bin/echo", "hi"],
+        inherit_env=False,
+        env={"PATH": str(custom_bin)},
+    )
+    await instance.launch(cwd=tmp_path)
+
+    assert len(captured_cmds) == 1
+    assert captured_cmds[0][0] == str(fake_tmux)
+    assert captured_envs[0].get("PATH") == str(custom_bin)
+
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "unset PATH" in env_file.read_text(encoding="utf-8").splitlines()

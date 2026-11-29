@@ -2001,12 +2001,11 @@ class TerminalInstance:
             self._clipboard_bridge.prepare_environment(env)
 
         # Peel ``env`` wrapper layers so K=V assignments never appear in tmux
-        # ``new-session`` argv (visible to local users via ``ps``).
+        # ``new-session`` argv (visible to local users via ``ps``). Unsets are
+        # routed through ``launch.env`` rather than mutating tmux's own spawn
+        # environment so ``env -u PATH`` cannot break tmux binary lookup.
         unwrapped = _unwrap_launch_env_wrappers(self.command, list(self.args), env, effective_cwd)
         effective_cwd = unwrapped.cwd
-        if not unwrapped.cleared_env:
-            for key in unwrapped.unset:
-                env.pop(key, None)
 
         # Build the command to run inside tmux. If a sandbox policy
         # is configured, wrap the command in the sandbox launcher so
@@ -2065,14 +2064,18 @@ class TerminalInstance:
             ]
         inner_str = shlex.join(inner_cmd)
         env_file: Path | None = None
-        if unwrapped.exports or unwrapped.cleared_env:
+        if unwrapped.exports or unwrapped.unset or unwrapped.cleared_env:
             env_file = _write_launch_env_file(
                 self.private_dir,
                 exports=unwrapped.exports,
                 unset=unwrapped.unset,
             )
             env_file_quoted = shlex.quote(str(env_file))
-            wrapper_script = f". {env_file_quoted} && rm -f {env_file_quoted} && exec {inner_str}"
+            # Use POSIX ``command -p`` so ``rm`` still resolves when ``launch.env``
+            # clears or overrides ``PATH`` (e.g. ``env -i`` or ``env -u PATH``).
+            wrapper_script = (
+                f". {env_file_quoted} && command -p rm -f {env_file_quoted} && exec {inner_str}"
+            )
             if self.tmux_start_on_attach:
                 wrapper_script = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; {wrapper_script}"
             pane_command: list[str] = ["/bin/sh", "-c", wrapper_script]
