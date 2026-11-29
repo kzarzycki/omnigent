@@ -683,3 +683,34 @@ describe("blocked models", () => {
     expect(withoutBlockedModels([{ id: "opus" }, { id: "haiku" }])).toEqual([{ id: "haiku" }]);
   });
 });
+
+describe("default permission modes", () => {
+  it("parses default_permission_modes and resolves model > harness > null", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        default_permission_modes: {
+          harnesses: { "antigravity-native": "skip", "claude-native": "acceptEdits" },
+          models: { "fixture-model-safe": "default", "fixture-model-opus": "bypassPermissions" },
+        },
+      }),
+    );
+    const { resolveDefaultPermissionMode, resolveServerInfo } = await import("./capabilities");
+    const resolved = await resolveServerInfo();
+    expect(resolved.default_permission_modes).toEqual({
+      harnesses: { "antigravity-native": "skip", "claude-native": "acceptEdits" },
+      models: { "fixture-model-safe": "default", "fixture-model-opus": "bypassPermissions" },
+    });
+    expect(resolveDefaultPermissionMode("antigravity-native")).toBe("skip");
+    expect(resolveDefaultPermissionMode("agy-native")).toBe("skip");
+    expect(resolveDefaultPermissionMode("antigravity-native", "fixture-model-safe")).toBe(
+      "default",
+    );
+    expect(resolveDefaultPermissionMode("claude-native", "Fixture-Model-Opus[1m]")).toBe(
+      "bypassPermissions",
+    );
+    expect(resolveDefaultPermissionMode("claude-native", "fixture-model-other")).toBe(
+      "acceptEdits",
+    );
+    expect(resolveDefaultPermissionMode("cursor-native", "fixture-model-other")).toBeNull();
+  });
+});

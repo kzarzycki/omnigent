@@ -183,6 +183,7 @@ export { harnessUnavailableReasonOnHost, harnessUnconfiguredOnHost, harnessWarni
 import {
   isFeatureEnabled,
   pickerCuration,
+  resolveDefaultPermissionMode,
   sandboxOptionLabel,
   sandboxProviderOptions,
   sandboxProfilesEnabled,
@@ -4742,6 +4743,11 @@ function NewChatLandingContent({
     ).some((option) => option.value === projectDefaultEffort)
       ? projectDefaultEffort
       : null;
+  const configuredDefaultPermissionMode = resolveDefaultPermissionMode(
+    selectedNativeHarness,
+    pickedModel || null,
+    info === "loading" ? undefined : info.default_permission_modes,
+  );
   // Seed the harness's knobs from the user's last picks when the selected
   // harness changes (including the first mount), so a returning user starts a
   // new session on the options they used last for that harness instead of the
@@ -4767,6 +4773,11 @@ function NewChatLandingContent({
     // the current list resolves to the default for the same reason.
     const resolve = (modes: readonly { value: string }[], dflt: string) =>
       stored.mode != null && modes.some((m) => m.value === stored.mode) ? stored.mode : dflt;
+    const resolveDefault = (modes: readonly { value: string }[], builtIn: string) =>
+      configuredDefaultPermissionMode != null &&
+      modes.some((m) => m.value === configuredDefaultPermissionMode)
+        ? configuredDefaultPermissionMode
+        : builtIn;
     // A remembered "route every turn" outranks a remembered concrete model: the
     // two are mutually exclusive, and sending both makes the server treat the
     // session as model-pinned and never route. Read from storage (not state) so
@@ -4818,7 +4829,10 @@ function NewChatLandingContent({
     }
     if (supportsPermissionMode) {
       setPermissionMode(
-        resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
+        resolve(
+          CLAUDE_NATIVE_PERMISSION_MODES,
+          resolveDefault(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
+        ),
       );
       // The model + effort picker remembers its own last pick (same per-harness
       // snapshot the mode knob uses), validated against the current vocab. With
@@ -4843,9 +4857,16 @@ function NewChatLandingContent({
     } else if (supportsApprovalMode) {
       setBypassSandbox(
         selectedNativeHarness === "codex-native" &&
-          stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
+          (stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE ||
+            (stored.mode == null &&
+              configuredDefaultPermissionMode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE)),
       );
-      setApprovalMode(resolve(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE));
+      setApprovalMode(
+        resolve(
+          CODEX_NATIVE_APPROVAL_MODES,
+          resolveDefault(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE),
+        ),
+      );
       // A remembered routing "on" outranks a remembered concrete model, and
       // also drops any model/effort left in the shared state (e.g. seeded for
       // Claude Code before the harness switch).
@@ -4875,9 +4896,19 @@ function NewChatLandingContent({
           : "",
       );
     } else if (supportsCursorMode) {
-      setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
+      setCursorExecMode(
+        resolve(
+          CURSOR_NATIVE_EXEC_MODES,
+          resolveDefault(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE),
+        ),
+      );
     } else if (supportsAgySkipPermissions) {
-      setAgySkipMode(resolve(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE));
+      setAgySkipMode(
+        resolve(
+          AGY_NATIVE_SKIP_MODES,
+          resolveDefault(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE),
+        ),
+      );
       const seededAgyModel =
         projectSeed(antigravityModelOptions) ??
         (stored.model != null && antigravityModelOptions.some((m) => m.id === stored.model)
@@ -4898,7 +4929,10 @@ function NewChatLandingContent({
       );
     } else if (supportsDevinPermission) {
       setDevinPermissionMode(
-        resolve(DEVIN_NATIVE_PERMISSION_MODES, DEVIN_NATIVE_DEFAULT_PERMISSION_MODE),
+        resolve(
+          DEVIN_NATIVE_PERMISSION_MODES,
+          resolveDefault(DEVIN_NATIVE_PERMISSION_MODES, DEVIN_NATIVE_DEFAULT_PERMISSION_MODE),
+        ),
       );
     }
     // Reseed on harness, host-catalog, and async project model/effort or
@@ -4907,6 +4941,7 @@ function NewChatLandingContent({
   }, [
     sandboxInferenceConfigured,
     selectedNativeHarness,
+    configuredDefaultPermissionMode,
     claudeModelOptions,
     codexModelOptions,
     piModelOptions,
@@ -6670,20 +6705,37 @@ function NewChatLandingContent({
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
           // Permission / approval / cursor mode → CLI flag pair, persisted as
-          // terminal_launch_args. Omitted for the default and non-native agents.
+          // terminal_launch_args. Omitted for the default and non-native agents,
+          // unless the server configures a non-default permission mode and the
+          // user explicitly chose the built-in default (sending explicit args so
+          // the server does not override the user's choice).
           terminal_launch_args: smartRoutingHarnessSelected
             ? undefined
             : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
+                (permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE ||
+                  (configuredDefaultPermissionMode != null &&
+                    configuredDefaultPermissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE))
               ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
+              : agentSupportsApprovalMode &&
+                  (approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE ||
+                    (configuredDefaultPermissionMode != null &&
+                      configuredDefaultPermissionMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE))
                 ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
+                : agentSupportsCursorMode &&
+                    (cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE ||
+                      (configuredDefaultPermissionMode != null &&
+                        configuredDefaultPermissionMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE))
                   ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                  : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
+                  : agentSupportsAgySkip &&
+                      (agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE ||
+                        (configuredDefaultPermissionMode != null &&
+                          configuredDefaultPermissionMode !== AGY_NATIVE_DEFAULT_SKIP_MODE))
                     ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
                     : agentSupportsDevinPermission &&
-                        devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
+                        (devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE ||
+                          (configuredDefaultPermissionMode != null &&
+                            configuredDefaultPermissionMode !==
+                              DEVIN_NATIVE_DEFAULT_PERMISSION_MODE))
                       ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
                           ?.args ?? [])
                       : undefined,
