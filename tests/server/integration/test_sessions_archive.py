@@ -971,3 +971,120 @@ async def test_archive_passes_the_servers_sandbox_config_to_the_teardown(
     conv, passed_host_store, _conversations, passed_config = call.args
     assert conv.id == session["id"] and conv.archived is True
     assert passed_host_store is host_store and passed_config is sandbox_config
+
+
+async def test_claude_cloud_archive_calls_remote_stop_before_committing(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archiving a claude-cloud session posts session_ended with its remote cloud id."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    session = await create_test_session(client, name="cloud-archive-ok")
+    session_id = session["id"]
+    app.state.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": "cloud session: https://claude.ai/code/session_01CloudCloseOk1\n\ndone",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    posts: list[tuple[str, dict[str, object]]] = []
+
+    class _OnlineRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            posts.append((url, json))
+            return httpx.Response(204)
+
+    async def get_runner(*_args: object, **_kwargs: object) -> _OnlineRunner:
+        return _OnlineRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["archived"] is True
+    assert posts == [
+        (
+            f"/v1/sessions/{session_id}/events",
+            {"type": "session_ended", "remote_session_id": "session_01CloudCloseOk1"},
+        )
+    ]
+
+
+@pytest.mark.parametrize("failure_mode", ["runner_offline", "api_error"])
+async def test_claude_cloud_archive_fails_naming_remote_session_when_stop_fails(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Archive/close must fail naming the remote session and not archive when remote stop fails."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    session = await create_test_session(client, name=f"cloud-archive-{failure_mode}")
+    session_id = session["id"]
+    remote_id = "session_01CloudFailStop9"
+    app.state.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": f"cloud session: https://claude.ai/code/{remote_id}\n\nworking",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    class _FailingRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            return httpx.Response(
+                502,
+                json={"detail": f"archiving cloud session {remote_id}: HTTP 500"},
+            )
+
+    async def get_runner(*_args: object, **_kwargs: object) -> object | None:
+        return None if failure_mode == "runner_offline" else _FailingRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"title": "closed-title", "labels": {"omnigent.closed": "true"}, "archived": True},
+    )
+    assert resp.status_code == 503, resp.text
+    assert remote_id in resp.text
+    # Session must remain unarchived and unclosed so callers (reap, sys_session_close) retry.
+    conv = app.state.conversation_store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.archived is False
+    assert conv.labels.get("omnigent.closed") is None
