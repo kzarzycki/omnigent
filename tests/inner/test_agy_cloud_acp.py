@@ -864,3 +864,123 @@ def test_end_children_signals_active_create_pgids_without_sigterm_deadlock(
         bridge._shutting_down.clear()
     assert (424242, signal.SIGTERM) in signaled
     assert (424242, signal.SIGKILL) in signaled
+
+
+@pytest.mark.parametrize(
+    "terminal_status",
+    ["CASCADE_RUN_STATUS_CANCELLED", "CASCADE_RUN_STATUS_ERROR"],
+)
+def test_followup_after_cancelled_or_error_turn_across_idle_exit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, terminal_status: str
+) -> None:
+    """Post-cancel/error follow-ups across idle exit send Turn 2 and mirror unseen steps."""
+    cid = "v1/default/jetski_remote_agents_3p_devbox/55555555-6666-7777-8888-999999999999"
+    prior_steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "turn 1"}]}},
+        {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "plannerResponse": {"response": "partial"},
+        },
+    ]
+    monkeypatch.setattr(
+        bridge,
+        "get_conversation",
+        lambda _cid: {
+            "update": {
+                "status": terminal_status,
+                "fullyIdle": True,
+                "mainTrajectoryUpdate": {"stepsUpdate": {"steps": list(prior_steps)}},
+            }
+        },
+    )
+
+    # When prior turn has unseen steps (seen < total_steps), inspect_backlog still mirrors them.
+    bridge.remember(f"seen:{cid}", "1")
+    assert bridge.inspect_backlog(cid, "turn 2") == (1, True, False)
+
+    # When all prior steps were mirrored (seen == total_steps), inspect_backlog sends Turn 2.
+    bridge.remember(f"seen:{cid}", "2")
+    assert bridge.inspect_backlog(cid, "turn 2") == (2, False, False)
+
+    out = io.StringIO()
+    sent: list[str] = []
+    monkeypatch.setattr(bridge, "send_turn", lambda _c, text, model=None: sent.append(text) or {})
+    monkeypatch.setattr(
+        bridge,
+        "stream_agent_updates",
+        lambda _cid: iter(
+            [
+                {
+                    "update": {
+                        "status": terminal_status,
+                        "fullyIdle": True,
+                        "mainTrajectoryUpdate": {
+                            "stepsUpdate": {"indices": [0, 1], "steps": list(prior_steps)}
+                        },
+                    }
+                },
+                {
+                    "update": {
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "fullyIdle": True,
+                        "mainTrajectoryUpdate": {
+                            "stepsUpdate": {
+                                "indices": [2, 3],
+                                "steps": [
+                                    {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
+                                    {
+                                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                        "status": "CORTEX_STEP_STATUS_DONE",
+                                        "plannerResponse": {"response": "AFTER_TERMINAL_OK"},
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(bridge, "touch", lambda: None)
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    bridge.SESSIONS.clear()
+    s = bridge.Session("/tmp", "acp-after-term")
+    s.cloud_id = cid
+    s.marked = True
+    bridge.SESSIONS["acp-after-term"] = s
+    stop, _, highest = bridge.run_turn("acp-after-term", "turn 2")
+    assert stop == "end_turn"
+    assert highest == 4
+    assert sent == ["turn 2"]
+    assert "AFTER_TERMINAL_OK" in out.getvalue()
+
+
+def test_split_replay_adoption_persists_acp_id_before_announce_on_early_failure(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adopted ``acp_id -> cloud_id`` persists even if ``inspect_backlog`` fails pre-announce."""
+    cid = "v1/default/jetski_remote_agents_3p_devbox/66666666-7777-8888-9999-aaaaaaaaaaaa"
+    deleted: list[str] = []
+
+    def _boom(_cid: str, _prompt: str) -> tuple[int, bool, bool]:
+        raise RuntimeError("transient backlog failure")
+
+    monkeypatch.setattr(bridge, "inspect_backlog", _boom)
+    monkeypatch.setattr(bridge, "delete_conversation", lambda c: deleted.append(c))
+    monkeypatch.setattr(bridge, "touch", lambda: None)
+
+    bridge.SESSIONS.clear()
+    bridge.SESSIONS["acp-fail"] = bridge.Session("/tmp", "acp-fail")
+    replay = (
+        f"{bridge.REPLAY_HEAD}turn 1\nassistant: {bridge.MARKER}{cid}\n\nok\n"
+        f"{bridge.REPLAY_TAIL}turn 2"
+    )
+    with pytest.raises(RuntimeError, match="transient backlog failure"):
+        bridge.run_turn("acp-fail", replay)
+
+    assert bridge.recall().get("acp-fail") == cid
+    bridge.SESSIONS.clear()
+    assert bridge.handle_session_ended({"sessionId": "acp-fail"}) == {"deleted": [cid]}
+    assert deleted == [cid]

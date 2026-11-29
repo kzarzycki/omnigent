@@ -1413,7 +1413,11 @@ def inspect_backlog(cascade_id: str, prompt: str) -> tuple[int, bool, bool]:
     )
     total_steps = (max(indices) + 1) if indices else 0
     seen = int(recall().get(f"seen:{cascade_id}") or "0")
-    running = not (bool(upd.get("fullyIdle")) and upd.get("status") == "CASCADE_RUN_STATUS_IDLE")
+    status = upd.get("status")
+    running = not (
+        status in ("CASCADE_RUN_STATUS_CANCELLED", "CASCADE_RUN_STATUS_ERROR")
+        or (bool(upd.get("fullyIdle")) and status == "CASCADE_RUN_STATUS_IDLE")
+    )
 
     last_user_idx = -1
     last_user_text = ""
