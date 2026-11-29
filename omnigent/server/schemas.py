@@ -1841,6 +1841,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     workspaces: list[str] | None = None
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
+    launch_env: dict[str, str] | None = None
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
     created_by_session_id: str | None = Field(default=None, min_length=1, max_length=128)
     cloud_environment_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -1851,6 +1852,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
+
+    @field_validator("launch_env")
+    @classmethod
+    def _check_launch_env(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        from omnigent.launch_env import validate_launch_env
+
+        return validate_launch_env(value)
 
     @field_validator("needs")
     @classmethod
@@ -2107,6 +2115,7 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     workspaces: list[str] | None = None
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
+    launch_env: dict[str, str] | None = None
     sibling_source_id: str | None = None
     parent_session_id: str | None = None
     host_type: Literal["external", "managed"] = "external"
@@ -2115,6 +2124,13 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     model_config = ConfigDict(extra="forbid")
 
     initial_input: SessionStartupInput | None = None
+
+    @field_validator("launch_env")
+    @classmethod
+    def _check_launch_env(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        from omnigent.launch_env import validate_launch_env
+
+        return validate_launch_env(value)
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2706,6 +2722,7 @@ class SessionResponse(BaseModel):
     last_task_error: dict[str, str] | None = None
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
+    launch_env_names: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
     pending_questions: list[dict[str, Any]] = Field(default_factory=list)
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
@@ -3158,6 +3175,7 @@ class SessionForkRequest(_SandboxProfileSelection):
     model_override: str | None = None
     reasoning_effort: str | None = None
     terminal_launch_args: list[str] | None = None
+    launch_env: dict[str, str] | None = None
     codex_bypass_sandbox: bool = False
     host_type: Literal["external", "managed"] = "external"
     sandbox_provider: str | None = None
@@ -3170,6 +3188,13 @@ class SessionForkRequest(_SandboxProfileSelection):
     side_chat: bool = False
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("launch_env")
+    @classmethod
+    def _check_launch_env(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        from omnigent.launch_env import validate_launch_env
+
+        return validate_launch_env(value)
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:

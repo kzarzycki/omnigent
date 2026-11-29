@@ -2987,6 +2987,9 @@ def create_runner_app(
             _session_sub_agent_names[session_id] = envelope.sub_agent_name
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
+        from omnigent.launch_env import set_session_launch_env
+
+        set_session_launch_env(session_id, snapshot.launch_env)
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
         return _SessionInitContext(envelope=envelope)
 
@@ -4451,6 +4454,9 @@ def create_runner_app(
         _session_snapshot_cache.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
+        from omnigent.launch_env import clear_session_launch_env
+
+        clear_session_launch_env(session_id)
         _session_reasoning_effort.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
@@ -10597,6 +10603,19 @@ def _build_spawn_env_from_spec(
     # ``profile:`` path (resolved downstream by ucode); the profile still
     # identifies the Databricks target.
     if env is not None:
+        from omnigent.launch_env import merge_launch_env
+
+        # Merge per-session launch_env underneath Omnigent's spawn env. Carry
+        # the wire variable for harnesses whose inner executors filter their own
+        # child CLI env via clean_agent_env or options.env; in-process SDK
+        # harnesses inherit the merged environment directly without the wire var.
+        carry_wire_env = harness not in {"copilot", "cursor", "antigravity", "openai-agents"}
+        env = merge_launch_env(
+            base_env={},
+            session_id=session_id,
+            omnigent_env=env,
+            carry_wire_env=carry_wire_env,
+        )
         prefix = f"HARNESS_{harness.upper().replace('-', '_')}"
         _logger.info(
             "%s gateway routing: gateway=%s base_url=%s profile=%s model=%s",
