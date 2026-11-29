@@ -90,11 +90,13 @@ def cipher_missing_hint() -> str:
 
     Shared by every "configured but disabled" message so they name the same keys.
     """
+    from omnigent.stores.credential_store.local_key_cipher import CREDENTIAL_KEY_FILE_ENV_VAR
     from omnigent.stores.credential_store.vault_cipher import CREDENTIAL_VAULT_KEY_ENV_VAR
 
     return (
-        f"set {CREDENTIAL_KMS_KEY_ENV_VAR} (AWS KMS) or {CREDENTIAL_VAULT_KEY_ENV_VAR} "
-        "(Vault Transit) to enable the credential store's encryption"
+        f"set {CREDENTIAL_KMS_KEY_ENV_VAR} (AWS KMS), {CREDENTIAL_VAULT_KEY_ENV_VAR} "
+        f"(Vault Transit), or {CREDENTIAL_KEY_FILE_ENV_VAR} (local key file) to enable "
+        "the credential store's encryption"
     )
 
 
@@ -102,22 +104,25 @@ def build_secret_cipher() -> SecretCipher | None:
     """Construct the credential store's cipher from deployment config, or ``None``.
 
     The backend is configurable per server. Set ``OMNIGENT_CREDENTIAL_CIPHER`` to
-    choose one explicitly (``kms`` or ``vault``); its key env var
-    (``OMNIGENT_CREDENTIAL_KMS_KEY_ID`` / ``OMNIGENT_CREDENTIAL_VAULT_KEY``) is then
-    required, and a mismatch raises rather than silently disabling the store. When
-    the selector is unset, the single configured backend is auto-detected as a
-    zero-config convenience; configuring more than one without a selector is an
-    error (no silent precedence), and configuring none disables the store
-    (``None`` — the caller decides how to surface that). Adding a backend is a new
-    registry entry, not a new branch. See ``designs/CREDENTIAL_STORE.md``.
+    choose one explicitly (``kms``, ``vault``, or ``local_key``); its key env var
+    (``OMNIGENT_CREDENTIAL_KMS_KEY_ID`` / ``OMNIGENT_CREDENTIAL_VAULT_KEY`` /
+    ``OMNIGENT_CREDENTIAL_KEY_FILE``) is then required, and a mismatch raises
+    rather than silently disabling the store. When the selector is unset, the
+    single configured backend is auto-detected as a zero-config convenience;
+    configuring more than one without a selector is an error (no silent
+    precedence), and configuring none disables the store (``None`` — the caller
+    decides how to surface that). Adding a backend is a new registry entry, not
+    a new branch. See ``designs/CREDENTIAL_STORE.md``.
     """
     # hvac / boto3 stay optional: each builder only reads env and constructs, so
     # importing and calling them here pulls no SDK and makes no network call.
+    from omnigent.stores.credential_store.local_key_cipher import build_local_key_secret_cipher
     from omnigent.stores.credential_store.vault_cipher import build_vault_secret_cipher
 
     builders: dict[str, Callable[[], SecretCipher | None]] = {
         "kms": build_kms_secret_cipher,
         "vault": build_vault_secret_cipher,
+        "local_key": build_local_key_secret_cipher,
     }
 
     selected = os.environ.get(CREDENTIAL_CIPHER_ENV_VAR, "").strip().lower()
