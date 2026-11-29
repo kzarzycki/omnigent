@@ -530,6 +530,17 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_child_subreaper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host-loop tests from marking the pytest worker as a subreaper.
+
+    ``HostProcess.run()`` calls ``prctl(PR_SET_CHILD_SUBREAPER, 1)``, which
+    persists for the xdist worker's lifetime and causes orphaned grandchildren
+    from later tests (such as tmux relays) to reparent here as unreaped zombies.
+    """
+    monkeypatch.setattr("omnigent.host.connect._install_child_subreaper", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _ignore_ambient_claude_launch_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Keep an outer Claude Code session's launch variables out of launch-env assertions.

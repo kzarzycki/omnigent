@@ -4822,6 +4822,82 @@ async def test_managed_mcp_relay_closes_when_its_turn_is_cancelled_or_its_cli_fa
         assert not allocated[0].exists()
 
 
+@_POSIX_ONLY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_type", ["linux_bwrap", "darwin_seatbelt"])
+async def test_sandboxed_cli_can_read_its_mcp_config_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend_type: str
+) -> None:
+    """The host withholds a user server's header variables and hands claude-sdk an
+    ``--mcp-config`` file under its data directory instead, which neither sandbox
+    exposes; the new CLI's launcher grants that one file read-only, not its siblings."""
+    from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.sandbox import SandboxPolicy
+    from omnigent.inner.seatbelt_sandbox import _build_profile
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (tmp_path / "no-managed" / "managed-settings.json",),
+    )
+    session_dir = tmp_path / "data" / "session-mcp" / "abc123"
+    session_dir.mkdir(parents=True)
+    override = session_dir / "claude-sdk-mcp-0123456789abcdef.json"
+    override.write_text('{"mcpServers": {}}')
+    monkeypatch.setattr(
+        "omnigent.host.mcp_secrets.write_claude_sdk_mcp_config", lambda workspace: override
+    )
+    launched: list[SandboxPolicy] = []
+    launcher_path = tmp_path / "launcher"
+
+    def record_launcher(target: str, policy: SandboxPolicy, **_kwargs: object) -> str:
+        launched.append(policy)
+        launcher_path.write_text("#!/bin/sh\n")
+        return str(launcher_path)
+
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor.create_exec_launcher", record_launcher)
+    fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.tool = _SDKTools.tool
+    fake_sdk.create_sdk_mcp_server = _SDKTools.create_sdk_mcp_server
+    executor = ClaudeSDKExecutor()
+    launched.clear()  # The constructor's own default wrap, if any.
+    executor._real_cli_path = "/usr/bin/claude"
+    executor._cli_sandbox = SandboxPolicy(
+        backend_type=backend_type,
+        active=True,
+        read_roots=None,
+        write_roots=[],
+        write_files=[],
+        allow_network=True,
+    )
+    tools = [{"name": "sys_ping", "description": "Ping.", "parameters": {"type": "object"}}]
+    messages = [{"role": "user", "content": "q0", "session_id": "override"}]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [event async for event in executor.run_turn(messages, tools, "Be terse.")]
+    assert not [event for event in events if isinstance(event, ExecutorError)]
+    client = executor._clients["override"].client
+    assert client.options.extra_args["mcp-config"] == str(override)
+    assert client.options.cli_path == str(launcher_path)
+    assert len(launched) == 1
+    policy = launched[0]
+    resolved = override.resolve()
+    assert policy.read_roots is not None
+    assert resolved in policy.read_roots
+    assert all(not resolved.is_relative_to(root) or root == resolved for root in policy.read_roots)
+    if backend_type == "linux_bwrap":
+        argv = BwrapSandboxBackend().wrap_launcher_argv(["/bin/true"], policy, tmp_path)
+        grants = [argv[i + 1] for i, arg in enumerate(argv) if arg.startswith("--ro-bind")]
+        assert str(resolved) in grants
+        assert str(session_dir.resolve()) not in grants
+        assert str(session_dir.parent.resolve()) not in grants
+    else:
+        profile = _build_profile(policy, tmp_path)
+        assert f'(allow file-read* (subpath "{resolved}"))' in profile
+        assert f'(subpath "{session_dir.parent.resolve()}")' not in profile
+    # The launcher is the client's own and goes with it.
+    assert executor._clients["override"].cli_launcher == str(launcher_path)
+
+
 _RELAY_ENV_NAMES = (
     "OMNIGENT_MCP_RELAY_PYTHON",
     "OMNIGENT_MCP_RELAY_BRIDGE_DIR",
@@ -4992,7 +5068,7 @@ def test_seatbelt_relay_answers_with_its_control_socket_dir_still_uncreated(
     try:
         policy = _client_cli_sandbox(
             base,
-            managed_config_dirs=[],
+            read_paths=[],
             bridge_dir=relay.bridge_dir,
             socket_dir=relay.socket_dir,
         )
@@ -5064,7 +5140,7 @@ def test_bwrap_cli_reaches_its_own_relay_bridge_but_not_another_sessions(tmp_pat
         )
         argv = BwrapSandboxBackend().wrap_launcher_argv(
             ["/bin/sh", "-c", probe, "probe", str(own), str(other)],
-            _client_cli_sandbox(base, managed_config_dirs=[], bridge_dir=own),
+            _client_cli_sandbox(base, read_paths=[], bridge_dir=own),
             tmp_path,
         )
         completed = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)

@@ -30,7 +30,9 @@ CODEX_EFFORTS = OPENAI_EFFORTS
 CODEX_NATIVE_EFFORTS = EFFORT_VALUES
 OPENAI_AGENTS_EFFORTS = OPENAI_EFFORTS
 GEMINI_EFFORTS = frozenset({"low", "medium", "high"})
-ANTIGRAVITY_EFFORTS = GEMINI_EFFORTS
+# antigravity-native encodes effort as a model-variant suffix (including xhigh);
+# align with EffortFamily.ANTHROPIC in harness_plugins.py.
+ANTIGRAVITY_EFFORTS = ANTHROPIC_EFFORTS
 # The GitHub Copilot SDK's ``create_session(reasoning_effort=...)`` accepts
 # exactly these levels (``copilot.session.ReasoningEffort`` literal); per-model
 # support is gated by the Copilot backend (``list_models()``).

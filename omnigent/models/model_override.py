@@ -99,10 +99,6 @@ _ANTIGRAVITY_FAMILY_HARNESSES: frozenset[str] = frozenset(
         "antigravity",
         "agy",
         "google-antigravity",
-        # The native agy TUI bridge is equally Gemini-native (it drives the
-        # same Gemini-backed ``agy`` runtime), so it shares the reject-list.
-        "antigravity-native",
-        "native-antigravity",
     }
 )
 # A ``databricks-`` gateway prefix marks an id bound to the Databricks gateway,
