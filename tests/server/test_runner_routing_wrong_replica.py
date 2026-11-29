@@ -87,7 +87,7 @@ def test_runner_absent_code_host_on_this_replica_returns_runner_unavailable():
 
 
 def test_runner_absent_code_host_absent_locally_but_online_returns_wrong_replica():
-    """When host is absent locally but online elsewhere → WRONG_REPLICA."""
+    """When host is absent locally on a sharded deployment but online elsewhere → WRONG_REPLICA."""
     host_registry = MockHostRegistry({})  # Empty: not on this replica
     host_store = MockHostStore({"host_456": True})  # Online somewhere
 
@@ -96,9 +96,26 @@ def test_runner_absent_code_host_absent_locally_but_online_returns_wrong_replica
         conversation_store=MockConversationStore(),
         host_registry=host_registry,
         host_store=host_store,
+        host_sharded=True,
     )
     code = router._runner_absent_code("host_456")
     assert code == ErrorCode.WRONG_REPLICA
+
+
+def test_runner_absent_code_single_replica_returns_runner_unavailable():
+    """On a single-replica deployment, a stale-online host row is RUNNER_UNAVAILABLE."""
+    host_registry = MockHostRegistry({})
+    host_store = MockHostStore({"host_456": True})
+
+    router = RunnerRouter(
+        registry=MockTunnelRegistry(),
+        conversation_store=MockConversationStore(),
+        host_registry=host_registry,
+        host_store=host_store,
+        host_sharded=False,
+    )
+    assert router._runner_absent_code("host_456") == ErrorCode.RUNNER_UNAVAILABLE
+    assert router.host_is_on_another_replica("host_456") is False
 
 
 def test_runner_absent_code_host_absent_everywhere_returns_runner_unavailable():
@@ -111,13 +128,14 @@ def test_runner_absent_code_host_absent_everywhere_returns_runner_unavailable():
         conversation_store=MockConversationStore(),
         host_registry=host_registry,
         host_store=host_store,
+        host_sharded=True,
     )
     code = router._runner_absent_code("host_dead")
     assert code == ErrorCode.RUNNER_UNAVAILABLE
 
 
 def test_runner_absent_code_no_store_registry_only_returns_wrong_replica():
-    """When store is absent but registry says host not here → treat as wrong_replica."""
+    """When store is absent on a sharded deployment and host not here → wrong_replica."""
     host_registry = MockHostRegistry({})  # Empty: not on this replica
     # No host_store: should fall back to registry-only check
 
@@ -126,6 +144,7 @@ def test_runner_absent_code_no_store_registry_only_returns_wrong_replica():
         conversation_store=MockConversationStore(),
         host_registry=host_registry,
         host_store=None,
+        host_sharded=True,
     )
     code = router._runner_absent_code("host_789")
     # Without store, absence locally is treated as wrong replica (could be elsewhere)
@@ -192,6 +211,7 @@ def test_colocated_child_on_another_replica_is_not_reported_offline(surface, anc
         conversation_store=MockConversationStore(*conversations),
         host_registry=MockHostRegistry({"host_root": "local_connection"}),
         host_store=MockHostStore({"host_parent": True}),
+        host_sharded=True,
     )
     if surface == "terminal_attach":
         factory = make_tunnel_ws_factory(router, registry)
@@ -299,6 +319,7 @@ def test_side_chat_routing_respects_read_budget_and_subagent_root_fallback(max_r
             conversation_store=store,
             host_registry=MockHostRegistry(),
             host_store=MockHostStore({root.host_id: True}),
+            host_sharded=True,
         )
         for child in (side_chat, source):
             reads.clear()
