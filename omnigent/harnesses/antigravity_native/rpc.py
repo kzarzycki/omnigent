@@ -68,13 +68,15 @@ import struct
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
 
 import httpx
 import psutil
+
+from omnigent.harnesses.antigravity_native.launch import AGY_CSRF_TOKEN_ENV
 
 _logger = logging.getLogger(__name__)
 
@@ -282,6 +284,12 @@ def _csrf_token_from_process(port: int, process: psutil.Process) -> str | None:
         if not args or Path(args[0]).name != "agy":
             return None
         token = _flag_value(args, "--csrf_token")
+        if not token:
+            proc_env = process.environ()
+            if isinstance(proc_env, Mapping):
+                env_token = proc_env.get(AGY_CSRF_TOKEN_ENV)
+                if isinstance(env_token, str) and env_token:
+                    token = env_token
         if token and port in _pid_rpc_ports(process.pid) and process.is_running():
             return token
     except (psutil.Error, OSError) as exc:
