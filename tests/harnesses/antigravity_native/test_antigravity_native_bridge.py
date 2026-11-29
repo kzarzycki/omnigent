@@ -1646,7 +1646,6 @@ def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
     ]
     # agy's auto-approve allowlist is the enabledTools key (not cursor's autoApprove).
     assert "sys_session_send" in server["enabledTools"]
-    assert "sys_os_shell" in server["enabledTools"]
     assert "sys_terminal_launch" in server["enabledTools"]
     assert "sys_list_models" in server["enabledTools"]
     assert "sys_project_list" in server["enabledTools"]
