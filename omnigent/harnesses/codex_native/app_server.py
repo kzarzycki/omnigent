@@ -356,6 +356,10 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_policy_registry": "Inspects policy registry; outside codex's framework pre-approval set.",
     # Destructive, permission, cross-session, and metadata mutations/reads
     "sys_session_close": "Destructive session close requires interactive approval in codex.",
+    "sys_session_stop": "Interrupts or stops another session; requires approval in codex.",
+    "sys_session_resolve_elicitation": (
+        "Resolves another session's approval prompt; requires approval in codex."
+    ),
     "sys_session_share": "Changes session access permissions; requires approval in codex.",
     "sys_session_message": "Dispatches a turn to another session; requires approval in codex.",
     "sys_session_update": "Mutates session organization metadata; requires approval in codex.",

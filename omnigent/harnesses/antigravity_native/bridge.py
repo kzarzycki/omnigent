@@ -379,6 +379,9 @@ _MCP_SERVER_NAME = "omnigent"
 AGY_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
     "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
+    "sys_session_resolve_elicitation": (
+        "Resolves another session's approval prompt; requires explicit approval."
+    ),
     "sys_session_share": "Changes session access permissions; requires explicit approval.",
 }
 

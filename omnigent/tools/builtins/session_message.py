@@ -55,6 +55,14 @@ class SysSessionMessageTool(Tool):
                                 "(default 3600). It is also dropped when you end."
                             ),
                         },
+                        "unarchive": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Unarchive the destination session before delivering the message "
+                                "if it is currently archived (default false)."
+                            ),
+                        },
                     },
                     "required": ["session_id", "message"],
                     "additionalProperties": False,

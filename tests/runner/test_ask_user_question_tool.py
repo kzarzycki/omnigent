@@ -142,6 +142,7 @@ async def test_resolving_a_descendants_card_posts_to_the_resolvers_route() -> No
     assert [(r.method, r.url.path) for r in requests] == [
         ("POST", "/v1/sessions/conv_1/questions/question_1/resolve")
     ]
+    assert requests[0].headers.get("X-Omnigent-Orchestration-Source") == "conv_1"
     assert json.loads(requests[0].content) == {"session_id": "conv_child", "action": "dismiss"}
 
 

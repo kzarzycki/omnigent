@@ -86,6 +86,7 @@ _EXPECTED_AGY_AND_CURSOR_TOOLS: frozenset[str] = frozenset(
         "sys_session_message",
         "sys_session_rename",
         "sys_session_send",
+        "sys_session_stop",
         "sys_session_subscribe",
         "sys_session_subscriptions",
         "sys_session_unsubscribe",
@@ -184,7 +185,17 @@ def test_native_harness_allowlists_match_shared_relay_registry(tmp_path: Path) -
     for destructive_or_permission_tool in (
         "memory_delete",
         "sys_scheduled_task_delete",
+        "sys_session_resolve_elicitation",
         "sys_session_share",
     ):
         assert destructive_or_permission_tool not in agy_enabled
         assert destructive_or_permission_tool not in cursor_approved
+        assert destructive_or_permission_tool not in codex_plain
+        assert destructive_or_permission_tool not in codex_routed
+
+    from omnigent.harnesses.antigravity_native.bridge import _AGY_AUTO_APPROVE_TOOLS
+
+    assert "sys_session_stop" not in _AGY_AUTO_APPROVE_TOOLS
+    assert "sys_session_resolve_elicitation" not in _AGY_AUTO_APPROVE_TOOLS
+    assert "sys_session_stop" not in codex_plain
+    assert "sys_session_stop" not in codex_routed

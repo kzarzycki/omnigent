@@ -110,6 +110,10 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_rrule,
     resolve_reminder_time,
 )
+from omnigent.tools.builtins.session_control import (
+    SysSessionResolveElicitationTool,
+    SysSessionStopTool,
+)
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY, SysSessionKeepTool
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
@@ -393,6 +397,12 @@ _SESSION_SUBSCRIPTION_TOOLS = frozenset(
         SysSessionSubscriptionsTool.name(),
     }
 )
+_SESSION_CONTROL_TOOLS = frozenset(
+    {
+        SysSessionStopTool.name(),
+        SysSessionResolveElicitationTool.name(),
+    }
+)
 
 # The title bound the rename tool advertises to the LLM — read once from the
 # tool schema so the dispatcher can never drift from the published contract.
@@ -580,6 +590,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_KEEP_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _SESSION_CONTROL_TOOLS
     | _ASYNC_INBOX_TOOLS
     | _SUBAGENT_TOOLS
     | _LIST_MODELS_TOOLS
@@ -739,6 +750,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionGetInfoTool,
             SysSessionRenameTool,
             SysSessionMessageTool,
+            SysSessionStopTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
             SysSessionUpdateTool,
@@ -1120,6 +1132,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_KEEP_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _SESSION_CONTROL_TOOLS
     | _WEB_FETCH_TOOLS
     | _WEB_SEARCH_TOOLS
     | _WEB_READ_TOOLS
@@ -7880,6 +7893,7 @@ async def _resolve_question_via_rest(
     try:
         response = await server_client.post(
             f"{_session_url(conversation_id)}/questions/{path}/resolve",
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
             json=body,
             timeout=30.0,
         )
@@ -8811,6 +8825,16 @@ async def execute_tool(
             from omnigent.runner.session_message import execute_message_tool
 
             output = await execute_message_tool(args, server_client, conversation_id)
+        elif tool_name == SysSessionStopTool.name():
+            from omnigent.runner.session_control import execute_session_stop
+
+            output = await execute_session_stop(args, server_client, conversation_id)
+        elif tool_name == SysSessionResolveElicitationTool.name():
+            from omnigent.runner.session_control import execute_session_resolve_elicitation
+
+            output = await execute_session_resolve_elicitation(
+                args, server_client, conversation_id, agent_spec=agent_spec
+            )
         elif tool_name == SysSessionLinkPrTool.name():
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 
