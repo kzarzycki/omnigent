@@ -1952,7 +1952,116 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
 
     seed_isolated_agy_home(bridge_dir)
 
-    assert json.loads(iso_settings.read_text(encoding="utf-8")) == {"model": "session-pick"}
+    isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
+    assert isolated["model"] == "session-pick"
+    assert "theme" not in isolated
+
+
+def test_seed_isolated_agy_home_merges_readonly_mcp_allow_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """seed_isolated_agy_home grants permissions.allow only for read-only Omnigent MCP tools."""
+    import stat
+
+    fake_home = tmp_path / "real-home"
+    (fake_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    assert stat.S_IMODE(iso_settings.stat().st_mode) == 0o600
+    data = json.loads(iso_settings.read_text(encoding="utf-8"))
+    allow = data["permissions"]["allow"]
+
+    expected_readonly = (
+        "list_comments",
+        "sys_agent_get",
+        "sys_agent_list",
+        "sys_list_models",
+        "sys_os_read",
+        "sys_policy_registry",
+        "sys_project_list",
+        "sys_read_answer",
+        "sys_session_get_history",
+        "sys_session_get_info",
+        "sys_session_list",
+        "sys_terminal_list",
+        "sys_terminal_read",
+    )
+    assert set(_mod._AGY_AUTO_APPROVE_TOOLS) == set(expected_readonly)
+    assert set(_mod._AGY_AUTO_APPROVE_TOOLS) <= set(_mod._AGY_ENABLED_TOOLS)
+    for tool in expected_readonly:
+        assert f"mcp(omnigent/{tool})" in allow
+
+    write_tools = set(_mod._AGY_ENABLED_TOOLS) - set(expected_readonly)
+    assert write_tools  # sanity: _AGY_ENABLED_TOOLS still contains mutating tools
+    for tool in write_tools:
+        assert f"mcp(omnigent/{tool})" not in allow
+
+
+def test_seed_isolated_agy_home_preserves_prior_permissions_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prior allow/ask/deny rules and other settings survive; re-seeding adds no duplicates."""
+    fake_home = tmp_path / "real-home"
+    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(
+        json.dumps(
+            {
+                "colorScheme": "dark",
+                "permissions": {
+                    "allow": ["command(omnigent-update)", "mcp(omnigent/sys_session_get_info)"],
+                    "ask": ["command(git push)"],
+                    "deny": ["command(rm -rf)"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    data = json.loads(iso_settings.read_text(encoding="utf-8"))
+    assert data["colorScheme"] == "dark"
+    assert data["permissions"]["ask"] == ["command(git push)"]
+    assert data["permissions"]["deny"] == ["command(rm -rf)"]
+    allow = data["permissions"]["allow"]
+    assert "command(omnigent-update)" in allow
+    assert len(allow) == len(set(allow))
+    for tool in _mod._AGY_AUTO_APPROVE_TOOLS:
+        assert f"mcp(omnigent/{tool})" in allow
+    # Real settings file is untouched.
+    assert json.loads(real_settings.read_text(encoding="utf-8"))["permissions"]["allow"] == [
+        "command(omnigent-update)",
+        "mcp(omnigent/sys_session_get_info)",
+    ]
+
+
+def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed JSON in settings.json is left untouched rather than clobbered."""
+    fake_home = tmp_path / "real-home"
+    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text("{ malformed json", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    assert iso_settings.read_text(encoding="utf-8") == "{ malformed json"
 
 
 def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
