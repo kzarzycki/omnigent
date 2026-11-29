@@ -133,7 +133,12 @@ async def _create_harness_agent(client: httpx.AsyncClient, harness: str) -> dict
 @pytest.mark.asyncio
 async def test_ui_shaped_antigravity_native_create_resolves_to_bypass_and_launches_with_flag(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.agy_binary_path",
+        lambda: "/usr/bin/agy",
+    )
     app = _make_app(tmp_path)
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
