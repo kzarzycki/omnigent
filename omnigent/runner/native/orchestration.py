@@ -7219,7 +7219,10 @@ async def _auto_create_antigravity_terminal(
         write_mcp_config,
         write_tmux_target,
     )
-    from omnigent.harnesses.antigravity_native.launch import build_agy_launch
+    from omnigent.harnesses.antigravity_native.launch import (
+        build_agy_launch,
+        resolve_antigravity_launch_model,
+    )
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
     if server_client is None:
@@ -7259,9 +7262,18 @@ async def _auto_create_antigravity_terminal(
         raise RuntimeError(f"Invalid external_session_id for Antigravity session {session_id!r}.")
     resume = bool(external_session_id)
 
-    # agy model label from the session's model_override (None lets agy default).
+    # agy encodes effort as a suffix on --model; recombine family + effort at launch.
     _model_override = snapshot.get("model_override")
     model = _model_override if isinstance(_model_override, str) and _model_override else None
+    _reasoning_effort = snapshot.get("reasoning_effort")
+    reasoning_effort = (
+        _reasoning_effort if isinstance(_reasoning_effort, str) and _reasoning_effort else None
+    )
+    launch_model = await asyncio.to_thread(
+        resolve_antigravity_launch_model,
+        model,
+        reasoning_effort,
+    )
 
     # Bridge id mirrors the CLI/harness derivation: the session's bridge-id
     # label when present (so the spawn env built by
@@ -7299,7 +7311,7 @@ async def _auto_create_antigravity_terminal(
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
-        model=model,
+        model=launch_model,
         resume=resume,
         # Web-attended: a web client drives agy's request-review prompt over the
         # tunnel, so this is NOT headless. Forward the snapshot's permission_mode

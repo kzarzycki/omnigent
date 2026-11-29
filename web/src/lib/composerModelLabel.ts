@@ -64,7 +64,9 @@ export function findModelLabelOption(
   const raw = model?.trim();
   if (!raw) return null;
   const exact =
-    options.find((option) => option.id === raw) ?? options.find((option) => option.model === raw);
+    options.find((option) => option.id === raw) ??
+    options.find((option) => option.model === raw) ??
+    options.find((option) => option.aliases?.includes(raw));
   if (exact) return exact;
   const extendedContext = raw.toLowerCase().endsWith("[1m]");
   return findNativeModelOption(

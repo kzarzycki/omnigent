@@ -445,14 +445,14 @@ def test_cursor_native_cli_exposes_omnigent_mcp_tools(
         assert "--bridge-dir" in server["args"]
         assert str(bridge_dir) in server["args"]
         assert "sys_session_list" in server["autoApprove"]
-        assert "sys_os_read" in server["autoApprove"]
+        assert "sys_session_get_info" in server["autoApprove"]
 
         cli_config_path = Path.home() / ".cursor" / "cli-config.json"
         if cli_config_path.is_file():
             cli_config = json.loads(cli_config_path.read_text(encoding="utf-8"))
             allow = cli_config.get("permissions", {}).get("allow", [])
             assert "Mcp(omnigent:sys_session_list)" in allow
-            assert "Mcp(omnigent:sys_os_read)" in allow
+            assert "Mcp(omnigent:sys_session_get_info)" in allow
 
         listed = subprocess.run(
             ["cursor-agent", "mcp", "list"],
