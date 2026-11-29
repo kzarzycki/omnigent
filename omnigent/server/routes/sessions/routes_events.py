@@ -613,8 +613,8 @@ async def _session_offline_host_id(
     launch. A host that is not connected cannot start a runner, so the failure
     is an offline host rather than a runner that failed to start. Managed
     sandboxes are excluded (the server wakes those itself and the user cannot
-    start them), as is a host whose row still reads live, which can only be
-    connected to another replica.
+    start them), as is a host whose row still reads live on a sharded
+    deployment, which can be connected to another replica.
 
     Side chats and sub-agents can inherit their host from an ancestor, so the
     routing host is authoritative rather than only ``conv.host_id``.
@@ -638,7 +638,11 @@ async def _session_offline_host_id(
     if host_store is None:
         return host_id
     host = await asyncio.to_thread(host_store.get_host, host_id)
-    if host is None or host.sandbox_provider is not None or host_is_live(host):
+    if host is None or host.sandbox_provider is not None:
+        return None
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if _deployment_is_sharded() and host_is_live(host):
         return None
     return host_id
 
