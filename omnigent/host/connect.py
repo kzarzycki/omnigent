@@ -3185,14 +3185,14 @@ class HostProcess:
         Dropping it marks the host offline until a reconnect presents one that works.
         Managed hosts are skipped because ``/v1/me`` does not accept their launch token.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+        from omnigent.host.identity import resolve_host_token
 
         ws = self._ws
         if (
             ws is None
             or ws is self._credentials_rejected_ws
             or self._credential_check_running
-            or os.environ.get(HOST_TOKEN_ENV_VAR)
+            or resolve_host_token()
         ):
             return
         self._credential_check_running = True
@@ -6231,7 +6231,7 @@ class HostProcess:
             managed-host token header or — only when a token could be
             minted — ``{"Authorization": "Bearer <token>"}``.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
+        from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER, resolve_host_token
         from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 
         # Identify as a first-party client so the server's WebSocket origin
@@ -6250,7 +6250,7 @@ class HostProcess:
             databricks_request_headers(self._server_url, host_id=self._identity.host_id)
         )
 
-        managed_token = os.environ.get(HOST_TOKEN_ENV_VAR)
+        managed_token = resolve_host_token()
         if managed_token:
             headers[MANAGED_HOST_TOKEN_HEADER] = managed_token
             # Behind an authenticating front door (Databricks Apps OAuth proxy)
@@ -6280,9 +6280,9 @@ class HostProcess:
         :returns: Current bearer token, or ``None`` when credentials are not
             available or this is a managed host authenticated by launch token.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+        from omnigent.host.identity import resolve_host_token
 
-        if os.environ.get(HOST_TOKEN_ENV_VAR):
+        if resolve_host_token():
             from omnigent.util.proxy_bearer import read_proxy_bearer
 
             return read_proxy_bearer(self._server_url)

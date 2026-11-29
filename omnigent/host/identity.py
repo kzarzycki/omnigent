@@ -30,6 +30,8 @@ CONFIG_PATH = Path.home() / ".omnigent" / "config.yaml"
 HOST_ID_ENV_VAR = identity_env.HOST_ID_ENV_VAR
 HOST_NAME_ENV_VAR = identity_env.HOST_NAME_ENV_VAR
 HOST_TOKEN_ENV_VAR = identity_env.HOST_TOKEN_ENV_VAR
+HOST_TOKEN_FILE_ENV_VAR = identity_env.HOST_TOKEN_FILE_ENV_VAR
+resolve_host_token = identity_env.resolve_host_token
 
 # WebSocket upgrade header carrying a managed host's launch token.
 # Mirrors the runner tunnel's X-Omnigent-Runner-Tunnel-Token pattern:
