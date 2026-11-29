@@ -142,6 +142,34 @@ def env_wrapper_chdir(
     return parsed[1] if parsed is not None else None
 
 
+def unwrap_env_wrapper(
+    command: str, args: list[str], environ: Mapping[str, str] | None = None
+) -> tuple[str, list[str], HarnessEnvironment, str | None] | None:
+    """
+    Unwrap one ``env`` wrapper layer into its inner command, args, env changes, and chdir.
+
+    :param command: Configured harness command, e.g. ``"env"`` or ``"/usr/bin/env"``.
+    :param args: Arguments passed to *command*, e.g.
+        ``["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
+    :param environ: Environment the wrapper starts from, used to expand
+        ``${NAME}`` in ``-S`` strings; ``None`` treats such strings as unparsed.
+    :returns: ``(inner_command, inner_args, environment, chdir)``, or ``None``
+        when *command* is not a parseable ``env`` wrapper.
+    """
+    if Path(command).name != "env":
+        return None
+    chdirs: list[str] = []
+    try:
+        normalized = _normalize_env_wrapper_args(args, chdirs, environ)
+    except ValueError:
+        return None
+    unwrapped = _unwrap_env(command, normalized, os.defpath)
+    if unwrapped is None:
+        return None
+    inner_command, inner_args, _path, environment = unwrapped
+    return inner_command, inner_args, environment, (chdirs[-1] if chdirs else None)
+
+
 def _parse_env_wrapper(
     command: str, args: list[str], environ: Mapping[str, str] | None
 ) -> tuple[HarnessEnvironment, str | None] | None:
@@ -156,15 +184,10 @@ def _parse_env_wrapper(
         parseable ``env`` wrapper or its command is another ``env``, whose
         changes are not modeled.
     """
-    chdirs: list[str] = []
-    try:
-        normalized = _normalize_env_wrapper_args(args, chdirs, environ)
-    except ValueError:
-        return None
-    unwrapped = _unwrap_env(command, normalized, os.defpath)
+    unwrapped = unwrap_env_wrapper(command, args, environ)
     if unwrapped is None or Path(unwrapped[0]).name == "env":
         return None
-    return unwrapped[3], (chdirs[-1] if chdirs else None)
+    return unwrapped[2], unwrapped[3]
 
 
 def _normalize_env_wrapper_args(
