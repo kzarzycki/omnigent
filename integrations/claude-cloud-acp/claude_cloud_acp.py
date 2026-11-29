@@ -3168,7 +3168,13 @@ def self_check() -> None:
         def __exit__(self, *_):
             return False
 
-    def fake_urlopen(req, **_):
+    def fake_urlopen(req, timeout=None, **_):
+        # Pin the call site: call_api must pass API_CALL_TIMEOUT_S to urlopen.
+        # stream_events uses STREAM_IDLE_S; only assert for the sessions-API paths.
+        if "/events/stream" not in req.full_url:
+            assert timeout == API_CALL_TIMEOUT_S, (
+                f"call_api timeout={timeout!r} != API_CALL_TIMEOUT_S={API_CALL_TIMEOUT_S!r}"
+            )
         urls.append(req.full_url)
         if isinstance(stream := streams.pop(0), Exception):
             raise stream
@@ -3312,8 +3318,12 @@ def check_archive_and_title() -> None:
     replies = [b"", b'{"title": "t"}']
 
     def fake_urlopen(
-        req: urllib.request.Request, **_: object
+        req: urllib.request.Request, timeout=None, **_: object
     ) -> contextlib.AbstractContextManager:
+        # Pin the call site: call_api must pass API_CALL_TIMEOUT_S to urlopen.
+        assert timeout == API_CALL_TIMEOUT_S, (
+            f"call_api timeout={timeout!r} != API_CALL_TIMEOUT_S={API_CALL_TIMEOUT_S!r}"
+        )
         sent.append(req)
         return contextlib.nullcontext(io.BytesIO(replies.pop(0)))
 
