@@ -67,6 +67,20 @@ def test_csrf_token_is_scoped_to_live_port_owner(authenticated_agy: dict[int, Mo
     assert rpc._csrf_token_for_port(52548) is None
 
 
+def test_csrf_token_read_from_process_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = Mock(
+        pid=201,
+        cmdline=lambda: ["/bin/agy", "--model", "gemini-2.5-pro"],
+        environ=lambda: {"ANTIGRAVITY_SERVER_CSRF_TOKEN": "from-env-token"},
+        is_running=lambda: True,
+    )
+    monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [201])
+    monkeypatch.setattr(rpc.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [52560])
+
+    assert rpc._csrf_token_for_port(52560) == "from-env-token"
+
+
 def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Path:
     directory.mkdir(mode=0o700)
     path = directory / "agy.log"
