@@ -59,8 +59,10 @@ _logger = logging.getLogger(__name__)
 # so there is no per-tool / web-routed gate. Omnigent therefore maps its
 # ``permission_mode`` onto this single flag.
 _SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
-# Omnigent permission mode that maps to agy's all-or-nothing bypass.
-_BYPASS_PERMISSION_MODE = "bypassPermissions"
+# Omnigent permission modes that map to agy's all-or-nothing bypass
+# (``"bypassPermissions"`` is the cross-harness mode; ``"skip"`` is
+# antigravity-native's mode name in ``PERMISSION_LAUNCH_ARGS``).
+_BYPASS_PERMISSION_MODES: frozenset[str] = frozenset({"bypassPermissions", "skip"})
 # Fallback binary path when ``agy`` is not on PATH.
 _AGY_FALLBACK_PATH = Path.home() / ".local" / "bin" / "agy"
 # Install instructions surfaced in the RuntimeError when agy is missing.
@@ -191,7 +193,7 @@ def should_skip_permissions(
         autonomous / server-spawned / detached launch).
     :returns: ``True`` when the bypass flag should be appended to the agy argv.
     """
-    if permission_mode == _BYPASS_PERMISSION_MODE:
+    if permission_mode in _BYPASS_PERMISSION_MODES:
         return True
     return headless
 
