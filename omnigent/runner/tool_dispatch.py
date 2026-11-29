@@ -96,6 +96,12 @@ from omnigent.tools.builtins.async_inbox import (
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 from omnigent.tools.builtins.download_file import DownloadFileTool
+from omnigent.tools.builtins.hosts import (
+    HOST_TOOLS,
+    SysHostInspectWorkspaceTool,
+    SysHostListTool,
+    SysHostReadFileTool,
+)
 from omnigent.tools.builtins.list_comments import ListCommentsTool
 from omnigent.tools.builtins.os_env import (
     OS_ENV_TOOL_TYPES,
@@ -370,6 +376,9 @@ _SESSION_QUERY_TOOLS = frozenset(
 )
 
 _SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name()})
+# Read-only host discovery, workspace inspection, and file-read tools.
+_HOST_TOOLS = frozenset(tool_class.name() for tool_class in HOST_TOOLS)
+
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -574,6 +583,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     {SysSessionMessageTool.name()}
     | _COMMENT_TOOLS
     | _SESSION_QUERY_TOOLS
+    | _HOST_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
     | _PROJECT_TOOLS
     | _UI_TOOLS
@@ -737,6 +747,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionListTool,
             SysSessionGetHistoryTool,
             SysSessionGetInfoTool,
+            *HOST_TOOLS,
             SysSessionRenameTool,
             SysSessionMessageTool,
             SysProjectListTool,
@@ -1114,6 +1125,7 @@ _ALL_LOCAL_TOOLS = (
     | _ADVISE_MODELS_TOOLS
     | _SESSION_CREATE_TOOLS
     | _SESSION_QUERY_TOOLS
+    | _HOST_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
     | _PROJECT_TOOLS
     | _UI_TOOLS
@@ -2730,19 +2742,31 @@ def _normalize_subagent_model(
     return normalized
 
 
-async def _execute_list_models_tool(*, agent_spec: AgentSpec | None) -> str:
+async def _execute_list_models_tool(
+    args: _JsonObject | None = None,
+    *,
+    agent_spec: AgentSpec | None,
+    server_client: httpx.AsyncClient | None = None,
+) -> str:
     """
-    Dispatch ``sys_list_models``: per-worker model availability.
+    Dispatch ``sys_list_models``: per-worker or host-scoped model availability.
 
-    Runs the enumeration off the event loop — provider resolution reads
-    config files and the listing fetches hit provider HTTP APIs (TTL-
-    cached in :mod:`omnigent.models.model_catalog`).
+    Zero-arg calls preserve the existing ``catalog_for_spec(agent_spec)`` behavior.
+    Passing ``host_id`` or ``harness`` queries the target host's live model catalog
+    via ``GET /v1/hosts/{host_id}/harnesses/{harness}/model-options`` (requiring
+    both together).
 
+    :param args: Parsed tool arguments (optional ``host_id`` and ``harness``).
     :param agent_spec: The calling session's agent spec; its
         ``sub_agents`` define the worker rows.
-    :returns: JSON mapping of worker name (plus ``"self"``) to its
-        ``{source, verified, models, note}`` row, or an error string.
+    :param server_client: HTTP client pointed at the Omnigent server (used for
+        host-scoped lookups).
+    :returns: JSON payload of worker rows (legacy) or host model options.
     """
+    if args and (args.get("host_id") is not None or args.get("harness") is not None):
+        from omnigent.runner.hosts import execute_host_list_models
+
+        return await execute_host_list_models(args, server_client)
     if agent_spec is None:
         return "Error: sys_list_models requires an agent spec"
     from omnigent.models.model_catalog import catalog_for_spec
@@ -8806,7 +8830,24 @@ async def execute_tool(
                 effective_harness=effective_harness,
             )
         elif tool_name in _LIST_MODELS_TOOLS:
-            output = await _execute_list_models_tool(agent_spec=agent_spec)
+            output = await _execute_list_models_tool(
+                args,
+                agent_spec=agent_spec,
+                server_client=server_client,
+            )
+        elif tool_name in _HOST_TOOLS:
+            from omnigent.runner.hosts import (
+                execute_host_inspect_workspace,
+                execute_host_list,
+                execute_host_read_file,
+            )
+
+            host_execute = {
+                SysHostListTool.name(): execute_host_list,
+                SysHostInspectWorkspaceTool.name(): execute_host_inspect_workspace,
+                SysHostReadFileTool.name(): execute_host_read_file,
+            }[tool_name]
+            output = await host_execute(args, server_client)
         elif tool_name == SysSessionMessageTool.name():
             from omnigent.runner.session_message import execute_message_tool
 

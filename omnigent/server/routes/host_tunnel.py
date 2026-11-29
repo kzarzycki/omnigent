@@ -1094,6 +1094,7 @@ async def _receive_loop(
                         "status": frame.status,
                         "worktrees": frame.worktrees,
                         "error": frame.error,
+                        "origin_url": frame.origin_url,
                     }
                 )
             continue

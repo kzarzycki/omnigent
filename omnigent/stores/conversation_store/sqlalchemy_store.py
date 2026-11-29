@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager, suppress
 from itertools import batched
@@ -46,6 +46,7 @@ from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
     LABEL_VALUE_MAX_LEN,
+    InvalidUuidError,
     SqlAgent,
     SqlComment,
     SqlConversation,
@@ -3240,6 +3241,76 @@ class SqlAlchemyConversationStore(ConversationStore):
             query = query.where(SqlConversationMetadata.id > after)
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
+
+    def list_unarchived_host_running_sessions(
+        self,
+        host_ids: Sequence[str],
+        *,
+        extra_session_ids: Collection[str] = (),
+    ) -> list[tuple[str, str, str, str | None]]:
+        """Return ``(session_id, root_session_id, host_id, db_live_status)`` for
+        non-archived sessions running on ``host_ids``."""
+        valid_host_ids: list[str] = []
+        for host_id in host_ids:
+            try:
+                normalized = normalize_uuid(host_id)
+            except InvalidUuidError:
+                continue
+            if normalized is not None:
+                valid_host_ids.append(normalized)
+        if not valid_host_ids:
+            return []
+        valid_extra_ids: list[str] = []
+        for session_id in extra_session_ids:
+            try:
+                normalized = normalize_uuid(session_id)
+            except InvalidUuidError:
+                continue
+            if normalized is not None:
+                valid_extra_ids.append(normalized)
+        running_codes = (
+            encode_session_live_status("running"),
+            encode_session_live_status("waiting"),
+        )
+        status_filter: ColumnElement[bool] = SqlConversationMetadata.live_status.in_(running_codes)
+        if valid_extra_ids:
+            status_filter = or_(status_filter, SqlConversationMetadata.id.in_(valid_extra_ids))
+        with self._session("list_running_host_sessions") as meta_sess:
+            rows = list(
+                meta_sess.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.host_id,
+                        SqlConversationMetadata.live_status,
+                    ).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.host_id.in_(valid_host_ids),
+                        status_filter,
+                    )
+                )
+            )
+        if not rows:
+            return []
+        candidate_ids = [row[0] for row in rows]
+        roots: dict[str, str] = {}
+        with self._conv_session("filter_unarchived_host_sessions") as conv_sess:
+            for batch in batched(candidate_ids, 500):
+                for conv_id, root_id in conv_sess.execute(
+                    select(SqlConversation.id, SqlConversation.root_conversation_id).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(list(batch)),
+                        SqlConversation.archived.is_(False),
+                    )
+                ):
+                    roots[conv_id] = root_id
+        results: list[tuple[str, str, str, str | None]] = []
+        for session_id, host_id, live_status in rows:
+            root_id = roots.get(session_id)
+            if root_id is None or host_id is None:
+                continue
+            decoded = decode_session_live_status(live_status) if live_status is not None else None
+            results.append((session_id, root_id, host_id, decoded))
+        return results
 
     def list_pending_inputs_page(
         self,
