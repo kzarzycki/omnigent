@@ -3794,6 +3794,45 @@ def _parse_external_conversation_item(
 
 
 @restart_on_stale_cursor
+def _find_subagent_child_by_label(
+    conversation_store: ConversationStore,
+    parent_id: str,
+    label_key: str,
+    label_value: str,
+) -> Conversation | None:
+    """
+    Look up an existing sub-agent child by a label key/value pair.
+
+    Shared pagination helper that includes archived conversations so that
+    idempotency lookups find children even when they have been archived.
+    This prevents ``create_conversation`` from raising ``NameAlreadyExistsError``
+    on a retry when the existing child row is archived (the unique index on
+    ``(parent_conversation_id, title)`` still fires for archived rows).
+
+    :param conversation_store: Store to query.
+    :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
+    :param label_key: Label key to match, e.g. ``"omnigent.claude_native.subagent_id"``.
+    :param label_value: Label value to match, e.g. ``"a5c7effac5a9a35ab"``.
+    :returns: The matching child :class:`Conversation`, or ``None``.
+    """
+    after: str | None = None
+    while True:
+        page = conversation_store.list_conversations(
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            limit=100,
+            after=after,
+            include_archived=True,
+        )
+        for child in page.data:
+            if child.labels.get(label_key) == label_value:
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
+
+
+@restart_on_stale_cursor
 def _find_claude_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -3817,26 +3856,12 @@ def _find_claude_native_subagent_child(
     :returns: The matching child :class:`Conversation`, or ``None``
         when no row has been minted for this sub-agent yet.
     """
-    # Page through all children so the lookup isn't capped by result
-    # ordering. A parent with > 100 sub-agents would otherwise miss the
-    # existing row for an older ``subagent_id`` and fall through to
-    # ``create_conversation``, which then trips the
-    # ``(parent, title)`` unique constraint instead of returning the
-    # existing child id.
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY,
+        subagent_id,
+    )
 
 
 @restart_on_stale_cursor
@@ -3857,20 +3882,12 @@ def _find_acp_subagent_child(
     :param subagent_id: The agent's own sub-agent id, e.g. ``"a0ac9364"``.
     :returns: The matching child :class:`Conversation`, or ``None``.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _ACP_SUBAGENT_ID_LABEL_KEY,
+        subagent_id,
+    )
 
 
 async def _persist_external_acp_subagent_start(
@@ -3997,6 +4014,12 @@ def _find_subagent_child_by_title(
     ``"codex-native-ui-subagent:<thread_id>"``), so an exact title match
     under the same parent identifies the same physical sub-agent.
 
+    Includes archived conversations so that recovery finds children even
+    when they have been archived. This prevents ``create_conversation`` from
+    raising ``NameAlreadyExistsError`` on a retry when the existing child
+    row is archived (the unique index on ``(parent_conversation_id, title)``
+    still fires for archived rows).
+
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param title: Exact child title, e.g. ``"Explore:a5c7effac5a9a35ab"``.
@@ -4010,6 +4033,7 @@ def _find_subagent_child_by_title(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.title == title:
@@ -4375,6 +4399,12 @@ def _find_codex_native_subagent_child(
     ``item/completed`` for the same collab item, the second POST returns
     the existing child row rather than creating a duplicate.
 
+    Includes archived conversations so that idempotency finds children even
+    when they have been archived. This prevents ``create_conversation`` from
+    raising ``NameAlreadyExistsError`` on a retry when the existing child
+    row is archived (the unique index on ``(parent_conversation_id, title)``
+    still fires for archived rows).
+
     :param conversation_store: Store to query.
     :param parent_id: Parent codex-native conversation id, e.g.
         ``"conv_parent987"``.
@@ -4383,20 +4413,12 @@ def _find_codex_native_subagent_child(
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row exists for this thread id.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+        thread_id,
+    )
 
 
 def _codex_subagent_display_tool(labels: dict[str, str]) -> str:
@@ -4669,6 +4691,7 @@ async def _create_and_publish_codex_child(
     return child.id
 
 
+@restart_on_stale_cursor
 def _find_devin_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4680,25 +4703,23 @@ def _find_devin_native_subagent_child(
     re-posts a sub-agent whenever it reconstructs the (already finished, stable)
     transcript, so a redelivery must resolve to the same child row.
 
+    Includes archived conversations so that idempotency finds children even
+    when they have been archived. This prevents ``create_conversation`` from
+    raising ``NameAlreadyExistsError`` on a retry when the existing child
+    row is archived (the unique index on ``(parent_conversation_id, title)``
+    still fires for archived rows).
+
     :param conversation_store: Store to query.
     :param parent_id: Parent devin-native conversation id, e.g. ``"conv_parent987"``.
     :param agent_id: Devin sub-agent id, e.g. ``"690d786b"``.
     :returns: Matching child :class:`Conversation`, or ``None``.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY,
+        agent_id,
+    )
 
 
 def _devin_subagent_labels_from_body(agent_id: str, body: SessionEventInput) -> dict[str, str]:
