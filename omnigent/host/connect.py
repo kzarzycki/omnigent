@@ -7262,6 +7262,18 @@ def _serve_host_until_exit(
     from omnigent.host.databricks_credential import configure_host_databricks
 
     configure_host_databricks(server_url, identity.host_id)
+
+    # Provider-agnostic harness credential sync: materialize the owner's
+    # access-token-only subscription credentials (0600) and wipe revoked files
+    # on any managed/dynamic host (IS_SANDBOX=1). Best-effort; no-op outside
+    # managed sandboxes or when credentials are not configured.
+    from omnigent.host.harness_credentials import (
+        configure_host_harnesses,
+        start_host_harness_refresh,
+    )
+
+    configure_host_harnesses(server_url, identity.host_id)
+    start_host_harness_refresh(server_url, identity.host_id)
     _generate_ucode_configs()
 
     if lifecycle_lock is None and daemon_target is not None:
