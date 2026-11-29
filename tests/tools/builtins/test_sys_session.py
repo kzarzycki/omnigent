@@ -1742,6 +1742,36 @@ def test_peek_in_process_provenance_and_pagination(session_fixture: _Fixture) ->
     assert "order must be 'asc' or 'desc'" in bad_order["error"]
 
 
+@pytest.mark.parametrize("cursor_field", ["before", "after"])
+@pytest.mark.parametrize(
+    "cursor_value",
+    [
+        "msg_does_not_exist",
+        "00000000000000000000000000000000",
+    ],
+)
+def test_peek_stale_and_malformed_cursors_return_structured_error(
+    session_fixture: _Fixture,
+    cursor_field: str,
+    cursor_value: str,
+) -> None:
+    """Stale or malformed before/after cursors return JSON error instead of raising."""
+    tool = SysSessionGetHistoryTool()
+    payload = json.loads(
+        tool.invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    cursor_field: cursor_value,
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+    assert payload.get("error")
+    assert cursor_value in payload["error"]
+
+
 # Tree-scoping resolution via the parent task is exercised by
 # ``test_peek_returns_items_chronological`` (happy path) and
 # ``test_peek_out_of_tree_conversation_is_rejected`` (rejection

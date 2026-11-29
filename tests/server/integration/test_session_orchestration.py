@@ -3944,3 +3944,200 @@ async def test_sessions_list_filters_by_host_id_and_updated_after_across_pages(
     assert all(
         isinstance(r["created_at"], int) and isinstance(r["updated_at"], int) for r in all_rows
     )
+
+
+async def test_native_session_message_preserves_sender_session_id_provenance(
+    auth_client, peers, db_uri, monkeypatch
+) -> None:
+    """Native session_message preserves sender_session_id across mirror, skip, and restore."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration as orch_mod
+    from omnigent.server.startup_inputs import PENDING_INPUT_RESPONSE_ID, restore_pending_inputs
+
+    source, _sdk_target, _captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    native_agent_id = await _upload_codex_worker(auth_client, harness="claude-native")
+    native_resp = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": native_agent_id,
+            "labels": {
+                "omnigent.ui": "terminal",
+                "omnigent.wrapper": "claude-code-native-ui",
+            },
+        },
+    )
+    assert native_resp.status_code == 201, native_resp.text
+    native_target = native_resp.json()
+    runner_id = store.get_conversation(source["id"]).runner_id
+    assert runner_id is not None
+    store.set_runner_id(native_target["id"], runner_id)
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        base_url="http://runner",
+    )
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", AsyncMock(return_value=runner_client))
+    monkeypatch.setattr(orch_mod, "_get_runner_client", AsyncMock(return_value=runner_client))
+
+    # 1. Verified peer message queued for native target, then mirrored back.
+    peer_text = "please inspect the native provenance fix"
+    sent = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": peer_text}},
+    )
+    assert sent.status_code == 202, sent.text
+    assert sent.json().get("queued") is True
+
+    # 2. Queue a second peer message (skipped) and a third one that mirrors back.
+    skipped_text = "dropped native peer note"
+    sent_skipped = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": skipped_text}},
+    )
+    assert sent_skipped.status_code == 202, sent_skipped.text
+
+    follow_up_text = "follow up native peer note"
+    sent_follow_up = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": follow_up_text}},
+    )
+    assert sent_follow_up.status_code == 202, sent_follow_up.text
+
+    # Mirror the first message back (exact text match, no sender_session_id on forwarder payload).
+    mirror_1 = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "native-turn-1",
+                "source_id": "src-native-1",
+                "item_data": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[Message from session {source['id']}]\n{peer_text}",
+                        }
+                    ],
+                },
+            },
+        },
+    )
+    assert mirror_1.status_code == 202, mirror_1.text
+
+    # Mirror the third message back so _build_skipped_native_items persists the second.
+    mirror_3 = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "native-turn-3",
+                "source_id": "src-native-3",
+                "item_data": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[Message from session {source['id']}]\n{follow_up_text}",
+                        }
+                    ],
+                },
+            },
+        },
+    )
+    assert mirror_3.status_code == 202, mirror_3.text
+
+    # 3. Direct terminal mirror attempting to forge sender_session_id is still stripped.
+    forged_mirror = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "native-turn-forged",
+                "source_id": "src-native-forged",
+                "item_data": {
+                    "role": "user",
+                    "sender_session_id": source["id"],
+                    "content": [{"type": "input_text", "text": "direct terminal spoof"}],
+                },
+            },
+        },
+    )
+    assert forged_mirror.status_code == 202, forged_mirror.text
+
+    # 4. Restart restore + undelivered native persistence keep sender_session_id.
+    restored_stable_id = uuid4().hex
+    store.append(
+        native_target["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="incomplete",
+                stable_id=restored_stable_id,
+                created_by="alice",
+                data=MessageData(
+                    role="user",
+                    sender_session_id=source["id"],
+                    content=[{"type": "input_text", "text": "restored startup peer note"}],
+                ),
+            )
+        ],
+    )
+    await restore_pending_inputs(store, native_target["id"])
+    restored_pending_id = pending_inputs.pending_id_for_stable_id(
+        native_target["id"], restored_stable_id
+    )
+    assert restored_pending_id is not None
+    await orch_mod._settle_undelivered_native_input(
+        store,
+        native_target["id"],
+        "native-turn-undelivered",
+        restored_stable_id,
+        reason_code="test_rejected",
+    )
+
+    # Verify sys_session_get_history classifies all three peer messages as origin="session"
+    # and the forged direct terminal mirror as origin="human".
+    history = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps({"conversation_id": native_target["id"], "tail_items": 20}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    by_snippet = {}
+    for item in history["items"]:
+        if item.get("type") != "message":
+            continue
+        for snippet in (
+            peer_text,
+            skipped_text,
+            follow_up_text,
+            "direct terminal spoof",
+            "restored startup peer note",
+        ):
+            if snippet in item.get("text", ""):
+                by_snippet[snippet] = item
+
+    for snippet in (peer_text, skipped_text, follow_up_text, "restored startup peer note"):
+        assert snippet in by_snippet, history["items"]
+        assert by_snippet[snippet]["origin"] == "session"
+        assert by_snippet[snippet]["sender_session_id"] == source["id"]
+
+    assert by_snippet["direct terminal spoof"]["origin"] == "human"
+    assert "sender_session_id" not in by_snippet["direct terminal spoof"]
+    await runner_client.aclose()

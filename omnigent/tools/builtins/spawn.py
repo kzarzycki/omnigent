@@ -1936,6 +1936,11 @@ class SysSessionGetHistoryTool(Tool):
         before, after, order = pagination
         default_tail = before is None and after is None and order is None
         query_order = "desc" if default_tail else (order or "asc")
+        from sqlalchemy.exc import StatementError
+
+        from omnigent.errors import StaleCursorError
+        from omnigent.util.uuid import InvalidUuidError
+
         try:
             page = resolution.conv_store.list_items(
                 resolution.child.id,
@@ -1944,8 +1949,12 @@ class SysSessionGetHistoryTool(Tool):
                 before=before,
                 order=query_order,
             )
-        except ValueError as exc:
+        except (ValueError, StaleCursorError) as exc:
             return json.dumps({"error": str(exc)})
+        except StatementError as exc:
+            if isinstance(exc.orig, InvalidUuidError):
+                return json.dumps({"error": str(exc.orig)})
+            raise
         # Default tail fetches newest-first then reverses to chronological so
         # the LLM reads top-to-bottom; explicit cursors/order keep API order.
         ordered_items = list(reversed(page.data)) if default_tail else list(page.data)

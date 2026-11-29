@@ -453,7 +453,7 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     captured.clear()
 
     listed = await _project_tool(auth_client, source, "sys_project_list")
-    assert {"name": "Release prep", "id": existing_id} in listed["projects"]
+    assert {"name": "Release prep", "id": existing_id, "config": {}} in listed["projects"]
     rows = {row["session_id"]: row for row in listed["sessions"]}
     assert rows[source["id"]]["project"] is None and rows[source["id"]]["this_session"]
     assert rows[target["id"]]["project"] == "Legacy folder"
