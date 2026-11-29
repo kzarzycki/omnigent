@@ -334,24 +334,26 @@ class TestBuildAgyLaunch:
     # Permission-mode → --dangerously-skip-permissions (phase 4 task 1)
     # ------------------------------------------------------------------
 
-    def test_bypass_mode_appends_skip_flag(self, fake_agy: str) -> None:
-        """bypassPermissions → the skip flag is present in argv."""
+    @pytest.mark.parametrize("mode", ["bypassPermissions", "skip"])
+    def test_bypass_mode_appends_skip_flag(self, fake_agy: str, mode: str) -> None:
+        """bypassPermissions and skip both append the skip flag in argv."""
         argv, _ = build_agy_launch(
             conversation_id=None,
             model=None,
             resume=False,
-            permission_mode="bypassPermissions",
+            permission_mode=mode,
             headless=False,
         )
         assert _SKIP_FLAG in argv
 
-    def test_non_bypass_interactive_omits_skip_flag(self, fake_agy: str) -> None:
+    @pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
+    def test_non_bypass_interactive_omits_skip_flag(self, fake_agy: str, mode: str) -> None:
         """Non-bypass mode + interactive (attended) → the skip flag is absent."""
         argv, _ = build_agy_launch(
             conversation_id=None,
             model=None,
             resume=False,
-            permission_mode="default",
+            permission_mode=mode,
             headless=False,
         )
         assert _SKIP_FLAG not in argv
@@ -396,9 +398,10 @@ class TestBuildAgyLaunch:
 class TestShouldSkipPermissions:
     """Tests for :func:`should_skip_permissions` (phase 4 task 1)."""
 
-    def test_bypass_mode_true(self) -> None:
-        """bypassPermissions always skips, even when interactive."""
-        assert should_skip_permissions(permission_mode="bypassPermissions", headless=False) is True
+    @pytest.mark.parametrize("mode", ["bypassPermissions", "skip"])
+    def test_bypass_mode_true(self, mode: str) -> None:
+        """bypassPermissions and skip always skip, even when interactive."""
+        assert should_skip_permissions(permission_mode=mode, headless=False) is True
 
     def test_non_bypass_interactive_false(self) -> None:
         """Non-bypass + interactive does not skip (agy prompts the attended user)."""

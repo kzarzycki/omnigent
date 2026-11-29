@@ -3956,6 +3956,43 @@ async def test_auto_create_antigravity_prepends_gemini_dir_to_generated_flags(
     assert captured_spec["args"] == [f"--gemini_dir={iso_gemini}", *generated_tail]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_mode", "expected_mode"),
+    [
+        ("bypassPermissions", "bypassPermissions"),
+        ("skip", "skip"),
+        ("default", "default"),
+        ("", None),
+        (None, None),
+    ],
+)
+async def test_auto_create_antigravity_forwards_snapshot_permission_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str | None,
+    expected_mode: str | None,
+) -> None:
+    """_auto_create_antigravity_terminal forwards snapshot permission_mode to build_agy_launch."""
+    build_calls: list[dict[str, Any]] = []
+    snapshot: dict[str, Any] = {"workspace": str(tmp_path / "workspace")}
+    if snapshot_mode is not None:
+        snapshot["permission_mode"] = snapshot_mode
+
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id="a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        snapshot=snapshot,
+        candidate_ports=[],
+        build_agy_launch_calls=build_calls,
+    )
+
+    assert len(build_calls) == 1
+    assert build_calls[0]["permission_mode"] == expected_mode
+    assert build_calls[0]["headless"] is False
+
+
 @pytest.mark.parametrize("parent_host_id", ["21506f91db53823dba9a99e9b0db742d", None])
 @pytest.mark.asyncio
 async def test_codex_subagent_always_needs_runner_terminal(

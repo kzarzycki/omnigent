@@ -1646,7 +1646,6 @@ def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
     ]
     # agy's auto-approve allowlist is the enabledTools key (not cursor's autoApprove).
     assert "sys_session_send" in server["enabledTools"]
-    assert "sys_os_shell" in server["enabledTools"]
     assert "sys_terminal_launch" in server["enabledTools"]
     assert "sys_list_models" in server["enabledTools"]
     assert "sys_project_list" in server["enabledTools"]
@@ -1981,7 +1980,6 @@ def test_seed_isolated_agy_home_merges_readonly_mcp_allow_rules(
         "sys_agent_get",
         "sys_agent_list",
         "sys_list_models",
-        "sys_os_read",
         "sys_policy_registry",
         "sys_project_list",
         "sys_read_answer",
@@ -1991,13 +1989,18 @@ def test_seed_isolated_agy_home_merges_readonly_mcp_allow_rules(
         "sys_terminal_list",
         "sys_terminal_read",
     )
+    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
+
+    enabled_tools = set(
+        native_relay_auto_approve_tools(exclude=_mod.AGY_EXCLUDED_AUTO_APPROVE_TOOLS)
+    )
     assert set(_mod._AGY_AUTO_APPROVE_TOOLS) == set(expected_readonly)
-    assert set(_mod._AGY_AUTO_APPROVE_TOOLS) <= set(_mod._AGY_ENABLED_TOOLS)
+    assert set(_mod._AGY_AUTO_APPROVE_TOOLS) <= enabled_tools
     for tool in expected_readonly:
         assert f"mcp(omnigent/{tool})" in allow
 
-    write_tools = set(_mod._AGY_ENABLED_TOOLS) - set(expected_readonly)
-    assert write_tools  # sanity: _AGY_ENABLED_TOOLS still contains mutating tools
+    write_tools = enabled_tools - set(expected_readonly)
+    assert write_tools  # sanity: enabled relay tools still contain mutating tools
     for tool in write_tools:
         assert f"mcp(omnigent/{tool})" not in allow
 
