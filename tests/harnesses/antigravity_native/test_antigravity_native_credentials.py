@@ -55,6 +55,7 @@ def test_saved_gateway_drives_launch_and_isolated_settings(tmp_path: Path, resum
     argv, env = build_agy_launch(
         conversation_id="existing" if resume else None, model=None, resume=resume
     )
+    assert env.pop("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
     assert env == {
         "GEMINI_API_KEY": "gateway-fake-key",
         "GOOGLE_GEMINI_BASE_URL": "https://gateway.example/gemini",
@@ -166,6 +167,7 @@ def test_oauth_fallback_removes_bridge_owned_gemini_provider(
     assert resolve_antigravity_credentials() is None
     ensure_agy_feedback_survey_disabled(tmp_path, launch_env={"GEMINI_API_KEY": "fake"})
     _, env = build_agy_launch(conversation_id=None, model=None, resume=False)
+    assert env.pop("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
     assert env == {}
     ensure_agy_feedback_survey_disabled(tmp_path, launch_env=env)
     settings = json.loads((tmp_path / ".gemini/antigravity-cli/settings.json").read_text())
@@ -296,7 +298,9 @@ def test_upgrade_of_existing_gemini_block_preserves_other_defaults(
         if legacy_key
         else {}
     )
-    assert build_agy_launch(conversation_id=None, model=None, resume=False)[1] == expected_env
+    _, env = build_agy_launch(conversation_id=None, model=None, resume=False)
+    assert env.pop("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
+    assert env == expected_env
     assert path.read_bytes() == before
 
     # Selecting Gemini explicitly activates the gateway without disturbing Codex.
@@ -313,7 +317,9 @@ def test_upgrade_of_existing_gemini_block_preserves_other_defaults(
     # Remove only Gemini's default to recover OAuth without changing Codex routing.
     config["providers"]["existing"]["default"] = ["openai"]
     path.write_text(yaml.safe_dump(config))
-    assert build_agy_launch(conversation_id=None, model=None, resume=False)[1] == expected_env
+    _, env = build_agy_launch(conversation_id=None, model=None, resume=False)
+    assert env.pop("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
+    assert env == expected_env
     assert default_provider_for_harness(config, "native-codex").name == "existing"
 
 
