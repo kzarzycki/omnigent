@@ -751,6 +751,9 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
     for resource reads, a message send, and a retry — and the misrouted send
     must not be recorded as a failed turn.
     """
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     stack = two_replica_stack
     conv_store = stack.conv_store
 

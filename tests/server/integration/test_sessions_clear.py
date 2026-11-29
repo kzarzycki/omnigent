@@ -496,6 +496,9 @@ async def test_claude_sdk_clear_re_addresses_a_runner_that_moved_before_release(
     elsewhere. The offline and other-replica cases shared with ``/rewind`` are
     in ``test_sessions_continuation.py``.
     """
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
