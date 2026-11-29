@@ -7289,16 +7289,24 @@ async def _auto_create_antigravity_terminal(
     # ``--gemini_dir``; seeding the real ``~/.gemini`` marker as well would write
     # the user's tree for a file this launch never reads.
 
+    raw_permission_mode = snapshot.get("permission_mode")
+    permission_mode = (
+        raw_permission_mode
+        if isinstance(raw_permission_mode, str) and raw_permission_mode
+        else None
+    )
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
         model=model,
         resume=resume,
         # Web-attended: a web client drives agy's request-review prompt over the
-        # tunnel, so this is NOT headless. Bypass comes only via the pass-through
-        # args below (see docstring). permission_mode is left unset for the same
-        # reason — the runner has no separate per-tool mode to map here.
-        permission_mode=None,
+        # tunnel, so this is NOT headless. Forward the snapshot's permission_mode
+        # so bypass modes (``"bypassPermissions"`` / ``"skip"``) append
+        # ``--dangerously-skip-permissions`` even when terminal_launch_args did
+        # not carry it; non-bypass modes still prompt via request-review.
+        permission_mode=permission_mode,
         headless=False,
         extra_args=terminal_launch_args,
         log_dir=bridge_dir,
