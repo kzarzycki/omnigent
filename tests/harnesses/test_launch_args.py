@@ -40,3 +40,25 @@ def test_flag_like_value_kept_when_not_allowed() -> None:
         ("--drop", "flag"),
         ("v", "value"),
     ]
+
+
+def test_repeated_dropped_flag_removed_when_value_may_be_flag_false() -> None:
+    """With ``value_may_be_flag=False`` a repeated dropped flag is re-checked and dropped."""
+    assert (
+        without_flags_before_separator(
+            ["--tools", "--tools", "Bash"],
+            ("--tools",),
+            value_may_be_flag=False,
+        )
+        == []
+    )
+    assert without_flags_before_separator(
+        ["--tools", "--tools", "Bash", "--", "--tools", "Read"],
+        ("--tools",),
+        value_may_be_flag=False,
+    ) == ["--", "--tools", "Read"]
+    assert without_flags_before_separator(
+        ["--tools", "--tools=foo", "Bash"],
+        ("--tools",),
+        value_may_be_flag=False,
+    ) == ["Bash"]
