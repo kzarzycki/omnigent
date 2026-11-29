@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
+from omnigent.server.machine_access import is_cloud_session_harness, spec_harness_id
 
 if TYPE_CHECKING:
     from omnigent.entities import Agent
@@ -159,7 +159,7 @@ def decide_request(
     operator = bool(request.get("operator_registered"))
     bridge = (
         operator
-        and request.get("harness") == CLOUD_SESSION_HARNESS
+        and is_cloud_session_harness(request.get("harness"))
         and not request.get("embedded_command")
     )
     if policy.allows(str(dest), request.get("agent"), operator, lambda: bridge):
@@ -213,7 +213,7 @@ def _is_cloud_bridge(agent: Agent, agent_cache: Any) -> bool:
     try:
         loaded = agent_cache.load(agent.id, agent.bundle_location, expand_env=True)
         return (
-            spec_harness_id(loaded.spec) == CLOUD_SESSION_HARNESS
+            is_cloud_session_harness(spec_harness_id(loaded.spec))
             and "acp_agent" not in loaded.spec.executor.config
         )
     except Exception:
