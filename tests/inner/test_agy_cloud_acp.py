@@ -1,4 +1,4 @@
-"""Offline unit tests for the Google Antigravity cloud ACP spike bridge."""
+"""Offline unit tests for the Google Antigravity cloud ACP bridge."""
 
 from __future__ import annotations
 
@@ -10,8 +10,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from omnigent.host_capabilities import CLOUD_KIND_CAPABILITIES
 from omnigent.inner.acp_executor import AcpExecutor
+from omnigent.runner.cloud_children import dispatch_harness, is_cloud_session
 from omnigent.server.machine_access import MachineSessionAccess
+from omnigent.spec.types import AgentSpec, ExecutorSpec
 
 _BRIDGE_PATH = Path(__file__).parents[2] / "integrations/agy-cloud-acp/agy_cloud_acp.py"
 
@@ -299,3 +302,160 @@ def test_machine_session_access_permits_agy_cloud_when_cloud_sessions_enabled() 
     assert grant.agent_permitted(operator_agent, "acp:claude-cloud") is True
     assert grant.agent_permitted(operator_agent, "acp:other") is False
     assert grant.agent_permitted(user_agent, "acp:agy-cloud") is False
+
+
+def test_self_check_passes(bridge: ModuleType) -> None:
+    """The bridge's built-in offline ``--self-check`` passes cleanly."""
+    bridge.self_check()
+
+
+def test_execute_once_refuses_corrupt_sentinel_without_reexecuting(bridge: ModuleType) -> None:
+    """A truncated or unreadable answer file never re-executes a side-effecting host MCP tool."""
+    calls: list[int] = []
+    record = bridge._answer_file("req-corrupt")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("{truncated", encoding="utf-8")
+
+    result = bridge.execute_once("req-corrupt", lambda: calls.append(1) or {"ok": True})
+    assert result["isError"] is True
+    assert "already taken effect" in result["error"]
+    assert calls == []
+
+
+def test_resolve_github_resource_preserves_type_and_sets_branch(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Connected GitHub resources keep canonical ``github/repo`` type and record branch."""
+    monkeypatch.setattr(
+        bridge,
+        "call_api",
+        lambda *_a, **_kw: {
+            "resources": [
+                {
+                    "type": "github/repo",
+                    "resourceId": "example-org/example-repo",
+                    "displayName": "example-org/example-repo",
+                    "url": "https://github.com/example-org/example-repo",
+                }
+            ]
+        },
+    )
+    res, note = bridge.resolve_github_resource("example-org/example-repo", "release")
+    assert note is None
+    assert res is not None
+    assert res["type"] == "github/repo"
+    assert res["defaultBranch"] == "release"
+
+
+def test_inspect_backlog_preamble_boundary_avoids_short_suffix_false_positive(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Short prompts like ``ok`` do not match unrelated prior turns ending with those chars."""
+    cid = "v1/default/jetski_remote_agents_3p_devbox/11111111-2222-3333-4444-555555555555"
+    bridge.remember(f"seen:{cid}", "2")
+
+    def _conv_with(user_text: str) -> dict:
+        return {
+            "update": {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "fullyIdle": True,
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "steps": [
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "userInput": {"items": [{"text": user_text}]},
+                            },
+                            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                        ]
+                    }
+                },
+            }
+        }
+
+    monkeypatch.setattr(bridge, "get_conversation", lambda _cid: _conv_with("that looks ok"))
+    _, _, same_short = bridge.inspect_backlog(cid, "ok")
+    assert same_short is False
+
+    monkeypatch.setattr(
+        bridge,
+        "get_conversation",
+        lambda _cid: _conv_with("[omnigent-tools] info\n\nrun check"),
+    )
+    _, _, same_prefixed = bridge.inspect_backlog(cid, "run check")
+    assert same_prefixed is True
+
+
+def test_mirror_until_idle_waits_past_user_input_only_idle_frame(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An intermediate IDLE frame with only the new USER_INPUT does not end the turn early."""
+    out = io.StringIO()
+    cid = "v1/default/jetski_remote_agents_3p_devbox/11111111-2222-3333-4444-555555555555"
+    frames = iter(
+        [
+            {
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2],
+                            "steps": [
+                                {
+                                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                }
+                            ],
+                        }
+                    },
+                }
+            },
+            {
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2, 3],
+                            "steps": [
+                                {
+                                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                },
+                                {
+                                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                    "plannerResponse": {"response": "FINAL_ANSWER"},
+                                },
+                            ],
+                        }
+                    },
+                }
+            },
+        ]
+    )
+    monkeypatch.setattr(bridge, "stream_agent_updates", lambda _cid: frames)
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    session = bridge.Session("/tmp", "acp-2")
+    session.cloud_id = cid
+    stop, _, highest = bridge._mirror_until_idle("acp-2", session, start_step_index=2)
+    assert stop == "end_turn"
+    assert highest == 4
+    assert "FINAL_ANSWER" in out.getvalue()
+
+
+def test_agy_cloud_capabilities_and_cloud_children_recognition() -> None:
+    """``acp:agy-cloud`` is recognized as a Linux cloud kind and cloud-session harness."""
+    assert CLOUD_KIND_CAPABILITIES["agy-cloud"] == ["os:linux"]
+    agy_spec = AgentSpec(
+        spec_version=1,
+        name="agy-cloud",
+        spawn=True,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:agy-cloud"}),
+    )
+    assert is_cloud_session(agy_spec) is True
+    assert is_cloud_session(None, "acp:agy-cloud") is True
+    assert dispatch_harness(None, agy_spec, "acp") == "acp:agy-cloud"
+    assert dispatch_harness("acp:agy-cloud", None, "acp") == "acp:agy-cloud"

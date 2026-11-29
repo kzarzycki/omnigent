@@ -138,20 +138,37 @@ class AcpClient:
 
 def main() -> None:
     nonce = secrets.token_hex(8)
-    project_title = f"[e2e-spike] agy-cloud-{nonce[:6]}"
+    project_title = f"[e2e] agy-cloud-{nonce[:6]}"
     temp_project_id: str | None = None
+    repo_root = HERE.parent.parent
+    repo_slug, branch = bridge.detect_checkout_github(str(repo_root))
+    gh_resource: dict | None = None
+    mount_path: str | None = None
+    if repo_slug:
+        gh_resource, gh_note = bridge.resolve_github_resource(repo_slug, branch)
+        if gh_note:
+            print(f"[e2e] github note: {gh_note}")
+        elif gh_resource:
+            print(
+                f"[e2e] attaching connected GitHub repo {repo_slug} (branch={branch or 'default'})"
+            )
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         mcp_script = td_path / "fake_mcp.py"
         _write_fake_mcp_server(mcp_script, nonce)
 
         # Create an isolated temporary remote project so we clean it up completely.
-        created = bridge.call_api(
-            "remote:createProject",
-            {"project": {"title": project_title, "setupScript": bridge.DEVBOX_SETUP_SCRIPT}},
-        )
-        temp_project_id = str(created["project"]["projectId"])
-        print(f"[e2e] created temp project {temp_project_id}")
+        project_body: dict = {"title": project_title, "setupScript": bridge.DEVBOX_SETUP_SCRIPT}
+        if gh_resource is not None:
+            project_body["resources"] = [gh_resource]
+        created = bridge.call_api("remote:createProject", {"project": project_body})
+        proj_obj = created["project"]
+        temp_project_id = str(proj_obj["projectId"])
+        for res in proj_obj.get("resources") or []:
+            if isinstance(res, dict) and res.get("mountPath"):
+                mount_path = str(res["mountPath"])
+                break
+        print(f"[e2e] created temp project {temp_project_id} (mountPath={mount_path})")
 
         env = {
             **os.environ,
@@ -199,7 +216,13 @@ def main() -> None:
             )
             client.request("session/set_model", {"sessionId": sid, "modelId": first_model})
 
-            # Turn 1: Prove host<->Devbox MCP tunnel over Google's fetchSandboxPort!
+            # Turn 1: Prove host<->Devbox MCP tunnel (and GitHub repo mount when attached).
+            repo_check_instruction = ""
+            if mount_path:
+                repo_check_instruction = (
+                    f" Also check `git -C {mount_path} rev-parse --is-inside-work-tree` "
+                    "and include `REPO_MOUNT_OK` in your reply if it prints `true`."
+                )
             t1_res, t1_updates = client.request(
                 "session/prompt",
                 {
@@ -210,7 +233,8 @@ def main() -> None:
                             "text": (
                                 "Use bash to run "
                                 '`omni-mcp call host_compute_token \'{"tag":"cloud"}\'`, '
-                                "and reply with ONLY the exact token string returned by that tool."
+                                "and include the exact token returned by that tool in your reply."
+                                + repo_check_instruction
                             ),
                         }
                     ],
@@ -225,6 +249,11 @@ def main() -> None:
             print(f"[e2e] Turn 1 stop={t1_res.get('stopReason')} usage={t1_res.get('usage')}")
             print(f"[e2e] Turn 1 text: {t1_text.strip()!r}")
             assert expected in t1_text, f"expected {expected!r} in {t1_text!r}"
+            if mount_path:
+                assert "REPO_MOUNT_OK" in t1_text, (
+                    f"expected REPO_MOUNT_OK for mounted repo {mount_path} in {t1_text!r}"
+                )
+                print(f"[e2e] GitHub repo mount PROVED ({mount_path})!")
             print("[e2e] Turn 1 + fetchSandboxPort MCP tunnel PROVED!")
 
             # Turn 2: Switch model mid-session over pure REST.

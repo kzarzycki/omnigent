@@ -1,8 +1,7 @@
-# Google Antigravity Remote Agents as an Omnigent ACP agent (Spike PoC)
+# Google Antigravity Remote Agents as an Omnigent ACP agent
 
-**Status: spike / proof of concept (Draft PR, not merged).** Uses undocumented
-`aicode.googleapis.com/v1alpha/remote:*` endpoints backed by Google Antigravity
-Remote Agents (`agy --remote-agent`).
+Drives Google Antigravity Remote Agents (`aicode.googleapis.com/v1alpha/remote:*`
+and `agy --remote-agent`) as an Omnigent ACP agent.
 
 `agy_cloud_acp.py` is a standard-library-only stdio ACP server, analogous to
 `integrations/claude-cloud-acp/claude_cloud_acp.py`. When Omnigent runs it as an
@@ -74,7 +73,7 @@ acp:
   python3 integrations/agy-cloud-acp/e2e.py
   ```
 
-## Known limits (Spike)
+## Known limits
 
 - **Undocumented API:** `aicode.googleapis.com/v1alpha/remote:*` is undocumented
   and may change without notice.

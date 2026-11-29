@@ -57,9 +57,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
+BRIDGE_VERSION = "0.2.0"
 API_BASE = os.environ.get("AGY_CLOUD_API_BASE", "https://aicode.googleapis.com/v1alpha")
 AGY_CLI = os.environ.get("AGY_CLOUD_CLI", "agy")
 USER_AGENT = os.environ.get("AGY_CLOUD_USER_AGENT", "antigravity-cli/1.5.20")
@@ -263,7 +264,7 @@ if command -v sudo >/dev/null 2>&1; then
   sudo install -m 0755 /tmp/omni-mcp /usr/local/bin/omni-mcp 2>/dev/null || true
 fi
 mkdir -p "$HOME/.local/bin" && cp /tmp/omni-mcp "$HOME/.local/bin/omni-mcp"
-pgrep -f "/tmp/omni-mcp-broker.py" >/dev/null 2>&1 \\
+pgrep -f "[/]tmp/omni-mcp-broker.py" >/dev/null 2>&1 \\
   || nohup python3 /tmp/omni-mcp-broker.py >/tmp/omni-mcp-broker.log 2>&1 &
 """
 
@@ -536,7 +537,7 @@ def resolve_github_resource(
         }
         if wanted in names:
             attached = dict(res)
-            attached["type"] = "github"
+            attached.setdefault("type", "github/repo")
             if branch:
                 attached["defaultBranch"] = branch
             return attached, None
@@ -644,31 +645,50 @@ def create_remote_conversation(
             env={**os.environ, "TERM": "xterm-256color"},
         )
         os.close(slave)
+        pty_tail = bytearray()
         try:
             deadline = time.monotonic() + CREATE_TIMEOUT_S
+            next_poll = 0.0
             while time.monotonic() < deadline:
-                if select.select([master], [], [], 0.4)[0]:
+                if select.select([master], [], [], 0.25)[0]:
                     with contextlib.suppress(OSError):
-                        os.read(master, 16384)
-                convs = call_api("remote:listConversations").get("conversations") or []
-                for conv in convs:
-                    tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
-                    if tid and tid not in before:
-                        return str(tid)
+                        chunk = os.read(master, 16384)
+                        if chunk:
+                            pty_tail.extend(chunk)
+                            if len(pty_tail) > 2048:
+                                del pty_tail[:-2048]
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + 1.0
+                    convs = call_api("remote:listConversations").get("conversations") or []
+                    for conv in convs:
+                        tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
+                        if tid and tid not in before:
+                            return str(tid)
                 if proc.poll() is not None:
+                    detail = re.sub(
+                        r"\x1b\[[0-9;?]*[A-Za-z]",
+                        "",
+                        pty_tail.decode("utf-8", "replace"),
+                    ).strip()[-400:]
+                    suffix = f": {detail}" if detail else ""
                     raise RuntimeError(
                         f"`agy --remote-agent` exited with code {proc.returncode} "
-                        "before creating a conversation"
+                        f"before creating a conversation{suffix}"
                     )
             raise RuntimeError(
                 f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation"
             )
         finally:
-            proc.terminate()
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
             os.close(master)
 
 
@@ -755,6 +775,7 @@ def fetch_sandbox_port(
 def stream_agent_updates(cascade_id: str) -> Iterator[dict | Exception]:
     """Stream ``AgentStateUpdate`` envelopes from ``POST remote:streamAgentStateUpdates``."""
     wait = 1.0
+    force_refresh = False
     decoder = json.JSONDecoder()
     while True:
         try:
@@ -762,8 +783,9 @@ def stream_agent_updates(cascade_id: str) -> Iterator[dict | Exception]:
                 f"{API_BASE}/remote:streamAgentStateUpdates",
                 data=json.dumps({"conversationId": cascade_id}).encode("utf-8"),
                 method="POST",
-                headers=_headers(),
+                headers=_headers(force_refresh=force_refresh),
             )
+            force_refresh = False
             with urllib.request.urlopen(req, timeout=STREAM_IDLE_S) as resp:
                 wait = 1.0
                 buf = ""
@@ -790,6 +812,8 @@ def stream_agent_updates(cascade_id: str) -> Iterator[dict | Exception]:
             ValueError,
             RuntimeError,
         ) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
+                force_refresh = True
             yield exc
         time.sleep(wait)
         wait = min(wait * 2, RECONNECT_MAX_S)
@@ -813,29 +837,33 @@ def _prune_old_answers() -> None:
                 entry.unlink(missing_ok=True)
 
 
-def execute_once(request_id: str, fn: callable) -> dict:  # type: ignore[valid-type]
+def execute_once(request_id: str, fn: Callable[[], dict]) -> dict:
     """Run *fn* at most once per *request_id*, persisting the reply on disk across restarts."""
     if not request_id:
         return fn()
     ANSWERS_DIR.mkdir(parents=True, exist_ok=True)
     record = _answer_file(request_id)
-    if record.is_file():
-        with contextlib.suppress(OSError, ValueError):
+    # Create the in-flight sentinel exclusively so concurrent or crashed bridges never double-run.
+    try:
+        fd = os.open(record, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
             saved = json.loads(record.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("done"):
-                return saved.get("result") or {}
-            return {
-                "isError": True,
-                "error": (
-                    f"host MCP call {request_id} was interrupted before completing; "
-                    "it may have already taken effect"
-                ),
-            }
-    # Write in-flight sentinel first so a crash mid-call never re-executes a side-effecting tool.
-    tmp = record.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"done": False}), encoding="utf-8")
-    tmp.replace(record)
+        except (OSError, ValueError):
+            saved = None
+        if isinstance(saved, dict) and saved.get("done"):
+            return saved.get("result") or {}
+        return {
+            "isError": True,
+            "error": (
+                f"host MCP call {request_id} was interrupted before completing; "
+                "it may have already taken effect"
+            ),
+        }
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"done": False}))
     result = fn()
+    tmp = record.with_name(f".{record.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps({"done": True, "result": result}), encoding="utf-8")
     tmp.replace(record)
     _prune_old_answers()
@@ -875,7 +903,7 @@ class McpStdioProxy:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "agy-cloud-acp", "version": "0.2"},
+                "clientInfo": {"name": "agy-cloud-acp", "version": BRIDGE_VERSION},
             },
         )
         if "error" in init_res:
@@ -912,6 +940,8 @@ class McpStdioProxy:
                 raw = self.proc.stdout.readline()
                 if not raw:
                     raise RuntimeError(f"MCP server {self.name} closed stdout")
+                if not raw.strip():
+                    continue
                 parsed = json.loads(raw.decode("utf-8"))
                 if parsed.get("id") == req_id:
                     return parsed
@@ -1028,15 +1058,25 @@ class McpTunnel:
                         if not req_id:
                             continue
                         reply = self._dispatch(item)
-                        fetch_sandbox_port(
-                            self.cascade_id,
-                            port=MCP_BROKER_PORT,
-                            method="POST",
-                            path=f"/reply/{urllib.parse.quote(req_id, safe='')}",
-                            body=json.dumps(reply).encode("utf-8"),
-                            background_poll=False,
-                            timeout=15.0,
-                        )
+                        reply_body = json.dumps(reply).encode("utf-8")
+                        reply_path = f"/reply/{urllib.parse.quote(req_id, safe='')}"
+                        for attempt in range(3):
+                            try:
+                                fetch_sandbox_port(
+                                    self.cascade_id,
+                                    port=MCP_BROKER_PORT,
+                                    method="POST",
+                                    path=reply_path,
+                                    body=reply_body,
+                                    background_poll=False,
+                                    timeout=15.0,
+                                )
+                                break
+                            except Exception as reply_exc:
+                                if attempt == 2 or self._stop.is_set():
+                                    raise
+                                log(f"mcp reply retry {attempt + 1} ({req_id}): {reply_exc}")
+                                self._stop.wait(0.5)
             except Exception as exc:  # noqa: BLE001 — broker may still be starting
                 log(f"mcp tunnel poll note ({self.cascade_id[:24]}): {exc}")
             self._stop.wait(MCP_POLL_INTERVAL_S)
@@ -1266,14 +1306,17 @@ def recall() -> dict[str, str]:
 
 def remember(key: str, value: str | None) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    data = recall()
-    if value is None:
-        data.pop(key, None)
-    else:
-        data[key] = value
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    lock_file = STATE_FILE.with_suffix(".lock")
+    with lock_file.open("w") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        data = recall()
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+        tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(STATE_FILE)
 
 
 def first_prompt_key(cwd: str, prompt: str) -> str:
@@ -1323,7 +1366,15 @@ def inspect_backlog(cascade_id: str, prompt: str) -> tuple[int, bool, bool]:
 
     wanted = prompt.strip()
     same = bool(
-        last_user_text and wanted and (last_user_text == wanted or last_user_text.endswith(wanted))
+        last_user_text
+        and wanted
+        and (
+            last_user_text == wanted
+            or (
+                last_user_text.startswith("[omnigent-tools]")
+                and last_user_text.endswith("\n\n" + wanted)
+            )
+        )
     )
     has_unseen = running or len(steps) > seen or (same and last_user_idx >= seen)
     start_idx = min(seen, last_user_idx) if same and last_user_idx >= 0 else seen
@@ -1447,8 +1498,13 @@ def _mirror_until_idle(
 
         status = upd.get("status")
         fully_idle = bool(upd.get("fullyIdle"))
-        has_new_steps = any(i >= start_step_index for i in projector.steps)
-        if fully_idle and status == "CASCADE_RUN_STATUS_IDLE" and (has_new_steps or saw_progress):
+        has_agent_step = any(
+            i >= start_step_index
+            and str(step.get("type") or "")
+            not in ("", "CORTEX_STEP_TYPE_USER_INPUT", "CORTEX_STEP_TYPE_CHECKPOINT")
+            for i, step in projector.steps.items()
+        )
+        if fully_idle and status == "CASCADE_RUN_STATUS_IDLE" and (has_agent_step or saw_progress):
             return "end_turn", projector.turn_usage(), projector.highest_step_index()
         if status in ("CASCADE_RUN_STATUS_ERROR", "CASCADE_RUN_STATUS_CANCELLED"):
             stop = "cancelled" if status == "CASCADE_RUN_STATUS_CANCELLED" else "end_turn"
@@ -1628,9 +1684,12 @@ def watch_lifetime(parent_pid: int) -> None:
 def handle_prompt(msg: dict) -> None:
     params = msg.get("params") or {}
     acp_id = str(params["sessionId"])
-    highest = 0
     try:
         stop, usage, highest = run_turn(acp_id, prompt_text(params.get("prompt") or []))
+        session = SESSIONS.get(acp_id)
+        if session and session.cloud_id and highest > 0:
+            with contextlib.suppress(OSError):
+                remember(f"seen:{session.cloud_id}", str(highest))
         result: dict = {"stopReason": stop}
         if usage is not None:
             result["usage"] = usage
@@ -1638,13 +1697,8 @@ def handle_prompt(msg: dict) -> None:
     except Exception as exc:  # noqa: BLE001
         log(f"turn failed: {exc}")
         send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": str(exc)}})
-        return
     finally:
         prompt_done()
-    session = SESSIONS.get(acp_id)
-    if session and session.cloud_id and highest > 0:
-        with contextlib.suppress(OSError):
-            remember(f"seen:{session.cloud_id}", str(highest))
 
 
 def handle_session_ended(params: dict) -> dict:
@@ -1704,7 +1758,7 @@ def serve() -> None:
                     "id": msg_id,
                     "result": {
                         "protocolVersion": PROTOCOL_VERSION,
-                        "agentInfo": {"name": "agy-cloud-acp", "version": "0.2.0"},
+                        "agentInfo": {"name": "agy-cloud-acp", "version": BRIDGE_VERSION},
                         "agentCapabilities": {
                             "omnigentIdleExit": {"status": IDLE_EXIT_STATUS},
                             "omnigentSessionEnded": {"method": SESSION_ENDED_METHOD},

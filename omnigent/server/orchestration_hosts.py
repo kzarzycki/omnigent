@@ -3,8 +3,9 @@
 An operator marks hosts with ``OMNIGENT_ORCHESTRATION_HOSTS`` (comma-separated
 host ids or names) and lists the agents that may still run there with
 ``OMNIGENT_ORCHESTRATION_ALLOWED_AGENTS`` (comma-separated names of operator
-registered agents). A session on the ``acp:claude-cloud`` harness is always
-allowed, since its work runs in the cloud and the host only carries the bridge.
+registered agents). A session on a cloud-session ACP harness
+(``acp:claude-cloud``, ``acp:agy-cloud``) is always allowed, since its work runs
+in the cloud and the host only carries the bridge.
 Unset ``OMNIGENT_ORCHESTRATION_HOSTS`` changes nothing.
 """
 
