@@ -19,9 +19,12 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from omnigent._platform import stable_user_id
@@ -32,6 +35,8 @@ BRIDGE_DIR_ENV_VAR = "HARNESS_GOOSE_NATIVE_BRIDGE_DIR"
 
 _BRIDGE_ROOT = Path(tempfile.gettempdir()) / f"omnigent-{stable_user_id()}" / "goose-native"
 _TMUX_FILE = "tmux.json"
+HINDSIGHT_EXTENSION_WRAPPER_FILE = "hindsight-extension.sh"
+_POSIX_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2
@@ -64,6 +69,48 @@ def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(path, 0o700)
+
+
+def build_goose_extension_command(
+    bridge_dir: Path,
+    *,
+    command: str,
+    args: Sequence[str],
+    env: Mapping[str, str],
+) -> str:
+    """Build a ``--with-extension`` command string without exposing env values on argv.
+
+    When *env* is empty, returns ``shlex.join([command, *args])`` directly.
+    When *env* is non-empty, writes a ``0600`` POSIX shell wrapper inside
+    *bridge_dir* that exports each variable and ``exec``s *command* with *args*,
+    then returns ``/bin/sh <wrapper>`` so secret env values never appear in
+    ``goose`` or ``tmux`` argv.
+    """
+    if not env:
+        return shlex.join([command, *args])
+    for key in env:
+        if not _POSIX_ENV_NAME_RE.match(key):
+            raise ValueError(f"Unsupported environment variable name for goose extension: {key!r}")
+    _ensure_dir(bridge_dir)
+    wrapper_path = bridge_dir / HINDSIGHT_EXTENSION_WRAPPER_FILE
+    lines = ["#!/bin/sh"]
+    for key, value in sorted(env.items()):
+        lines.append(f"export {key}={shlex.quote(value)}")
+    lines.append(f"exec {shlex.join([command, *args])}")
+    content = "\n".join(lines) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(wrapper_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            wrapper_path.unlink(missing_ok=True)
+        raise
+    return shlex.join(["/bin/sh", str(wrapper_path)])
 
 
 def build_goose_native_spawn_env(
