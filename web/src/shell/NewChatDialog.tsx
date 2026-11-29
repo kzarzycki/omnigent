@@ -4319,16 +4319,20 @@ function NewChatLandingContent({
       return;
     }
     const picked = model === MODEL_SELECT_DEFAULT ? "" : model;
+    const perModelEffortHarness =
+      selectedNativeHarness === "codex-native" ||
+      selectedNativeHarness === "devin-native" ||
+      selectedNativeHarness === "antigravity-native";
     // Gateway catalogs carry no default row, so Default keeps no effort.
     const effortModel = sandboxDefaultModelsEnabled
       ? picked
-      : picked || codexModelOptions.find((option) => option.isDefault)?.id;
+      : picked || pickerModelOptions.find((option) => option.isDefault)?.id;
     const effort =
-      (sandboxDefaultModelsEnabled || selectedNativeHarness === "codex-native") &&
+      (sandboxDefaultModelsEnabled || perModelEffortHarness) &&
       !(
         sandboxDefaultModelsEnabled
           ? sandboxEffortLevels(pickerModelOptions, effortModel)
-          : codexEffortLevelsForModel(codexModelOptions, effortModel)
+          : codexEffortLevelsForModel(pickerModelOptions, effortModel)
       ).includes(pickedEffort)
         ? ""
         : pickedEffort;

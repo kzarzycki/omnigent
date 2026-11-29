@@ -481,6 +481,30 @@ const DEVIN_MODEL_OPTIONS_RESULT = {
     },
   ],
 };
+const ANTIGRAVITY_MODEL_OPTIONS_RESULT = {
+  ...SUCCESS_QUERY_STATE,
+  data: [
+    {
+      id: "gemini-4-neon",
+      model: "gemini-4-neon",
+      displayName: "Gemini 4 Neon",
+      isDefault: true,
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low" },
+        { reasoningEffort: "medium" },
+        { reasoningEffort: "high" },
+      ],
+      defaultReasoningEffort: "high",
+      aliases: ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low"],
+    },
+    {
+      id: "gemini-pro-orchestrator",
+      model: "gemini-pro-orchestrator",
+      displayName: "Orchestrator (Carbon)",
+      isDefault: false,
+    },
+  ],
+};
 const CODEX_MODEL_OPTIONS_RESULT = {
   ...SUCCESS_QUERY_STATE,
   data: [
@@ -1400,7 +1424,9 @@ function setupLandingMocks() {
       ? CODEX_MODEL_OPTIONS_RESULT
       : harness === "devin-native"
         ? DEVIN_MODEL_OPTIONS_RESULT
-        : CLAUDE_MODEL_OPTIONS_RESULT,
+        : harness === "antigravity-native"
+          ? ANTIGRAVITY_MODEL_OPTIONS_RESULT
+          : CLAUDE_MODEL_OPTIONS_RESULT,
   );
   mockAgents(DEFAULT_LANDING_AGENTS);
 }
@@ -5084,7 +5110,7 @@ describe("NewChatLandingScreen", () => {
         fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
       }
 
-      if (["claude", "codex", "pi", "devin"].includes(native.key)) {
+      if (["claude", "codex", "pi", "devin", "antigravity"].includes(native.key)) {
         fireEvent.click(screen.getByTestId(`new-chat-landing-agent-config-${agentId}`));
         expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
         expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
@@ -5507,10 +5533,15 @@ describe("NewChatLandingScreen", () => {
     }
     expect(screen.queryByTestId("new-chat-landing-agent-effort-xhigh")).toBeNull();
 
-    // Selecting a standalone model without effort suffixes hides the effort list.
+    // Pick an explicit effort on Gemini 4 Neon, then switch to a standalone model:
+    // the effort list hides AND the stale effort is cleared from the trigger summary.
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-high"));
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent(/High/);
+
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-gemini-pro-orchestrator"));
     expect(screen.queryByTestId("new-chat-landing-agent-effort-low")).toBeNull();
     expect(screen.queryByTestId("new-chat-landing-agent-effort-high")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(/High/);
   });
 
   it("shows Fusion's Lead/Sidekick selectors and sends the composed variant id", async () => {
