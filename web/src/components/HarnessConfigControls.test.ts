@@ -33,6 +33,47 @@ describe("nativeEffortOptions", () => {
     expect(nativeEffortOptions("codex-native", [], null)).toEqual([]);
   });
 
+  it("reads Antigravity levels from the pinned family, hides effort for standalone models", () => {
+    const agyCatalog = [
+      {
+        id: "gemini-4-neon",
+        displayName: "Gemini 4 Neon",
+        isDefault: true,
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+          { reasoningEffort: "xhigh" },
+        ],
+        aliases: [
+          "gemini-4-neon-high",
+          "gemini-4-neon-xhigh",
+          "gemini-4-neon-medium",
+          "gemini-4-neon-low",
+        ],
+      },
+      {
+        id: "gemini-pro-orchestrator",
+        displayName: "Orchestrator (Carbon)",
+      },
+    ];
+    expect(nativeEffortOptions("antigravity-native", agyCatalog, "")).toEqual([
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "xhigh", label: "xHigh" },
+    ]);
+    expect(nativeEffortOptions("antigravity-native", agyCatalog, "gemini-4-neon-medium")).toEqual([
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "xhigh", label: "xHigh" },
+    ]);
+    expect(
+      nativeEffortOptions("antigravity-native", agyCatalog, "gemini-pro-orchestrator"),
+    ).toEqual([]);
+  });
+
   it("returns null for harnesses without a create-time effort", () => {
     expect(nativeEffortOptions("cursor-native", codexCatalog, null)).toBeNull();
     expect(nativeEffortOptions(null, [], null)).toBeNull();
