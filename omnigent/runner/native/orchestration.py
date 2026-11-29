@@ -7283,12 +7283,17 @@ async def _auto_create_antigravity_terminal(
     # label when present (so the spawn env built by
     # ``build_antigravity_native_spawn_env`` and the reader share one dir),
     # else the session id.
+    from omnigent.native.fork_preamble import clear_fork_preamble, write_fork_preamble
+    from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+
     labels = snapshot.get("labels")
     bridge_id = session_id
+    fork_carry_history = False
     if isinstance(labels, dict):
         _bid = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
         if isinstance(_bid, str) and _bid:
             bridge_id = _bid
+        fork_carry_history = labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
 
     # Cancel any surviving reader BEFORE clearing its conversation state, else it
     # keeps mirroring with stale state alongside the one spawned below (mirrors the
@@ -7298,6 +7303,29 @@ async def _auto_create_antigravity_terminal(
     # Clear stale turn/conversation state so the reader binds this run's real agy
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)
+    # Clear any stale fork preamble before deciding whether to stage one below.
+    clear_fork_preamble(bridge_dir)
+
+    # A fork bound to antigravity-native carries prior history as a text preamble
+    # on its first injected message: agy's protobuf store is opaque and isolated
+    # per session, so there is no local transcript to seed for ``--conversation``.
+    if fork_carry_history and not resume:
+        try:
+            from omnigent.harnesses.claude_native.main import (
+                _fetch_all_session_items_for_claude_resume,
+            )
+
+            fork_items = await _fetch_all_session_items_for_claude_resume(
+                server_client, session_id
+            )
+            write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(fork_items))
+        except Exception:  # context carry-over is best-effort
+            _logger.warning(
+                "antigravity-native: could not build fork history preamble (session=%s).",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
 
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
