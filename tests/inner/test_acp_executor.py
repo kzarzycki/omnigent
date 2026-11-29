@@ -3537,9 +3537,11 @@ async def test_effort_rejection_surfaces_agent_message_before_prompt() -> None:
     assert ex._active_effort is None
 
 
+@pytest.mark.posix_only
 def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     """Each hop of the session-ended chain waits longer than the hop it wraps."""
     import importlib.util
+    from unittest import mock
 
     from omnigent.runner.app import _SESSION_ENDED_FORWARD_TIMEOUT_S
     from omnigent.server.session_ended import _SESSION_ENDED_TIMEOUT_S
@@ -3548,7 +3550,10 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     spec = importlib.util.spec_from_file_location("claude_cloud_acp_under_test", bridge_path)
     assert spec is not None and spec.loader is not None
     bridge = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge)
+    # Loading the bridge runs top-level code that calls os.environ.setdefault("USER", ...).
+    # Keep the environment clean for the rest of the test process.
+    with mock.patch.dict(os.environ):
+        spec.loader.exec_module(bridge)
 
     executor_wait = (
         acp_executor_module._SESSION_ENDED_TIMEOUT_SECONDS
@@ -3558,6 +3563,7 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     assert executor_wait < _SESSION_ENDED_FORWARD_TIMEOUT_S < _SESSION_ENDED_TIMEOUT_S
 
 
+@pytest.mark.posix_only
 @pytest.mark.asyncio
 async def test_unsupported_effort_refused_at_start_by_claude_cloud_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
