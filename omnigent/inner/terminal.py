@@ -908,6 +908,118 @@ def _apply_utf8_locale_default(env: dict[str, str]) -> None:
     env["LC_ALL"] = "C.UTF-8"
 
 
+_POSIX_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_ENV_WRAPPER_DEPTH = 8
+_LAUNCH_ENV_FILENAME = "launch.env"
+
+
+@dataclass(frozen=True)
+class _UnwrappedLaunchCommand:
+    """Result of peeling ``env`` wrapper layers off a terminal launch command."""
+
+    command: str
+    args: list[str]
+    exports: dict[str, str]
+    unset: set[str]
+    cleared_env: bool
+    cwd: str
+    effective_path: str | None
+
+
+def _unwrap_launch_env_wrappers(
+    command: str,
+    args: list[str],
+    base_env: Mapping[str, str],
+    effective_cwd: str,
+) -> _UnwrappedLaunchCommand:
+    """Peel ``env`` wrapper layers so assignments never reach tmux argv.
+
+    Any ``env [-i] [-u NAME] [-C DIR] [-S ...] [KEY=VALUE ...] cmd args`` prefix
+    is resolved into environment exports/unsets (passed via a ``0600`` file the
+    inner shell sources and deletes) and a cwd update. Unmodeled ``env`` forms
+    or non-POSIX variable names stop unwrapping and leave the remaining command
+    intact so caller behavior does not silently change.
+    """
+    from omnigent.host.harness_startup import unwrap_env_wrapper
+
+    launch_command = command
+    launch_args = list(args)
+    simulated_env = dict(base_env)
+    exports: dict[str, str] = {}
+    unset: set[str] = set()
+    cleared_env = False
+    cwd = effective_cwd
+
+    for _ in range(_MAX_ENV_WRAPPER_DEPTH):
+        parsed = unwrap_env_wrapper(launch_command, launch_args, simulated_env)
+        if parsed is None:
+            break
+        inner_command, inner_args, wrapper_env, wrapper_chdir = parsed
+        if not all(_POSIX_ENV_NAME_RE.match(k) for k in wrapper_env.variables) or not all(
+            _POSIX_ENV_NAME_RE.match(k) for k in wrapper_env.unset
+        ):
+            break
+        if not wrapper_env.inherit:
+            cleared_env = True
+            unset.update(k for k in base_env if _POSIX_ENV_NAME_RE.match(k))
+            exports.clear()
+            simulated_env = {}
+        for key in wrapper_env.unset:
+            simulated_env.pop(key, None)
+            exports.pop(key, None)
+            unset.add(key)
+        for key, value in wrapper_env.variables.items():
+            simulated_env[key] = value
+            unset.discard(key)
+            exports[key] = value
+        if wrapper_chdir is not None:
+            cwd = str((Path(cwd) / wrapper_chdir).resolve())
+        launch_command = inner_command
+        launch_args = inner_args
+
+    return _UnwrappedLaunchCommand(
+        command=launch_command,
+        args=launch_args,
+        exports=exports,
+        unset=unset,
+        cleared_env=cleared_env,
+        cwd=cwd,
+        effective_path=simulated_env.get("PATH"),
+    )
+
+
+def _write_launch_env_file(
+    private_dir: Path,
+    *,
+    exports: Mapping[str, str],
+    unset: Iterable[str],
+) -> Path:
+    """Write a ``0600`` POSIX shell env file the inner pane sources and removes."""
+    private_dir.mkdir(parents=True, exist_ok=True)
+    env_file = private_dir / _LAUNCH_ENV_FILENAME
+    lines: list[str] = []
+    for key in sorted(set(unset)):
+        if _POSIX_ENV_NAME_RE.match(key):
+            lines.append(f"unset {key}")
+    for key, value in sorted(exports.items()):
+        if _POSIX_ENV_NAME_RE.match(key):
+            lines.append(f"export {key}={shlex.quote(value)}")
+    content = ("\n".join(lines) + "\n") if lines else ""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(env_file, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            env_file.unlink(missing_ok=True)
+        raise
+    return env_file
+
+
 def _tmux_available() -> bool:
     """Check if tmux is installed."""
     return shutil.which("tmux") is not None
@@ -1888,6 +2000,13 @@ class TerminalInstance:
         if self._clipboard_bridge is not None:
             self._clipboard_bridge.prepare_environment(env)
 
+        # Peel ``env`` wrapper layers so K=V assignments never appear in tmux
+        # ``new-session`` argv (visible to local users via ``ps``). Unsets are
+        # routed through ``launch.env`` rather than mutating tmux's own spawn
+        # environment so ``env -u PATH`` cannot break tmux binary lookup.
+        unwrapped = _unwrap_launch_env_wrappers(self.command, list(self.args), env, effective_cwd)
+        effective_cwd = unwrapped.cwd
+
         # Build the command to run inside tmux. If a sandbox policy
         # is configured, wrap the command in the sandbox launcher so
         # the process tree runs under bwrap / seatbelt —
@@ -1914,7 +2033,11 @@ class TerminalInstance:
                 sandbox_for_launcher = self._bootstrap_git_ssh(sandbox_for_launcher, env)
             if sandbox_for_launcher.tcp_egress:
                 sandbox_for_launcher = self._bootstrap_tcp_egress(sandbox_for_launcher, env)
-            cli_path = shutil.which(self.command) or self.command
+            cli_path = (
+                shutil.which(unwrapped.command, path=unwrapped.effective_path)
+                or shutil.which(unwrapped.command)
+                or unwrapped.command
+            )
             if sandbox_for_launcher.copy_on_write_namespace:
                 host_cwd = "/"
                 launcher_path = create_exec_launcher(
@@ -1922,9 +2045,9 @@ class TerminalInstance:
                 )
             else:
                 launcher_path = create_exec_launcher(cli_path, sandbox_for_launcher)
-            inner_cmd = [launcher_path, *self.args]
+            inner_cmd = [launcher_path, *unwrapped.args]
         else:
-            inner_cmd = [self.command, *self.args]
+            inner_cmd = [unwrapped.command, *unwrapped.args]
         if self.program_status_app is not None:
             status_path = self.private_dir / program_status.STATE_FILE_NAME
             status_path.unlink(missing_ok=True)
@@ -1940,8 +2063,26 @@ class TerminalInstance:
                 *inner_cmd,
             ]
         inner_str = shlex.join(inner_cmd)
-        if self.tmux_start_on_attach:
-            inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
+        env_file: Path | None = None
+        if unwrapped.exports or unwrapped.unset or unwrapped.cleared_env:
+            env_file = _write_launch_env_file(
+                self.private_dir,
+                exports=unwrapped.exports,
+                unset=unwrapped.unset,
+            )
+            env_file_quoted = shlex.quote(str(env_file))
+            # Use POSIX ``command -p`` so ``rm`` still resolves when ``launch.env``
+            # clears or overrides ``PATH`` (e.g. ``env -i`` or ``env -u PATH``).
+            wrapper_script = (
+                f". {env_file_quoted} && command -p rm -f {env_file_quoted} && exec {inner_str}"
+            )
+            if self.tmux_start_on_attach:
+                wrapper_script = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; {wrapper_script}"
+            pane_command: list[str] = ["/bin/sh", "-c", wrapper_script]
+        else:
+            if self.tmux_start_on_attach:
+                inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
+            pane_command = [inner_str]
 
         option_commands = [
             *_tmux_managed_option_commands(
@@ -1994,7 +2135,7 @@ class TerminalInstance:
                         "24",
                         "-c",
                         host_cwd,
-                        inner_str,
+                        *pane_command,
                     ],
                     *pane_died_hook,
                 ]
@@ -2016,6 +2157,9 @@ class TerminalInstance:
                     f"tmux launch failed (rc={proc.returncode}): {stderr.decode().strip()}"
                 )
         except BaseException:
+            if env_file is not None:
+                with contextlib.suppress(OSError):
+                    env_file.unlink(missing_ok=True)
             if self._clipboard_bridge is not None:
                 await asyncio.to_thread(self._clipboard_bridge.close)
             raise
