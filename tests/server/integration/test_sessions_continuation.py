@@ -440,6 +440,9 @@ async def test_tells_an_offline_runner_from_one_on_another_replica(
     A runner absent here whose host is live elsewhere is on another replica, so
     the command re-addresses there before anything is created or sent.
     """
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store, runner_id="runner_gone")
@@ -554,6 +557,9 @@ async def test_survives_the_runner_leaving_before_it_is_bound(
 
         monkeypatch.setattr(SqlAlchemyConversationStore, "fork_conversation", fork_then_leave)
     if left == "to_another_replica":
+        from omnigent.server.routes import _host_launch
+
+        monkeypatch.setattr(_host_launch, "_host_sharded", True)
         host_store = HostStore(db_uri)
         host_store.upsert_on_connect(host_id=_HOST_ID, name="laptop", user_id="local")
         monkeypatch.setattr(app.state, "host_store", host_store)
