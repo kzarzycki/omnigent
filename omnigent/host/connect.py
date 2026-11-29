@@ -4731,7 +4731,17 @@ class HostProcess:
         except Exception:  # no catalog, never a crash
             _logger.warning("Antigravity model catalog unavailable", exc_info=True)
             return None
-        routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
+        routable: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            aliases = row.get("aliases")
+            candidates: list[object] = [row.get("id")]
+            if isinstance(aliases, list):
+                candidates.extend(aliases)
+            for candidate in candidates:
+                if isinstance(candidate, str) and candidate and candidate not in seen:
+                    seen.add(candidate)
+                    routable.append(candidate)
         return ModelOptionsResult(models=rows, routable_models=routable)
 
     async def _handle_model_options(

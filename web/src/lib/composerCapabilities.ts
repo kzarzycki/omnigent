@@ -22,7 +22,16 @@ const PI_NATIVE_EFFORT_LEVELS = [
 ] as const;
 
 export type NativeModelPickerKind =
-  "claude" | "codex" | "cursor" | "kiro" | "opencode" | "pi" | "devin" | "acp" | "configured";
+  | "claude"
+  | "codex"
+  | "cursor"
+  | "kiro"
+  | "opencode"
+  | "pi"
+  | "devin"
+  | "antigravity"
+  | "acp"
+  | "configured";
 
 /** Preserve inherited effort; clear an explicit choice that the new model cannot use. */
 export function effortAfterModelChange(
@@ -98,9 +107,10 @@ function unfilteredEffortLevelsForConv(
   switch (effectiveWrapperLabel(conv)) {
     case "claude-code-native-ui":
       return CLAUDE_NATIVE_EFFORT_LEVELS;
+    case "antigravity-native-ui":
     case "devin-native-ui":
     case "codex-native-ui":
-      // Both catalogs declare effort per model; Devin encodes it as a model variant.
+      // These catalogs declare effort per model; Devin and Antigravity encode it as a variant.
       return codexEffortLevelsForModel(codexModelOptions, currentModel);
     case "pi-native-ui":
       return PI_NATIVE_EFFORT_LEVELS;
@@ -151,6 +161,10 @@ export function modelPickerKindForConv(
       // Like opencode/pi: Devin mirrors its live model into ``model_override``
       // (the executor types ``/model`` when a routed model changes).
       return "devin";
+    case "antigravity-native-ui":
+      // Launch-only model + effort selection (like kiro-native): agy applies
+      // ``--model`` at launch with no terminal->web model mirror.
+      return "antigravity";
     case "pi-native-ui":
       // Pi applies switches through setModel and mirrors /model picks to model_override.
       return "pi";

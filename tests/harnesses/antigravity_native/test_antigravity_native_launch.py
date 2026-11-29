@@ -421,30 +421,65 @@ class TestShouldSkipPermissions:
 
 
 class TestAntigravityModelOptions:
-    """Tests for :func:`parse_antigravity_cli_model_options` and CLI listing."""
+    """Tests for :func:`parse_antigravity_cli_model_options`, composition, and CLI listing."""
 
     def test_parses_tab_and_space_padded_rows_ignoring_noise(self) -> None:
         raw = (
             "\r\x1b[2KFetching available models...\n"
             "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
             "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
             "gemini-4-neon-high\tDuplicate Ignored\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
             "\n"
         )
         assert parse_antigravity_cli_model_options(raw) == [
             {
-                "id": "gemini-4-neon-high",
-                "model": "gemini-4-neon-high",
-                "displayName": "Gemini 4 Neon (High)",
+                "id": "gemini-4-neon",
+                "model": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
                 "isDefault": True,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "medium"},
+                    {"reasoningEffort": "high"},
+                    {"reasoningEffort": "xhigh"},
+                ],
+                "defaultReasoningEffort": "high",
+                "aliases": [
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-xhigh",
+                    "gemini-4-neon-medium",
+                ],
             },
             {
-                "id": "gemini-4-neon-medium",
-                "model": "gemini-4-neon-medium",
-                "displayName": "Gemini 4 Neon (Medium)",
+                "id": "gemini-pro-orchestrator-neon",
+                "model": "gemini-pro-orchestrator-neon",
+                "displayName": "Orchestrator (Neon)",
+                "isDefault": False,
+            },
+            {
+                "id": "gemini-pro-orchestrator",
+                "model": "gemini-pro-orchestrator",
+                "displayName": "Orchestrator (Carbon)",
                 "isDefault": False,
             },
         ]
+
+    def test_blocked_efforts_filters_grouped_xhigh_rung(self) -> None:
+        from omnigent.server.model_block_list import ModelBlockList
+
+        rows = parse_antigravity_cli_model_options(
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+        )
+        filtered = ModelBlockList(efforts=frozenset({"xhigh"})).filter_model_options(rows)
+        assert filtered[0]["supportedReasoningEfforts"] == [
+            {"reasoningEffort": "low"},
+            {"reasoningEffort": "high"},
+        ]
+        assert "defaultReasoningEffort" not in filtered[0]
 
     def test_raises_when_no_models_present(self) -> None:
         with pytest.raises(ValueError, match="no"):
@@ -467,9 +502,62 @@ class TestAntigravityModelOptions:
         assert seen_cmd == [["/fake/agy", "models"]]
         assert rows == [
             {
-                "id": "gemini-4-neon-high",
-                "model": "gemini-4-neon-high",
-                "displayName": "Gemini 4 Neon (High)",
+                "id": "gemini-4-neon",
+                "model": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
                 "isDefault": True,
+                "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                "defaultReasoningEffort": "high",
+                "aliases": ["gemini-4-neon-high"],
             }
         ]
+
+    def test_compose_antigravity_model(self) -> None:
+        options = parse_antigravity_cli_model_options(
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+        )
+        # Family + effort -> concrete variant id.
+        assert _mod.compose_antigravity_model("gemini-4-neon", "medium", options=options) == (
+            "gemini-4-neon-medium"
+        )
+        # Family + no effort -> default effort variant.
+        assert _mod.compose_antigravity_model("gemini-4-neon", None, options=options) == (
+            "gemini-4-neon-high"
+        )
+        # Default model (None) + explicit effort -> default family + effort.
+        assert _mod.compose_antigravity_model(None, "low", options=options) == "gemini-4-neon-low"
+        # Already-suffixed id with no effort passes through unchanged.
+        assert _mod.compose_antigravity_model("gemini-4-neon-medium", None, options=options) == (
+            "gemini-4-neon-medium"
+        )
+        # Already-suffixed id + new effort recomposes cleanly without double-suffixing.
+        assert _mod.compose_antigravity_model("gemini-4-neon-high", "low", options=options) == (
+            "gemini-4-neon-low"
+        )
+        # Standalone model keeps its exact id even when effort is passed.
+        assert _mod.compose_antigravity_model(
+            "gemini-pro-orchestrator", "high", options=options
+        ) == ("gemini-pro-orchestrator")
+        # Unsupported effort falls back to family default rung.
+        assert _mod.compose_antigravity_model("gemini-4-neon", "xhigh", options=options) == (
+            "gemini-4-neon-high"
+        )
+        # Offline composition (options=None).
+        assert _mod.compose_antigravity_model("gemini-4-neon", "medium", options=None) == (
+            "gemini-4-neon-medium"
+        )
+        assert _mod.compose_antigravity_model(None, None, options=options) is None
+
+    def test_resolve_antigravity_launch_model_skips_probe_for_suffixed_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _fail_probe() -> list[dict[str, object]]:
+            raise AssertionError("should not probe agy models for already-suffixed id")
+
+        monkeypatch.setattr(_mod, "list_antigravity_cli_model_options", _fail_probe)
+        assert _mod.resolve_antigravity_launch_model("gemini-4-neon-medium", None) == (
+            "gemini-4-neon-medium"
+        )

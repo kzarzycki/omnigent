@@ -224,8 +224,9 @@ export const NATIVE_CODING_AGENTS = [
     sortRank: 45,
     // agy's only pre-emptive control is the all-or-nothing
     // `--dangerously-skip-permissions`, so it gets a two-value toggle rather
-    // than Claude's graded permissionMode selector.
-    capabilities: ["skipPermissions"],
+    // than Claude's graded permissionMode selector. Model + effort pickers
+    // populate from the host's grouped `agy models` catalog.
+    capabilities: ["skipPermissions", "modelPicker"],
   },
   {
     key: "goose",

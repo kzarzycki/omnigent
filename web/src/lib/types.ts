@@ -701,6 +701,8 @@ export interface NativeModelOption {
   isDefault?: boolean;
   /** Configuration that supplies this model; never includes credentials. */
   source?: ModelConfigurationSource;
+  /** Concrete variant aliases (e.g. effort-suffixed ids) that map to this family row. */
+  aliases?: string[];
   /** Present only on Devin's Fusion option: its lead/sidekick combo table. */
   fusion?: FusionDescriptor;
 }
