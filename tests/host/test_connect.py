@@ -224,17 +224,6 @@ def _no_real_host_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(HostMaintenanceJanitor, "for_host", lambda **_kwargs: _NoOpJanitor())
 
 
-@pytest.fixture(autouse=True)
-def _no_real_child_subreaper(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep host-loop tests from marking the pytest worker as a subreaper.
-
-    ``HostProcess.run()`` calls ``prctl(PR_SET_CHILD_SUBREAPER, 1)``, which
-    persists for the xdist worker's lifetime and causes orphaned grandchildren
-    from later tests (such as tmux relays) to reparent here as unreaped zombies.
-    """
-    monkeypatch.setattr("omnigent.host.connect._install_child_subreaper", lambda: False)
-
-
 def _write_discovery_skill(root: Path, name: str, *, visible: bool = True) -> None:
     skill_dir = root / name
     skill_dir.mkdir(parents=True)
