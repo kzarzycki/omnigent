@@ -5451,6 +5451,68 @@ describe("NewChatLandingScreen", () => {
     }
   });
 
+  it("renders Antigravity's grouped model families and per-model effort rungs, hiding effort for standalone models", () => {
+    const agyCatalog = {
+      ...SUCCESS_QUERY_STATE,
+      data: [
+        {
+          id: "gemini-4-neon",
+          model: "gemini-4-neon",
+          displayName: "Gemini 4 Neon",
+          isDefault: true,
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low" },
+            { reasoningEffort: "medium" },
+            { reasoningEffort: "high" },
+          ],
+          defaultReasoningEffort: "high",
+          aliases: ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low"],
+        },
+        {
+          id: "gemini-pro-orchestrator",
+          model: "gemini-pro-orchestrator",
+          displayName: "Orchestrator (Carbon)",
+          isDefault: false,
+        },
+      ],
+    };
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_agy", "antigravity-native-ui", {
+        display_name: "Antigravity",
+        harness: "antigravity-native",
+      }),
+    ]);
+    mockHosts([
+      { ...host("online"), configured_harnesses: { "antigravity-native": true } } as Host,
+    ]);
+    useHostModelOptionsMock.mockImplementation(
+      (_hostId, harness) =>
+        (harness === "antigravity-native"
+          ? agyCatalog
+          : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
+    );
+    renderLanding();
+    openAgentModels("a_agy");
+
+    const models = screen.getByTestId("new-chat-landing-agent-models");
+    expect(models).toHaveTextContent("Gemini 4 Neon");
+    expect(screen.getByTestId("new-chat-landing-agent-model-gemini-pro-orchestrator")).toBeTruthy();
+
+    for (const rung of ["low", "medium", "high"]) {
+      expect(screen.getByTestId(`new-chat-landing-agent-effort-${rung}`)).toBeTruthy();
+    }
+    expect(screen.queryByTestId("new-chat-landing-agent-effort-xhigh")).toBeNull();
+
+    // Selecting a standalone model without effort suffixes hides the effort list.
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-gemini-pro-orchestrator"));
+    expect(screen.queryByTestId("new-chat-landing-agent-effort-low")).toBeNull();
+    expect(screen.queryByTestId("new-chat-landing-agent-effort-high")).toBeNull();
+  });
+
   it("shows Fusion's Lead/Sidekick selectors and sends the composed variant id", async () => {
     // Fusion decomposes into Lead / Effort / Sidekick; picking a sidekick must
     // compose the exact `fusion-…` variant and send it as the model override,

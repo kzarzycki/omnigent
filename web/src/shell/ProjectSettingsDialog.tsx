@@ -353,7 +353,11 @@ export function ProjectSettingsDialog({
   // Codex ladders are known only once the catalog resolves the model; until then
   // keep the stored level.
   const effortLadderKnown = (pinnedModel: string) => {
-    if (selectedNativeSpec?.harness !== "codex-native") return true;
+    if (
+      selectedNativeSpec?.harness !== "codex-native" &&
+      selectedNativeSpec?.harness !== "antigravity-native"
+    )
+      return true;
     const options = hostModelOptions ?? [];
     const target = pinnedModel === NONE ? options.find((m) => m.isDefault)?.id : pinnedModel;
     return findNativeModelOption(options, target) !== null;
