@@ -294,6 +294,7 @@ def filtered_server_env(
     bridge_dir: Path,
     auth_secret: str,
     extra_env: Mapping[str, str] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, str]:
     """
     Build the launch environment for ``opencode serve``.
@@ -330,15 +331,18 @@ def filtered_server_env(
     # gh resolves its config under XDG_CONFIG_HOME, so the per-session override
     # below would hide the host's `gh auth login`; pin gh to the host's dir.
     # Without a home directory there is no host login to expose.
+    omnigent_env: dict[str, str] = {}
     with contextlib.suppress(RuntimeError):
-        env["GH_CONFIG_DIR"] = gh_config_dir()
-    env.update(extra_env or {})
-    env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
-    env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
-    env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))
-    env[OPENCODE_PASSWORD_ENV_VAR] = auth_secret
-    env[OPENCODE_SERVER_PASSWORD_ENV_VAR] = auth_secret
-    return env
+        omnigent_env["GH_CONFIG_DIR"] = gh_config_dir()
+    omnigent_env.update(extra_env or {})
+    omnigent_env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
+    omnigent_env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
+    omnigent_env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))
+    omnigent_env[OPENCODE_PASSWORD_ENV_VAR] = auth_secret
+    omnigent_env[OPENCODE_SERVER_PASSWORD_ENV_VAR] = auth_secret
+    from omnigent.launch_env import merge_launch_env
+
+    return merge_launch_env(base_env=env, session_id=session_id, omnigent_env=omnigent_env)
 
 
 def opencode_terminal_env(
@@ -440,6 +444,7 @@ class OpenCodeNativeServer:
             bridge_dir=self.bridge_dir,
             auth_secret=self.auth_secret,
             extra_env=self._extra_env,
+            session_id=self.session_id,
         )
 
     def build_argv(self) -> list[str]:

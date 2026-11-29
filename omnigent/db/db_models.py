@@ -786,6 +786,8 @@ class SqlConversationMetadata(OmnigentBase):
     inference_snapshot: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
     # JSON-encoded list of strings. NULL for non-native sessions.
     terminal_launch_args: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
+    # JSON-encoded dict of per-session launch env vars. NULL when unset.
+    launch_env: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     # Required when host_id is set; enforced by check constraint below.
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     git_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
