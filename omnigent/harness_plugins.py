@@ -455,7 +455,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         subagents=False,
         interrupt=True,
         streaming=True,
-        fork_history=_FH.NONE,
+        # agy keeps opaque protobuf state under a per-session isolated gemini_dir,
+        # so forks replay prior turns as a text preamble on the first message.
+        fork_history=_FH.PREAMBLE,
         shell_tool_name="run_command",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,

@@ -2125,6 +2125,9 @@ async def test_fork_no_switch_native_source_carries_history(
         # first message (its conversation is server-backed, so no local store to
         # seed for --resume) — so a same-agent fork DOES mark native carry.
         ("cursor-native", True),
+        # antigravity-native carries history via the same text preamble path
+        # (agy's protobuf store is opaque and isolated per session).
+        ("antigravity-native", True),
         # pi rebuilds its JSONL session file from the copied Omnigent items
         # (it is in _FORK_HISTORY_NATIVE_HARNESSES), so a same-agent fork marks
         # native carry — parity with claude/codex.
@@ -2173,6 +2176,8 @@ async def test_fork_cursor_pi_native_carry_gating(
     [
         # cursor's conversation is server-backed: it can never clone the source.
         ("cursor-native", False),
+        # antigravity-native isolates agy state per session and replays via preamble.
+        ("antigravity-native", False),
         # opencode clones the source session natively when the source DB is
         # reachable, so the route keeps the source-session directive for it.
         ("opencode-native", True),
