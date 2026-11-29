@@ -14178,10 +14178,28 @@ async def _create_session_from_existing_agent(
     # harness turns it into launch args.
     acp_permission_mode: str | None = None
     is_acp_session = canonicalize_harness(selected_harness) == "acp"
+    from omnigent.server.default_permission_modes import load_default_permission_modes
+
+    default_permission_modes = getattr(
+        request.app.state, "default_permission_modes", None
+    ) or load_default_permission_modes({})
+    effective_model_for_permission = model_override or (
+        selection_spec.executor.model if selection_spec is not None else None
+    )
+    configured_default_mode = default_permission_modes.resolve(
+        harness=selected_harness,
+        model=effective_model_for_permission,
+    )
     # The agent's definition is the ceiling a request can only tighten.
     agent_default_mode = _agent_default_permission_mode(
         selection_spec, selected_harness, headless=bool(body.sub_agent_name)
     )
+    if (
+        agent_default_mode is None
+        and configured_default_mode is not None
+        and not (selection_spec is not None and _spec_declares_stance(selection_spec))
+    ):
+        agent_default_mode = configured_default_mode
     if (
         body.permission_mode is not None
         and not is_acp_session
@@ -14405,6 +14423,19 @@ async def _create_session_from_existing_agent(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
 
+    # Apply server-configured per-model / per-harness default permission mode
+    # when neither the caller nor the agent spec specified one.
+    if (
+        validated_launch_args is None
+        and body.permission_mode is None
+        and not is_acp_session
+        and automation_launch_options is None
+        and configured_default_mode is not None
+        and not (selection_spec is not None and _spec_declares_stance(selection_spec))
+        and not (own_spec is not None and _spec_declares_stance(own_spec))
+    ):
+        validated_launch_args = launch_args_for_mode(selected_harness, configured_default_mode)
+
     # No spec spoke for this harness (not loaded, or it names another one, as for a
     # named child overridden to codex): codex still gets the default bypass stance.
     if (
@@ -14412,6 +14443,7 @@ async def _create_session_from_existing_agent(
         and validated_launch_args is None
         and not launch_args_spec_consulted
         and body.permission_mode is None
+        and configured_default_mode is None
         and not (selection_spec is not None and _spec_declares_stance(selection_spec))
         and (body.sub_agent_name or needs_launch_args_from_spec)
     ):
