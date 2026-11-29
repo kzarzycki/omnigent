@@ -203,10 +203,39 @@ def _read_range(handle: BinaryIO, absolute: str, offset: int, limit: int) -> dic
     }
 
 
+def slice_utf8_range(raw: bytes, offset: int, limit: int) -> tuple[bytes, int | None]:
+    """Slice ``raw`` at UTF-8 character boundaries matching :func:`read_text_file`.
+
+    :param raw: Full UTF-8 byte buffer.
+    :param offset: Validated non-negative byte offset.
+    :param limit: Validated positive byte limit (already capped).
+    :returns: ``(chunk_bytes, next_offset)`` where ``next_offset`` is ``None`` at EOF.
+    :raises HostTextFileError: 400 ``not_utf8`` if ``offset`` lands inside a character.
+    """
+    size = len(raw)
+    if offset >= size:
+        return b"", None
+    if raw[offset] & 0xC0 == 0x80:
+        raise HostTextFileError(400, "not_utf8", "offset is inside a UTF-8 character")
+    chunk = raw[offset : offset + limit]
+    length = len(chunk)
+    if chunk and offset + length < size:
+        length = _complete_characters_length(chunk)
+        if length == 0:
+            # ``limit`` is narrower than the character at ``offset``: return that one character.
+            width = _utf8_width(chunk[0])
+            chunk = raw[offset : offset + width]
+            length = len(chunk)
+    chunk = chunk[:length]
+    end = offset + length
+    return chunk, end if end < size else None
+
+
 __all__ = [
     "MAX_TEXT_FILE_BYTES",
     "HostTextFileError",
     "is_credential_path",
     "read_text_file",
+    "slice_utf8_range",
     "validate_text_file_range",
 ]

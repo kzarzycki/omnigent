@@ -383,6 +383,13 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_agent_download": "Writes an agent bundle to the workspace; requires approval in codex.",
     "sys_list_models": "Reads host model catalog; outside codex's framework pre-approval set.",
     "sys_advise_models": "Queries model advisor; outside codex's framework pre-approval set.",
+    "sys_host_list": "Lists owned hosts; outside codex's framework pre-approval set.",
+    "sys_host_inspect_workspace": (
+        "Inspects host workspace metadata; outside codex's framework pre-approval set."
+    ),
+    "sys_host_read_file": (
+        "Reads files from an owned host or session; outside codex's framework pre-approval set."
+    ),
     "ui_open_file": "Opens a file in the desktop UI; requires approval in codex.",
     # Owner inbox
     "sys_user_inbox_post": "Posts directly to the owner's inbox; requires approval in codex.",

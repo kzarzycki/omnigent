@@ -4,7 +4,7 @@ import hashlib
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -675,6 +675,21 @@ class ConversationStore(ABC):
         limit: int = 32,  # noqa: ARG002
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
+        return []
+
+    def list_unarchived_host_running_sessions(
+        self,
+        host_ids: Sequence[str],  # noqa: ARG002
+        *,
+        extra_session_ids: Collection[str] = (),  # noqa: ARG002
+    ) -> list[tuple[str, str, str, str | None]]:
+        """Return non-archived sessions running on ``host_ids``.
+
+        :param host_ids: Host IDs to inspect.
+        :param extra_session_ids: Additional session IDs currently marked running
+            in this replica's in-memory status cache.
+        :returns: ``(session_id, root_session_id, host_id, db_live_status)`` tuples.
+        """
         return []
 
     def __init__(

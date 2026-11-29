@@ -66,6 +66,10 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        # Read-only host discovery, workspace inspection, and file-read tools.
+        "sys_host_list",
+        "sys_host_inspect_workspace",
+        "sys_host_read_file",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.

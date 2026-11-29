@@ -306,26 +306,31 @@ async def remove_worktree_on_host(
         )
 
 
-async def list_worktrees_on_host(
+@dataclass
+class WorktreeListResult:
+    """Result of a host worktree listing, including optional redacted origin URL."""
+
+    worktrees: list[dict[str, object]]
+    origin_url: str | None = None
+
+
+async def list_worktrees_with_metadata_on_host(
     *,
     host_registry: HostRegistry,
     host_conn: HostConnection,
     repo_path: str,
     for_cleanup: bool = False,
-) -> list[dict[str, object]]:
+) -> WorktreeListResult:
     """
-    Send a ``host.list_worktrees`` frame and await the result.
+    Send a ``host.list_worktrees`` frame and return worktrees plus optional ``origin_url``.
 
     :param host_registry: Server-side registry; used to enqueue the
         outbound frame on the host's send queue.
     :param host_conn: Live host connection to list worktrees on.
-    :param repo_path: Absolute path inside the source repo on the
-        host — the canonical picked directory, e.g.
-        ``"/Users/alice/myrepo"``.
+    :param repo_path: Absolute path inside the source repo on the host.
     :param for_cleanup: Recover a canonical workspace without following replacement symlinks.
-    :returns: One dict per worktree with keys ``path``, ``branch``,
-        ``is_main``, ``detached``, and optional ``updated_at``
-        (main first).
+    :returns: :class:`WorktreeListResult` with worktrees (main first) and optional
+        redacted ``origin_url``.
     :raises WorktreeHostUnavailableError: If the host connection drops
         or doesn't respond within :data:`_WORKTREE_TIMEOUT_S`.
     :raises WorktreeProxyError: If the host reports a listing failure.
@@ -354,4 +359,39 @@ async def list_worktrees_on_host(
     worktrees = result.get("worktrees")
     if not isinstance(worktrees, list):
         raise WorktreeProxyError("host returned an incomplete worktree list")
-    return worktrees
+    raw_origin = result.get("origin_url")
+    origin_url = raw_origin if isinstance(raw_origin, str) and raw_origin else None
+    return WorktreeListResult(worktrees=worktrees, origin_url=origin_url)
+
+
+async def list_worktrees_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    repo_path: str,
+    for_cleanup: bool = False,
+) -> list[dict[str, object]]:
+    """
+    Send a ``host.list_worktrees`` frame and await the result.
+
+    :param host_registry: Server-side registry; used to enqueue the
+        outbound frame on the host's send queue.
+    :param host_conn: Live host connection to list worktrees on.
+    :param repo_path: Absolute path inside the source repo on the
+        host — the canonical picked directory, e.g.
+        ``"/Users/alice/myrepo"``.
+    :param for_cleanup: Recover a canonical workspace without following replacement symlinks.
+    :returns: One dict per worktree with keys ``path``, ``branch``,
+        ``is_main``, ``detached``, and optional ``updated_at``
+        (main first).
+    :raises WorktreeHostUnavailableError: If the host connection drops
+        or doesn't respond within :data:`_WORKTREE_TIMEOUT_S`.
+    :raises WorktreeProxyError: If the host reports a listing failure.
+    """
+    listed = await list_worktrees_with_metadata_on_host(
+        host_registry=host_registry,
+        host_conn=host_conn,
+        repo_path=repo_path,
+        for_cleanup=for_cleanup,
+    )
+    return listed.worktrees
