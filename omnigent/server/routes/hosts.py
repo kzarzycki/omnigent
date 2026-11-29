@@ -2999,8 +2999,10 @@ def create_hosts_router(
             conn.close_requested_reason = "host token revoked"
             with contextlib.suppress(asyncio.QueueFull):
                 conn.outbound_queue.put_nowait(None)
-            with contextlib.suppress(Exception):
-                await conn.ws.close(code=4004, reason="host token revoked")
+            close_ws: Any = getattr(conn.ws, "close", None)
+            if close_ws is not None:
+                with contextlib.suppress(Exception):
+                    await close_ws(code=4004, reason="host token revoked")
 
         return {"host_id": canonical_id, "revoked": True}
 
