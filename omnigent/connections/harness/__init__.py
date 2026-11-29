@@ -42,10 +42,12 @@ from typing import Any
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import ProviderConnection
+from omnigent.host.harness_credentials import (
+    SUPPORTED_SUBSCRIPTION_HARNESSES as SUPPORTED_SUBSCRIPTION_HARNESSES,
+)
 from omnigent.stores.credential_store.secret_cipher import SecretCipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
-SUPPORTED_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("claude", "codex", "antigravity")
 SUPPORTED_API_KEY_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "gemini")
 
 #: Harnesses permitted to lease refresh tokens and perform host-side CAS

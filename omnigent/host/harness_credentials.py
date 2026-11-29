@@ -40,12 +40,13 @@ from typing import Any
 
 import httpx
 
-from omnigent.connections.harness import SUPPORTED_SUBSCRIPTION_HARNESSES
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import in_managed_sandbox, resolve_host_token
 from omnigent.telemetry.request_headers import client_identity_headers
 
 _logger = logging.getLogger(__name__)
+
+SUPPORTED_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("claude", "codex", "antigravity")
 
 _TIMEOUT_S = 15.0
 _RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0)
