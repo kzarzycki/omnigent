@@ -3106,12 +3106,11 @@ async def _execute_subagent_tool(
             harness_override_canonical = canonical
             child_harness = canonical
         from omnigent.runner import cloud_children
-        from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+        from omnigent.server.machine_access import is_cloud_session_harness
 
-        if (
-            cloud_children.is_cloud_session(agent_spec, effective_harness)
-            and child_harness != CLOUD_SESSION_HARNESS
-        ):
+        if cloud_children.is_cloud_session(
+            agent_spec, effective_harness
+        ) and not is_cloud_session_harness(child_harness):
             # A new child shares this cloud session's runner, which is the bridge host.
             return "Error: " + cloud_children.local_child_refusal(str(sub_agent_name))
         # Fail loud at dispatch when the child's harness needs a CLI binary
@@ -3957,7 +3956,7 @@ async def _execute_session_create(
     :param runner_workspace: The runner's workspace dir, authoritative
         for the os_env cwd when present.
     :param effective_harness: The session's harness override, which decides
-        whether the caller is a claude-cloud session.
+        whether the caller is a cloud session.
     :returns: JSON handle on success; a JSON error object otherwise.
     """
     if server_client is None:
@@ -3975,8 +3974,8 @@ async def _execute_session_create(
         if has_config_path:
             return json.dumps(
                 {
-                    "error": "config_path reads the bridge host's disk, not this claude-cloud "
-                    "session's. Name a registered agent with agent_id: a claude-cloud agent "
+                    "error": "config_path reads the bridge host's disk, not this cloud "
+                    "session's. Name a registered agent with agent_id: a cloud agent "
                     f"runs as a child; for any other, {cloud_children.NAME_A_HOST}; "
                     "no session was created"
                 }
