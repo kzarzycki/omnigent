@@ -1567,8 +1567,14 @@ def register_core_routes(
             # object in ctx for validator-raised ValueErrors, which
             # JSONResponse cannot serialize — every model_validator 422
             # on this route 500'd as internal_error. The human-readable
-            # message survives in each entry's `msg`.
-            raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
+            # message survives in each entry's `msg`. Scrub raw `input`
+            # on launch_env errors so secret values are never echoed back.
+            from omnigent.launch_env import redact_launch_env_validation_errors
+
+            raise HTTPException(
+                status_code=422,
+                detail=redact_launch_env_validation_errors(exc.errors(include_context=False)),
+            ) from exc
 
         if machine_access is not None:
             require_machine_create_shape(machine_access, set(body.model_fields_set))
@@ -5660,6 +5666,8 @@ def register_core_routes(
                 override_reasoning_effort_set=effort_set,
                 override_terminal_launch_args=override_launch_args,
                 override_terminal_launch_args_set=launch_args_set,
+                override_launch_env=body.launch_env,
+                override_launch_env_set="launch_env" in fields_set,
                 dropped_label_keys=dropped_label_keys,
                 extra_labels=extra_labels,
                 # Launch flags are CLI-specific. On an agent switch the fork may

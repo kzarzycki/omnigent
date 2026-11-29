@@ -2592,7 +2592,10 @@ class ClaudeSDKExecutor(Executor):
                 # whatever it inherited.
                 sdk_env = getattr(options, "env", None)
                 with ExitStack() as env_stack:
+                    from omnigent.launch_env import SESSION_LAUNCH_ENV_WIRE_VAR
+
                     env_stack.enter_context(_unset_env_var("CLAUDECODE"))
+                    env_stack.enter_context(_unset_env_var(SESSION_LAUNCH_ENV_WIRE_VAR))
                     env_stack.enter_context(_unset_env_var("ANTHROPIC_API_KEY"))
                     if static_api_key is not None:
                         # Harness transport commands can contain the literal static key.
@@ -3786,13 +3789,22 @@ class ClaudeSDKExecutor(Executor):
         bundle_plugins: list[Any] = []  # type: ignore[explicit-any]  # SdkPluginConfig is a TypedDict — typed Any here to keep the import lazy
         if self._bundle_dir is not None and (self._bundle_dir / "skills").is_dir():
             bundle_plugins.append({"type": "local", "path": str(self._bundle_dir)})
-        if resolved.setting_sources == [] and not self._gateway:
-            # The CLI then skips the user settings env, which may hold the only provider endpoint.
-            env = {**_claude_user_settings_env(self._cwd), **env}
+        user_settings_env = (
+            _claude_user_settings_env(self._cwd)
+            if resolved.setting_sources == [] and not self._gateway
+            else {}
+        )
         max_output_tokens = cfg.extra.get("max_tokens")
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
+        from omnigent.launch_env import merge_launch_env
+
+        env = merge_launch_env(
+            base_env=user_settings_env,
+            omnigent_env=env,
+            read_wire_env=True,
+        )
         options_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]  # ClaudeAgentOptions accepts mixed-typed kwargs (str / list / dict / callable / etc.)
             "tools": base_tools,
             "system_prompt": system_prompt or None,
