@@ -450,6 +450,8 @@ class ServerInfoResponse(BaseModel):
     blocked_efforts: list[str] = []
     # Model ids ``blocked_models`` hides from the web's built-in model lists.
     blocked_models: list[str] = []
+    # Per-harness and per-model default permission modes from server config.
+    default_permission_modes: dict[str, dict[str, str]] | None = None
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -2217,6 +2219,7 @@ def create_app(
         base_path if base_path is not None else os.environ.get("OMNIGENT_WEB_BASE_PATH")
     )
 
+    from omnigent.server.default_permission_modes import load_default_permission_modes
     from omnigent.server.server_config import (
         automation_trigger_poll_minutes,
         load_branding_snapshot,
@@ -2229,6 +2232,7 @@ def create_app(
     resolved_server_config = load_server_config() if server_config is None else server_config
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
+    default_permission_modes = load_default_permission_modes(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     from omnigent.server.model_block_list import (
@@ -2840,6 +2844,7 @@ def create_app(
     app.state.sandbox_config = sandbox_config
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
+    app.state.default_permission_modes = default_permission_modes
     app.state.feature_flags = resolved_feature_flags
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
@@ -4331,6 +4336,7 @@ def create_app(
                 "blocked_models": sorted(current_model_block_list().models),
                 "branding": branding_snapshot.config(),
                 "picker": picker_curation.config(),
+                "default_permission_modes": default_permission_modes.config(),
             }
         )
 
