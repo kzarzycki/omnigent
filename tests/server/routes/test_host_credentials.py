@@ -132,3 +132,31 @@ def test_resolver_fault_degrades_to_connected_false() -> None:
     resp = tc.get("/v1/hosts/host1/credentials/github", headers=_HDR)
     assert resp.status_code == 200
     assert resp.json() == {"connected": False}
+
+
+def test_external_host_token_rejected_by_credential_broker(db_uri: str) -> None:
+    """External persistent host tokens must never unlock sandbox credential brokering."""
+    from omnigent.stores.host_store import HostStore
+
+    host_store = HostStore(db_uri)
+    host_id = "22222222333344445555666677778888"
+    host_store.set_host_token(host_id, "alice@example.com", "external-tok", name="dev-box")
+
+    github_store = GithubConnectionStore(db_uri, SecretBox("enc-secret"))
+    github_store.upsert(
+        "alice@example.com",
+        github_login="octocat",
+        github_user_id=42,
+        tokens=GitHubTokenSet("ghu_live", "ghr_x", None, None, "repo"),
+    )
+    app = FastAPI()
+    app.state.github_store = github_store
+    app.state.github_client = None
+    app.include_router(create_host_credentials_router(host_store), prefix="/v1")
+    tc = TestClient(app)
+
+    resp = tc.get(
+        f"/v1/hosts/{host_id}/credentials/github",
+        headers={MANAGED_HOST_TOKEN_HEADER: "external-tok"},
+    )
+    assert resp.status_code == 401

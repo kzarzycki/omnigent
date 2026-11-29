@@ -2438,3 +2438,81 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_external_host_token_mint_rotate_revoke_and_isolation(db_uri: str) -> None:
+    """External host tokens are non-expiring, host-scoped, revocable, and isolated."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    store = HostStore(db_uri)
+    host_id = "11111111222233334444555566667777"
+    other_host_id = "8888888899990000aaaabbbbccccdddd"
+
+    # Minting pre-registers an offline external host with no expiry.
+    created = store.set_host_token(host_id, "alice@example.com", "tok-v1", name="build-box")
+    assert created.host_id == host_id
+    assert created.user_id == "alice@example.com"
+    assert created.sandbox_id is None
+    assert created.sandbox_provider is None
+
+    # Tunnel resolution succeeds for the exact host_id and fails for another host_id.
+    resolved = store.resolve_tunnel_token(host_id, "tok-v1")
+    assert resolved is not None
+    assert resolved.user_id == "alice@example.com"
+    assert store.resolve_tunnel_token(other_host_id, "tok-v1") is None
+    assert store.resolve_tunnel_token(host_id, "wrong-token") is None
+
+    # Managed-sandbox launch-token resolver MUST reject external host tokens.
+    assert store.resolve_launch_token(host_id, "tok-v1") is None
+
+    # Revalidates atomically on connect.
+    connected = store.upsert_on_connect(
+        host_id=host_id,
+        name="build-box",
+        user_id="alice@example.com",
+        managed_token="tok-v1",
+    )
+    assert connected.status == "online"
+
+    # Rotation atomically invalidates the previous token.
+    store.set_host_token(host_id, "alice@example.com", "tok-v2")
+    assert store.resolve_tunnel_token(host_id, "tok-v1") is None
+    assert store.resolve_tunnel_token(host_id, "tok-v2") is not None
+
+    # Another user cannot rotate or revoke the token.
+    with pytest.raises(OmnigentError) as exc_info:
+        store.set_host_token(host_id, "bob@example.com", "hijack")
+    assert exc_info.value.code is ErrorCode.FORBIDDEN
+    with pytest.raises(OmnigentError) as exc_info:
+        store.revoke_host_token(host_id, "bob@example.com")
+    assert exc_info.value.code is ErrorCode.FORBIDDEN
+
+    # Revocation clears the token immediately.
+    assert store.revoke_host_token(host_id, "alice@example.com") is True
+    assert store.resolve_tunnel_token(host_id, "tok-v2") is None
+    with pytest.raises(ValueError, match="no longer valid"):
+        store.upsert_on_connect(
+            host_id=host_id,
+            name="build-box",
+            user_id="alice@example.com",
+            managed_token="tok-v2",
+        )
+
+    # Managed sandbox hosts cannot be overwritten or revoked via external host token APIs.
+    sandbox_host_id = "abcdef0123456789abcdef0123456789"
+    store.register_managed_host(
+        host_id=sandbox_host_id,
+        name="sandbox-1",
+        user_id="alice@example.com",
+        token="sandbox-tok",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now_epoch() + 3600,
+    )
+    with pytest.raises(OmnigentError) as exc_info:
+        store.set_host_token(sandbox_host_id, "alice@example.com", "override")
+    assert exc_info.value.code is ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError) as exc_info:
+        store.revoke_host_token(sandbox_host_id, "alice@example.com")
+    assert exc_info.value.code is ErrorCode.CONFLICT
+    assert store.resolve_launch_token(sandbox_host_id, "sandbox-tok") is not None
