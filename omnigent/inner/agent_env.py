@@ -28,6 +28,7 @@ from collections.abc import Iterable, Mapping
 
 from omnigent._platform import WINDOWS_ENV_PASSTHROUGH
 from omnigent.databricks_ai_gateway import CI_CONTEXT_ENV, ci_request_tags
+from omnigent.launch_env import merge_launch_env
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_AUTH_SECRET_ENV_VARS,
@@ -145,9 +146,18 @@ def clean_agent_env(
         for key, value in env_source.items()
         if key not in denied and (key in exact or key.startswith(prefixes))
     }
+    omnigent_overrides: dict[str, str] = {}
     if CI_CONTEXT_ENV not in denied and (tags := ci_request_tags(env_source)):
-        filtered[CI_CONTEXT_ENV] = json.dumps(tags, separators=(",", ":"))
-    return filtered
+        omnigent_overrides[CI_CONTEXT_ENV] = json.dumps(tags, separators=(",", ":"))
+    merged = merge_launch_env(
+        base_env=filtered,
+        omnigent_env=omnigent_overrides,
+        read_wire_env=True,
+        wire_source=env_source,
+    )
+    for key in denied:
+        merged.pop(key, None)
+    return merged
 
 
 def forwarded_session_env_names(source: Mapping[str, str] | None = None) -> frozenset[str]:

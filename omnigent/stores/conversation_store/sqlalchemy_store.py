@@ -567,6 +567,7 @@ def _to_conversation(
             if meta and meta.terminal_launch_args is not None
             else None
         ),
+        launch_env=(json.loads(meta.launch_env) if meta and meta.launch_env is not None else None),
         workspace=meta.workspace if meta else None,
         git_branch=meta.git_branch if meta else None,
         archived=row.archived,
@@ -655,6 +656,7 @@ def _new_session_metadata_row(
     workspace: str | None = None,
     git_branch: str | None = None,
     terminal_launch_args: list[str] | None = None,
+    launch_env: dict[str, str] | None = None,
     project_id: str | None = None,
     host_id: str | None = None,
     inference_snapshot: str | None = None,
@@ -690,6 +692,7 @@ def _new_session_metadata_row(
         terminal_launch_args=(
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         ),
+        launch_env=(json.dumps(launch_env) if launch_env is not None else None),
     )
 
 
@@ -1367,6 +1370,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         workspace: str | None = None,
         git_branch: str | None = None,
         terminal_launch_args: list[str] | None = None,
+        launch_env: dict[str, str] | None = None,
         conversation_id: str | None = None,
         project_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
@@ -1447,6 +1451,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_terminal_launch_args = (
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         )
+        encoded_launch_env = json.dumps(launch_env) if launch_env is not None else None
         encoded_inference_snapshot = (
             json.dumps(inference_snapshot) if inference_snapshot is not None else None
         )
@@ -1575,6 +1580,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     workspace=workspace,
                     git_branch=git_branch,
                     terminal_launch_args=encoded_terminal_launch_args,
+                    launch_env=encoded_launch_env,
                     inference_snapshot=encoded_inference_snapshot,
                     project_id=project_id,
                     side_chat_parent_id=side_chat_parent_id,
@@ -6674,6 +6680,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         workspace: str | None = None,
         git_branch: str | None = None,
         terminal_launch_args: list[str] | None = None,
+        launch_env: dict[str, str] | None = None,
         parent_conversation_id: str | None = None,
         runner_id: str | None = None,
         project_id: str | None = None,
@@ -6751,6 +6758,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             workspace=workspace,
             git_branch=git_branch,
             terminal_launch_args=terminal_launch_args,
+            launch_env=launch_env,
             parent_conversation_id=parent_conversation_id,
             runner_id=runner_id,
             project_id=project_id,
@@ -6774,6 +6782,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         workspace: str | None = None,
         git_branch: str | None = None,
         terminal_launch_args: list[str] | None = None,
+        launch_env: dict[str, str] | None = None,
         parent_conversation_id: str | None = None,
         runner_id: str | None = None,
         project_id: str | None = None,
@@ -6860,6 +6869,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 workspace=workspace,
                 git_branch=git_branch,
                 terminal_launch_args=terminal_launch_args,
+                launch_env=launch_env,
                 host_id=host_id,
                 inference_snapshot=encoded_inference_snapshot,
             )
@@ -6902,6 +6912,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         override_reasoning_effort_set: bool = False,
         override_terminal_launch_args: list[str] | None = None,
         override_terminal_launch_args_set: bool = False,
+        override_launch_env: dict[str, str] | None = None,
+        override_launch_env_set: bool = False,
         dropped_label_keys: frozenset[str] = frozenset(),
         extra_labels: dict[str, str] | None = None,
         carry_history_into_native: bool = False,
@@ -7097,6 +7109,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             override_reasoning_effort_set=override_reasoning_effort_set,
             override_terminal_launch_args=override_terminal_launch_args,
             override_terminal_launch_args_set=override_terminal_launch_args_set,
+            override_launch_env=override_launch_env,
+            override_launch_env_set=override_launch_env_set,
             dropped_label_keys=dropped_label_keys,
             extra_labels=extra_labels,
             carry_history_into_native=carry_history_into_native,
@@ -7132,6 +7146,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         override_reasoning_effort_set: bool = False,
         override_terminal_launch_args: list[str] | None = None,
         override_terminal_launch_args_set: bool = False,
+        override_launch_env: dict[str, str] | None = None,
+        override_launch_env_set: bool = False,
         dropped_label_keys: frozenset[str] = frozenset(),
         extra_labels: dict[str, str] | None = None,
         carry_history_into_native: bool = False,
@@ -7606,6 +7622,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     else None
                 )
             )
+            source_launch_env = (
+                (json.dumps(override_launch_env) if override_launch_env is not None else None)
+                if override_launch_env_set
+                else (source_meta_ref.launch_env if source_meta_ref else None)
+            )
             source_has_bound_native_runner = bool(
                 source_meta_ref
                 and source_meta_ref.runner_id
@@ -7702,6 +7723,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 id=new_conv_id,
                 kind=encoded_default_kind,
                 terminal_launch_args=source_terminal_args,
+                launch_env=source_launch_env,
                 inference_snapshot=(
                     source_meta_ref.inference_snapshot
                     if source_meta_ref and copy_inference_snapshot

@@ -3525,6 +3525,19 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
+        errors = exc.errors()
+        if any(
+            isinstance(err.get("loc"), (list, tuple)) and "launch_env" in err["loc"]
+            for err in errors
+        ):
+            from fastapi.encoders import jsonable_encoder
+
+            from omnigent.launch_env import redact_launch_env_validation_errors
+
+            return JSONResponse(
+                status_code=422,
+                content={"detail": jsonable_encoder(redact_launch_env_validation_errors(errors))},
+            )
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ConversationNotFoundError)
