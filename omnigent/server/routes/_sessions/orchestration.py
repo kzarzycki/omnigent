@@ -85,6 +85,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
+from omnigent.launch_env import launch_env_names
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -1938,6 +1939,7 @@ def _build_session_response(
         last_task_error=last_task_error,
         external_session_id=conv.external_session_id,
         terminal_launch_args=conv.terminal_launch_args,
+        launch_env_names=launch_env_names(conv.launch_env),
         # Replay outstanding approval prompts into the snapshot.
         # The live SSE stream has no buffer, so a prompt emitted
         # before the user opened this chat would otherwise never
@@ -14564,6 +14566,7 @@ async def _create_session_from_existing_agent(
                 workspace=canonical_workspace,
                 git_branch=git_branch,
                 terminal_launch_args=validated_launch_args,
+                launch_env=body.launch_env,
                 project_id=project_id,
                 labels=initial_labels or None,
                 model_override=model_override,
