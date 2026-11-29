@@ -95,7 +95,7 @@ real() { env -u CI -u AFFECTED_TESTS_FULL -u AFFECTED_TESTS_RECORD -u AFFECTED_T
 real AFFECTED_TESTS_RECORD="$tmp/record"; rc=$?
 [ "$rc" = 70 ] || fail "a crashed worker exited $rc, not 70: $(tail -5 "$tmp/real.out")"
 [ $((SECONDS - start)) -lt 60 ] || fail "a crashed worker took $((SECONDS - start)) s to end the run"
-grep -q "worker 'gw[0-9]*' crashed while running 'test_crash.py::test_kill'" "$tmp/real.out" || fail "the crash names no worker and test"
+grep -Eq "worker 'gw[0-9]*' crashed while running '([^']*/)?test_crash\.py::test_kill'" "$tmp/real.out" || fail "the crash names no worker and test"
 kills=$(wc -l < "$tmp/kills")  # BSD wc pads the count with spaces: compare it as a number
 [ "$kills" -eq 1 ] || fail "the killing test ran $kills times: the worker was restarted"
 [ -f "$tmp/record/failed-tests.json" ] || fail "a crashed run left no record: $(tail -5 "$tmp/real.out")"
