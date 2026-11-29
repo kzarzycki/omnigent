@@ -3985,6 +3985,7 @@ def _build_host_daemon_env(
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
         HOST_TOKEN_ENV_VAR,
+        HOST_TOKEN_FILE_ENV_VAR,
     )
     from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
 
@@ -4002,6 +4003,7 @@ def _build_host_daemon_env(
             HOST_ID_ENV_VAR,
             HOST_NAME_ENV_VAR,
             HOST_TOKEN_ENV_VAR,
+            HOST_TOKEN_FILE_ENV_VAR,
         }
     )
 
@@ -11915,6 +11917,127 @@ def host_reset_id(yes: bool) -> None:
     else:
         click.echo(f"Host id reset: {old_host_id} -> {new_host_id}.")
     click.echo(f"Run `{cli_invocation()} host` to register this machine under the new id.")
+
+
+@host.group("token")
+def host_token() -> None:
+    """Manage non-expiring per-host machine tokens for persistent daemons."""
+
+
+def _resolve_token_command_target(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+) -> tuple[str, str, str | None]:
+    """Resolve ``(server_url, host_id, default_name)`` for ``host token`` commands."""
+    from omnigent.host.identity import load_or_create_host_identity
+
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    resolved_server = _resolve_host_server(server)
+    if resolved_server is None:
+        resolved_server = local_server_url_if_healthy()
+        if resolved_server is None:
+            raise click.ClickException(
+                "No server was supplied and no local Omnigent server is reachable."
+            )
+    default_name: str | None = None
+    if not host_id:
+        identity = load_or_create_host_identity()
+        host_id = identity.host_id
+        default_name = identity.name
+    return resolved_server.rstrip("/"), host_id, default_name
+
+
+@host_token.command("create")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id to mint a token for (defaults to local).")
+@click.option("--name", default=None, help="Optional display name when pre-registering a host.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_token_create(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    name: str | None,
+    as_json: bool,
+) -> None:
+    """Mint or rotate a non-expiring per-host token."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    payload: dict[str, object] = {}
+    chosen_name = name or default_name
+    if chosen_name:
+        payload["name"] = chosen_name
+    try:
+        resp = _httpx.post(
+            f"{base_url}/v1/hosts/{target_host_id}/token",
+            json=payload,
+            headers=_remote_headers(base_url, host_id=target_host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        raise click.ClickException(
+            f"Server refused host token creation (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else "")
+        )
+    data = resp.json()
+    if as_json:
+        click.echo(json.dumps(data))
+        return
+    click.echo(data["token"])
+    click.echo(
+        f"Minted non-expiring token for host {data['host_id']}.\n"
+        "Store it in a 0600 file and set OMNIGENT_HOST_TOKEN_FILE=/path/to/host.token "
+        "(or OMNIGENT_HOST_TOKEN via systemd EnvironmentFile).",
+        err=True,
+    )
+
+
+@host_token.command("revoke")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id to revoke (defaults to local).")
+@click.pass_context
+def host_token_revoke(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+) -> None:
+    """Revoke a host's per-host token and disconnect its tunnel."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
+    try:
+        resp = _httpx.delete(
+            f"{base_url}/v1/hosts/{target_host_id}/token",
+            headers=_remote_headers(base_url, host_id=target_host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        raise click.ClickException(
+            f"Server refused host token revocation (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else "")
+        )
+    click.echo(f"Revoked host token for {target_host_id}.")
 
 
 @cli.command(hidden=True)
