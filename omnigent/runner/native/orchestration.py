@@ -3778,7 +3778,11 @@ async def _auto_create_goose_terminal(
     # re-creating, so old and new tasks can't both mirror (double-posting), and
     # drop the prior terminal's stale forward cursor.
     await _cancel_auto_forwarder_task(session_id)
-    from omnigent.harnesses.goose_native.bridge import bridge_dir_for_session_id, write_tmux_target
+    from omnigent.harnesses.goose_native.bridge import (
+        bridge_dir_for_session_id,
+        build_goose_extension_command,
+        write_tmux_target,
+    )
     from omnigent.harnesses.goose_native.forwarder import clear_goose_bridge_state
 
     bridge_dir = bridge_dir_for_session_id(session_id)
@@ -3820,12 +3824,11 @@ async def _auto_create_goose_terminal(
         goose_args.extend(
             [
                 "--with-extension",
-                shlex.join(
-                    [
-                        *(f"{key}={value}" for key, value in hindsight.env.items()),
-                        hindsight.command,
-                        *hindsight.args,
-                    ]
+                build_goose_extension_command(
+                    bridge_dir,
+                    command=hindsight.command,
+                    args=hindsight.args,
+                    env=hindsight.env,
                 ),
             ]
         )
