@@ -3339,7 +3339,10 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A paused Islo host wakes and signals re-address when online cross-replica."""
+    from omnigent.server.routes import _host_launch
     from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
 
     host_store = HostStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -3406,7 +3409,10 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica."""
+    from omnigent.server.routes import _host_launch
     from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
 
     host_store = HostStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)

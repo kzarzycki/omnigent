@@ -184,6 +184,7 @@ class RunnerRouter:
         host_store: HostStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        host_sharded: bool | None = None,
     ) -> None:
         self._registry = registry
         self._conversation_store = conversation_store
@@ -191,6 +192,7 @@ class RunnerRouter:
         self._host_store = host_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
+        self._host_sharded = host_sharded
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._lock = threading.RLock()
 
@@ -481,14 +483,20 @@ class RunnerRouter:
             offline when its tunnel drops.
         :returns: The error code string to raise.
         """
+        sharded = self._host_sharded
+        if sharded is None:
+            from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+            sharded = _deployment_is_sharded()
         if (
-            host_id
+            sharded
+            and host_id
             and self._host_registry is not None
             and self._host_registry.get(host_id) is None
         ):
-            # Absent locally: wrong replica only if the host is live elsewhere.
-            # No store wired → no liveness to consult, so keep the registry-only
-            # behavior (treat as wrong replica).
+            # Absent locally on a sharded deployment: wrong replica only if
+            # the host is live elsewhere. No store wired → keep the
+            # registry-only behavior (treat as wrong replica).
             if self._host_store is None or self._host_store.is_online(host_id):
                 return ErrorCode.WRONG_REPLICA
         return ErrorCode.RUNNER_UNAVAILABLE

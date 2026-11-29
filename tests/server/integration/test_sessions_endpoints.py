@@ -4837,8 +4837,12 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     app: Any,
     db_uri: str,
     cached_inventory: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Missing or stale replica-local metadata must trigger re-addressing."""
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     host_id = "7b9c07bfb42f687d53af44f018adebee"
     HostStore(db_uri).upsert_on_connect(host_id, "remote-host", "owner@example.com")
     native_agent = await create_test_agent(
