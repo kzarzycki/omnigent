@@ -23,6 +23,7 @@ _MAX_TAGS = 64
 #: What a cloud sandbox kind declares, keyed by kind name. Reported in
 #: ``GET /v1/info`` as ``cloud_kind_capabilities``.
 CLOUD_KIND_CAPABILITIES: dict[str, list[str]] = {
+    "agy-cloud": ["os:linux"],
     "claude-cloud": ["os:linux"],
     "codex-cloud": ["os:linux"],
 }
