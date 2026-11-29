@@ -272,8 +272,13 @@ def build_devin_native_terminal_env(
     child = {key: env[key] for key in _CHILD_ENV_ALLOWLIST if env.get(key)}
     child.update({key: env[key] for key in forwarded_session_env_names(env) if key in env})
     bridge_dir = prepare_bridge_dir(session_id)
-    child[DEVIN_NATIVE_BRIDGE_DIR_ENV_VAR] = str(bridge_dir)
-    return child
+    from omnigent.launch_env import merge_launch_env
+
+    return merge_launch_env(
+        base_env=child,
+        session_id=session_id,
+        omnigent_env={DEVIN_NATIVE_BRIDGE_DIR_ENV_VAR: str(bridge_dir)},
+    )
 
 
 # ---------------------------------------------------------------------------
