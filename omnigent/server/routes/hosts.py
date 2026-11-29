@@ -990,6 +990,12 @@ async def _resolve_agent_harness(
     return canonicalize_harness(loaded.spec.executor.harness_kind)
 
 
+class _CreateHostTokenRequest(BaseModel):
+    """Optional body for ``POST /v1/hosts/{host_id}/token``."""
+
+    name: str | None = Field(default=None, max_length=64)
+
+
 def create_hosts_router(
     host_registry: HostRegistry,
     host_store: HostStore,
@@ -2913,5 +2919,91 @@ def create_hosts_router(
             raise HTTPException(status_code=400, detail=exc.message) from exc
 
         return {"object": "list", "data": worktrees}
+
+    @router.post("/hosts/{host_id}/token")
+    async def create_host_token(
+        request: Request,
+        host_id: str,
+        body: _CreateHostTokenRequest | None = None,
+    ) -> JSONResponse:
+        """Mint or rotate a non-expiring per-host token for an external host.
+
+        Scoped strictly to ``/v1/hosts/{host_id}/tunnel`` and bound-session
+        agent bundle fetches; never grants user/admin APIs or managed-sandbox
+        credential brokering.
+        """
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        token = secrets.token_urlsafe(32)
+        name = body.name.strip() if body is not None and body.name else None
+        try:
+            host = await asyncio.to_thread(
+                host_store.set_host_token,
+                canonical_id,
+                owner,
+                token,
+                name=name,
+            )
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "host_id": host.host_id,
+                "token": token,
+                "expires_at": None,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @router.delete("/hosts/{host_id}/token")
+    async def delete_host_token(request: Request, host_id: str) -> dict[str, Any]:
+        """Revoke an external host's per-host token and disconnect its tunnel."""
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        try:
+            await asyncio.to_thread(host_store.revoke_host_token, canonical_id, owner)
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        conn = host_registry.get(canonical_id)
+        if conn is not None and conn.authenticated_with_host_token:
+            conn.retirement_reason = "token_revoked"
+            conn.close_requested_code = 4004
+            conn.close_requested_reason = "host token revoked"
+            with contextlib.suppress(asyncio.QueueFull):
+                conn.outbound_queue.put_nowait(None)
+            close_ws: Any = getattr(conn.ws, "close", None)
+            if close_ws is not None:
+                with contextlib.suppress(Exception):
+                    await close_ws(code=4004, reason="host token revoked")
+
+        return {"host_id": canonical_id, "revoked": True}
 
     return router
