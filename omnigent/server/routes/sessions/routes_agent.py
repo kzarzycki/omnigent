@@ -235,7 +235,7 @@ def register_agent_routes(
             managed = None
             if conv is not None and conv.host_id is not None and host_store is not None:
                 managed = await asyncio.to_thread(
-                    host_store.resolve_launch_token, conv.host_id, managed_token
+                    host_store.resolve_tunnel_token, conv.host_id, managed_token
                 )
             if managed is None:
                 raise HTTPException(status_code=401, detail="unauthenticated host")
