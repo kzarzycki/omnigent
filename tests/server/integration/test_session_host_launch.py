@@ -1557,8 +1557,10 @@ async def test_host_reconnect_on_another_replica_redirects_without_failing_input
 ) -> None:
     """A host returning elsewhere during grace must not create a failed turn."""
     from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import _host_launch
     from omnigent.server.routes import sessions as sessions_module
 
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     session_id = await _offline_native_host_session(client, app)
     set_runner_client(None)
     monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
@@ -5672,7 +5674,10 @@ async def test_switch_host_stops_before_releasing_the_old_binding(
     first_comm = await _connect_host(app)
     session = await _inline_launch_session(client, first_comm)
     _shared_runner_family["moving"] = session["id"]
+    from omnigent.server.routes import _host_launch
+
     target_app = _host_app(db_uri, tmp_path)
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     target_host_id = "b2345678901234567890123456789012"
     second_comm = await _connect_host(target_app, target_host_id, name="workstation")
     if runner_on_target:
