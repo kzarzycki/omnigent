@@ -1990,6 +1990,7 @@ def create_app(
     github_store: Any | None = None,  # GithubConnectionStore — GitHub App integration
     databricks_config: Any | None = None,  # DatabricksConfig — Databricks Connect
     databricks_store: Any | None = None,  # DatabricksConnectionStore — Databricks Connect
+    harness_credential_store: Any | None = None,  # HarnessCredentialStore — per-user harness creds
     mcp_registry: Any | None = None,
     mcp_gateway_backend: McpGatewayBackend | None = None,
     sharing_mode: SharingMode | Callable[[], SharingMode] | None = None,
@@ -2971,6 +2972,7 @@ def create_app(
             f"{_provider.name}_client",
             _provider.client_factory(_cfg) if _on else None,
         )
+    app.state.harness_credential_store = harness_credential_store
     # Managed-sandbox owner identity: a launcher that acts as the host's owner
     # (e.g. the `databricks` provider) resolves that user's
     # connected credential through these, keyed by connection provider.
@@ -5899,6 +5901,20 @@ def create_app(
             create_host_credentials_router(host_store),
             prefix="/v1",
             tags=["hosts"],
+        )
+
+    if harness_credential_store is not None:
+        from omnigent.server.routes.harness_credentials import create_harness_credentials_router
+
+        app.include_router(
+            create_harness_credentials_router(
+                harness_credential_store,
+                host_store,
+                auth_provider=auth_provider,
+                server_config=resolved_server_config,
+            ),
+            prefix="/v1",
+            tags=["credentials"],
         )
 
     if mcp_registry is not None:

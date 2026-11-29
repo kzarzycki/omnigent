@@ -77,13 +77,23 @@ def _make_vault() -> SecretCipher:
     return VaultSecretCipher(VAULT_KEY, client=client)
 
 
-@pytest.fixture(params=["kms", "vault"])
+def _make_local_key() -> SecretCipher:
+    from omnigent.stores.credential_store.local_key_cipher import LocalKeySecretCipher
+
+    return LocalKeySecretCipher.from_raw_key(os.urandom(32))
+
+
+@pytest.fixture(params=["kms", "vault", "local_key"])
 def cipher(request: pytest.FixtureRequest) -> SecretCipher:
-    return _make_kms() if request.param == "kms" else _make_vault()
+    if request.param == "kms":
+        return _make_kms()
+    if request.param == "local_key":
+        return _make_local_key()
+    return _make_vault()
 
 
 def test_satisfies_port(cipher: SecretCipher) -> None:
-    # The whole point: both backends satisfy the SAME runtime-checkable port.
+    # The whole point: all backends satisfy the SAME runtime-checkable port.
     assert isinstance(cipher, SecretCipher)
 
 
@@ -150,6 +160,7 @@ def _clear_backend_env(mp: pytest.MonkeyPatch) -> None:
         CREDENTIAL_CIPHER_ENV_VAR,
         CREDENTIAL_KMS_KEY_ENV_VAR,
         CREDENTIAL_VAULT_KEY_ENV_VAR,
+        "OMNIGENT_CREDENTIAL_KEY_FILE",
     ):
         mp.delenv(var, raising=False)
 
