@@ -1307,3 +1307,25 @@ class TestUserInputForkPreambleStripping:
             conversation_id=_CID,
         )
         assert events == []
+
+    def test_literal_open_tag_in_user_text_survives_plain_and_forked_turns(self) -> None:
+        """Literal open/close tags in user text are preserved on plain and forked turns."""
+        from omnigent.native.fork_preamble import wrap_fork_preamble
+
+        for user_text in (
+            "what does <omnigent_fork_history> mean?",
+            "explain <omnigent_fork_history>X</omnigent_fork_history> tag",
+            "<omnigent_fork_history> is a sentinel tag",
+        ):
+            plain_events = map_step_to_events(self._user_step(user_text), conversation_id=_CID)
+            assert len(plain_events) == 1
+            assert plain_events[0].data["item_data"]["content"] == [
+                {"type": "input_text", "text": user_text}
+            ]
+
+            wrapped = wrap_fork_preamble("You: prior turn\n\nAssistant: prior reply", user_text)
+            fork_events = map_step_to_events(self._user_step(wrapped), conversation_id=_CID)
+            assert len(fork_events) == 1
+            assert fork_events[0].data["item_data"]["content"] == [
+                {"type": "input_text", "text": user_text}
+            ]

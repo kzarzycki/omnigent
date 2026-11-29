@@ -21,8 +21,8 @@ _FORK_HISTORY_HEADER = "This session was forked. Here is the conversation so far
 _FORK_HISTORY_FOOTER = "(End of prior conversation. Please continue from here.)"
 
 _FORK_HISTORY_RE = re.compile(
-    rf"{re.escape(FORK_HISTORY_OPEN_TAG)}.*?{re.escape(FORK_HISTORY_CLOSE_TAG)}"
-    rf"|{re.escape(FORK_HISTORY_OPEN_TAG)}.*",
+    rf"\A\s*(?:{re.escape(FORK_HISTORY_OPEN_TAG)}\n.*?{re.escape(FORK_HISTORY_CLOSE_TAG)}"
+    rf"|{re.escape(FORK_HISTORY_OPEN_TAG)}\n.*)",
     re.DOTALL,
 )
 
@@ -89,15 +89,17 @@ def wrap_fork_preamble(preamble: str, user_text: str) -> str:
 
 
 def strip_fork_preamble(text: str) -> str:
-    """Remove any injected fork-history sentinel block from a mirrored user turn.
+    """Remove a leading injected fork-history sentinel block from a mirrored user turn.
 
-    Non-fork text without the open sentinel is returned untouched so normal
-    whitespace and formatting are preserved. An unterminated block strips to
-    end-of-text so a truncated paste never leaks raw history into the timeline.
+    Only a sentinel block at the start of *text* is stripped (once), so literal
+    sentinel tags inside the user's own message survive untouched on both plain
+    and forked turns. An unterminated leading block strips to end-of-text so a
+    truncated paste never leaks raw history into the timeline.
 
     :param text: Raw user-turn text reported by the native harness.
-    :returns: User-turn text with the injected fork-history block removed.
+    :returns: User-turn text with the leading injected fork-history block removed.
     """
-    if FORK_HISTORY_OPEN_TAG not in text:
+    stripped, count = _FORK_HISTORY_RE.subn("", text, count=1)
+    if not count:
         return text
-    return _FORK_HISTORY_RE.sub("", text).strip()
+    return stripped.strip()
