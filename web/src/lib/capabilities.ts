@@ -16,6 +16,7 @@
  */
 
 import { hostFetch } from "./host";
+import { canonicalNativeHarness } from "./nativeHarnessModes";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -416,6 +417,86 @@ export interface ServerInfo {
    * an older server, which means no restriction.
    */
   picker?: PickerCuration;
+  /** Per-harness and per-model default permission modes from server config. */
+  default_permission_modes?: DefaultPermissionModes;
+}
+
+/** Per-harness and per-model default permission modes from ``/v1/info``. */
+export interface DefaultPermissionModes {
+  harnesses: Record<string, string>;
+  models: Record<string, string>;
+}
+
+function parseStringRecord(raw: unknown): Record<string, string> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const k = key.trim();
+    if (k && typeof value === "string" && value.trim() !== "") {
+      result[k] = value.trim();
+    }
+  }
+  return result;
+}
+
+function parseDefaultPermissionModes(raw: unknown): DefaultPermissionModes | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  return {
+    harnesses: parseStringRecord(value.harnesses),
+    models: parseStringRecord(value.models),
+  };
+}
+
+const MODEL_VARIANT_SUFFIX = /\[[^[\]]*\]$/;
+
+function normalizePermissionModeAlias(harness: string, mode: string): string {
+  const lowered = mode.toLowerCase();
+  if (
+    harness === "antigravity-native" &&
+    (lowered === "bypass" || lowered === "bypasspermissions")
+  ) {
+    return "skip";
+  }
+  return mode;
+}
+
+/**
+ * Resolve the server-configured default permission mode for a harness and
+ * optional model: model default beats harness default, else null.
+ */
+export function resolveDefaultPermissionMode(
+  harness: string | null | undefined,
+  model?: string | null,
+  config: DefaultPermissionModes | null | undefined = cachedServerInfo?.default_permission_modes,
+): string | null {
+  if (!harness || !config) return null;
+  const canonical = canonicalNativeHarness(harness);
+  const trimmedModel = model?.trim() ?? "";
+  if (trimmedModel) {
+    const exact = trimmedModel.toLowerCase();
+    const base = exact.replace(MODEL_VARIANT_SUFFIX, "");
+    let matched: string | null = null;
+    for (const [configuredModel, configuredMode] of Object.entries(config.models)) {
+      if (configuredModel.trim().toLowerCase() === exact) {
+        matched = configuredMode;
+        break;
+      }
+    }
+    if (matched === null) {
+      for (const [configuredModel, configuredMode] of Object.entries(config.models)) {
+        if (configuredModel.trim().toLowerCase().replace(MODEL_VARIANT_SUFFIX, "") === base) {
+          matched = configuredMode;
+          break;
+        }
+      }
+    }
+    if (matched !== null) {
+      return normalizePermissionModeAlias(canonical, matched);
+    }
+  }
+  const harnessDefault = config.harnesses[canonical];
+  return harnessDefault ? normalizePermissionModeAlias(canonical, harnessDefault) : null;
 }
 
 /** The deployment's New Chat picker curation, as reported by ``/v1/info``. */
@@ -808,6 +889,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             : [],
           branding: parseBranding(data.branding),
           picker: parsePicker(data.picker),
+          default_permission_modes: parseDefaultPermissionModes(data.default_permission_modes),
         };
         return cachedServerInfo;
       }
