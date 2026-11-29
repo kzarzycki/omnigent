@@ -2486,14 +2486,22 @@ async def test_external_host_token_mint_connect_revoke_and_scope(db_uri: str) ->
         == 403
     )
 
-    # Owner revokes: live connection closes and reconnect with revoked token is refused.
-    revoked = client.delete(
-        f"/v1/hosts/{host_id}/token",
-        headers={"x-test-user": "alice@example.com"},
-    )
+    # Owner revokes on the same event loop: live tunnel closes with 4004 and reconnect is refused.
+    import httpx
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as async_client:
+        revoked = await async_client.delete(
+            f"/v1/hosts/{host_id}/token",
+            headers={"x-test-user": "alice@example.com"},
+        )
     assert revoked.status_code == 200
     assert revoked.json() == {"host_id": host_id, "revoked": True}
-    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    live_close = await comm.receive_output(timeout=budget(1.0))
+    assert live_close["type"] == "websocket.close"
+    assert live_close["code"] == 4004
+    await comm.send_input({"type": "websocket.disconnect", "code": 4004})
 
     retry_comm = ApplicationCommunicator(app, scope)
     await retry_comm.send_input({"type": "websocket.connect"})

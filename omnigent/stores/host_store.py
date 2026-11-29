@@ -808,16 +808,31 @@ class HostStore:
                 .values(updated_at=updated_at)
             )
             if managed_token is not None:
-                statement = statement.where(
-                    SqlHost.token_hash == hash_host_launch_token(managed_token),
+                managed_valid = and_(
                     SqlHost.token_expires_at.is_not(None),
-                    SqlHost.status == encode_host_status("online"),
                     SqlHost.sandbox_provider.is_not(None),
                     SqlHost.sandbox_id.is_not(None),
                     or_(
                         SqlHost.terminating_sandbox_id.is_(None),
                         SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,
                     ),
+                )
+                if token_ttl_s is not None:
+                    host_kind_clause = managed_valid
+                else:
+                    external_valid = and_(
+                        SqlHost.sandbox_provider.is_(None),
+                        SqlHost.sandbox_id.is_(None),
+                        or_(
+                            SqlHost.token_expires_at.is_(None),
+                            SqlHost.token_expires_at >= updated_at,
+                        ),
+                    )
+                    host_kind_clause = or_(managed_valid, external_valid)
+                statement = statement.where(
+                    SqlHost.token_hash == hash_host_launch_token(managed_token),
+                    SqlHost.status == encode_host_status("online"),
+                    host_kind_clause,
                 )
                 if token_ttl_s is not None:
                     row = session.get(SqlHost, (current_workspace_id(), host_id))
@@ -1584,7 +1599,11 @@ class HostStore:
             if not hmac.compare_digest(row.token_hash, hash_host_launch_token(token)):
                 return None
             if row.sandbox_id is not None or row.sandbox_provider is not None:
-                if row.token_expires_at is None or row.token_expires_at < now_epoch():
+                if (
+                    row.sandbox_id is None
+                    or row.token_expires_at is None
+                    or row.token_expires_at < now_epoch()
+                ):
                     return None
                 return _row_to_host(row)
             if row.token_expires_at is not None and row.token_expires_at < now_epoch():

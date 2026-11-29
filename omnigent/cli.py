@@ -11977,7 +11977,7 @@ def host_token_create(
         resp = _httpx.post(
             f"{base_url}/v1/hosts/{target_host_id}/token",
             json=payload,
-            headers=_remote_headers(base_url),
+            headers=_remote_headers(base_url, host_id=target_host_id),
             timeout=15.0,
             verify=client_ssl_context(),
         )
@@ -12023,7 +12023,7 @@ def host_token_revoke(
     try:
         resp = _httpx.delete(
             f"{base_url}/v1/hosts/{target_host_id}/token",
-            headers=_remote_headers(base_url),
+            headers=_remote_headers(base_url, host_id=target_host_id),
             timeout=15.0,
             verify=client_ssl_context(),
         )

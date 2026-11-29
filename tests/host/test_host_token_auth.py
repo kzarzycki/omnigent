@@ -66,3 +66,67 @@ def test_host_connect_headers_use_token_file_and_runners_never_inherit_it(
     # Neither token env var may leak into spawned runner environments.
     assert HOST_TOKEN_ENV_VAR not in _RUNNER_ENV_ALLOWLIST
     assert HOST_TOKEN_FILE_ENV_VAR not in _RUNNER_ENV_ALLOWLIST
+
+
+def test_cli_host_token_create_and_revoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`omnigent host token create` and `revoke` call the token endpoints cleanly."""
+    import httpx
+    from click.testing import CliRunner
+
+    from omnigent.cli import cli
+
+    host_id = "11111111222233334444555566667777"
+    seen: list[tuple[str, str]] = []
+
+    def _fake_post(url: str, **kwargs):
+        seen.append(("POST", url))
+        return httpx.Response(
+            200,
+            json={"host_id": host_id, "token": "minted-tok-123", "expires_at": None},
+            request=httpx.Request("POST", url),
+        )
+
+    def _fake_delete(url: str, **kwargs):
+        seen.append(("DELETE", url))
+        return httpx.Response(
+            200,
+            json={"host_id": host_id, "revoked": True},
+            request=httpx.Request("DELETE", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setattr(httpx, "delete", _fake_delete)
+
+    runner = CliRunner()
+    created = runner.invoke(
+        cli,
+        [
+            "host",
+            "token",
+            "create",
+            "--server",
+            "https://omnigent.example.com",
+            "--host-id",
+            host_id,
+        ],
+    )
+    assert created.exit_code == 0, created.output
+    assert "minted-tok-123" in created.output
+
+    revoked = runner.invoke(
+        cli,
+        [
+            "host",
+            "token",
+            "revoke",
+            "--server",
+            "https://omnigent.example.com",
+            "--host-id",
+            host_id,
+        ],
+    )
+    assert revoked.exit_code == 0, revoked.output
+    assert seen == [
+        ("POST", f"https://omnigent.example.com/v1/hosts/{host_id}/token"),
+        ("DELETE", f"https://omnigent.example.com/v1/hosts/{host_id}/token"),
+    ]

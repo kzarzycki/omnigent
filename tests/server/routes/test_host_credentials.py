@@ -135,12 +135,31 @@ def test_resolver_fault_degrades_to_connected_false() -> None:
 
 
 def test_external_host_token_rejected_by_credential_broker(db_uri: str) -> None:
-    """External persistent host tokens must never unlock sandbox credential brokering."""
+    """External tokens fail credential brokering (401); sandboxes reject token API (409)."""
+    from omnigent.db.utils import now_epoch
+    from omnigent.server.auth import AuthProvider
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes.hosts import create_hosts_router
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from omnigent.stores.host_store import HostStore
+
+    class _HeaderAuth(AuthProvider):
+        def get_user_id(self, request) -> str | None:
+            return request.headers.get("x-test-user")
 
     host_store = HostStore(db_uri)
     host_id = "22222222333344445555666677778888"
+    sandbox_id = "66666666777788889999000011112222"
     host_store.set_host_token(host_id, "alice@example.com", "external-tok", name="dev-box")
+    host_store.register_managed_host(
+        host_id=sandbox_id,
+        name="sb",
+        user_id="alice@example.com",
+        token="sandbox-tok",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now_epoch() + 3600,
+    )
 
     github_store = GithubConnectionStore(db_uri, SecretBox("enc-secret"))
     github_store.upsert(
@@ -153,6 +172,15 @@ def test_external_host_token_rejected_by_credential_broker(db_uri: str) -> None:
     app.state.github_store = github_store
     app.state.github_client = None
     app.include_router(create_host_credentials_router(host_store), prefix="/v1")
+    app.include_router(
+        create_hosts_router(
+            HostRegistry(),
+            host_store,
+            SqlAlchemyConversationStore(db_uri),
+            auth_provider=_HeaderAuth(),
+        ),
+        prefix="/v1",
+    )
     tc = TestClient(app)
 
     resp = tc.get(
@@ -160,3 +188,17 @@ def test_external_host_token_rejected_by_credential_broker(db_uri: str) -> None:
         headers={MANAGED_HOST_TOKEN_HEADER: "external-tok"},
     )
     assert resp.status_code == 401
+    assert (
+        tc.post(
+            f"/v1/hosts/{sandbox_id}/token",
+            headers={"x-test-user": "alice@example.com"},
+        ).status_code
+        == 409
+    )
+    assert (
+        tc.delete(
+            f"/v1/hosts/{sandbox_id}/token",
+            headers={"x-test-user": "alice@example.com"},
+        ).status_code
+        == 409
+    )

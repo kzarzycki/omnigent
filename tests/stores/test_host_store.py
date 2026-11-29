@@ -2474,6 +2474,12 @@ def test_external_host_token_mint_rotate_revoke_and_isolation(db_uri: str) -> No
     )
     assert connected.status == "online"
 
+    # Heartbeat advances updated_at for an active external host token.
+    future_ts = connected.updated_at + 120
+    store.heartbeat(host_id, managed_token="tok-v1", observed_at=future_ts)
+    refreshed = store.get_host(host_id)
+    assert refreshed is not None and refreshed.updated_at == future_ts
+
     # Rotation atomically invalidates the previous token.
     store.set_host_token(host_id, "alice@example.com", "tok-v2")
     assert store.resolve_tunnel_token(host_id, "tok-v1") is None
@@ -2487,9 +2493,14 @@ def test_external_host_token_mint_rotate_revoke_and_isolation(db_uri: str) -> No
         store.revoke_host_token(host_id, "bob@example.com")
     assert exc_info.value.code is ErrorCode.FORBIDDEN
 
-    # Revocation clears the token immediately.
+    # Revocation clears the token immediately and stops heartbeats.
     assert store.revoke_host_token(host_id, "alice@example.com") is True
     assert store.resolve_tunnel_token(host_id, "tok-v2") is None
+    before_revoked_hb = store.get_host(host_id)
+    assert before_revoked_hb is not None
+    store.heartbeat(host_id, managed_token="tok-v2", observed_at=future_ts + 120)
+    after_revoke = store.get_host(host_id)
+    assert after_revoke is not None and after_revoke.updated_at == before_revoked_hb.updated_at
     with pytest.raises(ValueError, match="no longer valid"):
         store.upsert_on_connect(
             host_id=host_id,
@@ -2516,3 +2527,17 @@ def test_external_host_token_mint_rotate_revoke_and_isolation(db_uri: str) -> No
         store.revoke_host_token(sandbox_host_id, "alice@example.com")
     assert exc_info.value.code is ErrorCode.CONFLICT
     assert store.resolve_launch_token(sandbox_host_id, "sandbox-tok") is not None
+
+    # A reaped managed sandbox row (sandbox_id cleared, sandbox_provider still set)
+    # must be rejected by resolve_tunnel_token just like resolve_launch_token.
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlHost
+
+    with store._session("test_reap_sandbox_id") as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == sandbox_host_id).values(sandbox_id=None)
+        )
+        session.commit()
+    assert store.resolve_launch_token(sandbox_host_id, "sandbox-tok") is None
+    assert store.resolve_tunnel_token(sandbox_host_id, "sandbox-tok") is None
