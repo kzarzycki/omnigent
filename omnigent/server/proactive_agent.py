@@ -150,10 +150,20 @@ def _free_task_id(store: Any, user_id: str | None) -> str | ScheduledTask:
     checked before an empty one is reused: purging an earlier registration's
     row can empty a slot below the live task.
     """
+    slot_ids = [proactive_task_id(user_id, slot=slot) for slot in range(_MAX_TASK_SLOTS)]
+    get_many = getattr(store, "get_many", None)
+    existing_by_id: dict[str, ScheduledTask]
+    if callable(get_many):
+        existing_by_id = store.get_many(slot_ids)
+    else:
+        existing_by_id = {
+            task_id: existing
+            for task_id in slot_ids
+            if (existing := store.get(task_id)) is not None
+        }
     free: str | None = None
-    for slot in range(_MAX_TASK_SLOTS):
-        task_id = proactive_task_id(user_id, slot=slot)
-        existing = store.get(task_id)
+    for task_id in slot_ids:
+        existing = existing_by_id.get(task_id)
         if existing is None:
             free = free or task_id
         elif existing.state != "deleted":
