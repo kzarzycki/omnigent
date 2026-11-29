@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
+from omnigent.server.machine_access import is_cloud_session_harness, spec_harness_id
 
 if TYPE_CHECKING:
     from omnigent.entities import Agent
@@ -97,7 +97,7 @@ def check_host_allows_agent(
             loaded = agent_cache.load(
                 agent.id, agent.bundle_location, expand_env=agent.operator_authored
             )
-            if spec_harness_id(loaded.spec) == CLOUD_SESSION_HARNESS:
+            if is_cloud_session_harness(spec_harness_id(loaded.spec)):
                 return
         except Exception:
             # A spec that can't be read can't be shown to be a cloud bridge.

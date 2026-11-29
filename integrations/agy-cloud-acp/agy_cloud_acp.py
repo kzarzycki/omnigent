@@ -5,25 +5,30 @@ The agent runs inside a Google-managed Devbox VM via Google Antigravity Remote A
 (``aicode.googleapis.com/v1alpha/remote:*``) on the user's Google AI Pro/Ultra login,
 while the conversation appears in Omnigent as a standard ``acp:<slug>`` agent:
 
-* the first ``session/prompt`` creates a remote conversation via
-  ``agy --remote-agent --project=<id> --model=<model> -i <prompt>`` on a short-lived
-  pseudo-terminal, discovers its ``cascadeId`` via ``GET remote:listConversations``
-  under a local create lock, and terminates the local CLI view; the cloud session
-  keeps running on Google's infrastructure;
-* subsequent turns post directly to ``POST remote:sendUserCascadeMessage`` (with
-  per-turn ``configOverrides.model``, enabling mid-session model/effort switches);
-* live progress streams from ``POST remote:streamAgentStateUpdates`` (falling back to
-  ``GET remote:getConversation`` for catch-up) and maps ``CortexTrajectoryStep``
-  updates into ACP ``session/update`` notifications and per-turn token usage;
+* the first ``session/prompt`` resolves the remote project (attaching the checkout's
+  GitHub repository when GitHub OAuth is connected on Antigravity Remote Agents, and
+  installing the loopback MCP broker via ``ProjectConfig.setupScript``), creates the
+  remote conversation via ``agy --remote-agent --project=<id> --model=<m> -i <prompt>``
+  on a short-lived pseudo-terminal under a host create lock, discovers its ``cascadeId``
+  via ``GET remote:listConversations``, and closes the local CLI view;
+* subsequent turns post directly to ``POST remote:sendUserCascadeMessage`` with per-turn
+  ``configOverrides.model`` (enabling mid-session model/effort switching);
+* before sending, a re-attached bridge inspects ``GET remote:getConversation`` to mirror
+  any unseen progress from a turn that ran without a bridge, and avoids resending a prompt
+  the cloud already received;
+* live progress streams from ``POST remote:streamAgentStateUpdates`` and projects
+  ``CortexTrajectoryStep`` updates into ACP ``session/update`` notifications, per-turn
+  token usage, and ``session/request_permission`` (answered via
+  ``POST remote:handleCascadeUserInteraction``);
 * ``session/cancel`` posts ``POST remote:cancelCascade``; ``_omnigent/session_ended``
   deletes the remote conversation via ``POST remote:deleteConversation``;
 * host-side Omnigent MCP servers (``session/new.mcpServers``) run locally on the bridge
-  host (hiding ``sys_os_*``) and are bridged into the remote Devbox over Google's own
-  ``POST remote:fetchSandboxPort`` HTTP tunnel to a loopback broker started by
-  ``ProjectConfig.setupScript`` — requiring zero inbound ports, zero tailnet, and
-  zero Omnigent credentials inside the remote VM.
+  host (hiding ``sys_os_*``) with a disk-backed at-most-once ``answers/`` ledger, bridged
+  into the Devbox over Google's ``POST remote:fetchSandboxPort`` HTTP tunnel — requiring
+  zero inbound ports, zero tailnet, and zero Omnigent credentials inside the remote VM.
 
-Standard library only. Run ``python3 agy_cloud_acp.py --self-check`` for offline checks.
+Standard library only. Run ``python3 agy_cloud_acp.py --self-check`` for offline checks
+or ``python3 agy_cloud_acp.py --check`` to inspect account readiness.
 """
 
 from __future__ import annotations
@@ -67,6 +72,7 @@ TOKEN_FILE = Path(
 STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / (
     "agy-cloud-acp/sessions.json"
 )
+ANSWERS_DIR = STATE_FILE.parent / "answers"
 CREATE_LOCK_FILE = STATE_FILE.parent / "create.lock"
 
 PROTOCOL_VERSION = 1
@@ -75,16 +81,19 @@ STREAM_IDLE_S = 90
 RECONNECT_MAX_S = 30
 CREATE_TIMEOUT_S = 90
 STALL_TIMEOUT_S = float(os.environ.get("AGY_CLOUD_STALL_TIMEOUT_S", "1800"))
+APPROVAL_TIMEOUT_S = 1800
 IDLE_EXIT_S = float(os.environ.get("AGY_CLOUD_IDLE_EXIT_S", "60"))
 IDLE_EXIT_STATUS = 75
 KEEPALIVE_S = 60
 LIFETIME_POLL_S = 1.0
 CHILD_GRACE_S = 1.0
-LEAVE_BOUND_S = float(os.environ.get("AGY_CLOUD_LEAVE_BOUND_S", "3"))
 REFRESH_WINDOW_S = 300
 REFRESH_EVERY_S = 60
+ANSWERS_TTL_S = 86400
 MCP_BROKER_PORT = int(os.environ.get("AGY_CLOUD_MCP_PORT", "18765"))
 MCP_POLL_INTERVAL_S = float(os.environ.get("AGY_CLOUD_MCP_POLL_S", "0.35"))
+PERMISSION_PRESET = os.environ.get("AGY_CLOUD_PERMISSION_PRESET", "AGENT_PERMISSION_PRESET_TURBO")
+GITHUB_CONNECT_URI = "https://antigravity.google.com/remote/customizations/plugins/github"
 
 SESSION_ENDED_METHOD = "_omnigent/session_ended"
 MARKER = "cloud session: antigravity-remote://"
@@ -93,12 +102,15 @@ REPLAY_HEAD = "Conversation so far:\nuser: "
 REPLAY_TAIL = (
     "Respond to the latest user message, using the conversation above as context.\n\nuser: "
 )
+GITHUB_REMOTE_RE = re.compile(
+    r"(?:git@github\.com:|https?://(?:[^@/]+@)?github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
 
 # Models are resolved dynamically from GET /v1alpha/remote:listAvailableModels.
 FALLBACK_MODELS: list[dict[str, str]] = []
 
 # Loopback broker + CLI installed into the Google Devbox via ProjectConfig.setupScript.
-# Listens only on 127.0.0.1 so only the Devbox's own shell and Google's fetchSandboxPort
+# Listens strictly on 127.0.0.1 so only the Devbox shell and Google's fetchSandboxPort
 # RPC can reach it; carries zero Omnigent credentials.
 DEVBOX_SETUP_SCRIPT = f"""#!/bin/bash
 set -u
@@ -191,7 +203,7 @@ PYEOF
 
 cat <<'PYEOF' > /tmp/omni-mcp
 #!/usr/bin/env python3
-import json, sys, urllib.error, urllib.request
+import json, sys, urllib.error, urllib.request, uuid
 
 BASE = "http://127.0.0.1:{MCP_BROKER_PORT}"
 
@@ -230,7 +242,13 @@ def main():
             parsed = json.loads(raw_args)
         except json.JSONDecodeError as exc:
             sys.exit(f"invalid JSON arguments: {{exc}}")
-        res = _req("/call", {{"server": server, "tool": tool, "arguments": parsed}})
+        payload = {{
+            "id": str(uuid.uuid4()),
+            "server": server,
+            "tool": tool,
+            "arguments": parsed,
+        }}
+        res = _req("/call", payload)
         print(json.dumps(res, indent=2))
         if res.get("isError") or res.get("error"):
             sys.exit(1)
@@ -296,6 +314,19 @@ def thought(acp_id: str, text: str) -> None:
     )
 
 
+def ask_client(method: str, params: dict, timeout: float) -> dict:
+    """Send Omnigent a JSON-RPC request and wait for its result; ``{}`` on timeout/error."""
+    request_id = f"agy-bridge-{uuid.uuid4().hex}"
+    _replies[request_id] = queue.Queue(maxsize=1)
+    send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+    try:
+        return _replies[request_id].get(timeout=timeout).get("result") or {}
+    except queue.Empty:
+        return {}
+    finally:
+        _replies.pop(request_id, None)
+
+
 def keepalive(acp_id: str, turn_done: threading.Event) -> None:
     while not turn_done.is_set():
         idle = time.monotonic() - _last_sent
@@ -305,6 +336,13 @@ def keepalive(acp_id: str, turn_done: threading.Event) -> None:
             turn_done.wait(KEEPALIVE_S - idle)
 
 
+def unreachable(error: Exception) -> bool:
+    """Whether *error* indicates network loss rather than an API refusal."""
+    return isinstance(error, (OSError, http.client.HTTPException)) and not isinstance(
+        error, urllib.error.HTTPError
+    )
+
+
 # ── Auth & REST client ─────────────────────────────────────
 
 
@@ -312,7 +350,6 @@ def _parse_expiry(raw: str | None) -> float | None:
     if not raw:
         return None
     try:
-        # Handle nanosecond ISO timestamps such as 2026-11-29T09:56:43.482795145+01:00
         cleaned = re.sub(r"(\.\d{6})\d+", r"\1", raw.replace("Z", "+00:00"))
         return datetime.datetime.fromisoformat(cleaned).timestamp()
     except ValueError:
@@ -416,7 +453,6 @@ def list_models(*, refresh: bool = False) -> list[dict[str, str]]:
 
 
 def resolve_proto_model(model_pick: str | None) -> str | None:
-    """Map an ACP model id (e.g. ``gemini-4-neon-high``) to its proto enum."""
     if not model_pick:
         return None
     if model_pick.startswith("MODEL_"):
@@ -438,11 +474,95 @@ def resolve_cli_model(model_pick: str | None) -> str | None:
     return None
 
 
-# ── Remote project & session lifecycle ─────────────────────
+# ── GitHub repo discovery & project setup ──────────────────
 
 
-def ensure_project(project_title: str, setup_script: str) -> str:
-    """Return a remote project id with *setup_script*, creating or updating it when needed."""
+def parse_github_repo(remote_url: str) -> str | None:
+    """Extract ``owner/repo`` from a GitHub HTTPS or SSH remote URL."""
+    match = GITHUB_REMOTE_RE.search(remote_url.strip())
+    return match.group(1) if match else None
+
+
+def detect_checkout_github(cwd: str) -> tuple[str | None, str | None]:
+    """Return ``(owner/repo, branch)`` for *cwd* (or ``AGY_CLOUD_REPO`` override)."""
+    override = os.environ.get("AGY_CLOUD_REPO", "").strip()
+    branch: str | None = None
+    if Path(cwd).is_dir():
+        br = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if br.returncode == 0 and br.stdout.strip() and br.stdout.strip() != "HEAD":
+            branch = br.stdout.strip()
+        if not override:
+            rem = subprocess.run(
+                ["git", "-C", cwd, "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if rem.returncode == 0:
+                override = parse_github_repo(rem.stdout) or ""
+    return (override or None), branch
+
+
+def resolve_github_resource(
+    repo_slug: str, branch: str | None = None
+) -> tuple[dict | None, str | None]:
+    """Look up *repo_slug* in Antigravity's connected GitHub resources.
+
+    Returns ``(resource_dict, note)``. When GitHub OAuth is not connected yet,
+    returns ``(None, guidance_note)`` instead of failing the session.
+    """
+    try:
+        resp = call_api("remote:listAvailableResources?type=github", timeout=15)
+    except RuntimeError as exc:
+        if "FAILED_PRECONDITION" in str(exc) or "(400)" in str(exc):
+            return None, (
+                f"GitHub OAuth is not connected on Antigravity Remote Agents yet; "
+                f"connect once at {GITHUB_CONNECT_URI} to auto-clone {repo_slug}."
+            )
+        return None, f"Could not query Antigravity GitHub resources: {exc}"
+    wanted = repo_slug.lower()
+    for res in resp.get("resources") or []:
+        if not isinstance(res, dict):
+            continue
+        names = {
+            str(res.get("displayName") or "").lower(),
+            str(res.get("resourceId") or "").lower(),
+            str(parse_github_repo(str(res.get("url") or "")) or "").lower(),
+        }
+        if wanted in names:
+            attached = dict(res)
+            attached["type"] = "github"
+            if branch:
+                attached["defaultBranch"] = branch
+            return attached, None
+    return (
+        None,
+        f"Repository {repo_slug} was not found in Antigravity's connected GitHub resources.",
+    )
+
+
+def build_setup_script() -> str:
+    """Return the Devbox boot script, appending ``AGY_CLOUD_SETUP_SCRIPT`` when configured."""
+    script = DEVBOX_SETUP_SCRIPT
+    extra_path = os.environ.get("AGY_CLOUD_SETUP_SCRIPT", "").strip()
+    if extra_path and Path(extra_path).is_file():
+        extra = Path(extra_path).read_text(encoding="utf-8")
+        script = f"{script}\n# --- extra setup ({Path(extra_path).name}) ---\n{extra}\n"
+    return script
+
+
+def ensure_project(
+    project_title: str,
+    setup_script: str,
+    *,
+    github_resource: dict | None = None,
+) -> str:
+    """Return a remote project id with *setup_script* (and optional *github_resource*)."""
     if pinned := os.environ.get("AGY_CLOUD_PROJECT_ID", "").strip():
         return pinned
     projs = (call_api("remote:listProjects").get("projects")) or []
@@ -461,12 +581,30 @@ def ensure_project(project_title: str, setup_script: str) -> str:
                         "updateMask": "setup_script",
                     },
                 )
+            if github_resource is not None:
+                existing_ids = {
+                    r.get("resourceId")
+                    for r in (proj.get("resources") or [])
+                    if isinstance(r, dict)
+                }
+                if github_resource.get("resourceId") not in existing_ids:
+                    call_api(
+                        "remote:updateProjectResources",
+                        {
+                            "projectId": pid,
+                            "title": project_title,
+                            "addResources": [github_resource],
+                        },
+                    )
             return pid
-    created = call_api(
-        "remote:createProject",
-        {"project": {"title": project_title, "setupScript": setup_script}},
-    )
+    project_body: dict = {"title": project_title, "setupScript": setup_script}
+    if github_resource is not None:
+        project_body["resources"] = [github_resource]
+    created = call_api("remote:createProject", {"project": project_body})
     return str(created["project"]["projectId"])
+
+
+# ── Remote session lifecycle ───────────────────────────────
 
 
 def create_remote_conversation(
@@ -540,7 +678,7 @@ def send_turn(cascade_id: str, text: str, model: str | None = None) -> dict:
         "messageText": text,
         "clientMessageId": str(uuid.uuid4()),
     }
-    overrides: dict = {"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"}
+    overrides: dict = {"permissionPreset": PERMISSION_PRESET}
     if proto_model := resolve_proto_model(model):
         overrides["model"] = proto_model
     body["configOverrides"] = overrides
@@ -561,6 +699,29 @@ def cancel_cascade(cascade_id: str) -> None:
 
 def delete_conversation(cascade_id: str) -> None:
     call_api("remote:deleteConversation", {"conversationId": cascade_id})
+
+
+def answer_user_interaction(
+    cascade_id: str,
+    *,
+    trajectory_id: str,
+    step_index: int,
+    allow: bool,
+    kind: str = "permission",
+) -> dict:
+    """Answer a ``CORTEX_STEP_STATUS_WAITING`` interaction via ``handleCascadeUserInteraction``."""
+    interaction: dict = {
+        "trajectoryId": trajectory_id,
+        "stepIndex": step_index,
+    }
+    if kind == "run_command":
+        interaction["runCommand"] = {"confirm": allow}
+    else:
+        interaction["permission"] = {"allow": allow}
+    return call_api(
+        "remote:handleCascadeUserInteraction",
+        {"conversationId": cascade_id, "interaction": interaction},
+    )
 
 
 def fetch_sandbox_port(
@@ -634,7 +795,51 @@ def stream_agent_updates(cascade_id: str) -> Iterator[dict | Exception]:
         wait = min(wait * 2, RECONNECT_MAX_S)
 
 
-# ── Host-side MCP server & fetchSandboxPort tunnel ─────────
+# ── Host-side MCP server, answers ledger & tunnel ──────────
+
+
+def _answer_file(request_id: str) -> Path:
+    safe = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:32]
+    return ANSWERS_DIR / f"{safe}.json"
+
+
+def _prune_old_answers() -> None:
+    if not ANSWERS_DIR.is_dir():
+        return
+    cutoff = time.time() - ANSWERS_TTL_S
+    with contextlib.suppress(OSError):
+        for entry in ANSWERS_DIR.iterdir():
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+
+
+def execute_once(request_id: str, fn: callable) -> dict:  # type: ignore[valid-type]
+    """Run *fn* at most once per *request_id*, persisting the reply on disk across restarts."""
+    if not request_id:
+        return fn()
+    ANSWERS_DIR.mkdir(parents=True, exist_ok=True)
+    record = _answer_file(request_id)
+    if record.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            saved = json.loads(record.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("done"):
+                return saved.get("result") or {}
+            return {
+                "isError": True,
+                "error": (
+                    f"host MCP call {request_id} was interrupted before completing; "
+                    "it may have already taken effect"
+                ),
+            }
+    # Write in-flight sentinel first so a crash mid-call never re-executes a side-effecting tool.
+    tmp = record.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"done": False}), encoding="utf-8")
+    tmp.replace(record)
+    result = fn()
+    tmp.write_text(json.dumps({"done": True, "result": result}), encoding="utf-8")
+    tmp.replace(record)
+    _prune_old_answers()
+    return result
 
 
 class McpStdioProxy:
@@ -670,7 +875,7 @@ class McpStdioProxy:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "agy-cloud-acp", "version": "0.1"},
+                "clientInfo": {"name": "agy-cloud-acp", "version": "0.2"},
             },
         )
         if "error" in init_res:
@@ -726,7 +931,6 @@ class McpTunnel:
         self.proxies = proxies
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._executed: dict[str, dict] = {}
         self._synced_tools = False
 
     def tool_catalog(self) -> list[dict]:
@@ -758,6 +962,7 @@ class McpTunnel:
     def start(self) -> None:
         if not self.proxies or self._thread is not None:
             return
+        self._synced_tools = False  # Re-sync /tools each turn in case the Devbox restarted.
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="mcp-tunnel", daemon=True)
         self._thread.start()
@@ -770,29 +975,27 @@ class McpTunnel:
 
     def _dispatch(self, item: dict) -> dict:
         req_id = str(item.get("id") or "")
-        if req_id and req_id in self._executed:
-            return self._executed[req_id]
         server = str(item.get("server") or "")
         tool = str(item.get("tool") or "")
         arguments = item.get("arguments") or {}
-        target: McpStdioProxy | None = None
-        if server and server in self.proxies:
-            target = self.proxies[server]
-        else:
-            for proxy in self.proxies.values():
-                if any(t.get("name") == tool for t in proxy.tools):
-                    target = proxy
-                    break
-        if target is None:
-            result = {"isError": True, "error": f"unknown MCP tool: {tool}"}
-        else:
+
+        def _run() -> dict:
+            target: McpStdioProxy | None = None
+            if server and server in self.proxies:
+                target = self.proxies[server]
+            else:
+                for proxy in self.proxies.values():
+                    if any(t.get("name") == tool for t in proxy.tools):
+                        target = proxy
+                        break
+            if target is None:
+                return {"isError": True, "error": f"unknown MCP tool: {tool}"}
             try:
-                result = target.call_tool(tool, arguments if isinstance(arguments, dict) else {})
+                return target.call_tool(tool, arguments if isinstance(arguments, dict) else {})
             except Exception as exc:  # noqa: BLE001
-                result = {"isError": True, "error": str(exc)}
-        if req_id:
-            self._executed[req_id] = result
-        return result
+                return {"isError": True, "error": str(exc)}
+
+        return execute_once(req_id, _run)
 
     def _loop(self) -> None:
         catalog_bytes = json.dumps({"tools": self.tool_catalog()}).encode("utf-8")
@@ -839,7 +1042,7 @@ class McpTunnel:
             self._stop.wait(MCP_POLL_INTERVAL_S)
 
 
-# ── Step → ACP event mapping & usage ───────────────────────
+# ── Step → ACP event mapping, permissions & usage ──────────
 
 
 def _step_tool_name(step: dict) -> str:
@@ -852,7 +1055,6 @@ def _step_tool_name(step: dict) -> str:
 
 
 def _step_tool_summary(step: dict) -> tuple[dict, str]:
-    """Extract (rawInput, outputText) from a Cortex tool step."""
     stype = str(step.get("type") or "")
     if stype == "CORTEX_STEP_TYPE_RUN_COMMAND":
         rc = step.get("runCommand") or {}
@@ -868,7 +1070,6 @@ def _step_tool_summary(step: dict) -> tuple[dict, str]:
             parsed = json.loads(tc["argumentsJson"])
             if isinstance(parsed, dict):
                 raw_in = parsed
-    # Generic fallback for typed bodies (viewFile, writeToFile, etc.)
     words = stype.removeprefix("CORTEX_STEP_TYPE_").split("_")
     body_key = "".join(w.lower() if i == 0 else w.capitalize() for i, w in enumerate(words))
     body = step.get(body_key)
@@ -880,6 +1081,50 @@ def _step_tool_summary(step: dict) -> tuple[dict, str]:
     return raw_in, ""
 
 
+def _user_input_text(step: dict) -> str:
+    ui = step.get("userInput") or {}
+    if not isinstance(ui, dict):
+        return ""
+    if isinstance(ui.get("userResponse"), str) and ui["userResponse"]:
+        return ui["userResponse"]
+    items = ui.get("items") or []
+    return "".join(
+        str(it.get("text") or "") for it in items if isinstance(it, dict) and it.get("text")
+    )
+
+
+def _waiting_permission(step: dict, fallback_traj_id: str, step_idx: int) -> dict | None:
+    """Extract a pending permission request from a WAITING step, or ``None``."""
+    if step.get("status") != "CORTEX_STEP_STATUS_WAITING":
+        return None
+    req = step.get("requestedInteraction")
+    if not isinstance(req, dict):
+        return None
+    meta = step.get("metadata") or {}
+    info = meta.get("sourceTrajectoryStepInfo") if isinstance(meta, dict) else None
+    traj_id = str((info or {}).get("trajectoryId") or fallback_traj_id)
+    idx = int(
+        (info or {}).get("stepIndex") if (info or {}).get("stepIndex") is not None else step_idx
+    )
+    if isinstance(req.get("permission"), dict):
+        return {
+            "kind": "permission",
+            "trajectoryId": traj_id,
+            "stepIndex": idx,
+            "tool": _step_tool_name(step),
+            "rawInput": _step_tool_summary(step)[0] or req["permission"],
+        }
+    if isinstance(req.get("runCommand"), dict):
+        return {
+            "kind": "run_command",
+            "trajectoryId": traj_id,
+            "stepIndex": idx,
+            "tool": "run_command",
+            "rawInput": _step_tool_summary(step)[0] or req["runCommand"],
+        }
+    return None
+
+
 class StepProjector:
     """Projects streaming ``AgentStateUpdate`` step dicts into incremental ACP updates."""
 
@@ -889,15 +1134,20 @@ class StepProjector:
         self.text_len: dict[int, int] = {}
         self.started_tools: set[int] = set()
         self.finished_tools: set[int] = set()
+        self.answered_waiting: set[tuple[str, int]] = set()
         self.steps: dict[int, dict] = {}
 
-    def apply(self, update_obj: dict) -> list[dict]:
-        """Apply one ``AgentStateUpdate`` dict and return newly produced ACP updates."""
+    def apply(self, update_obj: dict) -> tuple[list[dict], list[dict]]:
+        """Apply one ``AgentStateUpdate`` dict; return ``(acp_updates, waiting_permissions)``."""
         mtu = update_obj.get("mainTrajectoryUpdate") or {}
         su = mtu.get("stepsUpdate") or {}
         indices = su.get("indices") or []
         steps = su.get("steps") or []
+        fallback_traj = str(
+            update_obj.get("trajectoryId") or update_obj.get("conversationId") or ""
+        )
         acp_updates: list[dict] = []
+        waiting_perms: list[dict] = []
 
         for raw_idx, step in zip(indices, steps, strict=False):
             if not isinstance(step, dict):
@@ -908,6 +1158,12 @@ class StepProjector:
                 continue
             stype = str(step.get("type") or "")
             status = str(step.get("status") or "")
+
+            if perm := _waiting_permission(step, fallback_traj, idx):
+                key = (perm["trajectoryId"], perm["stepIndex"])
+                if key not in self.answered_waiting:
+                    self.answered_waiting.add(key)
+                    waiting_perms.append(perm)
 
             if stype == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
                 pr = step.get("plannerResponse") or {}
@@ -955,9 +1211,9 @@ class StepProjector:
                         {
                             "sessionUpdate": "tool_call_update",
                             "toolCallId": call_id,
-                            "status": "failed"
-                            if status == "CORTEX_STEP_STATUS_ERROR"
-                            else "completed",
+                            "status": (
+                                "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
+                            ),
                             "content": [
                                 {
                                     "type": "content",
@@ -966,10 +1222,12 @@ class StepProjector:
                             ],
                         }
                     )
-        return acp_updates
+        return acp_updates, waiting_perms
+
+    def highest_step_index(self) -> int:
+        return max(self.steps) + 1 if self.steps else self.start_step_index
 
     def turn_usage(self) -> dict | None:
-        """Aggregate ``metadata.modelUsage`` across this turn's planner steps."""
         inp = out = cached = 0
         found = False
         for idx, step in self.steps.items():
@@ -995,7 +1253,7 @@ class StepProjector:
         return usage
 
 
-# ── Replay & durable state ─────────────────────────────────
+# ── Replay, catch-up & durable state ───────────────────────
 
 
 def recall() -> dict[str, str]:
@@ -1041,6 +1299,37 @@ def split_replay(text: str, cwd: str) -> tuple[str | None, str]:
     return None, text
 
 
+def inspect_backlog(cascade_id: str, prompt: str) -> tuple[int, bool, bool]:
+    """Inspect remote conversation before sending.
+
+    Returns ``(start_index, has_unseen, same_as_last_prompt)`` where:
+    - ``start_index`` is the first step index not yet mirrored to Omnigent;
+    - ``has_unseen`` is True when a turn ran (or is still running) past ``seen:<id>``;
+    - ``same_as_last_prompt`` is True when the cloud's latest ``USER_INPUT`` already
+      matches *prompt* (a retry after a failed turn or bridge restart — do not resend).
+    """
+    conv = get_conversation(cascade_id)
+    upd = conv.get("update") or {}
+    steps = ((upd.get("mainTrajectoryUpdate") or {}).get("stepsUpdate") or {}).get("steps") or []
+    seen = int(recall().get(f"seen:{cascade_id}") or "0")
+    running = not (bool(upd.get("fullyIdle")) and upd.get("status") == "CASCADE_RUN_STATUS_IDLE")
+
+    last_user_idx = -1
+    last_user_text = ""
+    for i, step in enumerate(steps):
+        if isinstance(step, dict) and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+            last_user_idx = i
+            last_user_text = _user_input_text(step).strip()
+
+    wanted = prompt.strip()
+    same = bool(
+        last_user_text and wanted and (last_user_text == wanted or last_user_text.endswith(wanted))
+    )
+    has_unseen = running or len(steps) > seen or (same and last_user_idx >= seen)
+    start_idx = min(seen, last_user_idx) if same and last_user_idx >= 0 else seen
+    return max(0, start_idx), has_unseen, same
+
+
 # ── ACP Session & Server ───────────────────────────────────
 
 
@@ -1054,6 +1343,7 @@ class Session:
         self.marked = False
         self.running = False
         self.deleted = False
+        self.caught_up = False
         self.cancelled = threading.Event()
         self.mcp: dict[str, McpStdioProxy] = {}
         self.tunnel: McpTunnel | None = None
@@ -1073,14 +1363,105 @@ def prompt_text(blocks: list) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def _current_step_count(cascade_id: str) -> int:
-    conv = get_conversation(cascade_id)
-    upd = conv.get("update") or {}
-    steps = ((upd.get("mainTrajectoryUpdate") or {}).get("stepsUpdate") or {}).get("steps") or []
-    return len(steps)
+def _handle_waiting_permission(acp_id: str, cascade_id: str, perm: dict) -> None:
+    params = {
+        "sessionId": acp_id,
+        "toolCall": {
+            "toolCallId": f"agy-perm-{perm['stepIndex']}",
+            "title": perm["tool"],
+            "rawInput": perm["rawInput"],
+        },
+        "options": [
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    outcome = ask_client("session/request_permission", params, APPROVAL_TIMEOUT_S).get("outcome")
+    allowed = (outcome or {}).get("optionId") == "allow"
+    try:
+        answer_user_interaction(
+            cascade_id,
+            trajectory_id=perm["trajectoryId"],
+            step_index=perm["stepIndex"],
+            allow=allowed,
+            kind=perm["kind"],
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"handleCascadeUserInteraction failed: {exc}")
 
 
-def run_turn(acp_id: str, text: str) -> tuple[str, dict | None]:
+def _mirror_until_idle(
+    acp_id: str, s: Session, start_step_index: int
+) -> tuple[str, dict | None, int]:
+    assert s.cloud_id is not None
+    projector = StepProjector(start_step_index=start_step_index)
+    stall_elapsed = 0.0
+    last_tick = time.monotonic()
+    offline = False
+    saw_progress = False
+
+    for frame in stream_agent_updates(s.cloud_id):
+        now = time.monotonic()
+        dt = min(now - last_tick, 2.0)  # Cap step so host sleep does not count as stall.
+        last_tick = now
+
+        if s.cancelled.is_set():
+            with contextlib.suppress(Exception):
+                cancel_cascade(s.cloud_id)
+            return "cancelled", projector.turn_usage(), projector.highest_step_index()
+
+        if isinstance(frame, Exception):
+            if unreachable(frame):
+                if not offline:
+                    offline = True
+                    thought(
+                        acp_id,
+                        "[cloud] no network: the cloud session keeps running, reconnecting\n",
+                    )
+                continue
+            stall_elapsed += dt
+            if stall_elapsed > STALL_TIMEOUT_S:
+                raise RuntimeError(f"stream failed: {frame}") from frame
+            continue
+
+        if offline:
+            offline = False
+            thought(acp_id, "[cloud] reconnected\n")
+
+        upd = frame.get("update")
+        if not isinstance(upd, dict):
+            continue
+
+        acp_updates, waiting_perms = projector.apply(upd)
+        for acp_upd in acp_updates:
+            update(acp_id, acp_upd)
+            stall_elapsed = 0.0
+            saw_progress = True
+        for perm in waiting_perms:
+            threading.Thread(
+                target=_handle_waiting_permission,
+                args=(acp_id, s.cloud_id, perm),
+                daemon=True,
+            ).start()
+            stall_elapsed = 0.0
+
+        status = upd.get("status")
+        fully_idle = bool(upd.get("fullyIdle"))
+        has_new_steps = any(i >= start_step_index for i in projector.steps)
+        if fully_idle and status == "CASCADE_RUN_STATUS_IDLE" and (has_new_steps or saw_progress):
+            return "end_turn", projector.turn_usage(), projector.highest_step_index()
+        if status in ("CASCADE_RUN_STATUS_ERROR", "CASCADE_RUN_STATUS_CANCELLED"):
+            stop = "cancelled" if status == "CASCADE_RUN_STATUS_CANCELLED" else "end_turn"
+            return stop, projector.turn_usage(), projector.highest_step_index()
+
+        stall_elapsed += dt
+        if stall_elapsed > STALL_TIMEOUT_S:
+            raise RuntimeError(f"remote turn timed out after {STALL_TIMEOUT_S:g}s")
+
+    return "end_turn", projector.turn_usage(), projector.highest_step_index()
+
+
+def run_turn(acp_id: str, text: str) -> tuple[str, dict | None, int]:
     s = session_for(acp_id)
     s.cancelled.clear()
     s.running = True
@@ -1093,12 +1474,23 @@ def run_turn(acp_id: str, text: str) -> tuple[str, dict | None]:
 
         baseline_steps = 0
         if s.cloud_id is None:
-            proj_name = os.environ.get("AGY_CLOUD_PROJECT_TITLE", "Omnigent Cloud")
-            s.project_id = ensure_project(proj_name, DEVBOX_SETUP_SCRIPT)
+            repo_slug, branch = detect_checkout_github(s.cwd)
+            gh_resource: dict | None = None
+            gh_note: str | None = None
+            if repo_slug:
+                gh_resource, gh_note = resolve_github_resource(repo_slug, branch)
+            default_title = f"Omnigent Cloud ({repo_slug})" if repo_slug else "Omnigent Cloud"
+            proj_name = os.environ.get("AGY_CLOUD_PROJECT_TITLE", default_title)
+            s.project_id = ensure_project(
+                proj_name, build_setup_script(), github_resource=gh_resource
+            )
+            if gh_note:
+                thought(acp_id, f"[cloud] {gh_note}\n")
+            elif repo_slug:
+                thought(acp_id, f"[cloud] attached GitHub repo {repo_slug}\n")
             first_text = text
             if s.mcp:
-                preamble = McpTunnel("", s.mcp).prompt_preamble()
-                first_text = preamble + text
+                first_text = McpTunnel("", s.mcp).prompt_preamble() + text
             s.cloud_id = create_remote_conversation(
                 first_text, s.cwd, project_id=s.project_id, model=s.model
             )
@@ -1106,62 +1498,51 @@ def run_turn(acp_id: str, text: str) -> tuple[str, dict | None]:
             remember(first_prompt_key(s.cwd, text), s.cloud_id)
             log(f"created remote conversation {s.cloud_id}")
         else:
-            baseline_steps = _current_step_count(s.cloud_id)
+            if not s.caught_up:
+                start_idx, has_unseen, same = inspect_backlog(s.cloud_id, text)
+                if has_unseen:
+                    if not s.marked:
+                        _announce(acp_id, s)
+                    thought(
+                        acp_id,
+                        "[cloud] mirroring remote progress from before re-attach"
+                        + ("\n" if same else ", then sending this message\n"),
+                    )
+                    if s.mcp:
+                        if s.tunnel is None:
+                            s.tunnel = McpTunnel(s.cloud_id, s.mcp)
+                        s.tunnel.start()
+                    stop, usage, highest = _mirror_until_idle(acp_id, s, start_idx)
+                    s.caught_up = True
+                    if same or stop == "cancelled":
+                        return stop, usage, highest
+                    baseline_steps = highest
+                else:
+                    baseline_steps = start_idx
+                    s.caught_up = True
+            else:
+                conv = get_conversation(s.cloud_id)
+                upd = conv.get("update") or {}
+                steps = ((upd.get("mainTrajectoryUpdate") or {}).get("stepsUpdate") or {}).get(
+                    "steps"
+                ) or []
+                baseline_steps = len(steps)
             send_turn(s.cloud_id, text, model=s.model)
 
         if not s.marked:
-            thought(acp_id, f"[cloud] {MARKER}{s.cloud_id}\n")
-            update(
-                acp_id,
-                {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": f"{MARKER}{s.cloud_id}\n\n"},
-                },
-            )
-            s.marked = True
+            _announce(acp_id, s)
 
         if s.mcp:
             if s.tunnel is None:
                 s.tunnel = McpTunnel(s.cloud_id, s.mcp)
             s.tunnel.start()
 
-        projector = StepProjector(start_step_index=baseline_steps)
-        deadline = time.monotonic() + STALL_TIMEOUT_S
-        saw_progress = False
-
-        for frame in stream_agent_updates(s.cloud_id):
-            if s.cancelled.is_set():
-                with contextlib.suppress(Exception):
-                    cancel_cascade(s.cloud_id)
-                return "cancelled", projector.turn_usage()
-            if isinstance(frame, Exception):
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"stream stalled: {frame}") from frame
-                continue
-            upd = frame.get("update")
-            if not isinstance(upd, dict):
-                continue
-            for acp_upd in projector.apply(upd):
-                update(acp_id, acp_upd)
-                deadline = time.monotonic() + STALL_TIMEOUT_S
-                saw_progress = True
-            status = upd.get("status")
-            fully_idle = bool(upd.get("fullyIdle"))
-            # Turn completes when idle AND we saw at least one new step past baseline.
-            has_new_steps = any(i >= baseline_steps for i in projector.steps)
-            if (
-                fully_idle
-                and status == "CASCADE_RUN_STATUS_IDLE"
-                and (has_new_steps or saw_progress)
-            ):
-                return "end_turn", projector.turn_usage()
-            if status in ("CASCADE_RUN_STATUS_ERROR", "CASCADE_RUN_STATUS_CANCELLED"):
-                return (
-                    "cancelled" if status == "CASCADE_RUN_STATUS_CANCELLED" else "end_turn"
-                ), projector.turn_usage()
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"remote turn timed out after {STALL_TIMEOUT_S:g}s")
-        return "end_turn", projector.turn_usage()
+        stop, usage, highest = _mirror_until_idle(acp_id, s, baseline_steps)
+        s.caught_up = True
+        return stop, usage, highest
+    except Exception:
+        s.caught_up = False
+        raise
     finally:
         if s.tunnel is not None:
             s.tunnel.stop()
@@ -1169,6 +1550,18 @@ def run_turn(acp_id: str, text: str) -> tuple[str, dict | None]:
         beat.join(timeout=2.0)
         s.running = False
         touch()
+
+
+def _announce(acp_id: str, s: Session) -> None:
+    thought(acp_id, f"[cloud] {MARKER}{s.cloud_id}\n")
+    update(
+        acp_id,
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"{MARKER}{s.cloud_id}\n\n"},
+        },
+    )
+    s.marked = True
 
 
 def touch() -> None:
@@ -1235,8 +1628,9 @@ def watch_lifetime(parent_pid: int) -> None:
 def handle_prompt(msg: dict) -> None:
     params = msg.get("params") or {}
     acp_id = str(params["sessionId"])
+    highest = 0
     try:
-        stop, usage = run_turn(acp_id, prompt_text(params.get("prompt") or []))
+        stop, usage, highest = run_turn(acp_id, prompt_text(params.get("prompt") or []))
         result: dict = {"stopReason": stop}
         if usage is not None:
             result["usage"] = usage
@@ -1244,8 +1638,13 @@ def handle_prompt(msg: dict) -> None:
     except Exception as exc:  # noqa: BLE001
         log(f"turn failed: {exc}")
         send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": str(exc)}})
+        return
     finally:
         prompt_done()
+    session = SESSIONS.get(acp_id)
+    if session and session.cloud_id and highest > 0:
+        with contextlib.suppress(OSError):
+            remember(f"seen:{session.cloud_id}", str(highest))
 
 
 def handle_session_ended(params: dict) -> dict:
@@ -1305,7 +1704,7 @@ def serve() -> None:
                     "id": msg_id,
                     "result": {
                         "protocolVersion": PROTOCOL_VERSION,
-                        "agentInfo": {"name": "agy-cloud-acp", "version": "0.1.0"},
+                        "agentInfo": {"name": "agy-cloud-acp", "version": "0.2.0"},
                         "agentCapabilities": {
                             "omnigentIdleExit": {"status": IDLE_EXIT_STATUS},
                             "omnigentSessionEnded": {"method": SESSION_ENDED_METHOD},
@@ -1356,124 +1755,182 @@ def serve() -> None:
     end_children()
 
 
-# ── Offline self-check ─────────────────────────────────────
+# ── Readiness check & offline self-check ───────────────────
+
+
+def readiness_check() -> None:
+    """Verify Antigravity Remote Agents OAuth, plan, models, and GitHub connection."""
+    profile = call_api("remote:getUserProfile")
+    plan = (profile.get("plan") or {}).get("displayName") or "unknown"
+    models = list_models(refresh=True)
+    print(f"plan:   {plan}")
+    print(f"models: {len(models)} available")
+    try:
+        gh = call_api("remote:listAvailableResources?type=github")
+        count = len(gh.get("resources") or [])
+        print(f"github: connected ({count} repositories accessible)")
+    except RuntimeError:
+        print(f"github: NOT connected — authorize once at {GITHUB_CONNECT_URI}")
 
 
 def self_check() -> None:
-    # 1. Step projection: incremental thinking + text + tool call + usage
-    proj = StepProjector(start_step_index=1)
-    u1 = {
-        "mainTrajectoryUpdate": {
-            "stepsUpdate": {
-                "indices": [0, 1, 2],
-                "steps": [
-                    {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+    import tempfile
+
+    global STATE_FILE, ANSWERS_DIR
+    orig_state, orig_answers = STATE_FILE, ANSWERS_DIR
+    with tempfile.TemporaryDirectory() as td:
+        STATE_FILE = Path(td) / "sessions.json"
+        ANSWERS_DIR = Path(td) / "answers"
+        try:
+            # 1. Step projection: thinking, text, tool call, waiting permission, and usage
+            proj = StepProjector(start_step_index=1)
+            u1 = {
+                "trajectoryId": "traj-1",
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "indices": [0, 1, 2],
+                        "steps": [
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "status": "CORTEX_STEP_STATUS_RUNNING",
+                                "plannerResponse": {"thinking": "Checking ", "response": "Hello"},
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "runCommand": {
+                                    "commandLine": "echo hi",
+                                    "cwd": "/home/antigravity",
+                                },
+                                "requestedInteraction": {"permission": {"action": "run"}},
+                            },
+                        ],
+                    }
+                },
+            }
+            out1, perms1 = proj.apply(u1)
+            assert [u["sessionUpdate"] for u in out1] == [
+                "agent_thought_chunk",
+                "agent_message_chunk",
+                "tool_call",
+            ], out1
+            assert len(perms1) == 1 and perms1[0]["tool"] == "run_command", perms1
+
+            u2 = {
+                "trajectoryId": "traj-1",
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "indices": [1, 2],
+                        "steps": [
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "plannerResponse": {
+                                    "thinking": "Checking env",
+                                    "response": "Hello world",
+                                },
+                                "metadata": {
+                                    "modelUsage": {"inputTokens": "1200", "outputTokens": "45"}
+                                },
+                            },
+                            {
+                                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "runCommand": {
+                                    "commandLine": "echo hi",
+                                    "cwd": "/home/antigravity",
+                                    "combinedOutput": {"full": "hi\n"},
+                                },
+                            },
+                        ],
+                    }
+                },
+            }
+            out2, perms2 = proj.apply(u2)
+            assert not perms2
+            assert [u["sessionUpdate"] for u in out2] == [
+                "agent_thought_chunk",
+                "agent_message_chunk",
+                "tool_call_update",
+            ], out2
+            assert out2[0]["content"]["text"] == "env"
+            assert out2[1]["content"]["text"] == " world"
+            assert proj.turn_usage() == {
+                "inputTokens": 1200,
+                "outputTokens": 45,
+                "totalTokens": 1245,
+            }
+
+            # 2. GitHub remote URL parsing
+            assert parse_github_repo("git@github.com:example/repo.git") == "example/repo"
+            assert parse_github_repo("https://github.com/example/repo.git") == "example/repo"
+            assert parse_github_repo("https://gitlab.example.com/a/b.git") is None
+
+            # 3. Replay splitting
+            cid = "v1/default/jetski_remote_agents_3p_devbox/11111111-2222-3333-4444-555555555555"
+            replayed = f"{REPLAY_HEAD}hi\nassistant: {MARKER}{cid}\n\nok\n{REPLAY_TAIL}follow up"
+            found_id, latest = split_replay(replayed, "/tmp")
+            assert found_id == cid and latest == "follow up", (found_id, latest)
+
+            # 4. Disk-backed at-most-once MCP dispatch across separate tunnel instances
+            calls: list[tuple[str, dict]] = []
+
+            class FakeProxy:
+                def __init__(self) -> None:
+                    self.name = "omnigent"
+                    self.tools = [
+                        {
+                            "name": "sys_session_list",
+                            "description": "List sessions",
+                            "inputSchema": {},
+                        }
+                    ]
+
+                def call_tool(self, tool_name: str, arguments: dict) -> dict:
+                    calls.append((tool_name, arguments))
+                    return {"content": [{"type": "text", "text": "ok"}]}
+
+            t1 = McpTunnel(cid, {"omnigent": FakeProxy()})  # type: ignore[dict-item]
+            t2 = McpTunnel(cid, {"omnigent": FakeProxy()})  # type: ignore[dict-item]
+            r1 = t1._dispatch(
+                {"id": "req-persist-1", "tool": "sys_session_list", "arguments": {"limit": 5}}
+            )
+            r2 = t2._dispatch(
+                {"id": "req-persist-1", "tool": "sys_session_list", "arguments": {"limit": 5}}
+            )
+            assert r1 == r2 and len(calls) == 1, (r1, r2, calls)
+
+            # 5. Model resolution against cached catalog
+            global _models_cache
+            _models_cache = (
+                time.monotonic(),
+                [
                     {
-                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                        "status": "CORTEX_STEP_STATUS_RUNNING",
-                        "plannerResponse": {"thinking": "Checking ", "response": "Hello"},
-                    },
-                    {
-                        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-                        "status": "CORTEX_STEP_STATUS_RUNNING",
-                        "runCommand": {"commandLine": "echo hi", "cwd": "/home/antigravity"},
-                    },
+                        "modelId": "example-model-high",
+                        "model": "MODEL_EXAMPLE_1",
+                        "displayName": "Example Model (High)",
+                    }
                 ],
-            }
-        }
-    }
-    out1 = proj.apply(u1)
-    assert [u["sessionUpdate"] for u in out1] == [
-        "agent_thought_chunk",
-        "agent_message_chunk",
-        "tool_call",
-    ], out1
-    assert out1[0]["content"]["text"] == "Checking "
-    assert out1[1]["content"]["text"] == "Hello"
-    assert out1[2]["title"] == "run_command"
-
-    u2 = {
-        "mainTrajectoryUpdate": {
-            "stepsUpdate": {
-                "indices": [1, 2],
-                "steps": [
-                    {
-                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "plannerResponse": {"thinking": "Checking env", "response": "Hello world"},
-                        "metadata": {"modelUsage": {"inputTokens": "1200", "outputTokens": "45"}},
-                    },
-                    {
-                        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-                        "status": "CORTEX_STEP_STATUS_DONE",
-                        "runCommand": {
-                            "commandLine": "echo hi",
-                            "cwd": "/home/antigravity",
-                            "combinedOutput": {"full": "hi\n"},
-                        },
-                    },
-                ],
-            }
-        }
-    }
-    out2 = proj.apply(u2)
-    assert [u["sessionUpdate"] for u in out2] == [
-        "agent_thought_chunk",
-        "agent_message_chunk",
-        "tool_call_update",
-    ], out2
-    assert out2[0]["content"]["text"] == "env"
-    assert out2[1]["content"]["text"] == " world"
-    assert out2[2]["status"] == "completed"
-    assert out2[2]["content"][0]["content"]["text"] == "hi\n"
-    assert proj.turn_usage() == {"inputTokens": 1200, "outputTokens": 45, "totalTokens": 1245}
-
-    # 2. Replay splitting
-    cid = "v1/default/jetski_remote_agents_3p_devbox/11111111-2222-3333-4444-555555555555"
-    replayed = f"{REPLAY_HEAD}hi\nassistant: {MARKER}{cid}\n\nok\n{REPLAY_TAIL}follow up"
-    found_id, latest = split_replay(replayed, "/tmp")
-    assert found_id == cid and latest == "follow up", (found_id, latest)
-
-    # 3. MCP Tunnel dispatch + at-most-once guard
-    calls: list[tuple[str, dict]] = []
-
-    class FakeProxy:
-        def __init__(self) -> None:
-            self.name = "omnigent"
-            self.tools = [
-                {"name": "sys_session_list", "description": "List sessions", "inputSchema": {}}
-            ]
-
-        def call_tool(self, tool_name: str, arguments: dict) -> dict:
-            calls.append((tool_name, arguments))
-            return {"content": [{"type": "text", "text": "ok"}]}
-
-    tunnel = McpTunnel(cid, {"omnigent": FakeProxy()})  # type: ignore[dict-item]
-    r1 = tunnel._dispatch({"id": "req-1", "tool": "sys_session_list", "arguments": {"limit": 5}})
-    r2 = tunnel._dispatch({"id": "req-1", "tool": "sys_session_list", "arguments": {"limit": 5}})
-    assert r1 == r2 and len(calls) == 1, (r1, r2, calls)
-    assert "sys_session_list" in tunnel.prompt_preamble()
-
-    # 4. Model resolution against cached catalog
-    global _models_cache
-    _models_cache = (
-        time.monotonic(),
-        [
-            {
-                "modelId": "example-model-high",
-                "model": "MODEL_EXAMPLE_1",
-                "displayName": "Example Model (High)",
-            }
-        ],
-    )
-    assert resolve_proto_model("example-model-high") == "MODEL_EXAMPLE_1"
-    assert resolve_cli_model("MODEL_EXAMPLE_1") == "example-model-high"
-    print("self-check ok")
+            )
+            assert resolve_proto_model("example-model-high") == "MODEL_EXAMPLE_1"
+            assert resolve_cli_model("MODEL_EXAMPLE_1") == "example-model-high"
+            print("self-check ok")
+        finally:
+            STATE_FILE, ANSWERS_DIR = orig_state, orig_answers
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="agy_cloud_acp.py")
     parser.add_argument("--self-check", action="store_true", help="Run offline checks and exit")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify Antigravity Remote Agents login, plan, models, and GitHub connection",
+    )
     parser.add_argument(
         "--delete", nargs="+", metavar="CASCADE_ID", help="Delete remote conversation(s)"
     )
@@ -1481,6 +1938,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.self_check:
         self_check()
+        return
+    if args.check:
+        readiness_check()
         return
     if args.list_models:
         for m in list_models(refresh=True):

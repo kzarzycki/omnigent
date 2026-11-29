@@ -1,6 +1,6 @@
 # Google Antigravity Remote Agents as an Omnigent ACP agent (Spike PoC)
 
-**Status: spike / proof of concept (not merged).** Uses undocumented
+**Status: spike / proof of concept (Draft PR, not merged).** Uses undocumented
 `aicode.googleapis.com/v1alpha/remote:*` endpoints backed by Google Antigravity
 Remote Agents (`agy --remote-agent`).
 
@@ -15,19 +15,23 @@ host-bridged Omnigent MCP tools appear natively in Omnigent.
 | Omnigent | Google Antigravity Remote Agents |
 |---|---|
 | Auth | Reuses `agy`'s existing Google OAuth login (`~/.gemini/antigravity-cli/antigravity-oauth-token`), refreshing via `agy models` when near expiry. The OAuth token never enters the cloud VM. |
-| Model catalog & switching | `GET /v1alpha/remote:listAvailableModels` advertises the full remote model catalog (e.g. `gemini-4-neon-high`, `gemini-4-carbon-high`, `gemini-4-hydrogen-medium`, `gemini-3.8-flash-low`). Unlike `claude-cloud`, `sendUserCascadeMessage` accepts `configOverrides.model` per turn, so mid-session model/effort switching works natively. |
-| First prompt | Ensures a remote project with `ProjectConfig.setupScript` (`remote:createProject` / `updateProject`), starts the remote session via `agy --remote-agent --project=<id> [--model=<m>] -i <prompt>` on a short-lived PTY under a create lock, discovers the `cascadeId` from `GET remote:listConversations`, and closes the local CLI view. |
-| Subsequent prompts | `POST /v1alpha/remote:sendUserCascadeMessage` directly over HTTPS+JSON. |
-| Streaming & usage | `POST /v1alpha/remote:streamAgentStateUpdates` streams `AgentStateUpdate` frames, projected incrementally into ACP `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, and per-turn token `usage` from `metadata.modelUsage`. |
+| Model catalog & switching | `GET /v1alpha/remote:listAvailableModels` advertises the full remote model catalog. `sendUserCascadeMessage` accepts `configOverrides.model` per turn, so mid-session model/effort switching works natively. |
+| GitHub repo attachment | Detects `owner/repo` and branch from `session/new.cwd` (or `AGY_CLOUD_REPO`), matches against `GET /v1alpha/remote:listAvailableResources?type=github`, and attaches the repo to the remote project so Google clones it into the Devbox automatically. If GitHub OAuth is not connected yet, prints a one-line setup link (`https://antigravity.google.com/remote/customizations/plugins/github`) and continues cleanly. |
+| First prompt | Ensures a remote project with `ProjectConfig.setupScript` (`remote:createProject` / `updateProject`), starts the remote session via `agy --remote-agent --project=<id> [--model=<m>] -i <prompt>` on a short-lived PTY under a local create lock, discovers the `cascadeId` from `GET remote:listConversations`, and closes the local CLI view. |
+| Subsequent prompts & catch-up | Before sending, inspects `GET /v1alpha/remote:getConversation` to mirror any unseen progress from a turn that ran without a bridge, and skips resending if the cloud already received the prompt. New turns post to `POST /v1alpha/remote:sendUserCascadeMessage`. |
+| Streaming, permissions & usage | `POST /v1alpha/remote:streamAgentStateUpdates` streams `AgentStateUpdate` frames into ACP `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, per-turn `usage` from `metadata.modelUsage`, and `session/request_permission` (answered via `POST /v1alpha/remote:handleCascadeUserInteraction` when using non-turbo presets). Offline drops pause the stall timer and reconnect automatically. |
 | Cancel & teardown | `session/cancel` -> `POST /v1alpha/remote:cancelCascade` (`killBackgroundTasks: true`). `_omnigent/session_ended` -> `POST /v1alpha/remote:deleteConversation`. |
-| Omnigent MCP tools | Google Remote Agents does not yet natively proxy local stdio MCP servers. `ProjectConfig.setupScript` starts a loopback broker on `127.0.0.1:18765` and installs `/usr/local/bin/omni-mcp` inside the Devbox. During active turns, `agy_cloud_acp.py` polls `POST /v1alpha/remote:fetchSandboxPort` over `aicode.googleapis.com` and executes calls at-most-once on the local Omnigent `serve-mcp` stdio child (`sys_os_*` hidden). Zero inbound ports, zero tailnet, and zero Omnigent credentials inside the VM. |
+| Omnigent MCP tools | `ProjectConfig.setupScript` starts a loopback broker on `127.0.0.1:18765` and installs `/usr/local/bin/omni-mcp` inside the Devbox. During active turns, `agy_cloud_acp.py` polls `POST /v1alpha/remote:fetchSandboxPort` over `aicode.googleapis.com` and executes calls at-most-once (persisted under `$XDG_STATE_HOME/agy-cloud-acp/answers/`) on the local Omnigent `serve-mcp` stdio child (`sys_os_*` hidden). Zero inbound ports, zero tailnet, and zero Omnigent credentials inside the VM. |
 
 ## Setup
 
 1. Sign in to `agy` with a personal Google Account on Google AI Pro or Ultra.
-2. *(Recommended for private repos)* Connect GitHub in Antigravity Remote Agents
-   (`antigravity.google.com` or `agy --remote-agent` -> `/plugin`) and attach
-   your repository to a remote project (optional: pin `AGY_CLOUD_PROJECT_ID`).
+2. Connect GitHub OAuth once on Antigravity Remote Agents at
+   `https://antigravity.google.com/remote/customizations/plugins/github` (or run
+   `agy --remote-agent` -> `/plugin`), then verify readiness:
+   ```bash
+   python3 integrations/agy-cloud-acp/agy_cloud_acp.py --check
+   ```
 3. Register the agent in `~/.omnigent/config.yaml`:
 
 ```yaml
@@ -41,11 +45,27 @@ acp:
 
 4. Create an agent spec with `harness: acp:agy-cloud` and `os_env.sandbox.type: none`.
 
+## Environment overrides
+
+- `AGY_CLOUD_PROJECT_ID` — pin an existing remote project ID instead of auto-managing one per repo.
+- `AGY_CLOUD_REPO` — override auto-detected `owner/repo` from `cwd`.
+- `AGY_CLOUD_SETUP_SCRIPT` — path to an extra bash script appended to `ProjectConfig.setupScript`.
+- `AGY_CLOUD_PERMISSION_PRESET` — defaults to `AGENT_PERMISSION_PRESET_TURBO`.
+- `AGY_CLOUD_IDLE_EXIT_S`, `AGY_CLOUD_STALL_TIMEOUT_S`, `AGY_CLOUD_MCP_PORT`, `AGY_CLOUD_CLI`, `AGY_CLOUD_TOKEN_FILE`, `AGY_CLOUD_API_BASE`.
+
 ## Verification
 
+- Account readiness check:
+  ```bash
+  python3 integrations/agy-cloud-acp/agy_cloud_acp.py --check
+  ```
 - Offline self-check (no network or credentials):
   ```bash
   python3 integrations/agy-cloud-acp/agy_cloud_acp.py --self-check
+  ```
+- Offline unit tests:
+  ```bash
+  uv run --no-sync pytest -q -p no:cacheprovider tests/inner/test_agy_cloud_acp.py
   ```
 - Live end-to-end ACP check (boots a temporary Google Devbox, proves the
   `fetchSandboxPort` host<->Devbox MCP tunnel, mid-session model switch, and
@@ -58,7 +78,7 @@ acp:
 
 - **Undocumented API:** `aicode.googleapis.com/v1alpha/remote:*` is undocumented
   and may change without notice.
-- **Session creation still uses `agy --remote-agent -i` on a PTY** because direct
+- **Session creation uses `agy --remote-agent -i` on a PTY** because direct
   `POST remote:startCascade` currently returns `FAILED_PRECONDITION` without
   internal client state.
 - **Account eligibility:** Google AI Pro / Ultra personal accounts only (not

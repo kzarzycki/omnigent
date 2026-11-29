@@ -8,7 +8,7 @@ operator opts it in with three settings, read once at mount:
 - ``OMNIGENT_MACHINE_ALLOWED_AGENTS`` — comma-separated names of operator
   registered agents it may start.
 - ``OMNIGENT_MACHINE_ALLOW_CLOUD_SESSIONS`` — also allow operator registered
-  agents on the ``acp:claude-cloud`` harness.
+  agents on cloud-session ACP harnesses (``acp:claude-cloud``, ``acp:agy-cloud``).
 
 Unset ``OMNIGENT_MACHINE_ACTS_FOR`` is the default and changes nothing. The
 grant is narrow on purpose: only the session-create and runner-launch routes
@@ -37,8 +37,14 @@ ACTS_FOR_ENV = "OMNIGENT_MACHINE_ACTS_FOR"
 ALLOWED_AGENTS_ENV = "OMNIGENT_MACHINE_ALLOWED_AGENTS"
 ALLOW_CLOUD_SESSIONS_ENV = "OMNIGENT_MACHINE_ALLOW_CLOUD_SESSIONS"
 
-# Harness of the bridge that runs an agent in a Claude cloud session.
-CLOUD_SESSION_HARNESS = "acp:claude-cloud"
+# Harnesses of bridges that run an agent in a vendor-managed cloud session.
+CLOUD_SESSION_HARNESSES = frozenset({"acp:claude-cloud", "acp:agy-cloud"})
+
+
+def is_cloud_session_harness(harness: str | None) -> bool:
+    """Whether *harness* is a vendor-managed cloud-session ACP bridge."""
+    return harness in CLOUD_SESSION_HARNESSES
+
 
 # Fields a machine principal may set on a session create. Anything else (labels,
 # launch args, permission mode, parent / sibling / project placement, harness
@@ -182,7 +188,7 @@ class MachineSessionAccess:
     :param acts_for: The user whose hosts the principal may start sessions on.
     :param allowed_agents: Names of operator registered agents it may start.
     :param allow_cloud_sessions: Whether operator registered agents on
-        :data:`CLOUD_SESSION_HARNESS` may be started too.
+        :data:`CLOUD_SESSION_HARNESSES` may be started too.
     """
 
     machine_sub: str
@@ -252,7 +258,7 @@ class MachineSessionAccess:
             return False
         if agent.name in self.allowed_agents:
             return True
-        return self.allow_cloud_sessions and harness == CLOUD_SESSION_HARNESS
+        return self.allow_cloud_sessions and harness in CLOUD_SESSION_HARNESSES
 
 
 def refuse_machine_request(reason: str) -> NoReturn:

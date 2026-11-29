@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
+from omnigent.server.machine_access import is_cloud_session_harness, spec_harness_id
 
 if TYPE_CHECKING:
     from omnigent.spec import AgentSpec
@@ -41,14 +41,14 @@ def is_cloud_session(agent_spec: AgentSpec | None, effective_harness: str | None
     :param effective_harness: The session's harness override, which wins over the spec's.
     :returns: ``True`` for a session on the ``acp:claude-cloud`` harness.
     """
-    if effective_harness == CLOUD_SESSION_HARNESS:
+    if is_cloud_session_harness(effective_harness):
         return True
     # The runner canonicalizes ``acp:<slug>`` to ``acp``, so that value defers to the spec.
     if effective_harness and effective_harness != "acp":
         return False
     if agent_spec is None or getattr(agent_spec, "executor", None) is None:
         return False
-    return spec_harness_id(agent_spec) == CLOUD_SESSION_HARNESS
+    return is_cloud_session_harness(spec_harness_id(agent_spec))
 
 
 def dispatch_harness(
@@ -64,7 +64,7 @@ def dispatch_harness(
     declared = override
     if declared is None and agent_spec is not None and getattr(agent_spec, "executor", None):
         declared = spec_harness_id(agent_spec)
-    return CLOUD_SESSION_HARNESS if declared == CLOUD_SESSION_HARNESS else canonical
+    return declared if is_cloud_session_harness(declared) else canonical
 
 
 async def read_caller(server_client: httpx.AsyncClient, conversation_id: str) -> CloudCaller:
@@ -138,6 +138,6 @@ async def bridge_host_refusal(
         )
     if placement != "child" or agent_id == own_agent:
         return None
-    if await _agent_harness(server_client, agent_id) == CLOUD_SESSION_HARNESS:
+    if is_cloud_session_harness(await _agent_harness(server_client, agent_id)):
         return None
     return local_child_refusal(agent_id)
