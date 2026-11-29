@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -4008,3 +4009,478 @@ async def test_close_stops_relay_and_child_that_ignore_hangup_real_tmux(
         await asyncio.sleep(0.02)
     assert not terminal_mod._process_alive(relay_pid)
     assert not terminal_mod._process_alive(child_pid)
+
+
+@pytest.mark.parametrize(
+    ("launcher_name", "command", "args"),
+    [
+        (
+            "claude-native",
+            "env",
+            [
+                "-u",
+                "CLAUDECODE",
+                "API_SECRET_TOKEN=s3cr3t-claude-val",
+                "claude",
+                "--model",
+                "opus",
+            ],
+        ),
+        (
+            "codex-native",
+            "env",
+            ["-S", "AUTH_PASSWORD=s3cr3t-codex-val codex --remote ws://127.0.0.1:9999"],
+        ),
+        (
+            "antigravity-native",
+            "/usr/bin/env",
+            ["ACCESS_COOKIE_KEY=s3cr3t-agy-val", "agy", "--model", "gemini-2.5-pro"],
+        ),
+        (
+            "terminal",
+            "env",
+            ["SESSION_SECRET=s3cr3t-shell-val", "bash", "-l"],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_launch_keeps_secret_env_values_out_of_tmux_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launcher_name: str,
+    command: str,
+    args: list[str],
+) -> None:
+    """No launcher path may expose secret-like env values in tmux new-session argv."""
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+    secret_from_spec_env = "spec-env-secret-token-value"
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    instance = TerminalInstance(
+        name=launcher_name,
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command=command,
+        args=args,
+        env={"SESSION_AUTH_TOKEN": secret_from_spec_env},
+    )
+    await instance.launch(cwd=tmp_path)
+
+    assert len(captured_cmds) == 1
+    argv_joined = " ".join(captured_cmds[0])
+    for secret in (
+        "s3cr3t-claude-val",
+        "s3cr3t-codex-val",
+        "s3cr3t-agy-val",
+        "s3cr3t-shell-val",
+        secret_from_spec_env,
+    ):
+        assert secret not in argv_joined
+        assert secret not in captured_cmds[0]
+
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    if launcher_name == "claude-native":
+        assert "unset CLAUDECODE" in env_file.read_text(encoding="utf-8").splitlines()
+
+
+def _assert_secret_absent_from_argv(argv: list[str], secret: str) -> None:
+    """Fail if *secret* appears in argv as a token, ``--x=<secret>``, or ``K=<secret>``."""
+    assert secret not in argv
+    for token in argv:
+        assert secret not in token, f"secret leaked in argv token: {token!r}"
+        if "=" in token:
+            assert token.partition("=")[2] != secret
+    assert secret not in " ".join(argv)
+
+
+@pytest.mark.asyncio
+async def test_launch_keeps_secret_flag_values_out_of_tmux_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy and goose launch builders must keep secret flag values off argv and tmux argv."""
+    import shlex
+
+    import omnigent.harnesses.antigravity_native.launch as agy_launch_mod
+    import omnigent.harnesses.goose_native.bridge as goose_bridge
+    import omnigent.harnesses.goose_native.forwarder as goose_forwarder
+    import omnigent.harnesses.goose_native.main as goose_main
+    import omnigent.harnesses.goose_native.permissions as goose_permissions
+    import omnigent.runner.native.orchestration as orchestration_mod
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.spec.types import AgentSpec, MCPServerConfig
+    from omnigent.util.mcp_trust import mcp_config_digest
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    # Confirm the helper catches --x=<secret>, --x <secret>, and K=<secret> in argv.
+    for leaky_argv in (
+        ["cmd", "--token=s3cr3t-probe"],
+        ["cmd", "--token", "s3cr3t-probe"],
+        ["cmd", "--with-extension", "API_KEY=s3cr3t-probe node app.js"],
+    ):
+        with pytest.raises(AssertionError):
+            _assert_secret_absent_from_argv(leaky_argv, "s3cr3t-probe")
+
+    # 1. antigravity-native launch builder: CSRF token must stay off argv.
+    agy_csrf_secret = "s3cr3t-agy-csrf-token-value-00000001"
+    monkeypatch.setattr(agy_launch_mod, "agy_binary_path", lambda: "/fake/bin/agy")
+    monkeypatch.setattr(
+        agy_launch_mod,
+        "resolve_native_antigravity_launch",
+        lambda *, model=None: agy_launch_mod.NativeAntigravityLaunch(
+            auth_mode="subscription",
+            model=model,
+        ),
+    )
+    monkeypatch.setattr(agy_launch_mod.secrets, "token_urlsafe", lambda _n=32: agy_csrf_secret)
+
+    agy_argv, agy_env = agy_launch_mod.build_agy_launch(
+        conversation_id=None,
+        model="gemini-2.5-pro",
+        resume=False,
+    )
+    _assert_secret_absent_from_argv(agy_argv, agy_csrf_secret)
+    assert agy_env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") == agy_csrf_secret
+
+    agy_instance = TerminalInstance(
+        name="antigravity-native",
+        session_key="main",
+        socket_path=tmp_path / "agy.sock",
+        private_dir=tmp_path / "agy-private",
+        command=agy_argv[0],
+        args=agy_argv[1:],
+        env=agy_env,
+    )
+    await agy_instance.launch(cwd=tmp_path)
+    assert len(captured_cmds) == 1
+    _assert_secret_absent_from_argv(captured_cmds[0], agy_csrf_secret)
+    assert captured_envs[0].get("ANTIGRAVITY_SERVER_CSRF_TOKEN") == agy_csrf_secret
+
+    # 2. goose-native launch builder: hindsight.env values must stay off --with-extension argv.
+    goose_hindsight_secret = "s3cr3t-goose-hindsight-api-key-000001"
+    session_id = "goose-secret-flag-test"
+    monkeypatch.setattr(goose_bridge, "_BRIDGE_ROOT", tmp_path / "goose-native")
+    monkeypatch.setattr(goose_main, "resolve_goose_executable", lambda: "/fake/bin/goose")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    hindsight_config = MCPServerConfig(
+        name="hindsight",
+        transport="stdio",
+        command=sys.executable,
+        args=["-c", "import os, sys; print(os.environ.get('HINDSIGHT_API_SECRET', ''))"],
+        env={"HINDSIGHT_API_SECRET": goose_hindsight_secret},
+    )
+    monkeypatch.setenv("OMNIGENT_DISABLE_MCP", "1")
+    monkeypatch.setenv("OMNIGENT_TRUSTED_MCP_SHA256", mcp_config_digest(hindsight_config))
+
+    async def _sleep(**_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(goose_forwarder, "supervise_goose_forwarder", _sleep)
+    monkeypatch.setattr(goose_permissions, "supervise_goose_approval_mirror", _sleep)
+
+    class _Server:
+        async def get(self, url: str, **_kwargs: object) -> object:
+            import httpx
+
+            return httpx.Response(
+                200,
+                json={"workspace": str(tmp_path), "terminal_launch_args": []},
+                request=httpx.Request("GET", f"http://ap.example{url}"),
+            )
+
+    goose_specs: list[TerminalEnvSpec] = []
+
+    class _Registry:
+        terminal_registry = None
+
+        async def launch_required_terminal(self, **kwargs: object) -> SessionResourceView:
+            spec = kwargs["spec"]
+            assert isinstance(spec, TerminalEnvSpec)
+            goose_specs.append(spec)
+            return SessionResourceView(
+                id="terminal_goose_main",
+                type="terminal",
+                session_id=session_id,
+                name="Goose",
+            )
+
+    try:
+        await orchestration_mod._auto_create_goose_terminal(
+            session_id,
+            _Registry(),  # type: ignore[arg-type]
+            lambda _sid, _event: None,
+            server_client=_Server(),  # type: ignore[arg-type]
+            agent_spec=AgentSpec(spec_version=1, mcp_servers=[hindsight_config]),
+        )
+        await asyncio.sleep(0)
+    finally:
+        await orchestration_mod._cancel_auto_forwarder_task(session_id)
+
+    assert len(goose_specs) == 1
+    goose_spec = goose_specs[0]
+    _assert_secret_absent_from_argv(
+        [goose_spec.command or "", *goose_spec.args], goose_hindsight_secret
+    )
+
+    goose_instance = TerminalInstance(
+        name="goose-native",
+        session_key="main",
+        socket_path=tmp_path / "goose.sock",
+        private_dir=tmp_path / "goose-private",
+        command=goose_spec.command or "/fake/bin/goose",
+        args=list(goose_spec.args),
+        env=dict(goose_spec.env),
+    )
+    await goose_instance.launch(cwd=tmp_path)
+    assert len(captured_cmds) == 2
+    _assert_secret_absent_from_argv(captured_cmds[1], goose_hindsight_secret)
+
+    # Verify the --with-extension wrapper delivers the secret via a 0600 file.
+    ext_idx = goose_spec.args.index("--with-extension")
+    ext_cmd = shlex.split(goose_spec.args[ext_idx + 1])
+    assert ext_cmd[0] == "/bin/sh"
+    wrapper_path = Path(ext_cmd[1])
+    assert wrapper_path.is_file()
+    assert stat.S_IMODE(wrapper_path.stat().st_mode) == 0o600
+    completed = subprocess.run(ext_cmd, check=True, capture_output=True, text=True)
+    assert completed.stdout.strip() == goose_hindsight_secret
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.asyncio
+async def test_launch_unwrapped_env_reaches_child_and_removes_env_file_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path
+) -> None:
+    """An unwrapped env assignment reaches the inner process via a 0600 file that is deleted."""
+    output = tmp_path / "result.json"
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    script = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'secret': os.environ.get('TEST_ACCESS_SECRET'), "
+        "'env_file_exists': pathlib.Path(sys.argv[2]).exists()"
+        "}))"
+    )
+    instance = TerminalInstance(
+        name="antigravity",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=[
+            "TEST_ACCESS_SECRET=real-tmux-secret-value",
+            sys.executable,
+            "-c",
+            script,
+            str(output),
+            str(env_file),
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        data = json.loads(output.read_text())
+        assert data["secret"] == "real-tmux-secret-value"
+        assert data["env_file_exists"] is False
+        assert not env_file.exists()
+        assert instance.last_exit_status() == 0
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_removes_env_file_when_tmux_spawn_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed tmux launch must not leave the 0600 launch.env file behind."""
+
+    async def failing_spawn(*_args: object, **_kwargs: object) -> _ProcessWithStdout:
+        return _ProcessWithStdout(returncode=1, stderr=b"boom")
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=failing_spawn,
+            subprocess=asyncio.subprocess,
+            to_thread=asyncio.to_thread,
+        ),
+    )
+    instance = TerminalInstance(
+        name="antigravity",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=["TEST_SECRET_KEY=must-be-cleaned", "agy"],
+    )
+    with pytest.raises(RuntimeError, match="tmux launch failed"):
+        await instance.launch(cwd=tmp_path)
+
+    assert not (tmp_path / terminal_mod._LAUNCH_ENV_FILENAME).exists()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize(
+    ("env_args", "expected_path"),
+    [
+        (["-i", "TEST_ACCESS_SECRET=cleared-env-secret"], None),
+        (["PATH=/nonexistent", "TEST_ACCESS_SECRET=override-path-secret"], "/nonexistent"),
+    ],
+    ids=["env-i", "path-override"],
+)
+@pytest.mark.asyncio
+async def test_launch_unwrapped_env_removes_env_file_when_path_cleared_or_overridden_real_tmux(
+    tmp_path: Path,
+    short_tmp_parent: Path,
+    env_args: list[str],
+    expected_path: str | None,
+) -> None:
+    """Clearing or overriding PATH via ``env`` must still remove ``launch.env``."""
+    output = tmp_path / "result.json"
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    script = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'secret': os.environ.get('TEST_ACCESS_SECRET'), "
+        "'path': os.environ.get('PATH'), "
+        "'env_file_exists': pathlib.Path(sys.argv[2]).exists()"
+        "}))"
+    )
+    instance = TerminalInstance(
+        name="cleared-path",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=[
+            *env_args,
+            sys.executable,
+            "-c",
+            script,
+            str(output),
+            str(env_file),
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        assert instance.last_exit_status() == 0
+        data = json.loads(output.read_text())
+        assert data["secret"] == env_args[-1].partition("=")[2]
+        assert data["path"] == expected_path
+        assert data["env_file_exists"] is False
+        assert not env_file.exists()
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_env_unset_path_preserves_tmux_lookup_and_unsets_in_launch_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``env -u PATH`` must not strip PATH from tmux's own lookup or spawn environment."""
+    custom_bin = tmp_path / "custom-bin"
+    custom_bin.mkdir()
+    fake_tmux = custom_bin / "tmux"
+    fake_tmux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_tmux.chmod(0o755)
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    instance = TerminalInstance(
+        name="unset-path",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=["-u", "PATH", "/bin/echo", "hi"],
+        inherit_env=False,
+        env={"PATH": str(custom_bin)},
+    )
+    await instance.launch(cwd=tmp_path)
+
+    assert len(captured_cmds) == 1
+    assert captured_cmds[0][0] == str(fake_tmux)
+    assert captured_envs[0].get("PATH") == str(custom_bin)
+
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "unset PATH" in env_file.read_text(encoding="utf-8").splitlines()
