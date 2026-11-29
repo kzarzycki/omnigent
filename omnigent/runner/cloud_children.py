@@ -1,9 +1,9 @@
-"""Where a ``claude-cloud`` session's child sessions run.
+"""Where a cloud session's child sessions run.
 
 A cloud session's runner is the bridge on a host, so a child that inherits that
 runner (the default placement) or a ``same_host`` session runs on the bridge
 host, which the cloud session never chose. Its helpers belong in the cloud: a
-default create starts a ``claude-cloud`` child (the caller's own agent when it
+default create starts a cloud child (the caller's own agent when it
 names none) in the parent's workspace, whose pin selects the cloud environment,
 and a local agent runs only on a host the create names.
 """
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
+from omnigent.server.machine_access import is_cloud_session_harness, spec_harness_id
 
 if TYPE_CHECKING:
     from omnigent.spec import AgentSpec
@@ -35,20 +35,20 @@ class CloudCaller:
 
 
 def is_cloud_session(agent_spec: AgentSpec | None, effective_harness: str | None = None) -> bool:
-    """Whether the calling agent runs in a Claude cloud session.
+    """Whether the calling agent runs in a vendor-managed cloud session.
 
     :param agent_spec: The caller's spec, or ``None`` when unknown.
     :param effective_harness: The session's harness override, which wins over the spec's.
-    :returns: ``True`` for a session on the ``acp:claude-cloud`` harness.
+    :returns: ``True`` for a session on a cloud-session ACP harness.
     """
-    if effective_harness == CLOUD_SESSION_HARNESS:
+    if is_cloud_session_harness(effective_harness):
         return True
     # The runner canonicalizes ``acp:<slug>`` to ``acp``, so that value defers to the spec.
     if effective_harness and effective_harness != "acp":
         return False
     if agent_spec is None or getattr(agent_spec, "executor", None) is None:
         return False
-    return spec_harness_id(agent_spec) == CLOUD_SESSION_HARNESS
+    return is_cloud_session_harness(spec_harness_id(agent_spec))
 
 
 def dispatch_harness(
@@ -64,7 +64,7 @@ def dispatch_harness(
     declared = override
     if declared is None and agent_spec is not None and getattr(agent_spec, "executor", None):
         declared = spec_harness_id(agent_spec)
-    return CLOUD_SESSION_HARNESS if declared == CLOUD_SESSION_HARNESS else canonical
+    return declared if is_cloud_session_harness(declared) else canonical
 
 
 async def read_caller(server_client: httpx.AsyncClient, conversation_id: str) -> CloudCaller:
@@ -106,9 +106,9 @@ def local_child_refusal(agent: str) -> str:
     :returns: The error text, naming how to place it on a host.
     """
     return (
-        f"Agent {agent!r} is not a claude-cloud agent, so as a child of this claude-cloud "
+        f"Agent {agent!r} is not a cloud-session agent, so as a child of this cloud "
         f"session it would run on the bridge host; {NAME_A_HOST}. Omit agent_id for a "
-        "claude-cloud child in this session's environment; no session was created"
+        "cloud child in this session's environment; no session was created"
     )
 
 
@@ -132,12 +132,12 @@ async def bridge_host_refusal(
     """
     if placement == "same_host" and not pinned:
         return (
-            "placement='same_host' from a claude-cloud session would start the session on the "
+            "placement='same_host' from a cloud session would start the session on the "
             f"bridge host; {NAME_A_HOST}, or name a project's pinned host with environment_id; "
             "no session was created"
         )
     if placement != "child" or agent_id == own_agent:
         return None
-    if await _agent_harness(server_client, agent_id) == CLOUD_SESSION_HARNESS:
+    if is_cloud_session_harness(await _agent_harness(server_client, agent_id)):
         return None
     return local_child_refusal(agent_id)
