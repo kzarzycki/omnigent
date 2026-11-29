@@ -88,6 +88,8 @@ IDLE_EXIT_STATUS = 75
 KEEPALIVE_S = 60
 LIFETIME_POLL_S = 1.0
 CHILD_GRACE_S = 1.0
+LEAVE_BOUND_S = 5.0
+HIDDEN_TOOL_PREFIX = "sys_os_"
 REFRESH_WINDOW_S = 300
 REFRESH_EVERY_S = 60
 ANSWERS_TTL_S = 86400
@@ -274,6 +276,8 @@ _last_refresh = -float(REFRESH_EVERY_S)
 _models_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
 _spawn_lock = threading.Lock()
 _shutting_down = threading.Event()
+_sigterm_received = threading.Event()
+_active_create_pgids: set[int] = set()
 _replies: dict[str, queue.Queue[dict]] = {}
 _last_activity = time.monotonic()
 _lifecycle = threading.Lock()
@@ -635,17 +639,32 @@ def create_remote_conversation(
 
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd if Path(cwd).is_dir() else str(Path.home()),
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            start_new_session=True,
-            env={**os.environ, "TERM": "xterm-256color"},
-        )
+        with _spawn_lock:
+            if _shutting_down.is_set():
+                os.close(slave)
+                os.close(master)
+                raise RuntimeError("bridge is shutting down before creating a conversation")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd if Path(cwd).is_dir() else str(Path.home()),
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+                env={**os.environ, "TERM": "xterm-256color"},
+            )
+            _active_create_pgids.add(proc.pid)
         os.close(slave)
         pty_tail = bytearray()
+
+        def _find_new_tid() -> str | None:
+            convs = call_api("remote:listConversations").get("conversations") or []
+            for conv in convs:
+                tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
+                if tid and tid not in before:
+                    return str(tid)
+            return None
+
         try:
             deadline = time.monotonic() + CREATE_TIMEOUT_S
             next_poll = 0.0
@@ -660,12 +679,11 @@ def create_remote_conversation(
                 now = time.monotonic()
                 if now >= next_poll:
                     next_poll = now + 1.0
-                    convs = call_api("remote:listConversations").get("conversations") or []
-                    for conv in convs:
-                        tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
-                        if tid and tid not in before:
-                            return str(tid)
+                    if tid := _find_new_tid():
+                        return tid
                 if proc.poll() is not None:
+                    if tid := _find_new_tid():
+                        return tid
                     detail = re.sub(
                         r"\x1b\[[0-9;?]*[A-Za-z]",
                         "",
@@ -676,6 +694,8 @@ def create_remote_conversation(
                         f"`agy --remote-agent` exited with code {proc.returncode} "
                         f"before creating a conversation{suffix}"
                     )
+            if tid := _find_new_tid():
+                return tid
             raise RuntimeError(
                 f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation"
             )
@@ -689,6 +709,8 @@ def create_remote_conversation(
                     os.killpg(proc.pid, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
+            with _spawn_lock:
+                _active_create_pgids.discard(proc.pid)
             os.close(master)
 
 
@@ -837,6 +859,21 @@ def _prune_old_answers() -> None:
                 entry.unlink(missing_ok=True)
 
 
+def _write_private_atomic(path: Path, text: str) -> None:
+    """Atomically write *text* to *path* with owner-only ``0o600`` permissions."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def execute_once(request_id: str, fn: Callable[[], dict]) -> dict:
     """Run *fn* at most once per *request_id*, persisting the reply on disk across restarts."""
     if not request_id:
@@ -863,9 +900,7 @@ def execute_once(request_id: str, fn: Callable[[], dict]) -> dict:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"done": False}))
     result = fn()
-    tmp = record.with_name(f".{record.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps({"done": True, "result": result}), encoding="utf-8")
-    tmp.replace(record)
+    _write_private_atomic(record, json.dumps({"done": True, "result": result}))
     _prune_old_answers()
     return result
 
@@ -915,7 +950,7 @@ class McpStdioProxy:
         self.tools = [
             t
             for t in raw_tools
-            if isinstance(t, dict) and not str(t.get("name", "")).startswith("sys_os_")
+            if isinstance(t, dict) and not str(t.get("name", "")).startswith(HIDDEN_TOOL_PREFIX)
         ]
 
     def _notify(self, method: str, params: dict) -> None:
@@ -947,6 +982,8 @@ class McpStdioProxy:
                     return parsed
 
     def call_tool(self, tool_name: str, arguments: dict) -> dict:
+        if tool_name.startswith(HIDDEN_TOOL_PREFIX):
+            return {"isError": True, "error": f"tool {tool_name!r} is hidden in cloud sessions"}
         res = self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
         if "error" in res:
             return {"isError": True, "error": res["error"]}
@@ -1010,9 +1047,13 @@ class McpTunnel:
         arguments = item.get("arguments") or {}
 
         def _run() -> dict:
+            if tool.startswith(HIDDEN_TOOL_PREFIX):
+                return {"isError": True, "error": f"tool {tool!r} is hidden in cloud sessions"}
             target: McpStdioProxy | None = None
-            if server and server in self.proxies:
-                target = self.proxies[server]
+            if server:
+                candidate = self.proxies.get(server)
+                if candidate is not None and any(t.get("name") == tool for t in candidate.tools):
+                    target = candidate
             else:
                 for proxy in self.proxies.values():
                     if any(t.get("name") == tool for t in proxy.tools):
@@ -1314,31 +1355,38 @@ def remember(key: str, value: str | None) -> None:
             data.pop(key, None)
         else:
             data[key] = value
-        tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(STATE_FILE)
+        _write_private_atomic(STATE_FILE, json.dumps(data, indent=2))
 
 
 def first_prompt_key(cwd: str, prompt: str) -> str:
-    digest = hashlib.sha256(f"{cwd}\0{prompt}".encode()).hexdigest()[:24]
+    digest = hashlib.sha256(f"{cwd}\0{prompt.strip()}".encode()).hexdigest()[:24]
     return f"first:{digest}"
 
 
+def replayed_first_prompt(replay: str) -> str | None:
+    """Return the first user message from a markerless Omnigent replay, or ``None``."""
+    head, found, history = replay.partition(REPLAY_HEAD)
+    history = history.rsplit(REPLAY_TAIL, 1)[0]
+    if not found or re.search(r"\n(?:assistant|system|developer|tool): ", history):
+        return None
+    return (head + history.split("\nuser: ", 1)[0]).strip()
+
+
 def split_replay(text: str, cwd: str) -> tuple[str | None, str]:
-    """Adopt an existing remote session from Omnigent's replayed transcript or state file."""
-    if match := MARKER_RE.search(text):
-        cloud_id = match.group(1)
+    """Adopt an existing remote session from Omnigent's replayed transcript or marker."""
+    ids = MARKER_RE.findall(text)
+    if ids:
+        cloud_id = ids[-1]
         if REPLAY_TAIL in text:
-            return cloud_id, text.rsplit(REPLAY_TAIL, 1)[1]
-        cleaned = MARKER_RE.sub("", text, count=1).lstrip("\n ")
-        return cloud_id, cleaned or text
-    if text.startswith(REPLAY_HEAD) and REPLAY_TAIL in text:
-        body = text[len(REPLAY_HEAD) :]
-        first_user = body.split("\n", 1)[0]
-        if saved := recall().get(first_prompt_key(cwd, first_user)):
+            latest = text.rsplit(REPLAY_TAIL, 1)[1]
+        else:
+            latest = MARKER_RE.sub("", text, count=1).lstrip("\n ")
+        latest = "\n".join(line for line in latest.splitlines() if MARKER not in line).strip()
+        return cloud_id, latest or text
+    if REPLAY_TAIL in text:
+        first_user = replayed_first_prompt(text)
+        if first_user and (saved := recall().get(first_prompt_key(cwd, first_user))):
             return saved, text.rsplit(REPLAY_TAIL, 1)[1]
-    elif saved := recall().get(first_prompt_key(cwd, text)):
-        return saved, text
     return None, text
 
 
@@ -1346,26 +1394,42 @@ def inspect_backlog(cascade_id: str, prompt: str) -> tuple[int, bool, bool]:
     """Inspect remote conversation before sending.
 
     Returns ``(start_index, has_unseen, same_as_last_prompt)`` where:
-    - ``start_index`` is the first step index not yet mirrored to Omnigent;
+    - ``start_index`` is the first step index not yet mirrored to Omnigent (or the
+      total step count when nothing unseen remains, so a fresh turn starts after all
+      existing steps);
     - ``has_unseen`` is True when a turn ran (or is still running) past ``seen:<id>``;
-    - ``same_as_last_prompt`` is True when the cloud's latest ``USER_INPUT`` already
-      matches *prompt* (a retry after a failed turn or bridge restart — do not resend).
+    - ``same_as_last_prompt`` is True when an unseen ``USER_INPUT`` at/after ``seen``
+      already matches *prompt* (a retry after a failed turn or crash — do not resend).
     """
     conv = get_conversation(cascade_id)
     upd = conv.get("update") or {}
-    steps = ((upd.get("mainTrajectoryUpdate") or {}).get("stepsUpdate") or {}).get("steps") or []
+    su = (upd.get("mainTrajectoryUpdate") or {}).get("stepsUpdate") or {}
+    steps = su.get("steps") or []
+    raw_indices = su.get("indices")
+    indices = (
+        [int(i) for i in raw_indices]
+        if isinstance(raw_indices, list) and len(raw_indices) == len(steps)
+        else list(range(len(steps)))
+    )
+    total_steps = (max(indices) + 1) if indices else 0
     seen = int(recall().get(f"seen:{cascade_id}") or "0")
     running = not (bool(upd.get("fullyIdle")) and upd.get("status") == "CASCADE_RUN_STATUS_IDLE")
 
     last_user_idx = -1
     last_user_text = ""
-    for i, step in enumerate(steps):
-        if isinstance(step, dict) and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
-            last_user_idx = i
+    has_unseen_steps = False
+    for idx, step in zip(indices, steps, strict=False):
+        if not isinstance(step, dict):
+            continue
+        stype = str(step.get("type") or "")
+        if stype == "CORTEX_STEP_TYPE_USER_INPUT":
+            last_user_idx = idx
             last_user_text = _user_input_text(step).strip()
+        if idx >= seen and stype not in ("", "CORTEX_STEP_TYPE_CHECKPOINT"):
+            has_unseen_steps = True
 
     wanted = prompt.strip()
-    same = bool(
+    prompt_matches = bool(
         last_user_text
         and wanted
         and (
@@ -1376,8 +1440,9 @@ def inspect_backlog(cascade_id: str, prompt: str) -> tuple[int, bool, bool]:
             )
         )
     )
-    has_unseen = running or len(steps) > seen or (same and last_user_idx >= seen)
-    start_idx = min(seen, last_user_idx) if same and last_user_idx >= 0 else seen
+    same = bool(prompt_matches and last_user_idx >= seen)
+    has_unseen = running or has_unseen_steps or same
+    start_idx = seen if has_unseen else max(seen, total_steps)
     return max(0, start_idx), has_unseen, same
 
 
@@ -1450,6 +1515,7 @@ def _mirror_until_idle(
     last_tick = time.monotonic()
     offline = False
     saw_progress = False
+    saw_running = False
 
     for frame in stream_agent_updates(s.cloud_id):
         now = time.monotonic()
@@ -1497,7 +1563,10 @@ def _mirror_until_idle(
             stall_elapsed = 0.0
 
         status = upd.get("status")
+        if status == "CASCADE_RUN_STATUS_RUNNING":
+            saw_running = True
         fully_idle = bool(upd.get("fullyIdle"))
+        has_new_step = any(i >= start_step_index for i in projector.steps)
         has_agent_step = any(
             i >= start_step_index
             and str(step.get("type") or "")
@@ -1506,7 +1575,9 @@ def _mirror_until_idle(
         )
         if fully_idle and status == "CASCADE_RUN_STATUS_IDLE" and (has_agent_step or saw_progress):
             return "end_turn", projector.turn_usage(), projector.highest_step_index()
-        if status in ("CASCADE_RUN_STATUS_ERROR", "CASCADE_RUN_STATUS_CANCELLED"):
+        if status in ("CASCADE_RUN_STATUS_ERROR", "CASCADE_RUN_STATUS_CANCELLED") and (
+            has_new_step or saw_progress or saw_running
+        ):
             stop = "cancelled" if status == "CASCADE_RUN_STATUS_CANCELLED" else "end_turn"
             return stop, projector.turn_usage(), projector.highest_step_index()
 
@@ -1527,6 +1598,8 @@ def run_turn(acp_id: str, text: str) -> tuple[str, dict | None, int]:
     try:
         if s.cloud_id is None:
             s.cloud_id, text = split_replay(text, s.cwd)
+            if s.cloud_id is not None:
+                remember(acp_id, s.cloud_id)
 
         baseline_steps = 0
         if s.cloud_id is None:
@@ -1609,6 +1682,8 @@ def run_turn(acp_id: str, text: str) -> tuple[str, dict | None, int]:
 
 
 def _announce(acp_id: str, s: Session) -> None:
+    if s.cloud_id:
+        remember(acp_id, s.cloud_id)
     thought(acp_id, f"[cloud] {MARKER}{s.cloud_id}\n")
     update(
         acp_id,
@@ -1650,6 +1725,10 @@ def end_children() -> None:
             for proxy in list(session.mcp.values())
             if proxy.proc is not None and proxy.proc.poll() is None
         ]
+        create_pgids = list(_active_create_pgids)
+    for pgid in create_pgids:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGTERM)
     for proc in procs:
         proc.terminate()
     deadline = time.monotonic() + CHILD_GRACE_S
@@ -1658,6 +1737,9 @@ def end_children() -> None:
             proc.wait(max(0.0, deadline - time.monotonic()))
         if proc.poll() is None:
             proc.kill()
+    for pgid in create_pgids:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
 
 
 def watch_lifetime(parent_pid: int) -> None:
@@ -1724,16 +1806,17 @@ def new_session_result(acp_id: str) -> dict:
     }
 
 
-def serve() -> None:
-    parent_pid = os.getppid()
-    threading.Thread(target=watch_lifetime, args=(parent_pid,), daemon=True).start()
+def _leave() -> None:
+    """Clean up local children within a bounded time; cloud turns keep running unless cancelled."""
+    if LEAVE_BOUND_S > 0:
+        timer = threading.Timer(LEAVE_BOUND_S, os._exit, args=(0,))
+        timer.daemon = True
+        timer.start()
+    end_children()
+    log("stopping")
 
-    def _on_sigterm(_signum: int, _frame: object) -> None:
-        end_children()
-        os._exit(0)
 
-    signal.signal(signal.SIGTERM, _on_sigterm)
-
+def _read_requests() -> None:
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -1787,7 +1870,7 @@ def serve() -> None:
             send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
         elif method == "session/prompt":
             if not accept_prompt():
-                sys.exit(IDLE_EXIT_STATUS)
+                os._exit(IDLE_EXIT_STATUS)
             threading.Thread(target=handle_prompt, args=(msg,), daemon=True).start()
         elif method == "session/cancel":
             s = session_for(str(params.get("sessionId") or ""))
@@ -1806,7 +1889,22 @@ def serve() -> None:
                     "error": {"code": -32601, "message": f"unsupported method: {method}"},
                 }
             )
-    end_children()
+
+
+def serve() -> None:
+    _sigterm_received.clear()
+    parent_pid = os.getppid()
+    threading.Thread(target=watch_lifetime, args=(parent_pid,), daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: _sigterm_received.set())
+
+    reader = threading.Thread(target=_read_requests, name="stdin", daemon=True)
+    reader.start()
+    # Keep the main thread in Python code so SIGTERM sets the event without acquiring locks.
+    while reader.is_alive() and not _sigterm_received.is_set():
+        reader.join(0.2)
+    _leave()
+    if _sigterm_received.is_set():
+        sys.exit(0)
 
 
 # ── Readiness check & offline self-check ───────────────────

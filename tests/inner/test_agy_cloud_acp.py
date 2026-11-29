@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import signal
+import stat
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -352,7 +355,8 @@ def test_inspect_backlog_preamble_boundary_avoids_short_suffix_false_positive(
 ) -> None:
     """Short prompts like ``ok`` do not match unrelated prior turns ending with those chars."""
     cid = "v1/default/jetski_remote_agents_3p_devbox/11111111-2222-3333-4444-555555555555"
-    bridge.remember(f"seen:{cid}", "2")
+    # seen=0 models an unmirrored Turn 1 retry where USER_INPUT is at index 0 (>= seen).
+    bridge.remember(f"seen:{cid}", "0")
 
     def _conv_with(user_text: str) -> dict:
         return {
@@ -459,3 +463,404 @@ def test_agy_cloud_capabilities_and_cloud_children_recognition() -> None:
     assert is_cloud_session(None, "acp:agy-cloud") is True
     assert dispatch_harness(None, agy_spec, "acp") == "acp:agy-cloud"
     assert dispatch_harness("acp:agy-cloud", None, "acp") == "acp:agy-cloud"
+
+
+def test_mcp_tunnel_and_proxy_refuse_hidden_sys_os_and_unlisted_tools(bridge: ModuleType) -> None:
+    """Server-qualified ``sys_os_*``, unlisted tools, and direct proxy calls are all refused."""
+    calls: list[tuple[str, dict]] = []
+
+    class FakeProxy:
+        def __init__(self) -> None:
+            self.name = "omnigent"
+            self.tools = [
+                {
+                    "name": "sys_session_list",
+                    "description": "List sessions",
+                    "inputSchema": {"type": "object"},
+                }
+            ]
+
+        def call_tool(self, tool_name: str, arguments: dict) -> dict:
+            calls.append((tool_name, arguments))
+            return {"content": [{"type": "text", "text": f"EXECUTED:{tool_name}"}]}
+
+    tunnel = bridge.McpTunnel("cid-sec", {"omnigent": FakeProxy()})
+    for req_id, server, tool in [
+        ("r-unqual", "", "sys_os_shell"),
+        ("r-qual-shell", "omnigent", "sys_os_shell"),
+        ("r-qual-read", "omnigent", "sys_os_read"),
+        ("r-unlisted", "omnigent", "not_in_catalog"),
+    ]:
+        res = tunnel._dispatch({"id": req_id, "server": server, "tool": tool, "arguments": {}})
+        assert res.get("isError") is True, (req_id, res)
+    assert calls == []
+
+    # Allowed server-qualified tool in catalog succeeds.
+    ok = tunnel._dispatch(
+        {"id": "r-ok", "server": "omnigent", "tool": "sys_session_list", "arguments": {}}
+    )
+    assert ok == {"content": [{"type": "text", "text": "EXECUTED:sys_session_list"}]}
+    assert len(calls) == 1
+
+    # Direct McpStdioProxy.call_tool also refuses sys_os_* without invoking RPC.
+    proxy = bridge.McpStdioProxy({"name": "omnigent", "command": "true"})
+    direct = proxy.call_tool("sys_os_shell", {"command": "id"})
+    assert direct["isError"] is True
+    assert "hidden" in direct["error"]
+
+
+def test_split_replay_does_not_hijack_fresh_session_and_adopts_multiline_replay(
+    bridge: ModuleType,
+) -> None:
+    """Fresh sessions never inherit prior ``first:*`` entries; multiline replays adopt cleanly."""
+    cwd = "/work/example"
+    old_cid = "v1/default/jetski_remote_agents_3p_devbox/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    bridge.remember(bridge.first_prompt_key(cwd, "check status"), old_cid)
+
+    # A brand-new session with the same opening prompt must NOT adopt old_cid.
+    assert bridge.split_replay("check status", cwd) == (None, "check status")
+
+    # A multi-line first prompt in a markerless Omnigent replay adopts its saved cloud session.
+    multi = "first line\nsecond line"
+    multi_cid = "v1/default/jetski_remote_agents_3p_devbox/12345678-1234-1234-1234-1234567890ab"
+    bridge.remember(bridge.first_prompt_key(cwd, multi), multi_cid)
+    replayed = f"{bridge.REPLAY_HEAD}{multi}\n{bridge.REPLAY_TAIL}retry now"
+    assert bridge.split_replay(replayed, cwd) == (multi_cid, "retry now")
+
+    # A replay containing another role line without a marker belongs to another harness.
+    other_harness = f"{bridge.REPLAY_HEAD}{multi}\nassistant: hi\n{bridge.REPLAY_TAIL}next"
+    assert bridge.split_replay(other_harness, cwd) == (None, other_harness)
+
+
+def test_session_ended_deletes_remote_conversation_after_idle_exit_respawn(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A respawned bridge persists its new ``acp_id`` so ``_omnigent/session_ended`` deletes it."""
+    out = io.StringIO()
+    cid = "v1/default/jetski_remote_agents_3p_devbox/22222222-3333-4444-5555-666666666666"
+    bridge.remember("acp-1", cid)
+    bridge.remember(f"seen:{cid}", "2")
+
+    sent: list[tuple[str, str]] = []
+    deleted: list[str] = []
+    monkeypatch.setattr(
+        bridge,
+        "get_conversation",
+        lambda _cid: {
+            "update": {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "fullyIdle": True,
+                "mainTrajectoryUpdate": {
+                    "stepsUpdate": {
+                        "steps": [
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "userInput": {"items": [{"text": "turn 1"}]},
+                            },
+                            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                        ]
+                    }
+                },
+            }
+        },
+    )
+    monkeypatch.setattr(bridge, "send_turn", lambda c, t, model=None: sent.append((c, t)) or {})
+    monkeypatch.setattr(
+        bridge,
+        "stream_agent_updates",
+        lambda _cid: iter(
+            [
+                {
+                    "update": {
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "fullyIdle": True,
+                        "mainTrajectoryUpdate": {
+                            "stepsUpdate": {
+                                "indices": [2, 3],
+                                "steps": [
+                                    {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
+                                    {
+                                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                        "status": "CORTEX_STEP_STATUS_DONE",
+                                        "plannerResponse": {"response": "TURN2_OK"},
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(bridge, "delete_conversation", lambda c: deleted.append(c))
+    monkeypatch.setattr(bridge, "prompt_done", lambda: None)
+    monkeypatch.setattr(bridge, "touch", lambda: None)
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    # Simulate idle-exit respawn: fresh SESSIONS dict and new acp-2 adopting cid via replay marker.
+    bridge.SESSIONS.clear()
+    bridge.SESSIONS["acp-2"] = bridge.Session("/tmp", "acp-2")
+    replay = (
+        f"{bridge.REPLAY_HEAD}turn 1\nassistant: {bridge.MARKER}{cid}\n\nok\n"
+        f"{bridge.REPLAY_TAIL}turn 2"
+    )
+    bridge.handle_prompt(
+        {"id": 11, "params": {"sessionId": "acp-2", "prompt": [{"type": "text", "text": replay}]}}
+    )
+    assert sent == [(cid, "turn 2")]
+    assert bridge.recall().get("acp-2") == cid
+
+    # Simulate notice bridge spawned later for _omnigent/session_ended with sessionId="acp-2".
+    bridge.SESSIONS.clear()
+    res = bridge.handle_session_ended({"sessionId": "acp-2"})
+    assert res == {"deleted": [cid]}
+    assert deleted == [cid]
+
+
+def test_inspect_backlog_handles_repeated_identical_prompt_after_idle_exit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeating an identical prompt after idle exit sends a new turn without replaying Turn 1."""
+    cid = "v1/default/jetski_remote_agents_3p_devbox/33333333-4444-5555-6666-777777777777"
+    bridge.remember(f"seen:{cid}", "2")
+
+    base_steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "continue"}]}},
+        {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "plannerResponse": {"response": "TURN1_REPLY"},
+        },
+    ]
+
+    # Case A: len(steps) == seen (2 == 2).
+    monkeypatch.setattr(
+        bridge,
+        "get_conversation",
+        lambda _cid: {
+            "update": {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "fullyIdle": True,
+                "mainTrajectoryUpdate": {"stepsUpdate": {"steps": list(base_steps)}},
+            }
+        },
+    )
+    assert bridge.inspect_backlog(cid, "continue") == (2, False, False)
+
+    # Case B: trailing CHECKPOINT step arrived after Turn 1 (len(steps) == 3 > seen == 2).
+    steps_with_cp = [*base_steps, {"type": "CORTEX_STEP_TYPE_CHECKPOINT"}]
+    monkeypatch.setattr(
+        bridge,
+        "get_conversation",
+        lambda _cid: {
+            "update": {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "fullyIdle": True,
+                "mainTrajectoryUpdate": {"stepsUpdate": {"steps": steps_with_cp}},
+            }
+        },
+    )
+    assert bridge.inspect_backlog(cid, "continue") == (3, False, False)
+
+    # Verify run_turn actually calls send_turn and emits only Turn 2 (never Turn 1).
+    out = io.StringIO()
+    sent: list[str] = []
+    monkeypatch.setattr(bridge, "send_turn", lambda _c, text, model=None: sent.append(text) or {})
+    monkeypatch.setattr(
+        bridge,
+        "stream_agent_updates",
+        lambda _cid: iter(
+            [
+                {
+                    "update": {
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "fullyIdle": True,
+                        "mainTrajectoryUpdate": {
+                            "stepsUpdate": {
+                                "indices": [0, 1, 2],
+                                "steps": steps_with_cp,
+                            }
+                        },
+                    }
+                },
+                {
+                    "update": {
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "fullyIdle": True,
+                        "mainTrajectoryUpdate": {
+                            "stepsUpdate": {
+                                "indices": [3, 4],
+                                "steps": [
+                                    {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
+                                    {
+                                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                        "status": "CORTEX_STEP_STATUS_DONE",
+                                        "plannerResponse": {"response": "TURN2_REPLY"},
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(bridge, "touch", lambda: None)
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    bridge.SESSIONS.clear()
+    s = bridge.Session("/tmp", "acp-repeat")
+    s.cloud_id = cid
+    s.marked = True
+    bridge.SESSIONS["acp-repeat"] = s
+    stop, _, highest = bridge.run_turn("acp-repeat", "continue")
+    assert stop == "end_turn"
+    assert highest == 5
+    assert sent == ["continue"]
+    assert "TURN2_REPLY" in out.getvalue()
+    assert "TURN1_REPLY" not in out.getvalue()
+
+
+def test_mirror_until_idle_ignores_stale_cancelled_and_error_snapshot_frames(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale CANCELLED/ERROR snapshot frames before new turn steps do not abort Turn 2."""
+    out = io.StringIO()
+    cid = "v1/default/jetski_remote_agents_3p_devbox/44444444-5555-6666-7777-888888888888"
+    frames = iter(
+        [
+            {
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_CANCELLED",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0, 1],
+                            "steps": [
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
+                                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                            ],
+                        }
+                    },
+                }
+            },
+            {
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_ERROR",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0, 1],
+                            "steps": [
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
+                                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                            ],
+                        }
+                    },
+                }
+            },
+            {
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2, 3],
+                            "steps": [
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
+                                {
+                                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                    "plannerResponse": {"response": "RECOVERED_OK"},
+                                },
+                            ],
+                        }
+                    },
+                }
+            },
+        ]
+    )
+    monkeypatch.setattr(bridge, "stream_agent_updates", lambda _cid: frames)
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    session = bridge.Session("/tmp", "acp-stale")
+    session.cloud_id = cid
+    stop, _, highest = bridge._mirror_until_idle("acp-stale", session, start_step_index=2)
+    assert stop == "end_turn"
+    assert highest == 4
+    assert "RECOVERED_OK" in out.getvalue()
+
+
+def test_create_remote_conversation_checks_list_conversations_on_early_exit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A fast-exiting ``agy --remote-agent`` still resolves its conversation on the final poll."""
+    bridge.CREATE_LOCK_FILE = tmp_path / "create.lock"
+    calls = {"n": 0}
+
+    def _fake_api(path: str, *_a: object, **_kw: object) -> dict:
+        assert path == "remote:listConversations"
+        calls["n"] += 1
+        # Call 1: before snapshot; Call 2: initial loop poll; Call 3: final poll after proc exit.
+        if calls["n"] < 3:
+            return {"conversations": [{"trajectoryId": "tid-existing"}]}
+        return {
+            "conversations": [
+                {"trajectoryId": "tid-existing"},
+                {"trajectoryId": "tid-created-fast"},
+            ]
+        }
+
+    class FakeProc:
+        pid = 999999
+        returncode = 0
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    master_r, master_w = os.pipe()
+    os.close(master_w)
+    slave_r, slave_w = os.pipe()
+    os.close(slave_r)
+
+    monkeypatch.setattr(bridge, "call_api", _fake_api)
+    monkeypatch.setattr(bridge.pty, "openpty", lambda: (master_r, slave_w))
+    monkeypatch.setattr(bridge.fcntl, "ioctl", lambda *_a, **_kw: b"")
+    monkeypatch.setattr(bridge.subprocess, "Popen", lambda *_a, **_kw: FakeProc())
+    monkeypatch.setattr(bridge.select, "select", lambda *_a, **_kw: ([], [], []))
+    monkeypatch.setattr(bridge.os, "killpg", lambda *_a, **_kw: None)
+
+    tid = bridge.create_remote_conversation("hi", str(tmp_path), project_id="proj-1")
+    assert tid == "tid-created-fast"
+    assert 999999 not in bridge._active_create_pgids
+
+
+def test_execute_once_and_remember_preserve_0600_permissions(bridge: ModuleType) -> None:
+    """Completed answer files and ``sessions.json`` keep owner-only ``0o600`` permissions."""
+    res = bridge.execute_once("req-perm-check", lambda: {"secret": "ok"})
+    assert res == {"secret": "ok"}
+    answer_path = bridge._answer_file("req-perm-check")
+    assert stat.S_IMODE(answer_path.stat().st_mode) == 0o600
+
+    bridge.remember("acp-perm", "cid-perm")
+    assert stat.S_IMODE(bridge.STATE_FILE.stat().st_mode) == 0o600
+
+
+def test_end_children_signals_active_create_pgids_without_sigterm_deadlock(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``end_children`` terminates active PTY creation process groups cleanly."""
+    signaled: list[tuple[int, int]] = []
+    monkeypatch.setattr(bridge.os, "killpg", lambda pgid, sig: signaled.append((pgid, sig)))
+    bridge._shutting_down.clear()
+    bridge._active_create_pgids.add(424242)
+    try:
+        bridge.end_children()
+    finally:
+        bridge._active_create_pgids.discard(424242)
+        bridge._shutting_down.clear()
+    assert (424242, signal.SIGTERM) in signaled
+    assert (424242, signal.SIGKILL) in signaled

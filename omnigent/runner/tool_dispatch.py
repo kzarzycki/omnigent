@@ -3956,7 +3956,7 @@ async def _execute_session_create(
     :param runner_workspace: The runner's workspace dir, authoritative
         for the os_env cwd when present.
     :param effective_harness: The session's harness override, which decides
-        whether the caller is a claude-cloud session.
+        whether the caller is a cloud session.
     :returns: JSON handle on success; a JSON error object otherwise.
     """
     if server_client is None:
@@ -3974,8 +3974,8 @@ async def _execute_session_create(
         if has_config_path:
             return json.dumps(
                 {
-                    "error": "config_path reads the bridge host's disk, not this claude-cloud "
-                    "session's. Name a registered agent with agent_id: a claude-cloud agent "
+                    "error": "config_path reads the bridge host's disk, not this cloud "
+                    "session's. Name a registered agent with agent_id: a cloud agent "
                     f"runs as a child; for any other, {cloud_children.NAME_A_HOST}; "
                     "no session was created"
                 }
