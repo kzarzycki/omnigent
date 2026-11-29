@@ -533,6 +533,10 @@ async def _raise_if_runner_on_another_replica(
     :raises WrongReplicaError: When the routing host is live on another
         replica.
     """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if not _deployment_is_sharded():
+        return
     host_registry = getattr(app_state, "host_registry", None)
     host_store = getattr(app_state, "host_store", None)
     if host_registry is None or host_store is None:
@@ -609,8 +613,8 @@ async def _session_offline_host_id(
     launch. A host that is not connected cannot start a runner, so the failure
     is an offline host rather than a runner that failed to start. Managed
     sandboxes are excluded (the server wakes those itself and the user cannot
-    start them), as is a host whose row still reads live, which can only be
-    connected to another replica.
+    start them), as is a host whose row still reads live on a sharded
+    deployment, which can be connected to another replica.
 
     Side chats and sub-agents can inherit their host from an ancestor, so the
     routing host is authoritative rather than only ``conv.host_id``.
@@ -634,7 +638,11 @@ async def _session_offline_host_id(
     if host_store is None:
         return host_id
     host = await asyncio.to_thread(host_store.get_host, host_id)
-    if host is None or host.sandbox_provider is not None or host_is_live(host):
+    if host is None or host.sandbox_provider is not None:
+        return None
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if _deployment_is_sharded() and host_is_live(host):
         return None
     return host_id
 
@@ -2203,9 +2211,12 @@ def register_events_routes(
                 # the message path) so the client re-addresses with the key it
                 # names, rather than getting a false "reconnect" 503 for a session that
                 # is actually wakeable on another replica.
+                from omnigent.server.routes._host_launch import _deployment_is_sharded
+
                 _host_store = getattr(_app_state, "host_store", None)
                 if (
-                    _host_reg is not None
+                    _deployment_is_sharded()
+                    and _host_reg is not None
                     and _host_store is not None
                     and _host_reg.get(wake_conv.host_id) is None
                 ):
