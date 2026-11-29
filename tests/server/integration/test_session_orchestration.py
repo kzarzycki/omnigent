@@ -3726,3 +3726,221 @@ async def test_antigravity_native_relay_advertises_and_delivers_sys_session_mess
     assert message in json.dumps(captured)
     items = await auth_client.get(f"/v1/sessions/{target['id']}/items")
     assert f"[Message from session {source['id']}]\\n{message}" in items.text
+
+
+async def test_message_provenance_stamped_on_session_message_and_stripped_on_regular_message(
+    auth_client, peers
+) -> None:
+    """Only verified session_message events persist sender_session_id; regular ones strip it."""
+    source, target, _ = peers
+
+    # 1. Verified peer message sets authoritative sender_session_id.
+    sent = json.loads(
+        await execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps({"session_id": target["id"], "message": "verified peer note"}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert sent.get("queued") is True, sent
+
+    # 2. Client-supplied sender_session_id on a regular message event is stripped.
+    forged_resp = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "spoofed peer note"}],
+                "sender_session_id": source["id"],
+            },
+        },
+    )
+    assert forged_resp.status_code == 202, forged_resp.text
+
+    # 3. Client-supplied sender_session_id in POST /v1/sessions initial_items is stripped.
+    seeded_resp = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": source["agent_id"],
+            "initial_items": [
+                {
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "seeded spoof"}],
+                        "sender_session_id": source["id"],
+                    },
+                }
+            ],
+        },
+    )
+    assert seeded_resp.status_code == 201, seeded_resp.text
+    seeded_items = (
+        await auth_client.get(f"/v1/sessions/{seeded_resp.json()['id']}/items")
+    ).json()["data"]
+    assert seeded_items and "sender_session_id" not in seeded_items[0]
+
+    # Verify raw REST items on target.
+    raw_items = (await auth_client.get(f"/v1/sessions/{target['id']}/items")).json()["data"]
+    peer_raw = next(
+        it
+        for it in raw_items
+        if it["type"] == "message"
+        and any("verified peer note" in (b.get("text") or "") for b in it.get("content", []))
+    )
+    forged_raw = next(
+        it
+        for it in raw_items
+        if it["type"] == "message"
+        and any("spoofed peer note" in (b.get("text") or "") for b in it.get("content", []))
+    )
+    assert peer_raw["sender_session_id"] == source["id"]
+    assert "sender_session_id" not in forged_raw
+
+    # Verify sys_session_get_history provenance + cursor pagination end-to-end.
+    history = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps({"conversation_id": target["id"], "tail_items": 10}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    peer_item = next(i for i in history["items"] if i["id"] == peer_raw["id"])
+    forged_item = next(i for i in history["items"] if i["id"] == forged_raw["id"])
+    assert peer_item["origin"] == "session"
+    assert peer_item["sender_session_id"] == source["id"]
+    assert isinstance(peer_item["created_at"], int)
+    assert forged_item["origin"] == "human"
+    assert "sender_session_id" not in forged_item
+    assert forged_item["created_by"] == "alice"
+
+    page_one = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps(
+                {"conversation_id": target["id"], "tail_items": 1, "order": "asc"}
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert page_one["has_more"] is True
+    assert page_one["first_id"] == page_one["items"][0]["id"]
+    page_two = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps(
+                {
+                    "conversation_id": target["id"],
+                    "tail_items": 1,
+                    "order": "asc",
+                    "after": page_one["last_id"],
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert len(page_two["items"]) == 1
+    assert page_two["items"][0]["id"] != page_one["items"][0]["id"]
+
+
+async def test_sessions_list_filters_by_host_id_and_updated_after_across_pages(
+    auth_client, peers, db_uri
+) -> None:
+    """GET /v1/sessions and sys_session_list filter accurately by host_id and updated_after."""
+    from sqlalchemy import update as sa_update
+
+    from omnigent.db.db_models import SqlConversation
+
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    host_a = uuid4().hex
+    host_b = uuid4().hex
+
+    created_ids: list[str] = []
+    for title, host_id, ts in [
+        ("host-a-old", host_a, 1_700_000_100),
+        ("host-a-mid", host_a, 1_700_000_300),
+        ("host-a-new", host_a, 1_700_000_500),
+        ("host-b-new", host_b, 1_700_000_600),
+    ]:
+        conv = store.create_conversation(
+            kind="default",
+            title=title,
+            agent_id=source["agent_id"],
+            host_id=host_id,
+            workspace="/repos/example",
+        )
+        permissions.grant("alice", conv.id, LEVEL_OWNER)
+        with store._conv_session("set_test_updated_at") as sess:
+            sess.execute(
+                sa_update(SqlConversation)
+                .where(SqlConversation.id == conv.id)
+                .values(created_at=ts - 10, updated_at=ts)
+            )
+        created_ids.append(conv.id)
+
+    # REST filter by host_id + updated_after across pages (limit=1).
+    p1 = (
+        await auth_client.get(
+            "/v1/sessions",
+            params={"host_id": host_a, "updated_after": 1_700_000_300, "limit": 1},
+        )
+    ).json()
+    assert len(p1["data"]) == 1
+    assert p1["has_more"] is True
+    p2 = (
+        await auth_client.get(
+            "/v1/sessions",
+            params={
+                "host_id": host_a,
+                "updated_after": 1_700_000_300,
+                "limit": 1,
+                "after": p1["last_id"],
+            },
+        )
+    ).json()
+    assert len(p2["data"]) == 1
+    assert p2["has_more"] is False
+    assert {p1["data"][0]["id"], p2["data"][0]["id"]} == {created_ids[1], created_ids[2]}
+
+    # Non-UUID host_id returns empty list cleanly instead of 500.
+    empty = await auth_client.get("/v1/sessions", params={"host_id": "not-a-uuid"})
+    assert empty.status_code == 200
+    assert empty.json()["data"] == []
+
+    # sys_session_list forwards filters across pages and projects host_id/created_at/updated_at.
+    first = json.loads(
+        await execute_tool(
+            tool_name="sys_session_list",
+            arguments=json.dumps({"host_id": host_a, "updated_after": 1_700_000_300, "limit": 1}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    second = json.loads(
+        await execute_tool(
+            tool_name="sys_session_list",
+            arguments=json.dumps(
+                {
+                    "host_id": host_a,
+                    "updated_after": 1_700_000_300,
+                    "limit": 1,
+                    "cursor": first["page"]["next_cursor"],
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    all_rows = first["sessions"] + second["sessions"]
+    assert {r["session_id"] for r in all_rows} == {created_ids[1], created_ids[2]}
+    assert all(r["host_id"] == host_a for r in all_rows)
+    assert all(
+        isinstance(r["created_at"], int) and isinstance(r["updated_at"], int) for r in all_rows
+    )

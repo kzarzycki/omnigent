@@ -1628,6 +1628,34 @@ def register_core_routes(
         await _check_initial_input(request, body.initial_input)
         if body.requested_host_id is not None:
             await _check_requested_host_id(request, body.requested_host_id, user_id)
+        if orchestration_source is None:
+            if (
+                body.initial_input is not None
+                and body.initial_input.type == "message"
+                and "sender_session_id" in body.initial_input.data
+            ):
+                body.initial_input = body.initial_input.model_copy(
+                    update={
+                        "data": {
+                            k: v
+                            for k, v in body.initial_input.data.items()
+                            if k != "sender_session_id"
+                        }
+                    }
+                )
+            if body.initial_items:
+                body.initial_items = [
+                    item.model_copy(
+                        update={
+                            "data": {
+                                k: v for k, v in item.data.items() if k != "sender_session_id"
+                            }
+                        }
+                    )
+                    if item.type == "message" and "sender_session_id" in item.data
+                    else item
+                    for item in body.initial_items
+                ]
         project_placement = None
         if orchestration_source is not None:
             # Recheck source permissions and placement after asynchronous validation.
@@ -2126,6 +2154,20 @@ def register_core_routes(
         )
         parsed_metadata = project_resolution.body
         await _check_initial_input(request, parsed_metadata.initial_input)
+        if (
+            parsed_metadata.initial_input is not None
+            and parsed_metadata.initial_input.type == "message"
+            and "sender_session_id" in parsed_metadata.initial_input.data
+        ):
+            parsed_metadata.initial_input = parsed_metadata.initial_input.model_copy(
+                update={
+                    "data": {
+                        k: v
+                        for k, v in parsed_metadata.initial_input.data.items()
+                        if k != "sender_session_id"
+                    }
+                }
+            )
         if parsed_metadata.requested_host_id is not None:
             await _check_requested_host_id(request, parsed_metadata.requested_host_id, user_id)
         orchestration_marks = getattr(request.app.state, "orchestration_hosts", None)
@@ -2771,6 +2813,8 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
+        host_id: str | None = Query(default=None),
+        updated_after: int | None = Query(default=None, ge=0),
     ) -> dict[str, Any]:
         """
         List sessions with cursor-based pagination.
@@ -2856,6 +2900,7 @@ def register_core_routes(
         # disabled entirely — no auth_provider).
         user_id = _require_user(request, auth_provider)
         normalized_query = search_query if search_query else None
+        normalized_host_id = host_id if host_id else None
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
         #   because owner-level implies access.
@@ -2936,6 +2981,8 @@ def register_core_routes(
                     pinned=pinned,
                     # Pins are per-user: filter to the caller's own pin key.
                     pinned_owner=user_id,
+                    host_id=normalized_host_id,
+                    updated_after=updated_after,
                 )
                 # Side chats surface only as Workspace-rail tabs, so drop any
                 # side-chat-labeled fork from the sidebar list (it is still a
@@ -3915,11 +3962,27 @@ def register_core_routes(
                 )
         if body.labels:
             _reject_server_reserved_label_seed(body.labels)
+            # Agent-tool PATCHes carry ORCHESTRATION_SOURCE_HEADER; refuse
+            # policy-owned cost_control.* and sandbox-bypass keys even when the
+            # request rides the caller's bound runner tunnel token.
+            is_agent_tool_write = ORCHESTRATION_SOURCE_HEADER in request.headers
+            if is_agent_tool_write and _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in body.labels:
+                raise OmnigentError(
+                    f"label {_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY!r} cannot be set "
+                    "by agent session tools",
+                    code=ErrorCode.FORBIDDEN,
+                )
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
             _reserved_labels = reserved_cost_control_keys(body.labels)
             if _reserved_labels:
+                if is_agent_tool_write:
+                    raise OmnigentError(
+                        f"label {_reserved_labels[0]!r} is policy-owned and cannot be set "
+                        "by agent session tools",
+                        code=ErrorCode.FORBIDDEN,
+                    )
                 _conv_for_reserved = await asyncio.to_thread(
                     conversation_store.get_conversation, session_id
                 )
@@ -4898,17 +4961,14 @@ def register_core_routes(
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
             _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
-        # Some labels are cleared by DELETE, not by upserting an empty value:
-        # the project membership (empty = "remove from project") and the pinned
-        # flag (empty = "unpin"). Split any empty-valued clear keys out before
-        # the bulk upsert so other labels are unaffected. Labels are upsert-only,
-        # so without this an empty string would linger as a stored value.
-        # The pinned key was rewritten to the caller's per-user key above, so
-        # clear that one (not the canonical bare key) on an empty value.
-        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id)):
-            if labels_to_set.get(_clear_key) == "":
-                labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
-                await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
+        # Empty-valued labels are cleared by DELETE rather than upserted as
+        # empty strings (including project membership and per-user pins, where
+        # the pinned key was rewritten to the caller's per-user key above).
+        clear_keys = [k for k, v in labels_to_set.items() if v == ""]
+        if clear_keys:
+            labels_to_set = {k: v for k, v in labels_to_set.items() if v != ""}
+            for clear_key in clear_keys:
+                await asyncio.to_thread(conversation_store.delete_label, session_id, clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         # Only when the switch was forwarded: a silent PATCH writes no label,

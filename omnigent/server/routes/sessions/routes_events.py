@@ -1637,6 +1637,15 @@ def register_events_routes(
                     else None,
                 }
             )
+        elif (
+            isinstance(request, Request)
+            and body.type == "message"
+            and "sender_session_id" in body.data
+        ):
+            # Provenance is server-stamped on verified session_message events only.
+            body = body.model_copy(
+                update={"data": {k: v for k, v in body.data.items() if k != "sender_session_id"}}
+            )
         native_shell_authorized = False
         if (
             body.type == "message"
