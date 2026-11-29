@@ -207,6 +207,9 @@ async def test_side_chat_binding_on_another_replica_preserves_owner_and_runner_c
     permissions.grant(ALICE, source.id, LEVEL_OWNER)
     permissions.grant(ALICE, side_chat.id, LEVEL_OWNER)
     permissions.grant(BOB, side_chat.id, LEVEL_EDIT)
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     host_store = HostStore(db_uri)
     host_store.upsert_on_connect(host_id, "Remote host", ALICE)
     if not host_online:
