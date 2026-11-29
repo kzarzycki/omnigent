@@ -1,7 +1,9 @@
 """Runner dispatch through authenticated routes and real ownership/sharing stores."""
 
+import asyncio
 import json
 from contextvars import ContextVar
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -3654,3 +3656,73 @@ async def test_a_launcher_outside_a_tool_call_is_recorded_as_creator(auth_client
         row.get("labels", {}).get(CREATED_BY_SESSION_LABEL_KEY) != launcher["id"]
         for row in listing.json()["data"]
     )
+
+
+@pytest.mark.parametrize("with_spec", [True, False], ids=["default-spec", "no-spec"])
+async def test_antigravity_native_relay_advertises_and_delivers_sys_session_message(
+    auth_client,
+    peers,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_spec: bool,
+) -> None:
+    """agy's MCP config, relay tools/list, and relay tools/call deliver sys_session_message."""
+    from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.harnesses.claude_native.bridge import _handle_mcp_request, start_tool_relay
+    from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+    from omnigent.spec.types import AgentSpec
+
+    source, target, captured = peers
+    agy_root = tmp_path / ".omnigent" / "antigravity-native"
+    monkeypatch.setattr("omnigent.harnesses.antigravity_native.bridge._BRIDGE_ROOT", agy_root)
+
+    bridge_dir = antigravity_native_bridge.prepare_bridge_dir(source["id"])
+    config_path = antigravity_native_bridge.write_mcp_config(bridge_dir)
+    mcp_config = json.loads(config_path.read_text(encoding="utf-8"))
+    omnigent_server = mcp_config["mcpServers"]["omnigent"]
+    assert "sys_session_message" in omnigent_server["enabledTools"]
+    assert str(bridge_dir) in omnigent_server["args"]
+
+    spec = AgentSpec(spec_version=1) if with_spec else None
+    relay_schemas = build_native_relay_tool_schemas(spec)
+
+    async def _relay_tool_executor(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        result_str = await execute_tool(
+            tool_name=name,
+            arguments=json.dumps(arguments),
+            server_client=auth_client,
+            conversation_id=source["id"],
+            agent_spec=spec,
+        )
+        return json.loads(result_str)
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=relay_schemas,
+        tool_executor=_relay_tool_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    try:
+        listed = _handle_mcp_request("tools/list", {}, bridge_dir)
+        listed_names = {tool["name"] for tool in listed["tools"]}
+        assert "sys_session_message" in listed_names
+
+        message = "Status check from agy session"
+        mcp_result = await asyncio.to_thread(
+            _handle_mcp_request,
+            "tools/call",
+            {
+                "name": "sys_session_message",
+                "arguments": {"session_id": target["id"], "message": message},
+            },
+            bridge_dir,
+        )
+    finally:
+        relay.close()
+
+    assert not mcp_result.get("isError"), mcp_result
+    payload = json.loads(mcp_result["content"][0]["text"])
+    assert payload.get("queued") is True, payload
+    assert message in json.dumps(captured)
+    items = await auth_client.get(f"/v1/sessions/{target['id']}/items")
+    assert f"[Message from session {source['id']}]\\n{message}" in items.text
