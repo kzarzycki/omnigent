@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
 from omnigent.host.frames import HostReplaceRunnerFrame
+from omnigent.runner.routing import RoutedRunner
+from omnigent.runtime import set_runner_router
 from omnigent.server import stale_runner_replacement
 from omnigent.server.routes import terminal_attach
 from omnigent.server.stale_runner_replacement import (
+    _BACKGROUND_PROBE_TIMEOUT_S,
     NO_ROUTE,
     ReplacementDeps,
     replace_stale_runner,
+    server_replacement_deps,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -433,3 +440,173 @@ async def test_rollback_to_a_connected_old_runner_clears_only_the_loss_its_launc
     # The old runner still holds the work its launch's rebind recorded as lost.
     assert rolled_back.background_work_lost_at == (1_000 if earlier_loss else None)
     assert machinery.told_lost_background_work == []
+
+
+class _MockRunnerRouter:
+    """Mock runner router that returns a client with a configurable MockTransport."""
+
+    def __init__(self, transport: httpx.MockTransport) -> None:
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+    def client_for_session_control(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> RoutedRunner:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                transport=self._transport,
+                base_url="http://runner",
+                timeout=httpx.Timeout(_BACKGROUND_PROBE_TIMEOUT_S, read=None),
+            )
+        return RoutedRunner(runner_id="runner-old", client=self._client)
+
+
+@pytest.fixture
+def runner_router_reset() -> Iterator[None]:
+    """Reset the global runner router before and after each test."""
+    from omnigent.runtime import _globals
+
+    prior_router = _globals._runner_router
+    set_runner_router(None)
+    yield
+    set_runner_router(prior_router)
+
+
+@pytest.fixture
+def mock_conversation() -> Conversation:
+    """Create a minimal conversation for testing."""
+    return Conversation(
+        id="conv_test_123",
+        created_at=time.time(),
+        updated_at=time.time(),
+        root_conversation_id="conv_test_123",
+        agent_id="agent_test_123",
+        host_id="host_test_123",
+        runner_id="runner-old",
+    )
+
+
+async def _make_background_work_probe(
+    store: SqlAlchemyConversationStore,
+    transport: httpx.MockTransport,
+) -> tuple[Callable[[Conversation], Awaitable[bool | str | None]], MagicMock]:
+    """Create the real runner_background_work function with a mock router."""
+    mock_app = MagicMock()
+    mock_permission_store = MagicMock()
+    mock_host_registry = MagicMock()
+    mock_tunnel_registry = MagicMock()
+
+    # Set up the mock router
+    router = _MockRunnerRouter(transport)
+    set_runner_router(router)
+
+    deps = server_replacement_deps(
+        app=mock_app,
+        store=store,
+        permission_store=mock_permission_store,
+        host_registry=mock_host_registry,
+        tunnel_registry=mock_tunnel_registry,
+    )
+    return deps.runner_background_work, router
+
+
+async def test_runner_background_work_404_returns_no_route(
+    store: SqlAlchemyConversationStore,
+    runner_router_reset: None,
+    mock_conversation: Conversation,
+) -> None:
+    """404 response maps to NO_ROUTE (runner built before the background-work route)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    probe, _ = await _make_background_work_probe(store, transport)
+
+    result = await probe(mock_conversation)
+    assert result == NO_ROUTE
+
+
+async def test_runner_background_work_500_returns_busy(
+    store: SqlAlchemyConversationStore,
+    runner_router_reset: None,
+    mock_conversation: Conversation,
+) -> None:
+    """500 response maps to None (treated as busy by the caller)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "internal error"})
+
+    transport = httpx.MockTransport(handler)
+    probe, _ = await _make_background_work_probe(store, transport)
+
+    result = await probe(mock_conversation)
+    assert result is None
+
+
+async def test_runner_background_work_timeout_returns_busy(
+    store: SqlAlchemyConversationStore,
+    runner_router_reset: None,
+    mock_conversation: Conversation,
+) -> None:
+    """Timeout maps to None (treated as busy by the caller)."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.TimeoutException("Request timed out")
+
+    transport = httpx.MockTransport(handler)
+    probe, _ = await _make_background_work_probe(store, transport)
+
+    result = await probe(mock_conversation)
+    assert result is None
+
+
+async def test_runner_background_work_running_true_returns_true(
+    store: SqlAlchemyConversationStore,
+    runner_router_reset: None,
+    mock_conversation: Conversation,
+) -> None:
+    """{"running": true} maps to True."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"running": True})
+
+    transport = httpx.MockTransport(handler)
+    probe, _ = await _make_background_work_probe(store, transport)
+
+    result = await probe(mock_conversation)
+    assert result is True
+
+
+async def test_runner_background_work_running_false_returns_false(
+    store: SqlAlchemyConversationStore,
+    runner_router_reset: None,
+    mock_conversation: Conversation,
+) -> None:
+    """{"running": false} maps to False."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"running": False})
+
+    transport = httpx.MockTransport(handler)
+    probe, _ = await _make_background_work_probe(store, transport)
+
+    result = await probe(mock_conversation)
+    assert result is False
+
+
+async def test_runner_background_work_malformed_json_returns_busy(
+    store: SqlAlchemyConversationStore,
+    runner_router_reset: None,
+    mock_conversation: Conversation,
+) -> None:
+    """Malformed JSON response maps to None (treated as busy by the caller)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="not valid json")
+
+    transport = httpx.MockTransport(handler)
+    probe, _ = await _make_background_work_probe(store, transport)
+
+    result = await probe(mock_conversation)
+    assert result is None
