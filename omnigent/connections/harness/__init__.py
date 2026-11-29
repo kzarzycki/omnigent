@@ -15,12 +15,16 @@ and concurrency properties are enforced at this boundary:
    on rotating refresh tokens.
 2. **Single-writer refresh lease** (:meth:`HarnessCredentialStore.acquire_refresh_lease`):
    when a provider relies on CLI-side refresh (e.g. an opaque vendor OAuth
-   client), at most one dynamic host at a time holds an exclusive refresh lease
-   for ``(user_id, harness)``.
+   client such as ``antigravity``), at most one dynamic host at a time holds an
+   exclusive refresh lease for ``(user_id, harness)``. CLI-refreshed harnesses
+   receive their refresh token while leased and remain within the sandbox trust
+   boundary; rotating-token harnesses (``claude``, ``codex``) are disallowed
+   from host-side refresh by default.
 3. **Optimistic CAS write-back** (:meth:`HarnessCredentialStore.cas_update_subscription`):
    host-side refresh write-back requires a matching monotonic ``version``,
-   valid lease ownership, and non-regressing ``access_expires_at`` so stale
-   hosts cannot overwrite newer credentials.
+   active lease ownership, refresh-token preservation, and non-regressing
+   ``access_expires_at`` so stale or unleased hosts cannot overwrite newer
+   credentials.
 
 See ``designs/PER_USER_HARNESS_CREDENTIALS.md``.
 """
@@ -30,7 +34,8 @@ from __future__ import annotations
 import base64
 import copy
 import json
-from collections.abc import Mapping
+import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -42,6 +47,16 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 SUPPORTED_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("claude", "codex", "antigravity")
 SUPPORTED_API_KEY_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "gemini")
+
+#: Harnesses permitted to lease refresh tokens and perform host-side CAS
+#: write-back by default. Rotating-token providers (``claude``, ``codex``) are
+#: excluded so their refresh tokens remain strictly server-side unless
+#: explicitly opted in via server configuration.
+DEFAULT_HOST_REFRESH_HARNESSES: frozenset[str] = frozenset({"antigravity"})
+
+#: Optional comma-separated env var overriding :data:`DEFAULT_HOST_REFRESH_HARNESSES`
+#: (set to ``none`` to disable host-side refresh for all harnesses).
+HOST_REFRESH_HARNESSES_ENV_VAR = "OMNIGENT_HARNESS_HOST_REFRESH_HARNESSES"
 
 _DEFAULT_LEASE_TTL_S = 120
 
@@ -56,6 +71,61 @@ class CredentialConflictError(Exception):
     def __init__(self, message: str, *, current_version: int | None = None) -> None:
         super().__init__(message)
         self.current_version = current_version
+
+
+def resolve_host_refresh_harnesses(
+    configured: Iterable[str] | None = None,
+    *,
+    server_config: Mapping[str, Any] | None = None,
+) -> frozenset[str]:
+    """Resolve which harnesses may lease refresh tokens and write back from dynamic hosts.
+
+    Precedence: explicit *configured* argument → ``harness_host_refresh_harnesses``
+    in *server_config* → :data:`HOST_REFRESH_HARNESSES_ENV_VAR` →
+    :data:`DEFAULT_HOST_REFRESH_HARNESSES` (``{"antigravity"}``).
+    """
+
+    def _validate(values: Iterable[object]) -> frozenset[str]:
+        result: set[str] = set()
+        for item in values:
+            if not isinstance(item, str) or not item.strip():
+                raise HarnessCredentialError(
+                    "harness_host_refresh_harnesses entries must be non-empty strings."
+                )
+            normalized = item.strip().lower()
+            if normalized not in SUPPORTED_SUBSCRIPTION_HARNESSES:
+                raise HarnessCredentialError(
+                    f"Unsupported harness {normalized!r} in host refresh allowlist; "
+                    f"expected one of {SUPPORTED_SUBSCRIPTION_HARNESSES}."
+                )
+            result.add(normalized)
+        return frozenset(result)
+
+    if configured is not None:
+        if isinstance(configured, str):
+            raise HarnessCredentialError(
+                "host_refresh_harnesses must be a sequence of harness names."
+            )
+        return _validate(configured)
+
+    if server_config is not None and "harness_host_refresh_harnesses" in server_config:
+        cfg_val = server_config["harness_host_refresh_harnesses"]
+        if cfg_val is not None:
+            if isinstance(cfg_val, str) or not isinstance(cfg_val, Iterable):
+                raise HarnessCredentialError(
+                    "server_config['harness_host_refresh_harnesses'] "
+                    "must be a list of harness names."
+                )
+            return _validate(cfg_val)
+
+    raw_env = os.environ.get(HOST_REFRESH_HARNESSES_ENV_VAR, "").strip()
+    if raw_env:
+        if raw_env.lower() == "none":
+            return frozenset()
+        parts = [part.strip() for part in raw_env.split(",") if part.strip()]
+        return _validate(parts)
+
+    return DEFAULT_HOST_REFRESH_HARNESSES
 
 
 @dataclass(frozen=True)
@@ -397,6 +467,30 @@ class HarnessCredentialStore:
             return None
         return self._to_harness_entity(harness, conn, reader_only=reader_only)
 
+    def _release_lease_if_owner(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        host_id: str,
+        account_id: str = "",
+    ) -> None:
+        def _clear(existing: dict[str, Any]) -> dict[str, Any] | None:
+            if existing.get("refresh_lease_host_id") != host_id:
+                return None
+            patched = dict(existing)
+            patched["refresh_lease_host_id"] = None
+            patched["refresh_lease_expires_at"] = None
+            return patched
+
+        self._store.update_metadata_if(
+            user_id,
+            provider,
+            patch_metadata=_clear,
+            account_id=account_id,
+            operation="release_refresh_lease",
+        )
+
     def acquire_refresh_lease(
         self,
         user_id: str,
@@ -409,20 +503,15 @@ class HarnessCredentialStore:
         """Grant a single-writer refresh lease to *host_id* and return the full credential.
 
         Atomically acquires (or renews) the lease inside a single write
-        transaction without re-encrypting the secret. Returns ``None`` when no
-        credential exists, the ciphertext is unreadable, or a *different* host
-        holds an unexpired lease (caller should fall back to access-token-only
-        vending and re-poll after the lease expires).
+        transaction without re-encrypting the secret, then performs a single
+        decrypt read and verifies lease ownership before returning. Returns
+        ``None`` when no credential exists, the ciphertext is unreadable, a
+        *different* host holds an unexpired lease, or a concurrent write cleared
+        or replaced the lease before the post-read completed.
         """
         if not host_id or not host_id.strip():
             raise HarnessCredentialError("host_id must not be empty.")
         provider = _provider_key_for_harness(harness)
-        # Verify the row exists and decrypts before claiming a lease so corrupt
-        # rows never acquire dangling leases.
-        probe = self._store.get(user_id, provider, account_id=account_id, with_secret=True)
-        if probe is None or probe.secret is None:
-            return None
-
         now = now_epoch()
         lease_ttl = max(1, int(ttl_s))
 
@@ -433,6 +522,7 @@ class HarnessCredentialStore:
                 lease_host
                 and lease_host != host_id
                 and isinstance(lease_exp, int)
+                and not isinstance(lease_exp, bool)
                 and lease_exp > now
             ):
                 return None
@@ -454,6 +544,20 @@ class HarnessCredentialStore:
             user_id, provider, account_id=account_id, with_secret=True
         )
         if refreshed_conn is None or refreshed_conn.secret is None:
+            if refreshed_conn is not None:
+                self._release_lease_if_owner(
+                    user_id, provider, host_id=host_id, account_id=account_id
+                )
+            return None
+        meta = refreshed_conn.metadata
+        lease_host = meta.get("refresh_lease_host_id")
+        lease_exp = meta.get("refresh_lease_expires_at")
+        if (
+            lease_host != host_id
+            or not isinstance(lease_exp, int)
+            or isinstance(lease_exp, bool)
+            or lease_exp <= now_epoch()
+        ):
             return None
         return self._to_harness_entity(harness, refreshed_conn, reader_only=False)
 
@@ -467,10 +571,11 @@ class HarnessCredentialStore:
         host_id: str | None = None,
         account_id: str = "",
     ) -> HarnessCredential:
-        """Persist a refreshed credential from a host using atomic CAS + expiry monotonicity.
+        """Persist a refreshed credential using atomic CAS, lease check, and expiry monotonicity.
 
-        :raises CredentialConflictError: On version mismatch, lease ownership violation,
-            missing row, or backwards ``access_expires_at``.
+        :raises CredentialConflictError: On version mismatch, missing/expired/foreign
+            refresh lease (when *host_id* is set), missing row, dropped refresh token,
+            or omitted/backwards ``access_expires_at``.
         """
         provider = _provider_key_for_harness(harness)
         extracted = validate_and_extract_metadata(harness, payload)
@@ -484,26 +589,41 @@ class HarnessCredentialStore:
                     f"current is {current_version}.",
                     current_version=current_version,
                 )
-            lease_host = existing.get("refresh_lease_host_id")
-            lease_exp = existing.get("refresh_lease_expires_at")
-            if (
-                host_id is not None
-                and lease_host
-                and lease_host != host_id
-                and isinstance(lease_exp, int)
-                and lease_exp > now
-            ):
+            if host_id is not None:
+                lease_host = existing.get("refresh_lease_host_id")
+                lease_exp = existing.get("refresh_lease_expires_at")
+                if (
+                    lease_host != host_id
+                    or not isinstance(lease_exp, int)
+                    or isinstance(lease_exp, bool)
+                    or lease_exp <= now
+                ):
+                    raise CredentialConflictError(
+                        "An active refresh lease owned by this host is required for write-back.",
+                        current_version=current_version,
+                    )
+            if existing.get("has_refresh_token") and not extracted.get("has_refresh_token"):
                 raise CredentialConflictError(
-                    "Refresh lease is currently held by another host.",
+                    "Refreshed credential must preserve the stored refresh token.",
                     current_version=current_version,
                 )
             prev_exp = existing.get("access_expires_at")
             new_exp = extracted.get("access_expires_at")
-            if isinstance(prev_exp, int) and isinstance(new_exp, int) and new_exp < prev_exp:
-                raise CredentialConflictError(
-                    "Refreshed token expiry regressed behind the stored token.",
-                    current_version=current_version,
-                )
+            if isinstance(prev_exp, int) and not isinstance(prev_exp, bool):
+                if new_exp is None:
+                    raise CredentialConflictError(
+                        "Refreshed credential must preserve access_expires_at.",
+                        current_version=current_version,
+                    )
+                if (
+                    isinstance(new_exp, int)
+                    and not isinstance(new_exp, bool)
+                    and new_exp < prev_exp
+                ):
+                    raise CredentialConflictError(
+                        "Refreshed token expiry regressed behind the stored token.",
+                        current_version=current_version,
+                    )
             return {
                 **extracted,
                 "version": current_version + 1,
@@ -606,3 +726,13 @@ class HarnessCredentialStore:
                 else {"family": family, "connected": False}
             )
         return {"harnesses": harnesses, "api_keys": api_keys}
+
+
+def build_harness_credential_store_from_env(
+    storage_location: str,
+) -> HarnessCredentialStore | None:
+    """Build :class:`HarnessCredentialStore` when a credential cipher is configured."""
+    from omnigent.stores.credential_store import build_secret_cipher
+
+    cipher = build_secret_cipher()
+    return HarnessCredentialStore(storage_location, cipher) if cipher is not None else None

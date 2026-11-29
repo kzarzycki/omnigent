@@ -86,10 +86,12 @@ def b64u_encode(raw: bytes) -> str:
 
 
 def b64u_decode(encoded: str) -> bytes:
-    """Decode ASCII base64url *encoded* to raw bytes."""
+    """Strictly decode ASCII base64url *encoded* to raw bytes."""
     if not encoded:
         raise ValueError("empty base64url segment")
-    return base64.urlsafe_b64decode(encoded.encode("ascii"))
+    if "+" in encoded or "/" in encoded:
+        raise ValueError("invalid base64url characters")
+    return base64.b64decode(encoded.encode("ascii"), altchars=b"-_", validate=True)
 
 
 @runtime_checkable
@@ -281,8 +283,8 @@ class KmsSecretCipher:
         except ValueError:
             _logger.warning("secretbox: corrupt base64url in KMS envelope ciphertext")
             return None
-        if len(nonce) != _ENVELOPE_NONCE_BYTES:
-            _logger.warning("secretbox: invalid nonce length in KMS envelope ciphertext")
+        if not wrapped_dek or len(nonce) != _ENVELOPE_NONCE_BYTES or not ct_bytes:
+            _logger.warning("secretbox: invalid segment length in KMS envelope ciphertext")
             return None
         try:
             response = self._kms.decrypt(
@@ -351,6 +353,8 @@ class KmsSecretCipher:
                 "secretbox: stored ciphertext is not valid base64 (corrupt) — "
                 "the affected integration will read as disconnected until reconnected"
             )
+            return None
+        if not blob:
             return None
         try:
             response = self._kms.decrypt(

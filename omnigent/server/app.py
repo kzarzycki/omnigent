@@ -5911,6 +5911,7 @@ def create_app(
                 harness_credential_store,
                 host_store,
                 auth_provider=auth_provider,
+                server_config=resolved_server_config,
             ),
             prefix="/v1",
             tags=["credentials"],

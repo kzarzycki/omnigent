@@ -14,8 +14,13 @@ keys (``anthropic``, ``openai``, ``gemini``):
   - ``DELETE /credentials/api-keys/{family}`` — revoke API key
 - **Host Credential Broker endpoints** (authenticated via ``X-Omnigent-Host-Token``):
   - ``GET /hosts/{host_id}/credentials/harness/{harness}`` — vend access-token-only
-    payload (or lease-gated full payload when ``include_refresh=true``)
+    payload (or lease-gated full payload when ``include_refresh=true`` for
+    harnesses permitted for host-side CLI refresh; defaults to ``antigravity``
+    only — rotating-token ``claude`` and ``codex`` are disallowed unless
+    explicitly opted in via server configuration, and CLI-refreshed harnesses
+    remain within the sandbox trust boundary while leased)
   - ``PUT /hosts/{host_id}/credentials/harness/{harness}`` — CAS refresh write-back
+    (likewise restricted to harnesses permitted for host-side CLI refresh)
   - ``GET /hosts/{host_id}/credentials/apikey/{family}`` — vend API key
 
 See ``designs/PER_USER_HARNESS_CREDENTIALS.md``.
@@ -25,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
@@ -36,6 +42,7 @@ from omnigent.connections.harness import (
     CredentialConflictError,
     HarnessCredentialError,
     HarnessCredentialStore,
+    resolve_host_refresh_harnesses,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
@@ -72,9 +79,14 @@ def create_harness_credentials_router(
     host_store: HostStore | None = None,
     *,
     auth_provider: AuthProvider | None = None,
+    host_refresh_harnesses: Iterable[str] | None = None,
+    server_config: Mapping[str, Any] | None = None,
 ) -> APIRouter:
     """Build user-management and host-broker routes for per-user harness credentials."""
     router = APIRouter()
+    allowed_host_refresh = resolve_host_refresh_harnesses(
+        host_refresh_harnesses, server_config=server_config
+    )
 
     def _current_user(request: Request) -> str:
         user_id = require_user(request, auth_provider)
@@ -177,6 +189,11 @@ def create_harness_credentials_router(
             managed = await _authenticate_host(host_id, x_omnigent_host_token)
             if harness not in SUPPORTED_SUBSCRIPTION_HARNESSES:
                 raise HTTPException(status_code=404, detail="unknown harness")
+            if include_refresh and harness not in allowed_host_refresh:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"host-side refresh is not permitted for harness {harness!r}",
+                )
 
             lease_granted = False
             try:
@@ -209,7 +226,9 @@ def create_harness_credentials_router(
                 _logger.warning(
                     "harness credential resolve failed for harness %r", harness, exc_info=True
                 )
-                return {"connected": False}
+                raise HTTPException(
+                    status_code=503, detail="credential backend unavailable"
+                ) from None
 
             if entry is None or entry.payload is None:
                 return {"connected": False}
@@ -236,6 +255,11 @@ def create_harness_credentials_router(
             managed = await _authenticate_host(host_id, x_omnigent_host_token)
             if harness not in SUPPORTED_SUBSCRIPTION_HARNESSES:
                 raise HTTPException(status_code=404, detail="unknown harness")
+            if harness not in allowed_host_refresh:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"host-side refresh is not permitted for harness {harness!r}",
+                )
             try:
                 updated = await asyncio.to_thread(
                     credential_store.cas_update_subscription,
@@ -279,7 +303,9 @@ def create_harness_credentials_router(
                 _logger.warning(
                     "API key credential resolve failed for family %r", family, exc_info=True
                 )
-                return {"connected": False}
+                raise HTTPException(
+                    status_code=503, detail="credential backend unavailable"
+                ) from None
             if entry is None or not entry.api_key:
                 return {"connected": False}
             return {

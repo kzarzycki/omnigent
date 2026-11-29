@@ -105,16 +105,26 @@ secret-store coupling.
 2. **Single-Writer Refresh Lease + Atomic CAS Write-Back:** For CLIs that refresh
    locally (`?include_refresh=true`), `HarnessCredentialStore.acquire_refresh_lease()`
    atomically grants an exclusive time-bounded lease to at most one `host_id` per
-   `(user_id, harness)`. Sibling hosts fall back to access-token-only payloads
-   (`lease_granted: false`). Write-back via `PUT /v1/hosts/{host_id}/credentials/harness/{harness}`
-   enforces atomic CAS on `expected_version`, active lease ownership, and
-   non-regressing `access_expires_at` (`409 Conflict` on violation).
+   `(user_id, harness)`. By default, host-side refresh (`?include_refresh=true`
+   and host `PUT` write-back) is permitted **only** for `antigravity`
+   (`DEFAULT_HOST_REFRESH_HARNESSES`); rotating-token harnesses (`claude`,
+   `codex`) return `403 Forbidden` unless explicitly opted in via server
+   configuration (`harness_host_refresh_harnesses` /
+   `OMNIGENT_HARNESS_HOST_REFRESH_HARNESSES`). CLI-refreshed harnesses receive
+   their refresh token while leased and therefore remain within the sandbox
+   trust boundary when leased. Sibling hosts fall back to access-token-only
+   payloads (`lease_granted: false`). Write-back via
+   `PUT /v1/hosts/{host_id}/credentials/harness/{harness}` enforces atomic CAS
+   on `expected_version`, active lease ownership, refresh-token preservation,
+   and non-regressing `access_expires_at` (`409 Conflict` on violation).
 3. **Active Revocation:** `DELETE /v1/credentials/harnesses/{harness}` deletes the
    row immediately. On its next sync tick, the host materializer sees definitive
    `{"connected": false}` and unlinks any file tracked in its non-secret manifest
    (`~/.omnigent/.broker-managed-harnesses.json`), while leaving user-managed
-   ambient files untouched and keeping existing files intact on transient network
-   or 5xx errors.
+   ambient files untouched. Operational or decrypt backend errors (KMS/Vault
+   outages, unknown `key_id`, transient DB failures) return `503 Service
+   Unavailable` rather than `{"connected": false}`, keeping existing files
+   intact until the backend recovers.
 
 ## 5. Phased Rollout
 

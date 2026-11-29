@@ -283,10 +283,19 @@ def test_concurrent_refresh_lease_and_cas_are_atomic(db_uri: str) -> None:
         lease_results = list(pool.map(_try_lease, range(6)))
     assert sum(lease_results) == 1
 
-    # Reset lease via upsert (version 2) and race CAS updates on expected_version=2.
+    # Unleased host write-back is rejected even on matching expected_version.
     v2 = store.upsert_subscription("alice@example.com", "antigravity", _sample_antigravity())
     assert v2.version == 2
+    with pytest.raises(CredentialConflictError, match="lease"):
+        store.cas_update_subscription(
+            "alice@example.com",
+            "antigravity",
+            expected_version=2,
+            payload=_sample_antigravity(expiry_rfc3339="2031-03-14T12:00:00Z"),
+            host_id="host-unleased",
+        )
 
+    # Race server-side CAS updates (host_id=None) on expected_version=2: exactly one wins.
     def _try_cas(idx: int) -> str:
         try:
             store.cas_update_subscription(
@@ -294,7 +303,7 @@ def test_concurrent_refresh_lease_and_cas_are_atomic(db_uri: str) -> None:
                 "antigravity",
                 expected_version=2,
                 payload=_sample_antigravity(expiry_rfc3339=f"2031-03-14T12:00:0{idx}Z"),
-                host_id=f"host-{idx}",
+                host_id=None,
             )
             return "ok"
         except CredentialConflictError:
@@ -487,15 +496,32 @@ def test_broker_per_user_isolation_leases_cas_and_revocation(
         else:
             assert "refresh_token" not in content["token"]
 
-    # CAS write-back from host-alice-1 bumps version; stale write gets 409; host-alice-2 sees v2.
-    new_claude = _sample_claude(exp_epoch_s=1_900_050_000)
-    new_claude["claudeAiOauth"]["accessToken"] = "sk-ant-oat01-refreshed-v2"
+    # Rotating-token harnesses (claude, codex) reject ?include_refresh=true and PUT by default.
+    for rotating_harness in ("claude", "codex"):
+        deny_lease = client.get(
+            f"/v1/hosts/host-alice-1/credentials/harness/{rotating_harness}?include_refresh=true",
+            headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+        )
+        assert deny_lease.status_code == 403
+        deny_put = client.put(
+            f"/v1/hosts/host-alice-1/credentials/harness/{rotating_harness}",
+            headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+            json={
+                "expected_version": 1,
+                "payload": _sample_claude() if rotating_harness == "claude" else _sample_codex(),
+            },
+        )
+        assert deny_put.status_code == 403
+
+    # CAS write-back on leased antigravity from host-alice-1 bumps version; stale write gets 409.
+    new_agy = _sample_antigravity(expiry_rfc3339="2031-03-14T12:00:00.000000Z")
+    new_agy["token"]["access_token"] = "ya29.refreshed-v2"
     code, body = push_refreshed_harness_credential(
         "http://broker.local",
         "host-alice-1",
-        "claude",
+        "antigravity",
         expected_version=1,
-        payload=new_claude,
+        payload=new_agy,
         host_token="tok-alice-1",
     )
     assert code == 200 and body is not None and body["version"] == 2
@@ -503,20 +529,21 @@ def test_broker_per_user_isolation_leases_cas_and_revocation(
     stale_code, stale_body = push_refreshed_harness_credential(
         "http://broker.local",
         "host-alice-2",
-        "claude",
+        "antigravity",
         expected_version=1,
-        payload=new_claude,
+        payload=new_agy,
         host_token="tok-alice-2",
     )
     assert stale_code == 409
     assert stale_body is not None and stale_body["detail"]["current_version"] == 2
 
     v2_resp = client.get(
-        "/v1/hosts/host-alice-2/credentials/harness/claude",
+        "/v1/hosts/host-alice-2/credentials/harness/antigravity",
         headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-2"},
     )
     assert v2_resp.json()["version"] == 2
-    assert v2_resp.json()["payload"]["claudeAiOauth"]["accessToken"] == "sk-ant-oat01-refreshed-v2"
+    assert v2_resp.json()["payload"]["token"]["access_token"] == "ya29.refreshed-v2"
+    assert "refresh_token" not in v2_resp.json()["payload"]["token"]
 
     # Revocation deletes row and next host sync unlinks the materialized file on disk.
     del_resp = client.delete(
@@ -533,6 +560,298 @@ def test_broker_per_user_isolation_leases_cas_and_revocation(
     assert after_revoke["claude"] == "revoked"
     assert not harness_credential_path("claude", host_home).exists()
     assert harness_credential_path("codex", host_home).exists()
+
+
+def test_broker_operational_error_returns_503_and_preserves_host_files(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Operational/decrypt failures return HTTP 503 and never trigger active revocation wiping."""
+    from omnigent.host import harness_credentials as hc
+
+    key_v1 = os.urandom(32)
+    key_v2 = os.urandom(32)
+    cipher_v1 = LocalKeySecretCipher({"v1": key_v1}, primary_key_id="v1")
+    store = HarnessCredentialStore(db_uri, cipher_v1)
+    store.upsert_subscription("alice@example.com", "claude", _sample_claude())
+    store.upsert_api_key("alice@example.com", "openai", "sk-proj-example-99887766")
+
+    hosts = _MultiHostStore({("host-alice-1", "tok-alice-1"): "alice@example.com"})
+    app = FastAPI()
+    app.include_router(
+        create_harness_credentials_router(
+            store,
+            hosts,  # type: ignore[arg-type]
+            auth_provider=_HeaderAuthProvider(),
+        ),
+        prefix="/v1",
+    )
+    client = TestClient(app)
+
+    def _fake_get(url: str, *, params=None, headers=None, timeout=None):
+        path = url.split("http://broker.local", 1)[1]
+        return client.get(path, params=params, headers=headers)
+
+    monkeypatch.setattr(httpx, "get", _fake_get)
+    monkeypatch.setattr(hc, "_RETRY_BACKOFF_S", (0.0,))
+    monkeypatch.setenv("IS_SANDBOX", "1")
+
+    host_home = tmp_path / "host-alice"
+    host_home.mkdir(mode=0o700)
+    assert configure_host_harnesses(
+        "http://broker.local",
+        "host-alice-1",
+        harnesses=("claude",),
+        home=host_home,
+        host_token="tok-alice-1",
+    ) == {"claude": "materialized"}
+    claude_file = harness_credential_path("claude", host_home)
+    assert claude_file.exists()
+
+    # Simulate key file repointing that drops v1: decrypt raises ValueError (operational).
+    store._store._cipher = LocalKeySecretCipher({"v2": key_v2}, primary_key_id="v2")
+
+    harness_resp = client.get(
+        "/v1/hosts/host-alice-1/credentials/harness/claude",
+        headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+    )
+    assert harness_resp.status_code == 503
+
+    api_key_resp = client.get(
+        "/v1/hosts/host-alice-1/credentials/apikey/openai",
+        headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+    )
+    assert api_key_resp.status_code == 503
+
+    # Host sync treats 503 as unavailable and preserves the materialized credential on disk.
+    during_outage = configure_host_harnesses(
+        "http://broker.local",
+        "host-alice-1",
+        harnesses=("claude",),
+        home=host_home,
+        host_token="tok-alice-1",
+    )
+    assert during_outage == {"claude": "unavailable"}
+    assert claude_file.exists()
+
+
+def test_cas_update_enforces_active_lease_refresh_token_and_expiry_invariants(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host CAS write-back requires an active lease, preserves refresh tokens and expiry."""
+    from omnigent.connections import harness as harness_mod
+
+    cipher = LocalKeySecretCipher.from_raw_key(os.urandom(32))
+    store = HarnessCredentialStore(db_uri, cipher)
+    store.upsert_subscription("alice@example.com", "antigravity", _sample_antigravity())
+
+    # 1. No lease held -> rejected.
+    with pytest.raises(CredentialConflictError, match="active refresh lease"):
+        store.cas_update_subscription(
+            "alice@example.com",
+            "antigravity",
+            expected_version=1,
+            payload=_sample_antigravity(expiry_rfc3339="2031-03-14T12:00:00Z"),
+            host_id="host-1",
+        )
+
+    # 2. Expired lease -> rejected.
+    t0 = 1_700_000_000
+    monkeypatch.setattr(harness_mod, "now_epoch", lambda: t0)
+    assert store.acquire_refresh_lease(
+        "alice@example.com", "antigravity", host_id="host-1", ttl_s=10
+    )
+    monkeypatch.setattr(harness_mod, "now_epoch", lambda: t0 + 10)
+    with pytest.raises(CredentialConflictError, match="active refresh lease"):
+        store.cas_update_subscription(
+            "alice@example.com",
+            "antigravity",
+            expected_version=1,
+            payload=_sample_antigravity(expiry_rfc3339="2031-03-14T12:00:00Z"),
+            host_id="host-1",
+        )
+
+    # Re-acquire active lease for host-1.
+    monkeypatch.setattr(harness_mod, "now_epoch", lambda: t0 + 20)
+    assert store.acquire_refresh_lease(
+        "alice@example.com", "antigravity", host_id="host-1", ttl_s=60
+    )
+
+    # 3. Dropping stored refresh token -> rejected; stored refresh token stays intact.
+    no_refresh = {
+        "auth_method": "oauth",
+        "token": {
+            "access_token": "ya29.poisoned-no-refresh",
+            "expiry": "2031-03-14T12:00:00Z",
+        },
+    }
+    with pytest.raises(CredentialConflictError, match="refresh token"):
+        store.cas_update_subscription(
+            "alice@example.com",
+            "antigravity",
+            expected_version=1,
+            payload=no_refresh,
+            host_id="host-1",
+        )
+
+    # 4. Omitting access_expires_at when stored token has one -> rejected.
+    no_expiry = {
+        "auth_method": "oauth",
+        "token": {
+            "access_token": "ya29.missing-expiry",
+            "refresh_token": "1//example-refresh-token",
+        },
+    }
+    with pytest.raises(CredentialConflictError, match="access_expires_at"):
+        store.cas_update_subscription(
+            "alice@example.com",
+            "antigravity",
+            expected_version=1,
+            payload=no_expiry,
+            host_id="host-1",
+        )
+
+    # Stored row remains untouched at version 1 with refresh token & expiry intact.
+    current = store.get_subscription("alice@example.com", "antigravity", with_secret=False)
+    assert current is not None
+    assert current.version == 1
+    assert current.has_refresh_token is True
+    assert current.access_expires_at is not None
+
+
+def test_host_refresh_allowlist_default_and_server_config_opt_in(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host refresh defaults to antigravity only and supports explicit server config opt-in."""
+    from omnigent.connections.harness import (
+        HOST_REFRESH_HARNESSES_ENV_VAR,
+        resolve_host_refresh_harnesses,
+    )
+
+    monkeypatch.delenv(HOST_REFRESH_HARNESSES_ENV_VAR, raising=False)
+    assert resolve_host_refresh_harnesses() == frozenset({"antigravity"})
+    assert resolve_host_refresh_harnesses(
+        server_config={"harness_host_refresh_harnesses": ["claude", "antigravity"]}
+    ) == frozenset({"claude", "antigravity"})
+    assert (
+        resolve_host_refresh_harnesses(server_config={"harness_host_refresh_harnesses": []})
+        == frozenset()
+    )
+
+    monkeypatch.setenv(HOST_REFRESH_HARNESSES_ENV_VAR, "none")
+    assert resolve_host_refresh_harnesses() == frozenset()
+    monkeypatch.delenv(HOST_REFRESH_HARNESSES_ENV_VAR, raising=False)
+
+    with pytest.raises(HarnessCredentialError):
+        resolve_host_refresh_harnesses(["unknown-harness"])
+
+    # Opt-in via server_config permits claude lease + write-back on the broker route.
+    cipher = LocalKeySecretCipher.from_raw_key(os.urandom(32))
+    store = HarnessCredentialStore(db_uri, cipher)
+    store.upsert_subscription("alice@example.com", "claude", _sample_claude())
+    hosts = _MultiHostStore({("host-alice-1", "tok-alice-1"): "alice@example.com"})
+    app = FastAPI()
+    app.include_router(
+        create_harness_credentials_router(
+            store,
+            hosts,  # type: ignore[arg-type]
+            auth_provider=_HeaderAuthProvider(),
+            server_config={"harness_host_refresh_harnesses": ["antigravity", "claude"]},
+        ),
+        prefix="/v1",
+    )
+    client = TestClient(app)
+
+    lease = client.get(
+        "/v1/hosts/host-alice-1/credentials/harness/claude?include_refresh=true",
+        headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+    )
+    assert lease.status_code == 200
+    assert lease.json()["lease_granted"] is True
+    assert lease.json()["payload"]["claudeAiOauth"]["refreshToken"] == (
+        "sk-ant-ort01-example-refresh-token"
+    )
+    # codex is still not in the allowlist -> 403.
+    assert (
+        client.get(
+            "/v1/hosts/host-alice-1/credentials/harness/codex?include_refresh=true",
+            headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+        ).status_code
+        == 403
+    )
+
+    refreshed = _sample_claude(exp_epoch_s=1_900_050_000)
+    put_resp = client.put(
+        "/v1/hosts/host-alice-1/credentials/harness/claude",
+        headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
+        json={"expected_version": 1, "payload": refreshed},
+    )
+    assert put_resp.status_code == 200 and put_resp.json()["version"] == 2
+
+
+def test_acquire_refresh_lease_single_decrypt_and_verifies_post_read_ownership(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """acquire_refresh_lease decrypts once on grant, 0 on contention, and verifies ownership."""
+
+    class _CountingCipher:
+        def __init__(self, inner: LocalKeySecretCipher) -> None:
+            self._inner = inner
+            self.decrypt_calls = 0
+
+        def encrypt(self, plaintext: str, *, context: Any) -> str:
+            return self._inner.encrypt(plaintext, context=context)
+
+        def decrypt(self, ciphertext: str, *, context: Any) -> str | None:
+            self.decrypt_calls += 1
+            return self._inner.decrypt(ciphertext, context=context)
+
+    spy_cipher = _CountingCipher(LocalKeySecretCipher.from_raw_key(os.urandom(32)))
+    store = HarnessCredentialStore(db_uri, spy_cipher)
+    store.upsert_subscription("alice@example.com", "antigravity", _sample_antigravity())
+
+    # Granting a lease performs exactly 1 decrypt RPC (no pre-claim probe decrypt).
+    leased = store.acquire_refresh_lease("alice@example.com", "antigravity", host_id="host-1")
+    assert leased is not None and leased.refresh_lease_host_id == "host-1"
+    assert spy_cipher.decrypt_calls == 1
+
+    # Contention by another host performs 0 decrypt RPCs.
+    contended = store.acquire_refresh_lease("alice@example.com", "antigravity", host_id="host-2")
+    assert contended is None
+    assert spy_cipher.decrypt_calls == 1
+
+    # Missing row performs 0 decrypt RPCs.
+    missing = store.acquire_refresh_lease("bob@example.com", "antigravity", host_id="host-1")
+    assert missing is None
+    assert spy_cipher.decrypt_calls == 1
+
+    # Concurrent user upsert clearing the lease between claim and post-read must return None.
+    real_get = store._store.get
+    cleared_once = False
+
+    def _racy_get(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cleared_once
+        if not cleared_once and kwargs.get("with_secret"):
+            cleared_once = True
+            store.upsert_subscription("alice@example.com", "antigravity", _sample_antigravity())
+        return real_get(*args, **kwargs)
+
+    monkeypatch.setattr(store._store, "get", _racy_get)
+    raced = store.acquire_refresh_lease("alice@example.com", "antigravity", host_id="host-1")
+    assert raced is None
+    monkeypatch.setattr(store._store, "get", real_get)
+
+    # Corrupt row (soft-fail decrypt -> None) returns None and clears its own lease.
+    with get_or_create_engine(db_uri).begin() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE connections SET secret_enc = 'corrupt-envelope' "
+                "WHERE provider = 'harness:antigravity'"
+            )
+        )
+    corrupt = store.acquire_refresh_lease("alice@example.com", "antigravity", host_id="host-1")
+    assert corrupt is None
+    meta_after = store.get_subscription("alice@example.com", "antigravity", with_secret=False)
+    assert meta_after is not None and meta_after.refresh_lease_host_id is None
 
 
 def test_create_app_wires_harness_credentials_and_rejects_external_host_tokens(

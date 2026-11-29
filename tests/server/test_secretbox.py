@@ -93,7 +93,17 @@ def test_kms_envelope_roundtrip_for_large_payload() -> None:
 
 
 def test_kms_envelope_handles_tampered_and_malformed_ciphertexts() -> None:
-    box = _cipher()
+    client = _FakeKmsClient()
+    decrypt_calls = 0
+    real_decrypt = client.decrypt
+
+    def _counting_decrypt(**kwargs: Any) -> Any:
+        nonlocal decrypt_calls
+        decrypt_calls += 1
+        return real_decrypt(**kwargs)
+
+    client.decrypt = _counting_decrypt  # type: ignore[method-assign]
+    box = KmsSecretCipher("alias/omnigent-credentials", client=client)
     large = "k" * 5000
     ct = box.encrypt(large, context=CTX_ALICE)
     parts = ct.split(":")
@@ -103,9 +113,14 @@ def test_kms_envelope_handles_tampered_and_malformed_ciphertexts() -> None:
     tampered = ":".join([parts[0], parts[1], parts[2], parts[3][:-4] + "AAAA"])
     assert box.decrypt(tampered, context=CTX_ALICE) is None
 
-    # Truncated/malformed envelope → None.
+    # Truncated/malformed envelope → None without invoking KMS Decrypt.
+    calls_before = decrypt_calls
     assert box.decrypt("oskmsv2:only-two", context=CTX_ALICE) is None
     assert box.decrypt("oskmsv2:!!!:!!!:!!!", context=CTX_ALICE) is None
+    assert box.decrypt(f"oskmsv2:!!!:{parts[2]}:{parts[3]}", context=CTX_ALICE) is None
+    assert box.decrypt(f"oskmsv2:ab+c:{parts[2]}:{parts[3]}", context=CTX_ALICE) is None
+    assert box.decrypt("", context=CTX_ALICE) is None
+    assert decrypt_calls == calls_before
 
 
 def test_kms_envelope_operational_error_propagates() -> None:
@@ -265,5 +280,40 @@ def test_local_key_cipher_rotation_formats_and_isolation(
     with pytest.raises(ValueError, match="unknown key_id 'v1'"):
         v2_only.decrypt(ct_v1, context=CTX_ALICE)
 
-    # Corrupt envelope returns None.
+    # Corrupt envelopes (including invalid base64url in key_id) return None, never ValueError.
     assert cipher_v2.decrypt("not-an-envelope", context=CTX_ALICE) is None
+    ct_parts = ct_v2.split(":")
+    assert (
+        cipher_v2.decrypt(f"oslocalv1:!!!:{ct_parts[2]}:{ct_parts[3]}", context=CTX_ALICE) is None
+    )
+    assert (
+        cipher_v2.decrypt(f"oslocalv1:ab+c:{ct_parts[2]}:{ct_parts[3]}", context=CTX_ALICE) is None
+    )
+
+
+def test_local_key_and_b64u_strict_validation() -> None:
+    import base64
+    import os
+
+    from omnigent.stores.credential_store.local_key_cipher import _decode_key_material
+    from omnigent.stores.credential_store.secret_cipher import b64u_decode
+
+    key = os.urandom(32)
+    assert _decode_key_material(base64.b64encode(key).decode("ascii")) == key
+    assert _decode_key_material(base64.urlsafe_b64encode(key).decode("ascii")) == key
+    assert _decode_key_material(base64.urlsafe_b64encode(key).decode("ascii").rstrip("=")) == key
+    assert _decode_key_material(key.hex()) == key
+
+    # English placeholder with spaces/commas, invalid chars, and mixed alphabets are rejected.
+    for bad in (
+        "not a real key, please replace me with 32 bytes right n",
+        "!" * 44,
+        "aa " * 32,
+        "ab+c" + ("-" * 40),
+    ):
+        with pytest.raises(ValueError):
+            _decode_key_material(bad)
+
+    for bad_seg in ("", "!!!", "YW Jj", "ab+c", "ab/c", "===="):
+        with pytest.raises(ValueError):
+            b64u_decode(bad_seg)

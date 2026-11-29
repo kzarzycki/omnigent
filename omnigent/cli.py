@@ -5164,18 +5164,12 @@ def server(
 
     # Per-user harness credentials (subscriptions + API keys): enabled whenever
     # a credential store cipher (KMS, Vault Transit, or local key file) is set.
-    from omnigent.connections.harness import HarnessCredentialStore
-    from omnigent.stores.credential_store import build_secret_cipher
+    from omnigent.connections.harness import build_harness_credential_store_from_env
 
     try:
-        harness_credential_cipher = build_secret_cipher()
+        harness_credential_store = build_harness_credential_store_from_env(db_uri)
     except (OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
-    harness_credential_store = (
-        HarnessCredentialStore(db_uri, harness_credential_cipher)
-        if harness_credential_cipher is not None
-        else None
-    )
 
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit

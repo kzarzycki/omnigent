@@ -69,18 +69,28 @@ def _derive_row_key(master_key: bytes, *, nonce: bytes, context_bytes: bytes) ->
 def _decode_key_material(raw: str) -> bytes:
     """Decode a base64/base64url or hex 32-byte key."""
     stripped = raw.strip()
-    try:
-        decoded = base64.urlsafe_b64decode(stripped + "=" * (-len(stripped) % 4))
-        if len(decoded) == _KEY_BYTES:
-            return decoded
-    except ValueError:
-        pass
-    try:
-        decoded = bytes.fromhex(stripped)
-        if len(decoded) == _KEY_BYTES:
-            return decoded
-    except ValueError:
-        pass
+    has_std = "+" in stripped or "/" in stripped
+    has_url = "-" in stripped or "_" in stripped
+    if stripped and not (has_std and has_url) and len(stripped) % 4 != 1:
+        padded = stripped + "=" * (-len(stripped) % 4)
+        try:
+            raw_ascii = padded.encode("ascii")
+            decoded = (
+                base64.b64decode(raw_ascii, altchars=b"-_", validate=True)
+                if has_url
+                else base64.b64decode(raw_ascii, validate=True)
+            )
+            if len(decoded) == _KEY_BYTES:
+                return decoded
+        except ValueError:
+            pass
+    if len(stripped) == _KEY_BYTES * 2 and stripped.isascii():
+        try:
+            decoded = bytes.fromhex(stripped)
+            if len(decoded) == _KEY_BYTES:
+                return decoded
+        except ValueError:
+            pass
     raise ValueError(
         f"Credential key must decode to exactly {_KEY_BYTES} bytes "
         "(base64/base64url or 64-char hex)."
@@ -187,7 +197,7 @@ class LocalKeySecretCipher:
         except (ValueError, UnicodeDecodeError):
             _logger.warning("local_key cipher: corrupt base64 in ciphertext envelope")
             return None
-        if len(nonce) != _NONCE_BYTES:
+        if not key_id or len(nonce) != _NONCE_BYTES or not ct_bytes:
             return None
         master_key = self._keys.get(key_id)
         if master_key is None:
