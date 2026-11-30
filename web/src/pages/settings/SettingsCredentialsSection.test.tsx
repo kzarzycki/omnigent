@@ -115,6 +115,8 @@ describe("SettingsCredentialsSection", () => {
         /security find-generic-password -s "Claude Code-credentials" -a "\$USER" -w/,
       ),
     ).toBeTruthy();
+    expect(screen.getByText("omnigent credentials push claude")).toBeTruthy();
+    expect(screen.getByText(/on macOS that file holds no tokens/)).toBeTruthy();
     expect(screen.getByText("Cmd+Shift+.")).toBeTruthy();
     expect(screen.getByText("~/.claude")).toBeTruthy();
     expect(screen.getByText("~/.codex")).toBeTruthy();
