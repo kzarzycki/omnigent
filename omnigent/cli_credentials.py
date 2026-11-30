@@ -77,7 +77,10 @@ def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[s
 def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
     """Read credential text from stdin, an explicit file, or the harness default file."""
     if use_stdin:
-        return sys.stdin.read(_MAX_INPUT_BYTES + 1)[:_MAX_INPUT_BYTES]
+        raw = sys.stdin.read(_MAX_INPUT_BYTES + 1)
+        if len(raw) > _MAX_INPUT_BYTES:
+            raise click.ClickException("credential input is too large")
+        return raw
     path = file
     if path is None:
         if kind not in SUBSCRIPTION_KINDS:

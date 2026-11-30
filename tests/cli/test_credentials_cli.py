@@ -153,3 +153,11 @@ def test_not_enabled_server_gives_actionable_error(monkeypatch: pytest.MonkeyPat
 def test_revoke_asks_for_confirmation(store: HarnessCredentialStore) -> None:
     result = _run("revoke", "claude", input="n\n")
     assert result.exit_code != 0 and "Revoke your claude credential?" in result.output
+
+
+def test_stdin_over_limit_is_rejected_not_truncated(store: HarnessCredentialStore) -> None:
+    big = "x" * (cli_credentials._MAX_INPUT_BYTES + 10)
+    result = _run("push", "openai", "--stdin", input=big)
+    assert result.exit_code != 0
+    assert "credential input is too large" in result.output
+    assert "xxxxxxxx" not in result.output

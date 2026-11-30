@@ -30,11 +30,15 @@ See ``designs/PER_USER_HARNESS_CREDENTIALS.md``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from omnigent.connections.harness import (
@@ -45,6 +49,7 @@ from omnigent.connections.harness import (
     HarnessCredentialStore,
     resolve_host_refresh_harnesses,
 )
+from omnigent.errors import OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
@@ -70,9 +75,14 @@ class RefreshWriteBackBody(BaseModel):
     )
 
 
+_MAX_API_KEY_CHARS = 16000
+_MAX_BASE_URL_CHARS = 2048
+_MAX_PAYLOAD_CHARS = 1_000_000
+
+
 class ApiKeyUpsertBody(BaseModel):
-    api_key: str = Field(..., min_length=1, max_length=16000, repr=False)
-    base_url: str | None = None
+    api_key: str = Field(..., min_length=1, max_length=_MAX_API_KEY_CHARS, repr=False)
+    base_url: str | None = Field(default=None, max_length=_MAX_BASE_URL_CHARS)
 
 
 def create_harness_credentials_router(
@@ -84,14 +94,52 @@ def create_harness_credentials_router(
     server_config: Mapping[str, Any] | None = None,
 ) -> APIRouter:
     """Build user-management and host-broker routes for per-user harness credentials."""
-    router = APIRouter()
-    allowed_host_refresh = resolve_host_refresh_harnesses(
-        host_refresh_harnesses, server_config=server_config
-    )
 
     def _current_user(request: Request) -> str:
         user_id = require_user(request, auth_provider)
         return user_id if user_id is not None else RESERVED_USER_LOCAL
+
+    class _SecretSafeRoute(APIRoute):
+        """Never echo request input in validation errors; authenticate before reporting them.
+
+        FastAPI's default 422 body repeats each offending value under ``detail[].input``,
+        which would reflect a submitted secret, run before the handler's auth check, and
+        carry no ``Cache-Control``. Here a malformed body first requires the caller to be
+        authenticated (user routes), then gets a 422 with only location/message/type.
+        """
+
+        def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            original = super().get_route_handler()
+
+            async def handler(request: Request) -> Response:
+                try:
+                    return await original(request)
+                except RequestValidationError as exc:
+                    if "/hosts/" not in request.url.path:  # host routes use a host token
+                        try:
+                            _current_user(request)
+                        except OmnigentError as auth_exc:
+                            return JSONResponse(
+                                status_code=auth_exc.http_status,
+                                content={"detail": auth_exc.message},
+                                headers={"Cache-Control": "no-store"},
+                            )
+                    safe = [
+                        {"loc": list(e.get("loc", ())), "msg": e.get("msg"), "type": e.get("type")}
+                        for e in exc.errors()
+                    ]
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": safe},
+                        headers={"Cache-Control": "no-store"},
+                    )
+
+            return handler
+
+    router = APIRouter(route_class=_SecretSafeRoute)
+    allowed_host_refresh = resolve_host_refresh_harnesses(
+        host_refresh_harnesses, server_config=server_config
+    )
 
     @router.get("/credentials/harnesses")
     async def list_harness_credentials(request: Request, response: Response) -> dict[str, Any]:
@@ -115,6 +163,8 @@ def create_harness_credentials_router(
         """
         response.headers["Cache-Control"] = "no-store"
         user_id = _current_user(request)
+        if len(json.dumps(body.payload, separators=(",", ":"))) > _MAX_PAYLOAD_CHARS:
+            raise HTTPException(status_code=400, detail="payload is too large")
         if kind in SUPPORTED_SUBSCRIPTION_HARNESSES:
             try:
                 stored = await asyncio.to_thread(
@@ -128,8 +178,12 @@ def create_harness_credentials_router(
             base_url = body.payload.get("base_url")
             if not isinstance(api_key, str) or not api_key.strip():
                 raise HTTPException(status_code=400, detail="payload.api_key is required")
+            if len(api_key) > _MAX_API_KEY_CHARS:
+                raise HTTPException(status_code=400, detail="payload.api_key is too long")
             if base_url is not None and not isinstance(base_url, str):
                 raise HTTPException(status_code=400, detail="payload.base_url must be a string")
+            if base_url is not None and len(base_url) > _MAX_BASE_URL_CHARS:
+                raise HTTPException(status_code=400, detail="payload.base_url is too long")
             try:
                 stored_key = await asyncio.to_thread(
                     credential_store.upsert_api_key,

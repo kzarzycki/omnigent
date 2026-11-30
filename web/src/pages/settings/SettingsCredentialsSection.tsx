@@ -167,7 +167,6 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
                 <input
                   ref={fileRef}
                   type="file"
-                  accept=".json,application/json"
                   className="hidden"
                   aria-label="Choose credential file"
                   onChange={async (e) => {
