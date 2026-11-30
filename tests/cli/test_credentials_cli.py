@@ -161,3 +161,47 @@ def test_stdin_over_limit_is_rejected_not_truncated(store: HarnessCredentialStor
     assert result.exit_code != 0
     assert "credential input is too large" in result.output
     assert "xxxxxxxx" not in result.output
+
+
+SETUP_TOKEN = "sk-ant-oat01-CLISETUPSECRET0123456789"
+
+
+def test_push_claude_setup_token_via_stdin_and_env_never_prints_secret(
+    store: HarnessCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    via_stdin = _run("push", "claude", "--setup-token", "--stdin", input=SETUP_TOKEN + "\n")
+    assert via_stdin.exit_code == 0, via_stdin.output
+    assert SETUP_TOKEN not in via_stdin.output
+    row = store.get_subscription("alice@example.com", "claude")
+    assert row is not None and row.auth_kind == "setup_token"
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", SETUP_TOKEN + "X")
+    via_env = _run("push", "claude", "--setup-token")
+    assert via_env.exit_code == 0, via_env.output
+    assert SETUP_TOKEN not in via_env.output
+    full = store.get_subscription(
+        "alice@example.com", "claude", with_secret=True, reader_only=False
+    )
+    assert full is not None and full.payload is not None
+    assert full.payload["claudeAiOauth"]["accessToken"] == SETUP_TOKEN + "X"
+    assert "refreshToken" not in full.payload["claudeAiOauth"]
+
+
+def test_push_claude_bare_token_file_is_detected(
+    store: HarnessCredentialStore, tmp_path: Path
+) -> None:
+    token_file = tmp_path / "token.txt"
+    token_file.write_text(SETUP_TOKEN + "\n", encoding="utf-8")
+    result = _run("push", "claude", "--file", str(token_file))
+    assert result.exit_code == 0, result.output
+    row = store.get_subscription("alice@example.com", "claude")
+    assert row is not None and row.auth_kind == "setup_token"
+
+
+def test_setup_token_flag_is_claude_only_and_rejects_bad_tokens(
+    store: HarnessCredentialStore,
+) -> None:
+    assert _run("push", "codex", "--setup-token", "--stdin", input="x").exit_code != 0
+    bad = _run("push", "claude", "--setup-token", "--stdin", input="sk-ant-api03-WRONGSECRET")
+    assert bad.exit_code != 0
+    assert "WRONGSECRET" not in bad.output

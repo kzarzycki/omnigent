@@ -49,6 +49,7 @@ from omnigent.connections.harness import (
     HarnessCredentialStore,
     resolve_host_refresh_harnesses,
 )
+from omnigent.connections.harness.refresher import HarnessTokenRefresher
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
@@ -92,6 +93,7 @@ def create_harness_credentials_router(
     auth_provider: AuthProvider | None = None,
     host_refresh_harnesses: Iterable[str] | None = None,
     server_config: Mapping[str, Any] | None = None,
+    refresher: HarnessTokenRefresher | None = None,
 ) -> APIRouter:
     """Build user-management and host-broker routes for per-user harness credentials."""
 
@@ -281,6 +283,11 @@ def create_harness_credentials_router(
 
             lease_granted = False
             try:
+                if refresher is not None and not include_refresh:
+                    # Near-expiry access tokens are refreshed server-side before vending, so a
+                    # host never receives a token about to die. Failures are recorded on the
+                    # row (needs_reauth / backoff) and the stored token is still vended.
+                    await asyncio.to_thread(refresher.refresh_if_needed, managed.user_id, harness)
                 if include_refresh:
                     entry = await asyncio.to_thread(
                         credential_store.acquire_refresh_lease,

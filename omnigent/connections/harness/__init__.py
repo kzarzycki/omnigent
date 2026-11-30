@@ -62,6 +62,10 @@ HOST_REFRESH_HARNESSES_ENV_VAR = "OMNIGENT_HARNESS_HOST_REFRESH_HARNESSES"
 
 _DEFAULT_LEASE_TTL_S = 120
 
+#: Prefix of the long-lived OAuth token printed by ``claude setup-token``.
+CLAUDE_SETUP_TOKEN_PREFIX = "sk-ant-oat01-"
+_MAX_SETUP_TOKEN_CHARS = 4096
+
 
 class HarnessCredentialError(ValueError):
     """Raised when a harness credential payload fails validation."""
@@ -148,12 +152,17 @@ class HarnessCredential:
     payload: dict[str, Any] | None = field(default=None, repr=False)
     created_at: int = 0
     updated_at: int = 0
+    needs_reauth: bool = False
+    refresh_error: str | None = None
+    next_refresh_attempt_at: int | None = field(default=None, repr=False)
 
     def status_dict(self) -> dict[str, Any]:
         """Return a wire-safe, non-secret status summary."""
         now = now_epoch()
         expired = self.access_expires_at is not None and self.access_expires_at <= now
         return {
+            "needs_reauth": self.needs_reauth,
+            "refresh_error": self.refresh_error,
             "harness": self.harness,
             "connected": True,
             "auth_kind": self.auth_kind,
@@ -252,6 +261,46 @@ def _parse_rfc3339_epoch(raw: object) -> int | None:
     return int(dt.timestamp())
 
 
+def normalize_claude_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Accept a bare ``claude setup-token`` value and return a ``.credentials.json`` payload.
+
+    A payload carrying ``setup_token`` (or ``setupToken``) is rewritten into the
+    ``claudeAiOauth`` shape the Claude CLI reads, with the long-lived token as the access
+    token and no refresh token (so it never rotates and cannot collide with the user's
+    laptop). Any other payload is returned unchanged. Errors never quote the token.
+
+    :raises HarnessCredentialError: When the setup token is malformed.
+    """
+    raw = payload.get("setup_token", payload.get("setupToken"))
+    if raw is None:
+        return dict(payload)
+    if not isinstance(raw, str) or not raw.strip():
+        raise HarnessCredentialError("Claude setup token must be a non-empty string.")
+    token = raw.strip()
+    if len(token) > _MAX_SETUP_TOKEN_CHARS or any(ch.isspace() for ch in token):
+        raise HarnessCredentialError("Claude setup token must be a single token.")
+    if not token.startswith(CLAUDE_SETUP_TOKEN_PREFIX):
+        raise HarnessCredentialError(
+            f"Claude setup token must start with {CLAUDE_SETUP_TOKEN_PREFIX!r} "
+            "(the value printed by `claude setup-token`)."
+        )
+    return {"claudeAiOauth": {"accessToken": token, "scopes": ["user:inference"]}}
+
+
+def is_claude_setup_token_payload(payload: Mapping[str, Any]) -> bool:
+    """Whether *payload* is a refresh-less long-lived ``claude setup-token`` credential."""
+    oauth = payload.get("claudeAiOauth")
+    if not isinstance(oauth, Mapping):
+        return False
+    access = oauth.get("accessToken")
+    refresh = oauth.get("refreshToken")
+    return (
+        isinstance(access, str)
+        and access.startswith(CLAUDE_SETUP_TOKEN_PREFIX)
+        and not (isinstance(refresh, str) and refresh.strip())
+    )
+
+
 def validate_and_extract_metadata(harness: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a harness credential JSON object and extract non-secret metadata.
 
@@ -261,6 +310,7 @@ def validate_and_extract_metadata(harness: str, payload: Mapping[str, Any]) -> d
         raise HarnessCredentialError("Credential payload must be a JSON object.")
 
     if harness == "claude":
+        payload = normalize_claude_payload(payload)
         oauth = payload.get("claudeAiOauth")
         if not isinstance(oauth, Mapping):
             raise HarnessCredentialError("Claude payload must include 'claudeAiOauth' object.")
@@ -274,8 +324,9 @@ def validate_and_extract_metadata(harness: str, payload: Mapping[str, Any]) -> d
         refresh_exp = _coerce_epoch_seconds(oauth.get("refreshTokenExpiresAt"))
         sub_type = oauth.get("subscriptionType")
         label = str(sub_type) if isinstance(sub_type, str) and sub_type else None
+        setup = is_claude_setup_token_payload(payload)
         return {
-            "auth_kind": "subscription",
+            "auth_kind": "setup_token" if setup else "subscription",
             "access_expires_at": access_exp,
             "refresh_expires_at": refresh_exp,
             "has_refresh_token": has_refresh,
@@ -402,6 +453,13 @@ class HarnessCredentialStore:
             has_refresh_token=bool(meta.get("has_refresh_token", False)),
             refresh_lease_host_id=meta.get("refresh_lease_host_id"),
             refresh_lease_expires_at=meta.get("refresh_lease_expires_at"),
+            needs_reauth=bool(meta.get("needs_reauth", False)),
+            refresh_error=meta.get("refresh_error"),
+            next_refresh_attempt_at=(
+                meta["next_refresh_attempt_at"]
+                if isinstance(meta.get("next_refresh_attempt_at"), int)
+                else None
+            ),
             payload=payload,
             created_at=conn.created_at,
             updated_at=conn.updated_at,
@@ -433,6 +491,8 @@ class HarnessCredentialStore:
     ) -> HarnessCredential:
         """Encrypt and persist a user's harness subscription credential."""
         provider = _provider_key_for_harness(harness)
+        if harness == "claude":
+            payload = normalize_claude_payload(payload)
         extracted = validate_and_extract_metadata(harness, payload)
 
         def _build_metadata(existing: dict[str, Any] | None) -> dict[str, Any]:
@@ -562,6 +622,61 @@ class HarnessCredentialStore:
         ):
             return None
         return self._to_harness_entity(harness, refreshed_conn, reader_only=False)
+
+    def release_refresh_lease(
+        self, user_id: str, harness: str, *, host_id: str, account_id: str = ""
+    ) -> None:
+        """Release the refresh lease on a row when ``host_id`` still holds it."""
+        self._release_lease_if_owner(
+            user_id, _provider_key_for_harness(harness), host_id=host_id, account_id=account_id
+        )
+
+    def list_enrolled_user_ids(self, harness: str) -> list[str]:
+        """User ids with a stored *harness* credential (workspace-scoped, metadata only)."""
+        rows = self._store.list_all(provider=_provider_key_for_harness(harness))
+        return [row.user_id for row in rows]
+
+    def record_refresh_failure(
+        self,
+        user_id: str,
+        harness: str,
+        *,
+        error: str,
+        reauth: bool,
+        host_id: str | None = None,
+        account_id: str = "",
+    ) -> None:
+        """Persist a secret-free refresh failure on the row's metadata.
+
+        ``reauth`` marks the grant dead (``needs_reauth``; no automatic retries until the
+        user enrolls again, which replaces the metadata). Otherwise the failure counts
+        toward an exponential ``next_refresh_attempt_at`` backoff. The lease is released
+        when *host_id* still holds it.
+        """
+        now = now_epoch()
+
+        def _patch(meta: dict[str, Any]) -> dict[str, Any]:
+            patched = dict(meta)
+            if host_id is not None and meta.get("refresh_lease_host_id") == host_id:
+                patched["refresh_lease_host_id"] = None
+                patched["refresh_lease_expires_at"] = None
+            patched["refresh_error"] = error
+            if reauth:
+                patched["needs_reauth"] = True
+                patched.pop("next_refresh_attempt_at", None)
+            else:
+                failures = int(meta.get("refresh_failures") or 0) + 1
+                patched["refresh_failures"] = failures
+                patched["next_refresh_attempt_at"] = now + min(60 * 2 ** (failures - 1), 3600)
+            return patched
+
+        self._store.update_metadata_if(
+            user_id,
+            _provider_key_for_harness(harness),
+            patch_metadata=_patch,
+            account_id=account_id,
+            operation="record_refresh_failure",
+        )
 
     def cas_update_subscription(
         self,
