@@ -2198,6 +2198,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "opencode",
         "pane-picker",
         "pane-split",
+        "passkeys",
         "pi",
         "polly",
         "qwen",
