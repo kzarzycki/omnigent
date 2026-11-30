@@ -12,7 +12,22 @@ import {
   type EnrolledPasskey,
 } from "@/lib/approvalsApi";
 import { Link } from "@/lib/routing";
-import { createPasskeyCredential, getPasskeyAssertion, isWebAuthnSupported } from "@/lib/webauthn";
+import {
+  createPasskeyCredential,
+  getPasskeyAssertion,
+  isWebAuthnSupported,
+  passkeyRecoveryHint,
+  PasskeyStepError,
+  type PasskeyStep,
+} from "@/lib/webauthn";
+
+async function runStep<T>(step: PasskeyStep, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw new PasskeyStepError(step, err);
+  }
+}
 
 function formatDate(epochSeconds: number | null): string {
   if (epochSeconds === null) return "Never";
@@ -57,32 +72,49 @@ export function SettingsPasskeysSection() {
     try {
       let beginResp;
       if (passkeys.length === 0) {
-        beginResp = await beginPasskeyEnrolment({
-          name: label,
-          ...(firstMethod === "password" ? { password } : { enrolment_code: enrolmentCode.trim() }),
-        });
+        beginResp = await runStep("begin", () =>
+          beginPasskeyEnrolment({
+            name: label,
+            ...(firstMethod === "password"
+              ? { password }
+              : { enrolment_code: enrolmentCode.trim() }),
+          }),
+        );
       } else {
-        const proofChallenge = await createAddPasskeyProofChallenge();
-        const proofCredential = await getPasskeyAssertion(proofChallenge.options);
-        beginResp = await beginPasskeyEnrolment({
-          name: label,
-          proof_challenge_id: proofChallenge.challenge_id,
-          proof_credential: proofCredential,
-        });
+        const proofChallenge = await runStep("begin", () => createAddPasskeyProofChallenge());
+        const proofCredential = await runStep("proof", () =>
+          getPasskeyAssertion(proofChallenge.options),
+        );
+        beginResp = await runStep("begin", () =>
+          beginPasskeyEnrolment({
+            name: label,
+            proof_challenge_id: proofChallenge.challenge_id,
+            proof_credential: proofCredential,
+          }),
+        );
       }
-      const regCredential = await createPasskeyCredential(beginResp.options);
-      const finished = await finishPasskeyEnrolment({
-        challenge_id: beginResp.challenge_id,
-        name: label,
-        credential: regCredential,
-      });
+      const regCredential = await runStep("create", () =>
+        createPasskeyCredential(beginResp.options),
+      );
+      const finished = await runStep("finish", () =>
+        finishPasskeyEnrolment({
+          challenge_id: beginResp.challenge_id,
+          name: label,
+          credential: regCredential,
+        }),
+      );
       setPasskeys((prev) => [...prev, finished.passkey]);
       setName("");
       setPassword("");
       setEnrolmentCode("");
       setNotice(`Enrolled passkey "${finished.passkey.name}".`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Passkey enrolment failed");
+      if (err instanceof PasskeyStepError) {
+        const hint = passkeyRecoveryHint(err.step, err.cause);
+        setError(hint ? `${err.message}. ${hint}` : err.message);
+      } else {
+        setError(err instanceof Error ? err.message : "Passkey enrolment failed");
+      }
     } finally {
       setEnrolling(false);
     }
