@@ -2400,8 +2400,8 @@ class ClaudeSDKExecutor(Executor):
             context_window: The spec's declared context window in tokens,
                 e.g. ``1000000``. Sizes the history a fresh client replays;
                 ``None`` resolves the window from the model.
-            autocompact_tokens: Optional auto-compaction token cap translated
-                into ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`` when unset by the user.
+            autocompact_tokens: Optional auto-compaction token cap passed
+                as ``CLAUDE_CODE_AUTO_COMPACT_WINDOW`` (tokens) unless the user set a window.
             permission_mode: SDK permission mode (default: auto
                 so the agent runs autonomously with background safety checks).
             gateway: If True, route through a vendor-neutral gateway
@@ -3928,9 +3928,7 @@ class ClaudeSDKExecutor(Executor):
             env.update(
                 claude_autocompact_env_override(
                     autocompact_tokens=self._autocompact_tokens,
-                    model=model,
-                    spec_context_window=self._context_window,
-                    model_override=cfg.model,
+                    cwd=self._cwd,
                     target_env=env,
                 )
             )

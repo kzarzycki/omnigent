@@ -14,15 +14,12 @@ import pytest
 
 from omnigent.autocompact import (
     AUTOCOMPACT_TOKENS_ENV_VAR,
-    CLAUDE_AUTOCOMPACT_PCT_ENV_VAR,
+    CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR,
     CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY,
-    DEFAULT_CLAUDE_CONTEXT_WINDOW,
     RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR,
     claude_autocompact_env_override,
-    claude_autocompact_pct,
     clear_session_autocompact_tokens,
     parse_autocompact_tokens,
-    resolve_claude_context_window,
     resolve_effective_autocompact_tokens,
     set_session_autocompact_tokens,
 )
@@ -43,11 +40,12 @@ from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.executor import ExecutorConfig
 from omnigent.runner import create_runner_app
 from omnigent.runner.identity import runner_autocompact_tokens
+from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _build_claude_sdk_spawn_env
 from omnigent.server.app import create_app
-from omnigent.server.runner_session_init import RunnerSessionInitializer
-from omnigent.server.server_config import load_autocompact_tokens
+from omnigent.server.runner_session_init import RunnerSessionInitializer, post_runner_session_init
+from omnigent.server.server_config import load_autocompact_tokens, load_role_autocompact_tokens
 from omnigent.spec.parser import _parse_compaction
 from omnigent.spec.types import AgentSpec, CompactionConfig, ExecutorSpec
 from omnigent.spec.validator import validate
@@ -57,6 +55,9 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
+
+# The percentage variable Omnigent no longer writes (a user-set one stays untouched).
+CLAUDE_AUTOCOMPACT_PCT_ENV_VAR = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 
 
 @pytest.fixture(autouse=True)
@@ -347,85 +348,70 @@ async def test_session_init_propagates_autocompact_tokens_to_runner(
 # ---------------------------------------------------------------------------
 
 
-def test_claude_autocompact_pct_calculation_and_clamping() -> None:
-    assert claude_autocompact_pct(250_000, 1_000_000) == 25
-    assert claude_autocompact_pct(100_000, 200_000) == 50
-    # Clamp low to 1%.
-    assert claude_autocompact_pct(500, 1_000_000) == 1
-    # Clamp high to 100%.
-    assert claude_autocompact_pct(400_000, 200_000) == 100
-
-    with pytest.raises(ValueError, match="autocompact_tokens"):
-        claude_autocompact_pct(0, 1_000_000)
-    with pytest.raises(ValueError, match="context_window"):
-        claude_autocompact_pct(100_000, 0)
-
-
-def test_resolve_claude_context_window_handles_suffix_aliases_and_spec(
-    monkeypatch: pytest.MonkeyPatch,
+def test_claude_native_terminal_env_sends_tokens_not_percentage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
-    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
-    monkeypatch.delenv("ANTHROPIC_DEFAULT_OPUS_MODEL", raising=False)
-
-    # [1m] suffix on family alias and full id.
-    assert resolve_claude_context_window("opus[1m]") == 1_000_000
-    assert resolve_claude_context_window("claude-opus-4-6[1m]") == 1_000_000
-    # Spec-declared window wins unless model_override is active.
-    assert resolve_claude_context_window("sonnet", spec_context_window=500_000) == 500_000
-    assert (
-        resolve_claude_context_window(
-            "sonnet", spec_context_window=500_000, model_override="opus[1m]"
-        )
-        == 1_000_000
-    )
-    # Alias resolved via ANTHROPIC_DEFAULT_OPUS_MODEL pin.
-    assert (
-        resolve_claude_context_window(
-            "opus", env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6[1m]"}
-        )
-        == 1_000_000
-    )
-    # Unknown model falls back to 200K Claude default.
-    assert resolve_claude_context_window("unknown-claude-variant") == DEFAULT_CLAUDE_CONTEXT_WINDOW
-
-
-def test_claude_native_terminal_env_enforces_and_respects_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    monkeypatch.delenv(CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR, raising=False)
     monkeypatch.delenv(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
 
-    # Unset -> env var omitted.
     env_unset = build_native_claude_terminal_env(None, autocompact_tokens=None)
-    assert CLAUDE_AUTOCOMPACT_PCT_ENV_VAR not in env_unset
+    assert CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR not in env_unset
 
-    # 250K cap on 1M model -> 25%.
-    env_1m = build_native_claude_terminal_env(
-        None,
-        autocompact_tokens=250_000,
-        model="claude-opus-4-6[1m]",
+    env = build_native_claude_terminal_env(None, autocompact_tokens=300_000)
+    assert env[CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR] == "300000"
+    assert CLAUDE_AUTOCOMPACT_PCT_ENV_VAR not in env
+
+    # A launch's own --autocompact window wins: neither variable is set.
+    env_launch = build_native_claude_terminal_env(
+        None, autocompact_tokens=300_000, launch_args=["--autocompact", "150k"]
     )
-    assert env_1m[CLAUDE_AUTOCOMPACT_PCT_ENV_VAR] == "25"
+    assert CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR not in env_launch
+    assert CLAUDE_AUTOCOMPACT_PCT_ENV_VAR not in env_launch
 
-    # Explicit user env override wins over central cap.
-    monkeypatch.setenv(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR, "65")
-    env_override = build_native_claude_terminal_env(
-        None,
-        autocompact_tokens=250_000,
-        model="claude-opus-4-6[1m]",
-    )
-    assert CLAUDE_AUTOCOMPACT_PCT_ENV_VAR not in env_override
-
-    # Explicit claude_config.env override also wins.
-    monkeypatch.delenv(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR, raising=False)
+    # Window already in the config env is kept.
     cfg: Any = SimpleNamespace(
-        env={CLAUDE_AUTOCOMPACT_PCT_ENV_VAR: "42"},
+        env={CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR: "120000"},
         api_key_helper=None,
         subscription_auth=False,
-        model="claude-opus-4-6[1m]",
+        model=None,
     )
-    env_cfg = build_native_claude_terminal_env(cfg, autocompact_tokens=250_000)
-    assert env_cfg[CLAUDE_AUTOCOMPACT_PCT_ENV_VAR] == "42"
+    env_cfg = build_native_claude_terminal_env(cfg, autocompact_tokens=300_000)
+    assert env_cfg[CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR] == "120000"
+
+
+def test_claude_autocompact_env_override_launch_window_wins(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    (home / ".claude").mkdir(parents=True)
+    (project / ".claude").mkdir(parents=True)
+    common: dict[str, Any] = {
+        "autocompact_tokens": 300_000,
+        "home": home,
+        "cwd": project,
+        "target_env": {},
+        "ambient_env": {},
+    }
+    assert claude_autocompact_env_override(**common) == {
+        CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR: "300000"
+    }
+    assert claude_autocompact_env_override(**common, launch_args=["--autocompact=150k"]) == {}
+    # Below Claude Code's 100k minimum is passed as is.
+    assert claude_autocompact_env_override(**{**common, "autocompact_tokens": 50_000}) == {
+        CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR: "50000"
+    }
+    # A user-set CLAUDE_CODE_AUTO_COMPACT_WINDOW stays.
+    assert (
+        claude_autocompact_env_override(
+            **{**common, "ambient_env": {CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR: "200000"}}
+        )
+        == {}
+    )
+    (project / ".claude" / "settings.local.json").write_text('{"autoCompactWindow": 150000}')
+    assert claude_autocompact_env_override(**common) == {}
+    (project / ".claude" / "settings.local.json").unlink()
+    (home / ".claude" / "settings.json").write_text('{"autoCompactWindow": 150000}')
+    assert claude_autocompact_env_override(**common) == {}
 
 
 def test_claude_sdk_spawn_env_and_harness_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -473,46 +459,104 @@ async def _capture_claude_sdk_turn_options(
 
 
 @pytest.mark.asyncio
-async def test_claude_sdk_executor_sets_and_respects_autocompact_pct(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_claude_sdk_executor_sends_autocompact_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR, raising=False)
+    monkeypatch.delenv(CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
 
-    executor = ClaudeSDKExecutor(
-        model="claude-opus-4-6[1m]",
-        autocompact_tokens=250_000,
-    )
+    executor = ClaudeSDKExecutor(model="claude-opus-4-6[1m]", autocompact_tokens=250_000)
     options = await _capture_claude_sdk_turn_options(executor, ExecutorConfig())
-    assert options.env[CLAUDE_AUTOCOMPACT_PCT_ENV_VAR] == "25"
+    assert options.env[CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR] == "250000"
 
-    # Explicit user env override is preserved.
-    monkeypatch.setenv(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR, "70")
+    monkeypatch.setenv(CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR, "180000")
     options_override = await _capture_claude_sdk_turn_options(executor, ExecutorConfig())
-    assert CLAUDE_AUTOCOMPACT_PCT_ENV_VAR not in options_override.env
+    assert CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR not in options_override.env
 
-    # Unset autocompact_tokens leaves CLAUDE_AUTOCOMPACT_PCT_OVERRIDE absent.
-    monkeypatch.delenv(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR, raising=False)
+    monkeypatch.delenv(CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR, raising=False)
     executor_unset = ClaudeSDKExecutor(model="claude-opus-4-6[1m]", autocompact_tokens=None)
     options_unset = await _capture_claude_sdk_turn_options(executor_unset, ExecutorConfig())
-    assert CLAUDE_AUTOCOMPACT_PCT_ENV_VAR not in options_unset.env
+    assert CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR not in options_unset.env
 
 
-def test_claude_autocompact_env_override_direct_override_check() -> None:
-    assert (
-        claude_autocompact_env_override(
-            autocompact_tokens=200_000,
-            model="claude-opus-4-6[1m]",
-            target_env={CLAUDE_AUTOCOMPACT_PCT_ENV_VAR: "55"},
-            ambient_env={},
-        )
-        == {}
+_ROLE_CONFIG: dict[str, Any] = {
+    "autocompact_tokens": 300_000,
+    "roles": {"lead": {"autocompact_tokens": 150_000}, "worker": {}},
+}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (150_000, 150_000),
+        ("abc", None),
+        (0, None),
+        (-5, None),
+        (True, None),
+        (None, None),
+    ],
+)
+def test_load_role_autocompact_tokens_validates(raw: object, expected: int | None) -> None:
+    config = {"roles": {"lead": {"autocompact_tokens": raw}}}
+    assert load_role_autocompact_tokens("lead", config) == expected
+
+
+def test_load_role_autocompact_tokens_missing_role_or_roles() -> None:
+    assert load_role_autocompact_tokens("lead", {}) is None
+    assert load_role_autocompact_tokens("lead", {"roles": "nope"}) is None
+    assert load_role_autocompact_tokens("cos", _ROLE_CONFIG) is None
+    assert load_role_autocompact_tokens(None, _ROLE_CONFIG) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels", "config", "expected"),
+    [
+        ({"omni.role": "lead"}, _ROLE_CONFIG, 150_000),
+        ({}, _ROLE_CONFIG, 300_000),
+        ({"omni.role": "worker"}, _ROLE_CONFIG, 300_000),
+        ({"omni.role": "other"}, _ROLE_CONFIG, 300_000),
+        (
+            {"omni.role": "lead"},
+            {"autocompact_tokens": 300_000, "roles": {"lead": {"autocompact_tokens": "bad"}}},
+            300_000,
+        ),
+        (
+            {"omni.role": "lead"},
+            {"autocompact_tokens": 300_000, "roles": {"lead": {"autocompact_tokens": -1}}},
+            300_000,
+        ),
+    ],
+)
+async def test_post_runner_session_init_applies_role_autocompact_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    labels: dict[str, str],
+    config: dict[str, Any],
+    expected: int,
+) -> None:
+    monkeypatch.delenv(AUTOCOMPACT_TOKENS_ENV_VAR, raising=False)
+    monkeypatch.setattr("omnigent.server.server_config.load_server_config", lambda: config)
+    conv = Conversation(
+        id="conv_role",
+        created_at=1,
+        updated_at=1,
+        agent_id="agent_demo",
+        root_conversation_id="conv_role",
+        labels=labels,
     )
-    assert claude_autocompact_env_override(
-        autocompact_tokens=200_000,
-        model="claude-opus-4-6[1m]",
-        target_env={},
-        ambient_env={},
-    ) == {CLAUDE_AUTOCOMPACT_PCT_ENV_VAR: "20"}
+    sent: list[dict[str, object]] = []
+
+    async def _post(payload: dict[str, object]) -> httpx.Response:
+        sent.append(payload)
+        return httpx.Response(201)
+
+    await post_runner_session_init(conv, None, _post)
+    assert sent[0][SESSION_INIT_PAYLOAD_KEY]["snapshot"]["autocompact_tokens"] == expected
+
+    # A caller-passed central value is the default; the role value overrides it.
+    sent.clear()
+    await post_runner_session_init(conv, None, _post, autocompact_tokens=300_000)
+    assert sent[0][SESSION_INIT_PAYLOAD_KEY]["snapshot"]["autocompact_tokens"] == expected
 
 
 # ---------------------------------------------------------------------------

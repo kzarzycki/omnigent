@@ -1700,9 +1700,8 @@ def build_native_claude_terminal_env(
     *,
     client_surface: str | None = None,
     autocompact_tokens: int | None = None,
-    model: str | None = None,
-    spec_context_window: int | None = None,
-    model_override: str | None = None,
+    launch_args: Sequence[str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """
     Build env overrides for a native Claude Code terminal process.
@@ -1723,10 +1722,9 @@ def build_native_claude_terminal_env(
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
         ``None`` means use Claude Code's own native auth.
     :param autocompact_tokens: Optional auto-compaction token cap translated
-        to ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`` when not already set by the user.
-    :param model: Effective Claude model identifier used to size the context window.
-    :param spec_context_window: Optional agent-spec declared context window.
-    :param model_override: Optional per-session model override (bypasses spec window).
+        to ``CLAUDE_CODE_AUTO_COMPACT_WINDOW`` (tokens) unless the launch has its own window.
+    :param launch_args: Claude CLI args, so an ``--autocompact`` window is left alone.
+    :param cwd: Project directory whose Claude settings may set ``autoCompactWindow``.
     :returns: Environment overrides for the terminal process, e.g.
         ``{"ENABLE_TOOL_SEARCH": "true"}``.
     """
@@ -1771,13 +1769,11 @@ def build_native_claude_terminal_env(
     if autocompact_tokens is not None:
         from omnigent.autocompact import claude_autocompact_env_override
 
-        effective_model = model or (claude_config.model if claude_config is not None else None)
         terminal_env.update(
             claude_autocompact_env_override(
                 autocompact_tokens=autocompact_tokens,
-                model=effective_model,
-                spec_context_window=spec_context_window,
-                model_override=model_override,
+                launch_args=launch_args,
+                cwd=cwd,
                 target_env=terminal_env,
             )
         )
@@ -7230,14 +7226,14 @@ def _claude_terminal_request(
     }
     # This wrapper is the CLI; don't trust a surface inherited from a session's shell.
     from omnigent.autocompact import resolve_effective_autocompact_tokens
-    from omnigent.harnesses.claude_native.bridge import _arg_value
 
     spec["env"] = {
         **build_native_claude_terminal_env(
             claude_config,
             client_surface="cli",
             autocompact_tokens=resolve_effective_autocompact_tokens(),
-            model=_arg_value(claude_args, "--model"),
+            launch_args=claude_args,
+            cwd=str(Path.cwd()),
         ),
         **claude_terminal_relay_env(bridge_dir),
     }

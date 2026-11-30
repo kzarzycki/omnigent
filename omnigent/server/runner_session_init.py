@@ -79,6 +79,8 @@ async def post_runner_session_init(
     :param store_slot: Bounds the store read, e.g. a reconnect-storm semaphore.
     :param autocompact_tokens: Optional central auto-compaction token cap. When
         omitted, resolves from server env/config via :func:`load_autocompact_tokens`.
+        The session's ``omni.role`` label value (``roles.<role>.autocompact_tokens``)
+        overrides either.
     :returns: The runner's response.
     """
     decision = None
@@ -87,9 +89,9 @@ async def post_runner_session_init(
             decision = await asyncio.to_thread(
                 harness_telemetry_decision, conversation, conversation_store
             )
-    if autocompact_tokens is _UNSET:
-        from omnigent.server.server_config import load_autocompact_tokens
+    from omnigent.server.server_config import load_autocompact_tokens, load_role_autocompact_tokens
 
+    if autocompact_tokens is _UNSET:
         resolved_autocompact: int | None = await asyncio.to_thread(load_autocompact_tokens)
     else:
         resolved_autocompact = (
@@ -97,6 +99,11 @@ async def post_runner_session_init(
             if isinstance(autocompact_tokens, int) and not isinstance(autocompact_tokens, bool)
             else None
         )
+    role = (conversation.labels or {}).get("omni.role")
+    if role:
+        role_tokens = await asyncio.to_thread(load_role_autocompact_tokens, role)
+        if role_tokens is not None:
+            resolved_autocompact = role_tokens
     ids_only: dict[str, object] = {
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
