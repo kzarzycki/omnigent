@@ -8701,6 +8701,13 @@ def create_runner_app(
                 conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
             )
             if not _had_live_turn:
+                if _harness == "antigravity-native":
+                    # antigravity-native's run_turn returns right after prompt injection,
+                    # so active generation has no in-process turn slot; forward directly
+                    # to the harness so CancelCascadeSteps runs.
+                    await _forward_harness_interrupt(
+                        conversation_id, turn_epoch=_turn_bind_epoch.get(conversation_id, 0)
+                    )
                 _settle_stop_without_turn(conversation_id)
             return Response(status_code=204)
 
@@ -8920,6 +8927,14 @@ def create_runner_app(
             await _cancel_inprocess_turn(
                 conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
             )
+            if _harness == "antigravity-native":
+                if not _had_live_turn:
+                    await _forward_harness_interrupt(
+                        conversation_id, turn_epoch=_turn_bind_epoch.get(conversation_id, 0)
+                    )
+                await resource_registry.close_terminal(
+                    conversation_id, terminal_resource_id("antigravity", "main")
+                )
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)
             return Response(status_code=204)

@@ -8146,3 +8146,211 @@ async def test_disabled_mcp_sdk_init_reports_loaded_server(tmp_path, monkeypatch
         finally:
             await executor.close()
     assert ("mcp_disabled_server_not_applied server=fixture" in caplog.text) == bool(active)
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_usage_streaming_reconciles_without_double_count(tmp_path) -> None:
+    """Mid-turn UsageDeltas stream across a multi-call tool loop without double-counting.
+
+    Covers:
+    - Rate-limited / coalesced mid-turn UsageDelta emission across 3 API calls.
+    - Final session_usage (tokens + total_cost_usd) and user_daily_cost match
+      ResultMessage.usage exactly when all UsageDeltas + TurnComplete.usage
+      flow through ``_accumulate_session_usage``.
+    - ``context_tokens`` on TurnComplete still reflects the last API call's prompt.
+    """
+    from datetime import UTC, datetime
+    from unittest.mock import patch
+
+    from claude_agent_sdk.types import ClaudeAgentOptions as SDKClaudeAgentOptions
+    from claude_agent_sdk.types import ResultMessage as SDKResultMessage
+    from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
+
+    from omnigent.inner import claude_sdk_executor as mod
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import UsageDelta
+    from omnigent.llms.context_window import ModelPricing, compute_llm_cost
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.routes._sessions.orchestration import _accumulate_session_usage
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    class _Sentinel:
+        pass
+
+    def _evt(payload: dict[str, object]) -> SDKStreamEvent:
+        return SDKStreamEvent(uuid="u", session_id="s1", event=payload)
+
+    # 3 API calls in one tool loop; call 2 completes inside the 1s coalesce window
+    # (so it buffers), call 3 completes after the window (so it flushes call 2 + call 3).
+    # ResultMessage adds a small final true-up over the streamed calls.
+    stream_events: list[tuple[float, object]] = [
+        # Call 1 at t=100.0
+        (
+            100.0,
+            _evt(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 1000,
+                            "cache_read_input_tokens": 2000,
+                            "cache_creation_input_tokens": 500,
+                            "output_tokens": 1,
+                        },
+                    },
+                }
+            ),
+        ),
+        (100.0, _evt({"type": "message_delta", "usage": {"output_tokens": 200}})),
+        (100.0, _evt({"type": "message_stop"})),
+        # Call 2 at t=100.2 (within 1.0s rate limit -> coalesced)
+        (
+            100.2,
+            _evt(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 1200,
+                            "cache_read_input_tokens": 3000,
+                            "cache_creation_input_tokens": 0,
+                            "output_tokens": 1,
+                        },
+                    },
+                }
+            ),
+        ),
+        (100.2, _evt({"type": "message_delta", "usage": {"output_tokens": 300}})),
+        (100.2, _evt({"type": "message_stop"})),
+        # Call 3 at t=101.5 (after 1.0s rate limit -> flushes call 2 + call 3 together)
+        (
+            101.5,
+            _evt(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 800,
+                            "cache_read_input_tokens": 4000,
+                            "cache_creation_input_tokens": 100,
+                            "output_tokens": 1,
+                        },
+                    },
+                }
+            ),
+        ),
+        (101.5, _evt({"type": "message_delta", "usage": {"output_tokens": 150}})),
+        (101.5, _evt({"type": "message_stop"})),
+        # ResultMessage with cumulative totals across all 3 calls + 50 extra output tokens
+        (
+            101.6,
+            SDKResultMessage(
+                subtype="result",
+                session_id="s1",
+                result="all done",
+                total_cost_usd=0.0,
+                duration_ms=1600,
+                duration_api_ms=1500,
+                is_error=False,
+                num_turns=3,
+                usage={
+                    "input_tokens": 3000,
+                    "output_tokens": 700,
+                    "cache_read_input_tokens": 9000,
+                    "cache_creation_input_tokens": 600,
+                },
+            ),
+        ),
+    ]
+
+    clock_now = [100.0]
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = _Sentinel
+        UserMessage = _Sentinel
+        SystemMessage = _Sentinel
+        StreamEvent = SDKStreamEvent
+        ResultMessage = SDKResultMessage
+        ClaudeAgentOptions = SDKClaudeAgentOptions
+
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                for ts, msg in stream_events:
+                    clock_now[0] = ts
+                    yield msg
+
+    executor = ClaudeSDKExecutor()
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK),
+        patch.object(mod.time, "monotonic", side_effect=lambda: clock_now[0]),
+    ):
+        events = [e async for e in executor.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    deltas = [e for e in events if isinstance(e, UsageDelta)]
+    turn = next(e for e in events if isinstance(e, TurnComplete))
+    # Call 1 emitted immediately; call 2 coalesced into call 3 -> exactly 2 mid-turn deltas.
+    assert len(deltas) == 2
+    assert events.index(deltas[0]) < events.index(turn)
+    assert events.index(deltas[1]) < events.index(turn)
+    assert deltas[0].usage["input_tokens"] == 1000
+    assert deltas[0].usage["output_tokens"] == 200
+    assert deltas[1].usage["input_tokens"] == 2000  # call 2 (1200) + call 3 (800)
+    assert deltas[1].usage["output_tokens"] == 450  # call 2 (300) + call 3 (150)
+
+    # Reconciled TurnComplete carries only the remaining 50 output tokens + last call context.
+    assert turn.usage is not None
+    assert turn.usage["input_tokens"] == 0
+    assert turn.usage["output_tokens"] == 50
+    assert turn.usage["cache_read_input_tokens"] == 0
+    assert turn.usage["cache_creation_input_tokens"] == 0
+    assert turn.usage["context_tokens"] == 4900  # call 3 prompt: 800 + 4000 + 100
+
+    # Feed every mid-turn UsageDelta and the final TurnComplete.usage into the real
+    # server accumulation chokepoint and verify zero double-counting.
+    db_uri = f"sqlite:///{tmp_path / 'sdk_usage.db'}"
+    store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    conv = store.create_conversation()
+    perm_store.ensure_user("alice")
+    perm_store.grant("alice", conv.id, LEVEL_OWNER)
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    pricing = ModelPricing(
+        input_per_token=3e-6,
+        output_per_token=15e-6,
+        cache_read_per_token=3e-7,
+        cache_write_per_token=3.75e-6,
+    )
+    expected_cost = compute_llm_cost(
+        {
+            "input_tokens": 3000,
+            "output_tokens": 700,
+            "cache_read_input_tokens": 9000,
+            "cache_creation_input_tokens": 600,
+        },
+        pricing,
+    )
+
+    with (
+        patch(
+            "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+            return_value=pricing,
+        ),
+        patch("omnigent.onboarding.provider_config.load_config", return_value=None),
+    ):
+        for delta_evt in deltas:
+            _accumulate_session_usage({"usage": delta_evt.usage}, conv.id, store)
+        _accumulate_session_usage({"usage": turn.usage}, conv.id, store)
+
+    saved = store.get_conversation(conv.id)
+    assert saved is not None and saved.session_usage is not None
+    assert saved.session_usage["input_tokens"] == 3000
+    assert saved.session_usage["output_tokens"] == 700
+    assert saved.session_usage["total_tokens"] == 3700
+    assert saved.session_usage["cache_read_input_tokens"] == 9000
+    assert saved.session_usage["cache_creation_input_tokens"] == 600
+    assert saved.session_usage["total_cost_usd"] == pytest.approx(expected_cost, rel=1e-9)
+    assert store.get_daily_cost("alice", today) == pytest.approx(expected_cost, rel=1e-9)

@@ -963,10 +963,14 @@ class UsageTracker:
         self._by_id: dict[str, dict] = {}
         self._anonymous: list[dict] = []
         self._counted: set[str] = set()
+        self._emitted_partial: dict[str, int] = {}
+        self._emitted_floor: float = 0.0
 
     def begin_turn(self) -> None:
         """Forget what an earlier turn spent so far; a new turn starts from nothing."""
         self._by_id, self._anonymous = {}, []
+        self._emitted_partial = {}
+        self._emitted_floor = 0.0
 
     def note(self, payload: dict) -> None:
         kind = payload.get("type")
@@ -1012,6 +1016,37 @@ class UsageTracker:
     def _close_partial(self) -> None:
         self._counted.update(self._by_id)
         self._by_id, self._anonymous = {}, []
+        self._emitted_partial = {}
+        self._emitted_floor = 0.0
+
+    def take_live_update(self) -> dict | None:
+        """Incremental ACP ``usage_update`` for newly observed mid-turn tokens, or ``None``."""
+        partial = self._partial_totals()
+        delta: dict[str, int] = {}
+        for key, acp_key in _TOKEN_FIELDS:
+            cur = partial.get(key, 0)
+            prev = self._emitted_partial.get(key, 0)
+            diff = cur - prev
+            if diff > 0:
+                delta[acp_key] = diff
+                self._emitted_partial[key] = cur
+        if not delta:
+            return None
+        total_floor = round(
+            sum(partial.get(key, 0) * _FLOOR_RATES[key] for key, _ in _TOKEN_FIELDS), 6
+        )
+        cost_delta = round(max(0.0, total_floor - self._emitted_floor), 6)
+        self._emitted_floor = round(self._emitted_floor + cost_delta, 6)
+        upd: dict = {"sessionUpdate": "usage_update", **delta}
+        upd["totalTokens"] = delta.get("inputTokens", 0) + delta.get("outputTokens", 0)
+        upd["costUsd"] = cost_delta
+        if self.context_window:
+            upd["size"] = self.context_window
+        if self.context_tokens is not None:
+            upd["contextTokens"] = self.context_tokens
+        if self.model:
+            upd["model"] = self.model
+        return upd
 
     def take_partial(self) -> dict | None:
         """What a turn spent before it failed, once; ``None`` when no tokens were seen.
@@ -1647,6 +1682,8 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
         updates, done = to_updates(payload)
         for upd in updates:
             update(acp_id, upd)
+        if not done and (live_usage := s.usage.take_live_update()) is not None:
+            update(acp_id, live_usage)
         if done:
             s.mirrored, s.caught_up = int(event["sequence_num"]), True
             return "cancelled" if s.interrupted else "end_turn"
