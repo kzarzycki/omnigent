@@ -688,7 +688,7 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
 # ---------------------------------------------------------------------------
 
 
-def _prepared(reattached: bool) -> _mod.PreparedAntigravityTerminal:
+def _prepared(reattached: bool, *, resume: bool = False) -> _mod.PreparedAntigravityTerminal:
     """
     Build a PreparedAntigravityTerminal for the attach-teardown tests.
 
@@ -696,6 +696,7 @@ def _prepared(reattached: bool) -> _mod.PreparedAntigravityTerminal:
     tests stub the attach itself), isolating the ``finally`` close decision.
 
     :param reattached: Whether this invocation reused an existing terminal.
+    :param resume: Whether this invocation resumed an existing conversation.
     :returns: A prepared terminal with placeholder ids and tmux metadata.
     """
     return _mod.PreparedAntigravityTerminal(
@@ -705,6 +706,7 @@ def _prepared(reattached: bool) -> _mod.PreparedAntigravityTerminal:
         tmux_socket=Path("/tmp/agy-close-test.sock"),
         tmux_target="main",
         reattached=reattached,
+        resume=resume,
     )
 
 
@@ -811,24 +813,24 @@ async def test_attach_terminal_skips_close_when_reattached_and_detached(
 
 
 async def _run_attach_and_capture_reader(
-    monkeypatch: pytest.MonkeyPatch, *, reattached: bool
-) -> tuple[int, int]:
+    monkeypatch: pytest.MonkeyPatch, *, reattached: bool, resume: bool = False
+) -> tuple[list[dict[str, object]], int]:
     """
-    Drive ``_attach_terminal`` and count the CLI reader + cold-start spawns.
+    Drive ``_attach_terminal`` and capture CLI reader kwargs + cold-start count.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param reattached: ``prepared.reattached`` for this run.
-    :returns: ``(reader_starts, cold_start_starts)`` — each 0 or 1.
+    :param resume: ``prepared.resume`` for this run.
+    :returns: ``(reader_calls, cold_start_starts)``.
     """
-    reader_starts = 0
+    reader_calls: list[dict[str, object]] = []
     cold_start_starts = 0
 
-    def _counting_reader(**_kwargs: object) -> object:
-        # Count the CALL synchronously (deterministic) — not the task body, which
+    def _counting_reader(**kwargs: object) -> object:
+        # Record the CALL synchronously (deterministic) — not the task body, which
         # may be cancelled by the finally before it runs. Returns a coroutine so
         # ``asyncio.create_task(run_reader_with_bridge(...))`` still works.
-        nonlocal reader_starts
-        reader_starts += 1
+        reader_calls.append(dict(kwargs))
 
         async def _runner() -> None:
             await asyncio.Event().wait()
@@ -859,10 +861,10 @@ async def _run_attach_and_capture_reader(
     await _mod._attach_terminal(
         base_url="http://test",
         headers={},
-        prepared=_prepared(reattached),
+        prepared=_prepared(reattached, resume=resume),
         recover=None,
     )
-    return reader_starts, cold_start_starts
+    return reader_calls, cold_start_starts
 
 
 async def test_attach_terminal_skips_cli_reader_when_reattached(
@@ -875,26 +877,29 @@ async def test_attach_terminal_skips_cli_reader_when_reattached(
     (two readers POSTing the same agy conversation). So when ``reattached`` the CLI
     defers to the runner — and skips cold-start too (the runner cold-starts).
     """
-    reader_starts, cold_start_starts = await _run_attach_and_capture_reader(
+    reader_calls, cold_start_starts = await _run_attach_and_capture_reader(
         monkeypatch, reattached=True
     )
-    assert reader_starts == 0, "reattached must defer mirroring to the runner (no double-mirror)"
+    assert reader_calls == [], "reattached must defer mirroring to the runner (no double-mirror)"
     assert cold_start_starts == 0, "reattached must not cold-start (runner owns it)"
 
 
+@pytest.mark.parametrize("resume", [False, True])
 async def test_attach_terminal_runs_cli_reader_when_not_reattached(
     monkeypatch: pytest.MonkeyPatch,
+    resume: bool,
 ) -> None:
     """When the CLI launched its own terminal (fallback), it DOES run the reader.
 
     No runner-owned terminal exists in that case, so the CLI is the only mirror
-    source: it spawns the RPC reader AND a one-shot cold-start (which mints agy's
-    real cascade id so the reader binds it).
+    source: it spawns the RPC reader (forwarding ``prepared.resume``) AND a
+    one-shot cold-start (which mints agy's real cascade id so the reader binds it).
     """
-    reader_starts, cold_start_starts = await _run_attach_and_capture_reader(
-        monkeypatch, reattached=False
+    reader_calls, cold_start_starts = await _run_attach_and_capture_reader(
+        monkeypatch, reattached=False, resume=resume
     )
-    assert reader_starts == 1, "non-reattached (CLI-launched) path must run the RPC reader"
+    assert len(reader_calls) == 1, "non-reattached (CLI-launched) path must run the RPC reader"
+    assert reader_calls[0]["resume"] is resume
     assert cold_start_starts == 1, "non-reattached path must cold-start agy's conversation"
 
 
