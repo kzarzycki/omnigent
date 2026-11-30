@@ -1693,6 +1693,21 @@ def test_inject_user_message_via_tui_short_message_raises_when_not_submitted(
             False,
             id="user-draft-containing-esc-close",
         ),
+        pytest.param(
+            "esc Close\n> \n? for shortcuts",
+            False,
+            id="esc-close-above-idle-composer",
+        ),
+        pytest.param(
+            "esc Close\n> \nesc to cancel",
+            False,
+            id="esc-close-above-active-turn",
+        ),
+        pytest.param(
+            "─" * 40 + "\n> esc Close\n" + "─" * 40,
+            False,
+            id="user-draft-esc-close-without-footer",
+        ),
     ],
 )
 def test_is_dismissible_agy_overlay(pane: str, expected: bool) -> None:
@@ -1861,6 +1876,115 @@ def test_inject_user_message_via_tui_sends_single_escape_when_overlay_stays_open
     with pytest.raises(RuntimeError, match="did not render the pasted message"):
         inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=0.1)
     assert len(escapes) == 1, "must send Escape at most once for a stuck overlay"
+
+
+def test_inject_user_message_via_tui_waits_for_overlay_repaint_despite_stale_idle_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """
+    ``_dismiss_agy_overlay`` must wait for the overlay to finish repainting even
+    when a stale ``? for shortcuts`` string appears higher up in the transcript
+    (which would satisfy ``_wait_for_agy_prompt_ready``'s whole-pane check).
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "Paste after repaint completes"
+    sep = "─" * 40
+    overlay_with_stale_marker = (
+        "Assistant: Press ? for shortcuts to see help.\n"
+        "line 2\nline 3\nline 4\nline 5\n"
+        f"Context Usage\n{sep}\nTokens: 42%\n{sep}\nesc Close"
+    )
+    state = {"pane": overlay_with_stale_marker, "escape_captures_left": 0}
+    pasted_while_overlay_open: list[bool] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Keep the overlay visible for 2 captures after Escape, then repaint composer."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if state["escape_captures_left"] > 0:
+                state["escape_captures_left"] -= 1
+                if state["escape_captures_left"] == 0:
+                    state["pane"] = f"{sep}\n> \n{sep}\n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            state["escape_captures_left"] = 2
+        if "paste-buffer" in cmd:
+            overlay_still_open = "esc Close" in state["pane"]
+            pasted_while_overlay_open.append(overlay_still_open)
+            if not overlay_still_open:
+                state["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter" and content in state["pane"]:
+            state["pane"] = f"{sep}\n> \n{sep}\nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert pasted_while_overlay_open == [False]
+
+
+def test_inject_user_message_via_tui_dismisses_overlay_before_verification_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """
+    If an ``esc Close`` overlay opens before an account-verification retry,
+    ``inject_user_message_via_tui`` dismisses it with Escape before re-pasting.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "Retry after overlay"
+    sep = "─" * 40
+    overlay_pane = f"Context Usage\n{sep}\nTokens: 42%\n{sep}\nesc Close"
+    retry_sleep_sentinel = 0.013
+    monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", retry_sleep_sentinel)
+    state = {
+        "pane": f"{sep}\n> \n{sep}\n? for shortcuts",
+        "pastes": 0,
+        "escape_captures_left": 0,
+    }
+    escapes: list[list[str]] = []
+
+    def _fake_sleep(seconds: float) -> None:
+        # Simulate an overlay opening during the account-verification retry delay.
+        if seconds == retry_sleep_sentinel:
+            state["pane"] = overlay_pane
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Reject first submit with verifying notice, then open overlay before retry."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if state["escape_captures_left"] > 0:
+                state["escape_captures_left"] -= 1
+                if state["escape_captures_left"] == 0:
+                    state["pane"] = f"{sep}\n> \n{sep}\n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+            state["escape_captures_left"] = 2
+        if "paste-buffer" in cmd and "esc Close" not in state["pane"]:
+            state["pastes"] += 1
+            state["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter" and content in state["pane"]:
+            state["pane"] = (
+                _VERIFYING_PANE if state["pastes"] == 1 else f"{sep}\n> \n{sep}\nesc to cancel"
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr(_mod.time, "sleep", _fake_sleep)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert len(escapes) == 1
+    assert state["pastes"] == 2
 
 
 # ---------------------------------------------------------------------------
