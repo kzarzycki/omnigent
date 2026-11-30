@@ -9818,10 +9818,19 @@ async def test_sys_session_create_bundle_mode_forwards_mcp_registry_services(
         [123],
         ["../invalid"],
         ["UPPER"],
+        ["bad id!"],
         [""],
         [f"svc_{i}" for i in range(41)],
     ],
-    ids=["non-list", "non-str-item", "path-traversal", "uppercase", "empty", "too-many"],
+    ids=[
+        "non-list",
+        "non-str-item",
+        "path-traversal",
+        "uppercase",
+        "invalid-id",
+        "empty",
+        "too-many",
+    ],
 )
 async def test_sys_session_create_rejects_invalid_mcp_registry_services(
     bad_value: object,
@@ -9845,6 +9854,26 @@ async def test_sys_session_create_rejects_invalid_mcp_registry_services(
 
     info = json.loads(output)
     assert "error" in info
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "error_pattern"),
+    [
+        (["bad id!"], "Invalid MCP service id"),
+        ([f"svc_{i}" for i in range(41)], "at most 40"),
+        ("openrun", "must be a list"),
+    ],
+    ids=["invalid-id", "over-long-list", "non-list"],
+)
+def test_validate_mcp_registry_services_rejects_invalid_inputs(
+    raw_value: object,
+    error_pattern: str,
+) -> None:
+    """``_validate_mcp_registry_services`` rejects invalid IDs, over-long lists, and non-lists."""
+    from omnigent.runner.tool_dispatch import _validate_mcp_registry_services
+
+    with pytest.raises(ValueError, match=error_pattern):
+        _validate_mcp_registry_services(raw_value)
 
 
 @pytest.mark.asyncio
