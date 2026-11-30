@@ -12099,6 +12099,15 @@ def host_osudo() -> None:
     help="Path to a 0600 file containing a pre-minted osudo host token.",
 )
 @click.option("--ca-bundle", default=None, help="Optional CA bundle path for TLS verification.")
+@click.option(
+    "--python",
+    "python_executable",
+    default=None,
+    help=(
+        "Optional root-owned Python 3.10+ interpreter for omnigent-sudo-gate "
+        "(default: auto-detected root-owned system Python)."
+    ),
+)
 @click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
 @click.pass_context
 def host_osudo_install(
@@ -12110,6 +12119,7 @@ def host_osudo_install(
     allow_unattributed: bool,
     token_file: Path | None,
     ca_bundle: str | None,
+    python_executable: str | None,
     as_json: bool,
 ) -> None:
     """Install /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and sudo-gate.yaml."""
@@ -12162,6 +12172,8 @@ def host_osudo_install(
             handle.write(token_value + "\n")
         allow_flags = " ".join(f"--allow {shlex.quote(cmd)}" for cmd in allowed_commands)
         extra = " --allow-unattributed" if allow_unattributed else ""
+        if python_executable:
+            extra += f" --python {shlex.quote(python_executable)}"
         sudo_cmd = (
             f"sudo {cli_invocation()} host osudo install "
             f"--server {shlex.quote(base_url)} "
@@ -12209,6 +12221,7 @@ def host_osudo_install(
             pinned_public_key=pinned_jwk,
             allow_unattributed=allow_unattributed,
             ca_bundle=ca_bundle,
+            python_executable=python_executable,
         )
     except OsudoInstallError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -12222,6 +12235,7 @@ def host_osudo_install(
     click.echo(f"  sudoers:  {result['sudoers_path']}")
     click.echo(f"  gate:     {result['gate_path']}")
     click.echo(f"  wrapper:  {result['wrapper_path']}")
+    click.echo(f"  python:   {result['python_executable']}")
     click.echo(f"  config:   {result['config_path']}")
     click.echo(f"  key kid:  {result['pinned_kid']} (sha256:{result['pinned_fingerprint']})")
     click.echo("Personal sudo rules were not modified.")

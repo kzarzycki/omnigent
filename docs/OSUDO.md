@@ -25,31 +25,65 @@ service.
      command names against `SECURE_PATH` and invokes
      `sudo -n /usr/local/libexec/omnigent-sudo-gate -- <cmd...>`.
    - Running as `uid 0` under `sudo`, `/usr/local/libexec/omnigent-sudo-gate`
-     runs in Python isolated mode (`-I`) from root-owned
-     `/usr/local/lib/omnigent-sudo-gate/`:
-     1. Verifies root ownership and strict permissions on `/etc/omnigent/sudo-gate.yaml`
+     runs in Python isolated mode (`-I`) using a verified **root-owned** Python
+     interpreter (e.g. `/usr/bin/python3` or an isolated `0755 root:root` venv
+     at `/usr/local/lib/omnigent-sudo-gate/venv`) and root-owned runtime
+     modules in `/usr/local/lib/omnigent-sudo-gate/` — never a user-owned venv
+     or user-writable `site-packages`:
+     1. Before importing any third-party or Omnigent module, the launcher
+        verifies using only Python stdlib that `sys.executable`, the launcher
+        itself, `/usr/local/lib/omnigent-sudo-gate`, and every `sys.path`
+        directory (including every parent directory and symlink target) are
+        owned by `uid 0` and neither group- nor world-writable.
+     2. Verifies root ownership and strict permissions on `/etc/omnigent/sudo-gate.yaml`
         (`0600`) and validates `SUDO_UID` against `allowed_uids`.
-     2. Validates `--`, resolves `argv[0]` strictly against hardcoded `SECURE_PATH`
+     3. Validates `--`, resolves `argv[0]` strictly against hardcoded `SECURE_PATH`
         (Linux: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
         macOS: `/usr/sbin:/usr/bin:/sbin:/bin`, excluding `/opt/homebrew/*`),
         and hashes `argv[0]` for TOCTOU verification.
-     3. Attributes the calling Omnigent session from `SUDO_UID` + parent-PID
-        process tree + runner registries (including managed `tmux` terminals
-        and POSIX session-leader fallback), ignoring `OMNIGENT_SESSION_ID`.
-     4. Flags agent-writable or non-root executables, parent directories, and
+     4. Traces the calling process via `SUDO_UID` + parent-PID process tree +
+        runner registries (including managed `tmux` terminals and POSIX
+        session-leader fallback), ignoring `OMNIGENT_SESSION_ID`:
+        - **Same-UID deployments (default):** When the runner shares a Unix UID
+          with the agent, files under `~/.omnigent/daemons/` are writable by the
+          agent. `session_id` read from caller-writable files is treated strictly
+          as an **advisory** Inbox display hint (`session_attribution_verified: false`),
+          never trusted for authorization or session-scoped grants. Grants are
+          bound strictly to `(host_id, argv, cwd, ruid=0, rgid=0, caller_uid)`
+          with `host` scope so forging `session_id` cannot unlock another
+          session's grant.
+        - **Isolated-UID deployments:** Session attribution is marked verified
+          (`session_attribution_verified: true`) and eligible for `session`
+          scope only when the attribution registry files and every ancestor
+          directory are owned by a distinct trusted UID (e.g. `uid 0` or a
+          dedicated `omnigent-runner` UID != `caller_uid`) and not writable by
+          the calling agent.
+     5. Flags agent-writable or non-root executables, parent directories, and
         interpreter script arguments in `risk_warnings` (which renders a warning
         banner on the Inbox card and restricts grants to `Once`).
-     5. Submits `action_kind="sudo"` to the server approval broker using a
-        dedicated least-privilege per-host `osudo` token (`POST /v1/approvals/requests`
-        + proxy-safe `GET /v1/approvals/requests/{id}/wait`), then verifies the
+        - **Interpreter script arguments:** For interpreter invocations such as
+          `python3 /home/agent/script.py`, `omnigent-sudo-gate` hashes and
+          descriptor-binds `argv[0]` (`/usr/bin/python3`) and flags
+          `writable_script_arg`, forcing a single-use (`Once`) grant. Approving
+          a command with an agent-writable script argument approves whatever
+          that script file contains at execution time; review writable script
+          paths carefully before approving.
+     6. Submits `action_kind="sudo"` over verified TLS (using Python stdlib
+        `urllib`) to the server approval broker using a dedicated
+        least-privilege per-host `osudo` token (`POST /v1/approvals/requests` +
+        proxy-safe `GET /v1/approvals/requests/{id}/wait`), then verifies the
         returned Ed25519 JWT **offline** against the pinned public key for exact
-        `(host_id, argv, cwd, ruid=0, rgid=0)` plus anti-replay SQLite `jti`
-        tracking for `"once"` grants.
-     6. Re-checks `(dev, ino, sha256)` on `argv[0]`, constructs a clean root
-        environment from a strict allowlist (`TERM`, `LANG`, `LC_*`, safe `TZ`,
-        `NO_COLOR`, `COLORTERM`, clean `PATH` — zero `LD_PRELOAD`/`DYLD_*`),
-        writes a JSONL audit entry to `/var/log/omnigent-sudo-gate/audit.jsonl`,
-        and `execve`s the exact approved `argv`.
+        `(host_id, argv, cwd, ruid=0, rgid=0, caller_uid)` plus anti-replay
+        SQLite `jti` tracking for `"once"` grants.
+     7. Re-opens `argv[0]` `O_RDONLY`, re-verifies `(dev, ino, sha256)` on the
+        open file descriptor, constructs a clean root environment from a strict
+        allowlist (`TERM`, plain `LANG`/`LC_*` without `/` or `..`, standard
+        IANA `TZ` names such as `UTC` or `Europe/Warsaw` with no leading `/`,
+        `:`, or `..`, `NO_COLOR`, `COLORTERM`, clean `PATH` — zero
+        `LD_PRELOAD`/`DYLD_*`/`PYTHONPATH`), writes a JSONL audit entry to
+        `/var/log/omnigent-sudo-gate/audit.jsonl`, and executes the exact
+        approved `argv` via `fexecve` (`os.execve(fd, ...)`) on Linux (or
+        `execve` on macOS).
 
 ## Installation
 
@@ -68,7 +102,11 @@ service.
    Non-root invocation mints the `osudo` token to a `0600` temporary file and
    prints the exact `sudo` command to complete installation.
 3. Run the printed `sudo` command (validates `/etc/sudoers.d/omnigent` with
-   `visudo -cf` before installing) and remove the temporary token file.
+   `visudo -cf`, verifies root ownership of the system Python interpreter, and
+   provisions `/usr/local/lib/omnigent-sudo-gate/venv` as `0755 root:root` if
+   minimal gate dependencies are not already present in root-owned system
+   packages) and remove the temporary token file. Pass `--python /path/to/python3`
+   to select a specific root-owned Python 3.10+ interpreter.
 
 ## Inspecting and removing
 

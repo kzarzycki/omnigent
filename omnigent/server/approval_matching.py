@@ -50,6 +50,7 @@ def validate_grant_parameters(
     scope_type: ScopeType,
     scope_value: str | None,
     has_writable_path_warning: bool = False,
+    session_attribution_verified: bool = True,
 ) -> None:
     """Validate grant parameters before issuing a challenge or creating a grant.
 
@@ -57,8 +58,9 @@ def validate_grant_parameters(
     - exact or trailing-``*`` target pattern (for non-sudo actions)
     - ``target_pattern`` covers ``target`` when tied to a specific request
     - ``sudo`` grants require an exact command (no ``*`` wildcard overrides),
-      disallow ``everywhere`` scope, and disallow lasting durations when the
-      target executable or script is agent-writable
+      disallow ``everywhere`` scope, require verified session attribution for
+      ``session`` scope, and disallow lasting durations when the target
+      executable or script is agent-writable
     - ``session`` and ``host`` scopes carry a non-empty ``scope_value``
     """
     if duration not in VALID_DURATIONS:
@@ -75,6 +77,11 @@ def validate_grant_parameters(
             raise ValueError("A sudo grant requires an exact command without '*'")
         if scope_type == "everywhere":
             raise ValueError("Scope 'everywhere' is not permitted for sudo grants")
+        if scope_type == "session" and not session_attribution_verified:
+            raise ValueError(
+                "Session scope requires verified session attribution "
+                "(runner must not share a UID with the calling agent)"
+            )
         if has_writable_path_warning and duration != "once":
             raise ValueError(
                 "Lasting sudo grants are disallowed when the target path is writable by the caller"
@@ -115,6 +122,11 @@ def _sudo_constraints_match(
             return False
         if grant_constraints[key] != request_constraints[key]:
             return False
+    # Bind caller_uid strictly whenever present so grants never cross Unix user boundaries.
+    if ("cuid" in grant_constraints or "cuid" in request_constraints) and (
+        grant_constraints.get("cuid") != request_constraints.get("cuid")
+    ):
+        return False
     return True
 
 

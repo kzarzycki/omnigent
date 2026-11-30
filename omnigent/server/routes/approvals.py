@@ -58,6 +58,7 @@ class ApprovalSubmitRequest(BaseModel):
     argv: list[str] = Field(min_length=1, max_length=256)
     cwd: str = Field(min_length=1, max_length=2048)
     session_id: str | None = Field(default=None, max_length=128)
+    session_attribution_verified: bool = False
     host_id: str | None = Field(default=None, max_length=128)
     harness: str | None = Field(default=None, max_length=64)
     reason: str = Field(default="Sudo command execution", max_length=512)
@@ -292,6 +293,8 @@ def create_approvals_router(
             "ruid": body.run_as_uid,
             "rgid": body.run_as_gid,
         }
+        if body.caller_uid is not None:
+            exec_constraints["cuid"] = body.caller_uid
         if body.request_nonce is not None:
             exec_constraints["nonce"] = body.request_nonce
         if body.argv0_sha256 is not None:
@@ -309,12 +312,16 @@ def create_approvals_router(
             warnings_dicts.append(entry)
 
         preview = json.dumps({"argv": body.argv, "cwd": body.cwd}, separators=(",", ":"))
+        attribution_verified = bool(
+            body.session_attribution_verified and not body.unattributed and session_id is not None
+        )
         try:
             pending, immediate = await broker.submit_request(
                 user_id=owner,
                 action_kind=body.action_kind,
                 target=target,
                 session_id=session_id,
+                session_attribution_verified=attribution_verified,
                 host_id=resolved_host_id,
                 harness=body.harness,
                 reason=body.reason,

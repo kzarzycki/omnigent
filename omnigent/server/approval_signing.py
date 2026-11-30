@@ -267,7 +267,7 @@ class GrantSigner:
         if expires_at is not None:
             payload["exp"] = expires_at
         if exec_constraints is not None:
-            for key in ("hid", "argv", "cwd", "ruid", "rgid"):
+            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid"):
                 if key in exec_constraints:
                     payload[key] = exec_constraints[key]
             if duration_kind == "once" and exec_constraints.get("nonce"):
@@ -301,7 +301,7 @@ class GrantSigner:
         ):
             return False
         if grant.exec_constraints is not None:
-            for key in ("hid", "argv", "cwd", "ruid", "rgid"):
+            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid"):
                 if (
                     key in grant.exec_constraints
                     and claims.get(key) != grant.exec_constraints[key]

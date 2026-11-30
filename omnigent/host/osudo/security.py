@@ -14,11 +14,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-import jwt
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from typing import TYPE_CHECKING, Any
 
 from omnigent.host.osudo.constants import (
     ALLOWLISTED_ENV_EXACT,
@@ -31,15 +27,28 @@ from omnigent.host.osudo.constants import (
     MAX_CLOCK_SKEW_SECONDS,
 )
 
-_SAFE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\-:@/+ ,=]{1,128}$")
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+# Disallow '/' so allowlisted values (TERM, COLORTERM, NO_COLOR) cannot supply filesystem paths.
+_SAFE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\-:+ ,=]{1,128}$")
+# Plain locale names (e.g. C, POSIX, en_US.UTF-8, sr_RS.UTF-8@latin); never paths.
+_SAFE_LOCALE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\-@]{1,64}$")
+# Standard IANA timezone identifiers (e.g. UTC, Europe/Warsaw, America/Argentina/Buenos_Aires).
+_SAFE_TZ_VALUE_RE = re.compile(r"^[A-Z][A-Za-z0-9_+\-]{0,31}(?:/[A-Za-z0-9_+\-]{1,32}){0,2}$")
 _PYTHON_VERSIONED_RE = re.compile(r"^python3(\.\d+)?$")
 _REQUIRED_GRANT_CLAIMS = ["jti", "sub", "act", "tgt", "scp", "dur", "iat"]
+_MAX_SYMLINK_DEPTH = 40
 
 
 def _load_ed25519_public_key(
     public_key: Ed25519PublicKey | dict[str, Any] | str,
 ) -> Ed25519PublicKey:
-    if isinstance(public_key, Ed25519PublicKey):
+    import jwt
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as Ed25519PubKey
+
+    if isinstance(public_key, Ed25519PubKey):
         return public_key
     if isinstance(public_key, dict):
         if public_key.get("kty") != "OKP" or public_key.get("crv") != "Ed25519":
@@ -49,9 +58,9 @@ def _load_ed25519_public_key(
             raise jwt.InvalidKeyError("JWK is missing 'x' coordinate")
         padding = "=" * (-len(x) % 4)
         raw = base64.urlsafe_b64decode(x + padding)
-        return Ed25519PublicKey.from_public_bytes(raw)
+        return Ed25519PubKey.from_public_bytes(raw)
     loaded = serialization.load_pem_public_key(public_key.encode("utf-8"))
-    if not isinstance(loaded, Ed25519PublicKey):
+    if not isinstance(loaded, Ed25519PubKey):
         raise jwt.InvalidKeyError("Expected an Ed25519 public key")
     return loaded
 
@@ -62,6 +71,8 @@ def _decode_eddsa_grant(
     *,
     now: int,
 ) -> dict[str, Any]:
+    import jwt
+
     key = _load_ed25519_public_key(public_key)
     claims = jwt.decode(
         token,
@@ -212,18 +223,64 @@ def snapshot_executable(path: str) -> ExecutableSnapshot:
         os.close(fd)
 
 
+def open_verified_executable(snapshot: ExecutableSnapshot) -> tuple[int, bool]:
+    """Open *snapshot.path* ``O_RDONLY`` and verify ``(dev, ino, sha256)`` on the open descriptor.
+
+    Returns ``(fd, is_shebang)`` positioned at byte 0 so callers on Linux can execute the
+    verified descriptor directly with ``os.execve(fd, ...)`` (``fexecve``) without a path race.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(snapshot.path, flags)
+    except OSError as exc:
+        raise SudoGateSecurityError(
+            f"Cannot open executable {snapshot.path!r} for verification: {exc}",
+            exit_code=EXIT_REFUSED,
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SudoGateSecurityError(
+                f"Target {snapshot.path!r} is not a regular file",
+                exit_code=EXIT_REFUSED,
+            )
+        if not bool(st.st_mode & 0o111):
+            raise SudoGateSecurityError(
+                f"Target {snapshot.path!r} is not executable",
+                exit_code=EXIT_REFUSED,
+            )
+        digest = hashlib.sha256()
+        first_chunk = True
+        is_shebang = False
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            if first_chunk:
+                is_shebang = chunk.startswith(b"#!")
+                first_chunk = False
+            digest.update(chunk)
+        if (
+            st.st_dev != snapshot.dev
+            or st.st_ino != snapshot.ino
+            or digest.hexdigest() != snapshot.sha256
+        ):
+            raise SudoGateSecurityError(
+                f"Executable {snapshot.path!r} changed between request and approval "
+                "(TOCTOU blocked)",
+                exit_code=EXIT_REFUSED,
+            )
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd, is_shebang
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def verify_executable_unchanged(snapshot: ExecutableSnapshot) -> None:
     """Confirm that *snapshot.path* still has the exact ``(dev, ino, sha256)`` captured earlier."""
-    current = snapshot_executable(snapshot.path)
-    if (
-        current.dev != snapshot.dev
-        or current.ino != snapshot.ino
-        or current.sha256 != snapshot.sha256
-    ):
-        raise SudoGateSecurityError(
-            f"Executable {snapshot.path!r} changed between request and approval (TOCTOU blocked)",
-            exit_code=EXIT_REFUSED,
-        )
+    fd, _is_shebang = open_verified_executable(snapshot)
+    os.close(fd)
 
 
 def _is_writable_by_caller(st: os.stat_result, caller_uid: int, caller_gids: set[int]) -> bool:
@@ -338,6 +395,20 @@ def detect_risk_warnings(
     return warnings
 
 
+def _is_safe_env_value(key: str, value: str) -> bool:
+    if not value or "\x00" in value or "\n" in value or "\r" in value:
+        return False
+    if key == "TZ":
+        return bool(_SAFE_TZ_VALUE_RE.match(value))
+    if key == "LANG" or key.startswith("LC_"):
+        return (
+            not value.startswith(".")
+            and ".." not in value
+            and bool(_SAFE_LOCALE_VALUE_RE.match(value))
+        )
+    return ".." not in value and bool(_SAFE_ENV_VALUE_RE.match(value))
+
+
 def sanitize_environment(
     source_env: Mapping[str, str],
     *,
@@ -366,11 +437,7 @@ def sanitize_environment(
     for key, value in source_env.items():
         if key not in ALLOWLISTED_ENV_EXACT and not key.startswith(ALLOWLISTED_ENV_PREFIXES):
             continue
-        if not value or "\x00" in value or "\n" in value or "\r" in value:
-            continue
-        if key == "TZ" and (value.startswith(":") or ".." in value):
-            continue
-        if not _SAFE_ENV_VALUE_RE.match(value):
+        if not _is_safe_env_value(key, value):
             continue
         clean[key] = value
     return clean
@@ -406,6 +473,131 @@ def verify_root_owned_path(
             f"Privileged path {path} has unsafe permissions {oct(stat.S_IMODE(lst.st_mode))}",
             exit_code=EXIT_REFUSED,
         )
+
+
+def _check_single_entry_root_trust(
+    entry_path: Path,
+    lst: os.stat_result,
+    *,
+    check_owner: bool,
+) -> None:
+    if check_owner and lst.st_uid != 0:
+        raise SudoGateSecurityError(
+            f"Privileged path {entry_path} must be owned by root (uid 0), found uid {lst.st_uid}",
+            exit_code=EXIT_REFUSED,
+        )
+    # Symlinks always report mode 0777 on Linux; safety is enforced via link owner and parent dir.
+    if not stat.S_ISLNK(lst.st_mode) and (lst.st_mode & 0o022):
+        raise SudoGateSecurityError(
+            f"Privileged path {entry_path} is group- or world-writable "
+            f"({oct(stat.S_IMODE(lst.st_mode))})",
+            exit_code=EXIT_REFUSED,
+        )
+
+
+def _verify_chain_recursive(
+    target: Path,
+    *,
+    check_owner: bool,
+    allow_missing_leaf: bool,
+    depth: int,
+    verified_paths: set[str],
+) -> Path:
+    if depth > _MAX_SYMLINK_DEPTH:
+        raise SudoGateSecurityError(
+            f"Too many symlink hops while verifying {target}",
+            exit_code=EXIT_REFUSED,
+        )
+    raw = os.path.normpath(str(target))
+    if not os.path.isabs(raw):
+        raise SudoGateSecurityError(
+            f"Privileged path must be absolute, got {target}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    parts = Path(raw).parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts):
+        current = Path(part) if index == 0 else current / part
+        key = str(current)
+        if key in verified_paths:
+            continue
+        try:
+            lst = os.lstat(current)
+        except OSError as exc:
+            if allow_missing_leaf and index == len(parts) - 1:
+                return current
+            raise SudoGateSecurityError(
+                f"Required path {current} is missing or unreadable: {exc}",
+                exit_code=EXIT_REFUSED,
+            ) from exc
+        _check_single_entry_root_trust(current, lst, check_owner=check_owner)
+        if stat.S_ISLNK(lst.st_mode):
+            link_target = os.readlink(current)
+            resolved_next = (
+                Path(link_target) if os.path.isabs(link_target) else current.parent / link_target
+            )
+            current = _verify_chain_recursive(
+                resolved_next,
+                check_owner=check_owner,
+                allow_missing_leaf=allow_missing_leaf and index == len(parts) - 1,
+                depth=depth + 1,
+                verified_paths=verified_paths,
+            )
+            verified_paths.add(key)
+        else:
+            verified_paths.add(key)
+    return current
+
+
+def verify_root_owned_tree(
+    path: Path,
+    *,
+    check_owner: bool = True,
+    check_descendants: bool = False,
+    allow_missing_leaf: bool = False,
+) -> None:
+    """Verify *path*, every ancestor directory, and any symlink target are root-owned and safe.
+
+    Every non-symlink entry in the ancestor chain (and every resolved symlink target)
+    must be owned by ``uid == 0`` (when *check_owner* is True) and must not have group
+    or world write bits (``mode & 0o022 == 0``). When *check_descendants* is True and
+    the resolved path is a directory, the same invariant is enforced across its tree.
+    """
+    verified_paths: set[str] = set()
+    resolved = _verify_chain_recursive(
+        path,
+        check_owner=check_owner,
+        allow_missing_leaf=allow_missing_leaf,
+        depth=0,
+        verified_paths=verified_paths,
+    )
+    if not check_descendants or not resolved.is_dir():
+        return
+    for root, dirs, files in os.walk(resolved, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            child = root_path / name
+            try:
+                lst = os.lstat(child)
+            except OSError as exc:
+                raise SudoGateSecurityError(
+                    f"Cannot stat {child} during tree verification: {exc}",
+                    exit_code=EXIT_REFUSED,
+                ) from exc
+            _check_single_entry_root_trust(child, lst, check_owner=check_owner)
+            if stat.S_ISLNK(lst.st_mode):
+                link_target = os.readlink(child)
+                resolved_target = (
+                    Path(link_target) if os.path.isabs(link_target) else child.parent / link_target
+                )
+                _verify_chain_recursive(
+                    resolved_target,
+                    check_owner=check_owner,
+                    allow_missing_leaf=False,
+                    depth=1,
+                    verified_paths=verified_paths,
+                )
 
 
 def record_consumed_jti(
@@ -455,7 +647,9 @@ def verify_sudo_grant_offline(
     expected_cwd: str,
     expected_ruid: int = 0,
     expected_rgid: int = 0,
+    expected_caller_uid: int | None = None,
     expected_session_id: str | None = None,
+    session_attribution_verified: bool = False,
     expected_nonce: str | None = None,
     expected_argv0_sha256: str | None = None,
     has_writable_warning: bool = False,
@@ -463,6 +657,8 @@ def verify_sudo_grant_offline(
     now: int | None = None,
 ) -> dict[str, Any]:
     """Verify an Ed25519 ``sudo`` grant offline against the pinned server public key."""
+    import jwt
+
     check_now = now if now is not None else int(time.time())
     try:
         header = jwt.get_unverified_header(signed_token)
@@ -500,9 +696,20 @@ def verify_sudo_grant_offline(
     if claims.get("ruid") != expected_ruid or claims.get("rgid") != expected_rgid:
         raise SudoGateSecurityError("Grant target uid/gid does not match")
 
+    claim_cuid = claims.get("cuid")
+    if expected_caller_uid is not None:
+        if claim_cuid != expected_caller_uid:
+            raise SudoGateSecurityError("Grant caller_uid does not match the invoking user")
+    elif claim_cuid is not None:
+        raise SudoGateSecurityError("Grant is bound to a caller_uid that was not verified")
+
     scope_type = claims.get("scp")
     scope_value = claims.get("scv")
     if scope_type == "session":
+        if not session_attribution_verified:
+            raise SudoGateSecurityError(
+                "Refusing session-scoped grant without verified session attribution"
+            )
         if not expected_session_id or scope_value != expected_session_id:
             raise SudoGateSecurityError("Session-scoped grant does not match attributed session")
     elif scope_type == "host":

@@ -6,6 +6,8 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,12 @@ from typing import Any
 import pytest
 import yaml
 
-from omnigent.host.osudo.attribution import ProcessInfo, attribute_caller
+from omnigent.host.osudo.attribution import (
+    CallerAttribution,
+    ProcessInfo,
+    attribute_caller,
+    is_attribution_file_trusted,
+)
 from omnigent.host.osudo.constants import (
     DARWIN_SECURE_PATH,
     EXIT_NOT_FOUND,
@@ -24,18 +31,23 @@ from omnigent.host.osudo.gate import run_gate
 from omnigent.host.osudo.installer import (
     OsudoInstallError,
     OsudoPaths,
+    _render_launcher_script,
+    _stage_runtime_package,
     install_osudo,
     status_osudo,
     uninstall_osudo,
+    verify_python_trust,
 )
 from omnigent.host.osudo.security import (
     SudoGateSecurityError,
     detect_risk_warnings,
+    open_verified_executable,
     parse_gate_argv,
     resolve_command_argv,
     sanitize_environment,
     snapshot_executable,
     verify_executable_unchanged,
+    verify_root_owned_tree,
     verify_sudo_grant_offline,
 )
 from omnigent.host.osudo.sudoers import (
@@ -106,7 +118,7 @@ class _StubBrokerClient:
         if self.submit_handler is not None:
             return self.submit_handler(payload)
         now = int(time.time())
-        constraints = {
+        constraints: dict[str, Any] = {
             "hid": self.host_id,
             "argv": payload["argv"],
             "cwd": payload["cwd"],
@@ -115,7 +127,12 @@ class _StubBrokerClient:
             "nonce": payload["request_nonce"],
             "argv0_sha256": payload["argv0_sha256"],
         }
-        scope_type = "session" if payload.get("session_id") else "host"
+        if payload.get("caller_uid") is not None:
+            constraints["cuid"] = payload["caller_uid"]
+        verified_session = bool(
+            payload.get("session_id") and payload.get("session_attribution_verified")
+        )
+        scope_type = "session" if verified_session else "host"
         scope_value = payload["session_id"] if scope_type == "session" else self.host_id
         token = self.signer.sign_grant_claims(
             grant_id="grant_test_1",
@@ -215,6 +232,7 @@ def test_offline_grant_verification_rejects_mismatches_and_replay(tmp_path: Path
         hid: str = host_id,
         cmd: list[str] = argv,
         work_dir: str = cwd,
+        cuid: int = 1000,
         dur: str = "once",
         scope: str = "session",
         scv: str | None = "conv_1",
@@ -228,6 +246,7 @@ def test_offline_grant_verification_rejects_mismatches_and_replay(tmp_path: Path
             "cwd": work_dir,
             "ruid": 0,
             "rgid": 0,
+            "cuid": cuid,
             "argv0_sha256": sha,
         }
         if tok_nonce is not None:
@@ -254,7 +273,9 @@ def test_offline_grant_verification_rejects_mismatches_and_replay(tmp_path: Path
         expected_host_id=host_id,
         expected_argv=argv,
         expected_cwd=cwd,
+        expected_caller_uid=1000,
         expected_session_id="conv_1",
+        session_attribution_verified=True,
         expected_nonce=nonce,
         expected_argv0_sha256=sha,
         consumed_db_path=consumed_db,
@@ -270,19 +291,41 @@ def test_offline_grant_verification_rejects_mismatches_and_replay(tmp_path: Path
             expected_host_id=host_id,
             expected_argv=argv,
             expected_cwd=cwd,
+            expected_caller_uid=1000,
             expected_session_id="conv_1",
+            session_attribution_verified=True,
             expected_nonce=nonce,
             expected_argv0_sha256=sha,
             consumed_db_path=consumed_db,
             now=now + 2,
         )
 
-    # Wrong host, wrong argv, wrong cwd, expired, tampered key, wrong nonce, everywhere scope,
-    # and lasting grant on writable path all fail closed.
+    # Session-scoped grant MUST be refused when session attribution is advisory/unverified.
+    unverified_session_token = _mint(jti="g_unverified_sess")
+    with pytest.raises(SudoGateSecurityError, match="verified session attribution"):
+        verify_sudo_grant_offline(
+            unverified_session_token,
+            public_key=signer.public_jwk(),
+            pinned_kid=signer.kid,
+            expected_host_id=host_id,
+            expected_argv=argv,
+            expected_cwd=cwd,
+            expected_caller_uid=1000,
+            expected_session_id="conv_1",
+            session_attribution_verified=False,
+            expected_nonce=nonce,
+            expected_argv0_sha256=sha,
+            consumed_db_path=consumed_db,
+            now=now + 1,
+        )
+
+    # Wrong host, wrong argv, wrong cwd, wrong caller_uid, expired, tampered key, wrong nonce,
+    # everywhere scope, and lasting grant on writable path all fail closed.
     bad_cases = [
         ("wrong host", _mint(hid="3" * 32, jti="g_host"), False),
         ("wrong argv", _mint(cmd=["/usr/bin/systemctl", "restart", "nginx"], jti="g_argv"), False),
         ("wrong cwd", _mint(work_dir="/tmp", jti="g_cwd"), False),
+        ("wrong cuid", _mint(cuid=1001, jti="g_cuid"), False),
         ("expired", _mint(exp=now - 5, jti="g_exp"), False),
         ("wrong key", _mint(use_signer=other_signer, jti="g_key"), False),
         ("wrong nonce", _mint(tok_nonce="0" * 32, jti="g_nonce"), False),
@@ -298,7 +341,9 @@ def test_offline_grant_verification_rejects_mismatches_and_replay(tmp_path: Path
                 expected_host_id=host_id,
                 expected_argv=argv,
                 expected_cwd=cwd,
+                expected_caller_uid=1000,
                 expected_session_id="conv_1",
+                session_attribution_verified=True,
                 expected_nonce=nonce,
                 expected_argv0_sha256=sha,
                 has_writable_warning=has_writable,
@@ -345,29 +390,36 @@ def test_toctou_blocks_executable_modified_after_snapshot(tmp_path: Path) -> Non
 
 
 def test_detect_risk_warnings_flags_writable_binary_and_interpreter_script(tmp_path: Path) -> None:
-    my_uid = os.getuid()
-    my_gid = os.getgid()
-    script = _make_executable(tmp_path / "deploy.sh")
+    caller_uid = os.getuid() if os.getuid() > 0 else 1000
+    caller_gid = os.getgid() if os.getuid() > 0 else 1000
+    work_dir = tmp_path / "agent_work"
+    work_dir.mkdir(mode=0o755)
+    script = _make_executable(work_dir / "deploy.sh")
+    py_script = work_dir / "helper.py"
+    py_script.write_text("print('hi')\n", encoding="utf-8")
+    if os.getuid() == 0:
+        os.chown(work_dir, caller_uid, caller_gid)
+        os.chown(script, caller_uid, caller_gid)
+        os.chown(py_script, caller_uid, caller_gid)
 
     # Non-root / caller-owned executable triggers warnings.
     warnings = detect_risk_warnings(
         [str(script)],
-        cwd=str(tmp_path),
-        caller_uid=my_uid if my_uid > 0 else 1000,
-        caller_gid=my_gid if my_gid > 0 else 1000,
+        cwd=str(work_dir),
+        caller_uid=caller_uid,
+        caller_gid=caller_gid,
     )
     codes = {w["code"] for w in warnings}
-    assert "writable_executable" in codes or "non_root_executable" in codes
+    assert "non_root_executable" in codes
+    assert "writable_executable" in codes
     assert "writable_parent_dir" in codes
 
     # Interpreter executing a caller-writable script triggers writable_script_arg.
-    py_script = tmp_path / "helper.py"
-    py_script.write_text("print('hi')\n", encoding="utf-8")
     interp_warnings = detect_risk_warnings(
         ["/usr/bin/python3", "helper.py"],
-        cwd=str(tmp_path),
-        caller_uid=my_uid if my_uid > 0 else 1000,
-        caller_gid=my_gid if my_gid > 0 else 1000,
+        cwd=str(work_dir),
+        caller_uid=caller_uid,
+        caller_gid=caller_gid,
     )
     assert any(w["code"] == "writable_script_arg" for w in interp_warnings)
 
@@ -385,6 +437,7 @@ def test_env_sanitization_strips_preload_and_uses_platform_secure_path() -> None
         "TERM": "xterm-256color",
         "LANG": "en_US.UTF-8",
         "LC_ALL": "C.UTF-8",
+        "LC_TIME": "de_DE.UTF-8@euro",
         "TZ": "America/Los_Angeles",
         "NO_COLOR": "1",
         "COLORTERM": "truecolor",
@@ -402,6 +455,7 @@ def test_env_sanitization_strips_preload_and_uses_platform_secure_path() -> None
     assert linux_env["TERM"] == "xterm-256color"
     assert linux_env["LANG"] == "en_US.UTF-8"
     assert linux_env["LC_ALL"] == "C.UTF-8"
+    assert linux_env["LC_TIME"] == "de_DE.UTF-8@euro"
     assert linux_env["TZ"] == "America/Los_Angeles"
     assert linux_env["NO_COLOR"] == "1"
     assert linux_env["COLORTERM"] == "truecolor"
@@ -418,11 +472,35 @@ def test_env_sanitization_strips_preload_and_uses_platform_secure_path() -> None
     ):
         assert stripped not in linux_env
 
-    # Leading ':' in TZ is rejected.
-    tz_attack = sanitize_environment(
-        {"TZ": ":/etc/shadow"}, system="Linux", caller_uid=1000, caller_gid=1000
-    )
-    assert "TZ" not in tz_attack
+    # Valid standard IANA timezones pass.
+    for good_tz in ("UTC", "Europe/Warsaw", "America/Argentina/Buenos_Aires", "Etc/GMT+5"):
+        res = sanitize_environment(
+            {"TZ": good_tz}, system="Linux", caller_uid=1000, caller_gid=1000
+        )
+        assert res["TZ"] == good_tz
+
+    # Filesystem paths, traversal, and ':' in TZ, LANG, LC_*, and TERM are strictly rejected.
+    rejected_pairs = [
+        ("TZ", ":/etc/shadow"),
+        ("TZ", ":/home/agent/tz"),
+        ("TZ", "/home/agent/tz"),
+        ("TZ", "Europe/../../home/agent/tz"),
+        ("TZ", "../tz"),
+        ("TZ", "home/agent/tz"),
+        ("TZ", "America/Los_Angeles/"),
+        ("LANG", "/home/agent/locale"),
+        ("LANG", "../evil"),
+        ("LC_ALL", "/home/agent/locale"),
+        ("LC_CTYPE", "foo/bar"),
+        ("LC_MESSAGES", ".."),
+        ("TERM", "../evil"),
+        ("TERM", "xterm/evil"),
+    ]
+    for env_key, bad_val in rejected_pairs:
+        res = sanitize_environment(
+            {env_key: bad_val}, system="Linux", caller_uid=1000, caller_gid=1000
+        )
+        assert env_key not in res, f"Expected {env_key}={bad_val!r} to be stripped"
 
     # macOS SECURE_PATH excludes /opt/homebrew and uses /var/root.
     darwin_env = sanitize_environment(dirty, system="Darwin", caller_uid=501, caller_gid=20)
@@ -625,3 +703,270 @@ def test_sudoers_generation_validation_and_install_uninstall_status(tmp_path: Pa
     assert not paths.wrapper_path.exists()
     assert not paths.config_path.exists()
     assert not paths.runtime_dir.exists()
+
+
+def test_verify_root_owned_tree_and_install_refuse_user_writable_interpreter_or_site_packages(
+    tmp_path: Path,
+) -> None:
+    # A real root-owned system interpreter passes strict root-ownership verification.
+    system_py = Path("/usr/bin/python3")
+    if system_py.exists():
+        verify_root_owned_tree(system_py, check_owner=True)
+
+    # A directory with group/world write bits is refused even without owner checks.
+    writable_dir = tmp_path / "writable-site-packages"
+    writable_dir.mkdir(mode=0o755)
+    os.chmod(writable_dir, 0o777)
+    with pytest.raises(SudoGateSecurityError, match="writable"):
+        verify_root_owned_tree(writable_dir, check_owner=False)
+
+    # A user-owned or world-writable fake interpreter under tmp_path is refused.
+    fake_py = _make_executable(tmp_path / "fake-python3", "#!/bin/sh\nexit 0\n")
+    os.chmod(fake_py, 0o777)
+    with pytest.raises(SudoGateSecurityError):
+        verify_root_owned_tree(fake_py, check_owner=True)
+
+    # User-owned symlink pointing to /usr/bin/python3 is refused when check_owner=True.
+    if os.getuid() != 0 and system_py.exists():
+        user_link = tmp_path / "py-link"
+        user_link.symlink_to(system_py)
+        with pytest.raises(SudoGateSecurityError):
+            verify_root_owned_tree(user_link, check_owner=True)
+
+    # install_osudo with verify_root_trust=True refuses a user-owned/writable interpreter.
+    signer = GrantSigner()
+    paths = OsudoPaths(
+        sudoers_path=tmp_path / "etc" / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "etc" / "omnigent" / "sudo-gate.yaml",
+        gate_path=tmp_path / "usr" / "local" / "libexec" / "omnigent-sudo-gate",
+        runtime_dir=tmp_path / "usr" / "local" / "lib" / "omnigent-sudo-gate",
+        wrapper_path=tmp_path / "usr" / "local" / "bin" / "osudo",
+        audit_log_path=tmp_path / "var" / "log" / "omnigent-sudo-gate" / "audit.jsonl",
+        consumed_db_path=tmp_path / "var" / "lib" / "omnigent-sudo-gate" / "consumed.db",
+    )
+    with pytest.raises(OsudoInstallError, match="Refusing non-root-owned or writable Python"):
+        install_osudo(
+            username="alice",
+            allowed_uid=1000,
+            allowed_commands=["/usr/bin/systemctl *"],
+            server_url="https://omnigent.example.com",
+            host_id="a" * 32,
+            token="osudo-tok",
+            pinned_public_key=signer.public_jwk(),
+            paths=paths,
+            python_executable=str(fake_py),
+            require_root=False,
+            validate_sudoers=False,
+            verify_root_trust=True,
+        )
+
+    # verify_python_trust refuses user-writable extra_sys_paths even with a trusted system Python.
+    if system_py.exists():
+        with pytest.raises(OsudoInstallError, match=r"Untrusted extra sys\.path"):
+            verify_python_trust(
+                str(system_py),
+                extra_sys_paths=[str(writable_dir)],
+                check_owner=True,
+            )
+
+
+def test_launcher_runtime_guard_blocks_user_writable_site_packages_before_import(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "rt"
+    _stage_runtime_package(runtime, chown_root=False)
+    planted_sp = tmp_path / "user-site-packages"
+    (planted_sp / "yaml").mkdir(parents=True)
+    (planted_sp / "yaml" / "__init__.py").write_text(
+        "print('ATTACKER CODE RUNNING')\nraise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    os.chmod(planted_sp, 0o777)
+
+    # Even if a launcher script were given a user-writable site-packages or interpreter,
+    # the embedded stdlib runtime guard refuses execution before importing any module.
+    launcher = tmp_path / "omnigent-sudo-gate"
+    launcher.write_bytes(
+        _render_launcher_script(
+            python_executable=sys.executable,
+            runtime_dir=runtime,
+            module_name="omnigent.host.osudo.gate",
+            extra_sys_paths=[str(planted_sp)],
+            enforce_root_ownership=True,
+        )
+    )
+    os.chmod(launcher, 0o755)
+    proc = subprocess.run([str(launcher), "--", "/bin/true"], capture_output=True, text=True)
+    assert proc.returncode == EXIT_REFUSED
+    assert "ATTACKER CODE RUNNING" not in proc.stdout
+    assert "ATTACKER CODE RUNNING" not in proc.stderr
+    assert "omnigent-sudo-gate:" in proc.stderr
+
+
+def test_same_uid_attribution_is_advisory_and_cannot_unlock_session_grant(tmp_path: Path) -> None:
+    # A root-owned non-writable file under root-owned dirs is trusted for non-root UIDs.
+    assert is_attribution_file_trusted(Path("/etc/passwd"), caller_uid=1000) is True
+    # A file inside tmp_path (agent-owned or under world-writable /tmp) is never trusted.
+    daemons = tmp_path / "daemons"
+    daemons.mkdir()
+    forged_file = daemons / "forged.runners"
+    forged_file.write_text(
+        json.dumps(
+            {
+                "daemon": {"pid": 100, "boot_id": "boot-1"},
+                "runners": {
+                    "r-forged": {
+                        "session_id": "VICTIM-SESSION-B",
+                        "pid": 200,
+                        "started_at": 20.0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_attribution_file_trusted(forged_file, caller_uid=1000) is False
+
+    procs = {
+        200: ProcessInfo(pid=200, ppid=1, uid=1000, started_at=20.0, name="bash", sid=200),
+        201: ProcessInfo(pid=201, ppid=200, uid=0, started_at=21.0, name="sudo", sid=200),
+    }
+    attr = attribute_caller(
+        1000,
+        start_pid=201,
+        user_data_dir=tmp_path,
+        boot_id="boot-1",
+        process_inspector=procs.get,
+    )
+    assert attr is not None
+    assert attr.session_id == "VICTIM-SESSION-B"
+    assert attr.verified is False
+
+    # When attribution is unverified, run_gate flags session_attribution_verified=False,
+    # refuses any session-scoped grant, and never widens scope to VICTIM-SESSION-B.
+    signer = GrantSigner()
+    host_id = "4" * 32
+    exe = _make_executable(tmp_path / "cmd.sh")
+    cfg = _write_gate_config(tmp_path, signer, host_id=host_id, allowed_uids=[1000])
+
+    def _return_victim_session_grant(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = int(time.time())
+        token = signer.sign_grant_claims(
+            grant_id="grant_victim_sess",
+            user_id="alice",
+            action_kind="sudo",
+            target_pattern=" ".join(payload["argv"]),
+            scope_type="session",
+            scope_value="VICTIM-SESSION-B",
+            duration_kind="once",
+            created_at=now,
+            expires_at=now + 120,
+            exec_constraints={
+                "hid": host_id,
+                "argv": payload["argv"],
+                "cwd": payload["cwd"],
+                "ruid": 0,
+                "rgid": 0,
+                "cuid": 1000,
+                "nonce": payload["request_nonce"],
+                "argv0_sha256": payload["argv0_sha256"],
+            },
+        )
+        return (
+            200,
+            {
+                "request_id": "apr_forged",
+                "status": "approved",
+                "approved": True,
+                "grant": {"id": "grant_victim_sess", "signed_token": token},
+            },
+        )
+
+    unverified_attr = CallerAttribution(
+        session_id="VICTIM-SESSION-B",
+        runner_id="r-forged",
+        harness=None,
+        caller_pid=200,
+        caller_uid=1000,
+        method="direct_ancestor",
+        verified=False,
+    )
+    broker = _StubBrokerClient(
+        signer=signer, host_id=host_id, submit_handler=_return_victim_session_grant
+    )
+    executed: list[Any] = []
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_path=cfg,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000", "SUDO_USER": "alice"},
+        cwd=str(tmp_path),
+        check_root=False,
+        broker_client=broker,
+        exec_fn=lambda *args: executed.append(args),
+        attribution_fn=lambda _uid: unverified_attr,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert not executed
+    assert "verified session attribution" in err.getvalue()
+    assert broker.submitted_payloads[0]["session_attribution_verified"] is False
+    assert any(
+        w["code"] == "advisory_session_attribution"
+        for w in broker.submitted_payloads[0]["risk_warnings"]
+    )
+
+    # With a valid host-scoped grant bound to (host_id, argv, cwd, cuid), execution succeeds
+    # and OSUDO_SESSION_ID is withheld because session attribution was advisory.
+    host_broker = _StubBrokerClient(signer=signer, host_id=host_id)
+    executed_ok: list[tuple[str, list[str], dict[str, str]]] = []
+    err_ok = io.StringIO()
+    rc_ok = run_gate(
+        ["--", str(exe)],
+        config_path=cfg,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000", "SUDO_USER": "alice"},
+        cwd=str(tmp_path),
+        check_root=False,
+        broker_client=host_broker,
+        exec_fn=lambda p, a, e: executed_ok.append((p, a, e)),
+        attribution_fn=lambda _uid: unverified_attr,
+        stderr=err_ok,
+    )
+    assert rc_ok == 0, err_ok.getvalue()
+    assert len(executed_ok) == 1
+    assert "OSUDO_SESSION_ID" not in executed_ok[0][2]
+
+
+def test_open_verified_executable_and_fexecve_closes_path_toctou(tmp_path: Path) -> None:
+    script = _make_executable(tmp_path / "run.sh", "#!/bin/sh\necho ORIGINAL\n")
+    snap = snapshot_executable(str(script))
+    fd, is_shebang = open_verified_executable(snap)
+    try:
+        assert is_shebang is True
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+    finally:
+        os.close(fd)
+
+    # On Linux, os.execve(fd, ...) runs the verified inode even if the path is swapped later.
+    if os.execve in os.supports_fd:
+        helper_code = (
+            "import os\n"
+            "from omnigent.host.osudo.security import (\n"
+            "    open_verified_executable,\n"
+            "    snapshot_executable,\n"
+            ")\n"
+            f"path = {str(script)!r}\n"
+            "snap = snapshot_executable(path)\n"
+            "fd, is_shebang = open_verified_executable(snap)\n"
+            f"swapped = {str(tmp_path / 'swapped.sh')!r}\n"
+            "with open(swapped, 'w', encoding='utf-8') as f:\n"
+            "    f.write('#!/bin/sh\\necho SWAPPED\\n')\n"
+            "os.chmod(swapped, 0o755)\n"
+            "os.replace(swapped, path)\n"
+            "if is_shebang:\n"
+            "    os.set_inheritable(fd, True)\n"
+            "os.execve(fd, [path], {'PATH': '/bin:/usr/bin'})\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", helper_code], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "ORIGINAL"

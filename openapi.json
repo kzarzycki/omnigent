@@ -1007,6 +1007,11 @@
             "title": "Run As Uid",
             "type": "integer"
           },
+          "session_attribution_verified": {
+            "default": false,
+            "title": "Session Attribution Verified",
+            "type": "boolean"
+          },
           "session_id": {
             "anyOf": [
               {

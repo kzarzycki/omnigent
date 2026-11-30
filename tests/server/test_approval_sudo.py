@@ -17,7 +17,7 @@ from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.app import create_app
 from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.approval_signing import GrantSigner
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.oidc import mint_session_cookie
 from omnigent.server.passwords import hash_password
@@ -74,6 +74,7 @@ def _build_app(tmp_path):
     agent_store = SqlAlchemyAgentStore(db_uri)
     file_store = SqlAlchemyFileStore(db_uri)
     conversation_store = SqlAlchemyConversationStore(db_uri)
+    permission_store = SqlAlchemyPermissionStore(db_uri)
     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
     from omnigent.runtime import init as init_runtime
 
@@ -91,12 +92,14 @@ def _build_app(tmp_path):
         artifact_store=artifact_store,
         agent_cache=agent_cache,
         host_store=host_store,
-        permission_store=SqlAlchemyPermissionStore(db_uri),
+        permission_store=permission_store,
         auth_provider=auth_provider,
         account_store=account_store,
         approval_broker=broker,
         feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
     )
+    app.state.test_conversation_store = conversation_store
+    app.state.test_permission_store = permission_store
 
     _pw_hash, generation = account_store.login_snapshot("alice")
     owner_cookie = mint_session_cookie(
@@ -313,18 +316,21 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
             expected_host_id=host_id,
             expected_argv=argv,
             expected_cwd=cwd,
+            expected_caller_uid=1000,
             expected_argv0_sha256=sha,
         )
         assert claims["dur"] == "1h"
         assert claims["scp"] == "host"
+        assert claims["cuid"] == 1000
 
-        # 2. Second identical (argv, cwd, host_id) call returns 200 granted immediately!
+        # 2. Second identical (argv, cwd, host_id, cuid) call returns 200 granted immediately!
         repeat = await client.post(
             "/v1/approvals/requests",
             json={
                 "action_kind": "sudo",
                 "argv": argv,
                 "cwd": cwd,
+                "caller_uid": 1000,
                 "unattributed": True,
             },
             headers=osudo_headers,
@@ -333,6 +339,24 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
         assert repeat.json()["status"] == "granted"
         assert repeat.json()["approved"] is True
 
+        # 2b. Different caller_uid does NOT match the lasting grant (202 pending).
+        diff_uid = await client.post(
+            "/v1/approvals/requests",
+            json={
+                "action_kind": "sudo",
+                "argv": argv,
+                "cwd": cwd,
+                "caller_uid": 1001,
+                "unattributed": True,
+            },
+            headers=osudo_headers,
+        )
+        assert diff_uid.status_code == 202
+        await client.post(
+            f"/v1/approvals/requests/{diff_uid.json()['request_id']}/cancel",
+            headers=osudo_headers,
+        )
+
         # 3. Different cwd or different argv does NOT match the lasting grant (202 pending).
         diff_cwd = await client.post(
             "/v1/approvals/requests",
@@ -340,6 +364,7 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
                 "action_kind": "sudo",
                 "argv": argv,
                 "cwd": "/tmp",
+                "caller_uid": 1000,
                 "unattributed": True,
             },
             headers=osudo_headers,
@@ -363,7 +388,13 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
         assert rev.status_code == 200
         after_revoke = await client.post(
             "/v1/approvals/requests",
-            json={"action_kind": "sudo", "argv": argv, "cwd": cwd, "unattributed": True},
+            json={
+                "action_kind": "sudo",
+                "argv": argv,
+                "cwd": cwd,
+                "caller_uid": 1000,
+                "unattributed": True,
+            },
             headers=osudo_headers,
         )
         assert after_revoke.status_code == 202
@@ -379,6 +410,7 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
                 "action_kind": "sudo",
                 "argv": ["/tmp/agent-script.sh"],
                 "cwd": "/tmp",
+                "caller_uid": 1000,
                 "unattributed": True,
                 "risk_warnings": [
                     {
@@ -405,3 +437,112 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
             headers=owner_headers,
         )
         assert bad_dur.status_code == 400
+
+
+async def test_advisory_session_attribution_cannot_unlock_session_grant_or_widen_scope(
+    tmp_path,
+) -> None:
+    app, _broker, _host_store, owner_headers = _build_app(tmp_path)
+    host_id = uuid.uuid4().hex
+    conv = app.state.test_conversation_store.create_conversation(
+        host_id=host_id, workspace="/srv/app"
+    )
+    app.state.test_permission_store.grant("alice", conv.id, LEVEL_OWNER)
+    victim_session_id = conv.id
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN) as client:
+        passkey = await _enrol_passkey(client, owner_headers)
+        osudo_resp = await client.post(
+            f"/v1/hosts/{host_id}/osudo-token",
+            json={"name": "example-host"},
+            headers=owner_headers,
+        )
+        osudo_token = osudo_resp.json()["token"]
+        osudo_headers = {
+            "Origin": _ORIGIN,
+            OSUDO_HOST_ID_HEADER: host_id,
+            OSUDO_TOKEN_HEADER: osudo_token,
+        }
+
+        argv = ["/usr/bin/systemctl", "status", "nginx"]
+        cwd = "/srv/app"
+
+        # 1. Verified session attribution (isolated runner UID) can earn a session-scoped 1h grant.
+        verified_submit = await client.post(
+            "/v1/approvals/requests",
+            json={
+                "action_kind": "sudo",
+                "argv": argv,
+                "cwd": cwd,
+                "session_id": victim_session_id,
+                "session_attribution_verified": True,
+                "caller_uid": 1000,
+                "caller_pid": 4321,
+                "unattributed": False,
+            },
+            headers=osudo_headers,
+        )
+        assert verified_submit.status_code == 202, verified_submit.text
+        v_req_id = verified_submit.json()["request_id"]
+        v_list = (await client.get("/v1/approvals/requests", headers=owner_headers)).json()["data"]
+        v_card = v_list[0]
+        assert v_card["session_attribution_verified"] is True
+        assert v_card["available_scopes"] == ["session", "host"]
+
+        chal = await client.post(
+            f"/v1/approvals/requests/{v_req_id}/challenge",
+            json={"duration": "1h", "scope": "session"},
+            headers=owner_headers,
+        )
+        assert chal.status_code == 200, chal.text
+        assertion = passkey.authenticate(chal.json()["options"], origin=_ORIGIN)
+        appr = await client.post(
+            f"/v1/approvals/requests/{v_req_id}/approve",
+            json={
+                "challenge_id": chal.json()["challenge_id"],
+                "duration": "1h",
+                "scope": "session",
+                "credential": assertion,
+            },
+            headers=owner_headers,
+        )
+        assert appr.status_code == 200, appr.text
+
+        # 2. Same-UID attacker forges victim_session_id via ~/.omnigent/daemons/*.runners
+        # (session_attribution_verified=False): MUST NOT match victim's session-scoped grant!
+        forged_submit = await client.post(
+            "/v1/approvals/requests",
+            json={
+                "action_kind": "sudo",
+                "argv": argv,
+                "cwd": cwd,
+                "session_id": victim_session_id,
+                "session_attribution_verified": False,
+                "caller_uid": 1000,
+                "caller_pid": 9999,
+                "unattributed": False,
+            },
+            headers=osudo_headers,
+        )
+        assert forged_submit.status_code == 202, forged_submit.text
+        f_req_id = forged_submit.json()["request_id"]
+
+        # Inbox card keeps session_id as an advisory hint, marks verified=False,
+        # and restricts scope to ["host"] only.
+        f_list = (await client.get("/v1/approvals/requests", headers=owner_headers)).json()["data"]
+        f_card = f_list[0]
+        assert f_card["id"] == f_req_id
+        assert f_card["session_id"] == victim_session_id
+        assert f_card["session_attribution_verified"] is False
+        assert f_card["available_scopes"] == ["host"]
+        assert f_card["default_scope"] == "host"
+
+        # Requesting scope="session" on an unverified sudo request fails with 400.
+        bad_sess = await client.post(
+            f"/v1/approvals/requests/{f_req_id}/challenge",
+            json={"duration": "1h", "scope": "session"},
+            headers=owner_headers,
+        )
+        assert bad_sess.status_code == 400
+        assert "verified session attribution" in bad_sess.json()["detail"].lower()

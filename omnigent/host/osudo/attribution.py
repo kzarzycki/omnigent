@@ -1,10 +1,21 @@
-"""Unforgeable session attribution via ``SUDO_UID``, process tree, and runner registries."""
+"""Session attribution via ``SUDO_UID``, process tree, and runner registries.
+
+Kernel process metadata (``SUDO_UID``, ancestor PIDs, start stamps, and POSIX
+session leaders) is observed from the OS, while the runner-to-session registry
+files (``*.runners`` and ``terminal-roots.json``) are only trusted for grant
+scoping (``verified=True``) when the file and every ancestor directory are owned
+by a distinct trusted UID (``!= caller_uid``, e.g. ``uid 0`` or a dedicated
+runner account) and not writable by ``caller_uid``. When the runner shares a UID
+with the agent (``~/.omnigent/daemons/``), attribution is **advisory**
+(``verified=False``): useful for Inbox display only, never for authorization.
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import pwd
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +27,7 @@ import psutil
 TERMINAL_ROOTS_FILENAME = "terminal-roots.json"
 _START_STAMP_TOLERANCE_S = 0.05
 _MAX_ANCESTOR_HOPS = 64
+_MAX_SYMLINK_HOPS = 40
 _SUDO_WRAPPER_NAMES = frozenset({"sudo", "omnigent-sudo-gate"})
 
 
@@ -37,11 +49,18 @@ class _RunnerEntry:
     pid: int
     started_at: float
     session_id: str
+    verified: bool
 
 
 @dataclass(frozen=True)
 class CallerAttribution:
-    """Verified Omnigent session attributed to an ``omnigent-sudo-gate`` invocation."""
+    """Omnigent session attributed to an ``omnigent-sudo-gate`` invocation.
+
+    ``verified`` is True only when the backing registry file(s) and their parent
+    directories cannot be modified or replaced by ``caller_uid``. When False,
+    ``session_id`` is an advisory display hint and must not authorize
+    session-scoped grants.
+    """
 
     session_id: str
     runner_id: str
@@ -49,6 +68,61 @@ class CallerAttribution:
     caller_pid: int
     caller_uid: int
     method: str
+    verified: bool = False
+
+
+def _is_trusted_dir_chain(
+    directory: Path,
+    *,
+    caller_uid: int,
+    depth: int = 0,
+) -> bool:
+    if depth > _MAX_SYMLINK_HOPS:
+        return False
+    raw = os.path.normpath(str(directory))
+    if not os.path.isabs(raw):
+        return False
+    parts = Path(raw).parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts):
+        current = Path(part) if index == 0 else current / part
+        try:
+            lst = os.lstat(current)
+        except OSError:
+            return False
+        if lst.st_uid == caller_uid:
+            return False
+        if stat.S_ISLNK(lst.st_mode):
+            link_target = os.readlink(current)
+            next_path = (
+                Path(link_target) if os.path.isabs(link_target) else current.parent / link_target
+            )
+            if not _is_trusted_dir_chain(next_path, caller_uid=caller_uid, depth=depth + 1):
+                return False
+            current = Path(os.path.normpath(str(next_path)))
+        else:
+            if not stat.S_ISDIR(lst.st_mode) or bool(lst.st_mode & 0o022):
+                return False
+    return True
+
+
+def is_attribution_file_trusted(path: Path, caller_uid: int) -> bool:
+    """Return True only when *path* and every ancestor dir cannot be modified by *caller_uid*.
+
+    A same-UID runner registry under ``~/.omnigent/daemons/`` is owned by
+    *caller_uid* (the agent's UID) and always returns False.
+    """
+    if caller_uid <= 0 or not path.is_absolute():
+        return False
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return False
+    if lst.st_uid == caller_uid or bool(lst.st_mode & 0o022):
+        return False
+    return _is_trusted_dir_chain(path.parent, caller_uid=caller_uid)
 
 
 def _stamp_close(left: float, right: float) -> bool:
@@ -177,13 +251,19 @@ def _load_live_runners(
     boot_id: str | None,
     inspector: Callable[[int], ProcessInfo | None],
     sudo_uid: int,
+    trust_checker: Callable[[Path, int], bool],
 ) -> dict[int, _RunnerEntry]:
-    """Load verified live runners belonging to *sudo_uid* from ``*.runners`` files."""
+    """Load live runners belonging to *sudo_uid* from ``*.runners`` files.
+
+    Each entry records ``verified=True`` only when the backing file and its
+    ancestor directories cannot be modified by ``sudo_uid``.
+    """
     runners_by_pid: dict[int, _RunnerEntry] = {}
     if not daemons_dir.is_dir():
         return runners_by_pid
 
     for path in sorted(daemons_dir.glob("*.runners")):
+        file_trusted = trust_checker(path, sudo_uid)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             daemon = raw.get("daemon")
@@ -216,11 +296,15 @@ def _load_live_runners(
             started_float = float(started_at)
             if not _stamp_close(proc.started_at, started_float):
                 continue
+            existing = runners_by_pid.get(pid)
+            if existing is not None and existing.verified and not file_trusted:
+                continue
             runners_by_pid[pid] = _RunnerEntry(
                 runner_id=str(runner_id),
                 pid=pid,
                 started_at=started_float,
                 session_id=session_id,
+                verified=file_trusted,
             )
     return runners_by_pid
 
@@ -229,16 +313,19 @@ def _load_terminal_roots(
     daemons_dir: Path,
     *,
     boot_id: str | None,
-) -> list[dict[str, Any]]:
+    sudo_uid: int,
+    trust_checker: Callable[[Path, int], bool],
+) -> tuple[list[dict[str, Any]], bool]:
     path = daemons_dir / TERMINAL_ROOTS_FILENAME
     if not path.is_file():
-        return []
+        return [], False
+    file_trusted = trust_checker(path, sudo_uid)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], False
     if not isinstance(raw, dict):
-        return []
+        return [], False
     results: list[dict[str, Any]] = []
     for entry in raw.values():
         if not isinstance(entry, dict):
@@ -246,15 +333,16 @@ def _load_terminal_roots(
         if boot_id is not None and entry.get("boot_id") not in (None, boot_id):
             continue
         results.append(entry)
-    return results
+    return results, file_trusted
 
 
 def _match_terminal_root(
     pid: int,
     started_at: float,
     roots: list[dict[str, Any]],
+    roots_trusted: bool,
     runners_by_pid: dict[int, _RunnerEntry],
-) -> _RunnerEntry | None:
+) -> tuple[_RunnerEntry, bool] | None:
     for entry in roots:
         tmux_match = (
             entry.get("tmux_pid") == pid
@@ -274,7 +362,7 @@ def _match_terminal_root(
             continue
         runner = runners_by_pid.get(runner_pid)
         if runner is not None and _stamp_close(runner.started_at, float(runner_started)):
-            return runner
+            return runner, bool(runner.verified and roots_trusted)
     return None
 
 
@@ -285,6 +373,7 @@ def attribute_caller(
     user_data_dir: Path | None = None,
     boot_id: str | None = None,
     process_inspector: Callable[[int], ProcessInfo | None] | None = None,
+    trust_checker: Callable[[Path, int], bool] | None = None,
 ) -> CallerAttribution | None:
     """Resolve the calling Omnigent session from kernel process ancestry and runner state.
 
@@ -293,8 +382,14 @@ def attribute_caller(
     hops, requires ``uid == sudo_uid`` across caller ancestors, checks live
     ``RunnerRegistry`` entries and managed ``tmux`` terminal roots, and finally
     checks the caller's POSIX session leader.
+
+    Sets ``verified=True`` only when every consulted registry file and its parent
+    directories are owned by a distinct trusted UID (``!= sudo_uid``) and not
+    writable by ``sudo_uid``. Same-UID files under ``~/.omnigent/daemons/`` are
+    always returned with ``verified=False`` (advisory hint only).
     """
     inspector = process_inspector or _default_process_inspector
+    checker = trust_checker or is_attribution_file_trusted
     resolved_data_dir = (
         user_data_dir if user_data_dir is not None else user_data_dir_for_uid(sudo_uid)
     )
@@ -308,10 +403,16 @@ def attribute_caller(
         boot_id=resolved_boot,
         inspector=inspector,
         sudo_uid=sudo_uid,
+        trust_checker=checker,
     )
     if not runners_by_pid:
         return None
-    term_roots = _load_terminal_roots(daemons_dir, boot_id=resolved_boot)
+    term_roots, term_roots_trusted = _load_terminal_roots(
+        daemons_dir,
+        boot_id=resolved_boot,
+        sudo_uid=sudo_uid,
+        trust_checker=checker,
+    )
 
     current_pid = start_pid if start_pid is not None else os.getppid()
     seen_pids: set[int] = set()
@@ -354,10 +455,14 @@ def attribute_caller(
                 caller_pid=caller_pid,
                 caller_uid=sudo_uid,
                 method="direct_ancestor",
+                verified=direct_runner.verified,
             )
 
-        tmux_runner = _match_terminal_root(info.pid, info.started_at, term_roots, runners_by_pid)
-        if tmux_runner is not None and tmux_runner.session_id:
+        tmux_match = _match_terminal_root(
+            info.pid, info.started_at, term_roots, term_roots_trusted, runners_by_pid
+        )
+        if tmux_match is not None and tmux_match[0].session_id:
+            tmux_runner, tmux_verified = tmux_match
             return CallerAttribution(
                 session_id=tmux_runner.session_id,
                 runner_id=tmux_runner.runner_id,
@@ -365,6 +470,7 @@ def attribute_caller(
                 caller_pid=caller_pid,
                 caller_uid=sudo_uid,
                 method="managed_tmux",
+                verified=tmux_verified,
             )
 
         current_pid = info.ppid
@@ -390,11 +496,17 @@ def attribute_caller(
                         caller_pid=caller_pid,
                         caller_uid=sudo_uid,
                         method="session_leader",
+                        verified=sid_runner.verified,
                     )
-                sid_tmux = _match_terminal_root(
-                    sid_info.pid, sid_info.started_at, term_roots, runners_by_pid
+                sid_tmux_match = _match_terminal_root(
+                    sid_info.pid,
+                    sid_info.started_at,
+                    term_roots,
+                    term_roots_trusted,
+                    runners_by_pid,
                 )
-                if sid_tmux is not None and sid_tmux.session_id:
+                if sid_tmux_match is not None and sid_tmux_match[0].session_id:
+                    sid_tmux, sid_tmux_verified = sid_tmux_match
                     return CallerAttribution(
                         session_id=sid_tmux.session_id,
                         runner_id=sid_tmux.runner_id,
@@ -402,6 +514,7 @@ def attribute_caller(
                         caller_pid=caller_pid,
                         caller_uid=sudo_uid,
                         method="session_leader_tmux",
+                        verified=sid_tmux_verified,
                     )
 
     return None

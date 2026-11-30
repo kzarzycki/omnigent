@@ -10,13 +10,15 @@ import signal
 import ssl
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-import httpx
 import yaml
 
 from omnigent.host.osudo.attribution import CallerAttribution, attribute_caller
@@ -34,11 +36,11 @@ from omnigent.host.osudo.constants import (
 from omnigent.host.osudo.security import (
     SudoGateSecurityError,
     detect_risk_warnings,
+    open_verified_executable,
     parse_gate_argv,
     resolve_command_argv,
     sanitize_environment,
     snapshot_executable,
-    verify_executable_unchanged,
     verify_root_owned_path,
     verify_sudo_grant_offline,
 )
@@ -75,68 +77,98 @@ class BrokerClientProtocol(Protocol):
 
 
 class HttpBrokerClient:
-    """Verified-TLS HTTP client for ``omnigent-sudo-gate``."""
+    """Verified-TLS stdlib HTTP client for ``omnigent-sudo-gate``."""
 
     def __init__(self, config: SudoGateConfig) -> None:
-        self._base_url = config.server_url.rstrip("/")
+        base_url = config.server_url.rstrip("/")
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise SudoGateSecurityError(f"Unsupported approval broker URL: {base_url!r}")
+        self._base_url = base_url
         self._headers = {
             OSUDO_TOKEN_HEADER: config.token,
             OSUDO_HOST_ID_HEADER: config.host_id,
+            "Accept": "application/json",
         }
-        verify: bool | ssl.SSLContext = True
-        if config.ca_bundle:
-            verify = ssl.create_default_context(cafile=config.ca_bundle)
-        self._verify = verify
+        self._ssl_context = (
+            ssl.create_default_context(cafile=config.ca_bundle)
+            if config.ca_bundle
+            else ssl.create_default_context()
+        )
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: dict[str, Any] | None = None,
+        timeout: float,
+    ) -> tuple[int, dict[str, Any]]:
+        headers = dict(self._headers)
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+                return int(resp.status), _safe_json_bytes(resp.read())
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read()
+            except OSError:
+                raw = b""
+            return int(exc.code), _safe_json_bytes(raw)
 
     def submit_sudo_request(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
-            with httpx.Client(verify=self._verify, timeout=20.0) as client:
-                resp = client.post(
-                    f"{self._base_url}/v1/approvals/requests",
-                    json=payload,
-                    headers=self._headers,
-                )
-        except httpx.HTTPError as exc:
+            return self._request_json(
+                "POST",
+                f"{self._base_url}/v1/approvals/requests",
+                body=payload,
+                timeout=20.0,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise SudoGateSecurityError(
                 f"Approval broker unreachable at {self._base_url}: {exc}"
             ) from exc
-        return resp.status_code, _safe_json(resp)
 
     def wait_for_request(
         self, request_id: str, *, timeout_seconds: float
     ) -> tuple[int, dict[str, Any]]:
         clamped = max(1.0, min(timeout_seconds, 30.0))
+        quoted_id = urllib.parse.quote(request_id, safe="")
+        query = urllib.parse.urlencode({"timeout": clamped})
         try:
-            with httpx.Client(verify=self._verify, timeout=clamped + 10.0) as client:
-                resp = client.get(
-                    f"{self._base_url}/v1/approvals/requests/{request_id}/wait",
-                    params={"timeout": clamped},
-                    headers=self._headers,
-                )
-        except httpx.HTTPError as exc:
+            return self._request_json(
+                "GET",
+                f"{self._base_url}/v1/approvals/requests/{quoted_id}/wait?{query}",
+                timeout=clamped + 10.0,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise SudoGateSecurityError(
                 f"Approval broker wait failed at {self._base_url}: {exc}"
             ) from exc
-        return resp.status_code, _safe_json(resp)
 
     def cancel_request(self, request_id: str, *, reason: str) -> None:
+        quoted_id = urllib.parse.quote(request_id, safe="")
         try:
-            with httpx.Client(verify=self._verify, timeout=5.0) as client:
-                client.post(
-                    f"{self._base_url}/v1/approvals/requests/{request_id}/cancel",
-                    json={"reason": reason},
-                    headers=self._headers,
-                )
-        except httpx.HTTPError:
+            self._request_json(
+                "POST",
+                f"{self._base_url}/v1/approvals/requests/{quoted_id}/cancel",
+                body={"reason": reason},
+                timeout=5.0,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError):
             return
 
 
-def _safe_json(resp: httpx.Response) -> dict[str, Any]:
+def _safe_json_bytes(raw: bytes) -> dict[str, Any]:
     try:
-        parsed = resp.json()
+        parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else {}
-    except ValueError:
-        return {"detail": resp.text.strip()}
+    except (ValueError, UnicodeDecodeError):
+        return {"detail": raw.decode("utf-8", errors="replace").strip()}
 
 
 def load_config(
@@ -334,6 +366,7 @@ def run_gate(
         attr_resolver = attribution_fn or (lambda uid: attribute_caller(uid))
         attribution = attr_resolver(caller_uid)
         unattributed = attribution is None
+        attribution_verified = bool(attribution is not None and attribution.verified)
         if unattributed and config.require_session_attribution:
             raise SudoGateSecurityError(
                 "Could not attribute caller to an active Omnigent session; refusing execution"
@@ -341,6 +374,7 @@ def run_gate(
         session_id = attribution.session_id if attribution is not None else None
         caller_pid = attribution.caller_pid if attribution is not None else os.getppid()
         audit_base["session_id"] = session_id
+        audit_base["session_attribution_verified"] = attribution_verified
         audit_base["caller_pid"] = caller_pid
         audit_base["unattributed"] = unattributed
 
@@ -362,6 +396,17 @@ def run_gate(
                     ),
                 }
             )
+        elif not attribution_verified:
+            risk_warnings.append(
+                {
+                    "code": "advisory_session_attribution",
+                    "severity": "warning",
+                    "message": (
+                        f"Session attribution for uid={caller_uid} came from a caller-writable "
+                        "registry and is advisory only (not used for grant scoping)"
+                    ),
+                }
+            )
         audit_base["risk_warnings"] = risk_warnings
         has_writable_warning = any(w.get("code") in WRITABLE_WARNING_CODES for w in risk_warnings)
 
@@ -372,6 +417,7 @@ def run_gate(
             "argv": resolved_argv,
             "cwd": resolved_cwd,
             "session_id": session_id,
+            "session_attribution_verified": attribution_verified,
             "harness": attribution.harness if attribution is not None else None,
             "reason": f"Sudo requested by {caller_user or caller_uid}",
             "run_as_uid": 0,
@@ -427,7 +473,9 @@ def run_gate(
             expected_cwd=resolved_cwd,
             expected_ruid=0,
             expected_rgid=0,
+            expected_caller_uid=caller_uid,
             expected_session_id=session_id,
+            session_attribution_verified=attribution_verified,
             expected_nonce=request_nonce,
             expected_argv0_sha256=exe_snapshot.sha256,
             has_writable_warning=has_writable_warning,
@@ -438,26 +486,37 @@ def run_gate(
         audit_base["duration"] = claims.get("dur")
         audit_base["scope"] = claims.get("scp")
 
-        verify_executable_unchanged(exe_snapshot)
+        verified_fd, is_shebang = open_verified_executable(exe_snapshot)
+        try:
+            clean_env = sanitize_environment(
+                source_env,
+                system=system,
+                caller_uid=caller_uid,
+                caller_gid=caller_gid,
+                caller_user=caller_user,
+                session_id=session_id if attribution_verified else None,
+            )
+            append_audit_entry(audit_path, {**audit_base, "outcome": "exec"})
 
-        clean_env = sanitize_environment(
-            source_env,
-            system=system,
-            caller_uid=caller_uid,
-            caller_gid=caller_gid,
-            caller_user=caller_user,
-            session_id=session_id,
-        )
-        append_audit_entry(audit_path, {**audit_base, "outcome": "exec"})
+            if exec_fn is not None:
+                exec_fn(resolved_argv[0], resolved_argv, clean_env)
+                return 0
 
-        if exec_fn is not None:
-            exec_fn(resolved_argv[0], resolved_argv, clean_env)
+            os.umask(0o022)
+            os.chdir(resolved_cwd)
+            if os.execve in os.supports_fd:
+                if is_shebang:
+                    # Linux fexecve passes #! scripts as /dev/fd/<N>, requiring CLOEXEC cleared.
+                    os.set_inheritable(verified_fd, True)
+                os.execve(verified_fd, resolved_argv, clean_env)
+            else:
+                os.close(verified_fd)
+                verified_fd = -1
+                os.execve(resolved_argv[0], resolved_argv, clean_env)
             return 0
-
-        os.umask(0o022)
-        os.chdir(resolved_cwd)
-        os.execve(resolved_argv[0], resolved_argv, clean_env)
-        return 0
+        finally:
+            if verified_fd >= 0:
+                os.close(verified_fd)
     except SudoGateSecurityError as exc:
         return _refuse(str(exc), exit_code=exc.exit_code)
     except KeyboardInterrupt:

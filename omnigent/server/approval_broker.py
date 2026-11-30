@@ -56,7 +56,7 @@ _WRITABLE_RISK_CODES = frozenset(
         "writable_script_arg",
     }
 )
-_SUDO_DURABLE_CONSTRAINT_KEYS = ("hid", "argv", "cwd", "ruid", "rgid")
+_SUDO_DURABLE_CONSTRAINT_KEYS = ("hid", "argv", "cwd", "ruid", "rgid", "cuid")
 
 RequestState = Literal["pending", "approved", "denied", "timed_out", "cancelled"]
 
@@ -153,6 +153,7 @@ class PendingApprovalRequest:
     caller_uid: int | None = None
     caller_pid: int | None = None
     unattributed: bool = False
+    session_attribution_verified: bool = True
     grant_use_recorded: bool = False
 
     def has_writable_path_warning(self) -> bool:
@@ -162,11 +163,13 @@ class PendingApprovalRequest:
     def to_dict(self) -> dict[str, Any]:
         if self.action_kind == "sudo":
             available_scopes: list[ScopeType] = []
-            if self.session_id:
+            if self.session_id and self.session_attribution_verified:
                 available_scopes.append("session")
             if self.host_id:
                 available_scopes.append("host")
-            default_scope: ScopeType = "session" if self.session_id else "host"
+            default_scope: ScopeType = (
+                "session" if (self.session_id and self.session_attribution_verified) else "host"
+            )
             available_durations: list[DurationKind] = (
                 ["once"] if self.has_writable_path_warning() else ["once", "1h", "until_revoked"]
             )
@@ -204,6 +207,8 @@ class PendingApprovalRequest:
             payload["caller_pid"] = self.caller_pid
         if self.unattributed:
             payload["unattributed"] = True
+        if self.action_kind == "sudo":
+            payload["session_attribution_verified"] = self.session_attribution_verified
         return payload
 
 
@@ -565,6 +570,7 @@ class ApprovalBroker:
         action_kind: str,
         target: str,
         session_id: str | None,
+        session_attribution_verified: bool = False,
         host_id: str | None,
         harness: str | None,
         reason: str,
@@ -612,13 +618,20 @@ class ApprovalBroker:
 
         warnings_list = list(risk_warnings or [])
         has_writable = any(w.get("code") in _WRITABLE_RISK_CODES for w in warnings_list)
+        # Advisory (same-uid) session_id is display-only and never unlocks session-scoped grants.
+        effective_attribution_verified = (
+            bool(session_attribution_verified and not unattributed and session_id is not None)
+            if action_kind == "sudo"
+            else True
+        )
+        grant_session_id = session_id if effective_attribution_verified else None
         if not has_writable:
             matched = await asyncio.to_thread(
                 self._find_matching_grant,
                 user_id=user_id,
                 action_kind=action_kind,
                 target=target,
-                session_id=session_id,
+                session_id=grant_session_id,
                 host_id=host_id,
                 now=now,
                 exec_constraints=exec_constraints,
@@ -682,6 +695,7 @@ class ApprovalBroker:
             caller_uid=caller_uid,
             caller_pid=caller_pid,
             unattributed=unattributed,
+            session_attribution_verified=effective_attribution_verified,
         )
         with self._lock:
             expired = self._expire_stale_pending_locked(now)
@@ -732,6 +746,7 @@ class ApprovalBroker:
                 "reason": reason[:512],
                 "risk_warning_count": len(warnings_list),
                 "unattributed": unattributed,
+                "session_attribution_verified": effective_attribution_verified,
             },
             now=now,
         )
@@ -1104,6 +1119,7 @@ class ApprovalBroker:
                 scope_type=scope,
                 scope_value=scope_value,
                 has_writable_path_warning=req.has_writable_path_warning(),
+                session_attribution_verified=req.session_attribution_verified,
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc
@@ -1191,6 +1207,7 @@ class ApprovalBroker:
                 scope_type=scope,
                 scope_value=scope_value,
                 has_writable_path_warning=req.has_writable_path_warning(),
+                session_attribution_verified=req.session_attribution_verified,
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc

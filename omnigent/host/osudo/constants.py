@@ -9,12 +9,21 @@ DEFAULT_CONFIG_DIR = Path("/etc/omnigent")
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "sudo-gate.yaml"
 DEFAULT_GATE_PATH = Path("/usr/local/libexec/omnigent-sudo-gate")
 DEFAULT_RUNTIME_DIR = Path("/usr/local/lib/omnigent-sudo-gate")
+DEFAULT_VENV_DIR = DEFAULT_RUNTIME_DIR / "venv"
 DEFAULT_WRAPPER_PATH = Path("/usr/local/bin/osudo")
 DEFAULT_AUDIT_DIR = Path("/var/log/omnigent-sudo-gate")
 DEFAULT_AUDIT_LOG_PATH = DEFAULT_AUDIT_DIR / "audit.jsonl"
 DEFAULT_STATE_DIR = Path("/var/lib/omnigent-sudo-gate")
 DEFAULT_CONSUMED_DB_PATH = DEFAULT_STATE_DIR / "consumed.db"
 DEFAULT_SUDO_BIN = "/usr/bin/sudo"
+
+GATE_RUNTIME_PACKAGES: tuple[str, ...] = (
+    "PyJWT>=2.8",
+    "cryptography>=41",
+    "PyYAML>=6.0",
+    "psutil>=5.9",
+)
+GATE_RUNTIME_IMPORTS: tuple[str, ...] = ("jwt", "cryptography", "yaml", "psutil")
 
 LINUX_SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Deliberately excludes user-writable Homebrew directories on macOS.
