@@ -47,6 +47,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     TurnCancelled,
     TurnComplete,
+    UsageDelta,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
@@ -1377,6 +1378,16 @@ class ExecutorAdapter(HarnessApp):
             if event.usage is not None:
                 ctx.provider_usage = event.usage
             ctx.native_acceptance = event.native_acceptance
+        elif isinstance(event, UsageDelta):
+            if event.usage:
+                from omnigent.server.schemas import UsageDeltaEvent
+
+                ctx.emit(
+                    UsageDeltaEvent(
+                        type="response.usage.delta",
+                        usage=event.usage,
+                    )
+                )
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

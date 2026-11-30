@@ -96,6 +96,7 @@ from .executor import (
     LiveMcpServerStatus,
     LiveMcpServerUnknown,
     Message,
+    MidTurnUsageReconciler,
     ReasoningChunk,
     TextChunk,
     ToolCallComplete,
@@ -104,6 +105,7 @@ from .executor import (
     ToolSpec,
     TurnCancelled,
     TurnComplete,
+    UsageDelta,
     classify_tool_result,
     describe_exception,
     is_interruption_marker,
@@ -921,6 +923,129 @@ def _usage_from_observed_call(
         "context_tokens": ctx_in + ctx_cc + ctx_cr,
         "model": model,
     }
+
+
+# Coalesce mid-turn UsageDelta emissions to avoid chatter across rapid tool loops.
+_MID_TURN_USAGE_MIN_INTERVAL_S = 1.0
+
+_SDK_USAGE_TOKEN_KEYS: tuple[str, ...] = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+class _ClaudeSdkTurnUsageTracker:
+    """Accumulate per-API-call stream usage mid-turn and reconcile at turn end."""
+
+    def __init__(self, *, min_interval_s: float = _MID_TURN_USAGE_MIN_INTERVAL_S) -> None:
+        self._min_interval_s = min_interval_s
+        self._completed: dict[str, int] = {}
+        self._current: dict[str, int] | None = None
+        self._reconciler = MidTurnUsageReconciler()
+        self._last_emit_mono: float | None = None
+
+    def _fold_current(self) -> None:
+        if self._current is None:
+            return
+        for key, value in self._current.items():
+            self._completed[key] = self._completed.get(key, 0) + value
+        self._current = None
+
+    def note_message_start(self, call_usage: dict[str, Any]) -> None:  # type: ignore[explicit-any]
+        self._fold_current()
+        current: dict[str, int] = {}
+        for key in _SDK_USAGE_TOKEN_KEYS:
+            value = call_usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                current[key] = value
+        self._current = current
+
+    def note_message_delta(self, delta_usage: dict[str, Any]) -> None:  # type: ignore[explicit-any]
+        if self._current is None:
+            self._current = {}
+        for key in _SDK_USAGE_TOKEN_KEYS:
+            value = delta_usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                # Anthropic message_delta usage fields are cumulative for the active call.
+                self._current[key] = max(self._current.get(key, 0), value)
+
+    def note_message_stop(self) -> None:
+        self._fold_current()
+
+    def _observed_totals(self) -> dict[str, int]:
+        totals = dict(self._completed)
+        if self._current is not None:
+            for key, value in self._current.items():
+                totals[key] = totals.get(key, 0) + value
+        return totals
+
+    def take_delta_if_ready(
+        self,
+        *,
+        last_call_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
+        model: str | None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """Return an incremental mid-turn usage dict when rate-limit allows, else ``None``."""
+        ts = time.monotonic() if now is None else now
+        if self._last_emit_mono is not None and (ts - self._last_emit_mono) < self._min_interval_s:
+            return None
+        totals = self._observed_totals()
+        delta: dict[str, Any] = {}  # type: ignore[explicit-any]
+        for key in _SDK_USAGE_TOKEN_KEYS:
+            diff = totals.get(key, 0) - self._reconciler.reported_count(key)
+            if diff > 0:
+                delta[key] = diff
+        if not delta:
+            return None
+        delta["total_tokens"] = delta.get("input_tokens", 0) + delta.get("output_tokens", 0)
+        if last_call_usage is not None:
+            ctx_in = last_call_usage.get("input_tokens") or 0
+            ctx_cc = last_call_usage.get("cache_creation_input_tokens") or 0
+            ctx_cr = last_call_usage.get("cache_read_input_tokens") or 0
+            ctx_total = ctx_in + ctx_cc + ctx_cr
+            if ctx_total > 0:
+                delta["context_tokens"] = ctx_total
+        if model:
+            delta["model"] = model
+        self._reconciler.note_reported(delta)
+        self._last_emit_mono = ts
+        return delta
+
+    def fallback_usage(
+        self,
+        last_call_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
+        model: str | None,
+    ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """Build full observed usage across calls when no ``ResultMessage`` arrived."""
+        totals = self._observed_totals()
+        if not totals:
+            return _usage_from_observed_call(last_call_usage, model)
+        usage: dict[str, Any] = {  # type: ignore[explicit-any]
+            "input_tokens": totals.get("input_tokens", 0),
+            "output_tokens": totals.get("output_tokens", 0),
+            "total_tokens": totals.get("input_tokens", 0) + totals.get("output_tokens", 0),
+            "model": model,
+        }
+        if totals.get("cache_read_input_tokens", 0) > 0:
+            usage["cache_read_input_tokens"] = totals["cache_read_input_tokens"]
+        if totals.get("cache_creation_input_tokens", 0) > 0:
+            usage["cache_creation_input_tokens"] = totals["cache_creation_input_tokens"]
+        if last_call_usage is not None:
+            ctx_in = last_call_usage.get("input_tokens") or 0
+            ctx_cc = last_call_usage.get("cache_creation_input_tokens") or 0
+            ctx_cr = last_call_usage.get("cache_read_input_tokens") or 0
+            usage["context_tokens"] = ctx_in + ctx_cc + ctx_cr
+        return usage
+
+    def reconcile(
+        self,
+        final_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
+    ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """Subtract already-emitted mid-turn deltas from *final_usage*."""
+        return self._reconciler.reconcile(final_usage)
 
 
 def _sandbox_disabled_by_env() -> bool:
@@ -3971,6 +4096,7 @@ class ClaudeSDKExecutor(Executor):
         # mirroring how the openai-agents executor uses ``raw_responses[-1]``
         # for ``context_tokens``. ``None`` until the first call starts.
         last_call_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+        turn_usage_tracker = _ClaudeSdkTurnUsageTracker()
 
         def _new_compact_summary_visible() -> bool:
             if compaction_transcript_path is None or compaction_transcript_offset is None:
@@ -4197,9 +4323,35 @@ class ClaudeSDKExecutor(Executor):
                             # every tool-loop iteration.
                             msg_obj = evt.get("message")
                             if isinstance(msg_obj, dict):
+                                _ms_model = concrete_reported_model(msg_obj.get("model"))
+                                if _ms_model is not None:
+                                    observed_model = _ms_model
                                 call_usage = msg_obj.get("usage")
                                 if isinstance(call_usage, dict) and call_usage:
                                     last_call_usage = call_usage
+                                    turn_usage_tracker.note_message_start(call_usage)
+                            continue
+
+                        if evt_type == "message_delta":
+                            delta_usage = evt.get("usage")
+                            if isinstance(delta_usage, dict) and delta_usage:
+                                turn_usage_tracker.note_message_delta(delta_usage)
+                            mid_delta = turn_usage_tracker.take_delta_if_ready(
+                                last_call_usage=last_call_usage,
+                                model=observed_model or model,
+                            )
+                            if mid_delta is not None:
+                                yield UsageDelta(usage=mid_delta)
+                            continue
+
+                        if evt_type == "message_stop":
+                            turn_usage_tracker.note_message_stop()
+                            mid_delta = turn_usage_tracker.take_delta_if_ready(
+                                last_call_usage=last_call_usage,
+                                model=observed_model or model,
+                            )
+                            if mid_delta is not None:
+                                yield UsageDelta(usage=mid_delta)
                             continue
 
                         if evt_type == "content_block_start":
@@ -4570,9 +4722,13 @@ class ClaudeSDKExecutor(Executor):
                     f"CLI stderr:\n{stderr_text}\n"
                     f"CLI system diagnostics:\n{diagnostics_text}"
                 ),
-                usage=turn_usage
-                if turn_usage is not None
-                else _usage_from_observed_call(last_call_usage, observed_model or model),
+                usage=turn_usage_tracker.reconcile(
+                    turn_usage
+                    if turn_usage is not None
+                    else turn_usage_tracker.fallback_usage(
+                        last_call_usage, observed_model or model
+                    )
+                ),
             )
             return
         finally:
@@ -4590,14 +4746,17 @@ class ClaudeSDKExecutor(Executor):
         # rather than guess. The full ``ResultMessage`` path above still wins
         # whenever it runs.
         if turn_usage is None:
-            turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
+            turn_usage = turn_usage_tracker.fallback_usage(
+                last_call_usage, observed_model or model
+            )
+        terminal_usage = turn_usage_tracker.reconcile(turn_usage)
 
         if client_state is not None and client_state.interrupted:
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction
             # never reaches the server, so drop the compacted client and replay history next turn.
             if compaction_occurred:
                 self._evict_client_on_cancel(session_key)
-            yield TurnCancelled(usage=turn_usage)
+            yield TurnCancelled(usage=terminal_usage)
             return
 
         if terminal_error:
@@ -4608,13 +4767,13 @@ class ClaudeSDKExecutor(Executor):
             if terminal_auth_failure:
                 yield ExecutorError(
                     message=terminal_error,
-                    usage=turn_usage,
+                    usage=terminal_usage,
                     code=CLAUDE_AUTH_FAILED_CODE,
                     title=CLAUDE_AUTH_FAILED_TITLE,
                     remediation=auth_remediation,
                 )
             else:
-                yield ExecutorError(message=terminal_error, usage=turn_usage)
+                yield ExecutorError(message=terminal_error, usage=terminal_usage)
             return
 
         # ── LLM_RESPONSE policy evaluation ───────────────────────
@@ -4646,7 +4805,7 @@ class ClaudeSDKExecutor(Executor):
                 yield compaction_event
 
         logger.info("ClaudeSDKExecutor: turn complete")
-        yield TurnComplete(response=response_text, usage=turn_usage)
+        yield TurnComplete(response=response_text, usage=terminal_usage)
 
     async def _spec_or_default_model(self) -> str | None:
         """

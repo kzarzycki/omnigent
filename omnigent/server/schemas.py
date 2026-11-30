@@ -6666,6 +6666,19 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class UsageDeltaEvent(_SSEEventBase):
+    """Harness-internal mid-turn incremental usage delta.
+
+    Emitted by multi-call executors (``claude-sdk``, ACP bridges) during a
+    running turn so the server's relay loop feeds the burn-rate circuit breaker
+    and live ``session.usage`` badge before turn completion. Consumed
+    internally by the server relay loop and never forwarded raw to clients.
+    """
+
+    type: Literal["response.usage.delta"]
+    usage: dict[str, Any]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
@@ -6673,6 +6686,7 @@ HarnessStreamEvent = (
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
+    | UsageDeltaEvent
 )
 
 
