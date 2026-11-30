@@ -10482,15 +10482,23 @@ def _build_spawn_env_from_spec(
         if harness == "claude-sdk":
             from omnigent.autocompact import resolve_effective_autocompact_tokens
 
-            env = _build_claude_sdk_spawn_env(
-                effective_spec,
-                cwd=cwd,
-                workdir=workdir,
-                autocompact_tokens=resolve_effective_autocompact_tokens(
-                    session_id=session_id,
-                    agent_spec=effective_spec,
-                ),
+            autocompact_tokens = resolve_effective_autocompact_tokens(
+                session_id=session_id,
+                agent_spec=effective_spec,
             )
+            if autocompact_tokens is not None:
+                env = _build_claude_sdk_spawn_env(
+                    effective_spec,
+                    cwd=cwd,
+                    workdir=workdir,
+                    autocompact_tokens=autocompact_tokens,
+                )
+            else:
+                env = _build_claude_sdk_spawn_env(
+                    effective_spec,
+                    cwd=cwd,
+                    workdir=workdir,
+                )
         elif harness == "codex":
             env = _build_codex_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             env["HARNESS_CODEX_SKILLS_DIR"] = (
