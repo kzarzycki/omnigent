@@ -35,6 +35,8 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The server's harness telemetry decision for this session; see
     # omnigent.server.harness_telemetry.harness_telemetry_decision.
     harness_telemetry: dict[str, object] | None = None
+    # Central auto-compaction token cap from server config / env; None = harness default.
+    autocompact_tokens: int | None = None
 
 
 class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any
@@ -73,6 +75,7 @@ def build_runner_session_init_payload(
     resume_interrupted_turn: bool = False,
     recovery_id: str | None = None,
     harness_telemetry: dict[str, object] | None = None,
+    autocompact_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body."""
     from omnigent.inference_config import snapshot_runtime_config
@@ -105,6 +108,7 @@ def build_runner_session_init_payload(
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
             harness_telemetry=harness_telemetry,
+            autocompact_tokens=autocompact_tokens,
         ),
     )
     return {

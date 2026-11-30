@@ -6966,6 +6966,7 @@ async def _launch_runner_on_host_locked(
                 harness=_resolve_harness(conv),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 thinking_summaries=thinking_summaries,
+                autocompact_tokens=getattr(host_registry, "autocompact_tokens", None),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None
                 ),

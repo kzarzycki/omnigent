@@ -2257,6 +2257,7 @@ class ClaudeSDKExecutor(Executor):
         api_key_helper: str | None = None,
         system_prompt_preset: str | None = None,
         context_window: int | None = None,
+        autocompact_tokens: int | None = None,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
@@ -2274,6 +2275,8 @@ class ClaudeSDKExecutor(Executor):
             context_window: The spec's declared context window in tokens,
                 e.g. ``1000000``. Sizes the history a fresh client replays;
                 ``None`` resolves the window from the model.
+            autocompact_tokens: Optional auto-compaction token cap translated
+                into ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`` when unset by the user.
             permission_mode: SDK permission mode (default: auto
                 so the agent runs autonomously with background safety checks).
             gateway: If True, route through a vendor-neutral gateway
@@ -2353,6 +2356,7 @@ class ClaudeSDKExecutor(Executor):
         self._os_env = os_env is not None
         self._model_override = model
         self._context_window = context_window
+        self._autocompact_tokens = autocompact_tokens
         self._permission_mode = permission_mode
         self._gateway = gateway
         self._databricks_profile = databricks_profile
@@ -3793,6 +3797,18 @@ class ClaudeSDKExecutor(Executor):
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
+        if self._autocompact_tokens is not None:
+            from omnigent.autocompact import claude_autocompact_env_override
+
+            env.update(
+                claude_autocompact_env_override(
+                    autocompact_tokens=self._autocompact_tokens,
+                    model=model,
+                    spec_context_window=self._context_window,
+                    model_override=cfg.model,
+                    target_env=env,
+                )
+            )
         options_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]  # ClaudeAgentOptions accepts mixed-typed kwargs (str / list / dict / callable / etc.)
             "tools": base_tools,
             "system_prompt": system_prompt or None,
