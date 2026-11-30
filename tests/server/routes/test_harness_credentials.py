@@ -926,3 +926,62 @@ def test_create_app_wires_harness_credentials_and_rejects_external_host_tokens(
         headers={MANAGED_HOST_TOKEN_HEADER: "external-tok"},
     )
     assert ext_resp.status_code == 401
+
+
+def _validation_app(tmp_db: str) -> FastAPI:
+    from fastapi.responses import JSONResponse
+
+    from omnigent.errors import OmnigentError
+
+    store = HarnessCredentialStore(tmp_db, LocalKeySecretCipher.from_raw_key(os.urandom(32)))
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _handle(_request: Any, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    app.include_router(
+        create_harness_credentials_router(store, None, auth_provider=_HeaderAuthProvider()),
+        prefix="/v1",
+    )
+    return app
+
+
+@pytest.mark.parametrize(
+    ("method_path", "body"),
+    [
+        ("/v1/credentials/api-keys/openai", {"api_key": "sk-test-secret", "base_url": 5}),
+        ("/v1/credentials/api-keys/openai", {"api_key": 12345, "extra": "sk-test-secret"}),
+        ("/v1/credentials/harnesses/claude", {"payload": "sk-test-secret"}),
+    ],
+)
+def test_malformed_credential_bodies_never_echo_secrets(
+    db_uri: str, method_path: str, body: dict[str, Any]
+) -> None:
+    client = TestClient(_validation_app(db_uri))
+    unauth = client.put(method_path, json=body)
+    assert unauth.status_code == 401
+    authed = client.put(method_path, json=body, headers={"x-test-user": "alice"})
+    assert authed.status_code == 422
+    for resp in (unauth, authed):
+        assert resp.headers["cache-control"] == "no-store"
+        assert "sk-test-secret" not in resp.text
+        assert "input" not in resp.text
+
+
+def test_unified_put_enforces_length_bounds_without_echo(db_uri: str) -> None:
+    client = TestClient(_validation_app(db_uri))
+    headers = {"x-test-user": "alice"}
+    long_key = "sk-" + "a" * 16000
+    resp = client.put(
+        "/v1/credentials/harnesses/openai",
+        json={"payload": {"api_key": long_key}},
+        headers=headers,
+    )
+    assert resp.status_code == 400 and long_key not in resp.text
+    resp = client.put(
+        "/v1/credentials/harnesses/openai",
+        json={"payload": {"api_key": "sk-ok", "base_url": "h" * 3000}},
+        headers=headers,
+    )
+    assert resp.status_code == 400 and "h" * 100 not in resp.text
