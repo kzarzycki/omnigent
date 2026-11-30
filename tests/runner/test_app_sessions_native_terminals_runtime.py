@@ -2846,6 +2846,7 @@ async def test_auto_create_antigravity_cold_starts_real_conversation(
     assert patch_calls == []  # cold-start no longer records the phantom cascade (#2 data-loss)
     # The RPC reader spawns (it replaced the transcript forwarder).
     assert len(reader_calls) == 1
+    assert reader_calls[0]["resume"] is False
     assert token_calls == (["resolved"] if authenticated else [])
 
 
@@ -3290,7 +3291,7 @@ async def test_auto_create_antigravity_resume_skips_cold_start(
     """
     session_id = "ac8a43ec8a770428cdb9eb718114efc5"
     resume_id = "68caaeac-2eaf-4e2c-9b95-721b022f4903"
-    state, start_cascade_calls, _reader_calls, patch_calls = await _run_antigravity_auto_create(
+    state, start_cascade_calls, reader_calls, patch_calls = await _run_antigravity_auto_create(
         tmp_path,
         monkeypatch,
         session_id=session_id,
@@ -3301,6 +3302,8 @@ async def test_auto_create_antigravity_resume_skips_cold_start(
     assert state is not None
     assert state.conversation_id == resume_id
     assert patch_calls == []
+    assert len(reader_calls) == 1
+    assert reader_calls[0]["resume"] is True
 
 
 @pytest.mark.asyncio
