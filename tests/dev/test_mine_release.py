@@ -431,7 +431,10 @@ def _moved_schedule(monkeypatch: pytest.MonkeyPatch, runs: list[dict]) -> tuple[
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/omnigent")
     monkeypatch.setenv("GITHUB_SHA", "a" * 40)
     monkeypatch.setenv("GITHUB_REF_NAME", "mine")
-    monkeypatch.setenv("GITHUB_WORKFLOW_REF", "example/omnigent/.github/workflows/fork-nightly.yml@refs/heads/mine")
+    monkeypatch.setenv(
+        "GITHUB_WORKFLOW_REF",
+        "example/omnigent/.github/workflows/fork-nightly.yml@refs/heads/mine",
+    )
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     paths: list[str] = []
@@ -479,8 +482,11 @@ def test_fork_nightly_suite_waits_on_the_skip_check() -> None:
     assert check["outputs"] == {"skip": "${{ steps.moved.outputs.skip }}"}
     (moved_step,) = [step for step in check["steps"] if step.get("id") == "moved"]
     assert moved_step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
-    assert moved_step["run"] == "python3 .claude/skills/engineering-loop/scripts/nightly.py moved schedule"
-    # a push run skips `check`; the suite still runs then, and a cancelled run can still be cancelled
+    assert (
+        moved_step["run"]
+        == "python3 .claude/skills/engineering-loop/scripts/nightly.py moved schedule"
+    )
+    # a push run skips `check` and still runs the suite; a cancelled run stays cancellable
     full_suite = jobs["full-suite"]
     assert full_suite["needs"] == "check"
     assert full_suite["if"] == "${{ !cancelled() && needs.check.outputs.skip != 'true' }}"
