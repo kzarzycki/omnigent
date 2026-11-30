@@ -4496,6 +4496,7 @@ def build_codex_native_server(
     terminal_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
     thinking_summaries: bool = False,
+    autocompact_tokens: int | None = None,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -4558,6 +4559,8 @@ def build_codex_native_server(
         and the ``--add-dir`` roots the app-server owns.
     :param thinking_summaries: Ask the model for detailed reasoning summaries
         (:func:`codex_reasoning_summary_overrides`).
+    :param autocompact_tokens: Optional central auto-compaction token cap passed
+        as ``-c model_auto_compact_token_limit=<tokens>`` unless overridden.
     :returns: Configured app-server process wrapper.
     :raises ImportError: If no Codex CLI is available.
     :raises OSError: If Databricks routing was requested but no
@@ -4615,6 +4618,13 @@ def build_codex_native_server(
             for item in (env.get("OTEL_RESOURCE_ATTRIBUTES"), otel_key_values(otel_attributes))
             if item
         )
+    config_overrides.extend(
+        codex_autocompact_overrides(
+            autocompact_tokens,
+            terminal_launch_args=terminal_launch_args,
+            existing_overrides=config_overrides,
+        )
+    )
     config_overrides.extend(codex_model_window_overrides(terminal_launch_args))
     if thinking_summaries:
         config_overrides.extend(codex_reasoning_summary_overrides(terminal_launch_args))
@@ -5577,6 +5587,31 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
         else:
             windows.pop(key, None)
     return [f"{key}={value}" for key, value in windows.items()]
+
+
+def codex_autocompact_overrides(
+    autocompact_tokens: int | None,
+    *,
+    terminal_launch_args: Sequence[str] | None = None,
+    existing_overrides: Sequence[str] = (),
+) -> list[str]:
+    """Return ``model_auto_compact_token_limit=<tokens>`` unless explicitly overridden.
+
+    Leaves Codex's built-in compaction threshold untouched when
+    *autocompact_tokens* is ``None`` or invalid, and yields to any explicit
+    ``model_auto_compact_token_limit`` already present in *terminal_launch_args*
+    or *existing_overrides*.
+    """
+    from omnigent.autocompact import CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY, parse_autocompact_tokens
+
+    parsed = parse_autocompact_tokens(autocompact_tokens, source="codex autocompact_tokens")
+    if parsed is None:
+        return []
+    for override in (*existing_overrides, *codex_model_window_overrides(terminal_launch_args)):
+        key, sep, _ = override.partition("=")
+        if sep and key.strip() == CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY:
+            return []
+    return [f"{CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY}={parsed}"]
 
 
 _CODEX_REASONING_SUMMARY_KEY = "model_reasoning_summary"

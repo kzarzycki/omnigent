@@ -1358,6 +1358,7 @@ def register_core_routes(
                 harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 thinking_summaries=thinking_summaries,
+                autocompact_tokens=host_registry.autocompact_tokens,
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
                     if target.conv.inference_snapshot
@@ -1944,6 +1945,7 @@ def register_core_routes(
                     lambda body: _rc.post("/v1/sessions", json=body, timeout=10.0),
                     payload_options=lambda: {"suppress_recovery_turn": True},
                     ids_only_on_build_error=True,
+                    autocompact_tokens=getattr(request.app.state, "autocompact_tokens", None),
                 )
             except (httpx.HTTPError, ConnectionError):
                 _logger.warning(
@@ -4442,6 +4444,9 @@ def register_core_routes(
                                 "/v1/sessions", json=body, timeout=10.0
                             ),
                             payload_options=lambda: {"suppress_recovery_turn": side_chat},
+                            autocompact_tokens=getattr(
+                                request.app.state, "autocompact_tokens", None
+                            ),
                         )
                     except (httpx.HTTPError, ConnectionError):
                         # ConnectionError covers a tunnel close mid-POST
