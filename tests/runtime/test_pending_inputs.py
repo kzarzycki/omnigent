@@ -1168,3 +1168,32 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
+
+
+def test_sender_session_id_survives_record_drain_skip_and_restore() -> None:
+    """Verified peer sender_session_id survives drain, skip, and rollback restore."""
+    pending_inputs.record(
+        "conv",
+        [_text_block("first peer note")],
+        created_by="alice@example.com",
+        sender_session_id="conv_peer_a",
+        stable_id="a" * 32,
+    )
+    pending_inputs.record(
+        "conv",
+        [_text_block("second peer note")],
+        created_by="alice@example.com",
+        sender_session_id="conv_peer_b",
+        stable_id="b" * 32,
+    )
+
+    match = pending_inputs.resolve_matching_text("conv", "second peer note")
+    assert match.matched is not None
+    assert match.matched.sender_session_id == "conv_peer_b"
+    assert len(match.skipped) == 1
+    assert match.skipped[0].sender_session_id == "conv_peer_a"
+
+    pending_inputs.restore("conv", match.skipped[0])
+    redrained = pending_inputs.resolve("conv", match.skipped[0].pending_id)
+    assert redrained is not None
+    assert redrained.sender_session_id == "conv_peer_a"

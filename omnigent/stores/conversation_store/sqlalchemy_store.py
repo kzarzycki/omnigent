@@ -4395,6 +4395,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned_owner: str | None = None,
         title: str | None = None,
         root_conversation_ids: Sequence[str] | None = None,
+        host_id: str | None = None,
+        updated_after: int | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -4678,6 +4680,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.agent_id == agent_id)
             if title is not None:
                 stmt = stmt.where(SqlConversation.title == title)
+            if updated_after is not None:
+                stmt = stmt.where(SqlConversation.updated_at >= updated_after)
+            if host_id is not None:
+                try:
+                    normalized_host_id = uuid_to_bytes(host_id).hex()
+                except ValueError:
+                    return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+                host_stmt = select(SqlConversationMetadata.id).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.host_id == normalized_host_id,
+                )
+                if self._conv_engine is self._engine:
+                    stmt = stmt.where(SqlConversation.id.in_(host_stmt))
+                else:
+                    if qualifying_ids is not None:
+                        host_stmt = host_stmt.where(SqlConversationMetadata.id.in_(qualifying_ids))
+                    with self._session("list_conversations") as meta_sess:
+                        host_member_ids = list(meta_sess.execute(host_stmt).scalars())
+                    stmt = stmt.where(SqlConversation.id.in_(host_member_ids))
             if search_query:
                 pattern = _like_contains_pattern(search_query)
                 title_match = func.lower(SqlConversation.title).like(pattern, escape=_LIKE_ESCAPE)

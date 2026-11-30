@@ -238,6 +238,7 @@ class DrainedInput:
     pending_id: str
     content: list[dict[str, Any]]
     created_by: str | None = None
+    sender_session_id: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     interrupted: bool = False
@@ -293,6 +294,9 @@ class _Entry:
         e.g. ``"alice@example.com"``. ``None`` when unknown. Persisted
         through to the committed item so ``session.input.consumed``
         carries the correct author on all clients.
+    :param sender_session_id: Verified source session id for orchestrated
+        ``session_message`` inputs. Preserved onto the persisted native item so
+        history provenance classifies peer messages as ``origin="session"``.
     :param created_at: ``time.monotonic()`` timestamp at record time,
         used only for TTL eviction.
     :param held: ``True`` while a persist in progress has drained this entry
@@ -312,6 +316,7 @@ class _Entry:
     pending_id: str
     content: list[dict[str, Any]]
     created_by: str | None = None
+    sender_session_id: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
@@ -376,6 +381,7 @@ def record(
     stable_id: str | None = None,
     *,
     background_titles_enabled: bool = True,
+    sender_session_id: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -399,6 +405,8 @@ def record(
         directly as the persisted item's id so the store-level append is
         idempotent across client retries. ``None`` for clients that do not
         send one.
+    :param sender_session_id: Verified source session id for orchestrated
+        ``session_message`` inputs, preserved onto the persisted native item.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -420,6 +428,7 @@ def record(
             pending_id=pending_id,
             content=copy.deepcopy(content),
             created_by=created_by,
+            sender_session_id=sender_session_id,
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
         )
@@ -782,6 +791,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         pending_id=drained.pending_id,
         content=copy.deepcopy(drained.content),
         created_by=drained.created_by,
+        sender_session_id=drained.sender_session_id,
         stable_id=drained.stable_id,
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
@@ -1008,6 +1018,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         pending_id=entry.pending_id,
         content=copy.deepcopy(entry.content),
         created_by=entry.created_by,
+        sender_session_id=entry.sender_session_id,
         stable_id=entry.stable_id,
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
