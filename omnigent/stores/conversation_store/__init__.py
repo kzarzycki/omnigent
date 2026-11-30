@@ -1114,6 +1114,8 @@ class ConversationStore(ABC):
         pinned_owner: str | None = None,
         title: str | None = None,
         root_conversation_ids: Sequence[str] | None = None,
+        host_id: str | None = None,
+        updated_after: int | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.

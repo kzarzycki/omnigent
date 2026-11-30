@@ -4070,6 +4070,9 @@ class SessionMessageItem(_SessionItemCommon):
         preserved user input; omitted when ``False``.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
+    :param sender_session_id: Verified source session ID populated
+        server-side on ``session_message`` orchestration events; omitted
+        when unset.
     :param interrupted: ``True`` for a partial assistant response from an
         interrupted turn; omitted when ``False``.
     :param stream_message_id: Native live-preview stream finalized by this
@@ -4087,6 +4090,7 @@ class SessionMessageItem(_SessionItemCommon):
     is_meta: bool = False
     user_authored: bool = False
     subagent_return_id: str | None = None
+    sender_session_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
     phase: str | None = None

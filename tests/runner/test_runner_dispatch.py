@@ -7693,12 +7693,19 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
 
     assert out["items"] == [
         {
+            "id": "i1",
+            "created_at": None,
             "type": "function_call",
             "tool": "search",
             "args": '{"query":"auth"}',
         },
-        {"type": "function_call_output", "output": '{"matches": 2}'},
-        {"type": "response.error"},
+        {
+            "id": "i2",
+            "created_at": None,
+            "type": "function_call_output",
+            "output": '{"matches": 2}',
+        },
+        {"id": "i3", "created_at": None, "type": "response.error"},
     ]
 
 
@@ -7748,8 +7755,22 @@ async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> No
         )
 
     assert out["items"] == [
-        {"type": "message", "role": "assistant", "text": ""},
-        {"type": "message", "role": "assistant", "text": "first second"},
+        {
+            "id": "i1",
+            "created_at": None,
+            "type": "message",
+            "role": "assistant",
+            "origin": "assistant",
+            "text": "",
+        },
+        {
+            "id": "i2",
+            "created_at": None,
+            "type": "message",
+            "role": "assistant",
+            "origin": "assistant",
+            "text": "first second",
+        },
     ]
 
 
@@ -7802,11 +7823,15 @@ async def test_session_peek_rest_truncates_tool_call_and_result_windows() -> Non
 
     assert out["items"] == [
         {
+            "id": "i1",
+            "created_at": None,
             "type": "function_call",
             "tool": "search",
             "args": "defgh [truncated]",
         },
         {
+            "id": "i2",
+            "created_at": None,
             "type": "function_call_output",
             "output": "34567 [truncated]",
         },
@@ -8843,6 +8868,9 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "status": "running",
             "runner_id": "r1",
             "runner_online": True,
+            "host_id": None,
+            "created_at": None,
+            "updated_at": None,
             "parent_session_id": None,
             "created_by_session_id": "conv_x",
             "family": None,
@@ -8854,6 +8882,9 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "status": "idle",
             "runner_id": "r1",
             "runner_online": True,
+            "host_id": None,
+            "created_at": None,
+            "updated_at": None,
             "parent_session_id": None,
             "created_by_session_id": None,
             "family": None,
@@ -10263,6 +10294,281 @@ async def test_sys_session_get_info_reports_null_readiness_without_host() -> Non
 
     assert json.loads(output)["configured_harnesses"] is None
     assert host_calls == []
+
+
+@pytest.mark.asyncio
+async def test_sys_session_get_info_projects_extended_fields_and_opt_in_usage() -> None:
+    """``sys_session_get_info`` always projects core fields and gates usage on include_usage."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    seen_usage_flags: list[str] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target":
+            seen_usage_flags.append(request.url.params["include_usage"])
+            with_usage = request.url.params["include_usage"] == "true"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "agent_id": "ag_1",
+                    "agent_name": "researcher",
+                    "harness": "claude-sdk",
+                    "status": "failed",
+                    "archived": True,
+                    "created_at": 1700000001,
+                    "updated_at": 1700000099,
+                    "title": "Debug run",
+                    "labels": {"env": "prod", "team": "core"},
+                    "root_conversation_id": "conv_root",
+                    "last_task_error": {"code": "tool_error", "message": "boom"},
+                    "pending_inputs": [{"pending_id": "p1"}, {"pending_id": "p2"}],
+                    "usage_by_model": (
+                        {"claude-opus-4-8": {"input_tokens": 100, "output_tokens": 40}}
+                        if with_usage
+                        else None
+                    ),
+                    "total_cost_usd": 0.42 if with_usage else None,
+                    "usage_included": with_usage,
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        without = json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target"}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+        with_usage = json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target", "include_usage": True}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+        invalid = json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target", "include_usage": "yes"}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+
+    assert seen_usage_flags == ["false", "true"]
+    for payload in (without, with_usage):
+        assert payload["archived"] is True
+        assert payload["created_at"] == 1700000001
+        assert payload["harness"] == "claude-sdk"
+        assert payload["labels"] == {"env": "prod", "team": "core"}
+        assert payload["root_conversation_id"] == "conv_root"
+        assert payload["last_task_error"] == {"code": "tool_error", "message": "boom"}
+        assert payload["pending_inputs_count"] == 2
+    assert "usage_by_model" not in without
+    assert "total_cost_usd" not in without
+    assert "usage_included" not in without
+    assert with_usage["usage_by_model"] == {
+        "claude-opus-4-8": {"input_tokens": 100, "output_tokens": 40}
+    }
+    assert with_usage["total_cost_usd"] == 0.42
+    assert with_usage["usage_included"] is True
+    assert "include_usage" in invalid["error"]
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_provenance_and_cursor_pagination() -> None:
+    """REST history emits authoritative origin, ids, timestamps, and forwards cursors."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    seen_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            params = dict(request.url.params)
+            seen_params.append(params)
+            if params.get("order") == "desc" and "after" not in params and "before" not in params:
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "m5",
+                                "created_at": 105,
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "reply"}],
+                            },
+                            {
+                                "id": "m4",
+                                "created_at": 104,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "sched"}],
+                            },
+                            {
+                                "id": "m3",
+                                "created_at": 103,
+                                "type": "message",
+                                "role": "user",
+                                "is_meta": True,
+                                "created_by": "alice@example.com",
+                                "content": [{"type": "input_text", "text": "skill"}],
+                            },
+                            {
+                                "id": "m2",
+                                "created_at": 102,
+                                "type": "message",
+                                "role": "user",
+                                "created_by": "alice@example.com",
+                                "sender_session_id": "conv_sender",
+                                "content": [{"type": "input_text", "text": "peer"}],
+                            },
+                            {
+                                "id": "m1",
+                                "created_at": 101,
+                                "type": "message",
+                                "role": "user",
+                                "created_by": "alice@example.com",
+                                "content": [{"type": "input_text", "text": "human"}],
+                            },
+                        ],
+                        "first_id": "m5",
+                        "last_id": "m1",
+                        "has_more": True,
+                    },
+                )
+            if params.get("before") == "m1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "m0",
+                                "created_at": 100,
+                                "type": "message",
+                                "role": "user",
+                                "created_by": "alice@example.com",
+                                "content": [{"type": "input_text", "text": "0123456789"}],
+                            }
+                        ],
+                        "first_id": "m0",
+                        "last_id": "m0",
+                        "has_more": False,
+                    },
+                )
+            if params.get("order") == "desc" and params.get("after") == "m3":
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "m2",
+                                "created_at": 102,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "peer"}],
+                            },
+                            {
+                                "id": "m1",
+                                "created_at": 101,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "human"}],
+                            },
+                        ],
+                        "first_id": "m2",
+                        "last_id": "m1",
+                        "has_more": False,
+                    },
+                )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "researcher:auth"})
+        raise AssertionError(f"unexpected {request.url}")
+
+    async with _session_query_client(handler) as client:
+        tail = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", "tail_items": 5}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        before_page = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "before": "m1",
+                        "content_max_chars": 4,
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        desc_page = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "order": "desc",
+                        "after": "m3",
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        bad_before = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", "before": ""}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert tail["first_id"] == "m1"
+    assert tail["last_id"] == "m5"
+    assert tail["has_more"] is True
+    assert [(i["id"], i["created_at"], i["origin"]) for i in tail["items"]] == [
+        ("m1", 101, "human"),
+        ("m2", 102, "session"),
+        ("m3", 103, "system"),
+        ("m4", 104, "system"),
+        ("m5", 105, "assistant"),
+    ]
+    assert tail["items"][0]["created_by"] == "alice@example.com"
+    assert tail["items"][1]["sender_session_id"] == "conv_sender"
+    assert tail["items"][2]["is_meta"] is True
+    assert before_page["first_id"] == "m0"
+    assert before_page["last_id"] == "m0"
+    assert before_page["has_more"] is False
+    assert before_page["items"][0]["text"] == "0123 [truncated]"
+    assert [i["id"] for i in desc_page["items"]] == ["m2", "m1"]
+    assert desc_page["first_id"] == "m2"
+    assert desc_page["last_id"] == "m1"
+    assert seen_params == [
+        {"limit": "5", "order": "desc"},
+        {"limit": "2", "order": "asc", "before": "m1"},
+        {"limit": "2", "order": "desc", "after": "m3"},
+    ]
+    assert "before must be a non-empty item ID string" in bad_before["error"]
 
 
 @pytest.mark.asyncio
