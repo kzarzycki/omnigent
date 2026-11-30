@@ -279,6 +279,7 @@ async def test_create_app_falls_back_to_permission_store_storage_location(tmp_pa
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=auth_provider,
+        account_store=SqlAlchemyAccountStore(db_uri),
         feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
     )
     assert app.state.approval_broker is not None
