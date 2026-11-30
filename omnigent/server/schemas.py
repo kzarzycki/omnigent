@@ -4794,6 +4794,47 @@ class SessionUsageEvent(_SSEEventBase):
     usage_by_model: dict[str, ModelUsage] | None = None
 
 
+class SessionCircuitBreakerEvent(_SSEEventBase):
+    """
+    A burn-rate circuit-breaker action on a root session's spawn tree.
+
+    Emitted on the root session when the breaker warns, interrupts, escalates to a
+    hard stop, or is resumed, so the Inbox card and UI banner subscribe here instead
+    of re-implementing the breaker.
+
+    :param type: Always ``"session.circuit_breaker"``.
+    :param conversation_id: The root session the action applies to.
+    :param action: ``"warn"``, ``"interrupt"``, ``"escalate_stop"`` or ``"resume"``.
+    :param scope: ``"session"`` (the spawn tree) or ``"user"`` (the owner's fleet).
+    :param signal: The signal that tripped, e.g. ``"usd"``, ``"weighted_tokens"``,
+        ``"raw_tokens"``, ``"quota_velocity"`` or ``"retry_loop"``; empty on a resume.
+    :param mode: ``"audit"`` or ``"enforce"``.
+    :param reason: Human-readable reason shown to the user.
+    :param value: The measured level of the signal, e.g. ``6.4`` (USD).
+    :param threshold: The level it was compared with, e.g. ``5.0``.
+    :param window_seconds: The sliding window the value covers, e.g. ``600``.
+    :param target_session_ids: Sessions interrupted or stopped by the action.
+    :param recent_tool_calls: Up to five latest tool calls, newest last, each
+        ``{"tool": "bash", "is_error": false}``.
+
+    Category: **transient** (SSE-only). The persisted fence is a server-internal label
+    on the root session.
+    """
+
+    type: Literal["session.circuit_breaker"]
+    conversation_id: str
+    action: Literal["warn", "interrupt", "escalate_stop", "resume"]
+    scope: Literal["session", "user"]
+    signal: str = ""
+    mode: Literal["audit", "enforce"] = "enforce"
+    reason: str = ""
+    value: float | None = None
+    threshold: float | None = None
+    window_seconds: float | None = None
+    target_session_ids: list[str] | None = None
+    recent_tool_calls: list[dict[str, Any]] | None = None
+
+
 class SessionModelEvent(_SSEEventBase):
     """
     Active-model report from a harness integration.
@@ -6408,6 +6449,7 @@ ServerStreamEvent = Annotated[
     SessionStatusEvent
     | SessionUsageEvent
     | SessionModelEvent
+    | SessionCircuitBreakerEvent
     | SessionTitleEvent
     | SessionReasoningEffortEvent
     | SessionCollaborationModeEvent
