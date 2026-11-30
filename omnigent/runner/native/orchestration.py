@@ -10456,13 +10456,7 @@ async def _auto_create_claude_terminal(
     claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
     from omnigent.autocompact import resolve_effective_autocompact_tokens
-    from omnigent.harnesses.claude_native.bridge import _arg_value
 
-    _claude_spec = _unwrap_resolved_spec(agent_spec)
-    _claude_spec_window = (
-        _claude_spec.executor.context_window if isinstance(_claude_spec, AgentSpec) else None
-    )
-    _claude_effective_model = _arg_value(tuple(claude_args), "--model") or launch_model
     _claude_autocompact_tokens = resolve_effective_autocompact_tokens(
         session_id=session_id,
         agent_spec=agent_spec,
@@ -10488,9 +10482,8 @@ async def _auto_create_claude_terminal(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
                 autocompact_tokens=_claude_autocompact_tokens,
-                model=_claude_effective_model,
-                spec_context_window=_claude_spec_window,
-                model_override=session_model_override,
+                launch_args=tuple(claude_args),
+                cwd=str(workspace),
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
