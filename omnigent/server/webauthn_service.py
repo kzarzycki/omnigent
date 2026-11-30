@@ -3,6 +3,11 @@
 Wraps Duo Labs ``webauthn`` (py_webauthn) so no cryptographic WebAuthn parsing
 or signature verification is hand-rolled. Enforces user verification (biometric
 or device PIN) on every registration and approval assertion.
+
+Set ``OMNIGENT_WEBAUTHN_ORIGIN`` explicitly in production rather than relying
+on the request ``Origin`` header fallback. Pending challenges are held in
+process memory (single server process in Stage 1); see
+``docs/APPROVAL_BROKER.md``.
 """
 
 from __future__ import annotations

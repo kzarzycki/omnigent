@@ -478,3 +478,119 @@ async def test_flag_off_keeps_today(tmp_path, monkeypatch) -> None:
         eid = next(iter(result["inputRequests"]))
         orchestration._pending_policy_ask_writes.pop(eid, None)
         backend.call_tool.assert_not_awaited()
+
+
+async def test_timeout_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch) -> None:
+    """An approve overlapping a request timeout returns 410 and never persists a grant."""
+    import threading
+
+    app, broker, backend, owner_headers, runner_headers = _build_gateway_app(
+        tmp_path, timeout_seconds=0.15
+    )
+    _install_ask_policy(monkeypatch)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=_ORIGIN, headers=owner_headers
+    ) as client:
+        passkey = await _enrol_passkey(client)
+        session_id = await _setup_gateway_session(client)
+
+        call_task = asyncio.create_task(_gateway_call(client, session_id, headers=runner_headers))
+        pending = await _wait_for_pending(client)
+        req_id = pending[0]["id"]
+
+        ch_resp = await client.post(
+            f"/v1/approvals/requests/{req_id}/challenge",
+            json={"duration": "until_revoked", "scope": "everywhere"},
+        )
+        assert ch_resp.status_code == 200, ch_resp.text
+        assertion = passkey.authenticate(ch_resp.json()["options"], origin=_ORIGIN)
+
+        # Pause complete_approve mid-flight inside WebAuthn verification until timeout wins.
+        entered_verify = threading.Event()
+        release_verify = threading.Event()
+        real_verify = broker.webauthn.verify_authentication
+
+        def paused_verify(*args, **kwargs):
+            entered_verify.set()
+            assert release_verify.wait(timeout=5.0)
+            return real_verify(*args, **kwargs)
+
+        monkeypatch.setattr(broker.webauthn, "verify_authentication", paused_verify)
+
+        approve_task = asyncio.create_task(
+            client.post(
+                f"/v1/approvals/requests/{req_id}/approve",
+                json={
+                    "challenge_id": ch_resp.json()["challenge_id"],
+                    "duration": "until_revoked",
+                    "scope": "everywhere",
+                    "credential": assertion,
+                },
+            )
+        )
+        await asyncio.to_thread(entered_verify.wait, 5.0)
+        assert entered_verify.is_set()
+
+        # Wait for the parked MCP call to time out first, then let approve finish verifying.
+        rpc_timed_out = await call_task
+        assert "timed out" in rpc_timed_out.json()["error"]["message"].lower()
+        release_verify.set()
+
+        approve_resp = await approve_task
+        assert approve_resp.status_code == 410, approve_resp.text
+        assert broker.list_live_grants("alice") == []
+        assert broker.store.list_live_grants("alice", now=broker.now()) == []
+        backend.call_tool.assert_not_awaited()
+
+        audit = await client.get("/v1/approvals/audit")
+        event_types = {e["event_type"] for e in audit.json()["data"]}
+        assert "timed_out" in event_types
+        assert "approved" not in event_types
+
+
+async def test_deny_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch) -> None:
+    """An approve overlapping or following a deny returns 409 and never persists a grant."""
+    app, broker, backend, owner_headers, runner_headers = _build_gateway_app(
+        tmp_path, timeout_seconds=5.0
+    )
+    _install_ask_policy(monkeypatch)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=_ORIGIN, headers=owner_headers
+    ) as client:
+        passkey = await _enrol_passkey(client)
+        session_id = await _setup_gateway_session(client)
+
+        call_task = asyncio.create_task(_gateway_call(client, session_id, headers=runner_headers))
+        pending = await _wait_for_pending(client)
+        req_id = pending[0]["id"]
+
+        ch_resp = await client.post(
+            f"/v1/approvals/requests/{req_id}/challenge",
+            json={"duration": "1h", "scope": "everywhere"},
+        )
+        assert ch_resp.status_code == 200, ch_resp.text
+        assertion = passkey.authenticate(ch_resp.json()["options"], origin=_ORIGIN)
+
+        deny_resp = await client.post(
+            f"/v1/approvals/requests/{req_id}/deny",
+            json={"reason": "Rejected"},
+        )
+        assert deny_resp.status_code == 200
+        rpc_denied = await call_task
+        assert "Rejected" in rpc_denied.json()["error"]["message"]
+
+        approve_resp = await client.post(
+            f"/v1/approvals/requests/{req_id}/approve",
+            json={
+                "challenge_id": ch_resp.json()["challenge_id"],
+                "duration": "1h",
+                "scope": "everywhere",
+                "credential": assertion,
+            },
+        )
+        assert approve_resp.status_code == 409, approve_resp.text
+        assert broker.list_live_grants("alice") == []
+        assert broker.store.list_live_grants("alice", now=broker.now()) == []
+        backend.call_tool.assert_not_awaited()

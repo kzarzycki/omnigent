@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.server.approval_broker import (
     ApprovalBroker,
+    ApprovalConflictError,
     ApprovalForbiddenError,
     ApprovalInvalidInputError,
     ApprovalNotFoundError,
@@ -157,6 +158,8 @@ def create_approvals_router(
             )
         except ApprovalNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ApprovalConflictError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except ApprovalForbiddenError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ApprovalInvalidInputError, WebAuthnError) as exc:
@@ -171,7 +174,8 @@ def create_approvals_router(
         """Approve a pending request with a card-bound passkey assertion and mint a grant."""
         owner = _owner(request)
         try:
-            grant = broker.complete_approve(
+            grant = await asyncio.to_thread(
+                broker.complete_approve,
                 request_id=request_id,
                 user_id=owner,
                 challenge_id=body.challenge_id,
@@ -182,6 +186,8 @@ def create_approvals_router(
             )
         except ApprovalNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ApprovalConflictError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except ApprovalForbiddenError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ApprovalInvalidInputError as exc:
@@ -201,13 +207,16 @@ def create_approvals_router(
         """Deny a pending approval request; requires no passkey assertion."""
         owner = _owner(request)
         try:
-            broker.deny(
+            await asyncio.to_thread(
+                broker.deny,
                 request_id=request_id,
                 user_id=owner,
                 reason=body.reason if body is not None else None,
             )
         except ApprovalNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ApprovalConflictError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         return {"request_id": request_id, "status": "denied"}
 
     @router.get("/approvals/grants")
