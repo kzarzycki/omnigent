@@ -645,8 +645,15 @@ async def test_resolving_is_refused_without_touching_the_card(
         # Not a descendant: a sibling tree, and a child resolving its parent.
         await _resolve(client, other["id"], asking, question_id, action="dismiss"),
         await _resolve(client, asking, parent["id"], own, action="dismiss"),
-        # The caller's own card.
-        await _resolve(client, parent["id"], parent["id"], own, action="dismiss"),
+        # Answering the caller's own card stays strictly refused (self-dismiss is allowed).
+        await _resolve(
+            client,
+            parent["id"],
+            parent["id"],
+            own,
+            action="answer",
+            answers={"Mine?": "Yes"},
+        ),
         # No such open card, and a malformed verdict.
         await _resolve(client, parent["id"], asking, "question_nope", action="dismiss"),
         await _resolve(client, parent["id"], asking, question_id, action="answer"),

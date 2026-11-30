@@ -3726,3 +3726,490 @@ async def test_antigravity_native_relay_advertises_and_delivers_sys_session_mess
     assert message in json.dumps(captured)
     items = await auth_client.get(f"/v1/sessions/{target['id']}/items")
     assert f"[Message from session {source['id']}]\\n{message}" in items.text
+
+
+# ── Story 1.3: sys_session_message unarchive / offline / prompt status ──────
+
+
+async def test_session_message_archived_refuses_by_default_and_unarchives_when_requested(
+    auth_client, peers, db_uri
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(target["id"], archived=True)
+
+    # Plant a pending archive-stop task to prove unarchive=true cancels it.
+    pending_stop = asyncio.create_task(asyncio.sleep(60))
+    orchestration._pending_archive_stops[target["id"]] = pending_stop
+    try:
+        refused = await _send(auth_client, source, target, "Wake up")
+        assert refused["error_code"] == "session_archived", refused
+        assert store.get_conversation(target["id"]).archived is True
+        assert not captured.get("posts")
+        assert not pending_stop.cancelled()
+
+        # Direct HTTP check verifies HTTP 409 and structured error code.
+        raw = await auth_client.post(
+            f"/v1/sessions/{target['id']}/events",
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+            json={"type": "session_message", "data": {"message": "Wake up"}},
+        )
+        assert raw.status_code == 409, raw.text
+        assert raw.json()["error"]["code"] == "session_archived"
+        assert store.get_conversation(target["id"]).archived is True
+
+        # unarchive=true unarchives, cancels pending archive stop, and delivers.
+        delivered = json.loads(
+            await execute_tool(
+                tool_name="sys_session_message",
+                arguments=json.dumps(
+                    {"session_id": target["id"], "message": "Wake up", "unarchive": True}
+                ),
+                server_client=auth_client,
+                conversation_id=source["id"],
+            )
+        )
+        assert delivered["queued"] is True, delivered
+        assert delivered["pending_elicitations_count"] == 0
+        assert delivered["queued_behind_prompt"] is False
+        assert store.get_conversation(target["id"]).archived is False
+        assert target["id"] not in orchestration._pending_archive_stops
+        await asyncio.sleep(0)
+        assert pending_stop.cancelled()
+        assert "Wake up" in json.dumps(captured)
+    finally:
+        orchestration._pending_archive_stops.pop(target["id"], None)
+        if not pending_stop.done():
+            pending_stop.cancel()
+
+
+@pytest.mark.parametrize("reason", ["edit_shared_caller", "cross_owner_target"])
+async def test_session_message_unarchive_still_enforces_orchestration_source(
+    auth_client, peers, db_uri, reason: str
+) -> None:
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    if reason == "edit_shared_caller":
+        permissions.ensure_user("bob")
+        permissions.grant("bob", source["id"], LEVEL_EDIT)
+    else:
+        bob_session = await _create_session_as(auth_client, "", "bob")
+        permissions.grant("alice", bob_session["id"], LEVEL_EDIT)
+        target = bob_session
+    store.update_conversation(target["id"], archived=True)
+    captured.clear()
+
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps(
+                {"session_id": target["id"], "message": "Do not unarchive", "unarchive": True}
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert "error" in result
+    assert result.get("error_code") != "session_archived"
+    assert store.get_conversation(target["id"]).archived is True
+    assert not captured.get("posts")
+
+
+async def test_session_message_offline_host_returns_host_offline_error_code(
+    auth_client, auth_app, db_uri, monkeypatch
+) -> None:
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events
+
+    source = await _create_session_as(auth_client, "", "alice")
+    target = await _create_session_as(auth_client, "", "alice")
+    auth_client.headers.update(
+        {"X-Forwarded-Email": "alice", **_bind_runner(db_uri, source["id"])}
+    )
+
+    host_id = uuid4().hex
+    auth_app.state.host_store.upsert_on_connect(
+        host_id=host_id,
+        name="offline-laptop",
+        user_id="alice",
+    )
+    auth_app.state.host_store.set_offline(host_id)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(target["id"], host_id, workspace="/repo")
+    monkeypatch.setattr(sessions_mod, "_HOST_RECONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(sessions_mod, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+
+    async def no_runner(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", no_runner)
+
+    result = await _send(auth_client, source, target, "Host offline check")
+    assert result["error_code"] == "host_offline", result
+    assert "offline" in result["error"].lower()
+
+
+async def test_session_message_ack_reports_pending_elicitations_and_blocking_prompt(
+    auth_client, peers
+) -> None:
+    from omnigent.runtime import pending_elicitations, session_stream
+
+    source, target, _ = peers
+    pending_elicitations.reset_for_tests()
+    try:
+        # 1. No pending elicitations.
+        clean = await _send(auth_client, source, target, "Clean check")
+        assert clean["queued"] is True
+        assert clean["pending_elicitations_count"] == 0
+        assert clean["queued_behind_prompt"] is False
+
+        # 2. Only a non-blocking question_* card -> count=1, queued_behind_prompt=False.
+        session_stream.publish(
+            target["id"],
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "question_nonblocking1",
+                "params": {"mode": "form", "message": "Which color?"},
+            },
+        )
+        with_question = await _send(auth_client, source, target, "With question")
+        assert with_question["queued"] is True
+        assert with_question["pending_elicitations_count"] == 1
+        assert with_question["queued_behind_prompt"] is False
+
+        # 3. Add a blocking non-question elicitation -> count=2, queued_behind_prompt=True.
+        session_stream.publish(
+            target["id"],
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "elicit_blocking1",
+                "params": {"mode": "form", "message": "Approve command?"},
+            },
+        )
+        with_blocking = await _send(auth_client, source, target, "With blocking")
+        assert with_blocking["queued"] is True
+        assert with_blocking["pending_elicitations_count"] == 2
+        assert with_blocking["queued_behind_prompt"] is True
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+# ── Story 1.3: sys_session_stop ─────────────────────────────────────────────
+
+
+async def test_session_stop_interrupt_and_stop_for_owned_peer_and_child(
+    auth_client, peers, db_uri
+) -> None:
+    source, target, captured = peers
+    child_resp = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child = child_resp.json()
+
+    interrupted = json.loads(
+        await execute_tool(
+            tool_name="sys_session_stop",
+            arguments=json.dumps({"session_id": target["id"], "mode": "interrupt"}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert interrupted == {
+        "session_id": target["id"],
+        "mode": "interrupt",
+        "stopped": True,
+        "status": "interrupted",
+    }
+    assert any(
+        path == f"/v1/sessions/{target['id']}/events" and body.get("type") == "interrupt"
+        for path, body in captured.get("posts", [])
+    )
+
+    stopped_child = json.loads(
+        await execute_tool(
+            tool_name="sys_session_stop",
+            arguments=json.dumps({"session_id": child["id"], "mode": "stop"}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert stopped_child == {
+        "session_id": child["id"],
+        "mode": "stop",
+        "stopped": True,
+        "status": "stopped",
+    }
+
+
+async def test_session_stop_runnerless_interrupt_falls_back_to_stop_session(
+    auth_client, db_uri, monkeypatch
+) -> None:
+    from omnigent.server.routes.sessions import routes_events
+
+    source = await _create_session_as(auth_client, "", "alice")
+    target = await _create_session_as(auth_client, "", "alice")
+    auth_client.headers.update(
+        {"X-Forwarded-Email": "alice", **_bind_runner(db_uri, source["id"])}
+    )
+
+    async def no_runner(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", no_runner)
+
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_stop",
+            arguments=json.dumps({"session_id": target["id"], "mode": "interrupt"}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert result == {
+        "session_id": target["id"],
+        "mode": "stop",
+        "stopped": True,
+        "status": "stopped",
+    }
+
+
+@pytest.mark.parametrize("mode", ["interrupt", "stop"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["self", "parent", "grandparent", "edit_shared_caller", "cross_owner_target"],
+)
+async def test_session_stop_refuses_self_ancestors_edit_shared_and_cross_owner(
+    auth_client, peers, db_uri, mode: str, scenario: str
+) -> None:
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    caller = source
+
+    if scenario == "self":
+        target = source
+    elif scenario in ("parent", "grandparent"):
+        child_resp = await auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        )
+        assert child_resp.status_code == 201, child_resp.text
+        child = child_resp.json()
+        runner_id = store.get_conversation(source["id"]).runner_id
+        store.set_runner_id(child["id"], runner_id)
+        if scenario == "parent":
+            caller = child
+            target = source
+        else:
+            grandchild_resp = await auth_client.post(
+                "/v1/sessions",
+                json={"agent_id": source["agent_id"], "parent_session_id": child["id"]},
+            )
+            assert grandchild_resp.status_code == 201, grandchild_resp.text
+            grandchild = grandchild_resp.json()
+            store.set_runner_id(grandchild["id"], runner_id)
+            caller = grandchild
+            target = source
+    elif scenario == "edit_shared_caller":
+        permissions.ensure_user("bob")
+        permissions.grant("bob", source["id"], LEVEL_EDIT)
+    elif scenario == "cross_owner_target":
+        bob_session = await _create_session_as(auth_client, "", "bob")
+        permissions.grant("alice", bob_session["id"], LEVEL_EDIT)
+        target = bob_session
+
+    captured.clear()
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_stop",
+            arguments=json.dumps({"session_id": target["id"], "mode": mode}),
+            server_client=auth_client,
+            conversation_id=caller["id"],
+        )
+    )
+    assert "error" in result, result
+    assert not any(
+        body.get("type") in ("interrupt", "stop_session") for _, body in captured.get("posts", [])
+    )
+
+
+# ── Story 1.3: opt-in sys_session_resolve_elicitation ───────────────────────
+
+
+async def test_resolve_elicitation_opt_in_resolves_peer_prompt_and_records_audit(
+    auth_client, peers, monkeypatch
+) -> None:
+    import logging
+
+    from omnigent.debug_logging import audit_event_logger, record_to_row
+    from omnigent.runtime import pending_elicitations, session_stream
+    from omnigent.server import app as server_app
+    from omnigent.server._elicitation_registry import (
+        _harness_elicitation_owners,
+        _harness_elicitation_registry,
+    )
+    from omnigent.spec.types import AgentSpec
+
+    source, target, _ = peers
+    elicitation_id = f"elicit_{uuid4().hex[:12]}"
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    _harness_elicitation_registry[elicitation_id] = future
+    _harness_elicitation_owners[elicitation_id] = target["id"]
+    session_stream.publish(
+        target["id"],
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"mode": "form", "message": "Approve command?"},
+        },
+    )
+    audit_rows: list[dict[str, object]] = []
+
+    class _AuditCapture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            audit_rows.append(record_to_row(record, "server"))
+
+    audit_logger = audit_event_logger()
+    previous_level = audit_logger.level
+    audit_handler = _AuditCapture()
+    audit_logger.addHandler(audit_handler)
+    audit_logger.setLevel(logging.INFO)
+    monkeypatch.setattr(server_app, "debug_sink_enabled", lambda: True)
+    try:
+        # Without opt-in, dispatch fails closed and Future stays pending.
+        refused = json.loads(
+            await execute_tool(
+                tool_name="sys_session_resolve_elicitation",
+                arguments=json.dumps(
+                    {
+                        "session_id": target["id"],
+                        "elicitation_id": elicitation_id,
+                        "action": "accept",
+                    }
+                ),
+                server_client=auth_client,
+                conversation_id=source["id"],
+                agent_spec=AgentSpec(spec_version=1),
+            )
+        )
+        assert "not enabled" in refused["error"]
+        assert not future.done()
+
+        # With explicit opt-in, resolves peer approval and records resolved_by in audit attrs.
+        resolved = json.loads(
+            await execute_tool(
+                tool_name="sys_session_resolve_elicitation",
+                arguments=json.dumps(
+                    {
+                        "session_id": target["id"],
+                        "elicitation_id": elicitation_id,
+                        "action": "accept",
+                        "content": {"approve": True},
+                    }
+                ),
+                server_client=auth_client,
+                conversation_id=source["id"],
+                agent_spec=AgentSpec(spec_version=1, agent_elicitation_resolution=True),
+            )
+        )
+        assert resolved == {
+            "session_id": target["id"],
+            "elicitation_id": elicitation_id,
+            "action": "accept",
+            "resolved": True,
+        }
+        assert future.done()
+        verdict = future.result()
+        assert verdict.action == "accept"
+        assert verdict.content == {"approve": True}
+        assert pending_elicitations.lookup(elicitation_id, conversation_id=target["id"]) is None
+        assert any(
+            isinstance(row.get("attributes"), dict)
+            and row["attributes"].get("resolved_by") == source["id"]
+            for row in audit_rows
+        ), audit_rows
+    finally:
+        audit_logger.removeHandler(audit_handler)
+        audit_logger.setLevel(previous_level)
+        _harness_elicitation_registry.pop(elicitation_id, None)
+        _harness_elicitation_owners.pop(elicitation_id, None)
+        pending_elicitations.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "self",
+        "question_card",
+        "edit_shared_caller",
+        "cross_owner_target",
+        "missing_session_id",
+        "mismatched_source_header",
+    ],
+)
+async def test_resolve_elicitation_server_endpoint_refuses_disallowed_calls(
+    auth_client, peers, db_uri, scenario: str
+) -> None:
+    from omnigent.server._elicitation_registry import (
+        _harness_elicitation_owners,
+        _harness_elicitation_registry,
+    )
+
+    source, target, _ = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+
+    elicitation_id = (
+        f"question_{uuid4().hex[:12]}"
+        if scenario == "question_card"
+        else f"elicit_{uuid4().hex[:12]}"
+    )
+    target_for_body: str | None = target["id"]
+    headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
+
+    if scenario == "self":
+        target_for_body = source["id"]
+        owner_session = source["id"]
+    elif scenario == "edit_shared_caller":
+        permissions.ensure_user("bob")
+        permissions.grant("bob", source["id"], LEVEL_EDIT)
+        owner_session = target["id"]
+    elif scenario == "cross_owner_target":
+        bob_session = await _create_session_as(auth_client, "", "bob")
+        permissions.grant("alice", bob_session["id"], LEVEL_EDIT)
+        target_for_body = bob_session["id"]
+        owner_session = bob_session["id"]
+    elif scenario == "missing_session_id":
+        target_for_body = None
+        owner_session = target["id"]
+    elif scenario == "mismatched_source_header":
+        other = await _create_session_as(auth_client, "", "alice")
+        store.set_runner_id(other["id"], store.get_conversation(source["id"]).runner_id)
+        headers = {ORCHESTRATION_SOURCE_HEADER: other["id"]}
+        owner_session = target["id"]
+    else:
+        owner_session = target["id"]
+
+    future = asyncio.get_running_loop().create_future()
+    _harness_elicitation_registry[elicitation_id] = future
+    _harness_elicitation_owners[elicitation_id] = owner_session
+    try:
+        payload: dict[str, object] = {"action": "accept"}
+        if target_for_body is not None:
+            payload["session_id"] = target_for_body
+        resp = await auth_client.post(
+            f"/v1/sessions/{source['id']}/elicitations/{elicitation_id}/resolve",
+            headers=headers,
+            json=payload,
+        )
+        assert resp.status_code in (400, 403), resp.text
+        assert not future.done()
+    finally:
+        _harness_elicitation_registry.pop(elicitation_id, None)
+        _harness_elicitation_owners.pop(elicitation_id, None)

@@ -74,6 +74,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
+        "sys_session_stop",
         "ui_open_file",
         "sys_session_keep",
         "sys_ask_user_question",
