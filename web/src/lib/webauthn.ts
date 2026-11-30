@@ -85,13 +85,45 @@ export interface SerializedAuthenticationCredential {
   };
 }
 
-export async function createPasskeyCredential(
+/** Copy of `obj` without `undefined`/`null` members (Android Credential Manager and password-manager shims choke on them). */
+function compact<T extends object>(obj: T): T {
+  return Object.fromEntries(
+    Object.entries(obj).filter(([, v]) => v !== undefined && v !== null),
+  ) as T;
+}
+
+interface JsonParsers {
+  parseCreationOptionsFromJSON?: (json: unknown) => PublicKeyCredentialCreationOptions;
+  parseRequestOptionsFromJSON?: (json: unknown) => PublicKeyCredentialRequestOptions;
+}
+
+function nativeParsers(): JsonParsers {
+  return (typeof PublicKeyCredential !== "undefined" ? PublicKeyCredential : {}) as JsonParsers;
+}
+
+function toDescriptors(creds: ServerCredentialDescriptor[]): PublicKeyCredentialDescriptor[] {
+  return creds.map((cred) => compact({ ...cred, id: base64UrlToBuffer(cred.id) }));
+}
+
+/** Build creation options with no `undefined` keys; prefers the native WebAuthn L3 JSON parser. */
+export function buildCreationOptions(
   serverOptions: ServerRegistrationOptions,
-): Promise<SerializedRegistrationCredential> {
-  if (!isWebAuthnSupported()) {
-    throw new Error("Passkeys (WebAuthn) are not supported in this browser");
+): PublicKeyCredentialCreationOptions {
+  const json = compact({
+    ...serverOptions,
+    excludeCredentials: serverOptions.excludeCredentials?.length
+      ? serverOptions.excludeCredentials
+      : undefined,
+  });
+  const native = nativeParsers().parseCreationOptionsFromJSON;
+  if (typeof native === "function") {
+    try {
+      return native.call(PublicKeyCredential, json);
+    } catch {
+      // fall through to the manual conversion
+    }
   }
-  const publicKey: PublicKeyCredentialCreationOptions = {
+  return compact({
     rp: serverOptions.rp,
     user: {
       id: base64UrlToBuffer(serverOptions.user.id),
@@ -103,11 +135,50 @@ export async function createPasskeyCredential(
     timeout: serverOptions.timeout,
     attestation: serverOptions.attestation,
     authenticatorSelection: serverOptions.authenticatorSelection,
-    excludeCredentials: serverOptions.excludeCredentials?.map((cred) => ({
-      ...cred,
-      id: base64UrlToBuffer(cred.id),
-    })),
-  };
+    excludeCredentials: serverOptions.excludeCredentials?.length
+      ? toDescriptors(serverOptions.excludeCredentials)
+      : undefined,
+  });
+}
+
+/** Build request options with no `undefined` keys; prefers the native WebAuthn L3 JSON parser. */
+export function buildRequestOptions(
+  serverOptions: ServerAuthenticationOptions,
+): PublicKeyCredentialRequestOptions {
+  const userVerification = serverOptions.userVerification ?? "required";
+  const json = compact({
+    ...serverOptions,
+    userVerification,
+    allowCredentials: serverOptions.allowCredentials?.length
+      ? serverOptions.allowCredentials
+      : undefined,
+  });
+  const native = nativeParsers().parseRequestOptionsFromJSON;
+  if (typeof native === "function") {
+    try {
+      return native.call(PublicKeyCredential, json);
+    } catch {
+      // fall through to the manual conversion
+    }
+  }
+  return compact({
+    challenge: base64UrlToBuffer(serverOptions.challenge),
+    rpId: serverOptions.rpId,
+    timeout: serverOptions.timeout,
+    userVerification,
+    allowCredentials: serverOptions.allowCredentials?.length
+      ? toDescriptors(serverOptions.allowCredentials)
+      : undefined,
+  });
+}
+
+export async function createPasskeyCredential(
+  serverOptions: ServerRegistrationOptions,
+): Promise<SerializedRegistrationCredential> {
+  if (!isWebAuthnSupported()) {
+    throw new Error("Passkeys (WebAuthn) are not supported in this browser");
+  }
+  const publicKey = buildCreationOptions(serverOptions);
 
   const credential = (await navigator.credentials.create({
     publicKey,
@@ -116,8 +187,13 @@ export async function createPasskeyCredential(
     throw new Error("Passkey registration was cancelled");
   }
   const response = credential.response as AuthenticatorAttestationResponse;
-  const transports =
-    typeof response.getTransports === "function" ? response.getTransports() : undefined;
+  let transports: string[] | undefined;
+  try {
+    transports =
+      typeof response.getTransports === "function" ? response.getTransports() : undefined;
+  } catch {
+    transports = undefined;
+  }
   return {
     id: credential.id,
     rawId: bufferToBase64Url(credential.rawId),
@@ -136,16 +212,7 @@ export async function getPasskeyAssertion(
   if (!isWebAuthnSupported()) {
     throw new Error("Passkeys (WebAuthn) are not supported in this browser");
   }
-  const publicKey: PublicKeyCredentialRequestOptions = {
-    challenge: base64UrlToBuffer(serverOptions.challenge),
-    rpId: serverOptions.rpId,
-    timeout: serverOptions.timeout,
-    userVerification: serverOptions.userVerification ?? "required",
-    allowCredentials: serverOptions.allowCredentials?.map((cred) => ({
-      ...cred,
-      id: base64UrlToBuffer(cred.id),
-    })),
-  };
+  const publicKey = buildRequestOptions(serverOptions);
 
   const credential = (await navigator.credentials.get({
     publicKey,
@@ -165,4 +232,53 @@ export async function getPasskeyAssertion(
       ...(response.userHandle ? { userHandle: bufferToBase64Url(response.userHandle) } : {}),
     },
   };
+}
+
+export type PasskeyStep = "begin" | "create" | "finish" | "proof";
+
+export class PasskeyStepError extends Error {
+  readonly step: PasskeyStep;
+  override readonly cause: unknown;
+  constructor(step: PasskeyStep, cause: unknown) {
+    const name = cause instanceof Error ? cause.name : "Error";
+    const message = cause instanceof Error ? cause.message : String(cause);
+    super(`${stepLabel(step)} failed (${name}: ${message})`);
+    this.name = "PasskeyStepError";
+    this.step = step;
+    this.cause = cause;
+  }
+}
+
+function stepLabel(step: PasskeyStep): string {
+  switch (step) {
+    case "begin":
+      return "Starting enrolment";
+    case "proof":
+      return "Confirming with an existing passkey";
+    case "create":
+      return "Creating the passkey on this device";
+    case "finish":
+      return "Saving the passkey on the server";
+  }
+}
+
+/** Friendly recovery advice for browser/authenticator errors raised during `navigator.credentials.*`. */
+export function passkeyRecoveryHint(step: PasskeyStep, cause: unknown): string | null {
+  if (step !== "create" && step !== "proof") return null;
+  const name = cause instanceof Error ? cause.name : "";
+  const message = cause instanceof Error ? cause.message : "";
+  if (name === "NotAllowedError") {
+    return "The request was cancelled or timed out. Try again and approve the prompt.";
+  }
+  if (name === "InvalidStateError") {
+    return "A passkey for this account already exists on this device. Use a different authenticator or remove the old one.";
+  }
+  if (
+    name === "UnknownError" ||
+    name === "NotSupportedError" ||
+    /web authentication service/i.test(message)
+  ) {
+    return "Your device's passkey provider could not complete the request. Retry; if it keeps failing, check Android Settings → Passwords & passkeys (or your password manager's passkey setting), pick a provider, or use the device's built-in passkey.";
+  }
+  return null;
 }
