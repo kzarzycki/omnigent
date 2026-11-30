@@ -61,6 +61,7 @@ import {
   InboxIcon,
   LightbulbIcon,
   Loader2Icon,
+  ShieldAlertIcon,
   SquarePenIcon,
   ChevronDownIcon,
   type LucideIcon,
@@ -131,9 +132,12 @@ import {
 } from "@/lib/localElicitationResolutions";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
+  CIRCUIT_BREAKER_KIND_LABEL,
+  CIRCUIT_BREAKER_TOPIC,
   DISMISS_REASONS,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
+  suggestionCircuitBreakerCard,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionPreview,
@@ -646,16 +650,30 @@ export function InboxPage() {
         navigate(newSessionLocation(action.prompt, []));
       };
       const fromAdvisor = isAdvisorItem(item);
+      // The server posts burn-rate alerts itself; they get their own kind and tile.
+      const breakerCard = suggestionCircuitBreakerCard(item.media);
+      const isBreakerAlert = item.topic === CIRCUIT_BREAKER_TOPIC || breakerCard !== null;
       return (
         <InboxCard
           key={entry.key}
           testId="inbox-suggestion"
-          dataKind={item.kind}
-          tile={<KindTile icon={LightbulbIcon} tone="gray" />}
+          dataKind={isBreakerAlert ? "circuit-breaker" : item.kind}
+          tile={
+            isBreakerAlert ? (
+              <KindTile
+                icon={ShieldAlertIcon}
+                tone={breakerCard?.stage === "warning" ? "yellow" : "red"}
+              />
+            ) : (
+              <KindTile icon={LightbulbIcon} tone="gray" />
+            )
+          }
           kindLabel={
-            fromAdvisor
-              ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
-              : suggestionKindLabel(item.kind)
+            isBreakerAlert
+              ? CIRCUIT_BREAKER_KIND_LABEL
+              : fromAdvisor
+                ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
+                : suggestionKindLabel(item.kind)
           }
           title={item.title}
           preview={suggestionPreview(item.bodyMd)}
@@ -669,10 +687,15 @@ export function InboxPage() {
           <FileViewerContext.Provider value={null}>
             <FilePathAwareMessageResponse>{item.bodyMd}</FilePathAwareMessageResponse>
           </FileViewerContext.Provider>
-          <SuggestionMedia media={item.media} />
+          <SuggestionMedia
+            media={item.media}
+            // The server marks the alert done too; repeating that is harmless.
+            onCircuitBreakerResolved={() => resolve({ resolution: "already_done" })}
+          />
           <SuggestionLinks item={item} />
-          {/* Omni Advisor runs in hidden sessions; any other agent's session is the source. */}
-          {!fromAdvisor && (
+          {/* Omni Advisor runs in hidden sessions; any other agent's session is the source.
+              A breaker card already links the session it is about. */}
+          {!fromAdvisor && !isBreakerAlert && (
             <SuggestionOrigin
               sessionId={item.sourceSessionId}
               row={rowsById.get(item.sourceSessionId)}

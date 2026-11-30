@@ -83,7 +83,9 @@ for a later APM or multi-replica backend.
   tool calls and an escalation status (`Warning`, `Interrupted & fenced`, `Escalated — session
   stopped`). Later steps of the same incident rewrite that card in place (and show it as unread
   again) instead of adding another. It carries **Resume & Snooze** (`30m`, `2h`, `this session`)
-  and **Hard Stop Now** buttons; a session that is open shows the same controls in a banner.
+  and **Hard Stop Now** buttons; a session that is open shows the same controls in a banner. The
+  card appears wherever the Inbox does (the `user_inbox` feature, on by default); the banner does not
+  depend on it.
   The cards are server-posted Inbox items, outside the agent's per-session Inbox allowance.
 * **Routes** (owner only; the session's own runner credentials are refused with 403, so an agent can
   never un-fence or snooze itself, or loosen its limits):
