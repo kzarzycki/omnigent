@@ -2382,6 +2382,12 @@ def _parse_compaction(
     """
     if raw is None:
         return None
+    raw_autocompact = raw.get("autocompact_tokens")
+    autocompact_tokens = (
+        _parse_int_field(raw_autocompact, "compaction.autocompact_tokens")
+        if raw_autocompact is not None
+        else None
+    )
     return CompactionConfig(
         trigger_threshold=_parse_float_field(
             raw.get("trigger_threshold", 0.8),
@@ -2391,6 +2397,7 @@ def _parse_compaction(
             raw.get("recent_window", 5),
             "compaction.recent_window",
         ),
+        autocompact_tokens=autocompact_tokens,
     )
 
 

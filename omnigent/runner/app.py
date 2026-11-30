@@ -2955,6 +2955,7 @@ def create_runner_app(
         session_id: str,
         agent_id: str,
     ) -> _SessionInitContext:
+        from omnigent.autocompact import set_session_autocompact_tokens
         from omnigent.config import set_session_harness_telemetry
         from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -2962,6 +2963,7 @@ def create_runner_app(
             raise ValueError("session initialization envelope identity mismatch")
         validate_runner_inference_config(envelope.snapshot.inference_config)
         set_session_harness_telemetry(session_id, envelope.snapshot.harness_telemetry)
+        set_session_autocompact_tokens(session_id, envelope.snapshot.autocompact_tokens)
 
         global _server_version, _server_accepts_inferred_status
         global _server_accepts_input_only_failures
@@ -10478,7 +10480,17 @@ def _build_spawn_env_from_spec(
         )
 
         if harness == "claude-sdk":
-            env = _build_claude_sdk_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            from omnigent.autocompact import resolve_effective_autocompact_tokens
+
+            env = _build_claude_sdk_spawn_env(
+                effective_spec,
+                cwd=cwd,
+                workdir=workdir,
+                autocompact_tokens=resolve_effective_autocompact_tokens(
+                    session_id=session_id,
+                    agent_spec=effective_spec,
+                ),
+            )
         elif harness == "codex":
             env = _build_codex_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             env["HARNESS_CODEX_SKILLS_DIR"] = (
