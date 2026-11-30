@@ -24,6 +24,7 @@ from omnigent.db.utils import (
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SERVER_ITEM_KEY_PREFIX,
     DuplicateInboxItemError,
     InboxItemStore,
     InboxItemTooLargeError,
@@ -185,13 +186,16 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
     def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItem:
         item_id = uuid.uuid4().hex
         created_at = now_epoch()
+        server_posted = item.dedupe_key.startswith(SERVER_ITEM_KEY_PREFIX)
         # Counting stops at the cap, so a session's row count never grows the query.
+        # Items the server posted on the session's behalf are not the agent's.
         posted = (
             select(SqlInboxItem.id)
             .where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == item.user_id,
                 SqlInboxItem.source_session_id == item.source_session_id,
+                ~SqlInboxItem.dedupe_key.startswith(SERVER_ITEM_KEY_PREFIX),
             )
             .limit(INBOX_ITEMS_PER_SESSION)
             .subquery()
@@ -200,7 +204,10 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
 
         def write(session: Session) -> InboxItem:
             require_active_account(session, item.user_id)
-            if session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION:
+            if (
+                not server_posted
+                and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
+            ):
                 raise InboxSessionCapError(item.source_session_id)
             if retire_item_id is not None:
                 retired = self._owned_row(session, retire_item_id, item.user_id, for_update=True)
@@ -333,6 +340,49 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         )
         with self._session("count_unread_inbox_items") as session:
             return int(session.execute(select(func.count()).select_from(bounded)).scalar_one())
+
+    def replace_content(
+        self,
+        item_id: str,
+        user_id: str,
+        *,
+        title: str,
+        body_md: str,
+        links: list[dict[str, Any]],
+        actions: list[dict[str, str]],
+        media: list[dict[str, Any]],
+        primary_link: str | None,
+        reopen: bool,
+    ) -> InboxItem | None:
+        """See base class."""
+
+        def write(session: Session) -> InboxItem | None:
+            require_active_account(session, user_id)
+            row = self._owned_row(session, item_id, user_id, for_update=True)
+            if row is None:
+                return None
+            # Reassign the whole envelope: the column tracks a replaced value, not a mutated one.
+            row.content = {
+                **row.content,
+                "title": title,
+                "body_md": body_md,
+                "links": links,
+                "actions": actions,
+                "media": media,
+                "primary_link": primary_link,
+            }
+            if reopen:
+                row.status = encode_inbox_item_status("unread")
+                row.resolution = None
+                row.resolved_at = None
+            session.flush()
+            return _to_entity(row)
+
+        return _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "replace_inbox_item_content", write
+            )
+        )
 
     def update(
         self,

@@ -21,6 +21,7 @@ calibrated in ``audit`` mode on a live deployment.
       user: {usd: 12, weighted_tokens: 600000, raw_tokens: 5000000,
              quota_velocity_percent: 25, quota_velocity_warn_percent: 15}
       exclude: {users: [], projects: [], labels: ["omni.role=verifier"]}
+      enforce_ceiling: true     # users may only tighten these limits (default: multi-user only)
 """
 
 from __future__ import annotations
@@ -109,6 +110,8 @@ class BurnRateSetting:
     exclude_users: frozenset[str] = frozenset()
     exclude_projects: frozenset[str] = frozenset()
     exclude_labels: frozenset[tuple[str, str]] = frozenset()
+    # ``None`` lets the server decide: on for a multi-user deployment, off for a personal one.
+    enforce_ceiling: bool | None = None
 
     @property
     def active(self) -> bool:
@@ -165,6 +168,16 @@ def _count(value: Any, default: int, *, name: str) -> int:
         logger.warning("%s.%s is not a positive integer; using %s", BURN_RATE_KEY, name, default)
         return default
     return value
+
+
+def _optional_bool(value: Any, *, name: str) -> bool | None:
+    """A boolean, or ``None`` (decide per deployment) when absent or not a boolean."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    logger.warning("%s.%s must be true or false; deciding per deployment", BURN_RATE_KEY, name)
+    return None
 
 
 def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -296,4 +309,5 @@ def burn_rate_setting(config: Mapping[str, Any] | None = None) -> BurnRateSettin
         exclude_users=frozenset(config_str_list(exclude.get("users"))),
         exclude_projects=frozenset(config_str_list(exclude.get("projects"))),
         exclude_labels=frozenset(labels),
+        enforce_ceiling=_optional_bool(raw.get("enforce_ceiling"), name="enforce_ceiling"),
     )
