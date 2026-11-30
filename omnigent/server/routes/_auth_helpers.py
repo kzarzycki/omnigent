@@ -66,6 +66,35 @@ def get_user_id(
     return auth_provider.get_user_id(request)
 
 
+def require_human_caller(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    *,
+    action: str,
+) -> None:
+    """Refuse a request an agent's runner made, so only the signed-in person can do ``action``.
+
+    A runaway agent holds its runner's credentials: a bearer minted for the runner (which
+    signs in as the session owner), and the tunnel-token and source-session headers it adds
+    to its own calls. None of them may lift a circuit-breaker fence, snooze it or loosen its
+    limits.
+
+    :param request: The incoming request.
+    :param auth_provider: The server's auth provider; ``None`` when auth is off.
+    :param action: What the caller tried, e.g. ``"Resuming a fenced session"``.
+    :raises OmnigentError: 403 when the request carries a runner credential.
+    """
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    if request_from_agent(request) or (
+        auth_provider is not None and auth_provider.is_runner_credential(request)
+    ):
+        raise OmnigentError(
+            f"{action} is reserved for the session's owner; an agent's runner cannot do it",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 def attribution_user(user_id: str | None) -> str | None:
     """Map an authenticated identity to its per-message attribution actor.
 

@@ -26,6 +26,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.circuit_breaker_preferences import BreakerPreferences
 from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
@@ -38,6 +39,7 @@ _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 THINKING_SUMMARIES_PREFERENCE_KEY = "thinking_summaries"
+CIRCUIT_BREAKER_PREFERENCE_KEY = "circuit_breaker"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The only stored value; turning the setting off deletes the row.
@@ -63,6 +65,10 @@ class UserSettingsStore:
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.user_settings_store", immediate=True
         )
+        # The burn-rate breaker reads these on its evaluation path, so a user's value is
+        # read once and kept until this process writes it.
+        self._breaker_cache: dict[str, BreakerPreferences] = {}
+        self._breaker_lock = threading.RLock()
 
     def _read_value(self, key: str, *, user_id: str | None, operation: str) -> str | None:
         """Return the user's decoded value for ``key``, or ``None`` when unset or unreadable."""
@@ -161,6 +167,68 @@ class UserSettingsStore:
             operation="save_thinking_summaries",
         )
         return enabled
+
+    def get_circuit_breaker_preferences(self, *, user_id: str | None) -> BreakerPreferences:
+        """Return the user's burn-rate breaker preferences; unset or unreadable is empty.
+
+        The value is cached in memory after the first read and replaced on every write
+        through this store, so the breaker's evaluation path makes no database query.
+
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        """
+        cache_key = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._breaker_lock:
+            cached = self._breaker_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        prefs = BreakerPreferences.from_json(
+            self._read_value(
+                CIRCUIT_BREAKER_PREFERENCE_KEY,
+                user_id=user_id,
+                operation="read_circuit_breaker_preferences",
+            )
+        )
+        with self._breaker_lock:
+            return self._breaker_cache.setdefault(cache_key, prefs)
+
+    def save_circuit_breaker_preferences(
+        self, prefs: BreakerPreferences, *, user_id: str | None
+    ) -> BreakerPreferences:
+        """Save the user's burn-rate breaker preferences; empty preferences delete the row.
+
+        :param prefs: The preferences to store, already checked against the server's ceiling.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved preferences.
+        """
+        return self.update_circuit_breaker_preferences(lambda _current: prefs, user_id=user_id)
+
+    def update_circuit_breaker_preferences(
+        self,
+        change: Callable[[BreakerPreferences], BreakerPreferences],
+        *,
+        user_id: str | None,
+    ) -> BreakerPreferences:
+        """Read, change and save the user's breaker preferences as one step in this process.
+
+        :param change: Maps the current preferences to the ones to store.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved preferences.
+        """
+        cache_key = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._breaker_lock:
+            updated = change(self.get_circuit_breaker_preferences(user_id=user_id))
+            try:
+                self._write_value(
+                    CIRCUIT_BREAKER_PREFERENCE_KEY,
+                    None if updated.empty else updated.to_json(),
+                    user_id=user_id,
+                    operation="save_circuit_breaker_preferences",
+                )
+            except Exception:
+                self._breaker_cache.pop(cache_key, None)
+                raise
+            self._breaker_cache[cache_key] = updated
+        return updated
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

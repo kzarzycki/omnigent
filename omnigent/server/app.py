@@ -150,6 +150,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.server.routes.circuit_breaker import create_circuit_breaker_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.debug_profile import create_debug_profile_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -2895,6 +2896,9 @@ def create_app(
         runner_router=runner_router,
         host_registry=host_registry,
         agent_store=agent_store,
+        user_settings=user_settings_store,
+        inbox_store=inbox_item_store,
+        multi_user=auth_provider is not None,
     )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
@@ -4416,6 +4420,8 @@ def create_app(
                 "workflows": frontend_features[Feature.WORKFLOWS.value]
                 and workflows.open_store(conversation_store) is not None,
                 "session_title_instructions": user_settings_store is not None,
+                "circuit_breaker_available": app.state.circuit_breaker is not None
+                and user_settings_store is not None,
                 "thinking_summaries": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
@@ -4901,6 +4907,19 @@ def create_app(
             prefix="/v1",
             tags=["settings"],
         )
+
+    # Mounted whether or not the breaker is on, so the API spec documents the routes; each
+    # answers 404 while `app.state.circuit_breaker` is None.
+    app.include_router(
+        create_circuit_breaker_router(
+            conversation_store=conversation_store,
+            settings_store=user_settings_store,
+            permission_store=permission_store,
+            auth_provider=auth_provider,
+        ),
+        prefix="/v1",
+        tags=["circuit_breaker"],
+    )
 
     if preference_store is not None:
         app.include_router(

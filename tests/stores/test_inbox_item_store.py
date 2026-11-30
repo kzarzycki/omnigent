@@ -6,6 +6,7 @@ import pytest
 
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SERVER_ITEM_KEY_PREFIX,
     DuplicateInboxItemError,
     InboxItemTooLargeError,
     InboxSessionCapError,
@@ -350,3 +351,88 @@ def test_mysql_deep_pages_seek_to_the_cursor(store: SqlAlchemyInboxItemStore) ->
         # Rows each step actually read; the planner's estimates are not bounded.
         examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plan)]
         assert max(examined) <= 200, plan
+
+
+def _server_item(**overrides: object) -> NewInboxItem:
+    fields: dict[str, object] = {
+        "dedupe_key": f"{SERVER_ITEM_KEY_PREFIX}cb1:{_SESSION}:1",
+        "kind": "info",
+        "topic": "circuit-breaker",
+        "actions": [],
+        **overrides,
+    }
+    return _new(**fields)  # type: ignore[arg-type]
+
+
+def test_server_posted_items_stay_outside_the_agents_session_allowance(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    for n in range(INBOX_ITEMS_PER_SESSION):
+        store.create(_new(dedupe_key=f"v1:{n}"))
+
+    # The agent's allowance is full, yet the server can still post its alert for the session.
+    alert = store.create(_server_item())
+    assert alert.source_session_id == _SESSION and alert.topic == "circuit-breaker"
+    with pytest.raises(InboxSessionCapError):
+        store.create(_new(dedupe_key="v1:over"))
+
+    # And the alert takes nothing from the allowance: with room left the agent still posts.
+    other = "e" * 32
+    store.create(_server_item(source_session_id=other, dedupe_key=f"{SERVER_ITEM_KEY_PREFIX}x"))
+    for n in range(INBOX_ITEMS_PER_SESSION):
+        store.create(_new(dedupe_key=f"v1:o{n}", source_session_id=other))
+
+
+def test_replace_content_rewrites_an_item_in_place_and_reopens_it(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    created = store.create(_server_item())
+    store.update(created.id, "alice", status="done", resolution="already_done", now=50)
+    block = {"type": "circuit_breaker", "circuit_breaker": {"stage": "stopped"}}
+
+    updated = store.replace_content(
+        created.id,
+        "alice",
+        title="Escalated",
+        body_md="Stopped.",
+        links=[],
+        actions=[],
+        media=[block],
+        primary_link=None,
+        reopen=True,
+    )
+
+    assert updated is not None and updated.id == created.id
+    assert (updated.title, updated.body_md, updated.media) == ("Escalated", "Stopped.", [block])
+    assert (updated.status, updated.resolution, updated.resolved_at) == ("unread", "none", None)
+    assert (updated.dedupe_key, updated.topic) == (created.dedupe_key, "circuit-breaker")
+    assert store.get(created.id, "alice") == updated
+    assert store.get_by_dedupe_key("alice", created.dedupe_key) == updated
+    # Without reopen the owner's answer stays; another owner's item is never touched.
+    store.update(created.id, "alice", status="read", now=60)
+    kept = store.replace_content(
+        created.id,
+        "alice",
+        title="Again",
+        body_md="x",
+        links=[],
+        actions=[],
+        media=[],
+        primary_link=None,
+        reopen=False,
+    )
+    assert kept is not None and kept.status == "read" and kept.title == "Again"
+    assert (
+        store.replace_content(
+            created.id,
+            "mallory",
+            title="x",
+            body_md="x",
+            links=[],
+            actions=[],
+            media=[],
+            primary_link=None,
+            reopen=True,
+        )
+        is None
+    )
