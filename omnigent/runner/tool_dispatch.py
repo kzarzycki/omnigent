@@ -152,6 +152,8 @@ from omnigent.tools.builtins.spawn import (
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
     _clamp_tail_items,
+    _validate_history_pagination_args,
+    classify_message_origin,
 )
 from omnigent.tools.builtins.sys_terminal import (
     SysTerminalCloseTool,
@@ -6305,8 +6307,13 @@ def _project_api_item(
         messages.
     """
     itype = _optional_string(item.get("type"))
+    base: _JsonObject = {
+        "id": _optional_string(item.get("id")),
+        "created_at": _optional_int(item.get("created_at")),
+    }
     if itype == "function_call":
         return {
+            **base,
             "type": "function_call",
             "tool": _optional_string(item.get("name")),
             "args": _truncate_activity(
@@ -6319,20 +6326,39 @@ def _project_api_item(
         output = item.get("output")
         rendered = output if isinstance(output, str) else json.dumps(output)
         return {
+            **base,
             "type": "function_call_output",
             "output": _truncate_activity(rendered, max_chars=max_chars, offset_chars=offset_chars),
         }
     if itype == "message":
-        return {
+        role = _optional_string(item.get("role"))
+        is_meta = item.get("is_meta") is True
+        sender_session_id = _optional_string(item.get("sender_session_id")) or None
+        created_by = _optional_string(item.get("created_by")) or None
+        projected: _JsonObject = {
+            **base,
             "type": "message",
-            "role": _optional_string(item.get("role")),
+            "role": role,
+            "origin": classify_message_origin(
+                role,
+                is_meta=is_meta,
+                sender_session_id=sender_session_id,
+                created_by=created_by,
+            ),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
         }
-    return {"type": itype}
+        if created_by is not None:
+            projected["created_by"] = created_by
+        if sender_session_id is not None:
+            projected["sender_session_id"] = sender_session_id
+        if is_meta:
+            projected["is_meta"] = True
+        return projected
+    return {**base, "type": itype}
 
 
 async def _execute_session_query_tool(
@@ -6410,12 +6436,33 @@ async def _execute_session_query_tool(
                 }
             )
         created_by_this_session = args.get("created_by_this_session") is True
+        raw_host_id = args.get("host_id")
+        if raw_host_id is not None and not isinstance(raw_host_id, str):
+            return json.dumps({"error": "sys_session_list: host_id must be a string"})
+        host_id = (
+            raw_host_id.strip() if isinstance(raw_host_id, str) and raw_host_id.strip() else None
+        )
+        updated_after = args.get("updated_after")
+        if updated_after is not None and (
+            isinstance(updated_after, bool)
+            or not isinstance(updated_after, int)
+            or updated_after < 0
+        ):
+            return json.dumps(
+                {"error": "sys_session_list: updated_after must be a non-negative integer"}
+            )
         window = _discovery_list_window(
             args,
             tool_name,
             ("sessions",),
             _session_list_filters(
-                agent_name, include_archived, visibility, project, created_by_this_session
+                agent_name,
+                include_archived,
+                visibility,
+                project,
+                created_by_this_session,
+                host_id=host_id,
+                updated_after=updated_after,
             ),
         )
         if isinstance(window, str):
@@ -6429,6 +6476,8 @@ async def _execute_session_query_tool(
             visibility=visibility,
             project=project,
             created_by_this_session=created_by_this_session,
+            host_id=host_id,
+            updated_after=updated_after,
             limit=limit,
             cursor_state=cursor_state,
             continued=continued,
@@ -6589,10 +6638,18 @@ async def _session_get_info_via_rest(
         return json.dumps(
             {"error": "sys_session_get_info requires a non-empty 'session_id' string"}
         )
+    raw_include_usage = args.get("include_usage", False)
+    if not isinstance(raw_include_usage, bool):
+        return json.dumps({"error": "sys_session_get_info: 'include_usage' must be a boolean"})
+    include_usage = raw_include_usage
     try:
         # ``status`` is projected, so keep the live-status probe on a cache miss.
         resp = await _get_session_metadata(
-            server_client, raw_target, timeout=30.0, include_live_status=True
+            server_client,
+            raw_target,
+            timeout=30.0,
+            include_usage=include_usage,
+            include_live_status=True,
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_get_info failed: {exc}"})
@@ -6605,6 +6662,9 @@ async def _session_get_info_via_rest(
     snap: _JsonObject = resp.json()
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
+    pending_inputs_value = snap.get("pending_inputs")
+    pending_inputs = pending_inputs_value if isinstance(pending_inputs_value, list) else []
+    snap_labels = _string_mapping(snap.get("labels")) or {}
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
@@ -6613,6 +6673,19 @@ async def _session_get_info_via_rest(
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
+    usage_fields: _JsonObject = (
+        {
+            "usage_by_model": snap.get("usage_by_model"),
+            "total_cost_usd": snap.get("total_cost_usd"),
+            "usage_included": (
+                snap.get("usage_included")
+                if isinstance(snap.get("usage_included"), bool)
+                else True
+            ),
+        }
+        if include_usage
+        else {}
+    )
     return json.dumps(
         {
             "session_id": snap.get("id"),
@@ -6620,6 +6693,8 @@ async def _session_get_info_via_rest(
                 snap.get("status"),
                 max(len(pending), _optional_int(snap.get("pending_elicitations_count")) or 0),
             ),
+            "archived": snap.get("archived") is True,
+            "created_at": snap.get("created_at"),
             # Persisted conversation activity is distinct from lifecycle
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
@@ -6632,15 +6707,16 @@ async def _session_get_info_via_rest(
             # model answering "what agent are you?". Non-wrapper names are
             # unchanged.
             "agent_name": public_agent_name(snap_agent_name),
+            "harness": snap.get("harness"),
+            "labels": dict(snap_labels),
             "runner_id": snap.get("runner_id"),
             "runner_online": runner_online,
             "host_id": snap.get("host_id"),
             "configured_harnesses": configured_harnesses,
             "parent_session_id": snap.get("parent_session_id"),
+            "root_conversation_id": snap.get("root_conversation_id"),
             "family": snap.get("family"),
-            "created_by_session_id": (_string_mapping(snap.get("labels")) or {}).get(
-                CREATED_BY_SESSION_LABEL_KEY
-            ),
+            "created_by_session_id": snap_labels.get(CREATED_BY_SESSION_LABEL_KEY),
             "sub_agent_name": snap.get("sub_agent_name"),
             "permission_mode": _session_permission_mode(snap),
             "reasoning_effort": snap.get("reasoning_effort"),
@@ -6651,6 +6727,8 @@ async def _session_get_info_via_rest(
             "git_branch": snap.get("git_branch"),
             "project_id": snap.get("project_id"),
             "project_name": project_name,
+            "last_task_error": snap.get("last_task_error"),
+            "pending_inputs_count": len(pending_inputs),
             # The outstanding approval prompts themselves (original
             # elicitation-request event dicts), plus a count for quick
             # status checks. Surfacing the prompts — not just a tally —
@@ -6658,6 +6736,7 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            **usage_fields,
         }
     )
 
@@ -7507,6 +7586,9 @@ def _session_list_filters(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    *,
+    host_id: str | None = None,
+    updated_after: int | None = None,
 ) -> _JsonObject:
     """
     The ``sys_session_list`` filters a continuation cursor is bound to.
@@ -7519,6 +7601,8 @@ def _session_list_filters(
     :param include_archived: Whether archived sessions are listed.
     :param visibility: Which sessions the global view covers, e.g. ``"mine"``.
     :param created_by_this_session: Whether only the caller's workers are listed.
+    :param host_id: Optional host ID filter.
+    :param updated_after: Optional Unix epoch seconds lower bound on ``updated_at``.
     :returns: The filter mapping, e.g. ``{"agent_name": None}``.
     """
     filters: _JsonObject = {
@@ -7532,6 +7616,10 @@ def _session_list_filters(
         filters["project"] = project
     if created_by_this_session:
         filters["created_by_this_session"] = True
+    if host_id is not None:
+        filters["host_id"] = host_id
+    if updated_after is not None:
+        filters["updated_after"] = updated_after
     return filters
 
 
@@ -7544,6 +7632,8 @@ async def _session_list_via_rest(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    host_id: str | None = None,
+    updated_after: int | None = None,
     limit: int | None,
     cursor_state: dict[str, _DiscoveryState],
     continued: bool,
@@ -7600,6 +7690,8 @@ async def _session_list_via_rest(
                     include_archived=include_archived,
                     visibility=visibility,
                     project=project,
+                    host_id=host_id,
+                    updated_after=updated_after,
                     after=cursor_state["sessions"][1],
                     limit=page_limit,
                 ),
@@ -7612,6 +7704,8 @@ async def _session_list_via_rest(
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
+                host_id=host_id,
+                updated_after=updated_after,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
             )
@@ -7628,7 +7722,13 @@ async def _session_list_via_rest(
         continued=continued,
         tool_name="sys_session_list",
         filters=_session_list_filters(
-            agent_name, include_archived, visibility, project, created_by_this_session
+            agent_name,
+            include_archived,
+            visibility,
+            project,
+            created_by_this_session,
+            host_id=host_id,
+            updated_after=updated_after,
         ),
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
@@ -7644,6 +7744,8 @@ async def _collect_created_sessions(
     include_archived: bool,
     visibility: str,
     project: str | None,
+    host_id: str | None = None,
+    updated_after: int | None = None,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
@@ -7662,6 +7764,8 @@ async def _collect_created_sessions(
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
     :param project: Optional project-name filter.
+    :param host_id: Optional host ID filter.
+    :param updated_after: Optional Unix epoch seconds lower bound on ``updated_at``.
     :param after: Server cursor to resume from, if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
     :returns: The matching rows and the source continuation state.
@@ -7675,6 +7779,8 @@ async def _collect_created_sessions(
             include_archived=include_archived,
             visibility=visibility,
             project=project,
+            host_id=host_id,
+            updated_after=updated_after,
             after=after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
@@ -8122,6 +8228,8 @@ async def _collect_global_sessions(
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
+    host_id: str | None = None,
+    updated_after: int | None = None,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
@@ -8182,6 +8290,10 @@ async def _collect_global_sessions(
         params["agent_name"] = agent_name
     if include_archived:
         params["include_archived"] = "true"
+    if host_id is not None:
+        params["host_id"] = host_id
+    if updated_after is not None:
+        params["updated_after"] = updated_after
     if after is not None:
         params["after"] = after
     try:
@@ -8215,6 +8327,9 @@ async def _collect_global_sessions(
                 ),
                 "runner_id": r.get("runner_id"),
                 "runner_online": _RUNNER_ONLINE_SIZING_PLACEHOLDER,
+                "host_id": r.get("host_id"),
+                "created_at": r.get("created_at"),
+                "updated_at": r.get("updated_at"),
                 "parent_session_id": r.get("parent_session_id"),
                 "family": r.get("family"),
                 "created_by_session_id": (_string_mapping(r.get("labels")) or {}).get(
@@ -8403,10 +8518,21 @@ async def _session_get_history_via_rest(
     content_offset_chars = _clamp_history_offset_chars(args.get("content_offset_chars", 0))
     if isinstance(content_offset_chars, str):
         return content_offset_chars
+    pagination = _validate_history_pagination_args(args)
+    if isinstance(pagination, str):
+        return pagination
+    before, after, order = pagination
+    default_tail = before is None and after is None and order is None
+    query_order = "desc" if default_tail else (order or "asc")
+    params: dict[str, str | int] = {"limit": tail_items, "order": query_order}
+    if before is not None:
+        params["before"] = before
+    if after is not None:
+        params["after"] = after
     try:
         resp = await server_client.get(
             f"{_session_url(target_id)}/items",
-            params={"limit": tail_items, "order": "desc"},
+            params=params,
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
@@ -8416,13 +8542,40 @@ async def _session_get_history_via_rest(
     if resp.status_code in (401, 403):
         return json.dumps({"error": "session_out_of_tree", "conversation_id": target_id})
     if resp.status_code != 200:
+        detail = _omnigent_error_message(resp)
+        if detail:
+            return json.dumps(
+                {"error": f"sys_session_get_history returned {resp.status_code}: {detail}"}
+            )
         return json.dumps({"error": f"sys_session_get_history returned {resp.status_code}"})
-    data: list[_JsonObject] = resp.json().get("data", [])
-    # ``order="desc"`` returns newest-first; reverse to chronological so
-    # the LLM reads top-to-bottom (matches the in-process peek).
+    body: _JsonObject = resp.json()
+    raw_data = body.get("data", [])
+    data: list[_JsonObject] = raw_data if isinstance(raw_data, list) else []
+    # Default tail fetches newest-first then reverses to chronological so the
+    # LLM reads top-to-bottom; explicit cursors/order preserve API order.
+    ordered_data = list(reversed(data)) if default_tail else data
+    if default_tail:
+        first_id = (
+            _optional_string(ordered_data[0].get("id"))
+            if ordered_data
+            else _optional_string(body.get("last_id"))
+        )
+        last_id = (
+            _optional_string(ordered_data[-1].get("id"))
+            if ordered_data
+            else _optional_string(body.get("first_id"))
+        )
+    else:
+        first_id = _optional_string(body.get("first_id")) or (
+            _optional_string(ordered_data[0].get("id")) if ordered_data else None
+        )
+        last_id = _optional_string(body.get("last_id")) or (
+            _optional_string(ordered_data[-1].get("id")) if ordered_data else None
+        )
+    has_more = bool(body.get("has_more", False))
     items: list[_JsonObject] = [
         _project_api_item(it, max_chars=content_max_chars, offset_chars=content_offset_chars)
-        for it in reversed(data)
+        for it in ordered_data
     ]
     meta = await _fetch_peek_meta(target_id, server_client)
     # Load the server's pending-index helpers only when a history tool needs them.
@@ -8432,15 +8585,19 @@ async def _session_get_history_via_rest(
     # lives only in the Omnigent server's pending-elicitations index, replayed
     # on the snapshot), so append the snapshot's outstanding prompts
     # after the stored tail — they are the sub-agent's most recent act.
-    items.extend(
-        pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
-    )
+    if default_tail:
+        items.extend(
+            pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
+        )
     return json.dumps(
         {
             "conversation_id": target_id,
             "agent": meta.agent,
             "title": meta.title,
             "items": items,
+            "first_id": first_id,
+            "last_id": last_id,
+            "has_more": has_more,
         }
     )
 

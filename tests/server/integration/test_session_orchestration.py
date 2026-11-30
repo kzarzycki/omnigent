@@ -4213,3 +4213,418 @@ async def test_resolve_elicitation_server_endpoint_refuses_disallowed_calls(
     finally:
         _harness_elicitation_registry.pop(elicitation_id, None)
         _harness_elicitation_owners.pop(elicitation_id, None)
+
+
+async def test_message_provenance_stamped_on_session_message_and_stripped_on_regular_message(
+    auth_client, peers
+) -> None:
+    """Only verified session_message events persist sender_session_id; regular ones strip it."""
+    source, target, _ = peers
+
+    # 1. Verified peer message sets authoritative sender_session_id.
+    sent = json.loads(
+        await execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps({"session_id": target["id"], "message": "verified peer note"}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert sent.get("queued") is True, sent
+
+    # 2. Client-supplied sender_session_id on a regular message event is stripped.
+    forged_resp = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "spoofed peer note"}],
+                "sender_session_id": source["id"],
+            },
+        },
+    )
+    assert forged_resp.status_code == 202, forged_resp.text
+
+    # 3. Client-supplied sender_session_id in POST /v1/sessions initial_items is stripped.
+    seeded_resp = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": source["agent_id"],
+            "initial_items": [
+                {
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "seeded spoof"}],
+                        "sender_session_id": source["id"],
+                    },
+                }
+            ],
+        },
+    )
+    assert seeded_resp.status_code == 201, seeded_resp.text
+    seeded_items = (
+        await auth_client.get(f"/v1/sessions/{seeded_resp.json()['id']}/items")
+    ).json()["data"]
+    assert seeded_items and "sender_session_id" not in seeded_items[0]
+
+    # Verify raw REST items on target.
+    raw_items = (await auth_client.get(f"/v1/sessions/{target['id']}/items")).json()["data"]
+    peer_raw = next(
+        it
+        for it in raw_items
+        if it["type"] == "message"
+        and any("verified peer note" in (b.get("text") or "") for b in it.get("content", []))
+    )
+    forged_raw = next(
+        it
+        for it in raw_items
+        if it["type"] == "message"
+        and any("spoofed peer note" in (b.get("text") or "") for b in it.get("content", []))
+    )
+    assert peer_raw["sender_session_id"] == source["id"]
+    assert "sender_session_id" not in forged_raw
+
+    # Verify sys_session_get_history provenance + cursor pagination end-to-end.
+    history = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps({"conversation_id": target["id"], "tail_items": 10}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    peer_item = next(i for i in history["items"] if i["id"] == peer_raw["id"])
+    forged_item = next(i for i in history["items"] if i["id"] == forged_raw["id"])
+    assert peer_item["origin"] == "session"
+    assert peer_item["sender_session_id"] == source["id"]
+    assert isinstance(peer_item["created_at"], int)
+    assert forged_item["origin"] == "human"
+    assert "sender_session_id" not in forged_item
+    assert forged_item["created_by"] == "alice"
+
+    page_one = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps(
+                {"conversation_id": target["id"], "tail_items": 1, "order": "asc"}
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert page_one["has_more"] is True
+    assert page_one["first_id"] == page_one["items"][0]["id"]
+    page_two = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps(
+                {
+                    "conversation_id": target["id"],
+                    "tail_items": 1,
+                    "order": "asc",
+                    "after": page_one["last_id"],
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert len(page_two["items"]) == 1
+    assert page_two["items"][0]["id"] != page_one["items"][0]["id"]
+
+
+async def test_sessions_list_filters_by_host_id_and_updated_after_across_pages(
+    auth_client, peers, db_uri
+) -> None:
+    """GET /v1/sessions and sys_session_list filter accurately by host_id and updated_after."""
+    from sqlalchemy import update as sa_update
+
+    from omnigent.db.db_models import SqlConversation
+
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    host_a = uuid4().hex
+    host_b = uuid4().hex
+
+    created_ids: list[str] = []
+    for title, host_id, ts in [
+        ("host-a-old", host_a, 1_700_000_100),
+        ("host-a-mid", host_a, 1_700_000_300),
+        ("host-a-new", host_a, 1_700_000_500),
+        ("host-b-new", host_b, 1_700_000_600),
+    ]:
+        conv = store.create_conversation(
+            kind="default",
+            title=title,
+            agent_id=source["agent_id"],
+            host_id=host_id,
+            workspace="/repos/example",
+        )
+        permissions.grant("alice", conv.id, LEVEL_OWNER)
+        with store._conv_session("set_test_updated_at") as sess:
+            sess.execute(
+                sa_update(SqlConversation)
+                .where(SqlConversation.id == conv.id)
+                .values(created_at=ts - 10, updated_at=ts)
+            )
+        created_ids.append(conv.id)
+
+    # REST filter by host_id + updated_after across pages (limit=1).
+    p1 = (
+        await auth_client.get(
+            "/v1/sessions",
+            params={"host_id": host_a, "updated_after": 1_700_000_300, "limit": 1},
+        )
+    ).json()
+    assert len(p1["data"]) == 1
+    assert p1["has_more"] is True
+    p2 = (
+        await auth_client.get(
+            "/v1/sessions",
+            params={
+                "host_id": host_a,
+                "updated_after": 1_700_000_300,
+                "limit": 1,
+                "after": p1["last_id"],
+            },
+        )
+    ).json()
+    assert len(p2["data"]) == 1
+    assert p2["has_more"] is False
+    assert {p1["data"][0]["id"], p2["data"][0]["id"]} == {created_ids[1], created_ids[2]}
+
+    # Non-UUID host_id returns empty list cleanly instead of 500.
+    empty = await auth_client.get("/v1/sessions", params={"host_id": "not-a-uuid"})
+    assert empty.status_code == 200
+    assert empty.json()["data"] == []
+
+    # sys_session_list forwards filters across pages and projects host_id/created_at/updated_at.
+    first = json.loads(
+        await execute_tool(
+            tool_name="sys_session_list",
+            arguments=json.dumps({"host_id": host_a, "updated_after": 1_700_000_300, "limit": 1}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    second = json.loads(
+        await execute_tool(
+            tool_name="sys_session_list",
+            arguments=json.dumps(
+                {
+                    "host_id": host_a,
+                    "updated_after": 1_700_000_300,
+                    "limit": 1,
+                    "cursor": first["page"]["next_cursor"],
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    all_rows = first["sessions"] + second["sessions"]
+    assert {r["session_id"] for r in all_rows} == {created_ids[1], created_ids[2]}
+    assert all(r["host_id"] == host_a for r in all_rows)
+    assert all(
+        isinstance(r["created_at"], int) and isinstance(r["updated_at"], int) for r in all_rows
+    )
+
+
+async def test_native_session_message_preserves_sender_session_id_provenance(
+    auth_client, peers, db_uri, monkeypatch
+) -> None:
+    """Native session_message preserves sender_session_id across mirror, skip, and restore."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration as orch_mod
+    from omnigent.server.startup_inputs import PENDING_INPUT_RESPONSE_ID, restore_pending_inputs
+
+    source, _sdk_target, _captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    native_agent_id = await _upload_codex_worker(auth_client, harness="claude-native")
+    native_resp = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": native_agent_id,
+            "labels": {
+                "omnigent.ui": "terminal",
+                "omnigent.wrapper": "claude-code-native-ui",
+            },
+        },
+    )
+    assert native_resp.status_code == 201, native_resp.text
+    native_target = native_resp.json()
+    runner_id = store.get_conversation(source["id"]).runner_id
+    assert runner_id is not None
+    store.set_runner_id(native_target["id"], runner_id)
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        base_url="http://runner",
+    )
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", AsyncMock(return_value=runner_client))
+    monkeypatch.setattr(orch_mod, "_get_runner_client", AsyncMock(return_value=runner_client))
+
+    # 1. Verified peer message queued for native target, then mirrored back.
+    peer_text = "please inspect the native provenance fix"
+    sent = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": peer_text}},
+    )
+    assert sent.status_code == 202, sent.text
+    assert sent.json().get("queued") is True
+
+    # 2. Queue a second peer message (skipped) and a third one that mirrors back.
+    skipped_text = "dropped native peer note"
+    sent_skipped = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": skipped_text}},
+    )
+    assert sent_skipped.status_code == 202, sent_skipped.text
+
+    follow_up_text = "follow up native peer note"
+    sent_follow_up = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": follow_up_text}},
+    )
+    assert sent_follow_up.status_code == 202, sent_follow_up.text
+
+    # Mirror the first message back (exact text match, no sender_session_id on forwarder payload).
+    mirror_1 = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "native-turn-1",
+                "source_id": "src-native-1",
+                "item_data": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[Message from session {source['id']}]\n{peer_text}",
+                        }
+                    ],
+                },
+            },
+        },
+    )
+    assert mirror_1.status_code == 202, mirror_1.text
+
+    # Mirror the third message back so _build_skipped_native_items persists the second.
+    mirror_3 = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "native-turn-3",
+                "source_id": "src-native-3",
+                "item_data": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[Message from session {source['id']}]\n{follow_up_text}",
+                        }
+                    ],
+                },
+            },
+        },
+    )
+    assert mirror_3.status_code == 202, mirror_3.text
+
+    # 3. Direct terminal mirror attempting to forge sender_session_id is still stripped.
+    forged_mirror = await auth_client.post(
+        f"/v1/sessions/{native_target['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "native-turn-forged",
+                "source_id": "src-native-forged",
+                "item_data": {
+                    "role": "user",
+                    "sender_session_id": source["id"],
+                    "content": [{"type": "input_text", "text": "direct terminal spoof"}],
+                },
+            },
+        },
+    )
+    assert forged_mirror.status_code == 202, forged_mirror.text
+
+    # 4. Restart restore + undelivered native persistence keep sender_session_id.
+    restored_stable_id = uuid4().hex
+    store.append(
+        native_target["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="incomplete",
+                stable_id=restored_stable_id,
+                created_by="alice",
+                data=MessageData(
+                    role="user",
+                    sender_session_id=source["id"],
+                    content=[{"type": "input_text", "text": "restored startup peer note"}],
+                ),
+            )
+        ],
+    )
+    await restore_pending_inputs(store, native_target["id"])
+    restored_pending_id = pending_inputs.pending_id_for_stable_id(
+        native_target["id"], restored_stable_id
+    )
+    assert restored_pending_id is not None
+    await orch_mod._settle_undelivered_native_input(
+        store,
+        native_target["id"],
+        "native-turn-undelivered",
+        restored_stable_id,
+        reason_code="test_rejected",
+    )
+
+    # Verify sys_session_get_history classifies all three peer messages as origin="session"
+    # and the forged direct terminal mirror as origin="human".
+    history = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps({"conversation_id": native_target["id"], "tail_items": 20}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    by_snippet = {}
+    for item in history["items"]:
+        if item.get("type") != "message":
+            continue
+        for snippet in (
+            peer_text,
+            skipped_text,
+            follow_up_text,
+            "direct terminal spoof",
+            "restored startup peer note",
+        ):
+            if snippet in item.get("text", ""):
+                by_snippet[snippet] = item
+
+    for snippet in (peer_text, skipped_text, follow_up_text, "restored startup peer note"):
+        assert snippet in by_snippet, history["items"]
+        assert by_snippet[snippet]["origin"] == "session"
+        assert by_snippet[snippet]["sender_session_id"] == source["id"]
+
+    assert by_snippet["direct terminal spoof"]["origin"] == "human"
+    assert "sender_session_id" not in by_snippet["direct terminal spoof"]
+    await runner_client.aclose()
