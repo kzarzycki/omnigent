@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 from pathlib import Path
@@ -415,6 +416,66 @@ def test_cli_end_to_end_lifecycle(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert bumped["tag"] == "v0.24.0-mine.1-next"
     assert bumped["previous_tag"] == "v0.23.0-mine.2-next"
     assert bumped["already_tagged"] is False
+
+
+def _load_nightly_script():
+    path = REPO_ROOT / ".claude/skills/engineering-loop/scripts/nightly.py"
+    spec = importlib.util.spec_from_file_location("pack_nightly", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _moved_schedule(monkeypatch: pytest.MonkeyPatch, runs: list[dict]) -> tuple[str, list[str]]:
+    nightly = _load_nightly_script()
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/omnigent")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setenv("GITHUB_REF_NAME", "mine")
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", "example/omnigent/.github/workflows/fork-nightly.yml@refs/heads/mine")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    paths: list[str] = []
+
+    def api(path: str) -> dict:
+        paths.append(path)
+        # the forge applies the status filter; a red or cancelled run is never returned for it
+        return {"workflow_runs": runs if "status=success" in path else []}
+
+    args = nightly.argparse.Namespace(mode="schedule")
+    assert nightly.moved(args, api) == 0
+    return "skip", paths
+
+
+def test_fork_nightly_skip_reads_only_green_scheduled_runs_of_this_commit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    green = {"head_sha": "a" * 40, "html_url": "https://example.test/runs/1"}
+    _, paths = _moved_schedule(monkeypatch, [green])
+    assert "Skipped" in capsys.readouterr().out
+    assert "fork-nightly.yml/runs?event=schedule&branch=mine&status=success" in paths[0]
+
+    # same commit, but the newest scheduled run is not green: nothing found, the suite runs
+    nightly = _load_nightly_script()
+    monkeypatch.setattr(nightly, "forge", lambda path: {"workflow_runs": []})
+    assert nightly.moved(nightly.argparse.Namespace(mode="schedule")) == 0
+    assert "Running" in capsys.readouterr().out
+
+    # a green run of another commit (mine moved) does not count either
+    moved_on = {"head_sha": "b" * 40, "html_url": "https://example.test/runs/2"}
+    _moved_schedule(monkeypatch, [moved_on])
+    assert "Running" in capsys.readouterr().out
+
+
+def test_fork_nightly_suite_waits_on_the_skip_check() -> None:
+    nightly = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/fork-nightly.yml").read_text(encoding="utf-8")
+    )
+    jobs = nightly["jobs"]
+    assert jobs["full-suite"]["needs"] == "check"
+    assert "needs.check.outputs.skip != 'true'" in jobs["full-suite"]["if"]
+    assert jobs["check"]["if"] == "${{ github.event_name != 'push' }}"
+    commands = [step.get("run", "") for step in jobs["check"]["steps"]]
+    assert any("nightly.py moved schedule" in command for command in commands)
 
 
 def test_release_mine_workflow_matches_nightly_workflow() -> None:
