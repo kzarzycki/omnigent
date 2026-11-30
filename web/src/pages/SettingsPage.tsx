@@ -339,6 +339,7 @@ import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SettingsCredentialsSection } from "./settings/SettingsCredentialsSection";
 import { SettingsPasskeysSection } from "./settings/SettingsPasskeysSection";
+import { CircuitBreakerSettings } from "./CircuitBreakerSettings";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
 
@@ -2135,6 +2136,7 @@ function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const thinkingSummaries = info !== "loading" && info.thinking_summaries === true;
+  const circuitBreaker = info !== "loading" && info.circuit_breaker_available === true;
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2167,6 +2169,11 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
+        {circuitBreaker && (
+          <SettingsGroup title="Circuit Breaker" testId="settings-group-circuit-breaker">
+            <CircuitBreakerSettings />
+          </SettingsGroup>
+        )}
         {supportsBrowser() && (
           <SettingsGroup title="Links" testId="settings-group-links">
             <OpenLinksInAppControl />

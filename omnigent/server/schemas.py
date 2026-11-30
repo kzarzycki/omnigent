@@ -4815,7 +4815,8 @@ class SessionCircuitBreakerEvent(_SSEEventBase):
     :param window_seconds: The sliding window the value covers, e.g. ``600``.
     :param target_session_ids: Sessions interrupted or stopped by the action.
     :param recent_tool_calls: Up to five latest tool calls, newest last, each
-        ``{"tool": "bash", "is_error": false}``.
+        ``{"tool": "bash", "is_error": false, "args": "command=ls"}`` (``args`` is a short
+        summary of the arguments, absent when there are none).
 
     Category: **transient** (SSE-only). The persisted fence is a server-internal label
     on the root session.

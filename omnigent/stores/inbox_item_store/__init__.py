@@ -10,6 +10,9 @@ from omnigent.entities import InboxItem
 
 # Items one session may post.
 INBOX_ITEMS_PER_SESSION = 10
+# Dedupe keys of items the server posts itself start with this, so they stay outside the
+# agent's per-session allowance. An agent's key is ``"v<N>:<hash>"`` and never matches.
+SERVER_ITEM_KEY_PREFIX = "srv:"
 
 
 class DuplicateInboxItemError(Exception):
@@ -93,6 +96,9 @@ class InboxItemStore(ABC):
         and the insert share one write transaction, which serializes them on
         SQLite; on databases with concurrent writers, posts racing for the last
         place can each commit, so the cap is a bound, not an exact limit.
+        An item whose key starts with :data:`SERVER_ITEM_KEY_PREFIX` is posted by the
+        server itself (e.g. a circuit-breaker alert): it is not checked against the
+        cap and is not counted toward it.
 
         :param item: The item's fields.
         :param retire_item_id: An expired item holding the same key; its key is
@@ -101,6 +107,39 @@ class InboxItemStore(ABC):
         :returns: The created item.
         :raises DuplicateInboxItemError: If another item already holds the key.
         :raises InboxSessionCapError: If the session already holds its maximum.
+        :raises InboxItemTooLargeError: If a text field is too large to store.
+        """
+
+    @abstractmethod
+    def replace_content(
+        self,
+        item_id: str,
+        user_id: str,
+        *,
+        title: str,
+        body_md: str,
+        links: list[dict[str, Any]],
+        actions: list[dict[str, str]],
+        media: list[dict[str, Any]],
+        primary_link: str | None,
+        reopen: bool,
+    ) -> InboxItem | None:
+        """Rewrite what an item shows, in place, for a server-originated item that changed.
+
+        The item keeps its id, key, topic and position. With *reopen* the item
+        becomes unread again and any resolution the owner gave it is cleared, so an
+        escalated alert is seen again.
+
+        :param item_id: Hex UUID of the item.
+        :param user_id: The owner the item must belong to.
+        :param title: New one-line summary.
+        :param body_md: New Markdown body.
+        :param links: New evidence links.
+        :param actions: New agent-defined actions.
+        :param media: New rich-content blocks.
+        :param primary_link: Canonical form of the first link, or ``None``.
+        :param reopen: Whether to mark the item unread and clear its resolution.
+        :returns: The updated item, or ``None`` if missing or owned by someone else.
         :raises InboxItemTooLargeError: If a text field is too large to store.
         """
 

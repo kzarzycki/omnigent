@@ -70,6 +70,7 @@ class ToolCallSample:
     args_hash: str
     call_id: str | None = None
     is_error: bool | None = None
+    args_summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,17 @@ class ToolCallRecord:
     args_hash: str
     is_error: bool | None
     call_id: str | None = None
+    args_summary: str = ""
+
+
+@dataclass(frozen=True)
+class SessionContribution:
+    """One session's share of a spawn tree's burn inside the window."""
+
+    session_id: str
+    usd: float
+    weighted_tokens: float
+    raw_tokens: float
 
 
 @dataclass(frozen=True)
@@ -125,6 +137,8 @@ class SessionBurnSnapshot:
     retry: RetryLoop
     recent_tool_calls: tuple[ToolCallRecord, ...]
     last_activity: float
+    # Sessions of the tree that burned inside the window, highest burn first.
+    contributors: tuple[SessionContribution, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -161,6 +175,46 @@ class BurnRateBackend(Protocol):
 
     def snapshot_user(self, user_id: str, window_seconds: float) -> UserBurnSnapshot | None:
         """Burn of a user's fleet, or ``None`` when the user has none on record."""
+
+
+MAX_ARGS_SUMMARY_CHARS = 80
+
+
+def summarize_tool_arguments(arguments: Any) -> str:
+    """
+    One short line describing a tool call's arguments, e.g. ``"command=ls -la"``.
+
+    The summary is shown to the session's owner on the breaker's Inbox card, so it is cut
+    to :data:`MAX_ARGS_SUMMARY_CHARS` characters on a single line.
+
+    :param arguments: A JSON string, a mapping, or anything else (shown by ``repr``).
+    :returns: The summary; empty when there are no arguments.
+    """
+    value: Any = arguments
+    if isinstance(arguments, str):
+        try:
+            value = json.loads(arguments)
+        except ValueError:
+            value = arguments
+    if isinstance(value, Mapping):
+        text = ", ".join(f"{key}={_compact(item)}" for key, item in list(value.items())[:4])
+    elif value is None:
+        text = ""
+    else:
+        text = _compact(value)
+    text = " ".join(text.split())
+    if len(text) > MAX_ARGS_SUMMARY_CHARS:
+        return text[: MAX_ARGS_SUMMARY_CHARS - 1] + "…"
+    return text
+
+
+def _compact(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return repr(value)
 
 
 def hash_tool_arguments(arguments: Any) -> str:
@@ -313,12 +367,18 @@ class InMemoryBurnRateBackend:
                                 existing.args_hash,
                                 call.is_error,
                                 existing.call_id,
+                                existing.args_summary,
                             )
                         return
             if call.tool_name:
                 ring.append(
                     ToolCallRecord(
-                        now, call.tool_name, call.args_hash, call.is_error, call.call_id
+                        now,
+                        call.tool_name,
+                        call.args_hash,
+                        call.is_error,
+                        call.call_id,
+                        call.args_summary,
                     )
                 )
 
@@ -341,12 +401,17 @@ class InMemoryBurnRateBackend:
             usd = weighted = raw = 0.0
             last_activity = 0.0
             active: dict[str, float] = {}
+            shares: dict[str, list[float]] = {}
             user_id: str | None = None
             harness = "unknown"
             for key in keys:
                 u, w, r, last = self._sum_ring(self._buckets[key], cutoff)
                 if last:
                     active[key[0]] = max(active.get(key[0], 0.0), last)
+                    share = shares.setdefault(key[0], [0.0, 0.0, 0.0])
+                    share[0] += u
+                    share[1] += w
+                    share[2] += r
                     if key[2] is not None:
                         user_id = key[2]
                     harness = key[3]
@@ -380,6 +445,13 @@ class InMemoryBurnRateBackend:
             retry=retry,
             recent_tool_calls=tuple(recent),
             last_activity=last_activity,
+            contributors=tuple(
+                sorted(
+                    (SessionContribution(sid, s[0], s[1], s[2]) for sid, s in shares.items()),
+                    key=lambda c: (c.usd, c.weighted_tokens, c.raw_tokens),
+                    reverse=True,
+                )
+            ),
         )
 
     def snapshot_user(self, user_id: str, window_seconds: float) -> UserBurnSnapshot | None:

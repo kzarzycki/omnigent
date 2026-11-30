@@ -257,6 +257,7 @@ import {
   subscribeSessionHostChanges,
 } from "@/lib/sessionHost";
 import { HostBadge } from "@/components/HostBadge";
+import { CircuitBreakerBannerSlot } from "@/components/CircuitBreakerBanner";
 import { MobileHeaderControlPortal } from "@/shell/MobileHeaderControlsSlot";
 import {
   type McpServerRow,
@@ -2026,6 +2027,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
               }
             />
           )}
+
+          <CircuitBreakerBannerSlot conversationId={conversationId} />
 
           <Composer
             ref={composerRef}

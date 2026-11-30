@@ -34,6 +34,7 @@ burn_rate_circuit_breaker:
     users: []
     projects: []
     labels: ["omni.role=verifier"]
+  enforce_ceiling: true       # users may only tighten the limits above (default: multi-user only)
 ```
 
 The values above are the defaults; each is a starting point to calibrate.
@@ -74,5 +75,32 @@ for a later APM or multi-replica backend.
 * ``omnigent.circuit_breaker.events`` (counter; ``action`` = ``warn`` | ``interrupt`` |
   ``escalate_stop`` | ``audit_trip`` | ``resume``, ``signal``, ``scope``, ``mode``).
 
-Resuming a fenced session, snoozing it and the owner's Inbox card arrive with a later change;
-until then a fence ends when it expires.
+## The owner's side: Inbox card, resume, snooze and settings
+
+* **Inbox card.** When a session warns, is interrupted and fenced, or escalates to a hard stop, the
+  server posts one card to the **session owner's** Inbox (no admin copy): the session, the observed
+  level against the limit (`$6.20 in 10m > $5.00`), the top contributing sub-sessions, the last five
+  tool calls and an escalation status (`Warning`, `Interrupted & fenced`, `Escalated — session
+  stopped`). Later steps of the same incident rewrite that card in place (and show it as unread
+  again) instead of adding another. It carries **Resume & Snooze** (`30m`, `2h`, `this session`)
+  and **Hard Stop Now** buttons; a session that is open shows the same controls in a banner. The
+  card appears wherever the Inbox does (the `user_inbox` feature, on by default); the banner does not
+  depend on it.
+  The cards are server-posted Inbox items, outside the agent's per-session Inbox allowance.
+* **Routes** (owner only; the session's own runner credentials are refused with 403, so an agent can
+  never un-fence or snooze itself, or loosen its limits):
+  * `POST /v1/circuit-breaker/trips/{trip_id}/resume` `{"snooze_duration": "30m" | "2h" | "session"}`
+    lifts the fence and snoozes new trips on the session (`session` lasts until the session is
+    deleted, at most 7 days). `trip_id` is the root session id.
+  * `POST /v1/circuit-breaker/trips/{trip_id}/stop` hard-stops a fenced session at once.
+  * `DELETE /v1/circuit-breaker/snoozes/{trip_id}` ends a snooze.
+  * `GET /v1/circuit-breaker/status` lists your fenced sessions, snoozes and effective limits.
+  * `GET`/`PUT /v1/settings/circuit-breaker` read and save your own limits and mode.
+* **Your own limits.** A user may set their own limits per signal (a number, or `off`) and prefer
+  `audit` or `enforce` for their sessions; they live in the `preferences` table and are cached
+  in memory. With `enforce_ceiling: true` (the default when the server authenticates several
+  users) a user can only **tighten** the server's limits and cannot downgrade `enforce` to
+  `audit`; with `enforce_ceiling: false` (the default for a personal server) they can tune or
+  disable them freely. The Circuit Breaker section of Settings edits all of this.
+* The switch stays `burn_rate_circuit_breaker` in the server config: a user's preference can make
+  their sessions stricter than the server's `mode`, but nothing runs while the server's `mode` is `off`.
