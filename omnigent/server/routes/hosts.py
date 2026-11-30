@@ -1876,7 +1876,7 @@ def create_hosts_router(
                 harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 thinking_summaries=thinking_summaries,
-                autocompact_tokens=host_registry.autocompact_tokens,
+                autocompact_tokens=getattr(host_registry, "autocompact_tokens", None),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
                     if target.conv.inference_snapshot
