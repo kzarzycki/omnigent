@@ -452,6 +452,8 @@ class ServerInfoResponse(BaseModel):
     blocked_models: list[str] = []
     # Per-harness and per-model default permission modes from server config.
     default_permission_modes: dict[str, dict[str, str]] | None = None
+    # Central auto-compaction token cap across harnesses; None = harness default.
+    autocompact_tokens: int | None = None
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -2223,6 +2225,7 @@ def create_app(
     from omnigent.server.default_permission_modes import load_default_permission_modes
     from omnigent.server.server_config import (
         automation_trigger_poll_minutes,
+        load_autocompact_tokens,
         load_branding_snapshot,
         load_picker_curation,
         load_server_config,
@@ -2234,6 +2237,7 @@ def create_app(
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
     default_permission_modes = load_default_permission_modes(resolved_server_config)
+    autocompact_tokens = load_autocompact_tokens(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     from omnigent.server.model_block_list import (
@@ -2353,7 +2357,9 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        autocompact_tokens=autocompact_tokens,
     )
+    host_registry.autocompact_tokens = autocompact_tokens
     user_settings_store = open_user_settings_store(conversation_store)
     if user_settings_store is not None:
         host_registry.thinking_summaries_resolver = session_owner_thinking_summaries(
@@ -2846,6 +2852,7 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.default_permission_modes = default_permission_modes
+    app.state.autocompact_tokens = autocompact_tokens
     app.state.feature_flags = resolved_feature_flags
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
@@ -4339,6 +4346,7 @@ def create_app(
                 "branding": branding_snapshot.config(),
                 "picker": picker_curation.config(),
                 "default_permission_modes": default_permission_modes.config(),
+                "autocompact_tokens": autocompact_tokens,
             }
         )
 

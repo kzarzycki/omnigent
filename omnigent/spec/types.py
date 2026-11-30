@@ -673,10 +673,21 @@ class CompactionConfig:
         from compaction. Items within this window are never cleared or
         summarized — the agent always has verbatim access to its most
         recent work, e.g. ``5``.
+    :param autocompact_tokens: Optional per-agent token cap overriding the
+        server's central ``autocompact_tokens`` setting for native harnesses.
     """
 
     trigger_threshold: float = 0.8
     recent_window: int = 5
+    autocompact_tokens: int | None = None
+
+    def is_autocompact_tokens_only(self) -> bool:
+        """Return ``True`` when only ``autocompact_tokens`` is customized."""
+        return (
+            self.autocompact_tokens is not None
+            and self.trigger_threshold == type(self).trigger_threshold
+            and self.recent_window == type(self).recent_window
+        )
 
 
 @dataclass

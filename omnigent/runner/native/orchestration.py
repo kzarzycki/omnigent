@@ -6039,10 +6039,16 @@ async def _auto_create_codex_terminal(
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     app_server = await asyncio.to_thread(
         build_codex_native_server,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         thinking_summaries=runner_thinking_summaries(),
+        autocompact_tokens=resolve_effective_autocompact_tokens(
+            session_id=session_id,
+            agent_spec=agent_spec,
+        ),
         session_id=session_id,
         primary_session_id=runner_primary_session_id(),
         socket_path=socket_path,
@@ -7155,6 +7161,7 @@ async def _auto_create_antigravity_terminal(
     *,
     server_client: httpx.AsyncClient | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    agent_spec: AgentSpec | ResolvedSpec | None = None,
 ) -> SessionResourceView:
     """
     Auto-create the native Antigravity (agy) terminal for a session.
@@ -7343,6 +7350,8 @@ async def _auto_create_antigravity_terminal(
         else None
     )
 
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
@@ -7357,6 +7366,10 @@ async def _auto_create_antigravity_terminal(
         headless=False,
         extra_args=terminal_launch_args,
         log_dir=bridge_dir,
+        autocompact_tokens=resolve_effective_autocompact_tokens(
+            session_id=session_id,
+            agent_spec=agent_spec,
+        ),
     )
 
     # Wire the Omnigent MCP relay so the wrapped agy gets the sys_* tools
@@ -10442,6 +10455,18 @@ async def _auto_create_claude_terminal(
 
     claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+    from omnigent.harnesses.claude_native.bridge import _arg_value
+
+    _claude_spec = _unwrap_resolved_spec(agent_spec)
+    _claude_spec_window = (
+        _claude_spec.executor.context_window if isinstance(_claude_spec, AgentSpec) else None
+    )
+    _claude_effective_model = _arg_value(tuple(claude_args), "--model") or launch_model
+    _claude_autocompact_tokens = resolve_effective_autocompact_tokens(
+        session_id=session_id,
+        agent_spec=agent_spec,
+    )
 
     # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
@@ -10462,6 +10487,10 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
+                autocompact_tokens=_claude_autocompact_tokens,
+                model=_claude_effective_model,
+                spec_context_window=_claude_spec_window,
+                model_override=session_model_override,
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
@@ -11261,6 +11290,7 @@ async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:
         ctx.publish_event,
         server_client=ctx.server_client,
         ensure_comment_relay=ctx.ensure_comment_relay,
+        agent_spec=ctx.agent_spec,
     )
 
 
