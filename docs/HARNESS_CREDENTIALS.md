@@ -62,6 +62,13 @@ omnigent credentials push openai              # prompts, input hidden
 omnigent credentials revoke claude            # asks for confirmation; -y to skip
 ```
 
+On macOS, Claude Code keeps its login in the Keychain (service `Claude Code-credentials`,
+account = your macOS user), and `~/.claude/.credentials.json` is a stub with empty tokens.
+`omnigent credentials push claude` reads the Keychain item first and falls back to the file.
+If `CLAUDE_CONFIG_DIR` is set, the service name gets a `-<first 8 hex of sha256(dir)>` suffix.
+It refuses an access token that has already expired and names the expiry. To paste by hand
+in the web UI, run `security find-generic-password -s "Claude Code-credentials" -a "$USER" -w`.
+
 Web UI: **Settings → Credentials** lists each kind with status and expiry. Upload or paste a
 login file (or an API key, or a `claude setup-token` value), or press **Revoke**. Secrets are write-only: once saved they are
 never shown again.
