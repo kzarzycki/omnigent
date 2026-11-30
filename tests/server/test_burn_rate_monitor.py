@@ -12,6 +12,7 @@ from omnigent.server.burn_rate_monitor import (
     ToolCallSample,
     UsageSample,
     hash_tool_arguments,
+    summarize_tool_arguments,
 )
 from omnigent.server.circuit_breaker import CircuitBreaker, tool_output_is_error
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -303,3 +304,34 @@ def test_setting_defaults_and_validation() -> None:
         ).window_seconds
         == 3600.0
     )
+
+
+def test_tool_call_summaries_and_session_contributors_feed_the_inbox_card() -> None:
+    clock = FakeClock()
+    backend = InMemoryBurnRateBackend(clock=clock)
+
+    # A call keeps a short single-line summary of its arguments, kept when the outcome lands.
+    summary = summarize_tool_arguments('{"command": "pytest -x\\n  tests/", "timeout": 30}')
+    assert summary == "command=pytest -x tests/, timeout=30"
+    assert summarize_tool_arguments({"data": "x" * 500}).endswith("…")
+    assert len(summarize_tool_arguments({"data": "x" * 500})) == 80
+    assert summarize_tool_arguments(None) == "" and summarize_tool_arguments("ls -la") == "ls -la"
+    backend.record_tool_call(
+        ToolCallSample("s1", "root", "bash", "h", "c1", args_summary="command=ls")
+    )
+    backend.record_tool_call(ToolCallSample("s1", "root", "", "", "c1", is_error=True))
+    snap = backend.snapshot_session("root", WINDOW, RETRY_WINDOW)
+    assert snap is not None
+    [call] = snap.recent_tool_calls
+    assert (call.tool_name, call.args_summary, call.is_error) == ("bash", "command=ls", True)
+
+    # Sessions of the tree are ranked by what they burned inside the window.
+    backend.record_usage(_usage(session="root", usd=1.0, input_tokens=100))
+    backend.record_usage(_usage(session="child-a", usd=4.0, output_tokens=900))
+    backend.record_usage(_usage(session="child-b", usd=2.5))
+    clock.advance(WINDOW + 30)
+    backend.record_usage(_usage(session="child-c", usd=0.5))
+    snap = backend.snapshot_session("root", WINDOW, RETRY_WINDOW)
+    assert snap is not None
+    assert [(c.session_id, c.usd) for c in snap.contributors] == [("child-c", 0.5)]
+    clock.advance(-WINDOW)

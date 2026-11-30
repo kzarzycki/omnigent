@@ -44,6 +44,19 @@ from omnigent.server.burn_rate_monitor import (
     ToolCallSample,
     UsageSample,
     hash_tool_arguments,
+    summarize_tool_arguments,
+)
+from omnigent.server.circuit_breaker_inbox import (
+    AlertContributor,
+    AlertToolCall,
+    BreakerAlert,
+    BreakerInboxNotifier,
+)
+from omnigent.server.circuit_breaker_preferences import (
+    BreakerPreferences,
+    EffectiveBreaker,
+    ceiling_enforced,
+    resolve_effective,
 )
 from omnigent.server.feature_flags import Feature
 
@@ -51,6 +64,8 @@ if TYPE_CHECKING:
     from omnigent.entities.conversation import Conversation
     from omnigent.server.feature_flags import FeatureFlags
     from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.inbox_item_store import InboxItemStore
+    from omnigent.stores.user_settings_store import UserSettingsStore
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +91,11 @@ class Fence:
     threshold: float
     window_seconds: float
     offender_session_id: str | None = None
+
+    @property
+    def trip_id(self) -> str:
+        """The id the resume and stop routes take: the fenced root session's id."""
+        return self.root_conversation_id
 
     @property
     def reason(self) -> str:
@@ -146,6 +166,18 @@ class _SessionInfo:
     excluded: bool
 
 
+@dataclass
+class _Incident:
+    """The Inbox card of one root's current incident, so later steps update it in place."""
+
+    id: str
+    last_seen: float
+    rank: int
+
+
+_STAGE_RANK = {"warn": 0, "interrupt": 1, "escalate_stop": 2}
+
+
 class BreakerActions(Protocol):
     """The server's interrupt and hard-stop primitives, injectable for tests."""
 
@@ -191,8 +223,17 @@ class CircuitBreaker:
         min_eval_interval_seconds: float = 1.0,
         harness_resolver: Callable[[Conversation], str | None] | None = None,
         owner_resolver: Callable[[Conversation], str | None] | None = None,
+        user_settings: UserSettingsStore | None = None,
+        notifier: BreakerInboxNotifier | None = None,
+        ceiling: bool = False,
     ) -> None:
         self.setting = setting
+        self._user_settings = user_settings
+        self._notifier = notifier
+        self._ceiling = ceiling
+        self._hydrated: set[str] = set()
+        self._scanned: set[str] = set()
+        self._incidents: dict[str, _Incident] = {}
         self._store = conversation_store
         self._actions = actions
         self._clock = clock
@@ -215,6 +256,42 @@ class CircuitBreaker:
         self._last_eval: dict[tuple[str, str], float] = {}
         self._last_notice: dict[tuple[str, str, str, str], float] = {}
         self._watchdogs: dict[str, asyncio.Task[None]] = {}
+
+    # -- per-user settings -----------------------------------------------
+
+    def preferences(self, user_id: str | None) -> BreakerPreferences:
+        """
+        The user's saved preferences, read once and kept in memory until they are written.
+
+        The first read per user also loads their persisted snoozes, so a snooze outlives a
+        restart. An unreadable store counts as no preferences and is retried on the next call.
+        """
+        store = self._user_settings
+        if store is None:
+            return BreakerPreferences()
+        try:
+            prefs = store.get_circuit_breaker_preferences(user_id=user_id)
+        except Exception:
+            logger.warning("could not read the circuit-breaker preferences", exc_info=True)
+            return BreakerPreferences()
+        key = user_id or ""
+        with self._lock:
+            if key not in self._hydrated:
+                self._hydrated.add(key)
+                now = self._clock()
+                for root, until in prefs.snoozes.items():
+                    if until > now:
+                        self._snoozed.setdefault(root, until)
+        return prefs
+
+    def effective_for(self, user_id: str | None) -> EffectiveBreaker:
+        """The server's setting merged with the user's preferences (and the ceiling)."""
+        return resolve_effective(self.setting, self.preferences(user_id), ceiling=self._ceiling)
+
+    @property
+    def ceiling(self) -> bool:
+        """Whether users may only tighten the server's limits."""
+        return self._ceiling
 
     # -- wiring ---------------------------------------------------------
 
@@ -333,6 +410,7 @@ class CircuitBreaker:
                 tool_name=tool_name,
                 args_hash=hash_tool_arguments(arguments),
                 call_id=call_id,
+                args_summary=summarize_tool_arguments(arguments),
             )
         )
         self._evaluate(info)
@@ -497,7 +575,7 @@ class CircuitBreaker:
             usd=snap.usd,
         )
         levels = self._levels(
-            setting.session,
+            self.effective_for(info.user_id).session,
             {
                 "usd": snap.usd,
                 "weighted_tokens": snap.weighted_tokens,
@@ -558,8 +636,9 @@ class CircuitBreaker:
             raw_tokens=snap.raw_tokens,
             usd=snap.usd,
         )
+        user_thresholds = self.effective_for(info.user_id).user
         levels = self._levels(
-            setting.user,
+            user_thresholds,
             {
                 "usd": snap.usd,
                 "weighted_tokens": snap.weighted_tokens,
@@ -568,8 +647,8 @@ class CircuitBreaker:
             },
         )
         warn_levels = {}
-        if setting.user.quota_velocity_warn_percent is not None:
-            warn_levels["quota_velocity"] = setting.user.quota_velocity_warn_percent
+        if user_thresholds.quota_velocity_warn_percent is not None:
+            warn_levels["quota_velocity"] = user_thresholds.quota_velocity_warn_percent
         return self._pick(
             levels,
             warn_levels,
@@ -583,7 +662,7 @@ class CircuitBreaker:
 
     def _handle(self, trip: _Trip) -> None:
         now = self._clock()
-        mode = self.setting.mode
+        mode = self.effective_for(trip.user_id).mode
         notice_key = (
             trip.scope,
             trip.root_conversation_id if trip.scope == "session" else trip.user_id or "",
@@ -612,6 +691,7 @@ class CircuitBreaker:
             )
             logger.warning("burn-rate warning: %s", _describe(trip))
             self._emit(trip.root_conversation_id, "warn", trip, mode_name, targets=[])
+            self._post_card("warn", trip, trip.root_conversation_id, mode_name)
             return
         if mode is BreakerMode.AUDIT:
             usage_metrics.record_circuit_breaker_event(
@@ -703,6 +783,7 @@ class CircuitBreaker:
                 action="interrupt", signal=trip.signal, scope=trip.scope, mode="enforce"
             )
             self._emit(root, "interrupt", trip, "enforce", targets=delivered or targets)
+            self._post_card("interrupt", trip, root, "enforce")
             watermark = self.backend.snapshot_session(
                 root, self.setting.window_seconds, self.setting.retry.window_seconds
             )
@@ -738,13 +819,53 @@ class CircuitBreaker:
         if now is None or settled is None or not _climbed(settled, now):
             logger.info("burn-rate watchdog: burn stopped after interrupt on %s", root)
             return
-        stop_targets = list(dict.fromkeys([*targets, *now.active_session_ids]))
+        await self._escalate(trip, root, [*targets, *now.active_session_ids])
+
+    async def _escalate(self, trip: _Trip, root: str, targets: list[str]) -> None:
+        """Tier 2: hard-stop the tree, count it, tell the session and the owner's Inbox."""
+        stop_targets = list(dict.fromkeys(targets))
         await asyncio.gather(*(self._safely(self._actions.hard_stop, sid) for sid in stop_targets))
         usage_metrics.record_circuit_breaker_event(
             action="escalate_stop", signal=trip.signal, scope=trip.scope, mode="enforce"
         )
         logger.error("burn-rate circuit breaker escalated to stop on %s", root)
         self._emit(root, "escalate_stop", trip, "enforce", targets=stop_targets)
+        self._post_card("escalate_stop", trip, root, "enforce")
+
+    async def escalate_now(self, root_conversation_id: str) -> bool:
+        """
+        Hard-stop a fenced session's tree now, without waiting for the watchdog (the owner's call).
+
+        :param root_conversation_id: The fenced root session.
+        :returns: ``False`` when the root has no active fence, so there is nothing to escalate.
+        """
+        fence = await asyncio.to_thread(self.fence_for_root, root_conversation_id)
+        if fence is None:
+            return False
+        watchdog = self._watchdogs.pop(root_conversation_id, None)
+        if watchdog is not None and not watchdog.done():
+            watchdog.cancel()
+        info = await asyncio.to_thread(self._info_for_id, root_conversation_id)
+        snap = self.backend.snapshot_session(
+            root_conversation_id, self.setting.window_seconds, self.setting.retry.window_seconds
+        )
+        trip = _Trip(
+            scope=fence.scope,
+            signal=fence.signal,  # type: ignore[arg-type]
+            value=fence.value,
+            threshold=fence.threshold,
+            warn=False,
+            root_conversation_id=root_conversation_id,
+            user_id=info.user_id if info else None,
+            harness=info.harness if info else "unknown",
+            offender_session_id=fence.offender_session_id,
+            window_seconds=fence.window_seconds,
+        )
+        targets = [*(snap.active_session_ids if snap else ()), root_conversation_id]
+        if fence.offender_session_id:
+            targets.append(fence.offender_session_id)
+        await self._escalate(trip, root_conversation_id, targets)
+        return True
 
     @staticmethod
     async def _safely(action: Callable[[str], Awaitable[bool]], session_id: str) -> bool:
@@ -775,7 +896,11 @@ class CircuitBreaker:
         )
         if snap is not None:
             recent = [
-                {"tool": rec.tool_name, "is_error": bool(rec.is_error)}
+                {
+                    "tool": rec.tool_name,
+                    "is_error": bool(rec.is_error),
+                    **({"args": rec.args_summary} if rec.args_summary else {}),
+                }
                 for rec in snap.recent_tool_calls
             ]
         payload: dict[str, Any] = {
@@ -799,6 +924,72 @@ class CircuitBreaker:
                 "could not publish the circuit-breaker event for %s", root, exc_info=True
             )
 
+    # -- the owner's Inbox card ------------------------------------------
+
+    def _incident_for(self, root: str, action: str) -> str | None:
+        """The incident id of this step, or ``None`` when the card must not go back a stage."""
+        now = self._clock()
+        rank = _STAGE_RANK[action]
+        with self._lock:
+            incident = self._incidents.get(root)
+            if incident is None or now - incident.last_seen > self.setting.fence_ttl_seconds:
+                incident = _Incident(id=str(int(now)), last_seen=now, rank=rank)
+                self._incidents[root] = incident
+                return incident.id
+            incident.last_seen = now
+            if rank < incident.rank:
+                return None
+            incident.rank = rank
+            return incident.id
+
+    def _post_card(self, action: str, trip: _Trip, root: str, mode: str) -> None:
+        """Queue the Inbox card (or its update) for a breaker step; a no-op without an Inbox."""
+        notifier = self._notifier
+        if notifier is None or self.setting.mode is BreakerMode.OFF:
+            return
+        incident_id = self._incident_for(root, action)
+        if incident_id is None:
+            return
+        snap = self.backend.snapshot_session(
+            root, self.setting.window_seconds, self.setting.retry.window_seconds
+        )
+        alert = BreakerAlert(
+            root_conversation_id=root,
+            owner=trip.user_id,
+            action=action,
+            incident_id=incident_id,
+            scope=trip.scope,
+            signal=trip.signal,
+            mode=mode,
+            value=trip.value,
+            threshold=trip.threshold,
+            window_seconds=trip.window_seconds,
+            harness=trip.harness,
+            contributors=tuple(
+                AlertContributor(c.session_id, c.usd, c.weighted_tokens)
+                for c in (snap.contributors if snap and trip.scope == "session" else ())
+            ),
+            tool_calls=tuple(
+                AlertToolCall(
+                    rec.tool_name,
+                    rec.args_summary,
+                    "pending" if rec.is_error is None else ("error" if rec.is_error else "ok"),
+                )
+                for rec in (snap.recent_tool_calls if snap else ())
+            ),
+        )
+
+        async def post() -> None:
+            await asyncio.to_thread(notifier.notify, alert)
+
+        self._spawn(post())
+
+    async def _resolve_card(self, root: str, owner: str | None) -> None:
+        with self._lock:
+            incident = self._incidents.pop(root, None)
+        if self._notifier is not None and incident is not None:
+            await asyncio.to_thread(self._notifier.resolve, root, incident.id, owner)
+
     def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> None:
         try:
             asyncio.get_running_loop()
@@ -806,7 +997,7 @@ class CircuitBreaker:
             loop = self._loop
             if loop is None or not loop.is_running():
                 coroutine.close()
-                logger.error("circuit breaker tripped with no event loop to act on; not cutting")
+                logger.error("circuit breaker has no event loop to run a task on; skipping it")
                 return
             future = asyncio.run_coroutine_threadsafe(coroutine, loop)
             with self._lock:
@@ -884,14 +1075,25 @@ class CircuitBreaker:
             f"{fence.reason}. It stays blocked until it is resumed or the fence expires."
         )
 
-    async def resume(self, root_conversation_id: str, *, snooze_seconds: float = 0.0) -> bool:
+    async def resume(
+        self,
+        root_conversation_id: str,
+        *,
+        snooze_seconds: float = 0.0,
+        owner: str | None = None,
+    ) -> bool:
         """
         Lift a root session's fence and optionally snooze new trips on it.
 
+        The snooze is also saved in the owner's preferences, so it outlives a restart, and
+        the incident's Inbox card is marked done.
+
         :param root_conversation_id: The fenced root session.
         :param snooze_seconds: How long trips on this root are ignored afterwards.
+        :param owner: The session's owner, whose preferences keep the snooze.
         :returns: Whether a fence was lifted.
         """
+        until: float | None = None
         with self._lock:
             had = self._fences.pop(root_conversation_id, None) is not None
             self._clean_roots.add(root_conversation_id)
@@ -899,7 +1101,8 @@ class CircuitBreaker:
                 key: ts for key, ts in self._last_notice.items() if key[1] != root_conversation_id
             }
             if snooze_seconds > 0:
-                self._snoozed[root_conversation_id] = self._clock() + snooze_seconds
+                until = self._clock() + snooze_seconds
+                self._snoozed[root_conversation_id] = until
         watchdog = self._watchdogs.pop(root_conversation_id, None)
         if watchdog is not None and not watchdog.done():
             watchdog.cancel()
@@ -911,11 +1114,88 @@ class CircuitBreaker:
             logger.warning(
                 "could not clear the fence label on %s", root_conversation_id, exc_info=True
             )
+        if until is not None:
+            await self._store_snooze(owner, root_conversation_id, until)
         usage_metrics.record_circuit_breaker_event(
             action="resume", signal="", scope="session", mode="enforce"
         )
         self._emit(root_conversation_id, "resume", None, "enforce", targets=[], reason="Resumed")
+        await self._resolve_card(root_conversation_id, owner)
         return had
+
+    async def _store_snooze(self, owner: str | None, root: str, until: float | None) -> None:
+        """Keep (or, with ``None``, drop) a snooze in the owner's preferences."""
+        store = self._user_settings
+        if store is None:
+            return
+        now = self._clock()
+
+        def change(prefs: BreakerPreferences) -> BreakerPreferences:
+            return (
+                prefs.without_snooze(root)
+                if until is None
+                else prefs.with_snooze(root, until, now=now)
+            )
+
+        try:
+            await asyncio.to_thread(
+                store.update_circuit_breaker_preferences, change, user_id=owner
+            )
+        except Exception:
+            logger.warning("could not save the snooze on %s", root, exc_info=True)
+
+    async def clear_snooze(self, root_conversation_id: str, *, owner: str | None) -> bool:
+        """
+        End a root session's snooze, so a new trip on it acts again.
+
+        :returns: Whether a snooze was active.
+        """
+        with self._lock:
+            had = self._snoozed.pop(root_conversation_id, 0.0) > self._clock()
+        await self._store_snooze(owner, root_conversation_id, None)
+        return had
+
+    def snoozes_for(self, user_id: str | None) -> dict[str, float]:
+        """The user's active snoozes: root session id to the epoch second each one ends."""
+        prefs = self.preferences(user_id)
+        now = self._clock()
+        with self._lock:
+            held = {root: until for root, until in self._snoozed.items() if until > now}
+        return {root: until for root, until in held.items() if root in prefs.snoozes}
+
+    def _scan_persisted_fences(self, user_id: str | None) -> None:
+        """Load the user's fences that survived a restart; once per user and process."""
+        key = user_id or ""
+        with self._lock:
+            if key in self._scanned:
+                return
+            self._scanned.add(key)
+        try:
+            sessions = self._store.list_conversations(
+                limit=200,
+                owned_by=user_id,
+                updated_after=int(self._clock() - self.setting.fence_ttl_seconds),
+            )
+            for conv in sessions.data:
+                if FENCE_LABEL_KEY in (conv.labels or {}):
+                    self.fence_for(conv)
+        except Exception:
+            logger.warning("could not look for persisted circuit-breaker fences", exc_info=True)
+            with self._lock:
+                self._scanned.discard(key)
+
+    def fences_for(self, user_id: str | None) -> list[Fence]:
+        """The active fences on the user's sessions, newest first."""
+        self._scan_persisted_fences(user_id)
+        with self._lock:
+            roots = [root for root in list(self._fences) if self._fence_in_memory(root)]
+        out: list[Fence] = []
+        for root in roots:
+            info = self._info_for_id(root)
+            fence = self.fence_in_memory(root)
+            if info is not None and fence is not None and info.user_id == user_id:
+                out.append(fence)
+        return sorted(out, key=lambda fence: fence.tripped_at, reverse=True)
 
 
 def retry_window(setting: BurnRateSetting) -> float:
@@ -1088,6 +1368,9 @@ def install_circuit_breaker(
     runner_router: Any,
     host_registry: Any,
     agent_store: Any = None,
+    user_settings: UserSettingsStore | None = None,
+    inbox_store: InboxItemStore | None = None,
+    multi_user: bool = False,
 ) -> CircuitBreaker | None:
     """
     Build the process's breaker from the server config and install it, or turn it off.
@@ -1103,6 +1386,12 @@ def install_circuit_breaker(
     :param runner_router: The server's runner router, for interrupts and stops.
     :param host_registry: The server's host registry, for host-launched runners.
     :param agent_store: Store the stopped session's harness is resolved from.
+    :param user_settings: Store of the users' own thresholds, mode and snoozes; without it
+        only the server's setting applies and snoozes are not kept across a restart.
+    :param inbox_store: The Inbox item store the owner's alert cards go to; without it the
+        breaker posts none.
+    :param multi_user: Whether the server authenticates several users; with it the
+        users may only tighten the server's limits unless §§enforce_ceiling§§ says otherwise.
     :returns: The installed breaker, or §§None§§ when it is off.
     """
     setting = burn_rate_setting(config)
@@ -1117,6 +1406,7 @@ def install_circuit_breaker(
         set_circuit_breaker(None)
         set_session_fence_check(None)
         return None
+    inbox_store = inbox_store or _default_inbox_store(conversation_store)
     breaker = CircuitBreaker(
         setting,
         conversation_store=conversation_store,
@@ -1126,6 +1416,13 @@ def install_circuit_breaker(
             host_registry=host_registry,
             agent_store=agent_store,
         ),
+        user_settings=user_settings,
+        notifier=(
+            BreakerInboxNotifier(inbox_store, conversation_store, single_user=not multi_user)
+            if inbox_store is not None
+            else None
+        ),
+        ceiling=ceiling_enforced(setting, multi_user=multi_user),
     )
     set_circuit_breaker(breaker)
 
@@ -1136,6 +1433,25 @@ def install_circuit_breaker(
     set_session_fence_check(fence_reason)
     logger.info("burn-rate circuit breaker is on in %s mode", setting.mode.value)
     return breaker
+
+
+def _default_inbox_store(conversation_store: ConversationStore) -> InboxItemStore | None:
+    """
+    The Inbox store beside the session metadata, for a server started without one.
+
+    It opens the database at the conversation store's ``storage_location``, the same URI a
+    production (PostgreSQL) or a test (SQLite) store reports, never a default of its own.
+    """
+    location = getattr(conversation_store, "storage_location", None)
+    if not isinstance(location, str) or "://" not in location:
+        return None
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+
+    try:
+        return SqlAlchemyInboxItemStore(location)
+    except Exception:
+        logger.warning("The circuit breaker's Inbox storage is unavailable", exc_info=True)
+        return None
 
 
 def set_circuit_breaker(breaker: CircuitBreaker | None) -> None:

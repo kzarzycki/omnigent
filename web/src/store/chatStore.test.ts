@@ -9667,6 +9667,35 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
   });
 
+  describe("session.circuit_breaker", () => {
+    const breakerEvent = {
+      type: "session_circuit_breaker" as const,
+      conversationId: "conv_root",
+      action: "interrupt" as const,
+      scope: "session" as const,
+      signal: "usd",
+      mode: "enforce" as const,
+      reason: "$6.20 in 10m > $5.00",
+    };
+
+    it("keeps the latest breaker action of the open session", () => {
+      useChatStore.setState({ conversationId: "conv_root", circuitBreaker: null });
+      handleSessionEvent(breakerEvent);
+      expect(useChatStore.getState().circuitBreaker).toEqual(breakerEvent);
+
+      const resume = { ...breakerEvent, action: "resume" as const };
+      handleSessionEvent(resume);
+      expect(useChatStore.getState().circuitBreaker).toEqual(resume);
+    });
+
+    it("ignores an event from a different session", () => {
+      const open = { ...breakerEvent, conversationId: "conv_open", action: "warn" as const };
+      useChatStore.setState({ conversationId: "conv_open", circuitBreaker: open });
+      handleSessionEvent(breakerEvent);
+      expect(useChatStore.getState().circuitBreaker).toEqual(open);
+    });
+  });
+
   describe("session.reasoning_effort", () => {
     it("reflects a TUI-side effort switch in sessionReasoningEffort", () => {
       // A thinking-level change inside a native terminal arrives as

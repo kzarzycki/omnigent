@@ -574,6 +574,14 @@ describe("custom agents settings capability", () => {
   );
 
   it.each([undefined, false, "true", true])(
+    "parses circuit_breaker_available strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ circuit_breaker_available: stored });
+      expect(parsed.circuit_breaker_available).toBe(stored === true);
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
     "requires explicit support for PR comment anchors: %s",
     async (supported) => {
       expect((await probe({ comment_anchor_metadata: supported })).comment_anchor_metadata).toBe(

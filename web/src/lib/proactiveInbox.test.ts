@@ -3,8 +3,10 @@ import { authenticatedFetch } from "./identity";
 import {
   applySuggestionUpdate,
   listSuggestions,
+  parseCircuitBreakerCard,
   reconcileSuggestion,
   statusAfterUpdate,
+  suggestionCircuitBreakerCard,
   suggestionLinkTarget,
   suggestionPreview,
   unreadCountText,
@@ -40,6 +42,24 @@ const wire = {
   created_at: 10,
 };
 
+const breakerWire = {
+  trip_id: "sess_root",
+  stage: "interrupted",
+  scope: "session",
+  signal: "usd",
+  mode: "enforce",
+  summary: "$6.20 in 10m > $5.00",
+  value: 6.2,
+  threshold: 5,
+  window_seconds: 600,
+  session_title: "Refactor billing",
+  harness: "claude-code",
+  model: null,
+  host: "",
+  contributors: [{ session_id: "a", title: null, usd: 1, weighted_tokens: 2 }, { usd: 1 }],
+  tool_calls: [{ tool: "Bash", args: "ls", status: "ok" }, { tool: "Edit", status: "weird" }, 3],
+};
+
 function item(overrides: Partial<Suggestion> = {}): Suggestion {
   return {
     id: "a",
@@ -49,6 +69,7 @@ function item(overrides: Partial<Suggestion> = {}): Suggestion {
     links: [],
     actions: [],
     media: [],
+    topic: "t",
     sourceSessionId: "s",
     agentId: "agent",
     status: "unread",
@@ -87,6 +108,28 @@ describe("API calls", () => {
     expect(result.data[0].actions).toEqual([{ label: "Ramp up", prompt: "Ramp it" }]);
     // Blocks without a string type are dropped; the rest pass through for their renderer.
     expect(result.data[0].media).toEqual([{ type: "chart", chart: { version: 1 } }]);
+    // The poster's topic is kept; a server that omits it reads as "".
+    expect(result.data[0].topic).toBe("");
+  });
+
+  it("keeps a server-posted circuit_breaker block and the item's topic", async () => {
+    const block = { type: "circuit_breaker", circuit_breaker: breakerWire };
+    mockFetch.mockResolvedValue(
+      response({
+        data: [{ ...wire, topic: "circuit-breaker", media: [block] }],
+        next_cursor: null,
+        unread_count: 1,
+      }),
+    );
+
+    const result = await listSuggestions(null);
+
+    expect(result.data[0].topic).toBe("circuit-breaker");
+    expect(result.data[0].media).toEqual([block]);
+    expect(suggestionCircuitBreakerCard(result.data[0].media)).toMatchObject({
+      trip_id: "sess_root",
+      stage: "interrupted",
+    });
   });
 
   it("asks for the next page of one status", async () => {
@@ -115,6 +158,51 @@ describe("API calls", () => {
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe("/v1/inbox/items/sug_1");
     expect(init).toMatchObject({ method: "PATCH", body: JSON.stringify(body) });
+  });
+});
+
+describe("parseCircuitBreakerCard", () => {
+  it("reads a card and drops malformed list entries", () => {
+    expect(parseCircuitBreakerCard(breakerWire)).toEqual({
+      trip_id: "sess_root",
+      stage: "interrupted",
+      scope: "session",
+      signal: "usd",
+      mode: "enforce",
+      summary: "$6.20 in 10m > $5.00",
+      value: 6.2,
+      threshold: 5,
+      window_seconds: 600,
+      session_title: "Refactor billing",
+      harness: "claude-code",
+      model: null,
+      host: null,
+      contributors: [{ session_id: "a", title: null, usd: 1, weighted_tokens: 2 }],
+      tool_calls: [
+        { tool: "Bash", args: "ls", status: "ok" },
+        { tool: "Edit", args: "", status: "pending" },
+      ],
+    });
+  });
+
+  it.each([
+    ["not an object", "x"],
+    ["no trip id", { ...breakerWire, trip_id: "" }],
+    ["an unknown stage", { ...breakerWire, stage: "meltdown" }],
+    ["an unknown mode", { ...breakerWire, mode: "maybe" }],
+    ["no summary", { ...breakerWire, summary: undefined }],
+  ])("rejects a card with %s", (_name, raw) => {
+    expect(parseCircuitBreakerCard(raw)).toBeNull();
+  });
+
+  it("finds the card among a suggestion's media blocks", () => {
+    expect(suggestionCircuitBreakerCard([{ type: "chart" }])).toBeNull();
+    expect(
+      suggestionCircuitBreakerCard([
+        { type: "circuit_breaker", circuit_breaker: "bad" },
+        { type: "circuit_breaker", circuit_breaker: breakerWire },
+      ])?.trip_id,
+    ).toBe("sess_root");
   });
 });
 

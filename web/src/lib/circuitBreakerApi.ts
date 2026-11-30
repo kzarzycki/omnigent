@@ -1,0 +1,168 @@
+// Typed client for the burn-rate circuit breaker
+// (`omnigent/server/routes/circuit_breaker.py`): the caller's live status, the
+// owner-only resume / stop / clear-snooze actions, and the per-user settings.
+// `trip_id` is always the ROOT session id of the spawn tree the breaker acted on.
+
+import { authenticatedFetch } from "./identity";
+import { apiErrorFromResponse } from "./sessionsApi";
+
+const STATUS_PATH = "/v1/circuit-breaker/status";
+const SETTINGS_PATH = "/v1/settings/circuit-breaker";
+
+export type BreakerMode = "audit" | "enforce";
+export type BreakerScope = "session" | "user";
+/** How long a resumed session stays exempt from the breaker. */
+export type SnoozeDuration = "30m" | "2h" | "session";
+export type BreakerStage = "warning" | "interrupted" | "stopped";
+
+/** One burn-rate alert, as the server posts it in an Inbox item's `circuit_breaker` media block. */
+export interface CircuitBreakerCardData {
+  trip_id: string;
+  stage: BreakerStage;
+  scope: BreakerScope;
+  signal: string;
+  mode: BreakerMode;
+  /** The observed level against the limit, e.g. `"$6.20 in 10m > $5.00"`. */
+  summary: string;
+  value: number;
+  threshold: number;
+  window_seconds: number;
+  session_title: string | null;
+  harness: string | null;
+  model: string | null;
+  host: string | null;
+  contributors: {
+    session_id: string;
+    title?: string | null;
+    usd: number;
+    weighted_tokens: number;
+  }[];
+  tool_calls: { tool: string; args: string; status: "ok" | "error" | "pending" }[];
+}
+
+/** Limit per signal; `null` means the signal is off. */
+export type ThresholdMap = Record<string, number | null>;
+
+export interface CircuitBreakerTrip {
+  trip_id: string;
+  session_title: string | null;
+  scope: BreakerScope;
+  signal: string;
+  reason: string;
+  value: number;
+  threshold: number;
+  window_seconds: number;
+  /** Epoch seconds. */
+  tripped_at: number;
+  /** Epoch seconds. */
+  expires_at: number;
+}
+
+export interface CircuitBreakerSnooze {
+  trip_id: string;
+  session_title: string | null;
+  /** Epoch seconds. */
+  until: number;
+}
+
+export interface CircuitBreakerStatus {
+  mode: BreakerMode;
+  ceiling: boolean;
+  thresholds: { session: ThresholdMap; user: ThresholdMap };
+  trips: CircuitBreakerTrip[];
+  snoozes: CircuitBreakerSnooze[];
+}
+
+/** What a resume, stop, or clear-snooze call did. */
+export interface CircuitBreakerActionResult {
+  trip_id: string;
+  lifted: boolean;
+  /** Epoch seconds; `null` for a stop, or a snooze that lasts the session. */
+  snoozed_until: number | null;
+}
+
+/** The user's own overrides: a number is a limit, `null` means the user turned the signal off. */
+export interface CircuitBreakerOverrides {
+  session?: ThresholdMap;
+  user?: ThresholdMap;
+}
+
+export interface CircuitBreakerSettings {
+  server_mode: BreakerMode;
+  /** The administrator only allows tightening: limits cannot exceed the server value. */
+  ceiling: boolean;
+  server: { session: ThresholdMap; user: ThresholdMap };
+  /** The user's mode override; `null` follows the server. */
+  mode: BreakerMode | null;
+  overrides: CircuitBreakerOverrides;
+  effective: { session: ThresholdMap; user: ThresholdMap };
+  effective_mode: BreakerMode;
+}
+
+/** A limit to save, or `"off"` to disable the signal; a signal left out follows the server. */
+export type CircuitBreakerOverrideInput = number | "off";
+
+export interface CircuitBreakerSettingsUpdate {
+  mode: BreakerMode | null;
+  overrides: {
+    session?: Record<string, CircuitBreakerOverrideInput>;
+    user?: Record<string, CircuitBreakerOverrideInput>;
+  };
+}
+
+async function readJson<T>(res: Response): Promise<T> {
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as T;
+}
+
+const tripPath = (tripId: string) => `/v1/circuit-breaker/trips/${encodeURIComponent(tripId)}`;
+
+/** The caller's breaker mode, limits, fenced sessions, and active snoozes. */
+export async function getCircuitBreakerStatus(): Promise<CircuitBreakerStatus> {
+  return readJson(await authenticatedFetch(STATUS_PATH));
+}
+
+/** Lift a fence and snooze the breaker for `snoozeDuration`. Owner only. */
+export async function resumeTrip(
+  tripId: string,
+  snoozeDuration: SnoozeDuration,
+): Promise<CircuitBreakerActionResult> {
+  return readJson(
+    await authenticatedFetch(`${tripPath(tripId)}/resume`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snooze_duration: snoozeDuration }),
+    }),
+  );
+}
+
+/** Hard-stop a fenced session tree. Owner only; 409 when the session is not fenced. */
+export async function stopTrip(tripId: string): Promise<CircuitBreakerActionResult> {
+  return readJson(await authenticatedFetch(`${tripPath(tripId)}/stop`, { method: "POST" }));
+}
+
+/** End an active snooze so the breaker watches the session again. */
+export async function clearSnooze(tripId: string): Promise<CircuitBreakerActionResult> {
+  return readJson(
+    await authenticatedFetch(`/v1/circuit-breaker/snoozes/${encodeURIComponent(tripId)}`, {
+      method: "DELETE",
+    }),
+  );
+}
+
+export async function getCircuitBreakerSettings(): Promise<CircuitBreakerSettings> {
+  return readJson(await authenticatedFetch(SETTINGS_PATH));
+}
+
+/** Replace the caller's mode and overrides. Rejects (400) a save that would loosen the server ceiling. */
+export async function saveCircuitBreakerSettings(
+  body: CircuitBreakerSettingsUpdate,
+): Promise<CircuitBreakerSettings> {
+  return readJson(
+    await authenticatedFetch(SETTINGS_PATH, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+}

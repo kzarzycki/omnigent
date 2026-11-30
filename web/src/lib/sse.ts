@@ -15,6 +15,7 @@ import { readSubagentActivity } from "./subagentActivity";
 import { readTaskActivity } from "./taskActivity";
 import type {
   BrowserActionRequestEvent,
+  CircuitBreakerRecentToolCall,
   ClientTaskCancel,
   CompactionCompleted,
   CompactionFailed,
@@ -45,6 +46,7 @@ import type {
   SessionModelOptionsEvent,
   SessionCreatedEvent,
   SessionInputConsumedEvent,
+  SessionCircuitBreakerEvent,
   SessionInterruptedEvent,
   SessionPresenceEvent,
   SessionResource,
@@ -1001,6 +1003,56 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_model_options",
       conversationId,
     } satisfies SessionModelOptionsEvent;
+  }
+  if (eventType === "session.circuit_breaker") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    const action = data.action;
+    if (
+      action !== "warn" &&
+      action !== "interrupt" &&
+      action !== "escalate_stop" &&
+      action !== "resume"
+    ) {
+      return null;
+    }
+    const numberOrUndefined = (value: unknown) =>
+      typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    const value = numberOrUndefined(data.value);
+    const threshold = numberOrUndefined(data.threshold);
+    const windowSeconds = numberOrUndefined(data.window_seconds);
+    const targetSessionIds = Array.isArray(data.target_session_ids)
+      ? data.target_session_ids.filter((id): id is string => typeof id === "string")
+      : undefined;
+    const recentToolCalls = Array.isArray(data.recent_tool_calls)
+      ? data.recent_tool_calls.flatMap((raw): CircuitBreakerRecentToolCall[] => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+          const call = raw as Record<string, unknown>;
+          if (typeof call.tool !== "string" || !call.tool) return [];
+          return [
+            {
+              tool: call.tool,
+              isError: call.is_error === true,
+              ...(typeof call.args === "string" && call.args ? { args: call.args } : {}),
+            },
+          ];
+        })
+      : undefined;
+    return {
+      type: "session_circuit_breaker",
+      conversationId,
+      action,
+      scope: data.scope === "user" ? "user" : "session",
+      signal: typeof data.signal === "string" ? data.signal : "",
+      // The server defaults to enforce; only an explicit audit is observe-only.
+      mode: data.mode === "audit" ? "audit" : "enforce",
+      reason: typeof data.reason === "string" ? data.reason : "",
+      ...(value !== undefined ? { value } : {}),
+      ...(threshold !== undefined ? { threshold } : {}),
+      ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+      ...(targetSessionIds !== undefined ? { targetSessionIds } : {}),
+      ...(recentToolCalls !== undefined ? { recentToolCalls } : {}),
+    } satisfies SessionCircuitBreakerEvent;
   }
   if (eventType === "session.presence") {
     const conversationId = data.conversation_id;

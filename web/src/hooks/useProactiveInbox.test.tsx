@@ -43,6 +43,7 @@ const item: Suggestion = {
   links: [],
   actions: [],
   media: [],
+  topic: "t",
   sourceSessionId: "s",
   agentId: "agent",
   status: "unread",

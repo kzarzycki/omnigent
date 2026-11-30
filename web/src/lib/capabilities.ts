@@ -393,6 +393,8 @@ export interface ServerInfo {
   inbox_items_available?: boolean;
   /** Passkey-enforced approval broker, passkeys, and grants routes are active. */
   approval_broker_available?: boolean;
+  /** The burn-rate circuit breaker's status, resume/stop and settings routes are active. */
+  circuit_breaker_available?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -880,6 +882,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
           approval_broker_available: data.approval_broker_available === true,
+          circuit_breaker_available: data.circuit_breaker_available === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           proactive_agent_available: data.proactive_agent_available === true,
           scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
