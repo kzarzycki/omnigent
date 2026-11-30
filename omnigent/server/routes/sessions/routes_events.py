@@ -114,6 +114,7 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.circuit_breaker import get_circuit_breaker
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -1623,6 +1624,12 @@ def register_events_routes(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
             )
         start_fire_stage("input_validation", session_id=session_id)
+        if body.type in _TURN_STARTING_EVENT_TYPES:
+            # A tripped burn-rate circuit breaker holds every follow-up on the fenced tree.
+            breaker = get_circuit_breaker()
+            fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
+            if breaker is not None and fence is not None:
+                raise OmnigentError(breaker.deny_reason(fence), code=ErrorCode.CONFLICT)
         peer_message = body.type == "session_message"
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)

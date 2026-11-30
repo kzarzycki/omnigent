@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -195,6 +196,7 @@ from omnigent.server.bundles import (
     uploaded_agent_for,
     validate_agent_bundle,
 )
+from omnigent.server.circuit_breaker import get_circuit_breaker, tool_output_is_error
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.harness_telemetry import (
@@ -2064,6 +2066,83 @@ def _record_usage_metrics(
     usage_metrics.record_usage_growth(growth, model=model, **names)
 
 
+def _observe_burn_rate_usage(
+    growth: dict[str, Any],
+    *,
+    model: str | None,
+    conv: Conversation | None,
+    policy_cost_growth: float = 0.0,
+) -> None:
+    """
+    Feed one usage write to the burn-rate circuit breaker, when it is on.
+
+    In memory only: no database query or write on this path. The spend is
+    ``max(display delta, policy delta)``, so a claude-native session's in-flight
+    sub-agent cost trips early without counting twice once the display total catches up.
+
+    :param growth: Increase per ``session_usage`` key.
+    :param model: Model the growth is attributed to.
+    :param conv: The session row, or ``None`` (nothing is recorded).
+    :param policy_cost_growth: Increase of the enforcement cost (``policy_cost_usd``).
+    """
+    breaker = get_circuit_breaker()
+    if breaker is None or conv is None:
+        return
+    try:
+        breaker.observe_usage(
+            conv,
+            usd=max(float(growth.get("total_cost_usd") or 0.0), policy_cost_growth, 0.0),
+            input_tokens=growth.get("input_tokens") or 0,
+            output_tokens=growth.get("output_tokens") or 0,
+            cache_read_tokens=growth.get("cache_read_input_tokens") or 0,
+            cache_write_tokens=growth.get("cache_creation_input_tokens") or 0,
+            model=model,
+        )
+    except Exception:  # noqa: BLE001 - the breaker must never fail a usage write
+        _logger.warning("burn-rate observation failed for session=%s", conv.id, exc_info=True)
+
+
+async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: Any) -> None:
+    """
+    Feed a persisted tool call, or its result, to the circuit breaker's retry-loop heuristic.
+
+    A session the breaker has not seen yet costs one conversation read on its first item.
+
+    :param session_id: The session the item belongs to.
+    :param item_type: ``"function_call"`` or ``"function_call_output"``; others are ignored.
+    :param data: The item's data, as a model or a plain mapping.
+    """
+    breaker = get_circuit_breaker()
+    if breaker is None or item_type not in _TOOL_ITEM_TYPES:
+        return
+    fields = data if isinstance(data, dict) else getattr(data, "__dict__", {})
+    try:
+        if item_type == "function_call":
+            observe: Callable[[], None] = functools.partial(
+                breaker.observe_tool_call,
+                session_id,
+                str(fields.get("name") or ""),
+                fields.get("arguments"),
+                fields.get("call_id"),
+            )
+        else:
+            observe = functools.partial(
+                breaker.observe_tool_result,
+                session_id,
+                fields.get("call_id"),
+                tool_output_is_error(fields),
+            )
+        if breaker.knows(session_id):
+            observe()
+        else:
+            await asyncio.to_thread(observe)
+    except Exception:  # noqa: BLE001 - the breaker must never fail an item write
+        _logger.warning("burn-rate tool-call observation failed", exc_info=True)
+
+
+_TOOL_ITEM_TYPES = frozenset({"function_call", "function_call_output"})
+
+
 def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
@@ -2225,6 +2304,7 @@ def _accumulate_session_usage(
 
     new_current = conversation_store.increment_session_usage(session_id, delta)
     _record_usage_metrics(delta, model=llm_model or None, conv=conv)
+    _observe_burn_rate_usage(delta, model=llm_model or None, conv=conv)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
     return _priced_cost_for_display(new_current)
@@ -2575,6 +2655,12 @@ def _persist_native_cumulative_usage(
         limit["captured_at"] = int(time.time())
         current["rate_limits"] = {**known_limits, rate_limits["limit_id"]: limit}
         usage_metrics.record_rate_limits(rate_limits)
+        breaker = get_circuit_breaker()
+        if breaker is not None and conv is not None:
+            try:
+                breaker.observe_rate_limits(conv, rate_limits)
+            except Exception:  # noqa: BLE001 - the breaker must never fail a usage write
+                _logger.warning("burn-rate rate-limit observation failed", exc_info=True)
 
     conversation_store.set_session_usage(session_id, current)
     growth: dict[str, Any] = {
@@ -2583,6 +2669,12 @@ def _persist_native_cumulative_usage(
     growth["total_cost_usd"] = float(current.get("total_cost_usd", 0.0) or 0.0) - old_cost
     _record_usage_metrics(
         growth, model=model_name if isinstance(model_name, str) else None, conv=conv
+    )
+    _observe_burn_rate_usage(
+        growth,
+        model=model_name if isinstance(model_name, str) else None,
+        conv=conv,
+        policy_cost_growth=float(current.get("policy_cost_usd", 0.0) or 0.0) - old_policy_cost,
     )
     # Per-user daily rollup. Native reports cumulative totals, so the turn's
     # delta is the increase in cumulative cost. Uses the authoritative
@@ -4176,6 +4268,7 @@ async def _publish_persisted_external_item(
         cleared_pending_id=cleared_pending_id,
         message_id=message_id if isinstance(message_id, str) else None,
     )
+    await _observe_burn_rate_tool_call(session_id, persisted.type, persisted.data)
     await _drive_terminal_resolved_elicitation(session_id, persisted, conversation_store)
 
 
@@ -11458,6 +11551,12 @@ async def _relay_runner_stream_once(
                     _item = _raw_item if isinstance(_raw_item, dict) else {}
                     _item_type = _item.get("type")
                     _item_call_id = _item.get("call_id")
+                    if (
+                        isinstance(_item_type, str)
+                        and _item_type in _TOOL_ITEM_TYPES
+                        and (_item_type != "function_call" or _item.get("status") == "completed")
+                    ):
+                        await _observe_burn_rate_tool_call(session_id, _item_type, _item)
                     _persist_rid: str | None
                     if (
                         _item_type == "function_call"

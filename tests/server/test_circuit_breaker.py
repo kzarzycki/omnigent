@@ -1,0 +1,589 @@
+"""The burn-rate circuit breaker: trips, fences, cuts, escalation and audit mode."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+from omnigent.policies.types import EvaluationContext
+from omnigent.runtime import usage_metrics
+from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.policies.session_fence import session_fence_reason, set_session_fence_check
+from omnigent.server.burn_rate_config import burn_rate_setting
+from omnigent.server.circuit_breaker import (
+    FENCE_LABEL_KEY,
+    CircuitBreaker,
+    Fence,
+    get_circuit_breaker,
+    install_circuit_breaker,
+    set_circuit_breaker,
+)
+from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.routes._sessions import orchestration
+from omnigent.server.scheduled.fire import _make_reuse_dispatch
+from omnigent.spec.types import Phase, PolicyAction
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.session import post_session_bundle
+from tests.server.helpers import build_agent_bundle
+
+PROJECT = "0123456789abcdef0123456789abcd02"
+
+
+class FakeClock:
+    def __init__(self, now: float = 2_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeActions:
+    """Records the cuts the breaker asks for."""
+
+    def __init__(self) -> None:
+        self.interrupted: list[str] = []
+        self.stopped: list[str] = []
+
+    async def interrupt(self, session_id: str) -> bool:
+        self.interrupted.append(session_id)
+        return True
+
+    async def hard_stop(self, session_id: str) -> bool:
+        self.stopped.append(session_id)
+        return True
+
+
+class Harness:
+    """A breaker over a real SQLite store with a fake clock, actions and event sink."""
+
+    def __init__(self, db_uri: str, mode: str = "enforce", **overrides: Any) -> None:
+        self.store = SqlAlchemyConversationStore(db_uri)
+        self.clock = FakeClock()
+        self.actions = FakeActions()
+        self.events: list[dict[str, Any]] = []
+        self.owners: dict[str, str] = {}
+        self.sleeps: list[float] = []
+        self.on_sleep: Callable[[int], None] = lambda _index: None
+        self.config = {"burn_rate_circuit_breaker": {"mode": mode, **overrides}}
+        self.breaker = self.build()
+
+    def build(self) -> CircuitBreaker:
+        async def sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
+            self.clock.advance(seconds)
+            self.on_sleep(len(self.sleeps))
+            await asyncio.sleep(0)
+
+        return CircuitBreaker(
+            burn_rate_setting(self.config),
+            conversation_store=self.store,
+            actions=self.actions,
+            publish=lambda sid, payload: self.events.append({"to": sid, **payload}),
+            clock=self.clock,
+            sleep=sleep,
+            min_eval_interval_seconds=0,
+            harness_resolver=lambda _conv: "claude-native",
+            owner_resolver=lambda conv: self.owners.get(conv.id, "alice"),
+        )
+
+    def session(self, parent: Any = None, owner: str = "alice", **kwargs: Any) -> Any:
+        conv = self.store.create_conversation(
+            parent_conversation_id=parent.id if parent else None, **kwargs
+        )
+        self.owners[conv.id] = owner
+        return self.store.get_conversation(conv.id)
+
+    def burn(self, conv: Any, usd: float, tokens: int = 0) -> None:
+        self.breaker.observe_usage(
+            conv,
+            usd=usd,
+            input_tokens=tokens,
+            output_tokens=0,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            model="m",
+        )
+
+    def actions_of(self, name: str) -> list[dict[str, Any]]:
+        return [event for event in self.events if event["action"] == name]
+
+
+@pytest.fixture
+def harness(db_uri: str) -> Iterator[Harness]:
+    yield Harness(db_uri)
+    set_circuit_breaker(None)
+    set_session_fence_check(None)
+
+
+@pytest.mark.asyncio
+async def test_spawn_tree_rollup_and_interrupt(harness: Harness) -> None:
+    root = harness.session()
+    child = harness.session(parent=root)
+
+    # 3.0 + 0.6 USD stays below 70% of $5 in sum... until the child's spend rolls up.
+    harness.burn(root, 2.0)
+    harness.burn(child, 1.0)
+    await harness.breaker.drain()
+    assert harness.actions.interrupted == [] and harness.events == []
+
+    # The warning tier (70% of the trip) reports without cutting anything.
+    harness.burn(child, 0.6)
+    await harness.breaker.drain()
+    assert [event["action"] for event in harness.events] == ["warn"]
+    assert harness.events[0]["signal"] == "usd" and harness.events[0]["to"] == root.id
+    assert harness.actions.interrupted == [] and harness.breaker.fence_in_memory(root.id) is None
+
+    # The runaway child pushes the whole spawn tree over $5: root and child are cut.
+    harness.burn(child, 2.0)
+    await harness.breaker.drain()
+    assert sorted(harness.actions.interrupted) == sorted([root.id, child.id])
+    [interrupt] = harness.actions_of("interrupt")
+    assert interrupt["to"] == root.id and interrupt["scope"] == "session"
+    assert interrupt["signal"] == "usd" and interrupt["mode"] == "enforce"
+    assert interrupt["value"] == pytest.approx(5.6) and interrupt["threshold"] == 5.0
+    assert sorted(interrupt["target_session_ids"]) == sorted([root.id, child.id])
+    fence = harness.breaker.fence_in_memory(root.id)
+    assert fence is not None and fence.signal == "usd"
+    # The fence is stored on the root only, and a child sees it through its root.
+    assert harness.store.get_conversation(root.id).labels[FENCE_LABEL_KEY]
+    assert FENCE_LABEL_KEY not in harness.store.get_conversation(child.id).labels
+    assert harness.breaker.fence_for(child) is not None
+
+    # More samples while fenced neither re-trip nor interrupt again.
+    harness.burn(child, 1.0)
+    await harness.breaker.drain()
+    assert len(harness.actions.interrupted) == 2
+
+
+@pytest.mark.asyncio
+async def test_each_signal_trips_and_a_retry_loop_trips_first(harness: Harness) -> None:
+    by_tokens = harness.session()
+    harness.burn(by_tokens, 0.0, tokens=260_000)
+    by_retry = harness.session()
+    for index in range(8):
+        harness.breaker.observe_tool_call(by_retry.id, "read_file", {"path": "a"}, f"c{index}")
+    by_errors = harness.session()
+    for index in range(10):
+        harness.breaker.observe_tool_call(by_errors.id, "bash", {"cmd": index}, f"e{index}")
+        harness.breaker.observe_tool_result(by_errors.id, f"e{index}", True)
+    await harness.breaker.drain()
+
+    signals = {event["to"]: event["signal"] for event in harness.actions_of("interrupt")}
+    assert signals == {
+        by_tokens.id: "weighted_tokens",
+        by_retry.id: "retry_loop",
+        by_errors.id: "retry_loop",
+    }
+    # The loop was cut long before any usage threshold was near.
+    assert harness.breaker.backend.snapshot_session(by_retry.id, 600, 120).usd == 0  # type: ignore[union-attr]
+    assert harness.actions.interrupted.count(by_retry.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_raw_tokens_and_quota_velocity_trip(harness: Harness) -> None:
+    by_raw = harness.session()
+    harness.breaker.observe_usage(
+        by_raw, usd=0, input_tokens=0, output_tokens=0, cache_read_tokens=2_100_000,
+        cache_write_tokens=0, model="m",
+    )  # fmt: skip
+    quota_user = harness.session(owner="bob")
+    harness.burn(quota_user, 0.5)
+    for used in (10.0, 20.0, 30.0, 37.0):
+        harness.breaker.observe_rate_limits(
+            quota_user, {"limit_id": "codex", "primary": {"used_percent": used, "resets_at": 99}}
+        )
+        harness.clock.advance(30)
+    await harness.breaker.drain()
+
+    interrupts = {event["to"]: event for event in harness.actions_of("interrupt")}
+    assert interrupts[by_raw.id]["signal"] == "raw_tokens"
+    assert interrupts[quota_user.id]["scope"] == "user"
+    assert interrupts[quota_user.id]["signal"] == "quota_velocity"
+    # 15% is the user-scope warning level, reported on the way up.
+    assert any(
+        event["action"] == "warn" and event["signal"] == "quota_velocity"
+        for event in harness.events
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_fleet_targets_top_burner(harness: Harness) -> None:
+    top = harness.session()
+    middle = harness.session()
+    small = harness.session()
+    top_child = harness.session(parent=top)
+    idle = harness.session()
+    other_user = harness.session(owner="bob")
+
+    harness.burn(idle, 4.0)  # burned long ago: idle by the time the fleet trips
+    harness.clock.advance(620)
+    harness.burn(other_user, 4.9)
+    harness.burn(top, 2.0)
+    harness.burn(top_child, 2.9)  # the top root's tree totals 4.9
+    harness.burn(middle, 4.5)
+    harness.burn(small, 2.5)
+    await harness.breaker.drain()
+    assert harness.actions.interrupted == []  # 9.9 + ... still below $12
+
+    harness.burn(small, 0.9)  # alice's fleet reaches 12.8 USD in the window
+    await harness.breaker.drain()
+
+    # Only the highest burner is cut: removing it brings the fleet under the warn level.
+    assert sorted(harness.actions.interrupted) == sorted([top.id, top_child.id])
+    [interrupt] = harness.actions_of("interrupt")
+    assert interrupt["scope"] == "user" and interrupt["to"] == top.id
+    assert harness.breaker.fence_in_memory(top.id) is not None
+    for untouched in (middle, small, idle, other_user):
+        assert harness.breaker.fence_in_memory(untouched.id) is None
+        assert FENCE_LABEL_KEY not in harness.store.get_conversation(untouched.id).labels
+
+    # The fleet is still over its warn level only if more than one root had to go.
+    harness.burn(middle, 6.0)
+    await harness.breaker.drain()
+    assert (
+        harness.breaker.fence_in_memory(middle.id) is None
+        or middle.id in harness.actions.interrupted
+    )
+
+
+@pytest.mark.asyncio
+async def test_fence_blocks_followups_and_persists(
+    harness: Harness, client: httpx.AsyncClient, app: Any
+) -> None:
+    root = harness.session()
+    child = harness.session(parent=root)
+    harness.burn(child, 6.0)
+    await harness.breaker.drain()
+    fence = harness.breaker.fence_for(child)
+    assert fence is not None and fence.root_conversation_id == root.id
+    assert "circuit breaker" in harness.breaker.deny_reason(fence)
+
+    # request and tool_call policy phases are denied on the whole tree; others pass.
+    set_session_fence_check(
+        lambda root_id: (
+            harness.breaker.deny_reason(f)
+            if (f := harness.breaker.fence_for_root(root_id))
+            else None
+        )
+    )
+    engine = PolicyEngine(
+        policies=[],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=child.id,
+        initial_labels={},
+        conversation_store=harness.store,
+        root_conversation_id=root.id,
+    )
+    for phase in (Phase.REQUEST, Phase.TOOL_CALL):
+        result = await engine.evaluate(EvaluationContext(phase=phase, content={"name": "bash"}))
+        assert result.action is PolicyAction.DENY
+        assert result.deciding_policy == "burn_rate_circuit_breaker"
+        assert "fenced this session" in (result.reason or "")
+    allowed = await engine.evaluate(EvaluationContext(phase=Phase.RESPONSE, content="done"))
+    assert allowed.action is PolicyAction.ALLOW
+
+    # A scheduled prompt is refused before the runner is even woken.
+    set_circuit_breaker(harness.breaker)
+    dispatch = _make_reuse_dispatch(SimpleNamespace())
+    with pytest.raises(RuntimeError, match="circuit breaker fenced"):
+        await dispatch(child, SimpleNamespace(execution_target="connected_host"))  # type: ignore[arg-type]
+
+    # The fence survives a server restart: a new process reads it from the root's label.
+    restarted = harness.build()
+    assert restarted.fence_in_memory(root.id) is None
+    revived = restarted.fence_for(harness.store.get_conversation(child.id))
+    assert revived is not None and revived.signal == "usd"
+    assert revived.reason == fence.reason
+
+    # Resuming lifts it everywhere and snoozes new trips.
+    assert await harness.breaker.resume(root.id, snooze_seconds=300) is True
+    assert harness.breaker.fence_for(child) is None
+    assert FENCE_LABEL_KEY not in harness.store.get_conversation(root.id).labels
+    assert session_fence_reason(root.id) is None
+    [resumed] = harness.actions_of("resume")
+    assert resumed["to"] == root.id
+    harness.burn(child, 9.0)
+    await harness.breaker.drain()
+    assert len(harness.actions_of("interrupt")) == 1  # snoozed: no second cut
+
+    # A fence also expires on its own.
+    expiring = harness.session()
+    harness.store.set_labels(
+        expiring.id,
+        {
+            FENCE_LABEL_KEY: Fence(
+                expiring.id, "session", "usd", 0.0, harness.clock.now - 1, 9.0, 5.0, 600.0
+            ).to_label()
+        },
+    )
+    assert restarted.fence_for(harness.store.get_conversation(expiring.id)) is None
+
+
+@pytest.mark.asyncio
+async def test_fenced_session_refuses_new_messages(
+    harness: Harness, client: httpx.AsyncClient, app: Any
+) -> None:
+    created = await post_session_bundle(
+        client.post, "/v1/sessions", build_agent_bundle(name="hello_world")
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id"]
+    store = app.state.conversation_store
+    breaker = CircuitBreaker(
+        burn_rate_setting({"burn_rate_circuit_breaker": {"mode": "enforce"}}),
+        conversation_store=store,
+        actions=FakeActions(),
+        harness_resolver=lambda _conv: "claude-native",
+    )
+    store.set_labels(
+        session_id,
+        {
+            FENCE_LABEL_KEY: Fence(
+                session_id, "session", "usd", 1.0, 9e12, 9.0, 5.0, 600.0
+            ).to_label()
+        },
+    )
+    set_circuit_breaker(breaker)
+    try:
+        for event_type in ("message", "session_message"):
+            body = {"type": event_type, "data": {"role": "user", "content": "hello"}}
+            response = await client.post(f"/v1/sessions/{session_id}/events", json=body)
+            assert response.status_code == 409, (event_type, response.text)
+            assert "circuit breaker" in response.text
+        # Interrupts and other controls still pass.
+        interrupt = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+        )
+        assert interrupt.status_code != 409
+        # Clients cannot forge or clear the fence label.
+        forged = await client.patch(
+            f"/v1/sessions/{session_id}", json={"labels": {FENCE_LABEL_KEY: "{}"}}
+        )
+        assert forged.status_code == 400
+    finally:
+        set_circuit_breaker(None)
+
+
+@pytest.mark.asyncio
+async def test_escalation_watchdog_to_hard_stop(db_uri: str) -> None:
+    # Burn that keeps climbing after the settle window is hard-stopped.
+    climbing = Harness(db_uri)
+    root = climbing.session()
+    child = climbing.session(parent=root)
+
+    def burn_during_grace(index: int) -> None:
+        if index == 1:  # flush still in flight inside the settle window: ignored
+            climbing.burn(child, 0.4)
+        if index == 2:  # still climbing after the settle window: escalate
+            climbing.burn(child, 0.2)
+
+    climbing.on_sleep = burn_during_grace
+    climbing.burn(child, 6.0)
+    await climbing.breaker.drain(watchdogs=True)
+    assert sorted(climbing.actions.interrupted) == sorted([root.id, child.id])
+    assert climbing.sleeps == [5.0, 25.0]
+    assert sorted(climbing.actions.stopped) == sorted([root.id, child.id])
+    [escalated] = climbing.actions_of("escalate_stop")
+    assert escalated["to"] == root.id and escalated["mode"] == "enforce"
+
+    # Burn that stops after the interrupt (even with a late flush) is left alone.
+    settled = Harness(db_uri)
+    quiet = settled.session()
+    settled.on_sleep = lambda index: settled.burn(quiet, 0.3) if index == 1 else None
+    settled.burn(quiet, 6.0)
+    await settled.breaker.drain(watchdogs=True)
+    assert settled.sleeps == [5.0, 25.0]
+    assert settled.actions.interrupted == [quiet.id]
+    assert settled.actions.stopped == []
+    assert settled.actions_of("escalate_stop") == []
+
+    # Resuming during the grace window cancels the escalation.
+    resumed = Harness(db_uri)
+    paused = resumed.session()
+
+    def resume_then_burn(index: int) -> None:
+        if index == 1:
+            resumed.breaker._fences.pop(paused.id)  # as resume() does, minus the database
+        if index == 2:
+            resumed.burn(paused, 1.0)
+
+    resumed.on_sleep = resume_then_burn
+    resumed.burn(paused, 6.0)
+    await resumed.breaker.drain(watchdogs=True)
+    assert resumed.actions.stopped == []
+
+
+@pytest.fixture
+def metrics(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricReader]:
+    reader = InMemoryMetricReader()
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(
+        usage_metrics.otel_metrics, "get_meter", MeterProvider(metric_readers=[reader]).get_meter
+    )
+    usage_metrics._burn_rate_instruments.cache_clear()
+    yield reader
+    usage_metrics._burn_rate_instruments.cache_clear()
+
+
+def _points(reader: InMemoryMetricReader) -> dict[str, list[tuple[dict[str, Any], float]]]:
+    data = reader.get_metrics_data()
+    assert data is not None
+    return {
+        metric.name: [(dict(p.attributes or {}), p.value) for p in metric.data.data_points]
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+
+
+@pytest.mark.asyncio
+async def test_audit_mode_and_exclusions(db_uri: str, metrics: InMemoryMetricReader) -> None:
+    audit = Harness(
+        db_uri,
+        mode="audit",
+        exclude={"users": ["ci-bot"], "projects": [PROJECT], "labels": ["omni.role=verifier"]},
+    )
+    runaway = audit.session()
+    by_user = audit.session(owner="ci-bot")
+    by_project = audit.session(project_id=PROJECT)
+    by_label = audit.session(labels={"omni.role": "verifier"})
+    labelled_root = audit.session(labels={"omni.role": "verifier"})
+    child_of_excluded = audit.session(parent=labelled_root)
+
+    for conv in (runaway, by_user, by_project, by_label, child_of_excluded):
+        audit.burn(conv, 7.0)
+    await audit.breaker.drain()
+
+    # Audit mode evaluates and counts the trip but never cuts anything.
+    assert audit.actions.interrupted == [] and audit.actions.stopped == []
+    assert audit.breaker.fence_in_memory(runaway.id) is None
+    assert FENCE_LABEL_KEY not in audit.store.get_conversation(runaway.id).labels
+    assert audit.actions_of("interrupt") == []
+    points = _points(metrics)
+    events = {
+        (labels["action"], labels["signal"], labels["scope"], labels["mode"]): value
+        for labels, value in points[usage_metrics.CIRCUIT_BREAKER_EVENTS_METRIC_NAME]
+    }
+    assert events[("audit_trip", "usd", "session", "audit")] == 1  # the runaway only
+    assert not any(action == "interrupt" for action, *_ in events)
+    # Excluded users, projects and labels (also through the root) record nothing.
+    for skipped in (by_user, by_project, by_label, child_of_excluded):
+        assert audit.breaker.backend.snapshot_session(skipped.id, 600, 120) is None
+    # The burn-rate gauges are exported for what is monitored.
+    assert points[usage_metrics.BURN_RATE_COST_METRIC_NAME]
+    token_modes = {
+        labels["token_mode"] for labels, _ in points[usage_metrics.BURN_RATE_TOKENS_METRIC_NAME]
+    }
+    assert token_modes == {"weighted", "raw"}
+
+    # The same runaway in enforce mode counts an interrupt with mode="enforce".
+    enforce = Harness(db_uri)
+    enforce.burn(enforce.session(), 7.0)
+    await enforce.breaker.drain()
+    counted = {
+        (labels["action"], labels["mode"])
+        for labels, _ in _points(metrics)[usage_metrics.CIRCUIT_BREAKER_EVENTS_METRIC_NAME]
+    }
+    assert ("interrupt", "enforce") in counted and ("audit_trip", "audit") in counted
+
+
+def test_breaker_is_opt_in_by_feature_and_mode(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    on = FeatureFlags(frozenset({Feature.BURN_RATE_CIRCUIT_BREAKER}))
+    off = FeatureFlags()
+    config = {"burn_rate_circuit_breaker": {"mode": "enforce"}}
+    wiring = {"conversation_store": store, "runner_router": None, "host_registry": None}
+    try:
+        # Both the feature and a non-off mode are required: either alone leaves it off.
+        assert install_circuit_breaker(config, off, **wiring) is None
+        assert install_circuit_breaker({}, on, **wiring) is None
+        assert get_circuit_breaker() is None and session_fence_reason("root") is None
+
+        breaker = install_circuit_breaker(config, on, **wiring)
+        assert breaker is not None and get_circuit_breaker() is breaker
+        # Rebuilding the app with the breaker disabled uninstalls it.
+        assert install_circuit_breaker(config, off, **wiring) is None
+        assert get_circuit_breaker() is None
+    finally:
+        set_circuit_breaker(None)
+        set_session_fence_check(None)
+
+
+@pytest.mark.asyncio
+async def test_usage_chokepoints_feed_the_breaker(harness: Harness) -> None:
+    root = harness.session()
+    set_circuit_breaker(harness.breaker)
+    # Relay path: per-turn deltas from a terminal response.
+    orchestration._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150,
+                "cost_usd": 1.25,
+                "model": "m",
+            }
+        },
+        root.id,
+        harness.store,
+    )
+    snap = harness.breaker.backend.snapshot_session(root.id, 600, 120)
+    assert snap is not None and snap.usd == pytest.approx(1.25) and snap.raw_tokens == 150
+
+    # Native path: cumulative totals, and the larger of display and policy cost counts once.
+    native = harness.session()
+    orchestration._persist_native_cumulative_usage(
+        native.id, {"cumulative_cost_usd": 0.5, "policy_cost_usd": 2.0}, harness.store
+    )
+    snap = harness.breaker.backend.snapshot_session(native.id, 600, 120)
+    assert snap is not None and snap.usd == pytest.approx(2.0)
+    orchestration._persist_native_cumulative_usage(
+        native.id, {"cumulative_cost_usd": 2.0, "policy_cost_usd": 2.0}, harness.store
+    )
+    snap = harness.breaker.backend.snapshot_session(native.id, 600, 120)
+    # Display grew 1.5 while policy stayed put: counted as 1.5, never 2.0 + 1.5.
+    assert snap is not None and snap.usd == pytest.approx(2.0 + 1.5)
+
+    # Rate limits ride the native report too.
+    orchestration._persist_native_cumulative_usage(
+        native.id,
+        {
+            "cumulative_cost_usd": 2.0,
+            "rate_limits": {
+                "limit_id": "codex",
+                "primary": {"used_percent": 30.0, "window_minutes": 300},
+            },
+        },
+        harness.store,
+    )
+    user = harness.breaker.backend.snapshot_user("alice", 600)
+    assert user is not None and {r.root_conversation_id for r in user.roots} == {
+        root.id,
+        native.id,
+    }
+
+    # Tool calls from either path reach the retry-loop ring.
+    await orchestration._observe_burn_rate_tool_call(
+        root.id, "function_call", {"name": "bash", "arguments": '{"cmd": "ls"}', "call_id": "c1"}
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        root.id, "function_call_output", {"call_id": "c1", "output": "Error: boom"}
+    )
+    snap = harness.breaker.backend.snapshot_session(root.id, 600, 120)
+    assert snap is not None and snap.retry.consecutive_errors == 1
+
+    # With no breaker installed the hooks cost nothing and change nothing.
+    set_circuit_breaker(None)
+    orchestration._observe_burn_rate_usage({"total_cost_usd": 99.0}, model="m", conv=root)
+    await orchestration._observe_burn_rate_tool_call(root.id, "function_call", {"name": "x"})

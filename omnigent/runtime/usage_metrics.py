@@ -21,6 +21,9 @@ TOKENS_METRIC_NAME = "omnigent.usage.tokens"
 COST_METRIC_NAME = "omnigent.usage.cost"
 RATE_LIMIT_USED_METRIC_NAME = "omnigent.rate_limit.used_percent"
 RATE_LIMIT_RESETS_AT_METRIC_NAME = "omnigent.rate_limit.resets_at"
+BURN_RATE_TOKENS_METRIC_NAME = "omnigent.burn_rate.tokens_per_minute"
+BURN_RATE_COST_METRIC_NAME = "omnigent.burn_rate.cost_per_minute"
+CIRCUIT_BREAKER_EVENTS_METRIC_NAME = "omnigent.circuit_breaker.events"
 
 # ``session_usage`` token keys, mapped to their ``token.type`` label.
 _TOKEN_TYPES = {
@@ -126,3 +129,76 @@ def record_rate_limits(rate_limits: Mapping[str, Any]) -> None:
         used.set(float(snapshot["used_percent"]), labels)
         if snapshot.get("resets_at") is not None:
             resets_at.set(int(snapshot["resets_at"]), labels)
+
+
+@lru_cache(maxsize=1)
+def _burn_rate_instruments() -> tuple[Any, Any, Any]:
+    """Create the process-wide burn-rate and circuit-breaker instruments on first use."""
+    meter = otel_metrics.get_meter(_OTEL_METER_NAME)
+    return (
+        meter.create_gauge(
+            BURN_RATE_TOKENS_METRIC_NAME,
+            unit="{token}/min",
+            description="Token burn rate over the breaker's sliding window.",
+        ),
+        meter.create_gauge(
+            BURN_RATE_COST_METRIC_NAME,
+            unit="USD/min",
+            description="Priced spend rate over the breaker's sliding window.",
+        ),
+        meter.create_counter(
+            CIRCUIT_BREAKER_EVENTS_METRIC_NAME,
+            unit="{event}",
+            description="Circuit-breaker warnings, cuts, escalations and resumes.",
+        ),
+    )
+
+
+@telemetry_guarded
+def record_burn_rate(
+    *,
+    scope: str,
+    harness: str | None,
+    user: str | None,
+    window_minutes: float,
+    weighted_tokens: float,
+    raw_tokens: float,
+    usd: float,
+) -> None:
+    """
+    Set the burn-rate gauges from one window snapshot.
+
+    :param scope: ``"session"`` (a root session's spawn tree) or ``"user"`` (the fleet).
+    :param harness: The burning session's harness, e.g. ``"claude-native"``; ``None``
+        for the user fleet.
+    :param user: The owner's user id, e.g. ``"alice"``; ``unknown`` when it has none.
+    :param window_minutes: Window length the totals cover, e.g. ``10.0``.
+    :param weighted_tokens: Cache-weighted tokens in the window.
+    :param raw_tokens: Raw total tokens in the window.
+    :param usd: Priced spend in the window.
+    """
+    tokens, cost, _ = _burn_rate_instruments()
+    labels = {
+        "scope": scope,
+        "omnigent.harness": harness or "all",
+        "omnigent.user": user or "unknown",
+    }
+    minutes = max(window_minutes, 1e-9)
+    tokens.set(weighted_tokens / minutes, {**labels, "token_mode": "weighted"})
+    tokens.set(raw_tokens / minutes, {**labels, "token_mode": "raw"})
+    cost.set(usd / minutes, labels)
+
+
+@telemetry_guarded
+def record_circuit_breaker_event(*, action: str, signal: str, scope: str, mode: str) -> None:
+    """
+    Count one circuit-breaker event.
+
+    :param action: ``warn``, ``interrupt``, ``escalate_stop``, ``audit_trip`` or ``resume``.
+    :param signal: ``usd``, ``weighted_tokens``, ``raw_tokens``, ``quota_velocity`` or
+        ``retry_loop``.
+    :param scope: ``session`` or ``user``.
+    :param mode: ``audit`` or ``enforce``.
+    """
+    _, _, events = _burn_rate_instruments()
+    events.add(1, {"action": action, "signal": signal, "scope": scope, "mode": mode})

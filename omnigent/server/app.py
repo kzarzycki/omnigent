@@ -85,6 +85,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.runtime.policies.session_fence import set_session_fence_check
 from omnigent.server import (
     managed_host_keepalive,
     open_questions,
@@ -111,6 +112,11 @@ from omnigent.server.auth import (
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     RunnerBackgroundTitleGenerator,
+)
+from omnigent.server.circuit_breaker import (
+    get_circuit_breaker,
+    install_circuit_breaker,
+    set_circuit_breaker,
 )
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
@@ -2716,10 +2722,16 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        circuit_breaker = get_circuit_breaker()
+        if circuit_breaker is not None and circuit_breaker is app_inst.state.circuit_breaker:
+            circuit_breaker.attach_loop(asyncio.get_running_loop())
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if circuit_breaker is not None and get_circuit_breaker() is circuit_breaker:
+                set_circuit_breaker(None)
+                set_session_fence_check(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
             if scheduler_start_retry is not None:
@@ -2876,6 +2888,14 @@ def create_app(
     app.state.default_permission_modes = default_permission_modes
     app.state.autocompact_tokens = autocompact_tokens
     app.state.feature_flags = resolved_feature_flags
+    app.state.circuit_breaker = install_circuit_breaker(
+        resolved_server_config,
+        resolved_feature_flags,
+        conversation_store=conversation_store,
+        runner_router=runner_router,
+        host_registry=host_registry,
+        agent_store=agent_store,
+    )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations

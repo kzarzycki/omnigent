@@ -135,6 +135,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     effective_admin,
 )
+from omnigent.server.circuit_breaker import FENCE_LABEL_KEY
 from omnigent.server.harness_telemetry import HARNESS_TELEMETRY_LABEL_KEY, harness_telemetry_launch
 from omnigent.server.host_registry import (
     HostConnection,
@@ -11732,6 +11733,12 @@ def _reject_server_reserved_label_seed(
     if _TURN_ACTOR_LABEL in labels:
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # The circuit breaker's trip fence: a client write could forge or lift it.
+    if FENCE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {FENCE_LABEL_KEY!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
     # The browser-tool mode is fixed at creation: from the app's header, or the

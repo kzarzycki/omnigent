@@ -21,9 +21,11 @@ from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
 from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runtime.policies.session_fence import FENCE_POLICY_NAME, session_fence_reason
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
+    Phase,
     PolicyAction,
     PolicySpec,
     StateUpdate,
@@ -348,6 +350,15 @@ class PolicyEngine:
             result here — callers receive ALLOW / ASK / DENY
             directly.
         """
+        if ctx.phase in (Phase.REQUEST, Phase.TOOL_CALL):
+            # A tripped burn-rate circuit breaker fences the whole spawn tree.
+            fence_reason = session_fence_reason(self._root_conversation_id)
+            if fence_reason is not None:
+                return PolicyResult(
+                    action=PolicyAction.DENY,
+                    reason=fence_reason,
+                    deciding_policies=[FENCE_POLICY_NAME],
+                )
         accumulated: dict[str, str] = {}
         accumulated_state: list[StateUpdate] = []
         ask_reasons: list[str] = []
