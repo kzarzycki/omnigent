@@ -132,6 +132,32 @@ async def test_labels_persist_across_updates(
     assert resp.json()["labels"]["version"] == "3"
 
 
+async def test_patch_empty_label_value_deletes_label_key(
+    client: httpx.AsyncClient,
+) -> None:
+    """PATCH with value '' deletes the label key rather than storing an empty string."""
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={"env": "prod", "ephemeral": "1"},
+    )
+    sid = session["id"]
+
+    patch_resp = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"labels": {"ephemeral": ""}},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["labels"]["env"] == "prod"
+    assert "ephemeral" not in patch_resp.json()["labels"]
+
+    labels_resp = await client.get(f"/v1/sessions/{sid}/labels")
+    assert labels_resp.status_code == 200
+    assert labels_resp.json()["labels"]["env"] == "prod"
+    assert "ephemeral" not in labels_resp.json()["labels"]
+
+
 # ── GET /v1/sessions/{id}/owner ──────────────────────────
 
 

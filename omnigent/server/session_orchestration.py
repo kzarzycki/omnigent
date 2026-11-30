@@ -195,7 +195,7 @@ def require_orchestration_source(
 
 
 def orchestration_message(source_id: str, message: object) -> SessionStartupInput:
-    """Build a text-only task with a display label, not proof of message origin."""
+    """Build a text-only task carrying server-verified sender provenance."""
     if (
         not isinstance(message, str)
         or not message.strip()
@@ -212,5 +212,6 @@ def orchestration_message(source_id: str, message: object) -> SessionStartupInpu
             "content": [
                 {"type": "input_text", "text": f"[Message from session {source_id}]\n{message}"}
             ],
+            "sender_session_id": source_id,
         },
     )

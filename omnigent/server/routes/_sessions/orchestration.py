@@ -3953,12 +3953,21 @@ async def _persist_external_conversation_item_unlocked(
             item = _merge_pending_file_blocks(item, drained.content)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
-            if (
-                drained.created_by is not None
-                and item.created_by is None
-                and match_method != "fifo_fallback"
-            ):
-                item = item.model_copy(update={"created_by": drained.created_by})
+            if match_method != "fifo_fallback":
+                if drained.created_by is not None and item.created_by is None:
+                    item = item.model_copy(update={"created_by": drained.created_by})
+                if (
+                    drained.sender_session_id is not None
+                    and isinstance(item.data, MessageData)
+                    and item.data.sender_session_id is None
+                ):
+                    item = item.model_copy(
+                        update={
+                            "data": item.data.model_copy(
+                                update={"sender_session_id": drained.sender_session_id}
+                            )
+                        }
+                    )
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -4498,7 +4507,12 @@ async def _settle_undelivered_native_input(
     item = NewConversationItem(
         type="message",
         response_id=response_id or generate_task_id(),
-        data=MessageData(role="user", content=drained.content, user_authored=True),
+        data=MessageData(
+            role="user",
+            content=drained.content,
+            user_authored=True,
+            sender_session_id=drained.sender_session_id,
+        ),
         created_by=drained.created_by,
         stable_id=drained.stable_id
         or uuid.uuid5(
@@ -4692,7 +4706,12 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="message",
                 response_id=turn_id,
-                data=MessageData(role="user", content=skipped.content, user_authored=True),
+                data=MessageData(
+                    role="user",
+                    content=skipped.content,
+                    user_authored=True,
+                    sender_session_id=skipped.sender_session_id,
+                ),
                 created_by=skipped.created_by,
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
@@ -9993,6 +10012,12 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        raw_sender_session_id = body.data.get("sender_session_id")
+        sender_session_id = (
+            raw_sender_session_id
+            if isinstance(raw_sender_session_id, str) and raw_sender_session_id
+            else None
+        )
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10000,6 +10025,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                sender_session_id=sender_session_id,
             )
             if queues_message
             else None
