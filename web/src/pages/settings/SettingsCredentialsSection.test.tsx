@@ -103,6 +103,53 @@ describe("SettingsCredentialsSection", () => {
       expect(del?.[0]).toBe("/v1/credentials/harnesses/claude");
     });
   });
+
+  it("shows macOS Keychain hint for Claude and Cmd+Shift+. hint for subscription pickers", async () => {
+    fetchMock.mockResolvedValue(json(REPORT));
+    renderSection();
+
+    const claudeRow = await screen.findByTestId("credential-row-claude");
+    fireEvent.click(within(claudeRow).getByText("Replace"));
+    expect(
+      screen.getByText(/security find-generic-password -s "Claude Code-credentials" -w/),
+    ).toBeTruthy();
+    expect(screen.getByText("Cmd+Shift+.")).toBeTruthy();
+    expect(screen.getByText("~/.claude")).toBeTruthy();
+    expect(screen.getByText("~/.codex")).toBeTruthy();
+    expect(screen.getByText("~/.gemini")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("Cancel"));
+    const codexRow = screen.getByTestId("credential-row-codex");
+    fireEvent.click(within(codexRow).getByText("Enroll"));
+    expect(
+      screen.queryByText(/security find-generic-password -s "Claude Code-credentials" -w/),
+    ).toBeNull();
+    expect(screen.getByText("Cmd+Shift+.")).toBeTruthy();
+  });
+
+  it("caps textarea height with internal scroll when pasting large JSON", async () => {
+    fetchMock.mockImplementation(async (_path: string, init?: RequestInit) =>
+      init?.method === "PUT" ? json({ harness: "codex", connected: true }) : json(REPORT),
+    );
+    renderSection();
+    const row = await screen.findByTestId("credential-row-codex");
+    fireEvent.click(within(row).getByText("Enroll"));
+
+    const textarea = screen.getByLabelText("Credential JSON");
+    expect(textarea.className).toContain("max-h-48");
+    expect(textarea.className).toContain("overflow-y-auto");
+    expect(textarea.className).toContain("field-sizing-fixed");
+
+    const largeJson = JSON.stringify({ tokens: { access_token: "a".repeat(8192) } });
+    fireEvent.change(textarea, { target: { value: largeJson } });
+    const saveButton = screen.getByRole("button", { name: "Save" });
+    expect(saveButton).toBeTruthy();
+    fireEvent.click(saveButton);
+    await waitFor(() => {
+      const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
+      expect(put?.[0]).toBe("/v1/credentials/harnesses/codex");
+    });
+  });
 });
 
 describe("buildCredentialPayload", () => {

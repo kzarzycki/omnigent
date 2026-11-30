@@ -12,6 +12,7 @@ server only ever returns non-secret status, which is all this command prints.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ API_KEY_KINDS: tuple[str, ...] = ("anthropic", "openai", "gemini")
 ALL_KINDS: tuple[str, ...] = (*SUBSCRIPTION_KINDS, *API_KEY_KINDS)
 
 _MAX_INPUT_BYTES = 1_000_000
+_MACOS_CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+_KEYCHAIN_TIMEOUT_S = 10.0
 
 
 def default_credential_file(kind: str) -> Path:
@@ -32,6 +35,28 @@ def default_credential_file(kind: str) -> Path:
     from omnigent.host.harness_credentials import harness_credential_path
 
     return harness_credential_path(kind)
+
+
+def _read_macos_claude_keychain() -> str | None:
+    """Read Claude Code's OAuth JSON from the macOS Keychain, or ``None`` if unavailable."""
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", _MACOS_CLAUDE_KEYCHAIN_SERVICE, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=_KEYCHAIN_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout
+    if len(raw) > _MAX_INPUT_BYTES:
+        raise click.ClickException("macOS Keychain credential is too large")
+    if not raw.strip():
+        return None
+    return raw
 
 
 def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[str, Any]:
@@ -75,7 +100,7 @@ def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[s
 
 
 def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
-    """Read credential text from stdin, an explicit file, or the harness default file."""
+    """Read credential text from stdin, an explicit file, macOS Keychain, or default file."""
     if use_stdin:
         raw = sys.stdin.read(_MAX_INPUT_BYTES + 1)
         if len(raw) > _MAX_INPUT_BYTES:
@@ -86,6 +111,10 @@ def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
         if kind not in SUBSCRIPTION_KINDS:
             # Hidden prompt: the key is not echoed and not kept in shell history.
             return click.prompt(f"{kind} API key", hide_input=True, err=True)
+        if kind == "claude" and sys.platform == "darwin":
+            keychain_raw = _read_macos_claude_keychain()
+            if keychain_raw is not None:
+                return keychain_raw
         path = default_credential_file(kind)
     try:
         if path.stat().st_size > _MAX_INPUT_BYTES:
