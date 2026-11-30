@@ -134,3 +134,81 @@ def test_background_refresher_ticks_and_stops_cleanly(
     thread.join(timeout=2.0)
     assert not thread.is_alive()
     assert calls[0] == ("https://srv.example", "host-9")
+
+
+def test_sync_switch_enables_non_sandbox_hosts_and_can_disable_sandbox_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OMNIGENT_HARNESS_CREDENTIAL_SYNC opts plain ephemeral hosts in/out of the sync."""
+    monkeypatch.setenv("OMNIGENT_HOST_TOKEN", "launch-token")
+    monkeypatch.delenv(MANAGED_SANDBOX_ENV_VAR, raising=False)
+    monkeypatch.delenv(hc.SYNC_ENV_VAR, raising=False)
+    seen: list[str] = []
+
+    def _fake_get(url: str, *, params=None, headers=None, timeout=None) -> httpx.Response:
+        seen.append(url)
+        return httpx.Response(
+            200,
+            json={"connected": True, "version": 3, "payload": {"tokens": {"access_token": "a"}}},
+        )
+
+    monkeypatch.setattr(hc.httpx, "get", _fake_get)
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # Default: neither sandbox nor switch -> no-op, no network.
+    assert hc.configure_host_harnesses("https://srv.example", "h-1", home=home) == {}
+    assert seen == []
+
+    # Operator opt-in for a plain Docker/VM host.
+    monkeypatch.setenv(hc.SYNC_ENV_VAR, "1")
+    outcomes = hc.configure_host_harnesses("https://srv.example", "h-1", home=home)
+    assert set(outcomes.values()) == {"materialized"}
+    target = hc.harness_credential_path("codex", home)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert json.loads(target.read_text()) == {"tokens": {"access_token": "a"}}
+
+    # Explicit off beats IS_SANDBOX=1.
+    seen.clear()
+    monkeypatch.setenv(MANAGED_SANDBOX_ENV_VAR, "1")
+    monkeypatch.setenv(hc.SYNC_ENV_VAR, "0")
+    assert hc.configure_host_harnesses("https://srv.example", "h-1", home=home) == {}
+    assert hc.start_host_harness_refresh("https://srv.example", "h-1", home=home) is None
+    assert seen == []
+
+
+def test_revocation_wipes_only_broker_managed_files_on_opted_in_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HOST_TOKEN", "launch-token")
+    monkeypatch.delenv(MANAGED_SANDBOX_ENV_VAR, raising=False)
+    monkeypatch.setenv(hc.SYNC_ENV_VAR, "1")
+    home = tmp_path / "home"
+    home.mkdir()
+    state = {"connected": True}
+
+    def _fake_get(url: str, *, params=None, headers=None, timeout=None) -> httpx.Response:
+        if not url.endswith("/claude"):
+            return httpx.Response(200, json={"connected": False})
+        if state["connected"]:
+            return httpx.Response(
+                200, json={"connected": True, "version": 1, "payload": {"claudeAiOauth": {}}}
+            )
+        return httpx.Response(200, json={"connected": False})
+
+    monkeypatch.setattr(hc.httpx, "get", _fake_get)
+    ambient = hc.harness_credential_path("codex", home)
+    ambient.parent.mkdir(parents=True)
+    ambient.write_text("{}", encoding="utf-8")
+
+    assert hc.configure_host_harnesses("https://srv.example", "h-1", home=home)["claude"] == (
+        "materialized"
+    )
+    claude_file = hc.harness_credential_path("claude", home)
+    assert claude_file.exists()
+    state["connected"] = False  # user revoked in the UI/CLI
+    assert hc.configure_host_harnesses("https://srv.example", "h-1", home=home)["claude"] == (
+        "revoked"
+    )
+    assert not claude_file.exists()
+    assert ambient.exists()

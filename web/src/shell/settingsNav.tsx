@@ -15,6 +15,7 @@ import {
   DownloadIcon,
   GitBranchIcon,
   KeyboardIcon,
+  KeyRoundIcon,
   PaletteIcon,
   PlugIcon,
   SettingsIcon,
@@ -42,6 +43,7 @@ export type SettingsSectionId =
   | "appearance"
   | "harnesses"
   | "custom-agents"
+  | "credentials"
   | "general"
   | "git"
   | "integrations"
@@ -61,6 +63,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "appearance",
   "harnesses",
   "custom-agents",
+  "credentials",
   "general",
   "git",
   "integrations",
@@ -125,6 +128,7 @@ export function settingsNavGroups(
     { id: "general", label: "General", icon: SettingsIcon },
     { id: "appearance", label: "Appearance", icon: PaletteIcon },
     { id: "git", label: "Git", icon: GitBranchIcon },
+    { id: "credentials", label: "Credentials", icon: KeyRoundIcon },
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
   ];
