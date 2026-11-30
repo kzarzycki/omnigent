@@ -305,6 +305,47 @@ async def test_http_permission_failure_after_successful_discovery(registry, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("structured", "relayed"),
+    [([{"id": 1}], None), ({"id": 1}, {"id": 1}), (None, None)],
+)
+async def test_tool_result_structured_content_is_relayed_or_dropped(
+    registry, monkeypatch, structured, relayed
+):
+    """An array structuredContent (OpenRun's list_* tools) is dropped; content still arrives."""
+    registry.store.upsert("alice", "mcp:tracker", secret={"access_token": "t"}, metadata={})
+
+    def upstream(request):
+        if request.method in ("GET", "DELETE"):
+            return httpx.Response(405 if request.method == "GET" else 200)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            result = {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "array-test", "version": "1"},
+            }
+        else:
+            assert message["method"] == "tools/call"
+            result = {"content": [{"type": "text", "text": '[{"id": 1}]'}]}
+            if structured is not None:
+                result["structuredContent"] = structured
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+    result = await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")
+    assert result.content[0].text == '[{"id": 1}]'
+    assert result.structuredContent == relayed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
 @pytest.mark.parametrize("nested", [False, True])
 async def test_upstream_http_failures_are_classified_without_secrets(

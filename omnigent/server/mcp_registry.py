@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 import yaml
-from mcp import ClientSession
+from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -28,6 +28,22 @@ from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, 
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
+
+
+class _RelayedToolResult(types.CallToolResult):
+    """A tools/call result as the gateway relays it.
+
+    MCP makes ``structuredContent`` an object, but some servers send an array (OpenRun's
+    ``list_*`` tools). Their ``content`` carries the same data, so a non-object
+    ``structuredContent`` is dropped instead of failing the whole call.
+    """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_non_object_structured_content(cls, data: Any) -> Any:
+        if isinstance(data, dict) and not isinstance(data.get("structuredContent", {}), dict):
+            data = {k: v for k, v in data.items() if k != "structuredContent"}
+        return data
 
 
 class McpUpstreamError(ConnectionError):
@@ -346,7 +362,14 @@ class McpRegistry:
                 ):
                     await session.initialize()
                     if tool is not None:
-                        return await session.call_tool(tool, arguments or {})
+                        # Not session.call_tool: its result model rejects an array
+                        # structuredContent, and checking the upstream's output schema
+                        # is the session's job, not the relay's.
+                        params = types.CallToolRequestParams(name=tool, arguments=arguments or {})
+                        return await session.send_request(
+                            types.ClientRequest(types.CallToolRequest(params=params)),
+                            _RelayedToolResult,
+                        )
                     tools = []
                     cursor = None
                     for _ in range(100):
