@@ -24,6 +24,8 @@ export interface EnrolledPasskey {
 export interface PasskeysListResponse {
   data: EnrolledPasskey[];
   first_enrolment_method: "password" | "enrolment_code";
+  /** True when the account password may also be used to add an additional passkey. */
+  additional_password_allowed?: boolean;
 }
 
 export interface PendingHardApproval {

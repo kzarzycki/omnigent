@@ -84,6 +84,13 @@ def create_passkeys_router(
             return None
         return await asyncio.to_thread(account_store.get_password_hash, user_id)
 
+    async def _verify_account_password(password: str, password_hash: str) -> None:
+        """Check *password* against *password_hash* (same path for first and later passkeys)."""
+        try:
+            await asyncio.to_thread(verify_password, password, password_hash)
+        except InvalidPasswordError as exc:
+            raise HTTPException(status_code=403, detail="Incorrect account password") from exc
+
     @router.get("/passkeys")
     async def list_passkeys(request: Request) -> dict[str, Any]:
         """List the caller's enrolled passkeys and required first-enrolment proof method."""
@@ -95,6 +102,7 @@ def create_passkeys_router(
             "first_enrolment_method": "password"
             if password_hash is not None
             else "enrolment_code",
+            "additional_password_allowed": password_hash is not None,
         }
 
     @router.post("/passkeys/enrol/proof-challenge")
@@ -131,13 +139,7 @@ def create_passkeys_router(
                         status_code=403,
                         detail="Current account password is required to enrol your first passkey",
                     )
-                try:
-                    await asyncio.to_thread(verify_password, body.password, password_hash)
-                except InvalidPasswordError as exc:
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Incorrect account password",
-                    ) from exc
+                await _verify_account_password(body.password, password_hash)
             else:
                 if not body.enrolment_code:
                     raise HTTPException(
@@ -155,11 +157,25 @@ def create_passkeys_router(
                         status_code=403,
                         detail="Enrolment code is invalid, expired, or already used",
                     )
+        elif body.password:
+            # Account-password step-up: lets a user on a new device (whose browser cannot
+            # use their existing passkey) enrol another one. A supplied password must be
+            # right; a wrong one fails closed rather than falling back to another proof.
+            password_hash = await _password_hash_for(owner)
+            if password_hash is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Account has no password; use an existing passkey to enrol another",
+                )
+            await _verify_account_password(body.password, password_hash)
         else:
             if not body.proof_challenge_id or not body.proof_credential:
                 raise HTTPException(
                     status_code=403,
-                    detail="An assertion from an existing passkey is required to enrol another",
+                    detail=(
+                        "Your account password or an assertion from an existing passkey "
+                        "is required to enrol another"
+                    ),
                 )
             try:
                 matched, verified = broker.webauthn.verify_add_passkey_proof(

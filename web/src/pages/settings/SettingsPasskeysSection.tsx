@@ -37,6 +37,8 @@ function formatDate(epochSeconds: number | null): string {
 export function SettingsPasskeysSection() {
   const [passkeys, setPasskeys] = useState<EnrolledPasskey[]>([]);
   const [firstMethod, setFirstMethod] = useState<"password" | "enrolment_code">("password");
+  const [passwordStepUp, setPasswordStepUp] = useState(false);
+  const [addMethod, setAddMethod] = useState<"password" | "passkey">("password");
   const [loading, setLoading] = useState(true);
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
@@ -52,6 +54,7 @@ export function SettingsPasskeysSection() {
       const resp = await listPasskeys();
       setPasskeys(resp.data);
       setFirstMethod(resp.first_enrolment_method);
+      setPasswordStepUp(resp.additional_password_allowed ?? false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load passkeys");
     } finally {
@@ -80,6 +83,8 @@ export function SettingsPasskeysSection() {
               : { enrolment_code: enrolmentCode.trim() }),
           }),
         );
+      } else if (passwordStepUp && addMethod === "password") {
+        beginResp = await runStep("begin", () => beginPasskeyEnrolment({ name: label, password }));
       } else {
         const proofChallenge = await runStep("begin", () => createAddPasskeyProofChallenge());
         const proofCredential = await runStep("proof", () =>
@@ -136,7 +141,6 @@ export function SettingsPasskeysSection() {
 
   const webauthnSupported = isWebAuthnSupported();
   const isFirst = passkeys.length === 0;
-
   return (
     <div className="flex flex-col gap-6 py-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -274,9 +278,51 @@ export function SettingsPasskeysSection() {
               </div>
             )
           ) : (
-            <p className="text-xs text-muted-foreground">
-              Adding another passkey will first prompt one of your existing passkeys to confirm.
-            </p>
+            <div className="flex flex-col gap-2">
+              {passwordStepUp && (
+                <div role="radiogroup" aria-label="Verify with" className="flex gap-2">
+                  {(["password", "passkey"] as const).map((m) => (
+                    <Button
+                      key={m}
+                      type="button"
+                      size="sm"
+                      role="radio"
+                      aria-checked={addMethod === m}
+                      variant={addMethod === m ? "default" : "outline"}
+                      disabled={enrolling}
+                      onClick={() => setAddMethod(m)}
+                      componentId={`settings.passkeys.verify_with.${m}`}
+                    >
+                      {m === "password" ? "Account password" : "Existing passkey"}
+                    </Button>
+                  ))}
+                </div>
+              )}
+              {passwordStepUp && addMethod === "password" ? (
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="passkey-password" className="text-xs font-medium text-foreground">
+                    Account password
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    Use this on a device that does not have your existing passkey.
+                  </p>
+                  <Input
+                    id="passkey-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={enrolling}
+                    required
+                  />
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Step 1: Verify with an existing passkey. Adding another passkey will first prompt
+                  one of your existing passkeys to confirm.
+                </p>
+              )}
+            </div>
           )}
 
           <div>
