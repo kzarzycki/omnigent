@@ -321,7 +321,11 @@ def validate_and_extract_metadata(harness: str, payload: Mapping[str, Any]) -> d
         has_access = isinstance(access, str) and bool(access.strip())
         has_refresh = isinstance(refresh, str) and bool(refresh.strip())
         if not has_access and not has_refresh:
-            raise HarnessCredentialError("Claude payload requires accessToken or refreshToken.")
+            raise HarnessCredentialError(
+                "Claude payload has empty accessToken and refreshToken; on macOS, "
+                "Claude Code stores credentials in Keychain (run "
+                '`security find-generic-password -s "Claude Code-credentials" -a "$USER" -w`).'
+            )
         access_exp = _coerce_epoch_seconds(oauth.get("expiresAt"))
         refresh_exp = _coerce_epoch_seconds(oauth.get("refreshTokenExpiresAt"))
         sub_type = oauth.get("subscriptionType")
