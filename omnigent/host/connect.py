@@ -159,7 +159,9 @@ from omnigent.host.frames import (
 from omnigent.host.git_clone import clone_repository
 from omnigent.host.git_worktree import (
     WorktreeError,
+    WorktreeInfo,
     create_worktree,
+    get_origin_url,
     list_worktrees,
     remove_worktree,
 )
@@ -5358,15 +5360,20 @@ class HostProcess:
         :returns: Result frame with worktrees on success, or
             ``status: "failed"`` with an error message.
         """
+
+        def _list_with_origin() -> tuple[list[WorktreeInfo], str | None]:
+            listed = list_worktrees(
+                repo_path=frame.repo_path,
+                for_cleanup=frame.for_cleanup,
+            )
+            origin_url = get_origin_url(listed[0].path) if listed else None
+            return listed, origin_url
+
         try:
             # Pause the orphan reaper while git runs — see
             # _handle_create_worktree above and _reap_orphans_once.
             with self._host_subprocess_op():
-                worktrees = await asyncio.to_thread(
-                    list_worktrees,
-                    repo_path=frame.repo_path,
-                    for_cleanup=frame.for_cleanup,
-                )
+                worktrees, origin_url = await asyncio.to_thread(_list_with_origin)
         except WorktreeError as exc:
             return HostListWorktreesResultFrame(
                 request_id=frame.request_id,
@@ -5386,6 +5393,7 @@ class HostProcess:
                 }
                 for wt in worktrees
             ],
+            origin_url=origin_url,
         )
 
     async def _probe_configured_harnesses(
@@ -6375,6 +6383,7 @@ class HostProcess:
             stale_adopted_runners=self._stale_adopted_runner_count(),
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
+            home_dir=str(Path.home()),
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7262,6 +7271,18 @@ def _serve_host_until_exit(
     from omnigent.host.databricks_credential import configure_host_databricks
 
     configure_host_databricks(server_url, identity.host_id)
+
+    # Provider-agnostic harness credential sync: materialize the owner's
+    # access-token-only subscription credentials (0600) and wipe revoked files
+    # on any managed/dynamic host (IS_SANDBOX=1). Best-effort; no-op outside
+    # managed sandboxes or when credentials are not configured.
+    from omnigent.host.harness_credentials import (
+        configure_host_harnesses,
+        start_host_harness_refresh,
+    )
+
+    configure_host_harnesses(server_url, identity.host_id)
+    start_host_harness_refresh(server_url, identity.host_id)
     _generate_ucode_configs()
 
     if lifecycle_lock is None and daemon_target is not None:

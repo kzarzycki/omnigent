@@ -1623,6 +1623,11 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
         ``non-public`` (grant named users only), or ``public`` (also
         allow ``__public__`` link access). **Defaults to
         ``SharePolicy.NONE``.**
+    :param agent_elicitation_resolution: Explicit opt-in enabling
+        ``sys_session_resolve_elicitation`` so a trusted coordinator agent can
+        resolve non-question approval prompts on other owned sessions (never
+        its own). YAML key is ``agent_elicitation_resolution:``. **Defaults to
+        ``False``.**
     """
 
     spec_version: int
@@ -1679,6 +1684,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
     agent_session_sharing: SharePolicy = SharePolicy.NONE
+    agent_elicitation_resolution: bool = False
     source_rel_dir: str | None = field(default=None, compare=False)
 
     @property

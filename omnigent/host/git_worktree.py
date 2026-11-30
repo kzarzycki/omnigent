@@ -16,6 +16,7 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 _logger = logging.getLogger(__name__)
 
@@ -328,6 +329,53 @@ def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, in
     return timestamps
 
 
+def redact_git_remote_url(url: str) -> str:
+    """Strip embedded HTTP/HTTPS userinfo credentials while preserving SSH URLs.
+
+    :param url: Raw URL from ``git remote get-url origin``.
+    :returns: Cleaned URL with any HTTP/HTTPS ``user:pass@`` or ``token@``
+        userinfo removed.
+    """
+    cleaned = url.strip()
+    lower = cleaned.lower()
+    if not lower.startswith(("http://", "https://")):
+        return cleaned
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        # Malformed authority (e.g. unclosed IPv6 bracket): still strip any
+        # embedded userinfo before the first path/query/fragment delimiter.
+        scheme_end = cleaned.index("://") + 3
+        rest = cleaned[scheme_end:]
+        cut = len(rest)
+        for sep in ("/", "?", "#"):
+            idx = rest.find(sep)
+            if idx != -1 and idx < cut:
+                cut = idx
+        authority, tail = rest[:cut], rest[cut:]
+        if "@" not in authority:
+            return cleaned
+        return cleaned[:scheme_end] + authority.rsplit("@", 1)[1] + tail
+    if "@" not in parsed.netloc:
+        return cleaned
+    host_port = parsed.netloc.rsplit("@", 1)[1]
+    return urlunsplit((parsed.scheme, host_port, parsed.path, parsed.query, parsed.fragment))
+
+
+def get_origin_url(repo_root: str) -> str | None:
+    """Resolve and redact the ``origin`` remote URL for ``repo_root``.
+
+    :param repo_root: Absolute path of the repository's main work tree.
+    :returns: Redacted ``origin`` URL, or ``None`` when no ``origin`` remote
+        is configured.
+    """
+    result = _run_git(["remote", "get-url", "origin"], cwd=repo_root)
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.strip()
+    return redact_git_remote_url(raw) if raw else None
+
+
 def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[WorktreeInfo]:
     """List the git worktrees of the repository containing ``repo_path``.
 
@@ -345,7 +393,12 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
     :raises WorktreeError: If ``repo_path`` is not a directory or not
         inside a git work tree, or if ``git worktree list`` fails.
     """
-    search_path = Path(repo_path)
+    resolved_input = (
+        os.path.expanduser(repo_path)
+        if not for_cleanup and repo_path.startswith("~")
+        else repo_path
+    )
+    search_path = Path(resolved_input)
     # Picker paths may use symlinks; stored cleanup paths were already canonicalized.
     if for_cleanup:
         for ancestor in reversed((search_path, *search_path.parents)):

@@ -1955,3 +1955,173 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
     assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
     # The callback owns the event; the tunnel must not log a session-less duplicate.
     assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+
+
+async def test_hosts_inventory_exposes_home_dir_policy_and_running_sessions_count(
+    db_uri: str,
+) -> None:
+    """GET /v1/hosts and GET /v1/hosts/{id} expose home_dir, policy, and owner-scoped counts."""
+    from omnigent.server.orchestration_hosts import OrchestrationHosts
+    from omnigent.server.scripted_host_policy import HostRule, ScriptedHostPolicy
+
+    registry = HostRegistry()
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    auth = _StubAuthProvider()
+
+    app = FastAPI()
+    host_a = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    host_b = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    host_bob = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+
+    app.state.orchestration_hosts = OrchestrationHosts(
+        hosts=frozenset({host_a}),
+        allowed_agents=frozenset({"lead", "coordinator"}),
+    )
+    app.state.scripted_host_policy = ScriptedHostPolicy(
+        rules=(
+            HostRule(host=host_a, agents=frozenset({"@cloud-bridge"})),
+            HostRule(host=host_b, agents=frozenset({"worker-b"})),
+            HostRule(host=host_b, agents=frozenset({"reviewer"})),
+        )
+    )
+    app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            permission_store=perm_store,
+        ),
+        prefix="/v1",
+    )
+
+    host_store.upsert_on_connect(host_a, "orch-box", "alice@example.com")
+    host_store.upsert_on_connect(host_b, "worker-box", "alice@example.com")
+    host_store.upsert_on_connect(host_bob, "bob-box", "bob@example.com")
+
+    registry.register(
+        host_a,
+        type("FakeWS", (), {})(),
+        HostHelloFrame(
+            version="0.2.0",
+            frame_protocol_version=1,
+            name="orch-box",
+            home_dir="/home/alice",
+        ),
+        owner="alice@example.com",
+    )
+    registry.register(
+        host_b,
+        type("FakeWS", (), {})(),
+        HostHelloFrame(
+            version="0.2.0",
+            frame_protocol_version=1,
+            name="worker-box",
+            home_dir=None,
+        ),
+        owner="alice@example.com",
+    )
+
+    perm_store.ensure_user("alice@example.com")
+    perm_store.ensure_user("bob@example.com")
+
+    # Running non-archived session owned by Alice on host_a -> counts.
+    s_running = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo")
+    conv_store.set_session_live_status(s_running.id, "running")
+    perm_store.grant("alice@example.com", s_running.id, LEVEL_OWNER)
+
+    # Waiting non-archived session owned by Alice on host_a -> counts as running.
+    s_waiting = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo2")
+    conv_store.set_session_live_status(s_waiting.id, "waiting")
+    perm_store.grant("alice@example.com", s_waiting.id, LEVEL_OWNER)
+
+    # Idle session owned by Alice on host_a -> does NOT count.
+    s_idle = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo3")
+    conv_store.set_session_live_status(s_idle.id, "idle")
+    perm_store.grant("alice@example.com", s_idle.id, LEVEL_OWNER)
+
+    # Archived running session owned by Alice on host_a -> does NOT count.
+    s_archived = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo4")
+    conv_store.set_session_live_status(s_archived.id, "running")
+    conv_store.update_conversation(s_archived.id, archived=True)
+    perm_store.grant("alice@example.com", s_archived.id, LEVEL_OWNER)
+
+    # Running session on host_a owned by Bob (not Alice) -> must NOT count for Alice.
+    s_bob = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo5")
+    conv_store.set_session_live_status(s_bob.id, "running")
+    perm_store.grant("bob@example.com", s_bob.id, LEVEL_OWNER)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get("/v1/hosts", headers={"X-Test-User": "alice@example.com"})
+        one_a = await client.get(
+            f"/v1/hosts/{host_a}", headers={"X-Test-User": "alice@example.com"}
+        )
+        one_b = await client.get(
+            f"/v1/hosts/{host_b}", headers={"X-Test-User": "alice@example.com"}
+        )
+        forbidden = await client.get(
+            f"/v1/hosts/{host_bob}", headers={"X-Test-User": "alice@example.com"}
+        )
+
+    assert listed.status_code == 200, listed.text
+    by_id = {h["host_id"]: h for h in listed.json()["hosts"]}
+    assert set(by_id) == {host_a, host_b}
+    assert by_id[host_a]["home_dir"] == "/home/alice"
+    assert by_id[host_a]["running_sessions_count"] == 2
+    assert by_id[host_a]["orchestration_only"] is True
+    assert by_id[host_a]["orchestration_allowed_agents"] == ["coordinator", "lead"]
+    assert by_id[host_a]["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["@cloud-bridge"],
+    }
+
+    assert by_id[host_b]["home_dir"] is None
+    assert by_id[host_b]["running_sessions_count"] == 0
+    assert by_id[host_b]["orchestration_only"] is False
+    assert by_id[host_b]["orchestration_allowed_agents"] == []
+    assert by_id[host_b]["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["reviewer", "worker-b"],
+    }
+
+    assert one_a.status_code == 200
+    assert one_a.json()["home_dir"] == "/home/alice"
+    assert one_a.json()["running_sessions_count"] == 2
+    assert one_a.json()["orchestration_only"] is True
+    assert one_a.json()["orchestration_allowed_agents"] == ["coordinator", "lead"]
+    assert one_a.json()["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["@cloud-bridge"],
+    }
+
+    assert one_b.status_code == 200
+    assert one_b.json()["home_dir"] is None
+    assert one_b.json()["running_sessions_count"] == 0
+    assert one_b.json()["orchestration_only"] is False
+    assert one_b.json()["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["reviewer", "worker-b"],
+    }
+
+    assert forbidden.status_code == 403
+
+
+async def test_hosts_inventory_unconfigured_policy_defaults(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Without server policy configured, orchestration_only=False and configured=False."""
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["orchestration_only"] is False
+    assert body["orchestration_allowed_agents"] == []
+    assert body["placement_policy"] == {"configured": False, "allowed_agents": []}
+    assert body["running_sessions_count"] == 0
+    assert body["home_dir"] is None

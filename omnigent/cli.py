@@ -5162,6 +5162,15 @@ def server(
 
     mcp_registry = build_mcp_registry_from_env(db_uri)
 
+    # Per-user harness credentials (subscriptions + API keys): enabled whenever
+    # a credential store cipher (KMS, Vault Transit, or local key file) is set.
+    from omnigent.connections.harness import build_harness_credential_store_from_env
+
+    try:
+        harness_credential_store = build_harness_credential_store_from_env(db_uri)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit
     # OMNIGENT_AUTH_PROVIDER=accounts), supply sensible defaults
@@ -5244,6 +5253,7 @@ def server(
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        harness_credential_store=harness_credential_store,
         server_config=server_config,
     )
 

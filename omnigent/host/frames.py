@@ -369,6 +369,8 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param home_dir: Absolute home directory of the host daemon's OS user,
+        e.g. ``"/Users/corey"``. ``None`` from older hosts.
     """
 
     version: str
@@ -388,6 +390,7 @@ class HostHelloFrame:
     stale_adopted_runners: int = 0
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
+    home_dir: str | None = None
 
 
 @dataclass
@@ -962,12 +965,17 @@ class HostListWorktreesResultFrame:
         Older hosts omit the optional metadata. ``None`` on failure.
     :param error: Error message when ``status`` is ``"failed"``, e.g.
         ``"not a git repository"``. ``None`` on success.
+    :param origin_url: Redacted ``origin`` remote URL of the repository,
+        e.g. ``"https://github.com/org/repo.git"`` or
+        ``"git@github.com:org/repo.git"``. ``None`` when no ``origin`` remote
+        exists or from older hosts.
     """
 
     request_id: str
     status: str
     worktrees: list[_JsonObject] | None = None
     error: str | None = None
+    origin_url: str | None = None
 
 
 @dataclass
@@ -1923,6 +1931,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "stale_adopted_runners": frame.stale_adopted_runners,
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
+                "home_dir": frame.home_dir,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -2167,6 +2176,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "worktrees": frame.worktrees,
                 "error": frame.error,
+                "origin_url": frame.origin_url,
             }
         )
     if isinstance(frame, HostCreateDirFrame):
@@ -3177,6 +3187,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         stale_adopted_runners=_optional_count(msg, "stale_adopted_runners"),
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
+        home_dir=_optional_nullable_str(msg, "home_dir"),
     )
 
 
@@ -3537,6 +3548,7 @@ def _decode_list_worktrees_result(
         status=_required_str(msg, "status"),
         worktrees=raw,
         error=_optional_nullable_str(msg, "error"),
+        origin_url=_optional_nullable_str(msg, "origin_url"),
     )
 
 

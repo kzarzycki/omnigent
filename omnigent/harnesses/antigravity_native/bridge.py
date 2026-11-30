@@ -379,6 +379,9 @@ _MCP_SERVER_NAME = "omnigent"
 AGY_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
     "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
+    "sys_session_resolve_elicitation": (
+        "Resolves another session's approval prompt; requires explicit approval."
+    ),
     "sys_session_share": "Changes session access permissions; requires explicit approval.",
 }
 
@@ -389,6 +392,9 @@ _AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "list_comments",
     "sys_agent_get",
     "sys_agent_list",
+    "sys_host_inspect_workspace",
+    "sys_host_list",
+    "sys_host_read_file",
     "sys_list_models",
     "sys_policy_registry",
     "sys_project_list",
@@ -702,64 +708,90 @@ def seed_isolated_agy_home(
     return {}
 
 
+# First-run theme key verified against agy 1.5.19: ``colorScheme``
+# (CliSetting.ColorScheme, valid values include "dark"). Interaction data
+# sharing is stored server-side on the Google account and has no local setting
+# or interactive CLI flag in agy 1.5.19.
+_AGY_COLOR_SCHEME_SETTING = "colorScheme"
+_AGY_DEFAULT_COLOR_SCHEME = "dark"
+
+
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the user's real ``settings.json`` as the base of the isolated one.
+    """Seed the isolated ``settings.json`` from the user's real settings plus first-run theme.
 
     The real settings carry backend config agy needs at turn time — notably the
     ``gcp`` block (project + location) for GCP/enterprise logins, without which
-    every turn fails server-side with ``invalid location: ""``. Copied only when
-    the isolated file is absent so a re-seed never clobbers per-session edits
-    (the trust / survey seeders then merge their keys on top). Best-effort: a
-    failed copy only means agy runs without the user's settings.
+    every turn fails server-side with ``invalid location: ""``. A default
+    ``colorScheme`` is layered in when unset. When the real file exists but
+    cannot be parsed as a JSON object (e.g. JSONC with comments), its raw bytes
+    are copied verbatim so backend config such as ``gcp`` is never lost.
+    Written only when the isolated file is absent so a re-seed never clobbers
+    per-session edits. Best-effort and never modifies the real ``~/.gemini``.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     real_settings = real_home / ".gemini" / "antigravity-cli" / "settings.json"
     iso_settings = iso_gemini / "antigravity-cli" / "settings.json"
-    if real_settings.is_file() and not iso_settings.exists():
-        with contextlib.suppress(OSError):
-            iso_settings.write_bytes(real_settings.read_bytes())
-            os.chmod(iso_settings, 0o600)
+    if iso_settings.exists():
+        return
+    data: dict[str, object] = {}
+    if real_settings.is_file():
+        try:
+            raw_bytes = real_settings.read_bytes()
+        except OSError:
+            _logger.warning(
+                "Could not read user agy settings at %s; seeding isolated defaults",
+                real_settings,
+                exc_info=True,
+            )
+        else:
+            try:
+                loaded = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict):
+                data = loaded
+            else:
+                _logger.warning(
+                    "Could not parse user agy settings at %s; copying bytes verbatim",
+                    real_settings,
+                )
+                with contextlib.suppress(OSError):
+                    iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    iso_settings.write_bytes(raw_bytes)
+                    os.chmod(iso_settings, 0o600)
+                return
+    existing_scheme = data.get(_AGY_COLOR_SCHEME_SETTING)
+    if not (isinstance(existing_scheme, str) and existing_scheme.strip()):
+        data[_AGY_COLOR_SCHEME_SETTING] = _AGY_DEFAULT_COLOR_SCHEME
+    with contextlib.suppress(OSError):
+        iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(iso_settings, data)
+        os.chmod(iso_settings, 0o600)
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the onboarding-complete marker so the first-run wizard never blocks.
+    """Copy the user's real onboarding marker into the isolated cache when present.
 
-    The user's real marker is preferred: it carries auth-flow state the
-    synthetic default lacks (``enterpriseOnboardingComplete``,
-    ``previousAuthMethod``), without which an enterprise/GCP login re-enters
-    the first-run wizard and blocks TUI injection. The marker is intentionally
-    re-written on every seed (unlike the guarded settings copy): it is a
-    regenerable, non-secret wizard gate that agy does not meaningfully edit
-    per-session, so the freshest real-home state always wins.
-
-    The synthetic fallback (no real marker, e.g. a cleared agy cache) marks
-    BOTH onboarding flows complete: the marker's only job here is suppressing
-    an unhookable wizard on a headless launch, and ``enterpriseOnboardingComplete:
-    false`` verifiably re-triggers the wizard for enterprise/GCP accounts.
+    The real marker carries the user's completed onboarding and auth-flow state
+    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), which avoids
+    re-opening the wizard on hosts where the user already completed first run.
+    When no real marker exists, nothing is synthesized: ``agy`` has no local
+    setting or interactive CLI flag to turn interaction data sharing off, so
+    synthesizing a completed marker would silently skip the data-use screen.
+    Re-copied on every seed so the freshest real-home state wins.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
     real_onboarding = real_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    if not real_onboarding.is_file():
+        return
     with contextlib.suppress(OSError):
-        if real_onboarding.is_file():
-            onboarding.write_bytes(real_onboarding.read_bytes())
-        else:
-            onboarding.write_text(
-                json.dumps(
-                    {
-                        "consumerOnboardingComplete": True,
-                        "enterpriseOnboardingComplete": True,
-                        "onboardingComplete": True,
-                    },
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+        onboarding.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        onboarding.write_bytes(real_onboarding.read_bytes())
 
 
 def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:

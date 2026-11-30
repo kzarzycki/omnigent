@@ -1847,9 +1847,9 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     assert (fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").read_text(
         encoding="utf-8"
     ) == "linux-token"
-    # Onboarding + migration markers seeded so a headless launch never blocks.
+    # Migration marker is seeded, while onboarding.json is not synthesized when absent.
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
-    assert json.loads(onboarding.read_text(encoding="utf-8"))["onboardingComplete"] is True
+    assert not onboarding.exists()
     assert (iso_gemini / "config" / ".migrated").is_file()
 
 
@@ -1979,6 +1979,9 @@ def test_seed_isolated_agy_home_merges_readonly_mcp_allow_rules(
         "list_comments",
         "sys_agent_get",
         "sys_agent_list",
+        "sys_host_inspect_workspace",
+        "sys_host_list",
+        "sys_host_read_file",
         "sys_list_models",
         "sys_policy_registry",
         "sys_project_list",
@@ -2119,17 +2122,91 @@ def test_seed_isolated_agy_home_tolerates_absent_real_settings_json(
         assert "gcp" not in json.loads(iso_settings.read_text(encoding="utf-8"))
 
 
-def test_seed_isolated_agy_home_synthetic_onboarding_does_not_downgrade_enterprise_flag(
+def test_seed_isolated_agy_home_seeds_first_run_theme_without_skipping_onboarding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The synthetic onboarding marker never hard-wires enterpriseOnboardingComplete=false.
+    """Empty real home seeds dark theme without synthesizing onboarding.json or dead keys."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: empty_home))
 
-    When the real onboarding.json is absent (e.g. a cleared agy cache on a
-    GCP-authenticated host), a synthetic marker with
-    ``enterpriseOnboardingComplete: false`` re-triggers the first-run wizard
-    for enterprise accounts, which blocks TUI injection. If the seeder writes
-    the key at all, it must be True.
-    """
+    bridge_empty = tmp_path / "bridge-empty"
+    bridge_empty.mkdir()
+    seed_isolated_agy_home(bridge_empty)
+
+    empty_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_empty) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert empty_iso_settings["colorScheme"] == "dark"
+    assert "enableTelemetry" not in empty_iso_settings
+    assert not (
+        agy_gemini_dir(bridge_empty) / "antigravity-cli" / "cache" / "onboarding.json"
+    ).exists()
+    assert not (empty_home / ".gemini").exists()
+
+    # Real theme and incomplete onboarding.json are preserved verbatim; real files stay untouched.
+    themed_home = tmp_path / "themed-home"
+    real_settings = themed_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"colorScheme": "tokyo night"}), encoding="utf-8")
+    real_onboarding = themed_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    real_onboarding.parent.mkdir(parents=True)
+    incomplete_onboarding = {
+        "consumerOnboardingComplete": False,
+        "enterpriseOnboardingComplete": False,
+        "onboardingComplete": False,
+        "previousAuthMethod": "gcp",
+    }
+    real_onboarding.write_text(json.dumps(incomplete_onboarding), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: themed_home))
+
+    bridge_themed = tmp_path / "bridge-themed"
+    bridge_themed.mkdir()
+    seed_isolated_agy_home(bridge_themed)
+
+    themed_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_themed) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert themed_iso_settings["colorScheme"] == "tokyo night"
+    assert "enableTelemetry" not in themed_iso_settings
+    assert json.loads(real_settings.read_text(encoding="utf-8")) == {"colorScheme": "tokyo night"}
+
+    themed_iso_onboarding = json.loads(
+        (
+            agy_gemini_dir(bridge_themed) / "antigravity-cli" / "cache" / "onboarding.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert themed_iso_onboarding == incomplete_onboarding
+
+
+def test_seed_isolated_agy_home_preserves_unparsable_real_settings_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unparsable real settings.json is copied verbatim so its gcp block is kept."""
+    fake_home = tmp_path / "real-home"
+    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    raw = b'// user comment\n{"gcp": {"project": "my-project", "location": "us-central1"}}\n'
+    real_settings.write_bytes(raw)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    assert iso_settings.read_bytes() == raw
+    assert real_settings.read_bytes() == raw
+
+
+def test_seed_isolated_agy_home_does_not_synthesize_absent_onboarding_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When real onboarding.json is absent, seeding does not skip the data-use screen silently."""
     fake_home = tmp_path / "real-home"
     (fake_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
     # No real onboarding.json.
@@ -2140,10 +2217,7 @@ def test_seed_isolated_agy_home_synthetic_onboarding_does_not_downgrade_enterpri
     seed_isolated_agy_home(bridge_dir)
 
     onboarding_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
-    onboarding = json.loads(onboarding_path.read_text(encoding="utf-8"))
-    assert onboarding.get("onboardingComplete") is True
-    if "enterpriseOnboardingComplete" in onboarding:
-        assert onboarding["enterpriseOnboardingComplete"] is True
+    assert not onboarding_path.exists()
 
 
 def test_seed_isolated_agy_home_tolerates_missing_credential(
@@ -2160,9 +2234,10 @@ def test_seed_isolated_agy_home_tolerates_missing_credential(
 
     iso_gemini = agy_gemini_dir(bridge_dir)
     assert env == {}
-    # No token copied (none existed), but the isolated Gemini dir + markers still exist.
+    # No token or onboarding marker copied (none existed), while isolated settings still exist.
     assert not (iso_gemini / "antigravity-cli" / "antigravity-oauth-token").exists()
-    assert (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").is_file()
+    assert not (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").exists()
+    assert (iso_gemini / "antigravity-cli" / "settings.json").is_file()
 
 
 def test_seed_isolated_agy_home_exposes_user_plugins(
@@ -2551,7 +2626,7 @@ def test_seed_isolated_agy_home_tolerates_absent_skill_dirs(
     assert not (iso_gemini / "skills").exists()
     assert not (iso_gemini / "antigravity-cli" / "skills").exists()
     # agy owns ``antigravity-cli`` itself; seeding must not have clobbered it.
-    assert (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").is_file()
+    assert (iso_gemini / "antigravity-cli" / "settings.json").is_file()
 
 
 def test_seed_isolated_agy_home_skill_links_never_mutate_real_home(
