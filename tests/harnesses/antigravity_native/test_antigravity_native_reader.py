@@ -5544,3 +5544,540 @@ async def test_undelivered_idle_edge_keeps_the_turn_open_until_the_backstop_repo
         await client.aclose()
     assert state.turn_active is False
     assert sink.statuses() == ["running", "idle"]
+
+
+# ---------------------------------------------------------------------------
+# Resumed long-running cascades: watermark seeding & sparse stepsUpdate indices
+# ---------------------------------------------------------------------------
+
+
+def _build_turn_steps(
+    turn_number: int,
+    *,
+    base_step_index: int,
+    user_text: str,
+    reply_text: str,
+    include_tool: bool = True,
+    input_tokens: int = 100,
+    output_tokens: int = 20,
+) -> list[dict[str, Any]]:
+    """Build one complete historical or live turn (USER_INPUT [+ tool] + PLANNER_RESPONSE)."""
+    exec_id = f"exec-turn-{turn_number:04d}"
+    user_step = _user_input_real_wire(execution_id=exec_id, model_enum="MODEL_PLACEHOLDER_M20")
+    cast(dict[str, Any], user_step["userInput"])["userResponse"] = user_text
+    cast(dict[str, Any], user_step["userInput"])["items"] = [{"text": user_text}]
+
+    steps: list[dict[str, Any]] = [user_step]
+    next_idx = base_step_index + 1
+
+    if include_tool:
+        tool_step = copy.deepcopy(_load("stream_run_command_done"))
+        tool_meta = cast(dict[str, Any], tool_step["metadata"])
+        tool_meta["executionId"] = exec_id
+        cast(dict[str, Any], tool_meta["sourceTrajectoryStepInfo"])["stepIndex"] = next_idx
+        steps.append(tool_step)
+        next_idx += 1
+
+    planner = _done_planner(reply_text, step_index=next_idx)
+    planner_meta = cast(dict[str, Any], planner["metadata"])
+    planner_meta["executionId"] = exec_id
+    planner_meta["modelUsage"] = {
+        "model": "MODEL_PLACEHOLDER_M20",
+        "inputTokens": str(input_tokens),
+        "outputTokens": str(output_tokens),
+        "cacheReadTokens": "0",
+    }
+    steps.append(planner)
+    return steps
+
+
+def _items_mock_client(
+    items: list[dict[str, object]],
+    *,
+    status_code: int = 200,
+    recorded_gets: list[httpx.URL] | None = None,
+) -> httpx.AsyncClient:
+    """Return an ``AsyncClient`` serving ``GET /v1/sessions/{id}/items``."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            if recorded_gets is not None:
+                recorded_gets.append(request.url)
+            return httpx.Response(status_code, json={"data": items, "has_more": False})
+        return httpx.Response(202, json={"ok": True})
+
+    return httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(_handler))
+
+
+@pytest.mark.asyncio
+async def test_resumed_long_cascade_seeds_watermark_and_mirrors_new_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Resuming a >1000-step cascade seeds ``state.seen`` from persisted items
+    and immediately mirrors post-restart turns without replaying history or
+    triggering ``_close_stranded_turn``.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    historical_turns = 400  # 400 * 3 = 1,200 historical steps (>1000)
+    historical_steps: list[dict[str, Any]] = []
+    for turn_idx in range(historical_turns):
+        historical_steps.extend(
+            _build_turn_steps(
+                turn_idx,
+                base_step_index=turn_idx * 3,
+                user_text=f"old prompt {turn_idx}",
+                reply_text=f"old reply {turn_idx}",
+                input_tokens=10,
+                output_tokens=5,
+            )
+        )
+    # Insert a historical settled INVOKE_SUBAGENT step before the final planner
+    # step to verify resume does not re-register or spawn pollers for it.
+    old_subagent = _invoke_subagent_step(status="CORTEX_STEP_STATUS_DONE")
+    cast(dict[str, Any], old_subagent["metadata"])["sourceTrajectoryStepInfo"]["stepIndex"] = 1198
+    historical_steps.insert(-1, old_subagent)
+
+    last_old_planner = historical_steps[-1]
+    last_old_source_id = reader._step_source_id(_CASCADE_ID, last_old_planner, "message")
+    last_old_stable_id = reader._external_item_stable_id(_SESSION_ID, last_old_source_id)
+
+    new_turn = _build_turn_steps(
+        historical_turns,
+        base_step_index=1201,
+        user_text="post-restart question",
+        reply_text="post-restart answer",
+        input_tokens=50,
+        output_tokens=25,
+    )
+    generating_new = _generating_planner("post-restart ", step_index=1203)
+    cast(dict[str, Any], generating_new["metadata"])["executionId"] = "exec-turn-0400"
+
+    frames = [
+        _frame(historical_steps),
+        _frame([new_turn[0], new_turn[1], generating_new]),
+        _frame([*historical_steps, *new_turn]),
+    ]
+
+    sink = _PostSink()
+    recorded_gets: list[httpx.URL] = []
+    subagent_registrations: list[str] = []
+
+    async def _fail_subagent_register(**kwargs: Any) -> str | None:
+        subagent_registrations.append(str(kwargs.get("child_cascade_id")))
+        return None
+
+    monkeypatch.setattr(reader, "_register_subagent_child", _fail_subagent_register)
+    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript(frames))
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(
+        reader,
+        "get_available_models",
+        lambda _port: {
+            "models": {"m20": {"model": "MODEL_PLACEHOLDER_M20", "displayName": "Gemini Test"}}
+        },
+    )
+    idle_summary = {"trajectorySummaries": {_CASCADE_ID: {"status": "CASCADE_RUN_STATUS_IDLE"}}}
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: idle_summary,
+    )
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    committed_out: list[int] = []
+    client = _items_mock_client(
+        [{"id": last_old_stable_id, "response_id": f"agy_{_CASCADE_ID}_1199"}],
+        recorded_gets=recorded_gets,
+    )
+    with caplog.at_level(logging.INFO, logger=reader.__name__):
+        async with client:
+            await reader.supervise_reader(
+                bridge_dir,
+                _SESSION_ID,
+                client=client,
+                on_pending_interaction=_noop_pending,
+                poll_interval_s=0.0,
+                detect_rotation_interval_s=0.0,
+                stop=_stop_after(1),
+                committed_steps_out=committed_out,
+                resume=True,
+            )
+
+    # Exactly one persisted-item watermark fetch, zero historical sub-agent spawns.
+    assert len(recorded_gets) == 1
+    assert recorded_gets[0].path == f"/v1/sessions/{_SESSION_ID}/items"
+    assert subagent_registrations == []
+
+    # Only the single post-restart turn was mirrored — none of the 400 old turns.
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.item_types() == ["message", "function_call", "function_call_output", "message"]
+    assert sink.message_roles() == ["user", "assistant"]
+    assistant_msgs = [
+        cast(dict[str, Any], data["item_data"])["content"][0]["text"]
+        for event_type, data in sink.posts
+        if event_type == "external_conversation_item"
+        and data.get("item_type") == "message"
+        and cast(dict[str, Any], data["item_data"]).get("role") == "assistant"
+    ]
+    assert assistant_msgs == ["post-restart answer"]
+    # Streaming delta + closing final delta concatenated to the full reply.
+    assert "".join(cast(str, d["delta"]) for d in sink.deltas()) == "post-restart answer"
+    assert sink.deltas()[-1]["final"] is True
+    # Cumulative usage preserves the 400 historical turns + the new turn.
+    usage_events = [
+        data for event_type, data in sink.posts if event_type == "external_session_usage"
+    ]
+    assert len(usage_events) == 1
+    assert usage_events[0]["cumulative_input_tokens"] == historical_turns * 10 + 50
+    assert usage_events[0]["cumulative_output_tokens"] == historical_turns * 5 + 25
+    # Model did not change across the restart, so no redundant model_change post.
+    assert not any(event_type == "external_model_change" for event_type, _ in sink.posts)
+    # No false-positive stranded-turn close log lines.
+    assert "step-based close was missed" not in caplog.text
+    # Seeded steps count toward committed_steps_out so a later /clear still forks.
+    assert committed_out[0] >= len(historical_steps)
+
+
+@pytest.mark.asyncio
+async def test_resumed_cascade_mirrors_unmirrored_trailing_steps_completed_during_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    Steps completed during a runner restart (after the last persisted item) are
+    still mirrored while all earlier historical steps are seeded without POSTs.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    persisted_turns = 350  # 1,050 historical steps already persisted
+    steps: list[dict[str, Any]] = []
+    for turn_idx in range(persisted_turns):
+        steps.extend(
+            _build_turn_steps(
+                turn_idx,
+                base_step_index=turn_idx * 3,
+                user_text=f"old {turn_idx}",
+                reply_text=f"old reply {turn_idx}",
+            )
+        )
+    last_persisted = steps[-1]
+    last_source_id = reader._step_source_id(_CASCADE_ID, last_persisted, "message")
+    last_stable_id = reader._external_item_stable_id(_SESSION_ID, last_source_id)
+
+    # One turn completed while the runner was restarting (not yet in Omnigent).
+    during_restart = _build_turn_steps(
+        persisted_turns,
+        base_step_index=persisted_turns * 3,
+        user_text="sent during restart",
+        reply_text="replied during restart",
+        include_tool=False,
+    )
+    steps.extend(during_restart)
+
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript([_frame(steps)]))
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    client = _items_mock_client([{"id": last_stable_id}])
+    async with client:
+        await reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=_noop_pending,
+            poll_interval_s=0.0,
+            stop=_stop_after(1),
+            resume=True,
+        )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant"]
+    texts = [
+        cast(dict[str, Any], data["item_data"])["content"][0]["text"]
+        for event_type, data in sink.posts
+        if event_type == "external_conversation_item" and data.get("item_type") == "message"
+    ]
+    assert texts == ["sent during restart", "replied during restart"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_cascade_matches_legacy_response_id_and_closes_mid_turn_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    A legacy persisted item without a ``source_id``-derived id still anchors the
+    watermark via ``response_id``, and a restart mid-turn (after USER_INPUT was
+    persisted) keeps ``turn_active`` True so the trailing reply posts ``idle``.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    old_turn = _build_turn_steps(
+        0, base_step_index=0, user_text="turn 0", reply_text="reply 0", include_tool=False
+    )
+    mid_turn = _build_turn_steps(
+        1, base_step_index=2, user_text="turn 1", reply_text="reply 1", include_tool=False
+    )
+    # Persist turn 0 via legacy response_id, and turn 1's USER_INPUT via stable_id.
+    mid_user_source_id = reader._step_source_id(_CASCADE_ID, mid_turn[0], "message")
+    mid_user_stable_id = reader._external_item_stable_id(_SESSION_ID, mid_user_source_id)
+
+    sink = _PostSink()
+    monkeypatch.setattr(
+        reader,
+        "stream_agent_state_updates",
+        _FrameScript([_frame([*old_turn, *mid_turn])]),
+    )
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    client = _items_mock_client(
+        [
+            {"id": mid_user_stable_id},
+            {"id": "legacy_random_uuid", "response_id": f"agy_{_CASCADE_ID}_1"},
+        ]
+    )
+    async with client:
+        await reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=_noop_pending,
+            poll_interval_s=0.0,
+            stop=_stop_after(1),
+            resume=True,
+        )
+
+    # Only turn 1's assistant reply and its closing IDLE edge are emitted.
+    assert sink.message_roles() == ["assistant"]
+    assert sink.statuses() == ["idle"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_cascade_poll_fallback_seeds_watermark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """When the stream fails on connect, the poll fallback still seeds the resume watermark."""
+    bridge_dir = _bridge_dir(tmp_path)
+    old_steps: list[dict[str, Any]] = []
+    for turn_idx in range(10):
+        old_steps.extend(
+            _build_turn_steps(
+                turn_idx,
+                base_step_index=turn_idx * 3,
+                user_text=f"old {turn_idx}",
+                reply_text=f"old reply {turn_idx}",
+            )
+        )
+    last_source_id = reader._step_source_id(_CASCADE_ID, old_steps[-1], "message")
+    last_stable_id = reader._external_item_stable_id(_SESSION_ID, last_source_id)
+    new_turn = _build_turn_steps(
+        10, base_step_index=30, user_text="poll turn", reply_text="poll reply", include_tool=False
+    )
+
+    sink = _PostSink()
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(AntigravityRpcError("stream down"))
+    )
+    monkeypatch.setattr(
+        reader, "get_trajectory_steps", _StepScript([old_steps, [*old_steps, *new_turn]])
+    )
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    client = _items_mock_client([{"id": last_stable_id}])
+    async with client:
+        await reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=_noop_pending,
+            poll_interval_s=0.0,
+            stop=_stop_after(3),
+            resume=True,
+        )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_cascade_watermark_fetch_failure_degrades_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A failing watermark GET logs a warning and falls back to normal step mirroring."""
+    bridge_dir = _bridge_dir(tmp_path)
+    turn = _build_turn_steps(
+        0, base_step_index=0, user_text="hello", reply_text="world", include_tool=False
+    )
+
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript([_frame(turn)]))
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    client = _items_mock_client([], status_code=500)
+    async with client:
+        await reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=_noop_pending,
+            poll_interval_s=0.0,
+            stop=_stop_after(1),
+            resume=True,
+        )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_run_reader_with_bridge_passes_resume_only_on_initial_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``resume=True`` applies only to the initial bind, not after a ``/clear`` rotation."""
+    bridge_dir = _bridge_dir(tmp_path)
+    resume_flags: list[bool] = []
+
+    async def _fake_supervise(
+        bridge_dir_arg: Path,
+        session_id_arg: str,
+        *,
+        client: object,
+        on_pending_interaction: object,
+        skip_cascade_ids: frozenset[str] = frozenset(),
+        committed_steps_out: list[int] | None = None,
+        resume: bool = False,
+        **_kwargs: object,
+    ) -> str | None:
+        resume_flags.append(resume)
+        if len(resume_flags) == 1:
+            if committed_steps_out is not None:
+                committed_steps_out.append(5)
+            return "cascade-after-clear"
+        return None
+
+    async def _fake_rotate(**_kwargs: Any) -> str:
+        return "conv_after_clear"
+
+    monkeypatch.setattr(reader, "supervise_reader", _fake_supervise)
+    monkeypatch.setattr(reader, "_rotate_session_for_cascade", _fake_rotate)
+
+    await reader.run_reader_with_bridge(
+        base_url="http://test",
+        headers={},
+        auth=None,
+        session_id=_SESSION_ID,
+        bridge_dir=bridge_dir,
+        resume=True,
+    )
+
+    assert resume_flags == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_frame_steps_uses_steps_update_indices_and_unindexed_steps_do_not_collide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    Non-USER_INPUT steps missing ``sourceTrajectoryStepInfo.stepIndex`` inherit
+    ``stepsUpdate.indices[i]`` when present and never collide with USER_INPUT's
+    key in ``state.seen`` even when ``indices`` is absent.
+    """
+    exec_id = "exec-unindexed-turn"
+    user_step = _user_input_real_wire(execution_id=exec_id, model_enum="MODEL_PLACEHOLDER_M20")
+
+    tool_step = copy.deepcopy(_load("stream_run_command_done"))
+    cast(dict[str, Any], tool_step["metadata"])["executionId"] = exec_id
+    cast(dict[str, Any], tool_step["metadata"])["sourceTrajectoryStepInfo"].pop("stepIndex", None)
+
+    planner_gen = _generating_planner("Hi ", step_index=1502)
+    gen_meta = cast(dict[str, Any], planner_gen["metadata"])
+    gen_meta["executionId"] = exec_id
+    gen_meta["sourceTrajectoryStepInfo"].pop("stepIndex", None)
+
+    planner_done = _done_planner("Hi there", step_index=1502)
+    done_meta = cast(dict[str, Any], planner_done["metadata"])
+    done_meta["executionId"] = exec_id
+    done_meta["sourceTrajectoryStepInfo"].pop("stepIndex", None)
+
+    # Even without stepsUpdate.indices, unindexed non-USER_INPUT steps must not
+    # collide with USER_INPUT's dedup key in the same execution.
+    assert reader._step_key(tool_step) != reader._step_key(user_step)
+    assert reader._step_key(planner_done) != reader._step_key(user_step)
+    assert reader._step_key(tool_step) != reader._step_key(planner_done)
+
+    # With stepsUpdate.indices, _frame_steps populates stepIndex on non-USER_INPUT
+    # steps (so deltas and committed items work) while keeping USER_INPUT untouched.
+    frame_1 = {
+        "mainTrajectoryUpdate": {
+            "stepsUpdate": {
+                "indices": [1500, 1501, 1502],
+                "steps": [user_step, tool_step, planner_gen],
+            }
+        }
+    }
+    frame_2 = {
+        "mainTrajectoryUpdate": {
+            "stepsUpdate": {
+                "indices": [1502],
+                "steps": [planner_done],
+            }
+        }
+    }
+    extracted = reader._frame_steps(frame_1)
+    assert reader._step_index(extracted[0]) is None  # USER_INPUT unchanged
+    assert reader._step_index(extracted[1]) == 1501
+    assert reader._step_index(extracted[2]) == 1502
+
+    bridge_dir = _bridge_dir(tmp_path)
+    sink = _PostSink()
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=_FrameScript([frame_1, frame_2]),
+        poll_steps=_StepScript([]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.item_types() == ["message", "function_call", "function_call_output", "message"]
+    assert "".join(cast(str, d["delta"]) for d in sink.deltas()) == "Hi there"
+    assert sink.deltas()[-1]["final"] is True

@@ -206,6 +206,7 @@ class PreparedAntigravityTerminal:
     tmux_socket: Path | None
     tmux_target: str | None
     reattached: bool
+    resume: bool = False
 
 
 def run_antigravity_native(
@@ -703,6 +704,7 @@ async def _prepare_antigravity_terminal(
         tmux_socket=launched.tmux_socket,
         tmux_target=launched.tmux_target,
         reattached=False,
+        resume=resume,
     )
 
 
@@ -917,6 +919,7 @@ async def _prepare_antigravity_terminal_via_daemon(
         tmux_socket=launched.tmux_socket,
         tmux_target=launched.tmux_target,
         reattached=False,
+        resume=resume,
     )
 
 
@@ -1132,6 +1135,7 @@ async def _attach_terminal(
                 auth=None,
                 session_id=prepared.session_id,
                 bridge_dir=prepared.bridge_dir,
+                resume=prepared.resume,
             ),
             name="antigravity-native-rpc-reader",
         )
