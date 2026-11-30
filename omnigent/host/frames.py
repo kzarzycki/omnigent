@@ -491,6 +491,8 @@ class HostLaunchRunnerFrame:
     :param thinking_summaries: ``True`` when the session owner asks Claude and
         Codex for thinking summaries. ``None`` (off, or an older server) omits
         the field and launches as before.
+    :param autocompact_tokens: Optional positive integer auto-compaction token
+        cap from central server config. ``None`` leaves harness defaults untouched.
     """
 
     request_id: str
@@ -505,6 +507,7 @@ class HostLaunchRunnerFrame:
     harness_telemetry: dict[str, Any] | None = None
     session_env_handoff_id: str | None = None
     thinking_summaries: bool | None = None
+    autocompact_tokens: int | None = None
 
 
 @dataclass
@@ -1986,6 +1989,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             payload["harness_telemetry"] = frame.harness_telemetry
         if frame.thinking_summaries is not None:
             payload["thinking_summaries"] = frame.thinking_summaries
+        if frame.autocompact_tokens is not None:
+            payload["autocompact_tokens"] = frame.autocompact_tokens
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -3236,6 +3241,13 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     harness_telemetry = msg.get("harness_telemetry")
     if harness_telemetry is not None and not isinstance(harness_telemetry, dict):
         raise ValueError("harness_telemetry must be an object or null")
+    autocompact_tokens = msg.get("autocompact_tokens")
+    if autocompact_tokens is not None and (
+        isinstance(autocompact_tokens, bool)
+        or not isinstance(autocompact_tokens, int)
+        or autocompact_tokens <= 0
+    ):
+        raise ValueError("autocompact_tokens must be a positive integer or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         binding_token=_required_str(msg, "binding_token"),
@@ -3260,6 +3272,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         thinking_summaries=(
             _optional_bool(msg, "thinking_summaries") if "thinking_summaries" in msg else None
         ),
+        autocompact_tokens=autocompact_tokens,
     )
 
 

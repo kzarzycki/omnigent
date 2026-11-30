@@ -74,6 +74,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
     AntigravityNativeBridgeState,
     agy_conversation_db,
+    inject_slash_command_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
     read_tmux_info,
@@ -103,6 +104,7 @@ from omnigent.harnesses.antigravity_native.steps import (
     _step_index,
     _tool_call_id,
     _trajectory_id,
+    _user_input_text,
     map_step_to_events,
     output_reasoning_delta_event,
     output_text_delta_event,
@@ -279,7 +281,14 @@ _EXTERNAL_ELICITATION_RESOLVED = "external_elicitation_resolved"
 # re-discovering them (re-discovery could bind a recycled/foreign port). Args:
 # ``(cascade_id, port, pending)``.
 OnPendingInteraction = Callable[[str, int, PendingInteraction], Awaitable[None]]
+OnAutoCompact = Callable[[], Awaitable[bool]]
 StopPredicate = Callable[[], bool]
+
+# Between-turns auto-compact guardrails for antigravity-native: agy has no local
+# setting for a token compaction cap, so the reader monitors per-call context
+# occupancy and sends ``/compact`` when idle after a turn crosses the threshold.
+_AUTOCOMPACT_SLASH_COMMAND = "/compact"
+_DEFAULT_AUTOCOMPACT_COOLDOWN_S = 60.0
 
 # Elicitation hook long-poll budget (shared by the runner + CLI reader wiring).
 # The ``antigravity-elicitation-request`` hook is a request/reply that blocks on a
@@ -296,6 +305,44 @@ _AGY_ELICITATION_RETRY_MAX_BACKOFF_SECONDS = 30.0
 # Omnigent client timeout for the reader's event-POST + telemetry traffic (NOT the
 # elicitation long-poll, which sets its own per-request timeout above).
 _READER_CLIENT_TIMEOUT_SECONDS = 30.0
+
+
+def _parse_non_negative_usage_int(val: object) -> int:
+    """Parse a non-negative string- or int-encoded usage count; return 0 on failure."""
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return val if val > 0 else 0
+    if isinstance(val, str):
+        try:
+            parsed = int(val)
+        except ValueError:
+            return 0
+        return parsed if parsed > 0 else 0
+    return 0
+
+
+def _context_tokens_from_step(step: dict[str, object]) -> int | None:
+    """Return total prompt context occupancy for a PLANNER_RESPONSE DONE step.
+
+    agy's ``modelUsage`` reports non-cached ``inputTokens`` separately from
+    ``cacheReadTokens`` (and optional ``cacheCreationTokens``), so the call's
+    full context size is their sum.
+    """
+    if step.get("type") != _TYPE_PLANNER_RESPONSE or step.get("status") != _STATUS_DONE:
+        return None
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    raw_usage = metadata.get("modelUsage")
+    if not isinstance(raw_usage, dict):
+        return None
+    total = (
+        _parse_non_negative_usage_int(raw_usage.get("inputTokens"))
+        + _parse_non_negative_usage_int(raw_usage.get("cacheReadTokens"))
+        + _parse_non_negative_usage_int(raw_usage.get("cacheCreationTokens"))
+    )
+    return total if total > 0 else None
 
 
 def _model_usage_from_step(step: dict[str, object]) -> dict[str, object] | None:
@@ -322,21 +369,10 @@ def _model_usage_from_step(step: dict[str, object]) -> dict[str, object] | None:
     if not isinstance(raw_usage, dict):
         return None
 
-    def _to_int(val: object) -> int:
-        """Parse a string-encoded int defensively; return 0 on failure."""
-        if isinstance(val, int):
-            return val
-        if isinstance(val, str):
-            try:
-                return int(val)
-            except ValueError:
-                return 0
-        return 0
-
     data: dict[str, object] = {}
-    input_tokens = _to_int(raw_usage.get("inputTokens"))
-    output_tokens = _to_int(raw_usage.get("outputTokens"))
-    cache_read = _to_int(raw_usage.get("cacheReadTokens"))
+    input_tokens = _parse_non_negative_usage_int(raw_usage.get("inputTokens"))
+    output_tokens = _parse_non_negative_usage_int(raw_usage.get("outputTokens"))
+    cache_read = _parse_non_negative_usage_int(raw_usage.get("cacheReadTokens"))
     model_enum = raw_usage.get("model")
 
     if input_tokens > 0:
@@ -1175,7 +1211,16 @@ async def _close_stranded_turn(
         session_id,
         cascade_id,
     )
+    was_turn_active = state.turn_active
     state.turn_active = not await _post_event(client, session_id, _status_event(_STATUS_IDLE))
+    if was_turn_active and not state.turn_active:
+        state.last_turn_errored = False
+        state.turn_closed_for_autocompact = True
+        await _maybe_trigger_autocompact(
+            state=state,
+            session_id=session_id,
+            cascade_id=cascade_id,
+        )
 
 
 async def supervise_reader(
@@ -1189,6 +1234,10 @@ async def supervise_reader(
     detect_rotation_interval_s: float = _DEFAULT_ROTATION_INTERVAL_S,
     skip_cascade_ids: frozenset[str] = frozenset(),
     committed_steps_out: list[int] | None = None,
+    autocompact_tokens: int | None = None,
+    on_autocompact: OnAutoCompact | None = None,
+    autocompact_cooldown_s: float = _DEFAULT_AUTOCOMPACT_COOLDOWN_S,
+    monotonic_clock: Callable[[], float] = time.monotonic,
 ) -> str | None:
     """
     Poll agy's RPC for trajectory steps and mirror them into the Omnigent session.
@@ -1253,6 +1302,12 @@ async def supervise_reader(
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed to bind;
         the rotation detector never re-signals them (prevents a hot
         detect/rotate-fail loop — the reader keeps the old binding instead).
+    :param autocompact_tokens: Optional positive token cap; when exceeded on a
+        completed turn while idle, triggers *on_autocompact* once per crossing.
+    :param on_autocompact: Async callback sending ``/compact``; defaults to
+        :func:`inject_slash_command_via_tui` when *autocompact_tokens* is set.
+    :param autocompact_cooldown_s: Minimum seconds between auto-compact triggers.
+    :param monotonic_clock: Clock for cooldown checks (injectable in tests).
     :returns: The detected new cascade id when a ``/clear`` rotation was observed
         (the caller rotates + rebinds), or ``None`` when the reader body ended on
         its own (``stop`` fired / both paths exited).
@@ -1271,6 +1326,22 @@ async def supervise_reader(
         return None
     cascade_id, port = discovered
 
+    effective_on_autocompact = on_autocompact
+    if (
+        autocompact_tokens is not None
+        and autocompact_tokens > 0
+        and effective_on_autocompact is None
+    ):
+
+        async def _default_on_autocompact() -> bool:
+            return await asyncio.to_thread(
+                inject_slash_command_via_tui,
+                bridge_dir,
+                command=_AUTOCOMPACT_SLASH_COMMAND,
+            )
+
+        effective_on_autocompact = _default_on_autocompact
+
     # One set of cross-poll/cross-frame trackers per reader run, shared by BOTH
     # the stream path and the poll fallback so a fall-through after a partial
     # stream does not re-post already-mirrored steps or re-open turns.
@@ -1278,6 +1349,10 @@ async def supervise_reader(
         seen=set(),
         interacted=set(),
         port=port,
+        autocompact_tokens=autocompact_tokens,
+        on_autocompact=effective_on_autocompact,
+        autocompact_cooldown_s=autocompact_cooldown_s,
+        monotonic_clock=monotonic_clock,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1531,6 +1606,90 @@ class _ReaderState:
     surfaced_elicitations: dict[_StepKey, str] = field(default_factory=dict)
     interaction_rescans: set[asyncio.Task[None]] = field(default_factory=set)
     subagent_mirrors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    autocompact_tokens: int | None = None
+    on_autocompact: OnAutoCompact | None = None
+    autocompact_cooldown_s: float = _DEFAULT_AUTOCOMPACT_COOLDOWN_S
+    monotonic_clock: Callable[[], float] = time.monotonic
+    last_context_tokens: int | None = None
+    last_user_input_text: str | None = None
+    last_turn_errored: bool = False
+    turn_closed_for_autocompact: bool = False
+    autocompact_armed: bool = True
+    last_autocompact_monotonic: float | None = None
+    autocompact_in_flight: bool = False
+
+
+async def _maybe_trigger_autocompact(
+    *,
+    state: _ReaderState,
+    session_id: str,
+    cascade_id: str,
+) -> bool:
+    """Send ``/compact`` when idle between turns after crossing ``autocompact_tokens``.
+
+    Guards against loops and mid-turn interruption:
+    - requires ``autocompact_tokens`` > 0 and an ``on_autocompact`` callback;
+    - fires only when idle (``not state.turn_active``) after a clean turn close,
+      with no pending interaction task;
+    - never triggers on a ``/compact`` turn itself or an errored turn;
+    - fires at most once per threshold crossing (disarms until a later step
+      reports context below ``autocompact_tokens``) and respects cooldown.
+    """
+    cap = state.autocompact_tokens
+    callback = state.on_autocompact
+    if cap is None or cap <= 0 or callback is None:
+        return False
+    if state.autocompact_in_flight or state.turn_active or not state.turn_closed_for_autocompact:
+        return False
+    if state.last_turn_errored:
+        state.turn_closed_for_autocompact = False
+        return False
+    if (state.last_user_input_text or "").strip().lower() == _AUTOCOMPACT_SLASH_COMMAND:
+        state.turn_closed_for_autocompact = False
+        return False
+    if state.interaction_task is not None and not state.interaction_task.done():
+        return False
+    if not state.autocompact_armed:
+        return False
+    context_tokens = state.last_context_tokens
+    if context_tokens is None or context_tokens < cap:
+        return False
+    now = state.monotonic_clock()
+    if (
+        state.last_autocompact_monotonic is not None
+        and now - state.last_autocompact_monotonic < state.autocompact_cooldown_s
+    ):
+        return False
+
+    state.autocompact_in_flight = True
+    state.autocompact_armed = False
+    state.turn_closed_for_autocompact = False
+    state.last_autocompact_monotonic = now
+    try:
+        sent = await callback()
+    except Exception:
+        _logger.warning(
+            "antigravity-native auto-compact trigger failed: session=%s cascade=%s "
+            "context_tokens=%d cap=%d",
+            session_id,
+            cascade_id,
+            context_tokens,
+            cap,
+            exc_info=True,
+        )
+        return False
+    finally:
+        state.autocompact_in_flight = False
+    if sent:
+        _logger.info(
+            "antigravity-native auto-compact triggered: session=%s cascade=%s "
+            "context_tokens=%d cap=%d",
+            session_id,
+            cascade_id,
+            context_tokens,
+            cap,
+        )
+    return bool(sent)
 
 
 async def _poll_loop(
@@ -1602,6 +1761,11 @@ async def _poll_loop(
                 state=state,
                 on_pending_interaction=on_pending_interaction,
             )
+        await _maybe_trigger_autocompact(
+            state=state,
+            session_id=session_id,
+            cascade_id=cascade_id,
+        )
 
         await _sleep(poll_interval_s)
 
@@ -1677,6 +1841,11 @@ async def _stream_loop(
                     state=state,
                     on_pending_interaction=on_pending_interaction,
                 )
+            await _maybe_trigger_autocompact(
+                state=state,
+                session_id=session_id,
+                cascade_id=cascade_id,
+            )
         # Backoff before re-opening the stream so an immediate clean trailer
         # (no frames) cannot busy-spin re-POSTing at zero delay. Skipped when
         # asked to stop so a shutdown is not delayed by the settle backoff.
@@ -1759,6 +1928,11 @@ async def _process_committed_step(
             prefixes=state.prefixes,
             delta_chunks=state.delta_chunks,
         )
+        was_turn_active = state.turn_active
+        if _is_user_turn_step(step):
+            state.last_user_input_text = _user_input_text(step.get("userInput"))
+            state.last_turn_errored = False
+            state.turn_closed_for_autocompact = False
         state.turn_active = await _emit_step(
             step,
             client=client,
@@ -1780,6 +1954,14 @@ async def _process_committed_step(
             session_id=session_id,
             state=state,
         )
+        context_tokens = _context_tokens_from_step(step)
+        if context_tokens is not None:
+            state.last_context_tokens = context_tokens
+            if state.autocompact_tokens is not None and context_tokens < state.autocompact_tokens:
+                state.autocompact_armed = True
+        if was_turn_active and not state.turn_active:
+            state.last_turn_errored = _step_is_error_planner(step)
+            state.turn_closed_for_autocompact = not state.last_turn_errored
     _maybe_handle_interaction(
         step,
         key=key,
@@ -3462,6 +3644,7 @@ async def run_reader_with_bridge(
     auth: httpx.Auth | None,
     session_id: str,
     bridge_dir: Path,
+    autocompact_tokens: int | None = None,
 ) -> None:
     """
     Run the agy RPC streaming reader + interaction bridge for one session.
@@ -3505,11 +3688,14 @@ async def run_reader_with_bridge(
     :param session_id: Omnigent conversation id to mirror into, e.g.
         ``"conv_abc123"``.
     :param bridge_dir: Native Antigravity bridge directory for this session.
+    :param autocompact_tokens: Optional auto-compaction token cap. When ``None``,
+        resolves from runner/session/env config.
     :returns: None. Runs until cancelled.
     """
     # Lazy import: the interaction bridge pulls server-route handlers; keeping it
     # out of module import keeps the reader importable from the lightweight CLI
     # process without eagerly loading the server stack.
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
     from omnigent.harnesses.antigravity_native.interactions import (
         bridge_interaction,
         tui_injector_for,
@@ -3565,6 +3751,11 @@ async def run_reader_with_bridge(
         failed_rotations: set[str] = set()
         while True:
             committed_steps_out: list[int] = []
+            resolved_autocompact = (
+                autocompact_tokens
+                if autocompact_tokens is not None
+                else resolve_effective_autocompact_tokens(session_id=current["session_id"])
+            )
             new_cascade_id = await supervise_reader(
                 bridge_dir,
                 current["session_id"],
@@ -3572,6 +3763,7 @@ async def run_reader_with_bridge(
                 on_pending_interaction=_on_pending,
                 skip_cascade_ids=frozenset(failed_rotations),
                 committed_steps_out=committed_steps_out,
+                autocompact_tokens=resolved_autocompact,
             )
             if new_cascade_id is None:
                 # The reader body ended on its own (cancelled / bounded stop): done.

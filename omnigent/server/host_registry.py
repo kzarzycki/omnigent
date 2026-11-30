@@ -701,6 +701,9 @@ class HostRegistry:
         # Answers whether a session's owner asks for thinking summaries; set by
         # the app when it has a settings store. ``None`` leaves launches as they were.
         self.thinking_summaries_resolver: Callable[[Conversation], bool] | None = None
+        # Central auto-compaction token cap pushed to launched runners; ``None`` leaves
+        # every harness on its built-in default.
+        self.autocompact_tokens: int | None = None
         # Refuses a local work session on an orchestration-only host; see
         # ``omnigent.server.orchestration_hosts``.
         self.orchestration_launch_guard: Callable[[Conversation, str], Awaitable[None]] | None = (
