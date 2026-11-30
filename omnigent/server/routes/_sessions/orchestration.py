@@ -13751,6 +13751,7 @@ async def _create_session_from_existing_agent(
     created_by_project_id: str | None = None,
     created_by_scheduled_task_id: str | None = None,
     created_by: Conversation | None = None,
+    mcp_source: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     launcher_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
@@ -13789,8 +13790,10 @@ async def _create_session_from_existing_agent(
         no project is filed there, so it sits beside the session that started it.
     :param created_by_scheduled_task_id: The automation whose run is that source, if
         any. A worker whose request carries no launch args runs in its permission mode.
-    :param created_by: That source session. A worker that picks no MCP services of
-        its own starts with the source's.
+    :param created_by: That source session.
+    :param mcp_source: The session whose MCP services a worker that picks none of its
+        own starts with: the tool-call source, or a launcher named by
+        ``created_by_session_id``. Defaults to *created_by*.
     :param launched_by_scheduled_task_id: The automation whose run's tree that source
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :returns: The newly created session snapshot, its conversation row, and
@@ -14269,10 +14272,11 @@ async def _create_session_from_existing_agent(
         runner_router=runner_router,
     )
     inherited_mcp_labels: dict[str, str] = {}
-    if created_by is not None and not body.mcp_registry_services and not body.sub_agent_name:
+    mcp_source = mcp_source or created_by
+    if mcp_source is not None and not body.mcp_registry_services and not body.sub_agent_name:
         inherited_mcp_labels = await _inherited_mcp_labels(
             request,
-            created_by,
+            mcp_source,
             body,
             conversation_store,
             spec=selection_spec,

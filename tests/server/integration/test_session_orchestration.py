@@ -2092,6 +2092,52 @@ async def test_managed_worker_starts_with_the_source_mcp_services(
         await auth_app.state.startup_inputs.shutdown()
 
 
+async def test_a_launcher_outside_a_tool_call_passes_its_mcp_services(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """A REST create naming its launcher starts with the launcher's MCP services."""
+    import asyncio
+    from dataclasses import replace
+
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes.sessions import routes_core
+
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(source["id"], {"deployment.mcp_services": json.dumps(["github"])})
+    deployment = parse_sandbox_config(
+        {"server_url": "https://managed-test.example.com", "providers": [{"provider": "modal"}]}
+    )
+    auth_app.state.sandbox_config = replace(
+        deployment, configs=(replace(deployment.default, mcp_selection=_ListLabelSelection()),)
+    )
+    launched = asyncio.Event()
+    release = asyncio.Event()
+
+    async def launch(**kwargs):
+        launched.set()
+        await release.wait()
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    try:
+        created = await auth_client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": source["agent_id"],
+                "host_type": "managed",
+                "initial_items": [],
+                "created_by_session_id": source["id"],
+            },
+        )
+        assert created.status_code == 201, created.text
+        await asyncio.wait_for(launched.wait(), timeout=2)
+        labels = store.get_conversation(created.json()["id"]).labels
+        assert labels.get("deployment.mcp_services") == '["github"]'
+    finally:
+        release.set()
+        await auth_app.state.startup_inputs.shutdown()
+
+
 @pytest.mark.parametrize("configured", [False, True])
 async def test_managed_creation_requires_launchable_provider(
     auth_client, auth_app, peers, monkeypatch, configured
