@@ -2195,13 +2195,28 @@ def _accumulate_session_usage(
     input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
-    if not any((input_tokens, output_tokens, total_tokens)):
-        return None
-
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
     cache_creation_input_tokens = _sane_relay_token_count(
         usage_obj.get("cache_creation_input_tokens", 0)
     )
+    provider_cost_raw = usage_obj.get("cost_usd")
+    has_provider_cost = (
+        isinstance(provider_cost_raw, (int, float))
+        and not isinstance(provider_cost_raw, bool)
+        and math.isfinite(provider_cost_raw)
+        and provider_cost_raw > 0
+    )
+    if not any(
+        (
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            has_provider_cost,
+        )
+    ):
+        return None
 
     # Load conversation metadata for pricing only (NOT for reading session_usage —
     # the atomic increment_session_usage call below handles that separately to
@@ -2343,6 +2358,58 @@ async def _persist_relay_reported_model(
             model=model,
         ).model_dump(exclude_none=True),
     )
+
+
+async def _publish_relay_session_usage(
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    resp_usage: dict[str, Any],
+    update_context_labels: bool,
+) -> None:
+    """Persist optional context-window labels and publish ``session.usage`` + ancestor rollups."""
+    context_labels: dict[str, str] = {}
+    if update_context_labels and resp_usage:
+        context_labels = await asyncio.to_thread(_context_labels_from_turn_usage, resp_usage)
+        if context_labels:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                context_labels,
+            )
+    subtree_usage, usage_tree = await asyncio.to_thread(
+        load_session_usage_and_tree,
+        session_id,
+        conversation_store,
+    )
+    subtree_cost = _priced_cost_for_display(subtree_usage)
+    usage_by_model = _usage_by_model_for_display(subtree_usage)
+    if subtree_cost is None and usage_by_model is None and not context_labels:
+        return
+    usage_payload: dict[str, Any] = {
+        "type": "session.usage",
+        "conversation_id": session_id,
+    }
+    ctx_tokens_label = context_labels.get(_LAST_CONTEXT_TOKENS_LABEL_KEY)
+    if ctx_tokens_label is not None:
+        usage_payload["context_tokens"] = int(ctx_tokens_label)
+    ctx_window_label = context_labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
+    if ctx_window_label is not None:
+        usage_payload["context_window"] = int(ctx_window_label)
+    if subtree_cost is not None:
+        usage_payload["total_cost_usd"] = subtree_cost
+    if usage_by_model is not None:
+        usage_payload["usage_by_model"] = usage_by_model
+    session_stream.publish(
+        session_id,
+        SessionUsageEvent(**usage_payload).model_dump(exclude_none=True),
+    )
+    if subtree_cost is not None or usage_by_model is not None:
+        await asyncio.to_thread(
+            _publish_ancestor_subtree_costs,
+            usage_tree,
+            session_id,
+        )
 
 
 # Codex reports a handful of limit ids ("codex", "premium"); the cap bounds the
@@ -11835,6 +11902,33 @@ async def _relay_runner_stream_once(
                         )
                         continue
 
+                    # Mid-turn incremental usage deltas from multi-call
+                    # executors (claude-sdk, ACP cloud bridges) feed the same
+                    # accumulation chokepoint as terminal events so the
+                    # burn-rate circuit breaker and live cost badge see spend
+                    # before turn completion. Consumed here; clients receive
+                    # the standard session.usage event.
+                    if evt_type == "response.usage.delta":
+                        _delta_usage = event.get("usage")
+                        if isinstance(_delta_usage, dict) and _delta_usage:
+                            await _persist_relay_reported_model(
+                                event,
+                                session_id,
+                                conversation_store,
+                            )
+                            _accumulate_session_usage(
+                                event,
+                                session_id,
+                                conversation_store,
+                            )
+                            await _publish_relay_session_usage(
+                                session_id,
+                                conversation_store,
+                                resp_usage=_delta_usage,
+                                update_context_labels=bool(_delta_usage.get("context_tokens")),
+                            )
+                        continue
+
                     # Accumulate LLM token usage from the harness
                     # response so policy callables can read
                     # event["context"]["usage"]["total_cost_usd"].
@@ -11889,96 +11983,13 @@ async def _relay_runner_stream_once(
                                 ),
                             )
                         )
-                        _context_labels: dict[str, str] = {}
-                        if evt_type == "response.completed":
-                            # Persist the context-window indicator labels for an
-                            # in-process turn (claude-sdk / openai-agents / pi):
-                            # numerator from usage.context_tokens, denominator
-                            # from the observed model's window. This is the only
-                            # path that gives a model-unpinned claude-sdk session
-                            # a context ring — it has no spec model to size the
-                            # window from — and mirrors the labels the native
-                            # external_session_usage path writes. Empty (a no-op)
-                            # for a turn without context_tokens, so native
-                            # terminal harnesses (which post their own usage) are
-                            # never double-written. Threaded: the label build
-                            # (get_model_context_window may do a cold blocking
-                            # catalog fetch — offload it off the shared relay
-                            # loop, like the snapshot path does) and the DB
-                            # label write below.
-                            _context_labels = await asyncio.to_thread(
-                                _context_labels_from_turn_usage, _resp_usage
-                            )
-                            if _context_labels:
-                                await asyncio.to_thread(
-                                    conversation_store.set_labels,
-                                    session_id,
-                                    _context_labels,
-                                )
                         if evt_type == "response.completed" or _resp_usage:
-                            # Push the server-computed cost AND token breakdown
-                            # to the web client's session indicator, rolled up
-                            # over the spawn subtree. The session's own event
-                            # carries its SUBTREE total (this conversation + its
-                            # sub-agents), and each ancestor gets its own subtree
-                            # total on its own stream — so a supervisor's badge
-                            # includes its sub-agents and a parent updates live
-                            # when a relay sub-agent spends. Mirrors the native
-                            # path (_persist_external_session_usage); the roll-up
-                            # was wired for native only, but relay agents (e.g.
-                            # claude-sdk) need it too. Cost is included only when
-                            # priced; the token breakdown rides along whenever any
-                            # bucket is recorded (so an unpriced session still
-                            # surfaces tokens). context_tokens/window ride on the
-                            # same event so the ring updates live. Threaded: store
-                            # reads + SSE fan-out.
-                            # One tree load (which resolves the root with one
-                            # row read) serves both the subtree sum and the
-                            # ancestor publish below.
-                            _subtree_usage, _usage_tree = await asyncio.to_thread(
-                                load_session_usage_and_tree,
+                            await _publish_relay_session_usage(
                                 session_id,
                                 conversation_store,
+                                resp_usage=_resp_usage,
+                                update_context_labels=evt_type == "response.completed",
                             )
-                            _subtree_cost = _priced_cost_for_display(_subtree_usage)
-                            _usage_by_model = _usage_by_model_for_display(_subtree_usage)
-                            if (
-                                _subtree_cost is not None
-                                or _usage_by_model is not None
-                                or _context_labels
-                            ):
-                                _usage_payload: dict[str, Any] = {
-                                    "type": "session.usage",
-                                    "conversation_id": session_id,
-                                }
-                                _ctx_tokens_label = _context_labels.get(
-                                    _LAST_CONTEXT_TOKENS_LABEL_KEY
-                                )
-                                if _ctx_tokens_label is not None:
-                                    _usage_payload["context_tokens"] = int(_ctx_tokens_label)
-                                _ctx_window_label = _context_labels.get(
-                                    _LAST_CONTEXT_WINDOW_LABEL_KEY
-                                )
-                                if _ctx_window_label is not None:
-                                    _usage_payload["context_window"] = int(_ctx_window_label)
-                                if _subtree_cost is not None:
-                                    _usage_payload["total_cost_usd"] = _subtree_cost
-                                if _usage_by_model is not None:
-                                    _usage_payload["usage_by_model"] = _usage_by_model
-                                session_stream.publish(
-                                    session_id,
-                                    SessionUsageEvent(**_usage_payload).model_dump(
-                                        exclude_none=True
-                                    ),
-                                )
-                                # Ancestors' badges only move on cost/usage, not a
-                                # context-only publish — keep the roll-up gated.
-                                if _subtree_cost is not None or _usage_by_model is not None:
-                                    await asyncio.to_thread(
-                                        _publish_ancestor_subtree_costs,
-                                        _usage_tree,
-                                        session_id,
-                                    )
 
                     failed_response = event.get("response")
                     if (
