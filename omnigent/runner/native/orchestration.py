@@ -7110,6 +7110,7 @@ async def _run_antigravity_reader(
     auth: httpx.Auth | None,
     session_id: str,
     bridge_dir: Path,
+    resume: bool = False,
 ) -> None:
     """
     Run the agy RPC streaming reader + interaction bridge for one session.
@@ -7132,6 +7133,7 @@ async def _run_antigravity_reader(
     :param session_id: Omnigent conversation id to mirror into, e.g.
         ``"conv_abc123"``.
     :param bridge_dir: Native Antigravity bridge directory for this session.
+    :param resume: ``True`` when resuming an existing agy conversation.
     :returns: None. Runs until cancelled.
     """
     from omnigent.harnesses.antigravity_native.reader import run_reader_with_bridge
@@ -7142,6 +7144,7 @@ async def _run_antigravity_reader(
         auth=auth,
         session_id=session_id,
         bridge_dir=bridge_dir,
+        resume=resume,
     )
 
 
@@ -7543,6 +7546,7 @@ async def _auto_create_antigravity_terminal(
             auth=_RunnerDatabricksAuth(auth_factory),
             session_id=session_id,
             bridge_dir=bridge_dir,
+            resume=resume,
         ),
         name=f"antigravity-reader-{session_id}",
     )
