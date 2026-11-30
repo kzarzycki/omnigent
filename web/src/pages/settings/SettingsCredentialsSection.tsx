@@ -28,7 +28,7 @@ import {
 const KIND_LABELS: Record<CredentialKind, { name: string; hint: string }> = {
   claude: {
     name: "Claude",
-    hint: "Contents of ~/.claude/.credentials.json, or the long-lived token printed by `claude setup-token`",
+    hint: "Contents of ~/.claude/.credentials.json (on macOS that file holds no tokens: see below), or the long-lived token printed by `claude setup-token`",
   },
   codex: { name: "Codex", hint: "Contents of ~/.codex/auth.json" },
   antigravity: {
@@ -145,7 +145,11 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
               </DialogDescription>
               {kind === "claude" && (
                 <p className="text-xs text-muted-foreground">
-                  On macOS, Claude Code stores credentials in Keychain — run{" "}
+                  On macOS, Claude Code stores credentials in Keychain. Easiest: run{" "}
+                  <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+                    omnigent credentials push claude
+                  </code>
+                  , which reads it for you. Or run{" "}
                   <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
                     security find-generic-password -s &quot;Claude Code-credentials&quot; -a
                     &quot;$USER&quot; -w
