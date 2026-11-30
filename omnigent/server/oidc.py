@@ -100,6 +100,7 @@ def mint_session_token(
     *,
     account_generation: str | None = None,
     cli_login_ticket: str | None = None,
+    actor: str | None = None,
 ) -> str:
     """
     Mint a signed session JWT with a second-granularity lifetime.
@@ -118,6 +119,9 @@ def mint_session_token(
         ``"accounts"``. Stored as an informational claim.
     :param cli_login_ticket: Ticket authenticated by the browser callback,
         never included in runner, refresh, or CLI-issued credentials.
+    :param actor: Who the token is for when it is not the signed-in person, e.g.
+        ``"runner"`` for a managed sandbox's bearer; recorded as the ``actor`` claim so a route
+        reserved for the person can refuse it.
     :returns: An HS256-signed JWT string.
     """
     now = int(time.time())
@@ -127,6 +131,8 @@ def mint_session_token(
         "exp": now + ttl_seconds,
         "provider": provider,
     }
+    if actor is not None:
+        payload["actor"] = actor
     if account_generation is not None:
         payload["account_generation"] = account_generation
     if cli_login_ticket is not None:

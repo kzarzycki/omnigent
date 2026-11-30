@@ -446,7 +446,21 @@ class AuthProvider(ABC):
         """
         return None
 
+    def is_runner_credential(self, request: HTTPConnection) -> bool:  # noqa: ARG002
+        """
+        Whether the request is authenticated by a token minted for a runner.
 
+        A token from :meth:`mint_runner_token` signs in as the session owner, so it passes
+        every owner check; a route reserved for the person themselves calls this to refuse it.
+        Default: ``False`` (a provider that cannot mint a runner token has none to refuse).
+
+        :param request: The incoming HTTP request.
+        """
+        return False
+
+
+# The ``actor`` claim of a token minted for a managed runner (see ``mint_runner_token``).
+RUNNER_TOKEN_ACTOR = "runner"
 _CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
 
 
@@ -700,7 +714,27 @@ class UnifiedAuthProvider(AuthProvider):
             ttl_seconds,
             self._source,
             account_generation=account_generation(user_id),
+            actor=RUNNER_TOKEN_ACTOR,
         )
+
+    def is_runner_credential(self, request: HTTPConnection) -> bool:
+        """Whether the bearer or cookie is a token :meth:`mint_runner_token` signed."""
+        import jwt
+
+        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        if cookie_config is None:
+            return False
+        token = request.cookies.get(cookie_config.session_cookie_name)
+        if not token:
+            auth_header = request.headers.get("Authorization", "")
+            token = auth_header[7:] if auth_header.startswith("Bearer ") else None
+        if not token:
+            return False
+        try:
+            payload = jwt.decode(token, cookie_config.cookie_secret, algorithms=["HS256"])
+        except jwt.InvalidTokenError:
+            return False
+        return payload.get("actor") == RUNNER_TOKEN_ACTOR
 
     def _check_cookie(self, request: HTTPConnection) -> str | None:
         """Validate the session cookie or Bearer token and return the

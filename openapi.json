@@ -2008,6 +2008,181 @@
         "title": "ChildUsageResponse",
         "type": "object"
       },
+      "CircuitBreakerSettings": {
+        "description": "The caller's tunable settings next to the server's.",
+        "properties": {
+          "ceiling": {
+            "description": "Whether the caller may only tighten the server's limits.",
+            "title": "Ceiling",
+            "type": "boolean"
+          },
+          "effective": {
+            "$ref": "#/components/schemas/ThresholdsView",
+            "description": "The limits and mode that apply to the caller's sessions."
+          },
+          "effective_mode": {
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Effective Mode",
+            "type": "string"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "audit",
+                  "enforce"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's own mode preference, or `None` to follow the server.",
+            "title": "Mode"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "description": "The caller's own limits; an absent signal follows the server.",
+            "title": "Overrides",
+            "type": "object"
+          },
+          "server": {
+            "$ref": "#/components/schemas/ThresholdsView",
+            "description": "The server's limits."
+          },
+          "server_mode": {
+            "description": "The server's `audit` or `enforce`.",
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Server Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "server_mode",
+          "ceiling",
+          "server",
+          "mode",
+          "overrides",
+          "effective",
+          "effective_mode"
+        ],
+        "title": "CircuitBreakerSettings",
+        "type": "object"
+      },
+      "CircuitBreakerSettingsRequest": {
+        "additionalProperties": false,
+        "description": "Body for `PUT /v1/settings/circuit-breaker`; it replaces the caller's mode and limits.",
+        "properties": {
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "audit",
+                  "enforce"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`\"audit\"` or `\"enforce\"` for the caller's own sessions; `null` follows the server.",
+            "title": "Mode"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "const": "off",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "description": "Per scope (`session`, `user`), per signal, a positive limit or `\"off\"`, e.g. `{\"session\": {\"usd\": 3, \"raw_tokens\": \"off\"}}`. A signal left out follows the server.",
+            "title": "Overrides",
+            "type": "object"
+          }
+        },
+        "title": "CircuitBreakerSettingsRequest",
+        "type": "object"
+      },
+      "CircuitBreakerStatus": {
+        "description": "The caller's breaker state: fenced sessions, snoozes and the limits that apply.",
+        "properties": {
+          "ceiling": {
+            "title": "Ceiling",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "snoozes": {
+            "items": {
+              "$ref": "#/components/schemas/SnoozeView"
+            },
+            "title": "Snoozes",
+            "type": "array"
+          },
+          "thresholds": {
+            "$ref": "#/components/schemas/ThresholdsView"
+          },
+          "trips": {
+            "items": {
+              "$ref": "#/components/schemas/TripView"
+            },
+            "title": "Trips",
+            "type": "array"
+          }
+        },
+        "required": [
+          "mode",
+          "ceiling",
+          "thresholds",
+          "trips",
+          "snoozes"
+        ],
+        "title": "CircuitBreakerStatus",
+        "type": "object"
+      },
       "ClearCodexGoalResponse": {
         "description": "Response body for `DELETE /v1/sessions/{id}/codex_goal`.",
         "properties": {
@@ -8013,6 +8188,25 @@
         "title": "ResponseObject",
         "type": "object"
       },
+      "ResumeRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/circuit-breaker/trips/{trip_id}/resume`.",
+        "properties": {
+          "snooze_duration": {
+            "default": "30m",
+            "description": "How long the breaker ignores new trips on the session afterwards: `\"30m\"`, `\"2h\"` or `\"session\"` (until the session is deleted, at most 7 days).",
+            "enum": [
+              "30m",
+              "2h",
+              "session"
+            ],
+            "title": "Snooze Duration",
+            "type": "string"
+          }
+        },
+        "title": "ResumeRequest",
+        "type": "object"
+      },
       "RetryErrorDetail": {
         "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nMirrors the shape that `llm_retry.py` and `tool_retry.py`\nemit today \u2014 flat `code` / `message` plus an optional\n`detail` for provider-specific structured fields.",
         "properties": {
@@ -9601,7 +9795,7 @@
               }
             ],
             "default": null,
-            "description": "Up to five latest tool calls, newest last, each `{\"tool\": \"bash\", \"is_error\": false}`. Category: **transient** (SSE-only). The persisted fence is a server-internal label on the root session.",
+            "description": "Up to five latest tool calls, newest last, each `{\"tool\": \"bash\", \"is_error\": false, \"args\": \"command=ls\"}` (`args` is a short summary of the arguments, absent when there are none). Category: **transient** (SSE-only). The persisted fence is a server-internal label on the root session.",
             "title": "Recent Tool Calls"
           },
           "scope": {
@@ -16150,6 +16344,37 @@
         "title": "SmartRoutingSourcesInfo",
         "type": "object"
       },
+      "SnoozeView": {
+        "description": "An active snooze as the status route lists it.",
+        "properties": {
+          "session_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Title"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "until": {
+            "format": "double",
+            "title": "Until",
+            "type": "number"
+          }
+        },
+        "required": [
+          "trip_id",
+          "until"
+        ],
+        "title": "SnoozeView",
+        "type": "object"
+      },
       "StartedRun": {
         "properties": {
           "run_id": {
@@ -16751,6 +16976,47 @@
         "title": "ThinkingSummariesSetting",
         "type": "object"
       },
+      "ThresholdsView": {
+        "description": "The limits of both scopes; `None` means the signal is off.",
+        "properties": {
+          "session": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Session",
+            "type": "object"
+          },
+          "user": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "User",
+            "type": "object"
+          }
+        },
+        "required": [
+          "session",
+          "user"
+        ],
+        "title": "ThresholdsView",
+        "type": "object"
+      },
       "ToolOutputDeltaEvent": {
         "description": "Incremental output from an in-progress function call.",
         "properties": {
@@ -16790,6 +17056,114 @@
           "delta"
         ],
         "title": "ToolOutputDeltaEvent",
+        "type": "object"
+      },
+      "TripActionResponse": {
+        "description": "Result of resuming, stopping or un-snoozing a trip.",
+        "properties": {
+          "lifted": {
+            "description": "Whether a fence was lifted (resume) or a stop was issued (stop).",
+            "title": "Lifted",
+            "type": "boolean"
+          },
+          "snoozed_until": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Epoch second the snooze ends, or `None` when there is none.",
+            "title": "Snoozed Until"
+          },
+          "trip_id": {
+            "description": "The root session the action applied to.",
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "lifted"
+        ],
+        "title": "TripActionResponse",
+        "type": "object"
+      },
+      "TripView": {
+        "description": "A fenced session as the status route lists it.",
+        "properties": {
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "session",
+              "user"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "session_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Title"
+          },
+          "signal": {
+            "title": "Signal",
+            "type": "string"
+          },
+          "threshold": {
+            "format": "double",
+            "title": "Threshold",
+            "type": "number"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tripped_at": {
+            "format": "double",
+            "title": "Tripped At",
+            "type": "number"
+          },
+          "value": {
+            "format": "double",
+            "title": "Value",
+            "type": "number"
+          },
+          "window_seconds": {
+            "format": "double",
+            "title": "Window Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "trip_id",
+          "scope",
+          "signal",
+          "reason",
+          "value",
+          "threshold",
+          "window_seconds",
+          "tripped_at",
+          "expires_at"
+        ],
+        "title": "TripView",
         "type": "object"
       },
       "TurnCancelledEvent": {
@@ -19629,6 +20003,174 @@
           }
         },
         "summary": "Branding Logo"
+      }
+    },
+    "/v1/circuit-breaker/snoozes/{trip_id}": {
+      "delete": {
+        "description": "End a session's snooze so the breaker acts on it again (owner only).",
+        "operationId": "clear_snooze_v1_circuit_breaker_snoozes__trip_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clear Snooze",
+        "tags": [
+          "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/circuit-breaker/status": {
+      "get": {
+        "description": "The caller's fenced sessions, active snoozes and effective thresholds.",
+        "operationId": "get_status_v1_circuit_breaker_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Status",
+        "tags": [
+          "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/circuit-breaker/trips/{trip_id}/resume": {
+      "post": {
+        "description": "Lift a session's fence and snooze new trips on it (owner only).",
+        "operationId": "resume_trip_v1_circuit_breaker_trips__trip_id__resume_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ResumeRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resume Trip",
+        "tags": [
+          "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/circuit-breaker/trips/{trip_id}/stop": {
+      "post": {
+        "description": "Hard-stop a fenced session now, without waiting for the watchdog (owner only).",
+        "operationId": "stop_trip_v1_circuit_breaker_trips__trip_id__stop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop Trip",
+        "tags": [
+          "circuit_breaker"
+        ]
       }
     },
     "/v1/debug/profile": {
@@ -31023,6 +31565,68 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/circuit-breaker": {
+      "get": {
+        "description": "The caller's own limits and mode next to the server's, and what applies.",
+        "operationId": "get_settings_v1_settings_circuit_breaker_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Settings",
+        "tags": [
+          "circuit_breaker"
+        ]
+      },
+      "put": {
+        "description": "Save the caller's limits and mode, held to the server's ceiling (owner only).",
+        "operationId": "put_settings_v1_settings_circuit_breaker_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CircuitBreakerSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Settings",
+        "tags": [
+          "circuit_breaker"
         ]
       }
     },

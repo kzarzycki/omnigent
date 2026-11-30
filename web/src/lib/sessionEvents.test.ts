@@ -16,6 +16,7 @@ import type {
   SessionCollaborationModeEvent,
   SessionChangedFilesInvalidatedEvent,
   SessionChildSessionUpdatedEvent,
+  SessionCircuitBreakerEvent,
   SessionModelOptionsEvent,
   SessionCreatedEvent,
   SessionInputConsumedEvent,
@@ -1915,5 +1916,88 @@ describe("session.model_options (FLAT envelope)", () => {
       type: "session.model_options",
     });
     expect(out).toEqual([]);
+  });
+});
+
+describe("session.circuit_breaker (FLAT envelope)", () => {
+  it("lifts the action, the burn numbers, and the recent tool calls", () => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action: "interrupt",
+      scope: "session",
+      signal: "usd",
+      mode: "enforce",
+      reason: "$6.20 in 10m > $5.00",
+      value: 6.2,
+      threshold: 5,
+      window_seconds: 600,
+      target_session_ids: ["conv_root", "conv_child"],
+      recent_tool_calls: [
+        { tool: "bash", is_error: false, args: "command=ls" },
+        { tool: "edit", is_error: true },
+        { tool: "", is_error: false },
+        "junk",
+      ],
+    });
+    expect(out).toEqual([
+      {
+        type: "session_circuit_breaker",
+        conversationId: "conv_root",
+        action: "interrupt",
+        scope: "session",
+        signal: "usd",
+        mode: "enforce",
+        reason: "$6.20 in 10m > $5.00",
+        value: 6.2,
+        threshold: 5,
+        windowSeconds: 600,
+        targetSessionIds: ["conv_root", "conv_child"],
+        recentToolCalls: [
+          { tool: "bash", isError: false, args: "command=ls" },
+          { tool: "edit", isError: true },
+        ],
+      } satisfies SessionCircuitBreakerEvent,
+    ]);
+  });
+
+  it("parses a resume that carries only the required fields", () => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action: "resume",
+      scope: "user",
+    });
+    expect(out).toEqual([
+      {
+        type: "session_circuit_breaker",
+        conversationId: "conv_root",
+        action: "resume",
+        scope: "user",
+        signal: "",
+        mode: "enforce",
+        reason: "",
+      },
+    ]);
+  });
+
+  it("keeps an explicit audit mode", () => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action: "warn",
+      scope: "session",
+      mode: "audit",
+    });
+    expect((out[0] as SessionCircuitBreakerEvent).mode).toBe("audit");
+  });
+
+  it.each([
+    ["an unknown action", { conversation_id: "conv_root", action: "explode" }],
+    ["no conversation id", { action: "warn" }],
+  ])("drops an event with %s", (_name, fields) => {
+    expect(
+      parse("session.circuit_breaker", { type: "session.circuit_breaker", ...fields }),
+    ).toEqual([]);
   });
 });

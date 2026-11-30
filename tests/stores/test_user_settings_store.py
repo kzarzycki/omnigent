@@ -257,3 +257,20 @@ def test_single_user_thinking_resolver_reads_local_user(store: UserSettingsStore
     )
 
     assert resolve(_conversation("conv_any")) is True
+
+
+def test_breaker_cache_is_workspace_scoped(store: UserSettingsStore) -> None:
+    from omnigent.server.circuit_breaker_preferences import BreakerPreferences
+
+    with workspace_scope(101):
+        store.save_circuit_breaker_preferences(
+            BreakerPreferences(overrides={"session": {"usd": 2.0}}, snoozes={"root-ws1": 9e12}),
+            user_id=ALICE,
+        )
+        assert store.get_circuit_breaker_preferences(user_id=ALICE).overrides == {
+            "session": {"usd": 2.0}
+        }
+    with workspace_scope(102):
+        prefs = store.get_circuit_breaker_preferences(user_id=ALICE)
+        assert prefs.overrides == {}
+        assert prefs.snoozes == {}

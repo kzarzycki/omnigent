@@ -91,6 +91,7 @@ import {
 import { isStaleCursorError } from "@/lib/staleCursor";
 import type {
   McpServerStartup,
+  SessionCircuitBreakerEvent,
   SessionInputConsumedEvent,
   SessionViewer,
   StreamEvent,
@@ -1123,6 +1124,13 @@ export interface ConversationState {
    * `switchTo` so a stale list never bleeds across conversations.
    */
   viewers: SessionViewer[];
+  /**
+   * The latest burn-rate circuit-breaker action on this session
+   * (`session.circuit_breaker` SSE event), or `null` before any. The event is
+   * transient, so a reload starts at `null` and the banner seeds itself from
+   * `GET /v1/circuit-breaker/status`. Reset on `switchTo`.
+   */
+  circuitBreaker: SessionCircuitBreakerEvent | null;
   /**
    * Managed-sandbox launch progress for the bound session. Seeded
    * from the session snapshot's `sandbox_status` field on bind and
@@ -2346,6 +2354,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   terminalPending: false,
   runnerLaunchedAt: null,
   viewers: [],
+  circuitBreaker: null,
   sandboxStatus: null,
   sandboxActionDismissed: null,
   startupPending: false,
@@ -9029,6 +9038,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // get wrong. Guarded by conversation id so a late frame from a
       // switched-away stream can't paint another session's viewers.
       applyToNamedConversation(event.conversationId, { viewers: event.viewers });
+      return;
+    case "session_circuit_breaker":
+      // The breaker's latest word on the root session; the in-session banner
+      // reads it. Guarded by conversation id like presence, so a late frame
+      // from a switched-away stream cannot fence another session's page.
+      applyToNamedConversation(event.conversationId, { circuitBreaker: event });
       return;
     case "session_agent_changed":
       // The session's bound agent changed. Apply the binding the event itself carries immediately,
