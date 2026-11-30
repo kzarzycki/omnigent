@@ -127,7 +127,7 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
 
   return (
     <Dialog open={kind !== null} onOpenChange={(open) => !open && close()}>
-      <DialogContent>
+      <DialogContent className="max-h-[85vh] overflow-y-auto">
         {kind !== null && (
           <>
             <DialogHeader>
@@ -135,6 +135,16 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
               <DialogDescription>
                 {KIND_LABELS[kind].hint}. It is encrypted on the server and never shown again.
               </DialogDescription>
+              {kind === "claude" && (
+                <p className="text-xs text-muted-foreground">
+                  On macOS, Claude Code stores credentials in Keychain — run{" "}
+                  <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+                    security find-generic-password -s &quot;Claude Code-credentials&quot; -a
+                    &quot;$USER&quot; -w
+                  </code>{" "}
+                  and paste the output.
+                </p>
+              )}
             </DialogHeader>
             {isApiKeyKind(kind) ? (
               <div className="flex flex-col gap-3">
@@ -160,7 +170,8 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
                   placeholder="Paste the JSON login file"
                   autoComplete="off"
                   spellCheck={false}
-                  className="min-h-32 font-mono text-xs"
+                  rows={6}
+                  className="field-sizing-fixed min-h-32 max-h-48 resize-y overflow-y-auto font-mono text-xs"
                   value={text}
                   onChange={(e) => setText(e.target.value)}
                 />
@@ -178,6 +189,12 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
                 <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()}>
                   Choose file…
                 </Button>
+                <p className="text-xs text-muted-foreground">
+                  On macOS, press{" "}
+                  <kbd className="rounded border px-1 font-mono text-[11px]">Cmd+Shift+.</kbd> in
+                  the file picker to show hidden dot-folders (<code>~/.claude</code>,{" "}
+                  <code>~/.codex</code>, <code>~/.gemini</code>).
+                </p>
               </div>
             )}
             {error && (
