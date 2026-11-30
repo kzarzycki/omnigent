@@ -238,6 +238,7 @@ from omnigent.process_logging import (
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
+    RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR,
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
     RUNNER_FINISH_WORK_SIGNAL,
@@ -1111,6 +1112,7 @@ def _build_runner_env(
     harness: str | None = None,
     mcp_disabled_servers_active_harnesses: list[str] | None = None,
     thinking_summaries: bool | None = None,
+    autocompact_tokens: int | None = None,
     interactive_shells: list[str] | None = None,
     host_owns_global_cleanup: bool = False,
     harness_tmp_parent: Path | None = None,
@@ -1148,6 +1150,8 @@ def _build_runner_env(
         at boot. ``None`` (unknown / older server) omits the stamp.
     :param thinking_summaries: ``True`` stamps the runner so Claude and Codex
         launch with thinking summaries; ``None`` or ``False`` leaves them as before.
+    :param autocompact_tokens: Optional positive integer auto-compaction token
+        cap from the server launch frame. ``None`` leaves harness defaults untouched.
     :param host_owns_global_cleanup: Whether an active host janitor owns the
         machine-global cleanup that standalone runners perform synchronously.
     :param harness_tmp_parent: Absolute harness socket root shared with the
@@ -1206,6 +1210,14 @@ def _build_runner_env(
     else:
         # The host's own environment never decides it; only the launch frame does.
         env.pop(RUNNER_THINKING_SUMMARIES_ENV_VAR, None)
+    if (
+        autocompact_tokens is not None
+        and not isinstance(autocompact_tokens, bool)
+        and autocompact_tokens > 0
+    ):
+        env[RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR] = str(autocompact_tokens)
+    else:
+        env.pop(RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR, None)
     if interactive_shells is not None:
         env[RUNNER_INTERACTIVE_SHELLS_ENV_VAR] = json.dumps(interactive_shells)
     return env
@@ -2443,6 +2455,7 @@ class HostProcess:
             harness=frame.harness,
             mcp_disabled_servers_active_harnesses=frame.mcp_disabled_servers_active_harnesses,
             thinking_summaries=frame.thinking_summaries,
+            autocompact_tokens=frame.autocompact_tokens,
             interactive_shells=self._interactive_shells,
             host_owns_global_cleanup=self._maintenance_janitor is not None,
             harness_tmp_parent=self._harness_tmp_parent,
