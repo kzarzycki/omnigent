@@ -67,7 +67,7 @@ class UserSettingsStore:
         )
         # The burn-rate breaker reads these on its evaluation path, so a user's value is
         # read once and kept until this process writes it.
-        self._breaker_cache: dict[str, BreakerPreferences] = {}
+        self._breaker_cache: dict[tuple[int, str], BreakerPreferences] = {}
         self._breaker_lock = threading.RLock()
 
     def _read_value(self, key: str, *, user_id: str | None, operation: str) -> str | None:
@@ -176,7 +176,7 @@ class UserSettingsStore:
 
         :param user_id: The authenticated user, or ``None`` in single-user mode.
         """
-        cache_key = RESERVED_USER_LOCAL if user_id is None else user_id
+        cache_key = (current_workspace_id(), RESERVED_USER_LOCAL if user_id is None else user_id)
         with self._breaker_lock:
             cached = self._breaker_cache.get(cache_key)
         if cached is not None:
@@ -214,7 +214,7 @@ class UserSettingsStore:
         :param user_id: The authenticated user, or ``None`` in single-user mode.
         :returns: The saved preferences.
         """
-        cache_key = RESERVED_USER_LOCAL if user_id is None else user_id
+        cache_key = (current_workspace_id(), RESERVED_USER_LOCAL if user_id is None else user_id)
         with self._breaker_lock:
             updated = change(self.get_circuit_breaker_preferences(user_id=user_id))
             try:
