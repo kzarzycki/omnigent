@@ -26,7 +26,10 @@ import {
 } from "@/hooks/useHarnessCredentials";
 
 const KIND_LABELS: Record<CredentialKind, { name: string; hint: string }> = {
-  claude: { name: "Claude", hint: "Contents of ~/.claude/.credentials.json" },
+  claude: {
+    name: "Claude",
+    hint: "Contents of ~/.claude/.credentials.json, or the long-lived token printed by `claude setup-token`",
+  },
   codex: { name: "Codex", hint: "Contents of ~/.codex/auth.json" },
   antigravity: {
     name: "Antigravity",
@@ -57,7 +60,12 @@ function CredentialRow({
 }) {
   const connected = status?.connected === true;
   const detail = connected
-    ? [status.account_label ?? status.key_hint, formatExpiry(status.access_expires_at)]
+    ? [
+        status.auth_kind === "setup_token"
+          ? "setup token"
+          : (status.account_label ?? status.key_hint),
+        status.needs_reauth ? "needs re-enrollment" : formatExpiry(status.access_expires_at),
+      ]
         .filter(Boolean)
         .join(" · ")
     : "";
@@ -167,7 +175,11 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
               <div className="flex flex-col gap-3">
                 <Textarea
                   aria-label="Credential JSON"
-                  placeholder="Paste the JSON login file"
+                  placeholder={
+                    kind === "claude"
+                      ? "Paste the JSON login file, or the sk-ant-oat01-… token from `claude setup-token`"
+                      : "Paste the JSON login file"
+                  }
                   autoComplete="off"
                   spellCheck={false}
                   rows={6}

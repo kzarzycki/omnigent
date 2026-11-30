@@ -54,6 +54,7 @@ CLI (never prints secrets; reads the harness's own login file by default):
 ```bash
 omnigent credentials list                     # status and expiry, no secrets
 omnigent credentials push claude              # reads ~/.claude/.credentials.json
+omnigent credentials push claude --setup-token   # long-lived token from `claude setup-token`
 omnigent credentials push codex --file ./auth.json
 omnigent credentials push antigravity
 cat key.txt | omnigent credentials push anthropic --stdin
@@ -62,8 +63,46 @@ omnigent credentials revoke claude            # asks for confirmation; -y to ski
 ```
 
 Web UI: **Settings → Credentials** lists each kind with status and expiry. Upload or paste a
-login file (or an API key), or press **Revoke**. Secrets are write-only: once saved they are
+login file (or an API key, or a `claude setup-token` value), or press **Revoke**. Secrets are write-only: once saved they are
 never shown again.
+
+### Long-lived `claude setup-token`
+
+`claude setup-token` prints a one-year `sk-ant-oat01-…` token that does not rotate. It is the
+simplest way to give hosts Claude access with no refresh-token conflicts with your laptop:
+
+```bash
+claude setup-token                              # prints the token once
+omnigent credentials push claude --setup-token  # hidden prompt, or $CLAUDE_CODE_OAUTH_TOKEN, or --stdin
+```
+
+The CLI also accepts a file holding only the token (`--file token.txt`), and the REST/UI payload
+may be `{"setup_token": "sk-ant-oat01-…"}`. The server stores it in the `claudeAiOauth` login
+shape with no refresh token (`auth_kind: "setup_token"`, no expiry tracked), so hosts write the
+same `~/.claude/.credentials.json` as for a normal login and nothing is ever refreshed. Revoke it
+at claude.ai if it leaks. Tokens are never logged or echoed; bad tokens are rejected without
+quoting the input.
+
+### Server-side background refresh (opt-in)
+
+Rotating-token logins (`claude`, `codex`) can be kept fresh by the server, so hosts only ever
+receive live access tokens and never hold a refresh token:
+
+| Setting | Effect |
+| --- | --- |
+| `OMNIGENT_HARNESS_SERVER_REFRESH=1` | turn on the refresher (default: off) |
+| `OMNIGENT_HARNESS_REFRESH_LEAD_S` | refresh this many seconds before expiry (default 900) |
+| `OMNIGENT_HARNESS_REFRESH_SWEEP_INTERVAL_S` | background sweep period (default 300) |
+| `OMNIGENT_CLAUDE_OAUTH_TOKEN_URL`, `OMNIGENT_CODEX_OAUTH_TOKEN_URL` | override the provider token endpoints |
+
+Each refresh takes a per-row database lease, calls the provider, and stores the rotated access
+and refresh token with a version check, so concurrent server workers never spend the same
+refresh token twice. The broker also refreshes a near-expiry token before vending it. If the
+provider answers `invalid_grant` (revoked or already-rotated refresh token), the credential is
+marked `needs_reauth` (shown in `omnigent credentials list --json` and Settings), automatic
+attempts stop, and nothing is deleted; enroll again to clear it. Transient failures back off
+from one minute up to an hour. If the server crashes after the provider rotated the token but
+before it was stored, the login is lost and must be enrolled again.
 
 REST (same user-scoped API the CLI and UI use; the caller is the authenticated user and can
 never address another user's rows):
