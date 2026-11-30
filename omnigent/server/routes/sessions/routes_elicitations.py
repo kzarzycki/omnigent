@@ -12,7 +12,9 @@ from fastapi import (
     Request,
 )
 
+from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -61,10 +63,12 @@ from omnigent.server.schemas import (
     ElicitationRequestParams,
     ElicitationResult,
 )
+from omnigent.server.session_orchestration import require_orchestration_source
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import OpenQuestionLimitError
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX, SysAskUserQuestionTool
+from omnigent.util.uuid import normalize_uuid
 
 # Level needed to view or answer an elicitation. Elicitations carry
 # collaborative prompts (``AskUserQuestion``, plan review, MCP forms) as
@@ -76,6 +80,12 @@ ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
 
 # Longest note an ancestor session may leave with a resolved question.
 MAX_RESOLVE_NOTE_CHARS = 500
+
+
+class _ElicitationResolveRequest(ElicitationResult):
+    """Route payload for URL-based or orchestrated cross-session elicitation resolution."""
+
+    session_id: str | None = None
 
 
 def register_elicitations_routes(
@@ -102,11 +112,11 @@ def register_elicitations_routes(
         request: Request,
         session_id: str,
         elicitation_id: str,
-        body: ElicitationResult,
+        body: _ElicitationResolveRequest,
     ) -> dict[str, bool]:
         """
-        Resolve an outstanding elicitation by its URL (URL-based
-        elicitation).
+        Resolve an outstanding elicitation by its URL (URL-based elicitation)
+        or on another owned session via orchestrated ``sys_session_resolve_elicitation``.
 
         The dedicated, RESTful counterpart to delivering a verdict
         via the ``type == "approval"`` event on
@@ -114,33 +124,92 @@ def register_elicitations_routes(
         published in ``mode == "url"`` carries this endpoint's path
         as its ``params.url``; the client hits it directly with the
         MCP :class:`ElicitationResult` body instead of POSTing a
-        generic approval event. The verdict routes through the
-        shared :func:`_resolve_elicitation`, so resolution semantics
-        are identical to the event path.
-
-        The ``elicitation_id`` is taken from the URL rather than the
-        body, so the unguessable id (``secrets.token_hex(16)``) is
-        the capability scoping the resolution — combined with the
-        :data:`ELICITATION_RESOLVE_LEVEL` gate below (edit, not owner:
-        any collaborator who can drive the agent may answer it) and
-        the server-side ownership check inside
-        :func:`_resolve_elicitation`.
+        generic approval event. When ``body.session_id`` or
+        ``ORCHESTRATION_SOURCE_HEADER`` is present, ``session_id`` in the
+        URL is the resolving session (``resolver_id``) and ``body.session_id``
+        is the target session; self-resolution and ``question_*`` cards are
+        strictly refused and ``require_orchestration_source`` is enforced.
 
         :param request: The inbound request, used for identity
             extraction.
-        :param session_id: Session/conversation identifier,
-            e.g. ``"conv_abc123"``.
+        :param session_id: Session/conversation identifier (or ``resolver_id``
+            for orchestrated cross-session resolution), e.g. ``"conv_abc123"``.
         :param elicitation_id: Correlation id of the elicitation to
             resolve, e.g. ``"elicit_abc123"``. Taken from the URL
             path, not the body.
         :param body: The MCP-shaped verdict — ``action``
-            (``"accept"`` / ``"decline"`` / ``"cancel"``) plus
-            optional form ``content``.
+            (``"accept"`` / ``"decline"`` / ``"cancel"``), optional form
+            ``content``, and optional ``session_id`` for cross-session
+            orchestration.
         :returns: ``{"queued": False}`` — resolution is synchronous
             and persists no conversation item.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 404 if no session exists; 400/403 on
+            refused orchestrated resolution.
         """
         user_id = _get_user_id(request, auth_provider)
+        verdict_fields = body.model_dump(exclude={"session_id"}, exclude_none=True)
+        post_message = getattr(request.app.state, "post_server_message", None)
+        if body.session_id is not None or ORCHESTRATION_SOURCE_HEADER in request.headers:
+            resolver_id = session_id
+            target_session_id = body.session_id
+            if not isinstance(target_session_id, str) or not target_session_id.strip():
+                raise OmnigentError(
+                    "session_id is required for orchestrated elicitation resolution",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if elicitation_id.startswith(QUESTION_ID_PREFIX):
+                raise OmnigentError(
+                    "Use sys_resolve_question to resolve question cards",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            normalized_resolver = normalize_uuid(resolver_id) or resolver_id
+            normalized_target = normalize_uuid(target_session_id) or target_session_id
+            if normalized_target == normalized_resolver:
+                raise OmnigentError(
+                    "A session cannot resolve its own elicitation",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            source = await asyncio.to_thread(
+                require_orchestration_source,
+                request,
+                user_id,
+                conversation_store,
+                permission_store,
+                target_id=target_session_id,
+            )
+            if source.id != normalized_resolver:
+                raise OmnigentError(
+                    "Orchestration source header must match the resolving session",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            target_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, normalized_target
+            )
+            if target_conv is None:
+                raise _session_not_found()
+            add_audit_attrs(
+                resolved_by=source.id,
+                target_session_id=target_conv.id,
+                elicitation_id=elicitation_id,
+                action=body.action,
+            )
+            _resolve_data = {"elicitation_id": elicitation_id, **verdict_fields}
+            await _resolve_elicitation(
+                target_conv.id,
+                _resolve_data,
+                runner_router,
+                conversation_store,
+                post_answer=(
+                    (lambda text: post_message(target_conv.id, user_id, text))
+                    if post_message is not None
+                    else None
+                ),
+            )
+            await _apply_pending_policy_ask_writes(
+                target_conv.id, target_conv, conversation_store, agent_store, _resolve_data
+            )
+            return {"queued": False}
+
         access = await _require_access_and_level(
             user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
         )
@@ -149,9 +218,8 @@ def register_elicitations_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
-        _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
+        _resolve_data = {"elicitation_id": elicitation_id, **verdict_fields}
         # Wired by the app; absent, a question answer refuses and keeps its card.
-        post_message = getattr(request.app.state, "post_server_message", None)
         await _resolve_elicitation(
             session_id,
             _resolve_data,
@@ -310,28 +378,52 @@ def register_elicitations_routes(
                 f"note must be a string of at most {MAX_RESOLVE_NOTE_CHARS} characters",
                 code=ErrorCode.INVALID_INPUT,
             )
+        resolved_convs = []
         for session_id in (resolver_id, child_id):
             access = await _require_access_and_level(
                 user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
             )
-            if access.conversation is None:
+            conv = access.conversation
+            if conv is None:
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
                 if conv is None:
                     raise _session_not_found()
-        if child_id == resolver_id:
-            raise OmnigentError(
-                "A session cannot resolve its own question; its user answers it",
-                code=ErrorCode.INVALID_INPUT,
+            resolved_convs.append(conv)
+        resolver_conv, target_conv = resolved_convs
+        if target_conv.id == resolver_conv.id:
+            if action == "answer":
+                raise OmnigentError(
+                    "A session cannot answer its own question; its user answers it",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        else:
+            ancestors = await asyncio.to_thread(
+                _ancestor_session_ids, conversation_store, target_conv.id
             )
-        ancestors = await asyncio.to_thread(_ancestor_session_ids, conversation_store, child_id)
-        if resolver_id not in ancestors:
-            raise OmnigentError(
-                "Only an ancestor session can resolve a descendant's question",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        if _own_pending_question(question_id, child_id) is None:
-            await open_questions.restore_session(conversation_store, child_id)
-        if _own_pending_question(question_id, child_id) is None:
+            if resolver_conv.id not in ancestors:
+                if ORCHESTRATION_SOURCE_HEADER in request.headers:
+                    source = await asyncio.to_thread(
+                        require_orchestration_source,
+                        request,
+                        user_id,
+                        conversation_store,
+                        permission_store,
+                        target_id=target_conv.id,
+                    )
+                    if source.id != resolver_conv.id:
+                        raise OmnigentError(
+                            "Orchestration source header must match the resolving session",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+                else:
+                    raise OmnigentError(
+                        "Only an ancestor session or an authorized orchestrating session can "
+                        "resolve another session's question",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+        if _own_pending_question(question_id, target_conv.id) is None:
+            await open_questions.restore_session(conversation_store, target_conv.id)
+        if _own_pending_question(question_id, target_conv.id) is None:
             raise OmnigentError(
                 "The session has no open question with that id", code=ErrorCode.INVALID_INPUT
             )
@@ -342,12 +434,12 @@ def register_elicitations_routes(
         )
         post_message = getattr(request.app.state, "post_server_message", None)
         await _answer_question(
-            child_id,
+            target_conv.id,
             question_id,
             verdict,
             conversation_store,
-            (lambda text: post_message(child_id, user_id, text)) if post_message else None,
-            resolved_by=resolver_id,
+            (lambda text: post_message(target_conv.id, user_id, text)) if post_message else None,
+            resolved_by=resolver_conv.id,
             note=note or None,
         )
         return {"queued": False}

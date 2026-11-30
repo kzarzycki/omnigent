@@ -525,6 +525,10 @@ class ToolManager:
         (Cancellation uses the unified ``sys_cancel_task``; inspection
         is via inbox auto-delivery.)
         """
+        from omnigent.tools.builtins.session_control import (
+            SysSessionResolveElicitationTool,
+            SysSessionStopTool,
+        )
         from omnigent.tools.builtins.session_message import (
             SysSessionMessageTool,
             peer_session_messaging_enabled,
@@ -532,6 +536,11 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+        self._tools[SysSessionStopTool.name()] = SysSessionStopTool()
+        if self._spec.agent_elicitation_resolution:
+            self._tools[SysSessionResolveElicitationTool.name()] = (
+                SysSessionResolveElicitationTool()
+            )
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()

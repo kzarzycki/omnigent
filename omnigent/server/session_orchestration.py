@@ -42,13 +42,14 @@ def require_owned_session(
     permissions: PermissionStore,
     *,
     private: bool = False,
+    allow_archived: bool = False,
 ) -> Conversation:
     """Resolve actual ownership and inherited sharing, without administrator bypass."""
     session_id = normalize_uuid(identifier)
     session = conversations.get_conversation(session_id) if session_id else None
     current, seen = session, set()
     while current is not None:
-        if current.id in seen or len(seen) >= 32 or current.archived:
+        if current.id in seen or len(seen) >= 32 or (current.archived and not allow_archived):
             break
         if is_session_closed(current.labels, current.title):
             break
@@ -168,6 +169,7 @@ def require_orchestration_source(
     permissions: PermissionStore | None,
     *,
     target_id: str | None = None,
+    allow_archived_target: bool = False,
 ) -> Conversation:
     """Check the bound runner, private sender and optional same-owner destination."""
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
@@ -180,7 +182,13 @@ def require_orchestration_source(
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     source = require_private_bound_source(request, user_id, conversations, permissions)
     if target_id is not None:
-        target = require_owned_session(target_id, user_id, conversations, permissions)
+        target = require_owned_session(
+            target_id,
+            user_id,
+            conversations,
+            permissions,
+            allow_archived=allow_archived_target,
+        )
         if source.id == target.id:
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
     return source
