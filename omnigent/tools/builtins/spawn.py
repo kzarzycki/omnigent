@@ -1219,6 +1219,15 @@ class SysSessionCreateTool(Tool):
                                 "with the workflow skill."
                             ),
                         },
+                        "mcp_registry_services": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional list of registered MCP gateway service IDs to attach to "
+                                "the new session (e.g. ['openrun']). Omit to inherit the caller's "
+                                "connected registry services or use the agent's defaults."
+                            ),
+                        },
                     },
                     # Only the always-optional fields are listed in
                     # ``required`` (none): the agent_id-vs-config_path

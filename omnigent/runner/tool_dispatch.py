@@ -3715,6 +3715,34 @@ def _session_create_fields(args: Mapping[str, object]) -> _JsonObject:
     return fields
 
 
+def _validate_mcp_registry_services(raw: object) -> list[str] | None:
+    """
+    Validate optional ``mcp_registry_services`` against ``POST /v1/sessions`` rules.
+
+    :param raw: Raw tool argument value (``None`` or ``list[str]``).
+    :returns: De-duplicated list of service IDs, or ``None`` when omitted.
+    :raises ValueError: If the value is not a valid list of registry service IDs.
+    """
+    if raw is None:
+        return None
+    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES, MCP_REGISTRY_SERVICE_ID_PATTERN
+
+    if not isinstance(raw, list):
+        raise ValueError("mcp_registry_services must be a list of service ID strings")
+    if len(raw) > MAX_MCP_REGISTRY_SERVICES:
+        raise ValueError(
+            f"mcp_registry_services may contain at most {MAX_MCP_REGISTRY_SERVICES} services"
+        )
+    pattern = re.compile(MCP_REGISTRY_SERVICE_ID_PATTERN)
+    seen: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not pattern.match(item):
+            raise ValueError(f"Invalid MCP service id {item!r}")
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
 def _build_session_create_body(
     agent_id: str,
     conversation_id: str,
@@ -3723,6 +3751,7 @@ def _build_session_create_body(
     reasoning_effort: object = None,
     permission_mode: object = None,
     cloud_environment_id: object = None,
+    mcp_registry_services: list[str] | None = None,
 ) -> _JsonObject:
     """
     Build the JSON ``POST /v1/sessions`` body for ``sys_session_create``.
@@ -3751,9 +3780,11 @@ def _build_session_create_body(
         ``"approve-for-me"``; the server maps it to the harness's launch args.
     :param cloud_environment_id: Optional Claude cloud environment id, e.g.
         ``"env_01AbCdEfGhIjKlMn"``, for an ``acp:claude-cloud`` agent.
+    :param mcp_registry_services: Optional list of registered MCP gateway
+        service IDs to attach to the new session.
     :returns: The JSON request body.
     """
-    return {
+    body: _JsonObject = {
         "agent_id": agent_id,
         "parent_session_id": conversation_id,
         **_session_create_fields(
@@ -3766,6 +3797,9 @@ def _build_session_create_body(
             }
         ),
     }
+    if mcp_registry_services is not None:
+        body["mcp_registry_services"] = mcp_registry_services
+    return body
 
 
 def _project_argument_error(args: _JsonObject, placement: str) -> str | None:
@@ -4121,6 +4155,10 @@ async def _execute_session_create(
             validate_cloud_environment_id(str(cloud_environment_id))
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
+    try:
+        mcp_registry_services = _validate_mcp_registry_services(args.get("mcp_registry_services"))
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
     if has_config_path:
         return await _session_create_from_config_path(
             str(config_path),
@@ -4130,6 +4168,7 @@ async def _execute_session_create(
             publish_event=publish_event,
             agent_spec=agent_spec,
             runner_workspace=runner_workspace,
+            mcp_registry_services=mcp_registry_services,
         )
     body = _build_session_create_body(
         str(agent_id),
@@ -4139,6 +4178,7 @@ async def _execute_session_create(
         reasoning_effort=args.get("reasoning_effort"),
         permission_mode=permission_mode,
         cloud_environment_id=cloud_environment_id,
+        mcp_registry_services=mcp_registry_services,
     )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
@@ -4354,7 +4394,7 @@ async def _execute_session_create(
         return json.dumps({"error": "agent_not_found", "agent_id": agent_id})
     if resp.status_code in (401, 403):
         denied = {"error": "access_denied", "agent_id": agent_id}
-        if placement != "child":
+        if resp.text:
             denied["detail"] = resp.text[:1000]
         return json.dumps(denied)
     if resp.status_code >= 400:
@@ -4533,6 +4573,7 @@ async def _upload_config_bundle(
     conversation_id: str,
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
+    mcp_registry_services: list[str] | None = None,
 ) -> _JsonObject | str:
     """
     Resolve, bundle, and upload a local agent config as a child session.
@@ -4552,6 +4593,8 @@ async def _upload_config_bundle(
     :param conversation_id: The caller's session id — the forced parent.
     :param agent_spec: The calling agent's spec, for os_env resolution.
     :param runner_workspace: The runner workspace, authoritative cwd.
+    :param mcp_registry_services: Optional list of registered MCP gateway
+        service IDs to attach to the new session.
     :returns: The parsed ``CreatedSessionResponse`` dict on success; a
         JSON error string otherwise.
     """
@@ -4577,6 +4620,8 @@ async def _upload_config_bundle(
         "parent_session_id": conversation_id,
         **_session_create_fields(args),
     }
+    if mcp_registry_services is not None:
+        metadata["mcp_registry_services"] = mcp_registry_services
     effort = metadata.get("reasoning_effort")
     if isinstance(effort, str):
         try:
@@ -4599,7 +4644,10 @@ async def _upload_config_bundle(
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_create failed: {exc}"})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "config_path": config_path})
+        denied: _JsonObject = {"error": "access_denied", "config_path": config_path}
+        if resp.text:
+            denied["detail"] = resp.text[:1000]
+        return json.dumps(denied)
     if resp.status_code >= 400:
         return json.dumps(
             {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text[:200]}
@@ -4617,6 +4665,7 @@ async def _session_create_from_config_path(
     publish_event: Callable[[str, _JsonObject], None] | None,
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
+    mcp_registry_services: list[str] | None = None,
 ) -> str:
     """
     Bundle-mode ``sys_session_create``: upload a new agent and launch it.
@@ -4637,6 +4686,8 @@ async def _session_create_from_config_path(
     :param publish_event: SSE publish callback for ``session.created``.
     :param agent_spec: The calling agent's spec, for os_env resolution.
     :param runner_workspace: The runner workspace, authoritative cwd.
+    :param mcp_registry_services: Optional list of registered MCP gateway
+        service IDs to attach to the new session.
     :returns: JSON handle on success; a JSON error object otherwise.
     """
     data = await _upload_config_bundle(
@@ -4646,6 +4697,7 @@ async def _session_create_from_config_path(
         conversation_id=conversation_id,
         agent_spec=agent_spec,
         runner_workspace=runner_workspace,
+        mcp_registry_services=mcp_registry_services,
     )
     if isinstance(data, str):
         return data

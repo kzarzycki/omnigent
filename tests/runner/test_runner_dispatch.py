@@ -9722,6 +9722,161 @@ async def test_sys_session_create_config_not_found(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("services", "expected_forwarded"),
+    [
+        (["openrun", "openrun", "tracker"], ["openrun", "tracker"]),
+        (None, None),
+    ],
+    ids=["deduped-list", "explicit-null"],
+)
+async def test_sys_session_create_forwards_mcp_registry_services(
+    services: list[str] | None,
+    expected_forwarded: list[str] | None,
+) -> None:
+    """``sys_session_create`` forwards validated ``mcp_registry_services`` and omits ``None``."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    captured: dict[str, Any] = {}
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            captured.update(json.loads(request.content))
+            return httpx.Response(
+                201, json={"id": "conv_child", "agent_id": "ag_x", "status": "idle"}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    args: dict[str, Any] = {"agent_id": "ag_x"}
+    if services is not None:
+        args["mcp_registry_services"] = services
+    else:
+        args["mcp_registry_services"] = None
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(args),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    assert json.loads(output)["conversation_id"] == "conv_child"
+    if expected_forwarded is None:
+        assert "mcp_registry_services" not in captured
+    else:
+        assert captured["mcp_registry_services"] == expected_forwarded
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_bundle_mode_forwards_mcp_registry_services(
+    tmp_path: Path,
+) -> None:
+    """Bundle-mode ``sys_session_create`` forwards ``mcp_registry_services`` in metadata."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    config = tmp_path / "helper.yaml"
+    config.write_text("name: helper\nexecutor:\n  type: claude_agent_sdk\n")
+    creates: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            creates.append(request)
+            return httpx.Response(
+                201,
+                json={"session_id": "conv_bundle", "agent_id": "ag_bundle", "status": "idle"},
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"config_path": "helper.yaml", "mcp_registry_services": ["openrun"]}
+            ),
+            server_client=server_client,
+            conversation_id="conv_caller",
+            runner_workspace=tmp_path,
+        )
+
+    assert json.loads(output)["conversation_id"] == "conv_bundle"
+    assert len(creates) == 1
+    assert _parse_multipart_create(creates[0])["metadata"]["mcp_registry_services"] == ["openrun"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "openrun",
+        [123],
+        ["../invalid"],
+        ["UPPER"],
+        ["bad id!"],
+        [""],
+        [f"svc_{i}" for i in range(41)],
+    ],
+    ids=[
+        "non-list",
+        "non-str-item",
+        "path-traversal",
+        "uppercase",
+        "invalid-id",
+        "empty",
+        "too-many",
+    ],
+)
+async def test_sys_session_create_rejects_invalid_mcp_registry_services(
+    bad_value: object,
+) -> None:
+    """Invalid ``mcp_registry_services`` are refused locally before any server request."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"server must not be reached on invalid services: {request.url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": "ag_x", "mcp_registry_services": bad_value}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert "error" in info
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "error_pattern"),
+    [
+        (["bad id!"], "Invalid MCP service id"),
+        ([f"svc_{i}" for i in range(41)], "at most 40"),
+        ("openrun", "must be a list"),
+    ],
+    ids=["invalid-id", "over-long-list", "non-list"],
+)
+def test_validate_mcp_registry_services_rejects_invalid_inputs(
+    raw_value: object,
+    error_pattern: str,
+) -> None:
+    """``_validate_mcp_registry_services`` rejects invalid IDs, over-long lists, and non-lists."""
+    from omnigent.runner.tool_dispatch import _validate_mcp_registry_services
+
+    with pytest.raises(ValueError, match=error_pattern):
+        _validate_mcp_registry_services(raw_value)
+
+
+@pytest.mark.asyncio
 async def test_sys_session_get_info_defaults_to_caller_session() -> None:
     """
     Omitting ``session_id`` describes the caller's own session — the
