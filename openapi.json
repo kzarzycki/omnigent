@@ -5870,6 +5870,18 @@
             "title": "Role",
             "type": "string"
           },
+          "sender_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verified source session ID populated server-side exclusively on `session_message` orchestration events; omitted when `None`.",
+            "title": "Sender Session Id"
+          },
           "startup_options": {
             "anyOf": [
               {
@@ -8354,6 +8366,18 @@
             "title": "Archive Worktree Cleanup",
             "type": "boolean"
           },
+          "autocompact_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autocompact Tokens"
+          },
           "automation_trigger_poll_minutes": {
             "default": 10,
             "format": "int64",
@@ -8408,6 +8432,23 @@
           "databricks_features": {
             "title": "Databricks Features",
             "type": "boolean"
+          },
+          "default_permission_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Permission Modes"
           },
           "dictation_available": {
             "title": "Dictation Available",
@@ -12180,6 +12221,18 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "sender_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verified source session ID populated server-side on `session_message` orchestration events; omitted when unset.",
+            "title": "Sender Session Id"
           },
           "startup_options": {
             "anyOf": [
@@ -18181,6 +18234,25 @@
         ],
         "title": "WorkflowSummary",
         "type": "object"
+      },
+      "_CreateHostTokenRequest": {
+        "description": "Optional body for `POST /v1/hosts/{host_id}/token`.",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "_CreateHostTokenRequest",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -20513,6 +20585,107 @@
           }
         },
         "summary": "Launch Runner",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/token": {
+      "delete": {
+        "description": "Revoke an external host's per-host token and disconnect its tunnel.",
+        "operationId": "delete_host_token_v1_hosts__host_id__token_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Host Token V1 Hosts  Host Id  Token Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Host Token",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "post": {
+        "description": "Mint or rotate a non-expiring per-host token for an external host.\n\nScoped strictly to `/v1/hosts/{host_id}/tunnel` and bound-session\nagent bundle fetches; never grants user/admin APIs or managed-sandbox\ncredential brokering.",
+        "operationId": "create_host_token_v1_hosts__host_id__token_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_CreateHostTokenRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Host Token",
         "tags": [
           "hosts"
         ]
@@ -23271,6 +23444,39 @@
               "pattern": "^(all|mine|shared|archived)$",
               "title": "Visibility",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Updated After"
             }
           }
         ],
