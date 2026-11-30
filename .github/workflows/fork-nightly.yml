@@ -51,8 +51,8 @@ jobs:
 
   full-suite:
     needs: check
-    # always(): a push run skips `check`, and a skipped need would skip this job too.
-    if: ${{ always() && needs.check.outputs.skip != 'true' }}
+    # !cancelled(): a push run skips `check`, and a skipped need would skip this job too.
+    if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
