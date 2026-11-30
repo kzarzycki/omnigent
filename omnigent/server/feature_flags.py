@@ -56,6 +56,7 @@ class Feature(StrEnum):
     PROACTIVE_AGENT = "proactive_agent"
     USER_INBOX = "user_inbox"
     MEMORY = "memory"
+    APPROVAL_BROKER = "approval_broker"
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # Clients probe inbox_items_available in GET /v1/info.
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.APPROVAL_BROKER,
+        description="Passkey-enforced approval broker, signed grants, and passkey enrolment",
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=True,
+        default_enabled=False,
     ),
 )
 

@@ -97,6 +97,7 @@ import {
   Trash2Icon,
   UserRoundIcon,
   UsersIcon,
+  ShieldCheckIcon,
   WalletIcon,
   WorkflowIcon,
   XIcon,
@@ -613,6 +614,7 @@ function useActiveNavItem(): {
   isTasksPage: boolean;
   isWorkflowsPage: boolean;
   isUsagePage: boolean;
+  isGrantsPage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
 } {
@@ -637,6 +639,7 @@ function useActiveNavItem(): {
   const isWorkflowsPage =
     !isExtensionRoute && (leaf === "workflows" || segments.at(-2) === "workflows");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  const isGrantsPage = !isExtensionRoute && leaf === "grants";
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const isNewSessionRoute =
@@ -647,6 +650,7 @@ function useActiveNavItem(): {
     !isTasksPage &&
     !isWorkflowsPage &&
     !isUsagePage &&
+    !isGrantsPage &&
     !isExtensionRoute;
   const requestedProject = isNewSessionRoute
     ? new URLSearchParams(location.search).get("project")
@@ -663,6 +667,7 @@ function useActiveNavItem(): {
     isTasksPage,
     isWorkflowsPage,
     isUsagePage,
+    isGrantsPage,
     activeExtensionPageId,
     newSessionProjectName,
   };
@@ -816,6 +821,7 @@ function SidebarImpl({
   const branding = useBranding();
   const serverInfo = useServerInfo();
   const usagePageEnabled = isFeatureEnabled(serverInfo, "usage_page");
+  const approvalBrokerEnabled = isFeatureEnabled(serverInfo, "approval_broker");
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");
   const canvasEnabled = isFeatureEnabled(serverInfo, "canvas");
   const [searchParams] = useSearchParams();
@@ -947,6 +953,7 @@ function SidebarImpl({
     isTasksPage,
     isWorkflowsPage,
     isUsagePage,
+    isGrantsPage,
     activeExtensionPageId,
     newSessionProjectName,
   } = useActiveNavItem();
@@ -1572,6 +1579,17 @@ function SidebarImpl({
                     Usage
                   </Link>
                 </Button>
+              )}
+              {approvalBrokerEnabled && (
+                <PrimaryNavLink
+                  to="/grants"
+                  label="Grants"
+                  icon={ShieldCheckIcon}
+                  active={isGrantsPage}
+                  onClick={onNavClick}
+                  componentId="sidebar.grants"
+                  testId="grants-nav"
+                />
               )}
             </div>
 

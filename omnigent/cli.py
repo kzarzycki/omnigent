@@ -5002,6 +5002,7 @@ def server(
     # with "unable to open database file".
     _ensure_sqlite_parent_dir(db_uri)
 
+    from omnigent.stores.approval_store import SqlAlchemyApprovalStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
@@ -5013,6 +5014,7 @@ def server(
     conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
     comment_store = SqlAlchemyCommentStore(db_uri)
     inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
+    approval_store = SqlAlchemyApprovalStore(db_uri)
     proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
     policy_store = SqlAlchemyPolicyStore(db_uri)
     permission_store = SqlAlchemyPermissionStore(db_uri)
@@ -5229,6 +5231,8 @@ def server(
         conversation_store=conversation_store,
         comment_store=comment_store,
         inbox_item_store=inbox_item_store,
+        approval_store=approval_store,
+        approval_signing_key_dir=art_loc,
         proactive_agent_settings_store=proactive_agent_settings_store,
         policy_store=policy_store,
         artifact_store=artifact_store,
@@ -6669,8 +6673,10 @@ def upgrade(
 cli.add_command(upgrade, name="update")
 
 from omnigent.cli_credentials import credentials_grp as _credentials_grp  # noqa: E402
+from omnigent.cli_passkeys import passkeys_group as _passkeys_group  # noqa: E402
 
 cli.add_command(_credentials_grp)
+cli.add_command(_passkeys_group)
 
 
 def _bundle(source: Path) -> bytes:

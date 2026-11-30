@@ -15081,6 +15081,7 @@ async def _handle_mcp_tools_call(
     request: Request | None = None,
     execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     credential_user: str | None = None,
+    use_approval_broker: bool = False,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -15175,7 +15176,28 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
+    approval_broker: Any = None
+    if request is not None:
+        broker_available = getattr(request.app.state, "approval_broker_available", None)
+        if callable(broker_available) and broker_available():
+            approval_broker = getattr(request.app.state, "approval_broker", None)
+    is_registry_mcp_call = use_approval_broker or (
+        request is not None
+        and getattr(request.app.state, "mcp_registry", None) is not None
+        and any(
+            c.transport == "registry" and namespaced_name.startswith(c.name + "__")
+            for c in spec.mcp_servers
+        )
+    )
+    broker_governs_ask = approval_broker is not None and is_registry_mcp_call
+
     if is_retry:
+        if broker_governs_ask:
+            return _mcp_error_response(
+                rpc_id,
+                -32000,
+                "Elicitation retry is not accepted when the passkey approval broker is enabled",
+            )
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
         try:
@@ -15280,49 +15302,89 @@ async def _handle_mcp_tools_call(
             )
 
         if call_result.action == PolicyAction.ASK:
-            # Emit elicitation SSE event (for REPL approval UI) and return
-            # InputRequiredResult per the MCP MRTR spec so the runner can
-            # park on the approval Future and retry when the user decides.
-            elicitation_id = await _register_policy_elicitation(
-                session_id,
-                call_result,
-                json.dumps(arguments)[:1024],
-                conversation_store,
-            )
-            # Keep the reviewed call and deferred writes together until approval.
-            _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
-                state_updates=call_result.state_updates,
-                set_labels=call_result.set_labels,
-                from_mcp=True,
-                reviewed_arguments=arguments,
-                transformed_arguments=cast("dict[str, object] | None", call_result.data),
-                mcp_call_identity=(
+            if broker_governs_ask:
+                approver_user = credential_user or (actor or {}).get("run_as")
+                if not approver_user:
+                    from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+
+                    if local_single_user_enabled():
+                        approver_user = RESERVED_USER_LOCAL
+                    else:
+                        return _mcp_error_response(
+                            rpc_id,
+                            -32000,
+                            "Approval required, but caller identity could not be determined",
+                        )
+                decision = await approval_broker.request_approval(
+                    user_id=approver_user,
+                    action_kind="mcp_tool",
+                    target=namespaced_name,
+                    session_id=session_id,
+                    host_id=conv.host_id,
+                    harness=spec.executor.harness_kind,
+                    reason=call_result.reason or "Approval required to run this tool",
+                    arguments_preview=json.dumps(arguments, sort_keys=True)[:1024],
+                )
+                if not decision.approved:
+                    return _mcp_error_response(
+                        rpc_id,
+                        -32000,
+                        decision.reason or "Tool call denied",
+                    )
+                if call_result.set_labels:
+                    await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
+                if call_result.state_updates:
+                    with contextlib.suppress(ConversationNotFoundError):
+                        await asyncio.to_thread(
+                            engine.apply_state_updates, call_result.state_updates, approved=True
+                        )
+                if call_result.data is not None:
+                    arguments = cast("dict[str, object]", call_result.data)
+            else:
+                # Emit elicitation SSE event (for REPL approval UI) and return
+                # InputRequiredResult per the MCP MRTR spec so the runner can
+                # park on the approval Future and retry when the user decides.
+                elicitation_id = await _register_policy_elicitation(
                     session_id,
-                    namespaced_name,
-                    (actor or {}).get("run_as"),
-                    credential_user,
-                ),
-            )
-            # The client carries identifiers; reviewed arguments stay on the server.
-            request_state_payload: dict[str, Any] = {
-                "elicitation_id": elicitation_id,
-                "session_id": session_id,
-            }
-            request_state = json.dumps(request_state_payload)
-            return _mcp_input_required_response(
-                rpc_id,
-                elicitation_id=elicitation_id,
-                message=call_result.reason or "Approval required to run this tool",
-                request_state=request_state,
-                session_id=session_id,
-            )
-        # ALLOW — apply labels now that we know the action is not ASK.
-        if call_result.set_labels:
-            await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
-        # If the policy returned transformed arguments (e.g.
-        # PII-redacted args), use them instead of the originals.
-        if call_result.data is not None:
-            arguments = cast("dict[str, object]", call_result.data)
+                    call_result,
+                    json.dumps(arguments)[:1024],
+                    conversation_store,
+                )
+                # Keep the reviewed call and deferred writes together until approval.
+                _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
+                    state_updates=call_result.state_updates,
+                    set_labels=call_result.set_labels,
+                    from_mcp=True,
+                    reviewed_arguments=arguments,
+                    transformed_arguments=cast("dict[str, object] | None", call_result.data),
+                    mcp_call_identity=(
+                        session_id,
+                        namespaced_name,
+                        (actor or {}).get("run_as"),
+                        credential_user,
+                    ),
+                )
+                # The client carries identifiers; reviewed arguments stay on the server.
+                request_state_payload: dict[str, Any] = {
+                    "elicitation_id": elicitation_id,
+                    "session_id": session_id,
+                }
+                request_state = json.dumps(request_state_payload)
+                return _mcp_input_required_response(
+                    rpc_id,
+                    elicitation_id=elicitation_id,
+                    message=call_result.reason or "Approval required to run this tool",
+                    request_state=request_state,
+                    session_id=session_id,
+                )
+        else:
+            # ALLOW — apply labels now that we know the action is not ASK.
+            if call_result.set_labels:
+                await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
+            # If the policy returned transformed arguments (e.g.
+            # PII-redacted args), use them instead of the originals.
+            if call_result.data is not None:
+                arguments = cast("dict[str, object]", call_result.data)
 
     # ── Server-side sys_advise_models intercept ──────────────────────────
     # After policy evaluation (DENY/ASK handled above); arguments may have
