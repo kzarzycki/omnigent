@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -22,18 +22,8 @@ AUTOCOMPACT_TOKENS_CONFIG_KEY = "autocompact_tokens"
 AUTOCOMPACT_TOKENS_ENV_VAR = "OMNIGENT_AUTOCOMPACT_TOKENS"
 RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR = "OMNIGENT_RUNNER_AUTOCOMPACT_TOKENS"
 
-CLAUDE_AUTOCOMPACT_PCT_ENV_VAR = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
-CLAUDE_AUTOCOMPACT_MIN_PCT = 1
-CLAUDE_AUTOCOMPACT_MAX_PCT = 100
-DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000
-_CLAUDE_1M_SUFFIX = "[1m]"
-_CLAUDE_1M_CONTEXT_WINDOW = 1_000_000
-_CLAUDE_FAMILY_ENV_VARS: Mapping[str, str] = {
-    "fable": "ANTHROPIC_DEFAULT_FABLE_MODEL",
-    "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-}
+CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+_CLAUDE_AUTOCOMPACT_FLAG = "--autocompact"
 
 CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY = "model_auto_compact_token_limit"
 AGY_AUTOCOMPACT_ENV_VAR = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
@@ -162,105 +152,40 @@ def resolve_effective_autocompact_tokens(
     return None
 
 
-def resolve_claude_context_window(
-    model: str | None,
-    *,
-    spec_context_window: int | None = None,
-    model_override: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> int:
-    """Resolve the effective context window in tokens for a Claude model.
-
-    Handles spec-declared windows, Anthropic ``[1m]`` suffixes (including family
-    aliases such as ``opus[1m]``), pinned ``ANTHROPIC_DEFAULT_<FAMILY>_MODEL``
-    mappings, and the shared model catalog, falling back to
-    :data:`DEFAULT_CLAUDE_CONTEXT_WINDOW` (200K) when unknown.
-    """
-    if (
-        spec_context_window is not None
-        and not isinstance(spec_context_window, bool)
-        and spec_context_window > 0
-        and model_override is None
-    ):
-        return spec_context_window
-
-    lookup_env = env or {}
-    effective_model = model_override if model_override is not None else model
-    if not effective_model:
-        effective_model = lookup_env.get("ANTHROPIC_MODEL") or os.environ.get("ANTHROPIC_MODEL")
-
-    if isinstance(effective_model, str) and effective_model.strip():
-        cleaned = effective_model.strip()
-        bare = cleaned.rsplit("/", 1)[-1].split(":", 1)[0].strip().lower()
-        if bare.endswith(_CLAUDE_1M_SUFFIX):
-            return _CLAUDE_1M_CONTEXT_WINDOW
-
-        family_env = _CLAUDE_FAMILY_ENV_VARS.get(bare)
-        if family_env is not None:
-            pinned = lookup_env.get(family_env) or os.environ.get(family_env)
-            if isinstance(pinned, str) and pinned.strip():
-                cleaned = pinned.strip()
-                if cleaned.lower().endswith(_CLAUDE_1M_SUFFIX):
-                    return _CLAUDE_1M_CONTEXT_WINDOW
-
-        from omnigent.llms.context_window import find_model_context_window
-
-        found = find_model_context_window(cleaned)
-        if found is not None and found > 0:
-            return found
-
-    return DEFAULT_CLAUDE_CONTEXT_WINDOW
-
-
-def claude_autocompact_pct(autocompact_tokens: int, context_window: int) -> int:
-    """Translate a token cap into Claude Code's integer percentage override.
-
-    Clamps the result to [:data:`CLAUDE_AUTOCOMPACT_MIN_PCT`,
-    :data:`CLAUDE_AUTOCOMPACT_MAX_PCT`] (``1``..``100``).
-
-    :param autocompact_tokens: Positive token cap.
-    :param context_window: Positive model context window in tokens.
-    :returns: Clamped integer percentage in ``[1, 100]``.
-    :raises ValueError: When either argument is non-positive.
-    """
-    if isinstance(autocompact_tokens, bool) or autocompact_tokens <= 0:
-        raise ValueError(f"autocompact_tokens must be positive, got {autocompact_tokens!r}")
-    if isinstance(context_window, bool) or context_window <= 0:
-        raise ValueError(f"context_window must be positive, got {context_window!r}")
-    raw_pct = round((autocompact_tokens * 100) / context_window)
-    return max(CLAUDE_AUTOCOMPACT_MIN_PCT, min(CLAUDE_AUTOCOMPACT_MAX_PCT, raw_pct))
-
-
 def claude_autocompact_env_override(
     *,
     autocompact_tokens: int | None,
-    model: str | None = None,
-    spec_context_window: int | None = None,
-    model_override: str | None = None,
+    launch_args: Sequence[str] = (),
+    user_settings: Mapping[str, object] | None = None,
     target_env: Mapping[str, str] | None = None,
     ambient_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Compute ``{CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "<pct>"}`` when applicable.
+    """Compute ``{CLAUDE_CODE_AUTO_COMPACT_WINDOW: "<tokens>"}`` when applicable.
 
-    Returns ``{}`` when *autocompact_tokens* is unset/invalid or when the user
-    already explicitly set ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`` in *target_env*
-    or *ambient_env*.
+    Returns ``{}`` when *autocompact_tokens* is unset/invalid or the launch
+    already picks a window (an ``--autocompact`` argument, a settings
+    ``autoCompactWindow``, or the variable in *target_env* or *ambient_env*),
+    since the variable would outrank all of them in Claude Code.
     """
     parsed = parse_autocompact_tokens(autocompact_tokens, source="claude autocompact_tokens")
     if parsed is None:
         return {}
-    if target_env is not None and (target_env.get(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR) or "").strip():
+    for arg in launch_args:
+        if arg == "--":
+            break
+        if arg == _CLAUDE_AUTOCOMPACT_FLAG or arg.startswith(f"{_CLAUDE_AUTOCOMPACT_FLAG}="):
+            return {}
+    if user_settings is not None and user_settings.get("autoCompactWindow") is not None:
+        return {}
+    if (
+        target_env is not None
+        and (target_env.get(CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR) or "").strip()
+    ):
         return {}
     source_ambient = os.environ if ambient_env is None else ambient_env
-    if (source_ambient.get(CLAUDE_AUTOCOMPACT_PCT_ENV_VAR) or "").strip():
+    if (source_ambient.get(CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR) or "").strip():
         return {}
-    context_window = resolve_claude_context_window(
-        model,
-        spec_context_window=spec_context_window,
-        model_override=model_override,
-        env=target_env,
-    )
-    return {CLAUDE_AUTOCOMPACT_PCT_ENV_VAR: str(claude_autocompact_pct(parsed, context_window))}
+    return {CLAUDE_AUTOCOMPACT_WINDOW_ENV_VAR: str(parsed)}
 
 
 def agy_autocompact_env_override(

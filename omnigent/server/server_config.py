@@ -60,6 +60,7 @@ DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
 SESSION_RECAPS_KEY = "session_recaps"
 AUTOCOMPACT_TOKENS_KEY = "autocompact_tokens"
+ROLES_KEY = "roles"
 
 
 def resolve_config_path() -> Path | None:
@@ -266,6 +267,33 @@ def load_autocompact_tokens(
     return parse_autocompact_tokens(
         loaded.get(AUTOCOMPACT_TOKENS_KEY),
         source=f"server config {AUTOCOMPACT_TOKENS_KEY}",
+    )
+
+
+def load_role_autocompact_tokens(
+    role: str | None,
+    config: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Resolve ``roles.<role>.autocompact_tokens`` from the server config.
+
+    Invalid or non-positive values log a warning and resolve to ``None`` so the
+    central cap applies.
+
+    :param role: Session role, e.g. ``"lead"``; ``None`` or empty resolves to ``None``.
+    :param config: Parsed server config; loaded from disk when omitted.
+    """
+    from omnigent.autocompact import AUTOCOMPACT_TOKENS_CONFIG_KEY, parse_autocompact_tokens
+
+    if not role:
+        return None
+    loaded = load_server_config() if config is None else config
+    roles = loaded.get(ROLES_KEY)
+    entry = roles.get(role) if isinstance(roles, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return None
+    return parse_autocompact_tokens(
+        entry.get(AUTOCOMPACT_TOKENS_CONFIG_KEY),
+        source=f"server config {ROLES_KEY}.{role}.{AUTOCOMPACT_TOKENS_CONFIG_KEY}",
     )
 
 

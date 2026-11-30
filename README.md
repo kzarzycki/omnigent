@@ -663,6 +663,37 @@ set in `cloud_kind_capabilities` of `GET /v1/info`, e.g.
 > On your own network you don't need a deploy. Open your machine's LAN
 > address on your phone (e.g. `http://192.168.x.x:6767`).
 
+<details>
+<summary>Cap context size before auto-compaction</summary>
+
+Set `autocompact_tokens` in the server config
+(`~/.omnigent/config.yaml`, or `OMNIGENT_AUTOCOMPACT_TOKENS`) to a positive
+number of tokens, and sessions compact once their context reaches it. Under
+`roles:`, a session labelled `omni.role=<role>` gets that role's value instead.
+Any role name works.
+
+```yaml
+autocompact_tokens: 300000      # default for every session
+roles:
+  lead:
+    autocompact_tokens: 150000  # sessions labelled omni.role=lead
+```
+
+A bad or non-positive value is ignored with a warning. The most specific value
+wins:
+
+1. the launch's own window (`--autocompact`, or `autoCompactWindow` in Claude
+   Code's settings), which Omnigent leaves alone
+2. the agent spec's `compaction.autocompact_tokens`
+3. the role's `autocompact_tokens`
+4. the server's `autocompact_tokens`
+5. the runner's environment defaults
+
+Claude sessions get the value as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which Claude
+Code clamps to its 100k minimum. Unset, each harness keeps its own threshold.
+
+</details>
+
 ### 5. Collaborate with your team
 
 Omnigent supports **multi-user accounts**, controlled by one environment

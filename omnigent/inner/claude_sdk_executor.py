@@ -2276,7 +2276,7 @@ class ClaudeSDKExecutor(Executor):
                 e.g. ``1000000``. Sizes the history a fresh client replays;
                 ``None`` resolves the window from the model.
             autocompact_tokens: Optional auto-compaction token cap translated
-                into ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`` when unset by the user.
+                into ``CLAUDE_CODE_AUTO_COMPACT_WINDOW`` unless the user's settings pick a window.
             permission_mode: SDK permission mode (default: auto
                 so the agent runs autonomously with background safety checks).
             gateway: If True, route through a vendor-neutral gateway
@@ -3799,13 +3799,17 @@ class ClaudeSDKExecutor(Executor):
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
         if self._autocompact_tokens is not None:
             from omnigent.autocompact import claude_autocompact_env_override
+            from omnigent.onboarding.ambient import read_claude_user_settings
 
+            # The CLI ignores user settings when no setting sources load.
             env.update(
                 claude_autocompact_env_override(
                     autocompact_tokens=self._autocompact_tokens,
-                    model=model,
-                    spec_context_window=self._context_window,
-                    model_override=cfg.model,
+                    user_settings=(
+                        None
+                        if resolved.setting_sources == []
+                        else read_claude_user_settings(self._cwd)
+                    ),
                     target_env=env,
                 )
             )
