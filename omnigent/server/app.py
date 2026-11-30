@@ -2942,6 +2942,18 @@ def create_app(
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
+
+    def _resolve_approval_store_db_uri(*stores: object) -> str | None:
+        """Return the first SQLAlchemy DB URI exposed by a server store."""
+        for store in stores:
+            if store is None:
+                continue
+            for attr in ("storage_location", "_db_uri"):
+                value = getattr(store, attr, None)
+                if isinstance(value, str) and "://" in value:
+                    return value
+        return None
+
     approval_broker_gate: DeploymentGate = (
         resolved_feature_flags.enabled(Feature.APPROVAL_BROKER)
         if approval_broker_enabled is None
@@ -2953,9 +2965,11 @@ def create_app(
         if resolved_approval_store is None and deployment_gate_enabled(
             approval_broker_gate, "approval_broker"
         ):
-            conv_db_uri = getattr(conversation_store, "_db_uri", None)
-            if isinstance(conv_db_uri, str) and conv_db_uri:
-                resolved_approval_store = SqlAlchemyApprovalStore(conv_db_uri)
+            db_uri = _resolve_approval_store_db_uri(
+                conversation_store, permission_store, account_store
+            )
+            if db_uri is not None:
+                resolved_approval_store = SqlAlchemyApprovalStore(db_uri)
         if resolved_approval_store is not None:
             resolved_approval_broker = ApprovalBroker(
                 resolved_approval_store,
