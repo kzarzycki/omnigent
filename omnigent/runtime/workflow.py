@@ -1331,6 +1331,7 @@ def _build_claude_sdk_spawn_env(
     *,
     cwd: Path | None = None,
     workdir: Path | None = None,
+    autocompact_tokens: int | None = None,
 ) -> dict[str, str]:
     """
     Build the env-var dict the claude-sdk harness wrap reads.
@@ -1347,6 +1348,8 @@ def _build_claude_sdk_spawn_env(
         agent cache). Threaded through as
         ``HARNESS_CLAUDE_SDK_BUNDLE_DIR`` so the harness wrap can
         wire the SDK ``--plugin-dir`` for agent-bundled skills.
+    :param autocompact_tokens: Effective auto-compaction token cap for this
+        session (or ``None`` to fall back to spec/default behavior).
     :returns: A dict of env-var overrides for
         :meth:`HarnessProcessManager.get_client(env=...)`.
     """
@@ -1367,6 +1370,15 @@ def _build_claude_sdk_spawn_env(
     context_window = spec.executor.context_window
     env["HARNESS_CLAUDE_SDK_CONTEXT_WINDOW"] = (
         "" if context_window is None else str(context_window)
+    )
+    resolved_autocompact = (
+        autocompact_tokens
+        if autocompact_tokens is not None
+        else (spec.compaction.autocompact_tokens if spec.compaction is not None else None)
+    )
+    # Always set, so an inherited cap never leaks across specs with different overrides.
+    env["HARNESS_CLAUDE_SDK_AUTOCOMPACT_TOKENS"] = (
+        "" if resolved_autocompact is None else str(resolved_autocompact)
     )
     # Session workspace (the selected working folder), not the bundle workdir.
     # Without this the SDK subprocess inherits the runner's launch cwd — see

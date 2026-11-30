@@ -2298,7 +2298,7 @@ async def test_runner_background_turn_emits_failed_when_spawn_env_build_raises(
         )
 
     def _raising_build(
-        spec: object, *, cwd: object = None, workdir: object = None
+        spec: object, *, cwd: object = None, workdir: object = None, **_kwargs: object
     ) -> dict[str, str]:
         """
         Stand in for ``_build_claude_sdk_spawn_env`` and fail the way the
@@ -2309,7 +2309,7 @@ async def test_runner_background_turn_emits_failed_when_spawn_env_build_raises(
         :returns: Never returns.
         :raises OmnigentError: Always — mirrors the no-model provider error.
         """
-        del spec, workdir
+        del spec, cwd, workdir, _kwargs
         raise OmnigentError(
             "No model resolved for the 'claude-sdk' harness on a generic provider.",
             code=ErrorCode.INVALID_INPUT,
@@ -2511,7 +2511,7 @@ async def test_runner_failed_status_carries_setup_error_message(
         )
 
     def _raising_build(
-        spec: object, *, cwd: object = None, workdir: object = None
+        spec: object, *, cwd: object = None, workdir: object = None, **_kwargs: object
     ) -> dict[str, str]:
         """
         Fail the spawn-env build the way the no-model provider path does.
@@ -2521,7 +2521,7 @@ async def test_runner_failed_status_carries_setup_error_message(
         :returns: Never returns.
         :raises OmnigentError: Always.
         """
-        del spec, workdir
+        del spec, cwd, workdir, _kwargs
         raise OmnigentError(raised_message, code=ErrorCode.INVALID_INPUT)
 
     monkeypatch.setattr(
@@ -11844,9 +11844,9 @@ async def test_setup_base_exception_does_not_leave_active_turn(
         )
 
     def _raising_build(
-        spec: object, *, cwd: object = None, workdir: object = None
+        spec: object, *, cwd: object = None, workdir: object = None, **_kwargs: object
     ) -> dict[str, str]:
-        del spec, workdir
+        del spec, cwd, workdir, _kwargs
         # A BaseException that is NOT an Exception subclass, raised inside the
         # background setup phase (after the 202).
         raise _SetupBoom("spawn-env aborted")
