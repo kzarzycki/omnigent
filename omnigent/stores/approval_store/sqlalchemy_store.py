@@ -111,6 +111,7 @@ class SqlAlchemyApprovalStore:
 
     def __init__(self, db_uri: str) -> None:
         self._db_uri = db_uri
+        self.storage_location = db_uri
         self._engine = get_or_create_engine(db_uri)
         self._managed_session = make_named_managed_session_maker(
             self._engine, query_name_prefix="approval_store"

@@ -223,3 +223,72 @@ async def test_non_password_enrolment_requires_single_use_code(tmp_path) -> None
             json={"name": "Key2", "enrolment_code": code},
         )
         assert reused.status_code == 403
+
+
+async def test_create_app_wires_approval_broker_from_storage_location(tmp_path) -> None:
+    """create_app mounts /v1/passkeys and /v1/approvals using store.storage_location."""
+    db_uri = f"sqlite:///{tmp_path / 'autowired.db'}"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    assert not hasattr(conversation_store, "_db_uri")
+
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=conversation_store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        auth_provider=None,
+        feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
+    )
+    assert app.state.approval_broker is not None
+    assert app.state.approval_broker_available() is True
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=_ORIGIN, headers={"Origin": _ORIGIN}
+    ) as client:
+        passkeys_resp = await client.get("/v1/passkeys")
+        assert passkeys_resp.status_code == 200
+        grants_resp = await client.get("/v1/approvals/grants")
+        assert grants_resp.status_code == 200
+
+
+async def test_create_app_falls_back_to_permission_store_storage_location(tmp_path) -> None:
+    """Fallback to permission_store.storage_location when conversation_store lacks one."""
+    db_uri = f"sqlite:///{tmp_path / 'fallback.db'}"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    conversation_store.storage_location = ""
+
+    accounts_cfg = AccountsConfig(
+        cookie_secret=secrets.token_bytes(32),
+        session_ttl_hours=8,
+        base_url=_ORIGIN,
+        init_admin_password=None,
+        invite_ttl_seconds=3600,
+        magic_ttl_seconds=600,
+    )
+    auth_provider = UnifiedAuthProvider(source="accounts", accounts_config=accounts_cfg)
+
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=conversation_store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+        auth_provider=auth_provider,
+        account_store=SqlAlchemyAccountStore(db_uri),
+        feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
+    )
+    assert app.state.approval_broker is not None
+    assert app.state.approval_broker_available() is True
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=_ORIGIN, headers={"Origin": _ORIGIN}
+    ) as client:
+        # Unauthenticated requests reach the mounted routers (401, not 404).
+        assert (await client.get("/v1/passkeys")).status_code == 401
+        assert (await client.get("/v1/approvals/grants")).status_code == 401
