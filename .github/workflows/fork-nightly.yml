@@ -31,7 +31,28 @@ permissions:
   actions: read
 
 jobs:
+  # A scheduled or dispatched run stops here when the newest green scheduled run on this branch ran this
+  # commit (the engineering pack's `nightly.py moved schedule`, which logs that run's link).
+  check:
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.moved.outputs.skip }}
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Has this commit already passed the nightly?
+        id: moved
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .claude/skills/engineering-loop/scripts/nightly.py moved schedule
+
   full-suite:
+    needs: check
+    # !cancelled(): a push run skips `check`, and a skipped need would skip this job too.
+    if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
