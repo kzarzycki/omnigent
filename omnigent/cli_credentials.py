@@ -30,6 +30,9 @@ API_KEY_KINDS: tuple[str, ...] = ("anthropic", "openai", "gemini")
 ALL_KINDS: tuple[str, ...] = (*SUBSCRIPTION_KINDS, *API_KEY_KINDS)
 
 _MAX_INPUT_BYTES = 1_000_000
+#: Prefix of the long-lived token printed by `claude setup-token` (mirrors the server).
+CLAUDE_SETUP_TOKEN_PREFIX = "sk-ant-oat01-"
+SETUP_TOKEN_ENV_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
 _MACOS_CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 _KEYCHAIN_TIMEOUT_S = 10.0
 
@@ -94,7 +97,9 @@ def _read_macos_claude_keychain() -> str | None:
     return raw
 
 
-def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[str, Any]:
+def build_payload(
+    kind: str, raw: str, *, base_url: str | None = None, setup_token: bool = False
+) -> dict[str, Any]:
     """Turn the text read from a file or stdin into the API's ``payload`` object.
 
     Subscription kinds take the harness's own login JSON. API-key kinds take the bare key
@@ -103,6 +108,18 @@ def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[s
     text = raw.strip()
     if not text:
         raise _credentials_error("no credential data was provided")
+    if setup_token and not (
+        text.startswith(CLAUDE_SETUP_TOKEN_PREFIX) and len(text) > len(CLAUDE_SETUP_TOKEN_PREFIX)
+    ):
+        raise _credentials_error(
+            f"--setup-token expects the token printed by `claude setup-token` "
+            f"(starts with {CLAUDE_SETUP_TOKEN_PREFIX})"
+        )
+    if kind == "claude" and text.startswith(CLAUDE_SETUP_TOKEN_PREFIX):
+        # A bare long-lived token from `claude setup-token` (never JSON).
+        if any(ch.isspace() for ch in text):
+            raise _credentials_error("the setup token must be a single token without whitespace")
+        return {"setup_token": text}
     if kind in SUBSCRIPTION_KINDS:
         try:
             data = json.loads(text)
@@ -159,8 +176,17 @@ def _reject_if_expired(kind: str, payload: dict[str, Any]) -> None:
         )
 
 
-def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
-    """Read credential text from stdin, an explicit file, macOS Keychain, or default file."""
+def read_input(kind: str, file: Path | None, use_stdin: bool, *, setup_token: bool = False) -> str:
+    """Read credential text from stdin, an explicit file, macOS Keychain, or default file.
+
+    With *setup_token* (claude only) and no file/stdin, the token is read from
+    ``CLAUDE_CODE_OAUTH_TOKEN`` when set, else from a hidden prompt.
+    """
+    if setup_token and file is None and not use_stdin:
+        env_token = (os.environ.get(SETUP_TOKEN_ENV_VAR) or "").strip()
+        if env_token:
+            return env_token
+        return click.prompt("claude setup-token value", hide_input=True, err=True)
     if use_stdin:
         raw = sys.stdin.read(_MAX_INPUT_BYTES + 1)
         if len(raw) > _MAX_INPUT_BYTES:
@@ -297,21 +323,40 @@ def credentials_list(server: str | None, as_json: bool) -> None:
     help="Read the credential from this file (default: the harness CLI's own login file).",
 )
 @click.option("--stdin", "use_stdin", is_flag=True, help="Read the credential from stdin.")
+@click.option(
+    "--setup-token",
+    "setup_token",
+    is_flag=True,
+    help=(
+        "claude only: enroll the long-lived token from `claude setup-token` (read from "
+        "$CLAUDE_CODE_OAUTH_TOKEN, --stdin, or a hidden prompt) instead of the OAuth login file."
+    ),
+)
 @click.option("--base-url", default=None, help="Custom API base URL (API-key kinds only).")
 @_server_option
 def credentials_push(
     kind: str,
     file: Path | None,
     use_stdin: bool,
+    setup_token: bool,
     base_url: str | None,
     server: str | None,
 ) -> None:
     """Upload the login for KIND (claude, codex, antigravity, anthropic, openai, gemini)."""
     if file is not None and use_stdin:
         raise click.UsageError("use either --file or --stdin, not both")
+    if setup_token and kind != "claude":
+        raise click.UsageError("--setup-token only applies to the claude kind")
+    if setup_token and file is not None:
+        raise click.UsageError("use either --setup-token or --file, not both")
     if base_url is not None and kind in SUBSCRIPTION_KINDS:
         raise click.UsageError("--base-url only applies to API-key kinds")
-    payload = build_payload(kind, read_input(kind, file, use_stdin), base_url=base_url)
+    payload = build_payload(
+        kind,
+        read_input(kind, file, use_stdin, setup_token=setup_token),
+        base_url=base_url,
+        setup_token=setup_token,
+    )
     _reject_if_expired(kind, payload)
     with _client(server) as client:
         resp = client.put(f"/v1/credentials/harnesses/{kind}", json={"payload": payload})

@@ -2473,6 +2473,12 @@ def create_app(
         session_revival.configure(app_inst, conversation_store, permission_store)
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
+        harness_refresh_task: asyncio.Task[None] | None = None
+        _harness_refresher = getattr(app_inst.state, "harness_token_refresher", None)
+        if _harness_refresher is not None:
+            from omnigent.connections.harness.refresher import run_refresh_loop
+
+            harness_refresh_task = asyncio.create_task(run_refresh_loop(_harness_refresher))
 
         from omnigent.runner.resource_registry import (
             SessionResourceRegistry,
@@ -2738,6 +2744,10 @@ def create_app(
             subscription_retry_task.cancel()
             with suppress(asyncio.CancelledError):
                 await subscription_retry_task
+            if harness_refresh_task is not None:
+                harness_refresh_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await harness_refresh_task
             set_resource_registry(None)
             set_runner_ws_factory(None)
             set_runner_direct_attach_resolver(None)
@@ -2980,6 +2990,17 @@ def create_app(
             _provider.client_factory(_cfg) if _on else None,
         )
     app.state.harness_credential_store = harness_credential_store
+    # Opt-in (OMNIGENT_HARNESS_SERVER_REFRESH=1): the server keeps rotating-token
+    # claude/codex logins fresh so hosts only ever receive live access tokens.
+    app.state.harness_token_refresher = None
+    if harness_credential_store is not None:
+        from omnigent.connections.harness.refresher import (
+            HarnessTokenRefresher,
+            server_refresh_enabled,
+        )
+
+        if server_refresh_enabled():
+            app.state.harness_token_refresher = HarnessTokenRefresher(harness_credential_store)
     # Managed-sandbox owner identity: a launcher that acts as the host's owner
     # (e.g. the `databricks` provider) resolves that user's
     # connected credential through these, keyed by connection provider.
@@ -5920,6 +5941,7 @@ def create_app(
                 host_store,
                 auth_provider=auth_provider,
                 server_config=resolved_server_config,
+                refresher=getattr(app.state, "harness_token_refresher", None),
             ),
             prefix="/v1",
             tags=["credentials"],

@@ -16,6 +16,9 @@ export interface CredentialStatus {
   connected: boolean;
   version?: number;
   access_expires_at?: number | null;
+  auth_kind?: string;
+  /** The server's background refresh found the login dead; the user must enroll again. */
+  needs_reauth?: boolean;
   account_label?: string | null;
   key_hint?: string | null;
   base_url?: string | null;
@@ -51,6 +54,11 @@ export function buildCredentialPayload(
 ): Record<string, unknown> {
   const trimmed = text.trim();
   if (!trimmed) throw new Error("Paste a credential or choose a file.");
+  if (kind === "claude" && trimmed.startsWith("sk-ant-oat01-")) {
+    // A bare long-lived token from `claude setup-token`.
+    if (/\s/.test(trimmed)) throw new Error("A setup token is a single token without spaces.");
+    return { setup_token: trimmed };
+  }
   if (!isApiKeyKind(kind)) {
     let parsed: unknown;
     try {

@@ -164,6 +164,12 @@ describe("buildCredentialPayload", () => {
       base_url: "https://gw",
     });
     expect(() => buildCredentialPayload("codex", "[]")).toThrow();
+    expect(buildCredentialPayload("claude", " sk-ant-oat01-abc ")).toEqual({
+      setup_token: "sk-ant-oat01-abc",
+    });
+    expect(() => buildCredentialPayload("claude", "sk-ant-oat01-a b")).toThrow();
+    // A setup token is claude-only.
+    expect(() => buildCredentialPayload("codex", "sk-ant-oat01-abc")).toThrow();
     expect(() => buildCredentialPayload("gemini", "a b")).toThrow();
     expect(() => buildCredentialPayload("gemini", " ")).toThrow();
   });
