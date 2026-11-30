@@ -10482,7 +10482,7 @@ async def _auto_create_claude_terminal(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
                 autocompact_tokens=_claude_autocompact_tokens,
-                launch_args=tuple(claude_args),
+                launch_args=tuple(launch_args),
                 cwd=str(workspace),
             ),
             **claude_terminal_relay_env(bridge_dir),
