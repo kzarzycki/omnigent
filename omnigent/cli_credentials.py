@@ -11,9 +11,13 @@ server only ever returns non-secret status, which is all this command prints.
 
 from __future__ import annotations
 
+import getpass
+import hashlib
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +34,15 @@ _MACOS_CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 _KEYCHAIN_TIMEOUT_S = 10.0
 
 
+def _credentials_error(message: str) -> click.ClickException:
+    """A CLI error for ``omnigent credentials``; ``omnigent stop`` cannot fix these."""
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+    exc = click.ClickException(message)
+    setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+    return exc
+
+
 def default_credential_file(kind: str) -> Path:
     """Return where the local harness CLI keeps its login for subscription *kind*."""
     from omnigent.host.harness_credentials import harness_credential_path
@@ -37,11 +50,33 @@ def default_credential_file(kind: str) -> Path:
     return harness_credential_path(kind)
 
 
+def _macos_claude_keychain_service() -> str:
+    """Return the macOS Keychain service name Claude Code uses for the active config dir."""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if config_dir:
+        suffix = hashlib.sha256(config_dir.encode("utf-8")).hexdigest()[:8]
+        return f"{_MACOS_CLAUDE_KEYCHAIN_SERVICE}-{suffix}"
+    return _MACOS_CLAUDE_KEYCHAIN_SERVICE
+
+
+def _current_username() -> str | None:
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError):
+        user = os.environ.get("USER") or ""
+    return user.strip() or None
+
+
 def _read_macos_claude_keychain() -> str | None:
     """Read Claude Code's OAuth JSON from the macOS Keychain, or ``None`` if unavailable."""
+    cmd = ["security", "find-generic-password", "-s", _macos_claude_keychain_service()]
+    account = _current_username()
+    if account:
+        cmd.extend(["-a", account])
+    cmd.append("-w")
     try:
         result = subprocess.run(
-            ["security", "find-generic-password", "-s", _MACOS_CLAUDE_KEYCHAIN_SERVICE, "-w"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=_KEYCHAIN_TIMEOUT_S,
@@ -53,7 +88,7 @@ def _read_macos_claude_keychain() -> str | None:
         return None
     raw = result.stdout
     if len(raw) > _MAX_INPUT_BYTES:
-        raise click.ClickException("macOS Keychain credential is too large")
+        raise _credentials_error("macOS Keychain credential is too large")
     if not raw.strip():
         return None
     return raw
@@ -67,16 +102,16 @@ def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[s
     """
     text = raw.strip()
     if not text:
-        raise click.ClickException("no credential data was provided")
+        raise _credentials_error("no credential data was provided")
     if kind in SUBSCRIPTION_KINDS:
         try:
             data = json.loads(text)
         except ValueError:
-            raise click.ClickException(
+            raise _credentials_error(
                 f"the {kind} credential must be the JSON login file written by the {kind} CLI"
             ) from None
         if not isinstance(data, dict):
-            raise click.ClickException(f"the {kind} credential must be a JSON object")
+            raise _credentials_error(f"the {kind} credential must be a JSON object")
         return data
     api_key = text
     if text.startswith("{"):
@@ -87,16 +122,41 @@ def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[s
         if isinstance(data, dict):
             candidate = data.get("api_key")
             if not isinstance(candidate, str):
-                raise click.ClickException("JSON input for an API key needs an `api_key` string")
+                raise _credentials_error("JSON input for an API key needs an `api_key` string")
             api_key = candidate.strip()
             if base_url is None and isinstance(data.get("base_url"), str):
                 base_url = data["base_url"]
     if not api_key or any(ch.isspace() for ch in api_key):
-        raise click.ClickException("the API key must be a single token without whitespace")
+        raise _credentials_error("the API key must be a single token without whitespace")
     payload: dict[str, Any] = {"api_key": api_key}
     if base_url:
         payload["base_url"] = base_url
     return payload
+
+
+def _reject_if_expired(kind: str, payload: dict[str, Any]) -> None:
+    """Refuse to push a subscription credential whose access token is already expired."""
+    if kind not in SUBSCRIPTION_KINDS:
+        return
+    from omnigent.connections.harness import (
+        HarnessCredentialError,
+        validate_and_extract_metadata,
+    )
+
+    try:
+        meta = validate_and_extract_metadata(kind, payload)
+    except HarnessCredentialError:
+        return
+    expires_at = meta.get("access_expires_at")
+    if (
+        isinstance(expires_at, (int, float))
+        and not isinstance(expires_at, bool)
+        and expires_at <= time.time()
+    ):
+        raise _credentials_error(
+            f"the {kind} access token expired at {_fmt_time(expires_at)}; "
+            f"log in again with the {kind} CLI before pushing"
+        )
 
 
 def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
@@ -104,7 +164,7 @@ def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
     if use_stdin:
         raw = sys.stdin.read(_MAX_INPUT_BYTES + 1)
         if len(raw) > _MAX_INPUT_BYTES:
-            raise click.ClickException("credential input is too large")
+            raise _credentials_error("credential input is too large")
         return raw
     path = file
     if path is None:
@@ -118,14 +178,14 @@ def read_input(kind: str, file: Path | None, use_stdin: bool) -> str:
         path = default_credential_file(kind)
     try:
         if path.stat().st_size > _MAX_INPUT_BYTES:
-            raise click.ClickException(f"{path} is too large to be a credential file")
+            raise _credentials_error(f"{path} is too large to be a credential file")
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise click.ClickException(
+        raise _credentials_error(
             f"{path} not found; log in with the {kind} CLI first, or pass --file/--stdin"
         ) from None
     except (OSError, UnicodeDecodeError) as exc:
-        raise click.ClickException(f"cannot read {path}: {type(exc).__name__}") from None
+        raise _credentials_error(f"cannot read {path}: {type(exc).__name__}") from None
 
 
 def _fmt_time(epoch: Any) -> str:
@@ -188,7 +248,7 @@ def _fail(resp: Any, action: str) -> click.ClickException:
         )
     if resp.status_code == 401:
         detail = detail or "not logged in; run `omnigent login`"
-    return click.ClickException(f"could not {action}: HTTP {resp.status_code} {detail}".rstrip())
+    return _credentials_error(f"could not {action}: HTTP {resp.status_code} {detail}".rstrip())
 
 
 _server_option = click.option(
@@ -252,6 +312,7 @@ def credentials_push(
     if base_url is not None and kind in SUBSCRIPTION_KINDS:
         raise click.UsageError("--base-url only applies to API-key kinds")
     payload = build_payload(kind, read_input(kind, file, use_stdin), base_url=base_url)
+    _reject_if_expired(kind, payload)
     with _client(server) as client:
         resp = client.put(f"/v1/credentials/harnesses/{kind}", json={"payload": payload})
     if resp.status_code != 200:

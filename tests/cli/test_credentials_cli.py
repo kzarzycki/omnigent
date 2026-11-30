@@ -183,7 +183,9 @@ def test_push_claude_reads_macos_keychain_first_without_printing_secrets(
         json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}),
         encoding="utf-8",
     )
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(cli_credentials.sys, "platform", "darwin")
+    monkeypatch.setattr(cli_credentials.getpass, "getuser", lambda: "alice")
     monkeypatch.setattr(cli_credentials, "default_credential_file", lambda kind: stub_file)
 
     calls: list[list[str]] = []
@@ -196,7 +198,17 @@ def test_push_claude_reads_macos_keychain_first_without_printing_secrets(
 
     pushed = _run("push", "claude")
     assert pushed.exit_code == 0, pushed.output
-    assert calls == [["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"]]
+    assert calls == [
+        [
+            "security",
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-a",
+            "alice",
+            "-w",
+        ]
+    ]
     assert "Enrolled claude" in pushed.output
     assert "sk-ant-oat01-keychain-secret-token" not in pushed.output
     assert "sk-ant-ort01-keychain-refresh-token" not in pushed.output
@@ -204,6 +216,41 @@ def test_push_claude_reads_macos_keychain_first_without_printing_secrets(
     listed = json.loads(_run("list", "--json").output)
     assert listed["harnesses"]["claude"]["connected"] is True
     assert listed["harnesses"]["claude"]["account_label"] == "max"
+
+
+def test_push_claude_macos_keychain_hashes_claude_config_dir(
+    store: HarnessCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import subprocess
+
+    custom_dir = "/tmp/custom-claude-config"
+    expected_suffix = hashlib.sha256(custom_dir.encode("utf-8")).hexdigest()[:8]
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", custom_dir)
+    monkeypatch.setattr(cli_credentials.sys, "platform", "darwin")
+    monkeypatch.setattr(cli_credentials.getpass, "getuser", lambda: "bob")
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_sample_claude()), stderr="")
+
+    monkeypatch.setattr(cli_credentials.subprocess, "run", _fake_run)
+
+    pushed = _run("push", "claude")
+    assert pushed.exit_code == 0, pushed.output
+    assert calls == [
+        [
+            "security",
+            "find-generic-password",
+            "-s",
+            f"Claude Code-credentials-{expected_suffix}",
+            "-a",
+            "bob",
+            "-w",
+        ]
+    ]
 
 
 @pytest.mark.parametrize("failure_mode", ["nonzero", "empty", "oserror", "timeout"])
@@ -267,11 +314,14 @@ def test_claude_empty_tokens_error_and_keychain_validation(
         validate_and_extract_metadata("claude", stub)
     msg = str(exc_info.value)
     assert "empty" in msg.lower()
-    assert 'security find-generic-password -s "Claude Code-credentials" -w' in msg
+    assert 'security find-generic-password -s "Claude Code-credentials" -a "$USER" -w' in msg
 
     cli_result = _run("push", "claude", "--stdin", input=json.dumps(stub))
     assert cli_result.exit_code != 0
-    assert 'security find-generic-password -s "Claude Code-credentials" -w' in cli_result.output
+    assert (
+        'security find-generic-password -s "Claude Code-credentials" -a "$USER" -w'
+        in cli_result.output
+    )
 
     meta = validate_and_extract_metadata(
         "claude",
@@ -292,3 +342,38 @@ def test_claude_empty_tokens_error_and_keychain_validation(
         "has_refresh_token": True,
         "account_label": "pro",
     }
+
+
+def test_push_rejects_already_expired_access_token(
+    store: HarnessCredentialStore,
+) -> None:
+    expired = _sample_claude(exp_epoch_s=1_700_000_000)
+    result = _run("push", "claude", "--stdin", input=json.dumps(expired))
+    assert result.exit_code != 0
+    assert "expired at 2023-11-14 22:13 UTC" in result.output
+    assert expired["claudeAiOauth"]["accessToken"] not in result.output
+    listed = json.loads(_run("list", "--json").output)
+    assert listed["harnesses"]["claude"]["connected"] is False
+
+
+def test_missing_antigravity_file_never_prints_stale_host_recovery_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from omnigent import cli as cli_mod
+
+    missing = tmp_path / "missing-antigravity-token"
+    monkeypatch.setattr(cli_credentials, "default_credential_file", lambda kind: missing)
+    monkeypatch.setattr(cli_mod, "_should_skip_update_check", lambda _argv: True)
+    monkeypatch.setattr(sys, "argv", ["omnigent", "credentials", "push", "antigravity"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_mod.main()
+    assert exc_info.value.code != 0
+
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "log in with the antigravity CLI first" in combined
+    assert "runner tunnel rejection" not in combined
+    assert "omnigent stop" not in combined

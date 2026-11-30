@@ -139,7 +139,8 @@ function EnrollDialog({ kind, onClose }: { kind: CredentialKind | null; onClose:
                 <p className="text-xs text-muted-foreground">
                   On macOS, Claude Code stores credentials in Keychain — run{" "}
                   <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-                    security find-generic-password -s &quot;Claude Code-credentials&quot; -w
+                    security find-generic-password -s &quot;Claude Code-credentials&quot; -a
+                    &quot;$USER&quot; -w
                   </code>{" "}
                   and paste the output.
                 </p>

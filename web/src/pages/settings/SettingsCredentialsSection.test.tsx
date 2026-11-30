@@ -111,7 +111,9 @@ describe("SettingsCredentialsSection", () => {
     const claudeRow = await screen.findByTestId("credential-row-claude");
     fireEvent.click(within(claudeRow).getByText("Replace"));
     expect(
-      screen.getByText(/security find-generic-password -s "Claude Code-credentials" -w/),
+      screen.getByText(
+        /security find-generic-password -s "Claude Code-credentials" -a "\$USER" -w/,
+      ),
     ).toBeTruthy();
     expect(screen.getByText("Cmd+Shift+.")).toBeTruthy();
     expect(screen.getByText("~/.claude")).toBeTruthy();
@@ -122,7 +124,9 @@ describe("SettingsCredentialsSection", () => {
     const codexRow = screen.getByTestId("credential-row-codex");
     fireEvent.click(within(codexRow).getByText("Enroll"));
     expect(
-      screen.queryByText(/security find-generic-password -s "Claude Code-credentials" -w/),
+      screen.queryByText(
+        /security find-generic-password -s "Claude Code-credentials" -a "\$USER" -w/,
+      ),
     ).toBeNull();
     expect(screen.getByText("Cmd+Shift+.")).toBeTruthy();
   });
