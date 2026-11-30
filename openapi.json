@@ -685,6 +685,132 @@
         "title": "AgentObject",
         "type": "object"
       },
+      "ApprovalApproveRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/approve`.\n\n`challenge_id` and `credential` are intentionally optional in the schema\nso an unasserted request (for example authenticated only with a runner\ntoken) is explicitly refused with 403 Forbidden rather than 422.",
+        "properties": {
+          "challenge_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Challenge Id"
+          },
+          "credential": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential"
+          },
+          "duration": {
+            "default": "once",
+            "enum": [
+              "once",
+              "1h",
+              "until_revoked"
+            ],
+            "title": "Duration",
+            "type": "string"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "session",
+              "host",
+              "everywhere"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target_pattern": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Pattern"
+          }
+        },
+        "title": "ApprovalApproveRequest",
+        "type": "object"
+      },
+      "ApprovalChallengeRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/challenge`.",
+        "properties": {
+          "duration": {
+            "default": "once",
+            "enum": [
+              "once",
+              "1h",
+              "until_revoked"
+            ],
+            "title": "Duration",
+            "type": "string"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "session",
+              "host",
+              "everywhere"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target_pattern": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Pattern"
+          }
+        },
+        "title": "ApprovalChallengeRequest",
+        "type": "object"
+      },
+      "ApprovalDenyRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/deny`.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "ApprovalDenyRequest",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -893,6 +1019,69 @@
           }
         },
         "title": "BackgroundTaskInfo",
+        "type": "object"
+      },
+      "BeginPasskeyEnrolRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/passkeys/enrol/begin`.",
+        "properties": {
+          "enrolment_code": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enrolment Code"
+          },
+          "name": {
+            "default": "Passkey",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "proof_challenge_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proof Challenge Id"
+          },
+          "proof_credential": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proof Credential"
+          }
+        },
+        "title": "BeginPasskeyEnrolRequest",
         "type": "object"
       },
       "Body_update_session_agent_v1_sessions__session_id__agent_put": {
@@ -4113,6 +4302,42 @@
           "all_types"
         ],
         "title": "FilesystemAttachmentsInfo",
+        "type": "object"
+      },
+      "FinishPasskeyEnrolRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/passkeys/enrol/finish`.",
+        "properties": {
+          "challenge_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Challenge Id",
+            "type": "string"
+          },
+          "credential": {
+            "additionalProperties": true,
+            "title": "Credential",
+            "type": "object"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "credential"
+        ],
+        "title": "FinishPasskeyEnrolRequest",
         "type": "object"
       },
       "FunctionCallData": {
@@ -8359,6 +8584,11 @@
           "agent_install": {
             "default": false,
             "title": "Agent Install",
+            "type": "boolean"
+          },
+          "approval_broker_available": {
+            "default": false,
+            "title": "Approval Broker Available",
             "type": "boolean"
           },
           "archive_worktree_cleanup": {
@@ -18816,6 +19046,365 @@
         ]
       }
     },
+    "/v1/approvals/audit": {
+      "get": {
+        "description": "List recent approval broker audit events for the caller.",
+        "operationId": "list_audit_events_v1_approvals_audit_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Audit Events V1 Approvals Audit Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Audit Events",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/grants": {
+      "delete": {
+        "description": "Revoke all live grants belonging to the caller immediately.",
+        "operationId": "revoke_all_grants_v1_approvals_grants_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revoke All Grants V1 Approvals Grants Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Revoke All Grants",
+        "tags": [
+          "approvals"
+        ]
+      },
+      "get": {
+        "description": "List the caller's live (unrevoked, unexpired) reusable grants.",
+        "operationId": "list_grants_v1_approvals_grants_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Grants V1 Approvals Grants Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Grants",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/grants/{grant_id}": {
+      "delete": {
+        "description": "Revoke one grant immediately; requires no passkey assertion.",
+        "operationId": "revoke_grant_v1_approvals_grants__grant_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revoke Grant V1 Approvals Grants  Grant Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Grant",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/public-key": {
+      "get": {
+        "description": "Return the Ed25519 public key used to verify signed approval grants.",
+        "operationId": "get_public_key_v1_approvals_public_key_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Public Key V1 Approvals Public Key Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Public Key",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests": {
+      "get": {
+        "description": "List pending passkey-gated approval requests for the caller's Inbox.",
+        "operationId": "list_pending_requests_v1_approvals_requests_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Pending Requests V1 Approvals Requests Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Pending Requests",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/approve": {
+      "post": {
+        "description": "Approve a pending request with a card-bound passkey assertion and mint a grant.",
+        "operationId": "approve_request_v1_approvals_requests__request_id__approve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalApproveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Approve Request V1 Approvals Requests  Request Id  Approve Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/challenge": {
+      "post": {
+        "description": "Issue a WebAuthn challenge bound to *request_id* and the selected grant options.",
+        "operationId": "create_approval_challenge_v1_approvals_requests__request_id__challenge_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalChallengeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Approval Challenge V1 Approvals Requests  Request Id  Challenge Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Approval Challenge",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/deny": {
+      "post": {
+        "description": "Deny a pending approval request; requires no passkey assertion.",
+        "operationId": "deny_request_v1_approvals_requests__request_id__deny_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApprovalDenyRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Deny Request V1 Approvals Requests  Request Id  Deny Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Deny Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
     "/v1/branding/logo/{variant}": {
       "get": {
         "description": "Serve a validated public branding asset, or 404 when unset.",
@@ -21410,6 +21999,187 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/passkeys": {
+      "get": {
+        "description": "List the caller's enrolled passkeys and required first-enrolment proof method.",
+        "operationId": "list_passkeys_v1_passkeys_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Passkeys V1 Passkeys Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Passkeys",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/begin": {
+      "post": {
+        "description": "Verify enrolment proof and return WebAuthn registration options.",
+        "operationId": "begin_passkey_enrolment_v1_passkeys_enrol_begin_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BeginPasskeyEnrolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Begin Passkey Enrolment V1 Passkeys Enrol Begin Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Begin Passkey Enrolment",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/finish": {
+      "post": {
+        "description": "Verify a WebAuthn registration response and store the enrolled passkey.",
+        "operationId": "finish_passkey_enrolment_v1_passkeys_enrol_finish_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FinishPasskeyEnrolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Finish Passkey Enrolment V1 Passkeys Enrol Finish Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Finish Passkey Enrolment",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/proof-challenge": {
+      "post": {
+        "description": "Issue a WebAuthn assertion challenge from an existing passkey before adding another.",
+        "operationId": "create_add_passkey_proof_challenge_v1_passkeys_enrol_proof_challenge_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Add Passkey Proof Challenge V1 Passkeys Enrol Proof Challenge Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Create Add Passkey Proof Challenge",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/{passkey_id}": {
+      "delete": {
+        "description": "Remove one of the caller's enrolled passkeys.",
+        "operationId": "delete_passkey_v1_passkeys__passkey_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "passkey_id",
+            "required": true,
+            "schema": {
+              "title": "Passkey Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Passkey V1 Passkeys  Passkey Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Passkey",
+        "tags": [
+          "passkeys"
         ]
       }
     },

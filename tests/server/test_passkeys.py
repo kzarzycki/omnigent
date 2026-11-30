@@ -1,0 +1,225 @@
+"""Tests for WebAuthn passkey enrolment proof rules, listing, and removal."""
+
+from __future__ import annotations
+
+import secrets
+
+import httpx
+import pytest
+
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.accounts_config import AccountsConfig
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.server.app import create_app
+from omnigent.server.approval_broker import ApprovalBroker
+from omnigent.server.approval_signing import GrantSigner
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.oidc import mint_session_cookie
+from omnigent.server.passwords import hash_password
+from omnigent.server.webauthn_service import WebAuthnService
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.approval_store import SqlAlchemyApprovalStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server._webauthn_test_helper import VirtualPasskey
+
+pytestmark = pytest.mark.asyncio
+
+_ORIGIN = "https://omnigent.example.test"
+_RP_ID = "omnigent.example.test"
+
+
+def _build_accounts_app(tmp_path):
+    db_uri = f"sqlite:///{tmp_path / 'passkeys.db'}"
+    cookie_secret = secrets.token_bytes(32)
+    accounts_cfg = AccountsConfig(
+        cookie_secret=cookie_secret,
+        session_ttl_hours=8,
+        base_url=_ORIGIN,
+        init_admin_password=None,
+        invite_ttl_seconds=3600,
+        magic_ttl_seconds=600,
+    )
+    auth_provider = UnifiedAuthProvider(source="accounts", accounts_config=accounts_cfg)
+    account_store = SqlAlchemyAccountStore(db_uri)
+    account_store.create_user_with_password(
+        "alice",
+        password_hash=hash_password("correct-horse-battery-staple"),
+        is_admin=True,
+    )
+    approval_store = SqlAlchemyApprovalStore(db_uri)
+    broker = ApprovalBroker(
+        approval_store,
+        GrantSigner(),
+        WebAuthnService(origin=_ORIGIN, rp_id=_RP_ID),
+    )
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+        auth_provider=auth_provider,
+        account_store=account_store,
+        approval_broker=broker,
+        feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
+    )
+    _pw_hash, generation = account_store.login_snapshot("alice")
+    cookie = mint_session_cookie(
+        "alice",
+        cookie_secret,
+        8,
+        "accounts",
+        account_generation=generation,
+    )
+    headers = {"Origin": _ORIGIN, "Cookie": f"{accounts_cfg.session_cookie_name}={cookie}"}
+    return app, broker, headers
+
+
+async def test_enrolment_needs_proof(tmp_path) -> None:
+    """First passkey enrolment requires password; a second requires an existing-key assertion."""
+    app, _broker, headers = _build_accounts_app(tmp_path)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
+        listed = await client.get("/v1/passkeys")
+        assert listed.status_code == 200
+        assert listed.json()["first_enrolment_method"] == "password"
+        assert listed.json()["data"] == []
+
+        # 1. First passkey without password -> 403
+        no_pw = await client.post("/v1/passkeys/enrol/begin", json={"name": "Phone"})
+        assert no_pw.status_code == 403
+
+        # 2. First passkey with wrong password -> 403
+        bad_pw = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={"name": "Phone", "password": "wrong-password-123"},
+        )
+        assert bad_pw.status_code == 403
+
+        # 3. First passkey with correct password -> succeeds
+        begin1 = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={"name": "Phone", "password": "correct-horse-battery-staple"},
+        )
+        assert begin1.status_code == 200, begin1.text
+        passkey1 = VirtualPasskey(name="Phone")
+        reg1 = passkey1.register(begin1.json()["options"], origin=_ORIGIN)
+        finish1 = await client.post(
+            "/v1/passkeys/enrol/finish",
+            json={"challenge_id": begin1.json()["challenge_id"], "credential": reg1},
+        )
+        assert finish1.status_code == 200, finish1.text
+        pk1_id = finish1.json()["passkey"]["id"]
+
+        # 4. Second passkey without assertion from first (even with password!) -> 403
+        no_proof = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={"name": "Laptop", "password": "correct-horse-battery-staple"},
+        )
+        assert no_proof.status_code == 403
+
+        # 5. Second passkey with forged assertion from unknown key -> 403
+        proof_challenge = await client.post("/v1/passkeys/enrol/proof-challenge")
+        assert proof_challenge.status_code == 200
+        stranger_key = VirtualPasskey(name="Stranger")
+        bad_assertion = stranger_key.authenticate(
+            proof_challenge.json()["options"], origin=_ORIGIN
+        )
+        bad_second = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={
+                "name": "Laptop",
+                "proof_challenge_id": proof_challenge.json()["challenge_id"],
+                "proof_credential": bad_assertion,
+            },
+        )
+        assert bad_second.status_code == 403
+
+        # 6. Second passkey with valid assertion from first passkey -> succeeds
+        proof_challenge2 = await client.post("/v1/passkeys/enrol/proof-challenge")
+        assert proof_challenge2.status_code == 200
+        good_assertion = passkey1.authenticate(proof_challenge2.json()["options"], origin=_ORIGIN)
+        begin2 = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={
+                "name": "Laptop",
+                "proof_challenge_id": proof_challenge2.json()["challenge_id"],
+                "proof_credential": good_assertion,
+            },
+        )
+        assert begin2.status_code == 200, begin2.text
+        passkey2 = VirtualPasskey(name="Laptop")
+        reg2 = passkey2.register(begin2.json()["options"], origin=_ORIGIN)
+        finish2 = await client.post(
+            "/v1/passkeys/enrol/finish",
+            json={"challenge_id": begin2.json()["challenge_id"], "credential": reg2},
+        )
+        assert finish2.status_code == 200, finish2.text
+
+        # Both passkeys are listed and removable
+        listed_after = await client.get("/v1/passkeys")
+        assert {p["name"] for p in listed_after.json()["data"]} == {"Phone", "Laptop"}
+
+        deleted = await client.delete(f"/v1/passkeys/{pk1_id}")
+        assert deleted.status_code == 200
+        listed_final = await client.get("/v1/passkeys")
+        assert [p["name"] for p in listed_final.json()["data"]] == ["Laptop"]
+
+
+async def test_non_password_enrolment_requires_single_use_code(tmp_path) -> None:
+    """Header/single-user servers without passwords require a single-use server enrolment code."""
+    db_uri = f"sqlite:///{tmp_path / 'header_passkeys.db'}"
+    approval_store = SqlAlchemyApprovalStore(db_uri)
+    broker = ApprovalBroker(
+        approval_store,
+        GrantSigner(),
+        WebAuthnService(origin=_ORIGIN, rp_id=_RP_ID),
+    )
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        auth_provider=None,
+        approval_broker=broker,
+        feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=_ORIGIN, headers={"Origin": _ORIGIN}
+    ) as client:
+        listed = await client.get("/v1/passkeys")
+        assert listed.status_code == 200
+        assert listed.json()["first_enrolment_method"] == "enrolment_code"
+
+        # Missing or bad code -> 403
+        assert (
+            await client.post("/v1/passkeys/enrol/begin", json={"name": "Key"})
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/v1/passkeys/enrol/begin",
+                json={"name": "Key", "enrolment_code": "invalid-code"},
+            )
+        ).status_code == 403
+
+        code, _exp = approval_store.create_enrolment_code("local")
+        ok = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={"name": "Key", "enrolment_code": code},
+        )
+        assert ok.status_code == 200
+        # Reusing the same one-time code -> 403
+        reused = await client.post(
+            "/v1/passkeys/enrol/begin",
+            json={"name": "Key2", "enrolment_code": code},
+        )
+        assert reused.status_code == 403

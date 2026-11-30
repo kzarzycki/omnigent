@@ -32,6 +32,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   adminGeneralSettingsAvailable,
   customAgentsSettingsEnabled,
+  isFeatureEnabled,
   isSingleUserMode,
 } from "@/lib/capabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
@@ -44,6 +45,7 @@ export type SettingsSectionId =
   | "harnesses"
   | "custom-agents"
   | "credentials"
+  | "passkeys"
   | "general"
   | "git"
   | "integrations"
@@ -64,6 +66,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "harnesses",
   "custom-agents",
   "credentials",
+  "passkeys",
   "general",
   "git",
   "integrations",
@@ -118,6 +121,7 @@ export function settingsNavGroups(
   mcpEnabled = false,
   adminGeneralEnabled = false,
   harnessesOffered = true,
+  approvalBrokerEnabled = false,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -129,6 +133,9 @@ export function settingsNavGroups(
     { id: "appearance", label: "Appearance", icon: PaletteIcon },
     { id: "git", label: "Git", icon: GitBranchIcon },
     { id: "credentials", label: "Credentials", icon: KeyRoundIcon },
+    ...(approvalBrokerEnabled
+      ? [{ id: "passkeys" as const, label: "Passkeys", icon: ShieldCheckIcon }]
+      : []),
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
   ];
@@ -218,11 +225,13 @@ export function useSettingsRoute(): {
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
   const singleUser = isSingleUserMode(info);
+  const approvalBrokerEnabled = isFeatureEnabled(info, "approval_broker");
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
-    !(next === "custom-agents" && !customAgentsSettingsEnabled(info));
+    !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
+    !(next === "passkeys" && !approvalBrokerEnabled);
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
   const harness = section === "harnesses" ? segments[idx + 2] : undefined;
   if (section === "custom-agents" && segments[idx + 2]) {
@@ -290,6 +299,7 @@ export function SettingsSidebarBody({
     mcpEnabled,
     adminGeneralSettingsAvailable(info),
     harnessesOffered,
+    isFeatureEnabled(info, "approval_broker"),
   );
 
   return (

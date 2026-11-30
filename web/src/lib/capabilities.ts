@@ -85,7 +85,8 @@ export type FeatureKey =
   | "session_overview"
   | "project_repository_creation"
   | "workspace_direct_access"
-  | "workspace_api_server_access";
+  | "workspace_api_server_access"
+  | "approval_broker";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -390,6 +391,8 @@ export interface ServerInfo {
   scheduled_task_sharing?: boolean;
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
+  /** Passkey-enforced approval broker, passkeys, and grants routes are active. */
+  approval_broker_available?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -876,6 +879,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           scheduled_task_inbox: data.scheduled_task_inbox === true,
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
+          approval_broker_available: data.approval_broker_available === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           proactive_agent_available: data.proactive_agent_available === true,
           scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,

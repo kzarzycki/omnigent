@@ -11,6 +11,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   harnesses: [],
   "custom-agents": [],
   credentials: [],
+  passkeys: [],
   general: [],
   git: [],
   integrations: [],

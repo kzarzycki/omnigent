@@ -338,6 +338,7 @@ import {
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SettingsCredentialsSection } from "./settings/SettingsCredentialsSection";
+import { SettingsPasskeysSection } from "./settings/SettingsPasskeysSection";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
 
@@ -417,6 +418,7 @@ export function SettingsPage() {
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
       {section === "credentials" && <SettingsCredentialsSection />}
+      {section === "passkeys" && <SettingsPasskeysSection />}
       {section === "git" && <GitSection />}
       {section === "integrations" && <IntegrationsSection />}
       {section === "mcp" && (

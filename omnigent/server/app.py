@@ -98,6 +98,8 @@ from omnigent.server import (
     shutdown_state,
     workflows,
 )
+from omnigent.server.approval_broker import ApprovalBroker
+from omnigent.server.approval_signing import GrantSigner, load_or_generate_grant_signing_key
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -140,6 +142,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.debug_profile import create_debug_profile_router
@@ -151,6 +154,7 @@ from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.passkeys import create_passkeys_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -199,6 +203,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
+from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
     AgentStore,
@@ -206,6 +211,7 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.approval_store import SqlAlchemyApprovalStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
@@ -342,6 +348,8 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether the passkey-enforced approval broker and grants routes are active.
+    approval_broker_available: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -2022,6 +2030,10 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
+    approval_store: SqlAlchemyApprovalStore | None = None,
+    approval_broker: ApprovalBroker | None = None,
+    approval_broker_enabled: DeploymentGate | None = None,
+    approval_signing_key_dir: str | os.PathLike[str] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2920,6 +2932,34 @@ def create_app(
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
+    approval_broker_gate: DeploymentGate = (
+        resolved_feature_flags.enabled(Feature.APPROVAL_BROKER)
+        if approval_broker_enabled is None
+        else approval_broker_enabled
+    )
+    resolved_approval_broker = approval_broker
+    if resolved_approval_broker is None:
+        resolved_approval_store = approval_store
+        if resolved_approval_store is None and deployment_gate_enabled(
+            approval_broker_gate, "approval_broker"
+        ):
+            conv_db_uri = getattr(conversation_store, "_db_uri", None)
+            if isinstance(conv_db_uri, str) and conv_db_uri:
+                resolved_approval_store = SqlAlchemyApprovalStore(conv_db_uri)
+        if resolved_approval_store is not None:
+            resolved_approval_broker = ApprovalBroker(
+                resolved_approval_store,
+                GrantSigner(load_or_generate_grant_signing_key(approval_signing_key_dir)),
+                WebAuthnService(),
+            )
+
+    def approval_broker_available() -> bool:
+        return resolved_approval_broker is not None and deployment_gate_enabled(
+            approval_broker_gate, "approval_broker"
+        )
+
+    app.state.approval_broker = resolved_approval_broker
+    app.state.approval_broker_available = approval_broker_available
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
@@ -4339,6 +4379,7 @@ def create_app(
                 "memory": app.state.memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "approval_broker_available": app.state.approval_broker_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "blocked_efforts": sorted(current_model_block_list().efforts),
@@ -4644,6 +4685,26 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    if resolved_approval_broker is not None:
+        app.include_router(
+            create_passkeys_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+                account_store=account_store,
+            ),
+            prefix="/v1",
+            tags=["passkeys"],
+        )
+        app.include_router(
+            create_approvals_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["approvals"],
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(

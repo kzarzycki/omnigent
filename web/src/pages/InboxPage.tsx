@@ -49,7 +49,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import type { Query } from "@tanstack/react-query";
 import type { Session } from "@/lib/types";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -66,6 +66,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
+import { HardApprovalCard } from "@/components/blocks/HardApprovalCard";
+import { listPendingHardApprovals } from "@/lib/approvalsApi";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -256,7 +258,16 @@ export function InboxPage() {
     identityReady,
   } = useSidebarData();
   const navigate = useNavigate();
-  const taskDetailsEnabled = isFeatureEnabled(useServerInfo(), "automations_v2");
+  const serverInfo = useServerInfo();
+  const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
+  const approvalBrokerEnabled = isFeatureEnabled(serverInfo, "approval_broker");
+  const hardApprovalsQuery = useQuery({
+    queryKey: ["hard-approvals-pending"],
+    queryFn: listPendingHardApprovals,
+    enabled: approvalBrokerEnabled && identityReady,
+    refetchInterval: 3000,
+    retry: 1,
+  });
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
   const {
     available: advisorAvailable,
@@ -424,7 +435,10 @@ export function InboxPage() {
         ? listedSuggestions.filter(isAdvisorItem)
         : listedSuggestions
       : [];
+  const visibleHardApprovals =
+    showApprovals && approvalBrokerEnabled ? (hardApprovalsQuery.data ?? []) : [];
   const visibleCount =
+    visibleHardApprovals.length +
     visibleApprovals.length +
     visibleComments.length +
     visibleUnread.length +
@@ -1234,6 +1248,20 @@ export function InboxPage() {
             <p className="text-sm text-muted-foreground">{emptyState.body}</p>
           </div>
         )}
+
+      {visibleHardApprovals.length > 0 && (
+        <div className="mb-3 flex flex-col gap-2" data-testid="inbox-hard-approvals">
+          {visibleHardApprovals.map((request) => (
+            <HardApprovalCard
+              key={request.id}
+              request={request}
+              onResolved={() => {
+                void queryClient.invalidateQueries({ queryKey: ["hard-approvals-pending"] });
+              }}
+            />
+          ))}
+        </div>
+      )}
 
       {/* One flat parent: a card that ages into the next recency group keeps its DOM node. */}
       <div className="flex flex-col gap-2">
