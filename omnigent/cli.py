@@ -2175,6 +2175,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "codex",
         "config",
         "copilot",
+        "credentials",
         "cursor",
         "debby",
         "debug",
@@ -6666,6 +6667,10 @@ def upgrade(
 # the same Command object under a second name shares the exact callback,
 # options, and semantics; there is no duplicated implementation to drift.
 cli.add_command(upgrade, name="update")
+
+from omnigent.cli_credentials import credentials_grp as _credentials_grp  # noqa: E402
+
+cli.add_command(_credentials_grp)
 
 
 def _bundle(source: Path) -> bytes:

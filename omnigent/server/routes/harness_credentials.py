@@ -8,8 +8,9 @@ keys (``anthropic``, ``openai``, ``gemini``):
 
 - **User management endpoints** (authenticated via :func:`require_user`):
   - ``GET /credentials/harnesses`` — non-secret status across harnesses + API keys
-  - ``PUT /credentials/harnesses/{harness}`` — encrypt & store subscription login
-  - ``DELETE /credentials/harnesses/{harness}`` — immediate revocation
+  - ``PUT /credentials/harnesses/{kind}`` — encrypt & store a subscription login or
+    (for ``anthropic``/``openai``/``gemini``) an API key; returns non-secret status
+  - ``DELETE /credentials/harnesses/{kind}`` — immediate revocation
   - ``PUT /credentials/api-keys/{family}`` — encrypt & store API key
   - ``DELETE /credentials/api-keys/{family}`` — revoke API key
 - **Host Credential Broker endpoints** (authenticated via ``X-Omnigent-Host-Token``):
@@ -98,36 +99,65 @@ def create_harness_credentials_router(
         user_id = _current_user(request)
         return await asyncio.to_thread(credential_store.list_status, user_id)
 
-    @router.put("/credentials/harnesses/{harness}")
+    @router.put("/credentials/harnesses/{kind}")
     async def upsert_harness_credential(
-        harness: str,
+        kind: str,
         body: SubscriptionUpsertBody,
         request: Request,
         response: Response,
     ) -> dict[str, Any]:
+        """Enroll or replace the caller's credential for *kind*.
+
+        *kind* is a subscription harness (``claude``, ``codex``, ``antigravity``; the
+        payload is the harness's own login JSON) or an API-key family (``anthropic``,
+        ``openai``, ``gemini``; the payload is ``{"api_key": "...", "base_url"?: "..."}``).
+        The response is the non-secret status only.
+        """
         response.headers["Cache-Control"] = "no-store"
         user_id = _current_user(request)
-        if harness not in SUPPORTED_SUBSCRIPTION_HARNESSES:
-            raise HTTPException(status_code=404, detail="unknown harness")
-        try:
-            stored = await asyncio.to_thread(
-                credential_store.upsert_subscription, user_id, harness, body.payload
-            )
-        except (HarnessCredentialError, SecretTooLargeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-        return stored.status_dict()
+        if kind in SUPPORTED_SUBSCRIPTION_HARNESSES:
+            try:
+                stored = await asyncio.to_thread(
+                    credential_store.upsert_subscription, user_id, kind, body.payload
+                )
+            except (HarnessCredentialError, SecretTooLargeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return stored.status_dict()
+        if kind in SUPPORTED_API_KEY_PROVIDERS:
+            api_key = body.payload.get("api_key")
+            base_url = body.payload.get("base_url")
+            if not isinstance(api_key, str) or not api_key.strip():
+                raise HTTPException(status_code=400, detail="payload.api_key is required")
+            if base_url is not None and not isinstance(base_url, str):
+                raise HTTPException(status_code=400, detail="payload.base_url must be a string")
+            try:
+                stored_key = await asyncio.to_thread(
+                    credential_store.upsert_api_key,
+                    user_id,
+                    kind,
+                    api_key.strip(),
+                    base_url=base_url or None,
+                )
+            except (HarnessCredentialError, SecretTooLargeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            return stored_key.status_dict()
+        raise HTTPException(status_code=404, detail="unknown credential kind")
 
-    @router.delete("/credentials/harnesses/{harness}")
+    @router.delete("/credentials/harnesses/{kind}")
     async def delete_harness_credential(
-        harness: str,
+        kind: str,
         request: Request,
         response: Response,
     ) -> dict[str, bool]:
+        """Revoke the caller's credential for *kind*; hosts wipe it on their next sync."""
         response.headers["Cache-Control"] = "no-store"
         user_id = _current_user(request)
-        if harness not in SUPPORTED_SUBSCRIPTION_HARNESSES:
-            raise HTTPException(status_code=404, detail="unknown harness")
-        removed = await asyncio.to_thread(credential_store.delete_subscription, user_id, harness)
+        if kind in SUPPORTED_SUBSCRIPTION_HARNESSES:
+            removed = await asyncio.to_thread(credential_store.delete_subscription, user_id, kind)
+        elif kind in SUPPORTED_API_KEY_PROVIDERS:
+            removed = await asyncio.to_thread(credential_store.delete_api_key, user_id, kind)
+        else:
+            raise HTTPException(status_code=404, detail="unknown credential kind")
         return {"revoked": removed}
 
     @router.put("/credentials/api-keys/{family}")

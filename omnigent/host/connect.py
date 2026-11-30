@@ -7274,15 +7274,21 @@ def _serve_host_until_exit(
 
     # Provider-agnostic harness credential sync: materialize the owner's
     # access-token-only subscription credentials (0600) and wipe revoked files
-    # on any managed/dynamic host (IS_SANDBOX=1). Best-effort; no-op outside
-    # managed sandboxes or when credentials are not configured.
+    # on any managed/dynamic host (IS_SANDBOX=1, or OMNIGENT_HARNESS_CREDENTIAL_SYNC=1
+    # for other ephemeral hosts holding a host token). Best-effort and never fatal to
+    # host startup; no-op elsewhere or when credentials are not configured.
     from omnigent.host.harness_credentials import (
         configure_host_harnesses,
         start_host_harness_refresh,
     )
 
-    configure_host_harnesses(server_url, identity.host_id)
-    start_host_harness_refresh(server_url, identity.host_id)
+    try:
+        harness_outcomes = configure_host_harnesses(server_url, identity.host_id)
+        if harness_outcomes:
+            _logger.info("Harness credential sync: %s", harness_outcomes)
+        start_host_harness_refresh(server_url, identity.host_id)
+    except Exception:
+        _logger.warning("Harness credential sync failed to start", exc_info=True)
     _generate_ucode_configs()
 
     if lifecycle_lock is None and daemon_target is not None:
