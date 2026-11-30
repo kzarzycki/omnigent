@@ -51,7 +51,29 @@ SUPPORTED_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("claude", "codex", "antigra
 _TIMEOUT_S = 15.0
 _RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0)
 _REFRESH_INTERVAL_ENV_VAR = "OMNIGENT_HARNESS_REFRESH_INTERVAL_S"
+SYNC_ENV_VAR = "OMNIGENT_HARNESS_CREDENTIAL_SYNC"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 _REFRESH_DEFAULT_S = 600
+
+
+def harness_sync_enabled(*, require_sandbox: bool = True) -> bool:
+    """Return whether this host should pull and materialize per-user harness credentials.
+
+    ``OMNIGENT_HARNESS_CREDENTIAL_SYNC`` is an explicit operator switch: ``1`` turns sync on
+    for dynamic/ephemeral hosts that are not marked ``IS_SANDBOX=1`` (for example a plain
+    Docker or burst-VM host launched with a host token); ``0`` turns it off even in a managed
+    sandbox. Unset keeps the default: on in managed sandboxes only. The caller must also hold
+    a host token, so a developer workstation without one never syncs.
+    """
+    if not require_sandbox:
+        return True
+    override = (os.environ.get(SYNC_ENV_VAR) or "").strip().lower()
+    if override in _FALSY:
+        return False
+    if override in _TRUTHY:
+        return True
+    return in_managed_sandbox()
 
 
 def harness_credential_path(harness: str, home: Path | None = None) -> Path:
@@ -202,7 +224,7 @@ def configure_host_harnesses(
     Returns a per-harness outcome map: ``"materialized"``, ``"revoked"``,
     ``"unconnected"``, or ``"unavailable"``.
     """
-    if require_sandbox and not in_managed_sandbox():
+    if not harness_sync_enabled(require_sandbox=require_sandbox):
         return {}
     token = (host_token or resolve_host_token() or "").strip()
     if not token:
@@ -267,7 +289,7 @@ def start_host_harness_refresh(
     stop_event: threading.Event | None = None,
 ) -> threading.Thread | None:
     """Keep materialized dynamic-host harness credentials fresh and enforce revocation."""
-    if require_sandbox and not in_managed_sandbox():
+    if not harness_sync_enabled(require_sandbox=require_sandbox):
         return None
     interval = float(_refresh_interval_s()) if interval_s is None else float(interval_s)
     if interval <= 0:
