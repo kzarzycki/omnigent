@@ -57,6 +57,7 @@ class Feature(StrEnum):
     USER_INBOX = "user_inbox"
     MEMORY = "memory"
     APPROVAL_BROKER = "approval_broker"
+    BURN_RATE_CIRCUIT_BREAKER = "burn_rate_circuit_breaker"
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=True,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.BURN_RATE_CIRCUIT_BREAKER,
+        description=(
+            "Burn-rate monitor and circuit breaker that fences and interrupts a runaway "
+            "session; the burn_rate_circuit_breaker server config sets its mode"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
         default_enabled=False,
     ),
 )

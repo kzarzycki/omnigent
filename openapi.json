@@ -9101,6 +9101,7 @@
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
+            "session.circuit_breaker": "#/components/schemas/SessionCircuitBreakerEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
             "session.collaboration_mode": "#/components/schemas/SessionCollaborationModeEvent",
             "session.created": "#/components/schemas/SessionCreatedEvent",
@@ -9141,6 +9142,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionModelEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionCircuitBreakerEvent"
           },
           {
             "$ref": "#/components/schemas/SessionTitleEvent"
@@ -9546,6 +9550,160 @@
           "child"
         ],
         "title": "SessionChildSessionUpdatedEvent",
+        "type": "object"
+      },
+      "SessionCircuitBreakerEvent": {
+        "description": "A burn-rate circuit-breaker action on a root session's spawn tree.\n\nEmitted on the root session when the breaker warns, interrupts, escalates to a\nhard stop, or is resumed, so the Inbox card and UI banner subscribe here instead\nof re-implementing the breaker.",
+        "properties": {
+          "action": {
+            "description": "`\"warn\"`, `\"interrupt\"`, `\"escalate_stop\"` or `\"resume\"`.",
+            "enum": [
+              "warn",
+              "interrupt",
+              "escalate_stop",
+              "resume"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "conversation_id": {
+            "description": "The root session the action applies to.",
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "mode": {
+            "default": "enforce",
+            "description": "`\"audit\"` or `\"enforce\"`.",
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "description": "Human-readable reason shown to the user.",
+            "title": "Reason",
+            "type": "string"
+          },
+          "recent_tool_calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Up to five latest tool calls, newest last, each `{\"tool\": \"bash\", \"is_error\": false}`. Category: **transient** (SSE-only). The persisted fence is a server-internal label on the root session.",
+            "title": "Recent Tool Calls"
+          },
+          "scope": {
+            "description": "`\"session\"` (the spawn tree) or `\"user\"` (the owner's fleet).",
+            "enum": [
+              "session",
+              "user"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "signal": {
+            "default": "",
+            "description": "The signal that tripped, e.g. `\"usd\"`, `\"weighted_tokens\"`, `\"raw_tokens\"`, `\"quota_velocity\"` or `\"retry_loop\"`; empty on a resume.",
+            "title": "Signal",
+            "type": "string"
+          },
+          "target_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Sessions interrupted or stopped by the action.",
+            "title": "Target Session Ids"
+          },
+          "threshold": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The level it was compared with, e.g. `5.0`.",
+            "title": "Threshold"
+          },
+          "type": {
+            "const": "session.circuit_breaker",
+            "description": "Always `\"session.circuit_breaker\"`.",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The measured level of the signal, e.g. `6.4` (USD).",
+            "title": "Value"
+          },
+          "window_seconds": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The sliding window the value covers, e.g. `600`.",
+            "title": "Window Seconds"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "action",
+          "scope"
+        ],
+        "title": "SessionCircuitBreakerEvent",
         "type": "object"
       },
       "SessionCodexApprovalModeEvent": {
