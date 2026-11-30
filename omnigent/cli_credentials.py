@@ -38,7 +38,9 @@ def default_credential_file(kind: str) -> Path:
     return harness_credential_path(kind)
 
 
-def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[str, Any]:
+def build_payload(
+    kind: str, raw: str, *, base_url: str | None = None, setup_token: bool = False
+) -> dict[str, Any]:
     """Turn the text read from a file or stdin into the API's ``payload`` object.
 
     Subscription kinds take the harness's own login JSON. API-key kinds take the bare key
@@ -47,6 +49,13 @@ def build_payload(kind: str, raw: str, *, base_url: str | None = None) -> dict[s
     text = raw.strip()
     if not text:
         raise click.ClickException("no credential data was provided")
+    if setup_token and not (
+        text.startswith(CLAUDE_SETUP_TOKEN_PREFIX) and len(text) > len(CLAUDE_SETUP_TOKEN_PREFIX)
+    ):
+        raise click.ClickException(
+            f"--setup-token expects the token printed by `claude setup-token` "
+            f"(starts with {CLAUDE_SETUP_TOKEN_PREFIX})"
+        )
     if kind == "claude" and text.startswith(CLAUDE_SETUP_TOKEN_PREFIX):
         # A bare long-lived token from `claude setup-token` (never JSON).
         if any(ch.isspace() for ch in text):
@@ -255,7 +264,10 @@ def credentials_push(
     if base_url is not None and kind in SUBSCRIPTION_KINDS:
         raise click.UsageError("--base-url only applies to API-key kinds")
     payload = build_payload(
-        kind, read_input(kind, file, use_stdin, setup_token=setup_token), base_url=base_url
+        kind,
+        read_input(kind, file, use_stdin, setup_token=setup_token),
+        base_url=base_url,
+        setup_token=setup_token,
     )
     with _client(server) as client:
         resp = client.put(f"/v1/credentials/harnesses/{kind}", json={"payload": payload})

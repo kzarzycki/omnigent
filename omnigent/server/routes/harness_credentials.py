@@ -40,6 +40,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omnigent.connections.harness import (
     SUPPORTED_API_KEY_PROVIDERS,
@@ -49,7 +50,7 @@ from omnigent.connections.harness import (
     HarnessCredentialStore,
     resolve_host_refresh_harnesses,
 )
-from omnigent.connections.harness.refresher import HarnessTokenRefresher
+from omnigent.connections.harness.refresher import REFRESHABLE_HARNESSES, HarnessTokenRefresher
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
@@ -115,7 +116,19 @@ def create_harness_credentials_router(
 
             async def handler(request: Request) -> Response:
                 try:
-                    return await original(request)
+                    response = await original(request)
+                    response.headers.setdefault("Cache-Control", "no-store")
+                    return response
+                except StarletteHTTPException as http_exc:
+                    # ``response.headers`` set on the injected Response is dropped when a
+                    # handler raises, so stamp every error response here.
+                    headers = dict(http_exc.headers or {})
+                    headers["Cache-Control"] = "no-store"
+                    return JSONResponse(
+                        status_code=http_exc.status_code,
+                        content={"detail": http_exc.detail},
+                        headers=headers,
+                    )
                 except RequestValidationError as exc:
                     if "/hosts/" not in request.url.path:  # host routes use a host token
                         try:
@@ -142,6 +155,10 @@ def create_harness_credentials_router(
     allowed_host_refresh = resolve_host_refresh_harnesses(
         host_refresh_harnesses, server_config=server_config
     )
+    if refresher is not None:
+        # The server owns rotating-token refresh: never vend a refresh token to a host nor
+        # accept host write-back for these, whatever the host-refresh config says.
+        allowed_host_refresh = frozenset(allowed_host_refresh) - set(REFRESHABLE_HARNESSES)
 
     @router.get("/credentials/harnesses")
     async def list_harness_credentials(request: Request, response: Response) -> dict[str, Any]:

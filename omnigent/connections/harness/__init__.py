@@ -279,7 +279,9 @@ def normalize_claude_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     token = raw.strip()
     if len(token) > _MAX_SETUP_TOKEN_CHARS or any(ch.isspace() for ch in token):
         raise HarnessCredentialError("Claude setup token must be a single token.")
-    if not token.startswith(CLAUDE_SETUP_TOKEN_PREFIX):
+    if not token.startswith(CLAUDE_SETUP_TOKEN_PREFIX) or len(token) <= len(
+        CLAUDE_SETUP_TOKEN_PREFIX
+    ):
         raise HarnessCredentialError(
             f"Claude setup token must start with {CLAUDE_SETUP_TOKEN_PREFIX!r} "
             "(the value printed by `claude setup-token`)."
@@ -644,6 +646,7 @@ class HarnessCredentialStore:
         error: str,
         reauth: bool,
         host_id: str | None = None,
+        expected_version: int | None = None,
         account_id: str = "",
     ) -> None:
         """Persist a secret-free refresh failure on the row's metadata.
@@ -651,11 +654,15 @@ class HarnessCredentialStore:
         ``reauth`` marks the grant dead (``needs_reauth``; no automatic retries until the
         user enrolls again, which replaces the metadata). Otherwise the failure counts
         toward an exponential ``next_refresh_attempt_at`` backoff. The lease is released
-        when *host_id* still holds it.
+        when *host_id* still holds it. With *expected_version*, a row whose version moved on
+        (re-enrolled or refreshed meanwhile) is left untouched: a stale failure must never
+        poison a newer credential.
         """
         now = now_epoch()
 
-        def _patch(meta: dict[str, Any]) -> dict[str, Any]:
+        def _patch(meta: dict[str, Any]) -> dict[str, Any] | None:
+            if expected_version is not None and int(meta.get("version") or 1) != expected_version:
+                return None
             patched = dict(meta)
             if host_id is not None and meta.get("refresh_lease_host_id") == host_id:
                 patched["refresh_lease_host_id"] = None

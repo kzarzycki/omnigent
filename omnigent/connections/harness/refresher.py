@@ -37,6 +37,7 @@ import contextlib
 import json
 import logging
 import os
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -80,7 +81,17 @@ _TOKEN_URL_ENV = {
 }
 
 #: OAuth error codes that mean the refresh token itself is dead.
-_REAUTH_ERRORS = frozenset({"invalid_grant", "invalid_token", "unauthorized_client"})
+_REAUTH_ERRORS = frozenset(
+    {
+        "invalid_grant",
+        "invalid_token",
+        "unauthorized_client",
+        # OpenAI Codex: the rotating refresh token was already spent / expired / revoked.
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh_token_invalidated",
+    }
+)
 
 
 def server_refresh_enabled() -> bool:
@@ -155,8 +166,9 @@ def _classify_error(resp: httpx.Response) -> RefreshError:
             code = err.strip().lower()
     if code in _REAUTH_ERRORS:
         return RefreshError(code, reauth=True)
-    if resp.status_code in (400, 401, 403) and not code:
+    if resp.status_code in (400, 401) and not code:
         # A definite client-side rejection with no usable detail: the grant is unusable.
+        # (403 without a code is typically a proxy/WAF edge block: transient, so not here.)
         return RefreshError(f"http_{resp.status_code}", reauth=True)
     return RefreshError(f"http_{resp.status_code}", reauth=False)
 
@@ -242,7 +254,7 @@ class HarnessTokenRefresher:
         self._store = store
         self._client_factory = client_factory or (lambda: httpx.Client(trust_env=True))
         self._lead_s = lead_s if lead_s is not None else refresh_lead_s()
-        self._holder = holder_id
+        self._holder_prefix = holder_id
 
     # -- decision ---------------------------------------------------------------
 
@@ -289,8 +301,11 @@ class HarnessTokenRefresher:
     def _refresh_locked(
         self, user_id: str, harness: str, *, force: bool = False
     ) -> RefreshOutcome:
+        # A unique holder per attempt: the store lease is re-entrant for the same holder id, so
+        # a shared constant would let two replicas (or two concurrent calls) both "win" it.
+        holder = f"{self._holder_prefix}-{uuid.uuid4().hex}"
         leased = self._store.acquire_refresh_lease(
-            user_id, harness, host_id=self._holder, ttl_s=_LEASE_TTL_S
+            user_id, harness, host_id=holder, ttl_s=_LEASE_TTL_S
         )
         if leased is None or leased.payload is None:
             return RefreshOutcome(STATUS_BUSY, detail="lease_unavailable")
@@ -305,17 +320,17 @@ class HarnessTokenRefresher:
             },
             now_epoch(),
         ):
-            self._release(user_id, harness)
+            self._release(user_id, harness, holder)
             return RefreshOutcome(STATUS_FRESH)
         refresh_token = _has_refresh_token(harness, leased.payload)
         if refresh_token is None:
-            self._release(user_id, harness)
+            self._release(user_id, harness, holder)
             return RefreshOutcome(STATUS_SKIPPED, detail="no_refresh_token")
         try:
             with self._client_factory() as client:
                 data = _post_refresh(client, harness, refresh_token)
         except RefreshError as exc:
-            return self._record_failure(user_id, harness, exc)
+            return self._record_failure(user_id, harness, exc, holder, leased.version)
         now = now_epoch()
         merged = (
             _merge_claude(leased.payload, data, now)
@@ -328,28 +343,35 @@ class HarnessTokenRefresher:
                 harness,
                 expected_version=leased.version,
                 payload=merged,
-                host_id=self._holder,
+                host_id=holder,
             )
         except CredentialConflictError:
             # Lost the race (re-enrolled, revoked or lease expired): never retry with the
             # now-stale refresh token; the next sweep re-reads the row.
             _logger.warning("harness refresh for %s lost the CAS race", harness)
-            self._release(user_id, harness)
+            self._release(user_id, harness, holder)
             return RefreshOutcome(STATUS_BUSY, detail="cas_conflict")
         except HarnessCredentialError:
-            self._release(user_id, harness)
+            self._release(user_id, harness, holder)
             return RefreshOutcome(STATUS_FAILED, detail="invalid_refreshed_payload")
         return RefreshOutcome(STATUS_REFRESHED, version=updated.version)
 
-    def _release(self, user_id: str, harness: str) -> None:
+    def _release(self, user_id: str, harness: str, holder: str) -> None:
         with contextlib.suppress(Exception):
-            self._store.release_refresh_lease(user_id, harness, host_id=self._holder)
+            self._store.release_refresh_lease(user_id, harness, host_id=holder)
 
-    def _record_failure(self, user_id: str, harness: str, exc: RefreshError) -> RefreshOutcome:
+    def _record_failure(
+        self, user_id: str, harness: str, exc: RefreshError, holder: str, expected_version: int
+    ) -> RefreshOutcome:
         """Persist a failure: dead grants stop for good, transient ones back off."""
         with contextlib.suppress(Exception):
             self._store.record_refresh_failure(
-                user_id, harness, error=exc.code, reauth=exc.reauth, host_id=self._holder
+                user_id,
+                harness,
+                error=exc.code,
+                reauth=exc.reauth,
+                host_id=holder,
+                expected_version=expected_version,
             )
         _logger.warning("harness %s refresh failed: %s (reauth=%s)", harness, exc.code, exc.reauth)
         return RefreshOutcome(

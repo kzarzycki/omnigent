@@ -205,3 +205,13 @@ def test_setup_token_flag_is_claude_only_and_rejects_bad_tokens(
     bad = _run("push", "claude", "--setup-token", "--stdin", input="sk-ant-api03-WRONGSECRET")
     assert bad.exit_code != 0
     assert "WRONGSECRET" not in bad.output
+
+
+def test_setup_token_flag_rejects_oauth_json_and_prefix_only(
+    store: HarnessCredentialStore,
+) -> None:
+    """F6: --setup-token never silently enrolls an OAuth JSON login or the bare prefix."""
+    oauth = json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}})
+    assert _run("push", "claude", "--setup-token", "--stdin", input=oauth).exit_code != 0
+    assert _run("push", "claude", "--setup-token", "--stdin", input="sk-ant-oat01-").exit_code != 0
+    assert store.get_subscription("alice@example.com", "claude") is None

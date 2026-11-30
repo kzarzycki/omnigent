@@ -41,6 +41,7 @@ from tests.server.routes.test_harness_credentials import (
     _make_jwt,
     _ManagedHost,
     _MultiHostStore,
+    _sample_antigravity,
     _sample_claude,
     _sample_codex,
 )
@@ -419,3 +420,159 @@ def test_broker_refreshes_near_expiry_before_vending(db_uri: str) -> None:
     assert body["payload"]["claudeAiOauth"]["accessToken"] == "sk-ant-oat01-NEWACCESS"
     assert "refreshToken" not in body["payload"]["claudeAiOauth"]
     assert "NEWREFRESH" not in resp.text
+
+
+# -- review fixes F1-F7 (#2407) ------------------------------------------------------
+
+
+def _blocking_provider(entered: Any, release: Any, *responses: httpx.Response) -> _FakeProvider:
+    class _Blocking(_FakeProvider):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            entered.set()
+            assert release.wait(timeout=10)
+            return super().__call__(request)
+
+    return _Blocking(*responses)
+
+
+@pytest.mark.parametrize("shared_instance", [False, True])
+def test_default_refreshers_never_double_spend_concurrently(
+    store: HarnessCredentialStore, shared_instance: bool
+) -> None:
+    """F1: two replicas (default holder) or two calls on one instance spend the token once."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    store.upsert_subscription(USER, "claude", _near_expiry_claude())
+    entered, release = threading.Event(), threading.Event()
+    provider = _blocking_provider(entered, release, _ok_claude(), _ok_claude())
+    first = HarnessTokenRefresher(store, client_factory=provider.factory())
+    second = (
+        first
+        if shared_instance
+        else HarnessTokenRefresher(store, client_factory=provider.factory())
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(first.refresh_if_needed, USER, "claude")
+        assert entered.wait(timeout=10)  # the first POST is in flight, holding the lease
+        contender = second.refresh_if_needed(USER, "claude")
+        release.set()
+        winner = running.result(timeout=10)
+    assert contender.status == STATUS_BUSY
+    assert winner.status == STATUS_REFRESHED
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.Response(400, json={"error": "invalid_grant"}),
+        httpx.Response(503),
+    ],
+)
+def test_stale_failure_does_not_poison_reenrolled_credential(
+    store: HarnessCredentialStore, failure: httpx.Response
+) -> None:
+    """F3: a failure from a superseded version leaves the newer credential untouched."""
+    store.upsert_subscription(USER, "claude", _near_expiry_claude())
+
+    class _ReenrollThenFail(_FakeProvider):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            store.upsert_subscription(USER, "claude", _sample_claude(now_epoch() + 99999))
+            return super().__call__(request)
+
+    provider = _ReenrollThenFail(failure)
+    refresher = HarnessTokenRefresher(store, client_factory=provider.factory())
+    refresher.refresh_if_needed(USER, "claude")
+    row = store.get_subscription(USER, "claude")
+    assert row is not None and row.version == 2
+    assert row.needs_reauth is False
+    assert row.refresh_error is None
+    assert row.next_refresh_attempt_at is None
+
+
+def test_classify_error_codex_codes_and_waf_403() -> None:
+    """F5: codex revocation codes need reauth; a bare 403 (edge block) is transient."""
+    from omnigent.connections.harness.refresher import _classify_error
+
+    for code in ("refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"):
+        exc = _classify_error(httpx.Response(401, json={"error": {"code": code}}))
+        assert exc.reauth is True and exc.code == code
+    waf = _classify_error(httpx.Response(403, text="<html>Forbidden</html>"))
+    assert waf.reauth is False
+
+
+def test_prefix_only_setup_token_is_rejected() -> None:
+    """F6: the bare prefix is not a token."""
+    with pytest.raises(HarnessCredentialError):
+        normalize_claude_payload({"setup_token": "sk-ant-oat01-"})
+
+
+def test_setup_token_materialized_login_counts_as_authenticated(
+    store: HarnessCredentialStore, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: the refresh-less materialized file is recognized by the login detector."""
+    from omnigent.onboarding import ambient
+    from omnigent.onboarding.harness_readiness import _claude_code_login_configured
+
+    test_setup_token_materializes_to_credentials_file(store, tmp_path)
+    creds = tmp_path / ".claude" / ".credentials.json"
+    assert ambient.claude_auth_has_credential(creds) is True
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: tmp_path))
+    assert _claude_code_login_configured() is True
+
+
+def test_server_refresh_blocks_host_refresh_for_rotating_harnesses(db_uri: str) -> None:
+    """F2: with a refresher, include_refresh and write-back stay 403 for claude/codex."""
+    store = HarnessCredentialStore(db_uri, LocalKeySecretCipher.from_raw_key(os.urandom(32)))
+    store.upsert_subscription(USER, "claude", _sample_claude(now_epoch() + 99999))
+    store.upsert_subscription(USER, "codex", _sample_codex(now_epoch() + 99999))
+    store.upsert_subscription(USER, "antigravity", _sample_antigravity())
+    refresher = HarnessTokenRefresher(store, client_factory=_FakeProvider().factory())
+    hosts = _MultiHostStore({("h1", "tok"): USER})
+    app = FastAPI()
+    app.include_router(
+        create_harness_credentials_router(
+            store,
+            hosts,  # type: ignore[arg-type]
+            auth_provider=_HeaderAuthProvider(),
+            host_refresh_harnesses=("claude", "codex", "antigravity"),
+            refresher=refresher,
+        ),
+        prefix="/v1",
+    )
+    client = TestClient(app)
+    headers = {"X-Omnigent-Host-Token": "tok"}
+    for harness in ("claude", "codex"):
+        resp = client.get(
+            f"/v1/hosts/h1/credentials/harness/{harness}?include_refresh=true", headers=headers
+        )
+        assert resp.status_code == 403, resp.text
+        assert "refresh" not in resp.text.lower() or "NEWREFRESH" not in resp.text
+        put = client.put(
+            f"/v1/hosts/h1/credentials/harness/{harness}",
+            headers=headers,
+            json={"expected_version": 1, "payload": {}},
+        )
+        assert put.status_code == 403, put.text
+    agy = client.get(
+        "/v1/hosts/h1/credentials/harness/antigravity?include_refresh=true", headers=headers
+    )
+    assert agy.status_code == 200, agy.text
+
+
+def test_http_exception_responses_are_no_store(db_uri: str) -> None:
+    """F7: raised HTTPException 400s carry Cache-Control: no-store too."""
+    store = HarnessCredentialStore(db_uri, LocalKeySecretCipher.from_raw_key(os.urandom(32)))
+    app = FastAPI()
+    app.include_router(
+        create_harness_credentials_router(store, None, auth_provider=_HeaderAuthProvider()),
+        prefix="/v1",
+    )
+    client = TestClient(app, headers={"X-Test-User": USER})
+    bad = client.put(
+        "/v1/credentials/harnesses/claude", json={"payload": {"setup_token": "sk-ant-oat01-"}}
+    )
+    assert bad.status_code == 400
+    assert bad.headers["cache-control"] == "no-store"
