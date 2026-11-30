@@ -2071,19 +2071,20 @@ def _observe_burn_rate_usage(
     *,
     model: str | None,
     conv: Conversation | None,
-    policy_cost_growth: float = 0.0,
+    usd_growth: float | None = None,
 ) -> None:
     """
     Feed one usage write to the burn-rate circuit breaker, when it is on.
 
     In memory only: no database query or write on this path. The spend is
-    ``max(display delta, policy delta)``, so a claude-native session's in-flight
-    sub-agent cost trips early without counting twice once the display total catches up.
+    the growth of the high-water cost (``max(display, policy)``) when the caller supplies
+    ``usd_growth``, so a claude-native session's in-flight sub-agent cost trips early
+    without counting twice once the display total catches up.
 
     :param growth: Increase per ``session_usage`` key.
     :param model: Model the growth is attributed to.
     :param conv: The session row, or ``None`` (nothing is recorded).
-    :param policy_cost_growth: Increase of the enforcement cost (``policy_cost_usd``).
+    :param usd_growth: Increase of the high-water cost; ``None`` uses ``total_cost_usd`` growth.
     """
     breaker = get_circuit_breaker()
     if breaker is None or conv is None:
@@ -2091,7 +2092,10 @@ def _observe_burn_rate_usage(
     try:
         breaker.observe_usage(
             conv,
-            usd=max(float(growth.get("total_cost_usd") or 0.0), policy_cost_growth, 0.0),
+            usd=max(
+                float(growth.get("total_cost_usd") or 0.0) if usd_growth is None else usd_growth,
+                0.0,
+            ),
             input_tokens=growth.get("input_tokens") or 0,
             output_tokens=growth.get("output_tokens") or 0,
             cache_read_tokens=growth.get("cache_read_input_tokens") or 0,
@@ -2674,7 +2678,11 @@ def _persist_native_cumulative_usage(
         growth,
         model=model_name if isinstance(model_name, str) else None,
         conv=conv,
-        policy_cost_growth=float(current.get("policy_cost_usd", 0.0) or 0.0) - old_policy_cost,
+        usd_growth=max(
+            float(current.get("total_cost_usd", 0.0) or 0.0),
+            float(current.get("policy_cost_usd", 0.0) or 0.0),
+        )
+        - max(old_cost, old_policy_cost),
     )
     # Per-user daily rollup. Native reports cumulative totals, so the turn's
     # delta is the increase in cumulative cost. Uses the authoritative

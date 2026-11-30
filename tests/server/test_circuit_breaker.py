@@ -552,8 +552,19 @@ async def test_usage_chokepoints_feed_the_breaker(harness: Harness) -> None:
         native.id, {"cumulative_cost_usd": 2.0, "policy_cost_usd": 2.0}, harness.store
     )
     snap = harness.breaker.backend.snapshot_session(native.id, 600, 120)
-    # Display grew 1.5 while policy stayed put: counted as 1.5, never 2.0 + 1.5.
-    assert snap is not None and snap.usd == pytest.approx(2.0 + 1.5)
+    # Display caught up to the policy figure: the high-water mark is unchanged, so nothing new.
+    assert snap is not None and snap.usd == pytest.approx(2.0)
+
+    # Real spend of 3.00 is recorded as 3.00, never 3.00 + 2.50 (in-flight, then settled).
+    settled = harness.session()
+    orchestration._persist_native_cumulative_usage(
+        settled.id, {"cumulative_cost_usd": 0.5, "policy_cost_usd": 3.0}, harness.store
+    )
+    orchestration._persist_native_cumulative_usage(
+        settled.id, {"cumulative_cost_usd": 3.0, "policy_cost_usd": 3.0}, harness.store
+    )
+    snap = harness.breaker.backend.snapshot_session(settled.id, 600, 120)
+    assert snap is not None and snap.usd == pytest.approx(3.0)
 
     # Rate limits ride the native report too.
     orchestration._persist_native_cumulative_usage(
@@ -571,6 +582,7 @@ async def test_usage_chokepoints_feed_the_breaker(harness: Harness) -> None:
     assert user is not None and {r.root_conversation_id for r in user.roots} == {
         root.id,
         native.id,
+        settled.id,
     }
 
     # Tool calls from either path reach the retry-loop ring.
@@ -587,3 +599,81 @@ async def test_usage_chokepoints_feed_the_breaker(harness: Harness) -> None:
     set_circuit_breaker(None)
     orchestration._observe_burn_rate_usage({"total_cost_usd": 99.0}, model="m", conv=root)
     await orchestration._observe_burn_rate_tool_call(root.id, "function_call", {"name": "x"})
+
+
+@pytest.mark.asyncio
+async def test_user_fleet_cuts_by_the_tripped_signal_not_usd(harness: Harness) -> None:
+    innocent = harness.session()
+    runaways = [harness.session() for _ in range(3)]
+    harness.breaker.observe_usage(
+        innocent,
+        usd=0.5,
+        input_tokens=10_000,
+        output_tokens=0,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        model="m",
+    )
+    for runaway in runaways:  # unpriced: 0 USD, 1.8M raw tokens but only 180k weighted
+        harness.breaker.observe_usage(
+            runaway,
+            usd=0.0,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=1_800_000,
+            cache_write_tokens=0,
+            model="m",
+        )
+    await harness.breaker.drain()
+
+    [interrupt] = harness.actions_of("interrupt")[:1]
+    assert interrupt["signal"] == "raw_tokens" and interrupt["scope"] == "user"
+    assert innocent.id not in harness.actions.interrupted
+    assert harness.actions.interrupted
+    assert set(harness.actions.interrupted) <= {r.id for r in runaways}
+
+
+@pytest.mark.asyncio
+async def test_user_trip_from_a_snoozed_session_still_cuts_the_others(harness: Harness) -> None:
+    snoozed = harness.session()
+    first = harness.session()
+    second = harness.session()
+    harness.burn(first, 4.9)
+    harness.burn(second, 4.9)
+    await harness.breaker.resume(snoozed.id, snooze_seconds=300)
+
+    harness.burn(snoozed, 4.0)  # the snoozed session's sample pushes the fleet to 13.8 USD
+    await harness.breaker.drain()
+
+    assert harness.actions.interrupted
+    assert snoozed.id not in harness.actions.interrupted
+    assert set(harness.actions.interrupted) <= {first.id, second.id}
+
+
+def test_session_info_cache_is_safe_across_threads(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from omnigent.server import circuit_breaker as module
+
+    monkeypatch.setattr(module, "_SESSION_INFO_CACHE_MAX", 4)
+    convs = [harness.session() for _ in range(40)]
+    errors: list[BaseException] = []
+
+    def work(chunk: list[Any]) -> None:
+        try:
+            for _ in range(20):
+                for conv in chunk:
+                    harness.breaker.knows(conv.id)
+                    harness.breaker._info(conv)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(convs[i::4],)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert len(harness.breaker._infos) <= 4

@@ -224,10 +224,14 @@ class CircuitBreaker:
 
     async def drain(self, *, watchdogs: bool = False) -> None:
         """Wait for every scheduled cut (and, with ``watchdogs``, every watchdog) to finish."""
-        while any(not task.done() for task in list(self._tasks)) or (
+        while any(not task.done() for task in self._task_list()) or (
             watchdogs and any(not task.done() for task in list(self._watchdogs.values()))
         ):
             await asyncio.sleep(0.001)
+
+    def _task_list(self) -> list[Any]:
+        with self._lock:
+            return list(self._tasks)
 
     def _default_owner(self, conv: Conversation) -> str | None:
         from omnigent.server.harness_telemetry import session_owner
@@ -304,10 +308,12 @@ class CircuitBreaker:
 
     def knows(self, session_id: str) -> bool:
         """Whether the session's owner and harness are already resolved (no lookup needed)."""
-        return session_id in self._infos
+        with self._lock:
+            return session_id in self._infos
 
     def _info_for_id(self, session_id: str) -> _SessionInfo | None:
-        known = self._infos.get(session_id)
+        with self._lock:
+            known = self._infos.get(session_id)
         if known is not None:
             return None if known.excluded else known
         conv = self._store.get_conversation(session_id)
@@ -350,7 +356,8 @@ class CircuitBreaker:
 
     def _info(self, conv: Conversation) -> _SessionInfo | None:
         """Resolve a session's owner, harness and exclusion once; ``None`` when excluded."""
-        info = self._infos.get(conv.id)
+        with self._lock:
+            info = self._infos.get(conv.id)
         if info is None:
             owner = self._owner_resolver(conv)
             info = _SessionInfo(
@@ -359,9 +366,10 @@ class CircuitBreaker:
                 harness=self._harness_resolver(conv) or "unknown",
                 excluded=self._is_excluded(conv, owner),
             )
-            if len(self._infos) >= _SESSION_INFO_CACHE_MAX:
-                self._infos.pop(next(iter(self._infos)))
-            self._infos[conv.id] = info
+            with self._lock:
+                if conv.id not in self._infos and len(self._infos) >= _SESSION_INFO_CACHE_MAX:
+                    self._infos.pop(next(iter(self._infos)), None)
+                info = self._infos.setdefault(conv.id, info)
         return None if info.excluded else info
 
     def _is_excluded(self, conv: Conversation, owner: str | None) -> bool:
@@ -583,13 +591,14 @@ class CircuitBreaker:
             "warn" if trip.warn else "trip",
         )
         with self._lock:
-            if self._snoozed.get(trip.root_conversation_id, 0.0) > now:
+            if trip.scope == "session" and self._snoozed.get(trip.root_conversation_id, 0.0) > now:
                 return
             last = self._last_notice.get(notice_key, -math.inf)
             if now - last < self.setting.window_seconds:
                 return
             if (
-                not trip.warn
+                trip.scope == "session"
+                and not trip.warn
                 and mode is BreakerMode.ENFORCE
                 and self._fence_in_memory(trip.root_conversation_id)
             ):
@@ -656,12 +665,14 @@ class CircuitBreaker:
         assert trip.user_id is not None
         user = self.backend.snapshot_user(trip.user_id, setting.window_seconds)
         with self._lock:
+            now = self._clock()
             fenced = {
                 root
                 for root in (user.roots if user else ())
                 if self._fence_in_memory(root.root_conversation_id)
+                or self._snoozed.get(root.root_conversation_id, 0.0) > now
             }
-        # Roots already fenced are being cut; only the rest can still be chosen.
+        # Roots already fenced or snoozed are skipped; only the rest can still be chosen.
         roots = [root for root in (user.roots if user else ()) if root not in fenced]
         chosen = _roots_to_cut(trip, roots, setting.warn_ratio)
         out: dict[str, list[str]] = {}
@@ -798,15 +809,18 @@ class CircuitBreaker:
                 logger.error("circuit breaker tripped with no event loop to act on; not cutting")
                 return
             future = asyncio.run_coroutine_threadsafe(coroutine, loop)
-            self._tasks.add(future)
+            with self._lock:
+                self._tasks.add(future)
             future.add_done_callback(self._task_done)
             return
         task = asyncio.ensure_future(coroutine)
-        self._tasks.add(task)
+        with self._lock:
+            self._tasks.add(task)
         task.add_done_callback(self._task_done)
 
     def _task_done(self, task: Any) -> None:
-        self._tasks.discard(task)
+        with self._lock:
+            self._tasks.discard(task)
         try:
             task.result()
         except asyncio.CancelledError:
@@ -922,12 +936,18 @@ def _roots_to_cut(trip: _Trip, roots: list[RootBurn], warn_ratio: float) -> list
     """
     The highest-burning active roots whose removal brings the fleet under the warn level.
 
-    ``roots`` is already in descending burn order and holds only roots that burned in
-    the window, so idle sessions are never selected. The quota signal has no per-root
-    share, so it cuts the top burner only.
+    ``roots`` holds only roots that burned in the window, so idle sessions are never
+    selected; it is re-sorted here by the tripped signal, descending. The quota signal
+    has no per-root share, so it cuts the top token burner only.
     """
     if not roots:
         return []
+    keys = {
+        "usd": lambda r: (r.usd, r.weighted_tokens, r.raw_tokens),
+        "weighted_tokens": lambda r: (r.weighted_tokens, r.raw_tokens, r.usd),
+        "raw_tokens": lambda r: (r.raw_tokens, r.weighted_tokens, r.usd),
+    }
+    roots = sorted(roots, key=keys.get(trip.signal, keys["weighted_tokens"]), reverse=True)
     if trip.signal not in ("usd", "weighted_tokens", "raw_tokens"):
         return roots[:1]
     attribute = {"usd": "usd", "weighted_tokens": "weighted_tokens", "raw_tokens": "raw_tokens"}[
