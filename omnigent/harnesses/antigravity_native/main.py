@@ -990,6 +990,8 @@ async def _launch_and_record(
     # ``seed_isolated_agy_home`` — in the isolated dir agy actually reads under
     # ``--gemini_dir``. Seeding the real ``~/.gemini`` marker as well would write
     # the user's tree for a file this launch never reads.
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=conversation_id if resume else None,
@@ -999,6 +1001,7 @@ async def _launch_and_record(
         headless=headless,
         extra_args=antigravity_args,
         log_dir=bridge_dir,
+        autocompact_tokens=resolve_effective_autocompact_tokens(session_id=session_id),
     )
     # Scope agy to a per-session isolated Gemini dir, exactly as the runner-owned
     # launch does. agy has no --mcp-config flag and ignores every ANTIGRAVITY_* env

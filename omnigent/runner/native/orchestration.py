@@ -7116,7 +7116,6 @@ async def _run_antigravity_reader(
     auth: httpx.Auth | None,
     session_id: str,
     bridge_dir: Path,
-    autocompact_tokens: int | None = None,
 ) -> None:
     """
     Run the agy RPC streaming reader + interaction bridge for one session.
@@ -7149,7 +7148,6 @@ async def _run_antigravity_reader(
         auth=auth,
         session_id=session_id,
         bridge_dir=bridge_dir,
-        autocompact_tokens=autocompact_tokens,
     )
 
 
@@ -7349,6 +7347,8 @@ async def _auto_create_antigravity_terminal(
         else None
     )
 
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
@@ -7363,6 +7363,10 @@ async def _auto_create_antigravity_terminal(
         headless=False,
         extra_args=terminal_launch_args,
         log_dir=bridge_dir,
+        autocompact_tokens=resolve_effective_autocompact_tokens(
+            session_id=session_id,
+            agent_spec=agent_spec,
+        ),
     )
 
     # Wire the Omnigent MCP relay so the wrapped agy gets the sys_* tools
@@ -7545,8 +7549,6 @@ async def _auto_create_antigravity_terminal(
     # refresh-capable auth resolved above. Reuses the same per-session
     # background-task registry, so a session never runs two readers at once and a
     # terminal re-create cancels the prior reader.
-    from omnigent.autocompact import resolve_effective_autocompact_tokens
-
     _reader_task = asyncio.create_task(
         _run_antigravity_reader(
             base_url=server_url,
@@ -7554,10 +7556,6 @@ async def _auto_create_antigravity_terminal(
             auth=_RunnerDatabricksAuth(auth_factory),
             session_id=session_id,
             bridge_dir=bridge_dir,
-            autocompact_tokens=resolve_effective_autocompact_tokens(
-                session_id=session_id,
-                agent_spec=agent_spec,
-            ),
         ),
         name=f"antigravity-reader-{session_id}",
     )

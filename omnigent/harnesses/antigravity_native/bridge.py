@@ -2079,58 +2079,6 @@ def send_interaction_keys_via_tui(
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
 
 
-def inject_slash_command_via_tui(
-    bridge_dir: Path,
-    *,
-    command: str,
-    timeout_s: float = 5.0,
-) -> bool:
-    """Type a single-line slash command into an idle agy TUI pane and submit it.
-
-    Unlike :func:`inject_user_message_via_tui`, this refuses to interrupt an
-    active turn: if the pane shows :data:`_AGY_ACTIVE_MARKER` (or never reaches
-    :data:`_AGY_IDLE_MARKER` within *timeout_s*), it returns ``False`` without
-    sending any keystrokes.
-
-    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
-    :param command: Single-line slash command starting with ``/``, e.g. ``"/compact"``.
-    :param timeout_s: Seconds to wait for the idle footer before giving up.
-    :returns: ``True`` when the command was submitted to an idle composer, else ``False``.
-    :raises ValueError: If *command* does not start with ``/`` or contains control bytes.
-    """
-    if not command.startswith("/"):
-        raise ValueError(f"antigravity-native slash command must start with '/': {command!r}")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in command):
-        raise ValueError(
-            f"antigravity-native slash command must not contain control bytes: {command!r}"
-        )
-    info = read_tmux_info(bridge_dir)
-    if info is None:
-        return False
-    socket_path = info["socket_path"]
-    tmux_target = info["tmux_target"]
-    if not _session_alive(socket_path, tmux_target):
-        return False
-    deadline = time.monotonic() + max(0.0, timeout_s)
-    while True:
-        if not _session_alive(socket_path, tmux_target):
-            return False
-        pane = _capture_pane(socket_path, tmux_target)
-        if _AGY_ACTIVE_MARKER in pane:
-            return False
-        if _AGY_IDLE_MARKER in pane:
-            break
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(_TMUX_POLL_INTERVAL_S)
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
-    _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, command)
-    time.sleep(_PASTE_SETTLE_S)
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
-    return True
-
-
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
     """Provider ``input_ready_probe``: agy's input footer is rendered (idle or mid-turn).
 

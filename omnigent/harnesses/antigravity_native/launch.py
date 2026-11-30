@@ -211,6 +211,7 @@ def build_agy_launch(
     headless: bool = False,
     extra_args: tuple[str, ...] = (),
     log_dir: Path | None = None,
+    autocompact_tokens: int | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the argv and environment overrides for an agy launch.
 
@@ -261,6 +262,8 @@ def build_agy_launch(
     :param extra_args: Additional raw CLI args appended after all generated
         flags, e.g. ``("--print-timeout", "30")``.
     :param log_dir: Private directory for this launch's RPC discovery log.
+    :param autocompact_tokens: Optional central auto-compaction token cap passed
+        via ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` unless explicitly set in env.
     :returns: A ``(argv, env_overrides)`` tuple where *argv* is the full
         command list starting with the agy binary path and *env_overrides*
         is a dict of env variables to layer on top of the process
@@ -279,6 +282,15 @@ def build_agy_launch(
         and AGY_CSRF_TOKEN_ENV not in env_overrides
     ):
         env_overrides[AGY_CSRF_TOKEN_ENV] = secrets.token_urlsafe(32)
+    if autocompact_tokens is not None:
+        from omnigent.autocompact import agy_autocompact_env_override
+
+        env_overrides.update(
+            agy_autocompact_env_override(
+                autocompact_tokens=autocompact_tokens,
+                target_env=env_overrides,
+            )
+        )
     if log_dir is not None:
         argv.append(f"--log-file={log_dir / f'agy-{secrets.token_hex(16)}.log'}")
     if resume:

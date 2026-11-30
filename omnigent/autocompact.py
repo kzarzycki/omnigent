@@ -36,6 +36,7 @@ _CLAUDE_FAMILY_ENV_VARS: Mapping[str, str] = {
 }
 
 CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY = "model_auto_compact_token_limit"
+AGY_AUTOCOMPACT_ENV_VAR = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
 
 # Per-session server setting delivered via RunnerSessionInitEnvelope.
 _session_autocompact_tokens: dict[str, int | None] = {}
@@ -260,6 +261,29 @@ def claude_autocompact_env_override(
         env=target_env,
     )
     return {CLAUDE_AUTOCOMPACT_PCT_ENV_VAR: str(claude_autocompact_pct(parsed, context_window))}
+
+
+def agy_autocompact_env_override(
+    *,
+    autocompact_tokens: int | None,
+    target_env: Mapping[str, str] | None = None,
+    ambient_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Compute ``{AGY_CLI_AUTO_COMPACT_OVERRIDE: "<tokens>"}`` when applicable.
+
+    Returns ``{}`` when *autocompact_tokens* is unset/invalid or when the user
+    already explicitly set ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` in *target_env*
+    or *ambient_env*.
+    """
+    parsed = parse_autocompact_tokens(autocompact_tokens, source="antigravity autocompact_tokens")
+    if parsed is None:
+        return {}
+    if target_env is not None and (target_env.get(AGY_AUTOCOMPACT_ENV_VAR) or "").strip():
+        return {}
+    source_ambient = os.environ if ambient_env is None else ambient_env
+    if (source_ambient.get(AGY_AUTOCOMPACT_ENV_VAR) or "").strip():
+        return {}
+    return {AGY_AUTOCOMPACT_ENV_VAR: str(parsed)}
 
 
 async def fetch_server_autocompact_tokens(client: httpx.AsyncClient) -> int | None:
