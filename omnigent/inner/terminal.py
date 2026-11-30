@@ -2166,6 +2166,22 @@ class TerminalInstance:
 
         self.running = True
         self.launch_cwd = effective_cwd
+        with contextlib.suppress(Exception):
+            out = await self._tmux(
+                "display-message", "-p", "-t", self.tmux_target, "#{pid} #{pane_pid}"
+            )
+            parts = out.strip().split() if isinstance(out, str) else []
+            if parts and parts[0].isdigit():
+                from omnigent.host.osudo.attribution import record_terminal_root
+
+                tmux_pid = int(parts[0])
+                pane_pid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                record_terminal_root(
+                    tmux_pid=tmux_pid,
+                    pane_leader_pid=pane_pid,
+                    runner_pid=os.getpid(),
+                )
+                self._recorded_tmux_pid: int | None = tmux_pid
 
     async def send(
         self,
@@ -2422,6 +2438,13 @@ class TerminalInstance:
                 with contextlib.suppress(RuntimeError):
                     await self._tmux("kill-server")
             self.running = False
+            recorded_pid = getattr(self, "_recorded_tmux_pid", None)
+            if isinstance(recorded_pid, int):
+                with contextlib.suppress(Exception):
+                    from omnigent.host.osudo.attribution import remove_terminal_root
+
+                    remove_terminal_root(recorded_pid)
+                self._recorded_tmux_pid = None
 
             if self._clipboard_bridge is not None:
                 await asyncio.to_thread(self._clipboard_bridge.close)

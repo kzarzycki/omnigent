@@ -43,10 +43,20 @@ from omnigent.stores.approval_store import (
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300.0
 APPROVAL_TIMEOUT_ENV_VAR = "OMNIGENT_APPROVAL_TIMEOUT_SECONDS"
 ENROLMENT_PAGE_PATH = "/settings/passkeys"
+DEFAULT_MAX_PENDING_PER_HOST = 8
 _CHALLENGE_TTL_SECONDS = 120
 _MAX_CHALLENGES = 1024
 _RESOLVED_STATE_TTL_SECONDS = 3600.0
 _MAX_RESOLVED_STATES = 1024
+_WRITABLE_RISK_CODES = frozenset(
+    {
+        "writable_executable",
+        "non_root_executable",
+        "writable_parent_dir",
+        "writable_script_arg",
+    }
+)
+_SUDO_DURABLE_CONSTRAINT_KEYS = ("hid", "argv", "cwd", "ruid", "rgid")
 
 RequestState = Literal["pending", "approved", "denied", "timed_out", "cancelled"]
 
@@ -116,7 +126,7 @@ class ApprovalDecision:
     """Outcome returned to an enforcement point awaiting broker resolution."""
 
     approved: bool
-    status: Literal["approved", "granted", "denied", "timed_out", "no_passkey"]
+    status: Literal["approved", "granted", "denied", "timed_out", "cancelled", "no_passkey"]
     reason: str = ""
     grant: ApprovalGrant | None = None
 
@@ -138,14 +148,36 @@ class PendingApprovalRequest:
     expires_at: int
     future: asyncio.Future[ApprovalDecision] = field(repr=False)
     state: RequestState = "pending"
+    exec_constraints: dict[str, Any] | None = None
+    risk_warnings: list[dict[str, str]] = field(default_factory=list)
+    caller_uid: int | None = None
+    caller_pid: int | None = None
+    unattributed: bool = False
+    grant_use_recorded: bool = False
+
+    def has_writable_path_warning(self) -> bool:
+        """Return True if any warning flags an agent-writable or non-root target path."""
+        return any(warning.get("code") in _WRITABLE_RISK_CODES for warning in self.risk_warnings)
 
     def to_dict(self) -> dict[str, Any]:
-        available_scopes: list[ScopeType] = ["session"] if self.session_id else []
-        if self.host_id:
-            available_scopes.append("host")
-        available_scopes.append("everywhere")
-        default_scope: ScopeType = "session" if self.session_id else "everywhere"
-        return {
+        if self.action_kind == "sudo":
+            available_scopes: list[ScopeType] = []
+            if self.session_id:
+                available_scopes.append("session")
+            if self.host_id:
+                available_scopes.append("host")
+            default_scope: ScopeType = "session" if self.session_id else "host"
+            available_durations: list[DurationKind] = (
+                ["once"] if self.has_writable_path_warning() else ["once", "1h", "until_revoked"]
+            )
+        else:
+            available_scopes = ["session"] if self.session_id else []
+            if self.host_id:
+                available_scopes.append("host")
+            available_scopes.append("everywhere")
+            default_scope = "session" if self.session_id else "everywhere"
+            available_durations = ["once", "1h", "until_revoked"]
+        payload: dict[str, Any] = {
             "id": self.id,
             "action_kind": self.action_kind,
             "target": self.target,
@@ -156,12 +188,23 @@ class PendingApprovalRequest:
             "arguments_preview": self.arguments_preview,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
-            "available_durations": ["once", "1h", "until_revoked"],
+            "available_durations": available_durations,
             "available_scopes": available_scopes,
             "default_duration": "once",
             "default_scope": default_scope,
             "allow_wildcard_lasting": self.action_kind != "sudo",
         }
+        if self.exec_constraints is not None:
+            payload["exec_constraints"] = self.exec_constraints
+        if self.risk_warnings:
+            payload["risk_warnings"] = self.risk_warnings
+        if self.caller_uid is not None:
+            payload["caller_uid"] = self.caller_uid
+        if self.caller_pid is not None:
+            payload["caller_pid"] = self.caller_pid
+        if self.unattributed:
+            payload["unattributed"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -179,6 +222,7 @@ class _PendingApprovalChallenge:
     origin: str
     rp_id: str
     expires_at: float
+    exec_constraints: dict[str, Any] | None = None
 
 
 def _resolve_default_timeout() -> float:
@@ -202,6 +246,7 @@ class ApprovalBroker:
         webauthn_service: WebAuthnService,
         *,
         default_timeout_seconds: float | None = None,
+        max_pending_per_host: int = DEFAULT_MAX_PENDING_PER_HOST,
         clock: Callable[[], int] | None = None,
     ) -> None:
         self.store = store
@@ -212,10 +257,14 @@ class ApprovalBroker:
             if default_timeout_seconds is not None
             else _resolve_default_timeout()
         )
+        self._max_pending_per_host = max(1, max_pending_per_host)
         self._clock: Callable[[], int] = clock or (lambda: int(time.time()))
         self._lock = threading.Lock()
         self._pending: dict[str, PendingApprovalRequest] = {}
         self._resolved_states: dict[str, tuple[str, RequestState, float]] = {}
+        self._resolved_decisions: dict[
+            str, tuple[str, str | None, RequestState, ApprovalDecision, float]
+        ] = {}
         self._challenges: dict[str, _PendingApprovalChallenge] = {}
 
     def now(self) -> int:
@@ -227,7 +276,15 @@ class ApprovalBroker:
                 k: v for k, v in self._challenges.items() if v.expires_at > now_mono
             }
 
-    def _record_resolved_locked(self, request_id: str, user_id: str, state: RequestState) -> None:
+    def _record_resolved_locked(
+        self,
+        request_id: str,
+        user_id: str,
+        state: RequestState,
+        *,
+        host_id: str | None = None,
+        decision: ApprovalDecision | None = None,
+    ) -> None:
         now_mono = time.monotonic()
         if len(self._resolved_states) >= _MAX_RESOLVED_STATES:
             self._resolved_states = {
@@ -241,6 +298,21 @@ class ApprovalBroker:
             state,
             now_mono + _RESOLVED_STATE_TTL_SECONDS,
         )
+        if decision is not None:
+            if len(self._resolved_decisions) >= _MAX_RESOLVED_STATES:
+                self._resolved_decisions = {
+                    k: v for k, v in self._resolved_decisions.items() if v[4] > now_mono
+                }
+                if len(self._resolved_decisions) >= _MAX_RESOLVED_STATES:
+                    oldest_dec_key = next(iter(self._resolved_decisions))
+                    self._resolved_decisions.pop(oldest_dec_key, None)
+            self._resolved_decisions[request_id] = (
+                user_id,
+                host_id,
+                state,
+                decision,
+                now_mono + _RESOLVED_STATE_TTL_SECONDS,
+            )
 
     def _find_matching_grant(
         self,
@@ -251,6 +323,7 @@ class ApprovalBroker:
         session_id: str | None,
         host_id: str | None,
         now: int,
+        exec_constraints: dict[str, Any] | None = None,
     ) -> ApprovalGrant | None:
         live = self.store.list_live_grants(user_id, action_kind=action_kind, now=now)
         for grant in live:
@@ -262,6 +335,7 @@ class ApprovalBroker:
                 session_id=session_id,
                 host_id=host_id,
                 now=now,
+                exec_constraints=exec_constraints,
             ):
                 continue
             if not self.signer.verify_grant(grant, now=now):
@@ -463,31 +537,496 @@ class ApprovalBroker:
             )
         return decision
 
+    def _expire_stale_pending_locked(self, now: int) -> list[PendingApprovalRequest]:
+        expired: list[PendingApprovalRequest] = []
+        for req_id, req in list(self._pending.items()):
+            if req.state == "pending" and req.expires_at <= now:
+                req.state = "timed_out"
+                self._pending.pop(req_id, None)
+                timeout_decision = ApprovalDecision(
+                    approved=False,
+                    status="timed_out",
+                    reason="Approval request timed out",
+                )
+                self._record_resolved_locked(
+                    req_id,
+                    req.user_id,
+                    "timed_out",
+                    host_id=req.host_id,
+                    decision=timeout_decision,
+                )
+                expired.append(req)
+        return expired
+
+    async def submit_request(
+        self,
+        *,
+        user_id: str,
+        action_kind: str,
+        target: str,
+        session_id: str | None,
+        host_id: str | None,
+        harness: str | None,
+        reason: str,
+        arguments_preview: str = "",
+        exec_constraints: dict[str, Any] | None = None,
+        risk_warnings: list[dict[str, str]] | None = None,
+        caller_uid: int | None = None,
+        caller_pid: int | None = None,
+        unattributed: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> tuple[PendingApprovalRequest | None, ApprovalDecision | None]:
+        """Submit an approval request for proxy-safe long-poll enforcement points.
+
+        Returns ``(None, decision)`` immediately when no passkey is enrolled or
+        a live verified grant already covers the request; otherwise registers a
+        pending Inbox card and returns ``(pending, None)``.
+        """
+        now = self.now()
+        passkey_count = await asyncio.to_thread(self.store.count_passkeys, user_id)
+        if passkey_count == 0:
+            await asyncio.to_thread(
+                self.store.append_audit_event,
+                user_id=user_id,
+                event_type="no_passkey",
+                action_kind=action_kind,
+                target=target,
+                session_id=session_id,
+                host_id=host_id,
+                harness=harness,
+                detail={"enrolment_page": ENROLMENT_PAGE_PATH},
+                now=now,
+            )
+            return (
+                None,
+                ApprovalDecision(
+                    approved=False,
+                    status="no_passkey",
+                    reason=(
+                        "Approval required, but no passkey is enrolled. "
+                        f"Enroll a passkey in Settings -> Passkeys ({ENROLMENT_PAGE_PATH}) "
+                        "and retry."
+                    ),
+                ),
+            )
+
+        warnings_list = list(risk_warnings or [])
+        has_writable = any(w.get("code") in _WRITABLE_RISK_CODES for w in warnings_list)
+        if not has_writable:
+            matched = await asyncio.to_thread(
+                self._find_matching_grant,
+                user_id=user_id,
+                action_kind=action_kind,
+                target=target,
+                session_id=session_id,
+                host_id=host_id,
+                now=now,
+                exec_constraints=exec_constraints,
+            )
+            if matched is not None:
+                updated = await asyncio.to_thread(
+                    self.store.record_grant_use,
+                    matched.id,
+                    user_id,
+                    consume=False,
+                    now=now,
+                )
+                await asyncio.to_thread(
+                    self.store.append_audit_event,
+                    user_id=user_id,
+                    event_type="grant_used",
+                    grant_id=matched.id,
+                    action_kind=action_kind,
+                    target=target,
+                    session_id=session_id,
+                    host_id=host_id,
+                    harness=harness,
+                    detail={
+                        "target_pattern": matched.target_pattern,
+                        "scope_type": matched.scope_type,
+                        "scope_value": matched.scope_value,
+                    },
+                    now=now,
+                )
+                return (
+                    None,
+                    ApprovalDecision(
+                        approved=True,
+                        status="granted",
+                        grant=updated or matched,
+                    ),
+                )
+
+        effective_timeout = (
+            timeout_seconds if timeout_seconds is not None else self.default_timeout_seconds
+        )
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[ApprovalDecision] = loop.create_future()
+        request_id = f"apr_{uuid.uuid4().hex}"
+        expires_at = now + max(1, int(effective_timeout))
+        pending = PendingApprovalRequest(
+            id=request_id,
+            user_id=user_id,
+            action_kind=action_kind,
+            target=target,
+            session_id=session_id,
+            host_id=host_id,
+            harness=harness,
+            reason=reason,
+            arguments_preview=arguments_preview[:1024],
+            created_at=now,
+            expires_at=expires_at,
+            future=future,
+            exec_constraints=dict(exec_constraints) if exec_constraints is not None else None,
+            risk_warnings=warnings_list,
+            caller_uid=caller_uid,
+            caller_pid=caller_pid,
+            unattributed=unattributed,
+        )
+        with self._lock:
+            expired = self._expire_stale_pending_locked(now)
+            if host_id is not None:
+                host_pending = sum(
+                    1
+                    for req in self._pending.values()
+                    if req.host_id == host_id and req.state == "pending" and not req.future.done()
+                )
+                if host_pending >= self._max_pending_per_host:
+                    raise ApprovalConflictError(
+                        "Too many pending approval requests for this host",
+                        status_code=429,
+                    )
+            self._pending[request_id] = pending
+        for stale in expired:
+            _resolve_future(
+                stale.future,
+                ApprovalDecision(
+                    approved=False,
+                    status="timed_out",
+                    reason="Approval request timed out",
+                ),
+            )
+            await asyncio.to_thread(
+                self.store.append_audit_event,
+                user_id=stale.user_id,
+                event_type="timed_out",
+                request_id=stale.id,
+                action_kind=stale.action_kind,
+                target=stale.target,
+                session_id=stale.session_id,
+                host_id=stale.host_id,
+                harness=stale.harness,
+                now=now,
+            )
+        await asyncio.to_thread(
+            self.store.append_audit_event,
+            user_id=user_id,
+            event_type="request_created",
+            request_id=request_id,
+            action_kind=action_kind,
+            target=target,
+            session_id=session_id,
+            host_id=host_id,
+            harness=harness,
+            detail={
+                "reason": reason[:512],
+                "risk_warning_count": len(warnings_list),
+                "unattributed": unattributed,
+            },
+            now=now,
+        )
+        return pending, None
+
+    async def wait_for_request(
+        self,
+        *,
+        request_id: str,
+        user_id: str,
+        host_id: str | None = None,
+        timeout_seconds: float = 25.0,
+    ) -> tuple[RequestState, ApprovalDecision | None]:
+        """Long-poll a submitted approval request until resolved, expired, or *timeout_seconds*."""
+        now = self.now()
+        with self._lock:
+            req = self._pending.get(request_id)
+            if req is not None:
+                if req.user_id != user_id or (host_id is not None and req.host_id != host_id):
+                    raise ApprovalNotFoundError("Pending approval request not found")
+                if req.state == "pending" and req.expires_at <= now:
+                    req.state = "timed_out"
+                    self._pending.pop(request_id, None)
+                    timeout_decision = ApprovalDecision(
+                        approved=False,
+                        status="timed_out",
+                        reason="Approval request timed out",
+                    )
+                    self._record_resolved_locked(
+                        request_id,
+                        user_id,
+                        "timed_out",
+                        host_id=req.host_id,
+                        decision=timeout_decision,
+                    )
+                    expired_req: PendingApprovalRequest | None = req
+                else:
+                    expired_req = None
+            else:
+                expired_req = None
+                resolved = self._resolved_decisions.get(request_id)
+                if resolved is not None:
+                    res_user, res_host, res_state, res_decision, res_exp = resolved
+                    if (
+                        res_user == user_id
+                        and (host_id is None or res_host == host_id)
+                        and res_exp > time.monotonic()
+                    ):
+                        return res_state, res_decision
+                raise ApprovalNotFoundError("Pending approval request not found")
+
+        if expired_req is not None:
+            _resolve_future(
+                expired_req.future,
+                ApprovalDecision(
+                    approved=False,
+                    status="timed_out",
+                    reason="Approval request timed out",
+                ),
+            )
+            await asyncio.to_thread(
+                self.store.append_audit_event,
+                user_id=user_id,
+                event_type="timed_out",
+                request_id=request_id,
+                action_kind=expired_req.action_kind,
+                target=expired_req.target,
+                session_id=expired_req.session_id,
+                host_id=expired_req.host_id,
+                harness=expired_req.harness,
+                now=now,
+            )
+            return (
+                "timed_out",
+                ApprovalDecision(
+                    approved=False,
+                    status="timed_out",
+                    reason="Approval request timed out",
+                ),
+            )
+
+        assert req is not None
+        remaining = max(0.05, float(req.expires_at - now))
+        wait_budget = max(0.05, min(timeout_seconds, remaining))
+        try:
+            decision = await asyncio.wait_for(asyncio.shield(req.future), timeout=wait_budget)
+        except TimeoutError:
+            check_now = self.now()
+            timed_out_now = False
+            with self._lock:
+                if req.state == "pending" and req.expires_at <= check_now:
+                    req.state = "timed_out"
+                    self._pending.pop(request_id, None)
+                    timeout_decision = ApprovalDecision(
+                        approved=False,
+                        status="timed_out",
+                        reason="Approval request timed out",
+                    )
+                    self._record_resolved_locked(
+                        request_id,
+                        user_id,
+                        "timed_out",
+                        host_id=req.host_id,
+                        decision=timeout_decision,
+                    )
+                    timed_out_now = True
+            if timed_out_now:
+                _resolve_future(
+                    req.future,
+                    ApprovalDecision(
+                        approved=False,
+                        status="timed_out",
+                        reason="Approval request timed out",
+                    ),
+                )
+                await asyncio.to_thread(
+                    self.store.append_audit_event,
+                    user_id=user_id,
+                    event_type="timed_out",
+                    request_id=request_id,
+                    action_kind=req.action_kind,
+                    target=req.target,
+                    session_id=req.session_id,
+                    host_id=req.host_id,
+                    harness=req.harness,
+                    now=check_now,
+                )
+                return (
+                    "timed_out",
+                    ApprovalDecision(
+                        approved=False,
+                        status="timed_out",
+                        reason="Approval request timed out",
+                    ),
+                )
+            return "pending", None
+
+        if decision.approved and decision.grant is not None:
+            record_use = False
+            with self._lock:
+                if not req.grant_use_recorded:
+                    req.grant_use_recorded = True
+                    record_use = True
+            if record_use:
+                use_now = self.now()
+                consume = decision.grant.duration_kind == "once"
+                updated_grant = await asyncio.to_thread(
+                    self.store.record_grant_use,
+                    decision.grant.id,
+                    user_id,
+                    consume=consume,
+                    now=use_now,
+                )
+                await asyncio.to_thread(
+                    self.store.append_audit_event,
+                    user_id=user_id,
+                    event_type="grant_used",
+                    request_id=request_id,
+                    grant_id=decision.grant.id,
+                    action_kind=req.action_kind,
+                    target=req.target,
+                    session_id=req.session_id,
+                    host_id=req.host_id,
+                    harness=req.harness,
+                    detail={"consumed": consume},
+                    now=use_now,
+                )
+                decision = ApprovalDecision(
+                    approved=True,
+                    status=decision.status,
+                    reason=decision.reason,
+                    grant=updated_grant or decision.grant,
+                )
+                with self._lock:
+                    self._record_resolved_locked(
+                        request_id,
+                        user_id,
+                        "approved",
+                        host_id=req.host_id,
+                        decision=decision,
+                    )
+        final_state: RequestState = (
+            "approved"
+            if decision.approved
+            else ("cancelled" if decision.status == "cancelled" else decision.status)
+            if decision.status in ("denied", "timed_out", "cancelled")
+            else "denied"
+        )
+        return final_state, decision
+
+    def cancel_request(
+        self,
+        *,
+        request_id: str,
+        user_id: str,
+        host_id: str | None = None,
+        reason: str | None = None,
+    ) -> bool:
+        """Cancel a pending request (for example on caller SIGINT/SIGTERM)."""
+        message = (reason or "").strip() or "Cancelled by caller"
+        decision = ApprovalDecision(approved=False, status="cancelled", reason=message)
+        with self._lock:
+            req = self._pending.get(request_id)
+            if req is None:
+                resolved = self._resolved_decisions.get(request_id)
+                if resolved is not None:
+                    res_user, res_host, _, _, res_exp = resolved
+                    if (
+                        res_user == user_id
+                        and (host_id is None or res_host == host_id)
+                        and res_exp > time.monotonic()
+                    ):
+                        return False
+                raise ApprovalNotFoundError("Pending approval request not found")
+            if req.user_id != user_id or (host_id is not None and req.host_id != host_id):
+                raise ApprovalNotFoundError("Pending approval request not found")
+            if req.state != "pending":
+                return False
+            req.state = "cancelled"
+            self._pending.pop(request_id, None)
+            self._record_resolved_locked(
+                request_id,
+                user_id,
+                "cancelled",
+                host_id=req.host_id,
+                decision=decision,
+            )
+        now = self.now()
+        self.store.append_audit_event(
+            user_id=user_id,
+            event_type="cancelled",
+            request_id=req.id,
+            action_kind=req.action_kind,
+            target=req.target,
+            session_id=req.session_id,
+            host_id=req.host_id,
+            harness=req.harness,
+            detail={"reason": message[:512]},
+            now=now,
+        )
+        _resolve_future(req.future, decision)
+        return True
+
     def list_pending(self, user_id: str) -> list[PendingApprovalRequest]:
         """List active pending requests belonging to *user_id*, newest first."""
+        now = self.now()
         with self._lock:
+            expired = self._expire_stale_pending_locked(now)
             items = [
                 req
                 for req in self._pending.values()
                 if req.user_id == user_id and req.state == "pending" and not req.future.done()
             ]
+        for stale in expired:
+            _resolve_future(
+                stale.future,
+                ApprovalDecision(
+                    approved=False,
+                    status="timed_out",
+                    reason="Approval request timed out",
+                ),
+            )
         items.sort(key=lambda r: (r.created_at, r.id), reverse=True)
         return items
 
     def _get_pending_for_user_locked(
         self, request_id: str, user_id: str
     ) -> PendingApprovalRequest:
+        now = self.now()
         req = self._pending.get(request_id)
         if req is not None:
             if req.user_id != user_id:
                 raise ApprovalNotFoundError("Pending approval request not found")
             if req.state != "pending":
                 raise _conflict_for_state(req.state)
+            if req.expires_at <= now:
+                req.state = "timed_out"
+                self._pending.pop(request_id, None)
+                self._record_resolved_locked(
+                    request_id,
+                    user_id,
+                    "timed_out",
+                    host_id=req.host_id,
+                    decision=ApprovalDecision(
+                        approved=False,
+                        status="timed_out",
+                        reason="Approval request timed out",
+                    ),
+                )
+                raise _conflict_for_state("timed_out")
             if req.future.done():
                 state: RequestState = "cancelled" if req.future.cancelled() else "timed_out"
                 req.state = state
                 self._pending.pop(request_id, None)
-                self._record_resolved_locked(request_id, user_id, state)
+                self._record_resolved_locked(request_id, user_id, state, host_id=req.host_id)
                 raise _conflict_for_state(state)
             return req
         resolved = self._resolved_states.get(request_id)
@@ -564,6 +1103,7 @@ class ApprovalBroker:
                 duration=duration,
                 scope_type=scope,
                 scope_value=scope_value,
+                has_writable_path_warning=req.has_writable_path_warning(),
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc
@@ -585,6 +1125,7 @@ class ApprovalBroker:
             duration=duration,
             scope_type=scope,
             scope_value=scope_value,
+            exec_constraints=req.exec_constraints,
         )
         challenge_id = f"ach_{secrets.token_urlsafe(24)}"
         with self._lock:
@@ -603,6 +1144,7 @@ class ApprovalBroker:
                 origin=origin,
                 rp_id=rp_id,
                 expires_at=now_mono + _CHALLENGE_TTL_SECONDS,
+                exec_constraints=req.exec_constraints,
             )
         options = self.webauthn.build_authentication_options(
             rp_id=rp_id,
@@ -648,6 +1190,7 @@ class ApprovalBroker:
                 duration=duration,
                 scope_type=scope,
                 scope_value=scope_value,
+                has_writable_path_warning=req.has_writable_path_warning(),
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc
@@ -670,6 +1213,7 @@ class ApprovalBroker:
             duration=duration,
             scope_type=scope,
             scope_value=scope_value,
+            exec_constraints=req.exec_constraints,
         )
         if recomputed_challenge != challenge_rec.expected_challenge:
             raise ApprovalForbiddenError(
@@ -705,7 +1249,25 @@ class ApprovalBroker:
 
         try:
             grant_id = f"grant_{uuid.uuid4().hex}"
-            expires_at = compute_grant_expiry(duration, created_at=now)
+            expires_at = compute_grant_expiry(
+                duration, created_at=now, action_kind=req.action_kind
+            )
+            signing_constraints: dict[str, Any] | None = None
+            stored_constraints: dict[str, Any] | None = None
+            if req.exec_constraints is not None:
+                durable = {
+                    k: req.exec_constraints[k]
+                    for k in _SUDO_DURABLE_CONSTRAINT_KEYS
+                    if k in req.exec_constraints
+                }
+                if duration == "once":
+                    signing_constraints = dict(req.exec_constraints)
+                    stored_constraints = dict(durable)
+                    if req.exec_constraints.get("argv0_sha256"):
+                        stored_constraints["argv0_sha256"] = req.exec_constraints["argv0_sha256"]
+                else:
+                    signing_constraints = dict(durable)
+                    stored_constraints = dict(durable)
             signed_token = self.signer.sign_grant_claims(
                 grant_id=grant_id,
                 user_id=user_id,
@@ -716,6 +1278,7 @@ class ApprovalBroker:
                 duration_kind=duration,
                 created_at=now,
                 expires_at=expires_at,
+                exec_constraints=signing_constraints,
             )
             grant = ApprovalGrant(
                 id=grant_id,
@@ -730,6 +1293,7 @@ class ApprovalBroker:
                 signed_token=signed_token,
                 created_at=now,
                 expires_at=expires_at,
+                exec_constraints=stored_constraints,
             )
             stored_grant = self.store.create_grant(grant)
             self.store.append_audit_event(
@@ -755,14 +1319,16 @@ class ApprovalBroker:
             _fail_future(req.future, exc)
             raise
 
-        _resolve_future(
-            req.future,
-            ApprovalDecision(
-                approved=True,
-                status="approved",
-                grant=stored_grant,
-            ),
+        decision = ApprovalDecision(
+            approved=True,
+            status="approved",
+            grant=stored_grant,
         )
+        with self._lock:
+            self._record_resolved_locked(
+                req.id, user_id, "approved", host_id=req.host_id, decision=decision
+            )
+        _resolve_future(req.future, decision)
         return stored_grant
 
     def deny(
@@ -790,14 +1356,16 @@ class ApprovalBroker:
         except BaseException as exc:
             _fail_future(req.future, exc)
             raise
-        _resolve_future(
-            req.future,
-            ApprovalDecision(
-                approved=False,
-                status="denied",
-                reason=message,
-            ),
+        decision = ApprovalDecision(
+            approved=False,
+            status="denied",
+            reason=message,
         )
+        with self._lock:
+            self._record_resolved_locked(
+                req.id, user_id, "denied", host_id=req.host_id, decision=decision
+            )
+        _resolve_future(req.future, decision)
         return req
 
     # ── Grants & audit management ─────────────────────────────────

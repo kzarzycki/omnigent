@@ -168,6 +168,14 @@ export function GrantsPage() {
                     </div>
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                       <span>Scope: {formatScope(grant)}</span>
+                      {grant.exec_constraints?.cwd && (
+                        <span>
+                          cwd:{" "}
+                          <code className="font-mono text-foreground">
+                            {grant.exec_constraints.cwd}
+                          </code>
+                        </span>
+                      )}
                       <span>Expires: {formatExpiry(grant)}</span>
                       <span>Approved: {formatTimestamp(grant.created_at)}</span>
                       <span>Last used: {formatTimestamp(grant.last_used_at)}</span>

@@ -1,0 +1,407 @@
+"""Unforgeable session attribution via ``SUDO_UID``, process tree, and runner registries."""
+
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+TERMINAL_ROOTS_FILENAME = "terminal-roots.json"
+_START_STAMP_TOLERANCE_S = 0.05
+_MAX_ANCESTOR_HOPS = 64
+_SUDO_WRAPPER_NAMES = frozenset({"sudo", "omnigent-sudo-gate"})
+
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    """Kernel-observed metadata for one process in the ancestor chain."""
+
+    pid: int
+    ppid: int
+    uid: int
+    started_at: float
+    name: str
+    sid: int | None = None
+
+
+@dataclass(frozen=True)
+class _RunnerEntry:
+    runner_id: str
+    pid: int
+    started_at: float
+    session_id: str
+
+
+@dataclass(frozen=True)
+class CallerAttribution:
+    """Verified Omnigent session attributed to an ``omnigent-sudo-gate`` invocation."""
+
+    session_id: str
+    runner_id: str
+    harness: str | None
+    caller_pid: int
+    caller_uid: int
+    method: str
+
+
+def _stamp_close(left: float, right: float) -> bool:
+    return abs(left - right) <= _START_STAMP_TOLERANCE_S
+
+
+def _current_boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
+def _proc_start_stamp(pid: int) -> float | None:
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        return float(proc.create_time())
+    except (psutil.Error, OSError):
+        return None
+
+
+def _default_process_inspector(pid: int) -> ProcessInfo | None:
+    if pid <= 0:
+        return None
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        uids = proc.uids()
+        started_at = float(proc.create_time())
+        try:
+            sid = os.getsid(pid)
+        except OSError:
+            sid = None
+        return ProcessInfo(
+            pid=pid,
+            ppid=proc.ppid(),
+            uid=int(uids.real),
+            started_at=started_at,
+            name=proc.name(),
+            sid=sid,
+        )
+    except (psutil.Error, OSError):
+        return None
+
+
+def user_data_dir_for_uid(uid: int) -> Path | None:
+    """Resolve the Omnigent data directory (``~/.omnigent``) for *uid* from ``/etc/passwd``."""
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return None
+    if not pw.pw_dir:
+        return None
+    return Path(pw.pw_dir) / ".omnigent"
+
+
+def terminal_roots_path(base_dir: Path | None = None) -> Path:
+    """Return the path to the managed-terminal roots file under ``daemons/``."""
+    root = base_dir if base_dir is not None else Path.home() / ".omnigent"
+    return root / "daemons" / TERMINAL_ROOTS_FILENAME
+
+
+def record_terminal_root(
+    *,
+    tmux_pid: int,
+    pane_leader_pid: int | None,
+    runner_pid: int,
+    base_dir: Path | None = None,
+) -> None:
+    """Record a managed ``tmux`` server/pane -> runner mapping for session attribution."""
+    tmux_started = _proc_start_stamp(tmux_pid)
+    runner_started = _proc_start_stamp(runner_pid)
+    if tmux_started is None or runner_started is None:
+        return
+    pane_started = _proc_start_stamp(pane_leader_pid) if pane_leader_pid else None
+    path = terminal_roots_path(base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries: dict[str, dict[str, Any]] = {}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                entries = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            entries = {}
+
+    boot_id = _current_boot_id()
+    entries[str(tmux_pid)] = {
+        "tmux_pid": tmux_pid,
+        "tmux_started_at": tmux_started,
+        "pane_leader_pid": pane_leader_pid,
+        "pane_started_at": pane_started,
+        "runner_pid": runner_pid,
+        "runner_started_at": runner_started,
+        "boot_id": boot_id,
+        "recorded_at": int(time.time()),
+    }
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def remove_terminal_root(tmux_pid: int, *, base_dir: Path | None = None) -> None:
+    """Remove a managed ``tmux`` root entry on terminal shutdown."""
+    path = terminal_roots_path(base_dir)
+    if not path.exists():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or str(tmux_pid) not in raw:
+            return
+        raw.pop(str(tmux_pid), None)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        return
+
+
+def _load_live_runners(
+    daemons_dir: Path,
+    *,
+    boot_id: str | None,
+    inspector: Callable[[int], ProcessInfo | None],
+    sudo_uid: int,
+) -> dict[int, _RunnerEntry]:
+    """Load verified live runners belonging to *sudo_uid* from ``*.runners`` files."""
+    runners_by_pid: dict[int, _RunnerEntry] = {}
+    if not daemons_dir.is_dir():
+        return runners_by_pid
+
+    for path in sorted(daemons_dir.glob("*.runners")):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            daemon = raw.get("daemon")
+            runners = raw.get("runners")
+            if not isinstance(daemon, dict) or not isinstance(runners, dict):
+                continue
+        except (OSError, ValueError):
+            continue
+        owner_boot = daemon.get("boot_id")
+        if boot_id is not None and owner_boot not in (None, boot_id):
+            continue
+        for runner_id, entry in runners.items():
+            if not isinstance(entry, dict):
+                continue
+            session_id = entry.get("session_id")
+            pid = entry.get("pid")
+            started_at = entry.get("started_at")
+            if (
+                not isinstance(session_id, str)
+                or not session_id
+                or isinstance(pid, bool)
+                or not isinstance(pid, int)
+                or isinstance(started_at, bool)
+                or not isinstance(started_at, (int, float))
+            ):
+                continue
+            proc = inspector(pid)
+            if proc is None or proc.uid != sudo_uid:
+                continue
+            started_float = float(started_at)
+            if not _stamp_close(proc.started_at, started_float):
+                continue
+            runners_by_pid[pid] = _RunnerEntry(
+                runner_id=str(runner_id),
+                pid=pid,
+                started_at=started_float,
+                session_id=session_id,
+            )
+    return runners_by_pid
+
+
+def _load_terminal_roots(
+    daemons_dir: Path,
+    *,
+    boot_id: str | None,
+) -> list[dict[str, Any]]:
+    path = daemons_dir / TERMINAL_ROOTS_FILENAME
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    results: list[dict[str, Any]] = []
+    for entry in raw.values():
+        if not isinstance(entry, dict):
+            continue
+        if boot_id is not None and entry.get("boot_id") not in (None, boot_id):
+            continue
+        results.append(entry)
+    return results
+
+
+def _match_terminal_root(
+    pid: int,
+    started_at: float,
+    roots: list[dict[str, Any]],
+    runners_by_pid: dict[int, _RunnerEntry],
+) -> _RunnerEntry | None:
+    for entry in roots:
+        tmux_match = (
+            entry.get("tmux_pid") == pid
+            and isinstance(entry.get("tmux_started_at"), (int, float))
+            and _stamp_close(started_at, float(entry["tmux_started_at"]))
+        )
+        pane_match = (
+            entry.get("pane_leader_pid") == pid
+            and isinstance(entry.get("pane_started_at"), (int, float))
+            and _stamp_close(started_at, float(entry["pane_started_at"]))
+        )
+        if not (tmux_match or pane_match):
+            continue
+        runner_pid = entry.get("runner_pid")
+        runner_started = entry.get("runner_started_at")
+        if not isinstance(runner_pid, int) or not isinstance(runner_started, (int, float)):
+            continue
+        runner = runners_by_pid.get(runner_pid)
+        if runner is not None and _stamp_close(runner.started_at, float(runner_started)):
+            return runner
+    return None
+
+
+def attribute_caller(
+    sudo_uid: int,
+    *,
+    start_pid: int | None = None,
+    user_data_dir: Path | None = None,
+    boot_id: str | None = None,
+    process_inspector: Callable[[int], ProcessInfo | None] | None = None,
+) -> CallerAttribution | None:
+    """Resolve the calling Omnigent session from kernel process ancestry and runner state.
+
+    Never reads ``OMNIGENT_SESSION_ID`` or caller-supplied arguments. Walks up
+    from ``start_pid`` (default ``os.getppid()``), skips immediate root ``sudo``
+    hops, requires ``uid == sudo_uid`` across caller ancestors, checks live
+    ``RunnerRegistry`` entries and managed ``tmux`` terminal roots, and finally
+    checks the caller's POSIX session leader.
+    """
+    inspector = process_inspector or _default_process_inspector
+    resolved_data_dir = (
+        user_data_dir if user_data_dir is not None else user_data_dir_for_uid(sudo_uid)
+    )
+    if resolved_data_dir is None:
+        return None
+    daemons_dir = resolved_data_dir / "daemons"
+    resolved_boot = boot_id if boot_id is not None else _current_boot_id()
+
+    runners_by_pid = _load_live_runners(
+        daemons_dir,
+        boot_id=resolved_boot,
+        inspector=inspector,
+        sudo_uid=sudo_uid,
+    )
+    if not runners_by_pid:
+        return None
+    term_roots = _load_terminal_roots(daemons_dir, boot_id=resolved_boot)
+
+    current_pid = start_pid if start_pid is not None else os.getppid()
+    seen_pids: set[int] = set()
+    caller_pid: int | None = None
+    in_caller_uid = False
+    skipped_sudo_hops = 0
+
+    for _ in range(_MAX_ANCESTOR_HOPS):
+        if current_pid <= 1 or current_pid in seen_pids:
+            break
+        seen_pids.add(current_pid)
+        info = inspector(current_pid)
+        if info is None:
+            break
+
+        if not in_caller_uid:
+            if info.uid == 0 and info.name in _SUDO_WRAPPER_NAMES and skipped_sudo_hops < 2:
+                skipped_sudo_hops += 1
+                current_pid = info.ppid
+                continue
+            if info.uid != sudo_uid:
+                return None
+            in_caller_uid = True
+            caller_pid = info.pid
+        else:
+            if info.uid != sudo_uid:
+                break
+
+        assert caller_pid is not None
+        direct_runner = runners_by_pid.get(info.pid)
+        if (
+            direct_runner is not None
+            and direct_runner.session_id
+            and _stamp_close(info.started_at, direct_runner.started_at)
+        ):
+            return CallerAttribution(
+                session_id=direct_runner.session_id,
+                runner_id=direct_runner.runner_id,
+                harness=None,
+                caller_pid=caller_pid,
+                caller_uid=sudo_uid,
+                method="direct_ancestor",
+            )
+
+        tmux_runner = _match_terminal_root(info.pid, info.started_at, term_roots, runners_by_pid)
+        if tmux_runner is not None and tmux_runner.session_id:
+            return CallerAttribution(
+                session_id=tmux_runner.session_id,
+                runner_id=tmux_runner.runner_id,
+                harness=None,
+                caller_pid=caller_pid,
+                caller_uid=sudo_uid,
+                method="managed_tmux",
+            )
+
+        current_pid = info.ppid
+
+    # Backgrounded job fallback: intermediate shell exited and reparented child to PID 1,
+    # while POSIX session leader (os.getsid) still names the live runner or tmux pane leader.
+    if caller_pid is not None:
+        caller_info = inspector(caller_pid)
+        sid = caller_info.sid if caller_info is not None else None
+        if sid is not None and sid > 1:
+            sid_info = inspector(sid)
+            if sid_info is not None and sid_info.uid == sudo_uid:
+                sid_runner = runners_by_pid.get(sid_info.pid)
+                if (
+                    sid_runner is not None
+                    and sid_runner.session_id
+                    and _stamp_close(sid_info.started_at, sid_runner.started_at)
+                ):
+                    return CallerAttribution(
+                        session_id=sid_runner.session_id,
+                        runner_id=sid_runner.runner_id,
+                        harness=None,
+                        caller_pid=caller_pid,
+                        caller_uid=sudo_uid,
+                        method="session_leader",
+                    )
+                sid_tmux = _match_terminal_root(
+                    sid_info.pid, sid_info.started_at, term_roots, runners_by_pid
+                )
+                if sid_tmux is not None and sid_tmux.session_id:
+                    return CallerAttribution(
+                        session_id=sid_tmux.session_id,
+                        runner_id=sid_tmux.runner_id,
+                        harness=None,
+                        caller_pid=caller_pid,
+                        caller_uid=sudo_uid,
+                        method="session_leader_tmux",
+                    )
+
+    return None

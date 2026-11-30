@@ -12062,6 +12062,259 @@ def host_token_revoke(
     click.echo(f"Revoked host token for {target_host_id}.")
 
 
+@host.group("osudo")
+def host_osudo() -> None:
+    """Manage /etc/sudoers.d/omnigent and omnigent-sudo-gate on Linux and macOS."""
+
+
+@host_osudo.command("install")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id (defaults to local host identity).")
+@click.option(
+    "--user",
+    "username",
+    default=None,
+    help="Local non-root Unix user allowed to invoke osudo (default: SUDO_USER / current user).",
+)
+@click.option(
+    "--allow",
+    "allowed_commands",
+    multiple=True,
+    required=True,
+    help=(
+        "Allowed command prefix for /etc/sudoers.d/omnigent "
+        "(repeatable, e.g. '/usr/bin/systemctl *')."
+    ),
+)
+@click.option(
+    "--allow-unattributed",
+    is_flag=True,
+    default=False,
+    help="Permit invocations whose caller cannot be traced to an active Omnigent session.",
+)
+@click.option(
+    "--token-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to a 0600 file containing a pre-minted osudo host token.",
+)
+@click.option("--ca-bundle", default=None, help="Optional CA bundle path for TLS verification.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_osudo_install(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    username: str | None,
+    allowed_commands: tuple[str, ...],
+    allow_unattributed: bool,
+    token_file: Path | None,
+    ca_bundle: str | None,
+    as_json: bool,
+) -> None:
+    """Install /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and sudo-gate.yaml."""
+    import getpass
+    import shlex
+    import tempfile
+
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.host.osudo.installer import OsudoInstallError, install_osudo
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    resolved_user = username or os.environ.get("SUDO_USER") or getpass.getuser()
+
+    def _mint_osudo_token() -> str:
+        payload: dict[str, object] = {}
+        if default_name:
+            payload["name"] = default_name
+        try:
+            resp = _httpx.post(
+                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
+                json=payload,
+                headers=_remote_headers(base_url, host_id=target_host_id),
+                timeout=15.0,
+                verify=client_ssl_context(),
+            )
+        except _httpx.HTTPError as exc:
+            raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+        if resp.status_code != 200:
+            detail = ""
+            with contextlib.suppress(ValueError):
+                detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+            raise click.ClickException(
+                f"Server refused osudo token creation (HTTP {resp.status_code})"
+                + (f": {detail}" if detail else "")
+            )
+        return str(resp.json()["token"])
+
+    if os.geteuid() != 0:
+        token_value = (
+            token_file.read_text(encoding="utf-8").strip()
+            if token_file is not None
+            else _mint_osudo_token()
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix="omnigent-osudo-token-")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token_value + "\n")
+        allow_flags = " ".join(f"--allow {shlex.quote(cmd)}" for cmd in allowed_commands)
+        extra = " --allow-unattributed" if allow_unattributed else ""
+        sudo_cmd = (
+            f"sudo {cli_invocation()} host osudo install "
+            f"--server {shlex.quote(base_url)} "
+            f"--host-id {shlex.quote(target_host_id)} "
+            f"--user {shlex.quote(resolved_user)} "
+            f"{allow_flags}{extra} "
+            f"--token-file {shlex.quote(tmp_name)}"
+        )
+        click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
+        click.echo("Run as root to complete installation (then delete the temp token file):")
+        click.echo(f"  {sudo_cmd}")
+        return
+
+    if token_file is not None:
+        token_value = token_file.read_text(encoding="utf-8").strip()
+    else:
+        token_value = _mint_osudo_token()
+
+    try:
+        key_resp = _httpx.get(
+            f"{base_url}/v1/approvals/public-key",
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Failed to fetch approval public key: {exc}") from exc
+    if key_resp.status_code != 200:
+        raise click.ClickException(
+            f"Server did not return /v1/approvals/public-key (HTTP {key_resp.status_code}); "
+            "ensure OMNIGENT_FEATURES includes approval_broker."
+        )
+    key_data = key_resp.json()
+    keys = key_data.get("keys")
+    if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
+        raise click.ClickException("Server returned malformed /v1/approvals/public-key payload")
+    pinned_jwk = keys[0]
+
+    try:
+        result = install_osudo(
+            username=resolved_user,
+            allowed_commands=list(allowed_commands),
+            server_url=base_url,
+            host_id=target_host_id,
+            token=token_value,
+            pinned_public_key=pinned_jwk,
+            allow_unattributed=allow_unattributed,
+            ca_bundle=ca_bundle,
+        )
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2, sort_keys=True))
+        return
+    click.echo(
+        f"Installed omnigent-sudo-gate for {result['username']} (uid {result['allowed_uid']})."
+    )
+    click.echo(f"  sudoers:  {result['sudoers_path']}")
+    click.echo(f"  gate:     {result['gate_path']}")
+    click.echo(f"  wrapper:  {result['wrapper_path']}")
+    click.echo(f"  config:   {result['config_path']}")
+    click.echo(f"  key kid:  {result['pinned_kid']} (sha256:{result['pinned_fingerprint']})")
+    click.echo("Personal sudo rules were not modified.")
+
+
+@host_osudo.command("uninstall")
+@click.option(
+    "--keep-audit-log",
+    is_flag=True,
+    default=False,
+    help="Keep /var/log/omnigent-sudo-gate/audit.jsonl on disk.",
+)
+@click.option(
+    "--revoke-token",
+    is_flag=True,
+    default=False,
+    help="Also revoke this host's osudo token on the server.",
+)
+@click.option("--server", default=None, help="Omnigent server URL (used with --revoke-token).")
+@click.option("--host-id", default=None, help="Host id (used with --revoke-token).")
+@click.pass_context
+def host_osudo_uninstall(
+    ctx: click.Context,
+    keep_audit_log: bool,
+    revoke_token: bool,
+    server: str | None,
+    host_id: str | None,
+) -> None:
+    """Remove /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and root config."""
+    from omnigent.host.osudo.installer import OsudoInstallError, uninstall_osudo
+
+    try:
+        result = uninstall_osudo(keep_audit_log=keep_audit_log)
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if revoke_token:
+        import httpx as _httpx
+
+        from omnigent.chat import _remote_headers
+        from omnigent.util.tls import client_ssl_context
+
+        base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
+        try:
+            resp = _httpx.delete(
+                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
+                headers=_remote_headers(base_url, host_id=target_host_id),
+                timeout=15.0,
+                verify=client_ssl_context(),
+            )
+            if resp.status_code != 200:
+                click.echo(
+                    f"Warning: could not revoke server osudo token (HTTP {resp.status_code}).",
+                    err=True,
+                )
+        except _httpx.HTTPError as exc:
+            click.echo(f"Warning: could not revoke server osudo token: {exc}", err=True)
+
+    click.echo(f"Uninstalled omnigent-sudo-gate ({len(result['removed'])} item(s) removed).")
+
+
+@host_osudo.command("status")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+def host_osudo_status(as_json: bool) -> None:
+    """Show installation state, /etc/sudoers.d/omnigent validation, and config summary."""
+    from omnigent.host.osudo.installer import status_osudo
+
+    info = status_osudo()
+    if as_json:
+        click.echo(json.dumps(info, indent=2, sort_keys=True))
+        return
+    click.echo(f"Installed: {'yes' if info['installed'] else 'no'} ({info['platform']})")
+    for label, entry in info["files"].items():
+        state = f"present ({entry.get('mode', '?')})" if entry["exists"] else "missing"
+        click.echo(f"  {label:8s} {entry['path']} — {state}")
+    if info["sudoers_valid"] is not None:
+        click.echo(f"  visudo:  {'valid' if info['sudoers_valid'] else 'INVALID'}")
+    elif info["sudoers_detail"]:
+        click.echo(f"  visudo:  {info['sudoers_detail']}")
+    if info["allowed_commands"]:
+        click.echo("  allowed commands:")
+        for rule in info["allowed_commands"]:
+            click.echo(f"    - {rule}")
+    if isinstance(info["config"], dict):
+        if "host_id" in info["config"]:
+            click.echo(f"  server:  {info['config'].get('server_url')}")
+            click.echo(f"  host_id: {info['config'].get('host_id')}")
+            click.echo(f"  key kid: {info['config'].get('pinned_kid')}")
+            click.echo(f"  uids:    {info['config'].get('allowed_uids')}")
+        elif info["config"].get("note"):
+            click.echo(f"  config:  {info['config']['note']}")
+
+
 @cli.command(hidden=True)
 def version() -> None:
     """Print the installed Omnigent version."""

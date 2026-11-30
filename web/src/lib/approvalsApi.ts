@@ -26,6 +26,23 @@ export interface PasskeysListResponse {
   first_enrolment_method: "password" | "enrolment_code";
 }
 
+export interface ApprovalRiskWarning {
+  code: string;
+  severity: "warning" | "high";
+  message: string;
+  path?: string | null;
+}
+
+export interface ApprovalExecConstraints {
+  hid: string;
+  argv: string[];
+  cwd: string;
+  ruid: number;
+  rgid: number;
+  nonce?: string;
+  argv0_sha256?: string;
+}
+
 export interface PendingHardApproval {
   id: string;
   action_kind: string;
@@ -42,6 +59,11 @@ export interface PendingHardApproval {
   default_duration: ApprovalDuration;
   default_scope: ApprovalScope;
   allow_wildcard_lasting: boolean;
+  exec_constraints?: ApprovalExecConstraints | null;
+  risk_warnings?: ApprovalRiskWarning[];
+  caller_uid?: number | null;
+  caller_pid?: number | null;
+  unattributed?: boolean;
 }
 
 export interface ApprovalGrant {
@@ -60,6 +82,7 @@ export interface ApprovalGrant {
   revoked_at: number | null;
   last_used_at: number | null;
   use_count: number;
+  exec_constraints?: ApprovalExecConstraints | null;
 }
 
 export interface ApprovalAuditEvent {
