@@ -5818,15 +5818,70 @@ async def test_resumed_cascade_mirrors_unmirrored_trailing_steps_completed_durin
 
 
 @pytest.mark.asyncio
-async def test_resumed_cascade_matches_legacy_response_id_and_closes_mid_turn_restart(
+async def test_resumed_cascade_matches_legacy_response_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
 ) -> None:
     """
     A legacy persisted item without a ``source_id``-derived id still anchors the
-    watermark via ``response_id``, and a restart mid-turn (after USER_INPUT was
-    persisted) keeps ``turn_active`` True so the trailing reply posts ``idle``.
+    watermark via ``response_id`` so already-persisted turns are not replayed.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    old_turn = _build_turn_steps(
+        0, base_step_index=0, user_text="turn 0", reply_text="reply 0", include_tool=False
+    )
+    new_turn = _build_turn_steps(
+        1, base_step_index=2, user_text="turn 1", reply_text="reply 1", include_tool=False
+    )
+
+    sink = _PostSink()
+    monkeypatch.setattr(
+        reader,
+        "stream_agent_state_updates",
+        _FrameScript([_frame([*old_turn, *new_turn])]),
+    )
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    # Turn 0's planner response (stepIndex=1) has only a legacy non-UUIDv5 id
+    # plus response_id; turn 1 is unmirrored.
+    client = _items_mock_client(
+        [{"id": "legacy_random_uuid", "response_id": f"agy_{_CASCADE_ID}_1"}]
+    )
+    async with client:
+        await reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=_noop_pending,
+            poll_interval_s=0.0,
+            stop=_stop_after(1),
+            resume=True,
+        )
+
+    assert sink.message_roles() == ["user", "assistant"]
+    assert sink.statuses() == ["running", "idle"]
+    assert [
+        cast(list[dict[str, Any]], cast(dict[str, Any], data["item_data"])["content"])[0]["text"]
+        for event_type, data in sink.posts
+        if event_type == "external_conversation_item" and data.get("item_type") == "message"
+    ] == ["turn 1", "reply 1"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_cascade_closes_mid_turn_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    A restart mid-turn (after USER_INPUT was persisted) keeps ``turn_active``
+    True so the trailing assistant reply posts ``idle``.
     """
     bridge_dir = _bridge_dir(tmp_path)
     old_turn = _build_turn_steps(
@@ -5835,7 +5890,6 @@ async def test_resumed_cascade_matches_legacy_response_id_and_closes_mid_turn_re
     mid_turn = _build_turn_steps(
         1, base_step_index=2, user_text="turn 1", reply_text="reply 1", include_tool=False
     )
-    # Persist turn 0 via legacy response_id, and turn 1's USER_INPUT via stable_id.
     mid_user_source_id = reader._step_source_id(_CASCADE_ID, mid_turn[0], "message")
     mid_user_stable_id = reader._external_item_stable_id(_SESSION_ID, mid_user_source_id)
 
@@ -5852,12 +5906,7 @@ async def test_resumed_cascade_matches_legacy_response_id_and_closes_mid_turn_re
     async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
         return None
 
-    client = _items_mock_client(
-        [
-            {"id": mid_user_stable_id},
-            {"id": "legacy_random_uuid", "response_id": f"agy_{_CASCADE_ID}_1"},
-        ]
-    )
+    client = _items_mock_client([{"id": mid_user_stable_id}])
     async with client:
         await reader.supervise_reader(
             bridge_dir,
@@ -5872,6 +5921,74 @@ async def test_resumed_cascade_matches_legacy_response_id_and_closes_mid_turn_re
     # Only turn 1's assistant reply and its closing IDLE edge are emitted.
     assert sink.message_roles() == ["assistant"]
     assert sink.statuses() == ["idle"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_cascade_unindexed_steps_do_not_collide_on_fallback_response_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    Unindexed steps fall back to ``response_id = agy_<cascade_id>_0``; resume
+    watermark matching must ignore ``persisted_response_ids`` for unindexed
+    steps so an unmirrored trailing unindexed turn is not dropped.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    turn_1_user = _user_input_real_wire(execution_id="exec-unindexed-1")
+    turn_1_planner = _done_planner("first reply", step_index=1)
+    cast(dict[str, Any], turn_1_planner["metadata"])["executionId"] = "exec-unindexed-1"
+    cast(dict[str, Any], turn_1_planner["metadata"])["sourceTrajectoryStepInfo"].pop(
+        "stepIndex", None
+    )
+
+    turn_2_user = _user_input_real_wire(execution_id="exec-unindexed-2")
+    turn_2_planner = _done_planner("second reply", step_index=3)
+    cast(dict[str, Any], turn_2_planner["metadata"])["executionId"] = "exec-unindexed-2"
+    cast(dict[str, Any], turn_2_planner["metadata"])["sourceTrajectoryStepInfo"].pop(
+        "stepIndex", None
+    )
+
+    # Turn 1's unindexed planner response was persisted with its stable id and
+    # the fallback response_id agy_<cascade_id>_0.
+    turn_1_source_id = reader._step_source_id(_CASCADE_ID, turn_1_planner, "message")
+    turn_1_stable_id = reader._external_item_stable_id(_SESSION_ID, turn_1_source_id)
+
+    sink = _PostSink()
+    monkeypatch.setattr(
+        reader,
+        "stream_agent_state_updates",
+        _FrameScript([_frame([turn_1_user, turn_1_planner, turn_2_user, turn_2_planner])]),
+    )
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    async def _noop_pending(_c: str, _p: int, _pending: PendingInteraction) -> None:
+        return None
+
+    client = _items_mock_client([{"id": turn_1_stable_id, "response_id": f"agy_{_CASCADE_ID}_0"}])
+    async with client:
+        await reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=_noop_pending,
+            poll_interval_s=0.0,
+            stop=_stop_after(1),
+            resume=True,
+        )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant"]
+    assistant_texts = [
+        cast(list[dict[str, Any]], cast(dict[str, Any], data["item_data"])["content"])[0]["text"]
+        for event_type, data in sink.posts
+        if event_type == "external_conversation_item"
+        and data.get("item_type") == "message"
+        and cast(dict[str, Any], data["item_data"]).get("role") == "assistant"
+    ]
+    assert assistant_texts == ["second reply"]
 
 
 @pytest.mark.asyncio

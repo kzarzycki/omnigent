@@ -1653,13 +1653,18 @@ def _step_matches_persisted_items(
     persisted_response_ids: set[str],
 ) -> bool:
     """Return whether any mapped item from *step* is already persisted in Omnigent."""
+    # Unindexed steps fall back to response_id ``agy_<cascade_id>_0``; only
+    # consult response_id when the step has a real index so unindexed turns
+    # cannot collide with earlier persisted steps.
+    has_step_index = _step_index(step) is not None
     for event in map_step_to_events(step, conversation_id=cascade_id):
         source_id = _step_source_id(cascade_id, step, event.data["item_type"])
         if _external_item_stable_id(session_id, source_id) in persisted_ids:
             return True
-        response_id = event.data.get("response_id")
-        if isinstance(response_id, str) and response_id in persisted_response_ids:
-            return True
+        if has_step_index:
+            response_id = event.data.get("response_id")
+            if isinstance(response_id, str) and response_id in persisted_response_ids:
+                return True
     return False
 
 
