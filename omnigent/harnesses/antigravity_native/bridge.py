@@ -1309,6 +1309,17 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
+# Dismissible agy TUI overlays (/context, /skill, /rewind, /artifact) cover the
+# composer and advertise ``esc Close`` in their footer. Matching only the bottom
+# non-empty lines prevents earlier transcript text from triggering a false Escape.
+_AGY_OVERLAY_CLOSE_RE = re.compile(
+    r"(?:^|\s|[·•│|/])esc\s+close(?=$|\s{2,}|\s*[·•│|/])",
+    re.IGNORECASE,
+)
+_AGY_OVERLAY_FOOTER_LINES = 3
+_AGY_PROMPT_FOOTER_LINES = 5
+# How long to wait for the input box to reappear after dismissing an overlay.
+_OVERLAY_DISMISS_TIMEOUT_S = 2.0
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -1724,6 +1735,67 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
+def _agy_prompt_footer_visible(pane: str) -> bool:
+    """Return whether agy's idle or active composer footer is visible at the pane bottom."""
+    non_empty = [line.strip() for line in pane.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    footer = "\n".join(non_empty[-_AGY_PROMPT_FOOTER_LINES:])
+    return _AGY_IDLE_MARKER in footer or _AGY_ACTIVE_MARKER in footer
+
+
+def _is_dismissible_agy_overlay(pane: str) -> bool:
+    """
+    Return whether *pane* shows a dismissible agy TUI overlay (``esc Close``).
+
+    Matches interactive overlays such as ``/context``, ``/skill``, ``/rewind``,
+    and ``/artifact`` whose footer advertises ``esc Close`` while covering the
+    composer. Never matches when the idle/active composer footer is visible, on
+    approval/permission dialogs, or when ``esc Close`` appears only in earlier
+    transcript text or a ``>`` prompt line.
+    """
+    non_empty = [line.strip() for line in pane.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    prompt_footer = "\n".join(non_empty[-_AGY_PROMPT_FOOTER_LINES:])
+    if _AGY_IDLE_MARKER in prompt_footer or _AGY_ACTIVE_MARKER in prompt_footer:
+        return False
+    overlay_footer = non_empty[-_AGY_OVERLAY_FOOTER_LINES:]
+    return any(
+        not line.startswith(">") and _AGY_OVERLAY_CLOSE_RE.search(line) for line in overlay_footer
+    )
+
+
+def _dismiss_agy_overlay(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float = _OVERLAY_DISMISS_TIMEOUT_S,
+) -> bool:
+    """
+    Send ``Escape`` once if a dismissible ``esc Close`` overlay covers the composer.
+
+    Waits up to *timeout_s* for agy's input box footer to reappear after sending
+    ``Escape``. Returns ``False`` immediately without sending any key when no
+    dismissible overlay is detected (including during an active turn or an
+    approval/permission prompt).
+    """
+    pane = _capture_pane(socket_path, tmux_target)
+    if not _is_dismissible_agy_overlay(pane):
+        return False
+    _logger.info("antigravity-native: dismissing open agy TUI overlay before paste")
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Escape")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _session_alive(socket_path, tmux_target):
+            return True
+        updated = _capture_pane(socket_path, tmux_target)
+        if _agy_prompt_footer_visible(updated) and not _is_dismissible_agy_overlay(updated):
+            return True
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+    return True
+
+
 def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
@@ -2013,6 +2085,11 @@ def inject_user_message_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
+    _dismiss_agy_overlay(
+        socket_path,
+        tmux_target,
+        timeout_s=min(_OVERLAY_DISMISS_TIMEOUT_S, max(0.0, deadline - time.monotonic())),
+    )
     _wait_for_agy_prompt_ready(
         socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
     )
@@ -2035,6 +2112,7 @@ def inject_user_message_via_tui(
             _VERIFY_RETRY_INTERVAL_S,
         )
         time.sleep(_VERIFY_RETRY_INTERVAL_S)
+        _dismiss_agy_overlay(socket_path, tmux_target)
 
 
 def send_interaction_keys_via_tui(

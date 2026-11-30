@@ -818,6 +818,7 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_PASTE_SETTLE_S", 0.0)
     monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 0.3)
     monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(_mod, "_OVERLAY_DISMISS_TIMEOUT_S", 0.05)
     monkeypatch.setattr(_mod, "_VERIFY_PROBE_TIMEOUT_S", 0.05)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
@@ -1624,6 +1625,242 @@ def test_inject_user_message_via_tui_short_message_raises_when_not_submitted(
     monkeypatch.setattr("subprocess.run", _fake_run)
     with pytest.raises(RuntimeError, match="draft is still visible"):
         inject_user_message_via_tui(bridge_dir, content="ok", timeout_s=0.5)
+
+
+@pytest.mark.parametrize(
+    ("pane", "expected"),
+    [
+        pytest.param(
+            "Context Usage\n"
+            + "─" * 40
+            + "\nSystem prompt: 12%\nMessages: 34%\n"
+            + "─" * 40
+            + "\nesc Close",
+            True,
+            id="context-overlay",
+        ),
+        pytest.param(
+            "Skills\n"
+            + "─" * 40
+            + "\n> my-skill\n  other-skill\n"
+            + "─" * 40
+            + "\n↑/↓ Navigate · Enter Select · esc Close",
+            True,
+            id="skill-picker-overlay",
+        ),
+        pytest.param(
+            "╭──────────────────────────────╮\n"
+            "│ Artifact Preview             │\n"
+            "│ esc Close                    │\n"
+            "╰──────────────────────────────╯",
+            True,
+            id="boxed-artifact-overlay",
+        ),
+        pytest.param(
+            "Assistant: The idle footer shows ? for shortcuts.\n"
+            "line 2\nline 3\nline 4\nline 5\n"
+            "Rewind\n" + "─" * 40 + "\n> Turn 2\n" + "─" * 40 + "\nEsc Close",
+            True,
+            id="overlay-with-stale-idle-marker-in-transcript",
+        ),
+        pytest.param("", False, id="empty-pane"),
+        pytest.param("> \n? for shortcuts", False, id="idle-composer"),
+        pytest.param("> \nesc to cancel", False, id="active-turn"),
+        pytest.param(
+            "Allow command?\n  ls -la\n1. Yes\n2. Allow for session\n3. Always allow\n4. No\n"
+            "Enter to confirm · esc to cancel",
+            False,
+            id="approval-dialog-with-cancel",
+        ),
+        pytest.param(
+            "Allow command?\n  ls -la\n1. Yes\n2. No\nEnter to select",
+            False,
+            id="approval-dialog-without-cancel",
+        ),
+        pytest.param(
+            "Assistant: We should handle esc Close overlays.\n"
+            "Allow command?\n  pytest tests/\n1. Yes\n2. No\nEnter to confirm",
+            False,
+            id="approval-dialog-with-esc-close-in-transcript",
+        ),
+        pytest.param(
+            "Notice: Press esc Close to exit the help screen.",
+            False,
+            id="prose-sentence-not-footer",
+        ),
+        pytest.param(
+            "─" * 40 + "\n> esc Close\n" + "─" * 40 + "\n? for shortcuts",
+            False,
+            id="user-draft-containing-esc-close",
+        ),
+    ],
+)
+def test_is_dismissible_agy_overlay(pane: str, expected: bool) -> None:
+    """Only bottom-footer ``esc Close`` overlays without an active composer match."""
+    assert _mod._is_dismissible_agy_overlay(pane) is expected
+
+
+@pytest.mark.parametrize(
+    "overlay_pane",
+    [
+        pytest.param(
+            "Context Usage\n" + "─" * 40 + "\nTokens: 42%\n" + "─" * 40 + "\nesc Close",
+            id="context-overlay",
+        ),
+        pytest.param(
+            "Skills\n"
+            + "─" * 40
+            + "\n> my-skill\n  other-skill\n"
+            + "─" * 40
+            + "\n↑/↓ Navigate · Enter Select · esc Close",
+            id="skill-overlay",
+        ),
+    ],
+)
+def test_inject_user_message_via_tui_dismisses_open_overlay_before_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    overlay_pane: str,
+) -> None:
+    """An open ``esc Close`` overlay is dismissed with one Escape before pasting."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "Reply with overlay dismissed"
+    sep = "─" * 40
+    captured: list[list[str]] = []
+    # Model a brief repaint delay: overlay stays visible for one capture after Escape.
+    state = {"pane": overlay_pane, "escape_captures_left": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Close the overlay shortly after Escape, then model normal paste + submit."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if state["escape_captures_left"] > 0:
+                state["escape_captures_left"] -= 1
+                if state["escape_captures_left"] == 0:
+                    state["pane"] = f"{sep}\n> \n{sep}\n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            state["escape_captures_left"] = 2
+        if "paste-buffer" in cmd and "? for shortcuts" in state["pane"]:
+            state["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter" and content in state["pane"]:
+            state["pane"] = f"{sep}\n> \n{sep}\nesc to cancel"
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    escapes = [cmd for cmd in captured if cmd[-1] == "Escape"]
+    assert escapes == [["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Escape"]]
+    # Escape must precede draft-clear (C-a/C-k), load-buffer, paste-buffer, and Enter.
+    assert [cmd[-1] if "send-keys" in cmd else cmd[3] for cmd in captured] == [
+        "Escape",
+        "C-a",
+        "C-k",
+        "load-buffer",
+        "paste-buffer",
+        "Enter",
+    ]
+
+
+def test_inject_user_message_via_tui_does_not_dismiss_approval_dialog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """An approval/permission dialog is never dismissed with Escape."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    approval_pane = (
+        "Allow command?\n"
+        "  rm -rf /tmp/example\n"
+        "1. Yes\n"
+        "2. Allow commands starting with rm for this session\n"
+        "3. Always allow commands starting with rm\n"
+        "4. No\n"
+        "Enter to confirm"
+    )
+    escapes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Keep the approval dialog on screen and record any Escape key."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=approval_pane, stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=0.05)
+    assert escapes == [], "must never send Escape to an approval/permission dialog"
+
+
+def test_inject_user_message_via_tui_does_not_escape_active_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A running turn (``esc to cancel``) never receives Escape before a steer."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    tui = {"pane": "> \nesc to cancel"}
+    escapes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Model mid-turn steer while recording any Escape key."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+        if "paste-buffer" in cmd:
+            tui["pane"] = "> steer while running\nesc to cancel"
+        if cmd[-1] == "Enter":
+            tui["pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content="steer while running", timeout_s=0.5)
+    assert escapes == [], "must never send Escape during an active turn"
+
+
+def test_inject_user_message_via_tui_sends_single_escape_when_overlay_stays_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A stuck overlay gets at most one Escape and then fails loudly on render."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    stuck_overlay = "Context Usage\n" + "─" * 40 + "\nTokens: 42%\n" + "─" * 40 + "\nesc Close"
+    escapes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Keep the overlay open even after Escape."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=stuck_overlay, stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=0.1)
+    assert len(escapes) == 1, "must send Escape at most once for a stuck overlay"
 
 
 # ---------------------------------------------------------------------------
