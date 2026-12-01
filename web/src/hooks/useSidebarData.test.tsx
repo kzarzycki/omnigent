@@ -289,12 +289,14 @@ it("counts pending approval-broker cards in the Inbox badge and tracks them live
   const { result } = renderHook(useSidebarData, { wrapper: brokerWrapper });
   // Three session prompts plus the one broker card.
   await waitFor(() => expect(result.current.inboxCount).toBe(4));
+  expect(result.current.pendingApprovalCount).toBe(4);
   expect(result.current.hardApprovals.map((card) => card.id)).toEqual(["apr_1"]);
 
   // A card created elsewhere raises the badge on the next refresh...
   pending = [hardApproval("apr_1"), hardApproval("apr_2")];
   await act(async () => client.invalidateQueries({ queryKey: ["hard-approvals-pending"] }));
-  await waitFor(() => expect(result.current.inboxCount).toBe(5));
+  await waitFor(() => expect(result.current.pendingApprovalCount).toBe(5));
+  expect(result.current.inboxCount).toBe(5);
   // ...and resolving them drops it again.
   pending = [];
   await act(async () => client.invalidateQueries({ queryKey: ["hard-approvals-pending"] }));

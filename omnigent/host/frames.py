@@ -245,6 +245,7 @@ def classify_launch_refusal(
 class HostFrameKind(str, Enum):
     """All host frame kinds; the value is the JSON wire string."""
 
+    RECOVER_SESSIONS = "host.recover_sessions"
     HELLO = "host.hello"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
@@ -390,7 +391,15 @@ class HostHelloFrame:
     stale_adopted_runners: int = 0
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
+    recover_interrupted_sessions: bool = False
     home_dir: str | None = None
+
+
+@dataclass
+class HostRecoverSessionsFrame:
+    """Host requests reconciliation after its provider has restored local state."""
+
+    runners: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -507,6 +516,7 @@ class HostLaunchRunnerFrame:
     harness_telemetry: dict[str, Any] | None = None
     session_env_handoff_id: str | None = None
     thinking_summaries: bool | None = None
+    recovery: bool = False
     autocompact_tokens: int | None = None
 
 
@@ -1772,7 +1782,8 @@ class HostImportLocalDoneFrame:
 
 
 HostFrame = (
-    HostHelloFrame
+    HostRecoverSessionsFrame
+    | HostHelloFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
     | HostResourcesFrame
@@ -1913,6 +1924,13 @@ def encode_host_frame(frame: HostFrame) -> str:
     :returns: JSON string for the WebSocket text message.
     :raises TypeError: If ``frame`` is not a known host frame type.
     """
+    if isinstance(frame, HostRecoverSessionsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.RECOVER_SESSIONS.value,
+                "runners": list(frame.runners),
+            }
+        )
     if isinstance(frame, HostHelloFrame):
         return _encode_payload(
             {
@@ -1934,6 +1952,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "stale_adopted_runners": frame.stale_adopted_runners,
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
+                "recover_interrupted_sessions": frame.recover_interrupted_sessions,
                 "home_dir": frame.home_dir,
             }
         )
@@ -1983,6 +2002,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.recovery:
+            payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         if frame.harness_telemetry is not None:
@@ -2889,6 +2910,10 @@ def _decode_known_host_frame(
     :raises ValueError: If the kind is unexpectedly unhandled.
     """
     match kind:
+        case HostFrameKind.RECOVER_SESSIONS:
+            return HostRecoverSessionsFrame(
+                runners=_optional_str_list(msg, "runners"),
+            )
         case HostFrameKind.HELLO:
             return _decode_host_hello(msg)
         case HostFrameKind.CONNECTION_ERROR:
@@ -3192,6 +3217,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         stale_adopted_runners=_optional_count(msg, "stale_adopted_runners"),
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
+        recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
         home_dir=_optional_nullable_str(msg, "home_dir"),
     )
 
@@ -3250,6 +3276,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         raise ValueError("autocompact_tokens must be a positive integer or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
+        recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
