@@ -792,6 +792,8 @@ async def test_archive_stop_skips_when_read_never_succeeds(
     session = await create_test_session(client, name="archive-stop-read-outage")
     session_id = session["id"]
     await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    # Finish setup's detached stop before observing the retry loop.
+    await _drain_detached_stops()
 
     conv_store = SqlAlchemyConversationStore(db_uri)
     mock_stop = AsyncMock(return_value=True)
@@ -1023,9 +1025,38 @@ async def test_claude_cloud_archive_calls_remote_stop_before_committing(
     assert posts == [
         (
             f"/v1/sessions/{session_id}/events",
-            {"type": "session_ended", "remote_session_id": "session_01CloudCloseOk1"},
+            {
+                "type": "session_ended",
+                "remote_session_id": "session_01CloudCloseOk1",
+                "require_stop": True,
+            },
         )
     ]
+
+
+async def test_archive_succeeds_when_the_agent_bundle_is_unreadable(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable spec bundle must not block archiving: the remote stop is skipped."""
+    session = await create_test_session(client, name="archive-unreadable-bundle")
+    session_id = session["id"]
+
+    real_resolve = _sessions_facade._resolve_harness
+    calls = {"n": 0}
+
+    def _boom(*a: object, **k: object) -> str | None:
+        # Only the archive path's lookup fails; later snapshot lookups behave normally.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("agent bundle unreadable")
+        return real_resolve(*a, **k)
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", _boom)
+
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["archived"] is True
 
 
 @pytest.mark.parametrize("failure_mode", ["runner_offline", "api_error"])
@@ -1150,7 +1181,7 @@ async def test_claude_cloud_delete_calls_remote_stop_before_deleting(
     assert calls[0] == (
         "post",
         f"/v1/sessions/{session_id}/events",
-        {"type": "session_ended", "remote_session_id": remote_id},
+        {"type": "session_ended", "remote_session_id": remote_id, "require_stop": True},
     )
     assert app.state.conversation_store.get_conversation(session_id) is None
 

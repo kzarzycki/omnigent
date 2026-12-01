@@ -5457,7 +5457,7 @@ def create_runner_app(
         return True, None
 
     async def _forward_session_ended(
-        conv_id: str, *, remote_session_id: str | None = None
+        conv_id: str, *, remote_session_id: str | None = None, require_stop: bool = False
     ) -> str | None:
         """POST ``{"type":"session_ended"}`` to a conversation's harness.
 
@@ -5468,6 +5468,8 @@ def create_runner_app(
         if process_manager is None:
             if remote_session_id is not None:
                 return f"runner has no process manager to stop remote session {remote_session_id}"
+            if require_stop:
+                return "runner has no process manager to stop the remote session"
             return None
         event_payload: dict[str, Any] = {"type": "session_ended"}
         if remote_session_id is not None:
@@ -5512,6 +5514,8 @@ def create_runner_app(
                     f"no live harness or cached spec on runner to stop remote session "
                     f"{remote_session_id}"
                 )
+            if require_stop:
+                return "no live harness or cached spec on runner to stop the remote session"
             return None
         except Exception as exc:
             _logger.warning(
@@ -9305,10 +9309,15 @@ def create_runner_app(
         if body_type == "session_ended":
             raw_remote_id = body.get("remote_session_id")
             remote_id = raw_remote_id if isinstance(raw_remote_id, str) and raw_remote_id else None
-            end_error = await _forward_session_ended(conversation_id, remote_session_id=remote_id)
-            if end_error is not None and remote_id is not None:
-                # Fail loud only when a remote session was left running (#2201); any
+            require_stop = body.get("require_stop") is True
+            end_error = await _forward_session_ended(
+                conversation_id, remote_session_id=remote_id, require_stop=require_stop
+            )
+            if end_error is not None and (require_stop or remote_id is not None):
+                # Fail loud only when a remote session may be left running; any
                 # other harness refusing session_ended is logged by the forward.
+                if remote_id is None:
+                    end_error = f"Could not stop claude.ai cloud session: {end_error}"
                 return JSONResponse(status_code=502, content={"detail": end_error})
             return Response(status_code=204)
 

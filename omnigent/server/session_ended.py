@@ -235,6 +235,9 @@ async def end_remote_session(
     payload: dict[str, Any] = {"type": SESSION_ENDED_EVENT_TYPE}
     if remote_session_id is not None:
         payload["remote_session_id"] = remote_session_id
+    if requires_remote_stop:
+        # The id may not be found yet; the runner must still fail loud if the stop fails.
+        payload["require_stop"] = True
 
     try:
         resp = await client.post(
