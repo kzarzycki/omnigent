@@ -992,6 +992,92 @@ def test_check_single_entry_root_trust_rejects_non_root_owner_even_with_clean_mo
     _check_single_entry_root_trust(Path("/opt/user/python3"), non_root_file, check_owner=False)
 
 
+def _write_fake_python(path: Path, version: tuple[int, int]) -> Path:
+    """Write an executable that answers the installer's ``-I -c`` probe like a Python *version*."""
+    probe = json.dumps({"version": list(version), "sys_path": ["/usr/lib/py"], "missing": []})
+    return _make_executable(path, f"#!/bin/sh\necho '{probe}'\n")
+
+
+def test_resolve_trusted_python_accepts_stock_macos_python39(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stock macOS `/usr/bin/python3` (root-owned 3.9) is used when the CLI's own
+    interpreter is user-owned, so `osudo install` works with no extra Python install."""
+    import omnigent.host.osudo.installer as installer
+
+    user_owned_py = _write_fake_python(tmp_path / "uv-python", (3, 12))
+    system_py39 = _write_fake_python(tmp_path / "system-python3", (3, 9))
+
+    def _fake_verify(path: Path, **_kwargs: object) -> None:
+        if Path(path) == user_owned_py:
+            raise SudoGateSecurityError("Privileged path /Users/dev must be owned by root")
+
+    monkeypatch.setattr(installer, "verify_root_owned_tree", _fake_verify)
+    monkeypatch.setattr(installer, "_SYSTEM_PYTHON_CANDIDATES", (str(system_py39),))
+    monkeypatch.setattr(sys, "executable", str(user_owned_py))
+
+    assert installer._resolve_trusted_python(None, require_root_owned=True) == str(system_py39)
+
+
+def test_inspect_python_runtime_enforces_python39_floor(tmp_path: Path) -> None:
+    """3.9 passes the interpreter probe; 3.8 is refused with the 3.9 requirement named."""
+    from omnigent.host.osudo.installer import _inspect_python_runtime
+
+    version, _paths, missing = _inspect_python_runtime(
+        str(_write_fake_python(tmp_path / "py39", (3, 9)))
+    )
+    assert version == (3, 9)
+    assert missing == []
+
+    with pytest.raises(OsudoInstallError, match=r"is 3\.8; requires >= 3\.9"):
+        _inspect_python_runtime(str(_write_fake_python(tmp_path / "py38", (3, 8))))
+
+
+def test_gate_runtime_modules_stay_python39_compatible() -> None:
+    """The modules staged into the root-owned runtime run under the system Python,
+    which is 3.9 on stock macOS: no 3.10+ syntax and no 3.10+/3.11+ stdlib API."""
+    import ast
+
+    import omnigent.host.osudo as osudo_pkg
+
+    osudo_dir = Path(osudo_pkg.__file__).resolve().parent
+    # `installer` runs under the CLI's own interpreter and is never staged.
+    runtime_modules = sorted(p for p in osudo_dir.glob("*.py") if p.name != "installer.py")
+    assert {p.name for p in runtime_modules} >= {"gate.py", "security.py", "attribution.py"}
+
+    problems: list[str] = []
+    for module_path in runtime_modules:
+        # Rejects `match`, parenthesised context managers and other 3.10+ syntax.
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), feature_version=(3, 9))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "datetime":
+                if any(alias.name == "UTC" for alias in node.names):
+                    problems.append(f"{module_path.name}:{node.lineno} datetime.UTC is 3.11+")
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                if name in {"realpath", "zip"} and any(kw.arg == "strict" for kw in node.keywords):
+                    problems.append(f"{module_path.name}:{node.lineno} {name}(strict=) is 3.10+")
+    assert not problems, problems
+
+
+def test_resolve_command_argv_rejects_dotdot_past_missing_or_looping_component(
+    tmp_path: Path,
+) -> None:
+    """Without ``realpath(strict=True)`` (3.10+), ``..`` after a missing directory, a
+    dangling symlink or a symlink loop must still be refused, not collapsed lexically."""
+    real_exe = _make_executable(tmp_path / "real_exe")
+    (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
+    (tmp_path / "loop_a").symlink_to(tmp_path / "loop_b")
+    (tmp_path / "loop_b").symlink_to(tmp_path / "loop_a")
+
+    assert resolve_command_argv([str(real_exe)]) == [str(real_exe)]
+    for component in ("nonexistent", "dangling", "loop_a"):
+        with pytest.raises(SudoGateSecurityError) as excinfo:
+            resolve_command_argv([f"{tmp_path}/{component}/../real_exe"])
+        assert excinfo.value.exit_code == EXIT_NOT_FOUND
+
+
 def _agy_registry(
     tmp_path: Path,
     *,
