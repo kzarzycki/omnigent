@@ -18,7 +18,7 @@ import pwd
 import stat
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,8 @@ class ProcessInfo:
     started_at: float
     name: str
     sid: int | None = None
+    # The same start on the other clock (wall-clock when ``started_at`` is boot-relative).
+    alt_started_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,7 @@ class _RunnerEntry:
     started_at: float
     session_id: str
     verified: bool
+    live: ProcessInfo
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,28 @@ def _stamp_close(left: float, right: float) -> bool:
     return abs(left - right) <= _START_STAMP_TOLERANCE_S
 
 
+def _info_matches(info: ProcessInfo, recorded: float) -> bool:
+    """Whether *recorded* names *info*'s start on either clock.
+
+    The runner registry stores boot-relative stamps under psutil 7 on Linux and
+    wall-clock ones elsewhere, so a recorded stamp is accepted on either clock.
+    """
+    if _stamp_close(info.started_at, recorded):
+        return True
+    return info.alt_started_at is not None and _stamp_close(info.alt_started_at, recorded)
+
+
+def _linux_boot_relative_start(pid: int) -> float | None:
+    """Return *pid*'s start in seconds since boot from ``/proc/<pid>/stat`` (Linux only)."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        # ``comm`` may hold spaces and parentheses: fields resume after the last ``)``.
+        fields = raw.rpartition(")")[2].split()
+        return int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _current_boot_id() -> str | None:
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
@@ -141,7 +166,7 @@ def _proc_start_stamp(pid: int) -> float | None:
         proc = psutil.Process(pid)
         if proc.status() == psutil.STATUS_ZOMBIE:
             return None
-        return float(proc.create_time())
+        return _linux_boot_relative_start(pid) or float(proc.create_time())
     except (psutil.Error, OSError):
         return None
 
@@ -154,7 +179,10 @@ def _default_process_inspector(pid: int) -> ProcessInfo | None:
         if proc.status() == psutil.STATUS_ZOMBIE:
             return None
         uids = proc.uids()
-        started_at = float(proc.create_time())
+        wall_started = float(proc.create_time())
+        boot_relative = _linux_boot_relative_start(pid)
+        started_at = boot_relative if boot_relative is not None else wall_started
+        alt_started = wall_started if boot_relative is not None else None
         try:
             sid = os.getsid(pid)
         except OSError:
@@ -166,6 +194,7 @@ def _default_process_inspector(pid: int) -> ProcessInfo | None:
             started_at=started_at,
             name=proc.name(),
             sid=sid,
+            alt_started_at=alt_started,
         )
     except (psutil.Error, OSError):
         return None
@@ -194,8 +223,18 @@ def record_terminal_root(
     pane_leader_pid: int | None,
     runner_pid: int,
     base_dir: Path | None = None,
+    session_id: str | None = None,
+    socket_path: str | os.PathLike[str] | None = None,
 ) -> None:
-    """Record a managed ``tmux`` server/pane -> runner mapping for session attribution."""
+    """Record a managed ``tmux`` server/pane -> runner mapping for session attribution.
+
+    *session_id* is the Omnigent session the terminal belongs to. A runner started
+    before its session exists (e.g. ``omnigent antigravity``: the CLI launches the
+    runner, then binds the session) is listed in ``*.runners`` with no session id;
+    the terminal knows it at launch, so it is kept here and only consulted for a
+    live registered runner (see :func:`_match_terminal_root`). *socket_path* is the
+    private ``tmux -S`` socket, kept for audit.
+    """
     tmux_started = _proc_start_stamp(tmux_pid)
     runner_started = _proc_start_stamp(runner_pid)
     if tmux_started is None or runner_started is None:
@@ -220,12 +259,32 @@ def record_terminal_root(
         "pane_started_at": pane_started,
         "runner_pid": runner_pid,
         "runner_started_at": runner_started,
+        "session_id": session_id or None,
+        "socket_path": str(socket_path) if socket_path is not None else None,
         "boot_id": boot_id,
         "recorded_at": int(time.time()),
     }
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def update_terminal_root_session(
+    tmux_pid: int, session_id: str, *, base_dir: Path | None = None
+) -> None:
+    """Point a recorded managed ``tmux`` root at the session that now owns the terminal."""
+    path = terminal_roots_path(base_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entry = raw.get(str(tmux_pid)) if isinstance(raw, dict) else None
+        if not isinstance(entry, dict):
+            return
+        entry["session_id"] = session_id
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        return
 
 
 def remove_terminal_root(tmux_pid: int, *, base_dir: Path | None = None) -> None:
@@ -279,11 +338,14 @@ def _load_live_runners(
             if not isinstance(entry, dict):
                 continue
             session_id = entry.get("session_id")
+            if session_id is None:
+                # Runner launched before its session was bound (agy / native
+                # harnesses). Kept: a managed terminal root may name the session.
+                session_id = ""
             pid = entry.get("pid")
             started_at = entry.get("started_at")
             if (
                 not isinstance(session_id, str)
-                or not session_id
                 or isinstance(pid, bool)
                 or not isinstance(pid, int)
                 or isinstance(started_at, bool)
@@ -294,7 +356,7 @@ def _load_live_runners(
             if proc is None or proc.uid != sudo_uid:
                 continue
             started_float = float(started_at)
-            if not _stamp_close(proc.started_at, started_float):
+            if not _info_matches(proc, started_float):
                 continue
             existing = runners_by_pid.get(pid)
             if existing is not None and existing.verified and not file_trusted:
@@ -305,6 +367,7 @@ def _load_live_runners(
                 started_at=started_float,
                 session_id=session_id,
                 verified=file_trusted,
+                live=proc,
             )
     return runners_by_pid
 
@@ -337,22 +400,21 @@ def _load_terminal_roots(
 
 
 def _match_terminal_root(
-    pid: int,
-    started_at: float,
+    info: ProcessInfo,
     roots: list[dict[str, Any]],
     roots_trusted: bool,
     runners_by_pid: dict[int, _RunnerEntry],
 ) -> tuple[_RunnerEntry, bool] | None:
     for entry in roots:
         tmux_match = (
-            entry.get("tmux_pid") == pid
+            entry.get("tmux_pid") == info.pid
             and isinstance(entry.get("tmux_started_at"), (int, float))
-            and _stamp_close(started_at, float(entry["tmux_started_at"]))
+            and _info_matches(info, float(entry["tmux_started_at"]))
         )
         pane_match = (
-            entry.get("pane_leader_pid") == pid
+            entry.get("pane_leader_pid") == info.pid
             and isinstance(entry.get("pane_started_at"), (int, float))
-            and _stamp_close(started_at, float(entry["pane_started_at"]))
+            and _info_matches(info, float(entry["pane_started_at"]))
         )
         if not (tmux_match or pane_match):
             continue
@@ -361,8 +423,20 @@ def _match_terminal_root(
         if not isinstance(runner_pid, int) or not isinstance(runner_started, (int, float)):
             continue
         runner = runners_by_pid.get(runner_pid)
-        if runner is not None and _stamp_close(runner.started_at, float(runner_started)):
-            return runner, bool(runner.verified and roots_trusted)
+        if runner is None or not _info_matches(runner.live, float(runner_started)):
+            continue
+        root_session = entry.get("session_id")
+        if not isinstance(root_session, str) or not root_session:
+            root_session = ""
+        if runner.session_id and root_session and runner.session_id != root_session:
+            continue
+        if not runner.session_id:
+            if not root_session:
+                continue
+            # Late-bound runner: the terminal root supplies the session id, so the
+            # result is only as trustworthy as both files together.
+            runner = replace(runner, session_id=root_session)
+        return runner, bool(runner.verified and roots_trusted)
     return None
 
 
@@ -446,7 +520,7 @@ def attribute_caller(
         if (
             direct_runner is not None
             and direct_runner.session_id
-            and _stamp_close(info.started_at, direct_runner.started_at)
+            and _info_matches(info, direct_runner.started_at)
         ):
             return CallerAttribution(
                 session_id=direct_runner.session_id,
@@ -458,9 +532,7 @@ def attribute_caller(
                 verified=direct_runner.verified,
             )
 
-        tmux_match = _match_terminal_root(
-            info.pid, info.started_at, term_roots, term_roots_trusted, runners_by_pid
-        )
+        tmux_match = _match_terminal_root(info, term_roots, term_roots_trusted, runners_by_pid)
         if tmux_match is not None and tmux_match[0].session_id:
             tmux_runner, tmux_verified = tmux_match
             return CallerAttribution(
@@ -487,7 +559,7 @@ def attribute_caller(
                 if (
                     sid_runner is not None
                     and sid_runner.session_id
-                    and _stamp_close(sid_info.started_at, sid_runner.started_at)
+                    and _info_matches(sid_info, sid_runner.started_at)
                 ):
                     return CallerAttribution(
                         session_id=sid_runner.session_id,
@@ -499,8 +571,7 @@ def attribute_caller(
                         verified=sid_runner.verified,
                     )
                 sid_tmux_match = _match_terminal_root(
-                    sid_info.pid,
-                    sid_info.started_at,
+                    sid_info,
                     term_roots,
                     term_roots_trusted,
                     runners_by_pid,
