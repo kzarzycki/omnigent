@@ -44,6 +44,7 @@ import { sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
+import { useHardApprovals } from "./useHardApprovals";
 import {
   usePinnedConversations,
   PINNED_CONVERSATIONS_KEY,
@@ -239,8 +240,10 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
-  // Pending approvals and questions only; read-only items stay on the Unread tab.
-  const inboxCount = sumPendingApprovals(inboxRows);
+  const hardApprovals = useHardApprovals(identityReady);
+  // Pending approvals and questions only (session prompts plus approval-broker
+  // cards); read-only items stay on the Unread tab.
+  const inboxCount = sumPendingApprovals(inboxRows) + hardApprovals.data.length;
   const watchedIds = useMemo(() => loadedRows.map((row) => row.id), [loadedRows]);
   const mineCursor = mine.data?.pages.at(-1)?.last_id;
   const sharedCursor = shared.data?.pages.at(-1)?.last_id;
@@ -333,6 +336,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxRows,
     serverInboxRows,
     inboxCount,
+    hardApprovals: hardApprovals.data,
     comments,
     automationInbox,
     proactiveInbox,
