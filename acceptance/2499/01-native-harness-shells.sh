@@ -7,4 +7,5 @@ exec uv run --no-sync pytest -q -p no:cacheprovider \
   tests/runner/test_session_resources.py::test_create_terminal_rejects_unavailable_native_shell \
   tests/test_native_coding_agents.py::test_native_coding_agent_for_spec_follows_harness_not_name \
   tests/server/integration/test_sessions_endpoints.py::test_session_agent_endpoint_stays_up_when_spec_is_unreadable \
+  tests/server/integration/test_sessions_endpoints.py::test_sub_agent_session_shells_follow_the_sub_agents_harness \
   tests/server/test_session_effective_spec.py

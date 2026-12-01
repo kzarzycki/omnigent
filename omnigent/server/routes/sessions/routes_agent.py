@@ -188,6 +188,7 @@ def register_agent_routes(
             agent,
             agent_cache,
             terminals_override=terminals_override,
+            sub_agent_name=conv.sub_agent_name,
             mcp_servers_editable=mcp_servers_editable,
             mcp_selection=conv.labels,
         )

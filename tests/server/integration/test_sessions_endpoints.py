@@ -5050,6 +5050,82 @@ async def test_session_agent_terminals_follow_selected_host(
     assert custom_response.json()["terminals"] == ["bash"]
 
 
+async def test_sub_agent_session_shells_follow_the_sub_agents_harness(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+) -> None:
+    """A sub-agent session lists and accepts shells by its own spec, not the root's."""
+    host_id = "9b9c07bfb42f687d53af44f018adebee"
+    HostStore(db_uri).upsert_on_connect(host_id, "zsh-host", "owner@example.com")
+    app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="zsh-host",
+            interactive_shells=["zsh", "bash"],
+        ),
+        owner="owner@example.com",
+    )
+    native_executor = {"type": "omnigent", "config": {"harness": "claude-native"}}
+    shell = lambda command: {  # noqa: E731
+        command: {"command": command, "os_env": {"type": "caller_process", "cwd": "."}}
+    }
+
+    async def child_session(agent: dict[str, Any]) -> str:
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": agent["_session_id"],
+                "sub_agent_name": "child",
+            },
+        )
+        assert created.status_code == 201, created.text
+        SqlAlchemyConversationStore(db_uri).set_host_id(
+            created.json()["id"], host_id=host_id, workspace="/tmp/child"
+        )
+        return created.json()["id"]
+
+    # Native root, non-native child: the child keeps the terminals it declares.
+    native_root = await create_test_agent(
+        client,
+        name="native-root",
+        executor=native_executor,
+        terminals=shell("bash"),
+        sub_agents=[{"name": "child", "terminals": shell("project")}],
+    )
+    session_id = await child_session(native_root)
+    listed = await client.get(f"/v1/sessions/{session_id}/agent")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["terminals"] == ["project"]
+    created = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "bash", "session_key": "shell-1"},
+    )
+    assert created.status_code == 400
+    assert created.json()["error"]["code"] == "invalid_input"
+
+    # Non-native root, native child: the child gets the host's shells.
+    plain_root = await create_test_agent(
+        client,
+        name="plain-root",
+        sub_agents=[{"name": "child", "executor": native_executor}],
+    )
+    session_id = await child_session(plain_root)
+    listed = await client.get(f"/v1/sessions/{session_id}/agent")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["terminals"] == ["zsh", "bash"]
+    created = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "fish", "session_key": "shell-1"},
+    )
+    assert created.status_code == 400
+    assert "zsh" in created.text
+
+
 async def test_session_agent_endpoint_stays_up_when_spec_is_unreadable(
     client: httpx.AsyncClient,
     db_uri: str,

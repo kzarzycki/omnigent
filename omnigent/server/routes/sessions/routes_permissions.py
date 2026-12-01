@@ -68,6 +68,7 @@ from omnigent.server.session_sharing import (
     require_sharing_mode_allows_grant,
 )
 from omnigent.spec.types import (
+    AgentSpec,
     FunctionPolicySpec,
     PolicySpec,
 )
@@ -388,12 +389,22 @@ def _policy_description(spec: PolicySpec) -> str | None:
     return None
 
 
+def _terminal_spec(spec: AgentSpec, sub_agent_name: str | None) -> AgentSpec:
+    """Return the spec whose terminals a session lists: the sub-agent's, else *spec*."""
+    if not sub_agent_name:
+        return spec
+    from omnigent.runtime.workflow import _find_spec_by_name
+
+    return _find_spec_by_name(spec, sub_agent_name) or spec
+
+
 def _to_agent_object(
     agent: Agent,
     cache: AgentCache | None,
     *,
     mcp_servers_editable: bool,
     terminals_override: list[str] | None = None,
+    sub_agent_name: str | None = None,
     mcp_selection: dict[str, str] | None = None,
     mcp_registry_editable: bool = False,
 ) -> AgentObject:
@@ -412,6 +423,8 @@ def _to_agent_object(
     :param cache: Agent cache, or ``None`` in test setups.
     :param terminals_override: Selected host's shell inventory. Replaces the spec's
         declared terminals; the caller applies it only to native-harness agents.
+    :param sub_agent_name: The session's sub-agent, whose own declared terminals
+        are listed instead of the root spec's.
     :param mcp_selection: Session MCP selection labels, when called for a session.
     :param mcp_registry_editable: Whether the caller can change session MCP selections.
     :param mcp_servers_editable: Whether the authenticated caller may mutate
@@ -447,7 +460,7 @@ def _to_agent_object(
             terminals = (
                 list(terminals_override)
                 if terminals_override is not None
-                else list(loaded.spec.terminals or {})
+                else list(_terminal_spec(loaded.spec, sub_agent_name).terminals or {})
             )
             # Bundled suggestions stay available while the host catalog loads.
             skills = [
