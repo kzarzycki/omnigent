@@ -2922,6 +2922,8 @@ async def test_auto_create_claude_terminal_autocompact_respects_configured_args(
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    # The user's own settings.json may carry a window, which would hide the cap.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
