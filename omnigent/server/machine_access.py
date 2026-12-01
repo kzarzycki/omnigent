@@ -38,7 +38,9 @@ ALLOWED_AGENTS_ENV = "OMNIGENT_MACHINE_ALLOWED_AGENTS"
 ALLOW_CLOUD_SESSIONS_ENV = "OMNIGENT_MACHINE_ALLOW_CLOUD_SESSIONS"
 
 # Harnesses of bridges that run an agent in a vendor-managed cloud session.
-CLOUD_SESSION_HARNESSES = frozenset({"acp:claude-cloud", "acp:agy-cloud"})
+# The claude.ai remote-session harness: closing/archiving it must stop the remote session.
+CLOUD_SESSION_HARNESS = "acp:claude-cloud"
+CLOUD_SESSION_HARNESSES = frozenset({CLOUD_SESSION_HARNESS, "acp:agy-cloud"})
 
 
 def is_cloud_session_harness(harness: str | None) -> bool:
