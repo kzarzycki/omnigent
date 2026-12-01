@@ -3705,13 +3705,16 @@ def _session_create_fields(args: Mapping[str, object]) -> _JsonObject:
 
     :param args: Tool arguments, e.g. ``{"model": "databricks-glm-5-2"}``.
     :returns: The non-empty string fields under their create names, e.g.
-        ``{"model_override": "databricks-glm-5-2"}``.
+        ``{"model_override": "databricks-glm-5-2"}``, plus non-empty ``labels``,
+        which the server checks for reserved keys.
     """
     fields: _JsonObject = {}
     for arg_name, field_name in _SESSION_CREATE_FIELDS:
         value = args.get(arg_name)
         if isinstance(value, str) and value:
             fields[field_name] = value
+    if labels := args.get("labels"):
+        fields["labels"] = labels
     return fields
 
 
@@ -3752,6 +3755,7 @@ def _build_session_create_body(
     permission_mode: object = None,
     cloud_environment_id: object = None,
     mcp_registry_services: list[str] | None = None,
+    labels: object = None,
 ) -> _JsonObject:
     """
     Build the JSON ``POST /v1/sessions`` body for ``sys_session_create``.
@@ -3782,6 +3786,7 @@ def _build_session_create_body(
         ``"env_01AbCdEfGhIjKlMn"``, for an ``acp:claude-cloud`` agent.
     :param mcp_registry_services: Optional list of registered MCP gateway
         service IDs to attach to the new session.
+    :param labels: Optional labels for the new session, e.g. ``{"omni.role": "worker"}``.
     :returns: The JSON request body.
     """
     body: _JsonObject = {
@@ -3794,6 +3799,7 @@ def _build_session_create_body(
                 "reasoning_effort": reasoning_effort,
                 "permission_mode": permission_mode,
                 "cloud_environment_id": cloud_environment_id,
+                "labels": labels,
             }
         ),
     }
@@ -4159,6 +4165,19 @@ async def _execute_session_create(
         mcp_registry_services = _validate_mcp_registry_services(args.get("mcp_registry_services"))
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
+    labels = args.get("labels")
+    if labels is not None and not (
+        isinstance(labels, dict)
+        and all(
+            isinstance(key, str) and isinstance(value, str) and key and value
+            for key, value in labels.items()
+        )
+    ):
+        return json.dumps({"error": "labels must map non-empty keys to non-empty strings"})
+    if labels and (own := sorted(key for key in labels if key.startswith("omnigent."))):
+        # Omnigent's own labels arm launch behaviour (sandbox bypass, browser tools) that an
+        # agent must not grant the sessions it starts.
+        return json.dumps({"error": f"labels under 'omnigent.' are Omnigent's own: {own[0]!r}"})
     if has_config_path:
         return await _session_create_from_config_path(
             str(config_path),
@@ -4179,6 +4198,7 @@ async def _execute_session_create(
         permission_mode=permission_mode,
         cloud_environment_id=cloud_environment_id,
         mcp_registry_services=mcp_registry_services,
+        labels=labels,
     )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
