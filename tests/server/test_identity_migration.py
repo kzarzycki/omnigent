@@ -367,7 +367,7 @@ def test_skipped_missing_old_user(db_uri: str) -> None:
 _NOT_USER_IDS = {
     ("device_grants", "user_code"),
     ("memories", "actor_type"),
-    ("omnigent_conversation_metadata", "factory_params"),
+    ("policies", "factory_params"),
 }
 
 
