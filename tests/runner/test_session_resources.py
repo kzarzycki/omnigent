@@ -1495,10 +1495,7 @@ async def test_create_terminal_rejects_unavailable_native_shell(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A mixed-version request cannot silently substitute another shell."""
-    from omnigent.native.native_coding_agents import (
-        CLAUDE_NATIVE_AGENT_NAME,
-        native_shell_terminal_specs,
-    )
+    from omnigent.native.native_coding_agents import native_shell_terminal_specs
 
     fish = tmp_path / "nix-profile" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
@@ -1510,8 +1507,8 @@ async def test_create_terminal_rejects_unavailable_native_shell(
 
     agent = AgentSpec(
         spec_version=1,
-        name=CLAUDE_NATIVE_AGENT_NAME,
-        executor=ExecutorSpec(),
+        name="custom-native",
+        executor=ExecutorSpec(config={"harness": "claude-native"}),
         terminals=native_shell_terminal_specs(["fish"]),
     )
 

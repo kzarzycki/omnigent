@@ -26209,3 +26209,168 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     await retry;
   });
 });
+
+describe("coalesced queued inputs", () => {
+  const pend = (tempId: string, text: string, pendingId: string) => ({
+    tempId,
+    pendingId,
+    posted: true,
+    content: [{ type: "input_text" as const, text }],
+  });
+  const consumed = (itemId: string, text: string, clearedPendingId?: string) =>
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId,
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text }] },
+      clearedPendingId: clearedPendingId ?? null,
+    });
+
+  beforeEach(() => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      blocks: [],
+      pendingUserMessages: [],
+    });
+  });
+
+  it("clears both bubbles when two queued messages arrive as one combined turn", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg", "pending_1");
+
+    const state = useChatStore.getState();
+    expect(state.pendingUserMessages).toEqual([]);
+    expect(state.blocks.filter((b) => b.type === "user_message")).toHaveLength(1);
+  });
+
+  it("clears the follower on the FIFO-head path too", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg");
+
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("clears the follower when the combined item was already committed", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+      ],
+    });
+    consumed("msg_combined", "first msg\nsecond msg", "pending_1");
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("keeps a still-queued message the combined turn did not carry", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+        pend("t3", "third msg", "pending_3"),
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t3"]);
+  });
+
+  it("clears the follower on the already-committed FIFO-head path", () => {
+    consumed("msg_combined", "first msg\nsecond msg");
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg");
+
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("keeps an image-only follower", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        {
+          tempId: "t2",
+          pendingId: "pending_2",
+          posted: true,
+          content: [{ type: "input_image" as const, file_id: "file_1", filename: "a.png" }],
+        },
+      ],
+    });
+
+    consumed("msg_combined", "first msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("keeps an unsent draft follower", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        {
+          ...pend("t2", "second msg", "pending_2"),
+          initialDraft: { text: "second msg", files: [] },
+        },
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("does not treat a mid-word prefix of the consumed text as a boundary", () => {
+    useChatStore.setState({
+      pendingUserMessages: [pend("t1", "go", "pending_1"), pend("t2", "ing", "pending_2")],
+    });
+
+    consumed("msg_one", "going", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("does not treat a mid-word prefix of a follower as a match", () => {
+    useChatStore.setState({
+      pendingUserMessages: [pend("t1", "go", "pending_1"), pend("t2", "ahead", "pending_2")],
+    });
+
+    consumed("msg_one", "go aheadish", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("still pops only one bubble for a single, unrelated delivery", () => {
+    useChatStore.setState({
+      pendingUserMessages: [pend("t1", "first msg", "pending_1"), pend("t2", "other", "pending_2")],
+    });
+
+    consumed("msg_one", "first msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+});

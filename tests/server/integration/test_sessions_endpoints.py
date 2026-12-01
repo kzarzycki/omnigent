@@ -5014,6 +5014,7 @@ async def test_session_agent_terminals_follow_selected_host(
     native_agent = await create_test_agent(
         client,
         name=CLAUDE_NATIVE_AGENT_NAME,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
         terminals=terminal_spec,
     )
     native_session = await _create_session(client, native_agent["id"])
@@ -5046,6 +5047,21 @@ async def test_session_agent_terminals_follow_selected_host(
     assert new_native_response.status_code == 200, new_native_response.text
     assert new_native_response.json()["terminals"] == ["zsh", "bash"]
 
+    # A custom-named agent on a native harness gets the host's shells too.
+    custom_native_agent = await create_test_agent(
+        client,
+        name="custom-native-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    custom_native_session = await _create_session(client, custom_native_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        custom_native_session["id"], host_id=host_id, workspace="/tmp/custom-native"
+    )
+    custom_native_response = await client.get(f"/v1/sessions/{custom_native_session['id']}/agent")
+    assert custom_native_response.status_code == 200, custom_native_response.text
+    assert custom_native_response.json()["terminals"] == ["zsh", "bash"]
+
+    # A non-native agent keeps the terminals its spec declares.
     custom_agent = await create_test_agent(
         client,
         name="custom-shell-agent",
@@ -5059,6 +5075,105 @@ async def test_session_agent_terminals_follow_selected_host(
     custom_response = await client.get(f"/v1/sessions/{custom_session['id']}/agent")
     assert custom_response.status_code == 200, custom_response.text
     assert custom_response.json()["terminals"] == ["bash"]
+
+
+async def test_sub_agent_session_shells_follow_the_sub_agents_harness(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+) -> None:
+    """A sub-agent session lists and accepts shells by its own spec, not the root's."""
+    host_id = "9b9c07bfb42f687d53af44f018adebee"
+    HostStore(db_uri).upsert_on_connect(host_id, "zsh-host", "owner@example.com")
+    app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="zsh-host",
+            interactive_shells=["zsh", "bash"],
+        ),
+        owner="owner@example.com",
+    )
+    native_executor = {"type": "omnigent", "config": {"harness": "claude-native"}}
+    shell = lambda command: {  # noqa: E731
+        command: {"command": command, "os_env": {"type": "caller_process", "cwd": "."}}
+    }
+
+    async def child_session(agent: dict[str, Any]) -> str:
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": agent["_session_id"],
+                "sub_agent_name": "child",
+            },
+        )
+        assert created.status_code == 201, created.text
+        SqlAlchemyConversationStore(db_uri).set_host_id(
+            created.json()["id"], host_id=host_id, workspace="/tmp/child"
+        )
+        return created.json()["id"]
+
+    # Native root, non-native child: the child keeps the terminals it declares.
+    native_root = await create_test_agent(
+        client,
+        name="native-root",
+        executor=native_executor,
+        terminals=shell("bash"),
+        sub_agents=[{"name": "child", "terminals": shell("project")}],
+    )
+    session_id = await child_session(native_root)
+    listed = await client.get(f"/v1/sessions/{session_id}/agent")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["terminals"] == ["project"]
+    created = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "bash", "session_key": "shell-1"},
+    )
+    assert created.status_code == 400
+    assert created.json()["error"]["code"] == "invalid_input"
+
+    # Non-native root, native child: the child gets the host's shells.
+    plain_root = await create_test_agent(
+        client,
+        name="plain-root",
+        sub_agents=[{"name": "child", "executor": native_executor}],
+    )
+    session_id = await child_session(plain_root)
+    listed = await client.get(f"/v1/sessions/{session_id}/agent")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["terminals"] == ["zsh", "bash"]
+    created = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "fish", "session_key": "shell-1"},
+    )
+    assert created.status_code == 400
+    assert "zsh" in created.text
+
+
+async def test_session_agent_endpoint_stays_up_when_spec_is_unreadable(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host-bound session whose spec cannot load still gets a 200 agent object."""
+    from omnigent.server.routes.sessions import routes_agent
+
+    def unreadable_spec(*args: Any, **kwargs: Any) -> None:
+        raise KeyError("missing bundle")
+
+    monkeypatch.setattr(routes_agent, "_load_session_effective_spec", unreadable_spec)
+    agent = await create_test_agent(client, name="unreadable-spec-agent")
+    session = await _create_session(client, agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        session["id"], host_id="8b9c07bfb42f687d53af44f018adebee", workspace="/tmp/unreadable"
+    )
+
+    response = await client.get(f"/v1/sessions/{session['id']}/agent")
+
+    assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("cached_inventory", [False, True])
@@ -5078,6 +5193,7 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     native_agent = await create_test_agent(
         client,
         name=CLAUDE_NATIVE_AGENT_NAME,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
         terminals={
             "zsh": {
                 "command": "zsh",
@@ -5113,6 +5229,23 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     assert agent_response.json()["error"]["code"] == "wrong_replica"
     assert terminal_response.status_code == 400
     assert terminal_response.json()["error"]["code"] == "wrong_replica"
+
+    # A custom-named native-harness agent is held to the host inventory on create too.
+    custom_native_agent = await create_test_agent(
+        client,
+        name="custom-remote-native-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    custom_native_session = await _create_session(client, custom_native_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        custom_native_session["id"], host_id=host_id, workspace="/tmp/custom-native"
+    )
+    custom_native_terminal = await client.post(
+        f"/v1/sessions/{custom_native_session['id']}/resources/terminals",
+        json={"terminal": "zsh", "session_key": "shell-1"},
+    )
+    assert custom_native_terminal.status_code == 400
+    assert custom_native_terminal.json()["error"]["code"] == "wrong_replica"
 
     custom_agent = await create_test_agent(
         client,

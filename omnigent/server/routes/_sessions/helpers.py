@@ -8103,6 +8103,31 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
     return native_coding_agent_for_harness(_resolve_harness(conv))
 
 
+def _load_session_effective_spec(
+    conv: Conversation,
+    agent_store: AgentStore | None,
+    agent: Agent | None = None,
+    *,
+    agent_cache: AgentCache | None = None,
+) -> AgentSpec | None:
+    """
+    Load the spec the session's runner runs: the sub-agent's for a sub-agent session.
+
+    :param conv: Conversation row for the target session.
+    :param agent_store: Store used to read the agent row when *agent* is not given.
+    :param agent: The session's agent row, when the caller already holds it.
+    :param agent_cache: Cache for loading the parsed bundle.
+    :returns: The sub-agent spec for a sub-agent session, otherwise the bundle's
+        root spec; ``None`` when the session has no loadable agent.
+    """
+    spec = _load_agent_spec_for_session(conv, agent_store, agent, agent_cache=agent_cache)
+    if spec is not None and conv.sub_agent_name:
+        from omnigent.runtime.workflow import _find_spec_by_name
+
+        spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
+    return spec
+
+
 def _native_terminal_name_for_harness(harness: str) -> str:
     """
     Return the runner terminal resource name for a native harness.
@@ -13920,6 +13945,7 @@ __all__ = [
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
+    "_load_session_effective_spec",
     "_mcp_error_response",
     "_mcp_input_required_response",
     "_mcp_ok_response",

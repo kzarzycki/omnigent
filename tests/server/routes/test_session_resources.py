@@ -1622,7 +1622,7 @@ def bash_terminal_spec(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         sessions_module,
         "_load_agent_spec_for_session",
-        lambda conv, agent_store: spec,
+        lambda conv, agent_store, *_, **__: spec,
     )
 
 
@@ -1631,7 +1631,7 @@ def bash_only_native_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None
     """Bind the canned session to a native spec on a bash-only host."""
     from omnigent.inner.datamodel import TerminalEnvSpec
     from omnigent.server.routes import sessions as sessions_module
-    from omnigent.spec.types import AgentSpec
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
 
     session_id = "79b22ebd2309e48fdeb450c65611d51b"
     conv = app.state.test_conversation_store._conversations[session_id]
@@ -1651,12 +1651,13 @@ def bash_only_native_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None
     spec = AgentSpec(
         spec_version=1,
         name=CLAUDE_NATIVE_AGENT_NAME,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
         terminals={"zsh": TerminalEnvSpec(command="zsh")},
     )
     monkeypatch.setattr(
         sessions_module,
         "_load_agent_spec_for_session",
-        lambda conv, agent_store: spec,
+        lambda conv, agent_store, *_, **__: spec,
     )
 
 

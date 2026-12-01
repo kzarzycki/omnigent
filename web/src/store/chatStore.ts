@@ -9338,6 +9338,54 @@ function messageContentText(content: MessageContentBlock[]): string {
     .trim();
 }
 
+/** Whether `haystack` begins with `prefix` and the match ends on a word boundary. */
+function startsAtWordEnd(haystack: string, prefix: string): boolean {
+  return (
+    haystack.startsWith(prefix) &&
+    (haystack.length === prefix.length || haystack[prefix.length] === " ")
+  );
+}
+
+/**
+ * Drop the queued bubbles that a coalesced delivery also carried.
+ *
+ * When the backend merges several queued inputs into one user turn
+ * (`msg1\nmsg2`), it emits a single `session.input.consumed` that names only
+ * the first entry. The followers stay in FIFO order right behind it, and their
+ * texts continue the event's text in sequence. Nothing else would clear them,
+ * so they stuck at the transcript tail. Walks the entries from `from` while
+ * each one's text is the next piece of the event's text; stops at the first
+ * that is not (a truly queued message, an unsent draft, or an image-only send).
+ *
+ * @param pending - Pending entries with the consumed one already removed.
+ * @param from - Index in `pending` of the entry that followed the consumed one.
+ * @param consumedText - Normalized text of the consumed entry.
+ * @param eventContent - The consumed event's content, or null for none.
+ * @returns `pending` without the coalesced followers (same array when none).
+ */
+function withoutCoalescedFollowers(
+  pending: PendingUserMessage[],
+  from: number,
+  consumedText: string,
+  eventContent: MessageContentBlock[] | null,
+): PendingUserMessage[] {
+  if (!eventContent || consumedText === "") return pending;
+  const eventText = messageContentText(eventContent);
+  if (!startsAtWordEnd(eventText, consumedText)) return pending;
+  let cursor = consumedText.length;
+  let end = from;
+  while (end < pending.length) {
+    const next = pending[end]!;
+    const text = messageContentText(next.content);
+    if (next.initialDraft || text === "") break;
+    const rest = eventText.slice(cursor).trimStart();
+    if (!startsAtWordEnd(rest, text)) break;
+    cursor = eventText.length - rest.length + text.length;
+    end += 1;
+  }
+  return end === from ? pending : [...pending.slice(0, from), ...pending.slice(end)];
+}
+
 /**
  * Match a sent `!cmd` using the server's whitespace normalization.
  * Unsent drafts and empty commands cannot acknowledge a submission.
@@ -10239,10 +10287,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             : -1;
           if (at >= 0) {
             return {
-              pendingUserMessages: [
-                ...s.pendingUserMessages.slice(0, at),
-                ...s.pendingUserMessages.slice(at + 1),
-              ],
+              pendingUserMessages: withoutCoalescedFollowers(
+                [...s.pendingUserMessages.slice(0, at), ...s.pendingUserMessages.slice(at + 1)],
+                at,
+                messageContentText(s.pendingUserMessages[at]!.content),
+                eventContent,
+              ),
             };
           }
           if (settledShell) return {};
@@ -10256,7 +10306,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           }
           if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
             return {};
-          return { pendingUserMessages: s.pendingUserMessages.slice(1) };
+          return {
+            pendingUserMessages: withoutCoalescedFollowers(
+              s.pendingUserMessages.slice(1),
+              0,
+              messageContentText(s.pendingUserMessages[0]!.content),
+              eventContent,
+            ),
+          };
         }
 
         // 1. Drop by id when the server names the drained entry.
@@ -10270,10 +10327,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             const content = committedContentFor(event, matched.content);
             if (content === null) return {};
             return {
-              pendingUserMessages: [
-                ...s.pendingUserMessages.slice(0, idx),
-                ...s.pendingUserMessages.slice(idx + 1),
-              ],
+              pendingUserMessages: withoutCoalescedFollowers(
+                [...s.pendingUserMessages.slice(0, idx), ...s.pendingUserMessages.slice(idx + 1)],
+                idx,
+                messageContentText(matched.content),
+                eventContent,
+              ),
               // stableKey = the optimistic bubble's temp id → the
               // promoted bubble keeps the same React key (no remount).
               blocks: [
@@ -10309,7 +10368,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           const content = committedContentFor(event, head.content);
           if (content === null) return {};
           return {
-            pendingUserMessages: s.pendingUserMessages.slice(1),
+            pendingUserMessages: withoutCoalescedFollowers(
+              s.pendingUserMessages.slice(1),
+              0,
+              messageContentText(head.content),
+              eventContent,
+            ),
             // stableKey = the popped optimistic bubble's temp id so the
             // promoted bubble keeps the same React key (no remount/flink).
             blocks: [

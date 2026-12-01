@@ -132,18 +132,41 @@ def test_host_interactive_shells_from_env_normalizes_inventory(
 def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Custom agent terminals remain authored while native fallbacks change."""
+    """Only agents on a native harness get host shells; others keep authored terminals."""
     from types import SimpleNamespace
 
-    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
-
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
-    native = SimpleNamespace(name=CLAUDE_NATIVE_AGENT_NAME, terminals={"bash": object()})
+    native = SimpleNamespace(
+        name="custom-native",
+        executor=SimpleNamespace(harness_kind="claude-native"),
+        terminals={"bash": object()},
+    )
     custom_terminal = object()
-    custom = SimpleNamespace(name="custom", terminals={"project": custom_terminal})
+    custom = SimpleNamespace(
+        name="claude-native-ui",
+        executor=SimpleNamespace(harness_kind="claude-sdk"),
+        terminals={"project": custom_terminal},
+    )
+
+    nested = SimpleNamespace(
+        name="coder",
+        executor=SimpleNamespace(harness_kind="claude-native"),
+        terminals={},
+    )
+    sdk_parent = SimpleNamespace(
+        name="lead",
+        executor=SimpleNamespace(harness_kind="claude-sdk"),
+        terminals={},
+        sub_agents=[nested],
+    )
 
     _apply_host_interactive_shells(native)
     _apply_host_interactive_shells(custom)
+    _apply_host_interactive_shells(sdk_parent)
+
+    # A native sub-agent under a non-native parent gets the inventory; the parent does not.
+    assert list(nested.terminals) == ["zsh", "bash"]
+    assert sdk_parent.terminals == {}
 
     assert list(native.terminals) == ["zsh", "bash"]
     assert native.terminals["zsh"].command is not None
