@@ -16,6 +16,7 @@ from omnigent._wrapper_labels import (
 from omnigent.harness_plugins import KIRO_NATIVE_CODING_AGENT, PI_NATIVE_CODING_AGENT
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
+    native_coding_agent_for_spec,
     native_coding_agent_for_wrapper_label,
     native_shell_terminal_spec,
     native_shell_terminal_specs,
@@ -80,6 +81,22 @@ def test_kiro_native_agent_metadata_and_aliases() -> None:
         native_coding_agent_for_wrapper_label(KIRO_NATIVE_WRAPPER_VALUE)
         is KIRO_NATIVE_CODING_AGENT
     )
+
+
+def test_native_coding_agent_for_spec_follows_harness_not_name() -> None:
+    """A spec resolves by its executor's harness; a missing spec or executor resolves to none."""
+    from types import SimpleNamespace
+
+    def spec_on(harness: str) -> SimpleNamespace:
+        return SimpleNamespace(name="custom-agent", executor=SimpleNamespace(harness_kind=harness))
+
+    assert native_coding_agent_for_spec(spec_on("claude-native")) is not None
+    assert native_coding_agent_for_spec(spec_on("native-pi")) is native_coding_agent_for_harness(
+        "pi-native"
+    )
+    assert native_coding_agent_for_spec(spec_on("claude-sdk")) is None
+    assert native_coding_agent_for_spec(SimpleNamespace(name="claude-native-ui")) is None
+    assert native_coding_agent_for_spec(None) is None
 
 
 def test_unknown_harness_returns_none() -> None:

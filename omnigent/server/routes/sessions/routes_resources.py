@@ -40,7 +40,7 @@ from omnigent.entities.session_resources import session_resource_view_to_dict
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.native.native_coding_agents import (
-    native_coding_agent_for_agent_name,
+    native_coding_agent_for_spec,
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
@@ -94,6 +94,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _load_session_effective_spec,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
     _publish_changed_files_invalidated,
@@ -1655,13 +1656,13 @@ def register_resources_routes(
             and await _caller_owns_session(session_id, request)
         )
         if not is_native_bootstrap:
-            spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
+            spec = await asyncio.to_thread(_load_session_effective_spec, conv, agent_store)
             declared = list(spec.terminals or {}) if spec is not None else []
             if (
                 spec is not None
                 and conv.host_id is not None
                 and host_registry is not None
-                and native_coding_agent_for_agent_name(spec.name) is not None
+                and native_coding_agent_for_spec(spec) is not None
             ):
                 reported = host_interactive_shells_for_request(
                     conv.host_id,
