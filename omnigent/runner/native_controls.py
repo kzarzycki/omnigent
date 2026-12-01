@@ -86,6 +86,12 @@ _CLAUDE_MODEL_CONFIRM_POLL_S = 0.25
 _CLAUDE_CONTROL_PROMPT_WAIT_S = 9.0
 
 
+def _compact_command(instructions: str | None) -> str:
+    """Return the single-line ``/compact`` command, with the focus text when given."""
+    focus = " ".join(instructions.split()) if instructions else ""
+    return f"/compact {focus}" if focus else "/compact"
+
+
 # Whole-request budget for a control, under the server's ~20s forward timeout.
 _CLAUDE_CONTROL_BUDGET_S = 18.0
 
@@ -259,6 +265,12 @@ class _PublishTurnStatusFn(Protocol):
     ) -> None: ...
 
 
+class _HandleCompactFn(Protocol):
+    """A compact handler; ``instructions`` is the optional focus text of ``/compact <text>``."""
+
+    async def __call__(self, conv_id: str, instructions: str | None = None) -> Response: ...
+
+
 class _HandleClaudeNativeCostPopupFn(Protocol):
     async def __call__(
         self, conv_id: str, elicitation_id: str, message: str, policy_name: str | None = None
@@ -305,7 +317,7 @@ class NativeControls:
     codex_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
     handle_claude_native_btw_dismiss: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
-    handle_claude_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
+    handle_claude_native_compact: _HandleCompactFn
     handle_claude_native_cost_popup: _HandleClaudeNativeCostPopupFn
     handle_claude_native_effort_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_claude_native_model_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
@@ -313,7 +325,7 @@ class NativeControls:
         [str, str | None], Coroutine[Any, Any, Response]
     ]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
-    handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
+    handle_claude_sdk_compact: _HandleCompactFn
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
     handle_codex_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
@@ -1951,8 +1963,12 @@ def build_native_controls(
             )
         return Response(status_code=200)
 
-    async def _handle_claude_native_compact(conv_id: str) -> Response:
-        return await _inject_claude_native_slash(conv_id, command="/compact", action="compact")
+    async def _handle_claude_native_compact(
+        conv_id: str, instructions: str | None = None
+    ) -> Response:
+        return await _inject_claude_native_slash(
+            conv_id, command=_compact_command(instructions), action="compact"
+        )
 
     async def _handle_claude_native_clear(conv_id: str) -> Response:
         return await _inject_claude_native_slash(conv_id, command="/clear", action="clear")
@@ -2347,10 +2363,13 @@ def build_native_controls(
         return (
             isinstance(part, dict)
             and part.get("type") == "input_text"
-            and part.get("text") == "/compact"
+            and isinstance(part.get("text"), str)
+            and (part["text"] == "/compact" or part["text"].startswith("/compact "))
         )
 
-    async def _handle_claude_sdk_compact(conv_id: str) -> Response:
+    async def _handle_claude_sdk_compact(
+        conv_id: str, instructions: str | None = None
+    ) -> Response:
         """Compact a claude-sdk session by sending it the ``/compact`` command.
 
         The Claude SDK owns its own context window in the harness subprocess,
@@ -2367,7 +2386,7 @@ def build_native_controls(
         compact_body: _JsonObject = {
             "type": "message",
             "role": "user",
-            "content": [{"type": "input_text", "text": "/compact"}],
+            "content": [{"type": "input_text", "text": _compact_command(instructions)}],
             "conversation_id": conv_id,
         }
         # Serialize the active-turn check + slot bind through the same ingest

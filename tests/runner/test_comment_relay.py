@@ -488,6 +488,7 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_project_update",
         "sys_session_link_pr",
         "ui_open_file",
+        "sys_compact",
         "sys_session_keep",
         "sys_ask_user_question",
         "sys_read_answer",
