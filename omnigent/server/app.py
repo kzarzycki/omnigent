@@ -4121,6 +4121,21 @@ def create_app(
         """
         return {"version": _server_version()}
 
+    @app.get("/.well-known/assetlinks.json", response_model=None)
+    async def well_known_asset_links() -> JSONResponse:
+        """Digital Asset Links so the Android app's WebView can use passkeys.
+
+        Unauthed (Android fetches it anonymously). 404 unless
+        ``OMNIGENT_ANDROID_ASSET_LINKS_SHA256`` configures at least one valid
+        signing-cert fingerprint; see :mod:`omnigent.server.android_asset_links`.
+        """
+        from omnigent.server.android_asset_links import build_asset_links
+
+        statements = build_asset_links()
+        if statements is None:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return JSONResponse(statements, headers={"Cache-Control": "public, max-age=3600"})
+
     @app.get("/.well-known/omnigent.json")
     async def well_known_manifest() -> dict[str, object]:
         """Version manifest for NON-BROWSER clients — chiefly the desktop shell.
