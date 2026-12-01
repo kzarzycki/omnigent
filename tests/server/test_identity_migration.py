@@ -13,14 +13,17 @@ is refused without ``--force``.
 
 from __future__ import annotations
 
+import asyncio
 import re
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from omnigent.cli import cli
+from omnigent.db.account_authority import account_authority_scope, account_checks_scope
 from omnigent.db.db_models import (
     ConversationBase,
     OmnigentBase,
@@ -28,12 +31,16 @@ from omnigent.db.db_models import (
     SqlAgent,
     SqlComment,
     SqlConversationItem,
+    SqlDeviceGrant,
     SqlHost,
     SqlMemory,
     SqlPolicy,
     SqlPreference,
     SqlProject,
+    SqlScheduledTask,
+    SqlUser,
     SqlUserDailyCost,
+    SqlWorkflow,
     SqlWorkflowShare,
 )
 from omnigent.db.enum_codecs import (
@@ -49,14 +56,18 @@ from omnigent.db.enum_codecs import (
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.identity_migration import (
     build_domain_mapping,
     remap_identities,
     user_id_columns,
 )
 from omnigent.server.passwords import hash_password
+from omnigent.server.scheduled.fire import _owner_is_deleted
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
 
 def _conversation(db_uri: str) -> str:
@@ -363,11 +374,11 @@ def test_skipped_missing_old_user(db_uri: str) -> None:
 
 # ── every user-id column is covered ───────────────────────────────
 
-# Columns that look like user ids by name but hold something else.
+# Columns that look like user ids by name but hold something else, with why.
 _NOT_USER_IDS = {
-    ("device_grants", "user_code"),
-    ("memories", "actor_type"),
-    ("policies", "factory_params"),
+    ("device_grants", "user_code"),  # the code the user types, not an identity
+    ("memories", "actor_type"),  # an enum; actor_id is the remapped column
+    ("policies", "factory_params"),  # opaque factory arguments
 }
 
 
@@ -403,8 +414,8 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
         account_store.create_user_with_password(user_id, hash_password("password123"))
     engine = get_or_create_engine(db_uri)
     conversation_id = "8af356d908005a65f872c246158c6293"
-    with Session(engine) as s:
-        s.add_all(
+    with Session(engine) as session:
+        session.add_all(
             [
                 # Collisions: the new id already has the same key.
                 SqlPreference(user_id="alice", key="theme", value="old"),
@@ -452,26 +463,229 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
                 ),
             ]
         )
-        s.commit()
+        session.commit()
 
     report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False, force=True)
 
     assert report.per_table["user_daily_cost"] == 2  # one dropped, one moved
     assert report.per_table["preferences"] == 2
-    with Session(engine) as s:
+    with Session(engine) as session:
         for column in user_id_columns():
-            stale = s.execute(
+            stale = session.execute(
                 select(func.count()).select_from(column.table).where(column == "alice")
             ).scalar_one()
             assert stale == 0, f"{column.table.name}.{column.name} still holds the old id"
-        theme = s.get(SqlPreference, (0, "alice@example.com", "theme"))
+        theme = session.get(SqlPreference, (0, "alice@example.com", "theme"))
         assert theme is not None and theme.value == "new"  # existing row wins
-        assert s.get(SqlPreference, (0, "alice@example.com", "lang")) is not None
-        assert s.get(SqlUserDailyCost, (0, "alice@example.com", "2026-01-02")) is not None
+        assert session.get(SqlPreference, (0, "alice@example.com", "lang")) is not None
+        assert session.get(SqlUserDailyCost, (0, "alice@example.com", "2026-01-02")) is not None
         assert (
-            s.get(SqlProject, (0, "12a6858438cb1aa1b9e00dc79bb04dd9")).user_id
+            session.get(SqlProject, (0, "12a6858438cb1aa1b9e00dc79bb04dd9")).user_id
             == "alice@example.com"
         )
+
+
+def _hosts(*rows: tuple[str, str, str]) -> list[SqlHost]:
+    """Build hosts from ``(user_id, name, host_id)`` triples."""
+    return [
+        SqlHost(
+            user_id=user_id,
+            name=name,
+            host_id=host_id,
+            status=encode_host_status("offline"),
+            created_at=1,
+            updated_at=1,
+        )
+        for user_id, name, host_id in rows
+    ]
+
+
+def test_unique_constraint_and_index_collisions_keep_the_existing_row(db_uri: str) -> None:
+    """hosts (user+name constraint) and workflows (user+name index) merge, not crash."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    for user_id in ("alice", "alice@example.com"):
+        account_store.create_user_with_password(user_id, hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    workflow_ids = ("747618b4b2dd94383e50ddf180ceddc3", "12a6858438cb1aa1b9e00dc79bb04dd9")
+    with Session(engine) as session:
+        session.add_all(
+            _hosts(
+                ("alice", "laptop", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"),
+                ("alice@example.com", "laptop", "5a719585ea684939a0dc82fd321b8348"),
+            )
+        )
+        session.add_all(
+            SqlWorkflow(
+                id=workflow_id,
+                user_id=user_id,
+                name="nightly",
+                description=b"",
+                plan=b"",
+                created_at=1,
+                updated_at=1,
+            )
+            for workflow_id, user_id in zip(
+                workflow_ids, ("alice", "alice@example.com"), strict=True
+            )
+        )
+        session.commit()
+
+    remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False, force=True)
+
+    with Session(engine) as session:
+        hosts = session.execute(select(SqlHost.user_id, SqlHost.host_id)).all()
+        workflows = session.execute(select(SqlWorkflow.user_id, SqlWorkflow.id)).all()
+    assert hosts == [("alice@example.com", "5a719585ea684939a0dc82fd321b8348")]
+    assert workflows == [("alice@example.com", workflow_ids[1])]
+
+
+def test_remap_stays_inside_the_workspace(db_uri: str) -> None:
+    """Another workspace's rows keep the old id."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    account_store.create_user_with_password("alice", hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session:
+        session.add(
+            SqlProject(
+                id="12a6858438cb1aa1b9e00dc79bb04dd9",
+                name="mine",
+                user_id="alice",
+                created_at=1,
+                workspace_id=1,
+            )
+        )
+        session.commit()
+
+    remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+
+    with Session(engine) as session:
+        assert session.execute(select(SqlProject.user_id)).scalars().all() == ["alice"]
+
+
+def test_remap_skips_tables_missing_from_the_database(db_uri: str) -> None:
+    """An older schema without hosts or inbox_items still remaps what it has."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    account_store.create_user_with_password("alice", hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE hosts"))
+        connection.execute(text("DROP TABLE inbox_items"))
+
+    report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+
+    assert report.committed and report.per_table["users"] == 1
+
+
+def test_remap_is_one_transaction(db_uri: str) -> None:
+    """A failure part-way through rolls back every earlier rewrite."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    account_store.create_user_with_password("alice", hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session:
+        session.add(SqlPreference(user_id="alice", key="theme", value="x"))
+        session.add(
+            SqlProject(
+                id="12a6858438cb1aa1b9e00dc79bb04dd9", name="p", user_id="alice", created_at=1
+            )
+        )
+        session.commit()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TRIGGER fail_projects BEFORE UPDATE ON projects "
+                "BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+        )
+
+    with pytest.raises(Exception, match="boom"):
+        remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+
+    assert account_store.get_user("alice") is not None
+    assert account_store.get_user("alice@example.com") is None
+    with Session(engine) as session:
+        assert session.execute(select(SqlPreference.user_id)).scalars().all() == ["alice"]
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["move", "force-merge"])
+def test_migrated_rows_keep_working_after_the_switch(db_uri: str, merge: bool) -> None:
+    """Tasks, hosts, grants and tokens follow the new user's account generation."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    alice = accounts.create_user_with_password("alice", hash_password("password123"))
+    perms = SqlAlchemyPermissionStore(db_uri)
+    if merge:
+        perms.ensure_user("alice@example.com")  # an OIDC user has no generation
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    hosts = HostStore(db_uri)
+    grants = DeviceGrantStore(db_uri)
+    with account_authority_scope("alice", alice.account_generation):
+        task = tasks.create(
+            scheduled_task_id="12a6858438cb1aa1b9e00dc79bb04dd9",
+            name="daily",
+            prompt="hi",
+            rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+            timezone="UTC",
+            agent_id="5a719585ea684939a0dc82fd321b8348",
+            user_id="alice",
+        )
+        host = hosts.upsert_on_connect(
+            host_id="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", name="laptop", user_id="alice"
+        )
+        grant = grants.create_redeemed_grant(
+            "grant_1",
+            user_id="alice",
+            client_id="slack",
+            refresh_token_hash="r" * 64,
+            created_at=1_700_000_000,
+        )
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session:
+        session.add(
+            SqlAccountToken(
+                id="tok_1",
+                kind=encode_account_token_kind("invite"),
+                user_id="alice",
+                account_generation=alice.account_generation,
+                created_by="alice",
+                created_at=1,
+                expires_at=10_000_000_000,
+            )
+        )
+        session.commit()
+
+    remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False, force=merge)
+
+    new_generation = None if merge else alice.account_generation
+    with Session(engine) as session:
+        assert session.get(SqlUser, (0, "alice@example.com")).account_generation == new_generation
+        for model, key in (
+            (SqlScheduledTask, task.id),
+            (SqlHost, host.host_id),
+            (SqlDeviceGrant, grant.id),
+            (SqlAccountToken, "tok_1"),
+        ):
+            assert session.get(model, (0, key)).account_generation == new_generation
+    with account_checks_scope(False):
+        assert not asyncio.run(
+            _owner_is_deleted(SimpleNamespace(permission_store=perms), tasks.get(task.id))
+        )
+        tasks.update(task.id, state="paused")
+        grants.authorize_access(grant.id)
+        hosts.bind_sandbox(host.host_id, provider="modal", sandbox_id="sb-1")
+
+
+def test_a_soft_deleted_user_stays_deleted_under_the_new_id(db_uri: str) -> None:
+    """The created user carries ``deleted_at`` instead of coming back to life."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    accounts.create_user_with_password("alice", hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session:
+        session.get(SqlUser, (0, "alice")).deleted_at = 5
+        session.commit()
+
+    remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+
+    with Session(engine) as session:
+        assert session.get(SqlUser, (0, "alice@example.com")).deleted_at == 5
 
 
 # ── CLI wrapper ───────────────────────────────────────────────────

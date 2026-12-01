@@ -17,7 +17,7 @@ providers), so it works regardless of which provider originally wrote
 the rows, and the same code migrates a Postgres or a SQLite deployment.
 
 User-id-bearing columns rewritten: ``users.id`` (the principal row — PK),
-``session_permissions.user_id`` (FK → users.id; merges by max level), and
+``session_permissions.user_id`` (merges by max level), and
 every other ``user_id`` / ``created_by`` column in the schema plus
 ``memories.actor_id`` for user-owned memories. The latter set is read from the
 SQLAlchemy models (:func:`user_id_columns`), so a table that gains such a
@@ -30,10 +30,8 @@ containing the column) is dropped in favour of the existing row, the way
 ``hosts`` always merged.
 
 Ordering within a mapping is load-bearing: the new ``users`` row is
-created first (so FK-bearing children can point at it), children are
-repointed next, and the old ``users`` row is deleted last (so the
-``ON DELETE CASCADE`` on ``session_permissions`` never fires against
-grants we still need).
+created first, children are repointed next, and the old ``users`` row is
+deleted last, so no row ever points at a missing principal.
 """
 
 from __future__ import annotations
@@ -73,7 +71,7 @@ from omnigent.server.auth import _RESERVED_USERS
 # Columns that hold a user id, by name. ``session_permissions`` has its own
 # merge rule and ``users`` is the principal row, so both are handled apart.
 _USER_ID_COLUMN_NAMES = frozenset({"user_id", "created_by"})
-_HANDLED_SEPARATELY = frozenset({"users", SqlSessionPermission.__tablename__})
+_HANDLED_SEPARATELY = frozenset({SqlUser.__tablename__, SqlSessionPermission.__tablename__})
 _MEMORY_ACTOR_ID_COLUMN = cast(Column, SqlMemory.__table__.c.actor_id)
 
 
@@ -103,9 +101,7 @@ def _owned_by(source: FromClause, column: Column, user_id: str) -> list[ColumnEl
 
     :param source: The table or an alias of it.
     """
-    terms = [source.c[column.name] == user_id]
-    if "workspace_id" in source.c:
-        terms.append(source.c.workspace_id == current_workspace_id())
+    terms = [source.c[column.name] == user_id, source.c.workspace_id == current_workspace_id()]
     if column is _MEMORY_ACTOR_ID_COLUMN:
         terms.append(source.c.actor_type == encode_memory_actor_type("user"))
     return terms
@@ -115,7 +111,11 @@ def _unique_keys(column: Column) -> list[list[Column]]:
     """Unique keys (PK, unique constraints, unique indexes) containing ``column``."""
     table = column.table
     keys = [list(table.primary_key.columns)]
-    keys += [list(c.columns) for c in table.constraints if isinstance(c, UniqueConstraint)]
+    keys += [
+        list(constraint.columns)
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    ]
     keys += [list(index.columns) for index in table.indexes if index.unique]
     return [key for key in keys if column in key]
 
@@ -150,6 +150,36 @@ def _drop_colliding_rows(session: Session, column: Column, old_id: str, new_id: 
             )
         )
     return len(doomed)
+
+
+def _carry_account_generation(
+    session: Session,
+    columns: list[Column],
+    old_id: str,
+    old_generation: str | None,
+    new_generation: str | None,
+) -> None:
+    """Re-stamp ``old_id``'s rows from ``old_generation`` to ``new_generation``.
+
+    Rows that carry ``account_generation`` (scheduled tasks, hosts, device
+    grants, tokens) are valid only while it equals their owner's. The new user
+    can hold a different one on a ``--force`` merge, so the rows that were live
+    for ``old_id`` follow it. Rows already stale for ``old_id`` stay stale, so a
+    revoked grant is not revived.
+    """
+    if old_generation == new_generation:
+        return
+    for column in columns:
+        table = column.table
+        if column.name == "user_id" and "account_generation" in table.c:
+            session.execute(
+                update(table)
+                .where(
+                    *_owned_by(table, column, old_id),
+                    table.c.account_generation.is_not_distinct_from(old_generation),
+                )
+                .values(account_generation=new_generation)
+            )
 
 
 def _lock_host_collisions_and_check_tombstones(
@@ -261,14 +291,15 @@ def remap_identities(
     For each ``old -> new`` pair (``old == new`` is skipped):
 
     1. If no ``users`` row exists for ``old``, record it in
-       ``skipped_missing`` and move on (nothing references a
-       non-existent user — the FK guarantees it).
+       ``skipped_missing`` and move on (there is no principal to move).
     2. Ensure the ``new`` ``users`` row exists. If ``new`` is absent, a
        row is created carrying ``old``'s ``is_admin`` / ``password_hash``
-       / timestamps. If ``new`` already exists as a *distinct* user, the
-       pair is **refused** unless ``force`` is set (avoids silently
-       merging two people / privilege levels); with ``force`` the rows
-       merge and ``is_admin`` becomes ``old OR new``.
+       / timestamps / ``account_generation`` / ``deleted_at``. If ``new``
+       already exists as a *distinct* user, the pair is **refused** unless
+       ``force`` is set (avoids silently merging two people / privilege
+       levels); with ``force`` the rows merge, ``is_admin`` becomes
+       ``old OR new`` and ``old``'s live rows take ``new``'s
+       ``account_generation``.
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (see :func:`user_id_columns`; grants merge by max level on a
        conversation collision, other rows keep the existing ``new`` row).
@@ -284,6 +315,7 @@ def remap_identities(
     """
     report = RemapReport(mapping=dict(mapping))
     existing_tables = set(inspect(engine).get_table_names())
+    has_hosts = SqlHost.__tablename__ in existing_tables
     columns = [column for column in user_id_columns() if column.table.name in existing_tables]
 
     with (
@@ -307,7 +339,7 @@ def remap_identities(
                     report.refused.append(f"{old_id} -> {new_id}")
                     continue
 
-            if _lock_host_collisions_and_check_tombstones(session, old_id, new_id):
+            if has_hosts and _lock_host_collisions_and_check_tombstones(session, old_id, new_id):
                 report.refused.append(f"{old_id} -> {new_id}")
                 continue
 
@@ -323,6 +355,8 @@ def remap_identities(
                         password_hash=old_user.password_hash,
                         created_at=old_user.created_at,
                         last_login_at=old_user.last_login_at,
+                        account_generation=old_user.account_generation,
+                        deleted_at=old_user.deleted_at,
                     )
                 )
                 session.flush()  # new row must exist before children repoint
@@ -353,6 +387,14 @@ def remap_identities(
                 report._bump("session_permissions")
             session.flush()
 
+            _carry_account_generation(
+                session,
+                columns,
+                old_id,
+                old_user.account_generation,
+                (new_user or old_user).account_generation,
+            )
+
             # ── Every other user-id column, derived from the models. Rows
             # whose new key already exists are dropped first (the existing
             # row wins), then the rest move with one bulk UPDATE.
@@ -370,9 +412,7 @@ def remap_identities(
                 report._bump(table.name, result.rowcount or 0)
             session.flush()
 
-            # ── Finally remove the old principal. Children are already
-            # repointed, so the ON DELETE CASCADE on session_permissions
-            # has nothing left to take down.
+            # ── Finally remove the old principal; children are repointed.
             session.delete(old_user)
             report._bump("users_deleted")
             session.flush()
