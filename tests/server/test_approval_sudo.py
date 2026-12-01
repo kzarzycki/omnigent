@@ -29,6 +29,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.polling import poll_until_async
 from tests.server._webauthn_test_helper import VirtualPasskey
 
 pytestmark = pytest.mark.asyncio
@@ -279,7 +280,11 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
                 headers=osudo_headers,
             )
         )
-        await asyncio.sleep(0.05)
+        await poll_until_async(
+            lambda: bool(broker._pending[req_id].future._callbacks),
+            timeout_s=5.0,
+            interval_s=0.01,
+        )
 
         chal = await client.post(
             f"/v1/approvals/requests/{req_id}/challenge",

@@ -40,6 +40,7 @@ from omnigent.host.osudo.installer import (
 )
 from omnigent.host.osudo.security import (
     SudoGateSecurityError,
+    _check_single_entry_root_trust,
     detect_risk_warnings,
     open_verified_executable,
     parse_gate_argv,
@@ -970,3 +971,22 @@ def test_open_verified_executable_and_fexecve_closes_path_toctou(tmp_path: Path)
         proc = subprocess.run([sys.executable, "-c", helper_code], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "ORIGINAL"
+
+
+def test_check_single_entry_root_trust_rejects_non_root_owner_even_with_clean_mode() -> None:
+    non_root_file = os.stat_result((stat.S_IFREG | 0o755, 1, 1, 1, 1000, 1000, 0, 0, 0, 0))
+    non_root_dir = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 1000, 1000, 0, 0, 0, 0))
+    root_file = os.stat_result((stat.S_IFREG | 0o755, 3, 1, 1, 0, 0, 0, 0, 0, 0))
+
+    # Clean 0o755 non-root entries must fail solely on uid != 0 when check_owner=True.
+    for entry_path, synthetic_stat in (
+        (Path("/opt/user/python3"), non_root_file),
+        (Path("/opt/user"), non_root_dir),
+    ):
+        with pytest.raises(SudoGateSecurityError, match=r"owned by root \(uid 0\)"):
+            _check_single_entry_root_trust(entry_path, synthetic_stat, check_owner=True)
+
+    # Same clean 0o755 stat owned by root (uid 0) passes.
+    _check_single_entry_root_trust(Path("/usr/bin/python3"), root_file, check_owner=True)
+    # Non-root clean 0o755 passes only when check_owner=False.
+    _check_single_entry_root_trust(Path("/opt/user/python3"), non_root_file, check_owner=False)
