@@ -1,23 +1,15 @@
 name: "Set up mise"
-description: "Install the pinned mise through its verified installer, retrying transient download failures"
-
-inputs:
-  version:
-    description: "Exact mise version to install."
-    default: "v2026.11.10"
-    required: false
+description: "Install the pinned mise (v2026.11.10) through its verified installer, retrying transient download failures"
 
 runs:
   using: composite
   steps:
-    # The installer fetches the archive from mise.jdx.dev but its checksum from
-    # GitHub Releases, and refuses to install without one. A transient error
-    # there (HTTP 618) fails the whole step, so retry the installer itself:
-    # every attempt still verifies the checksum.
+    # The installer's checksum fetch from GitHub Releases fails transiently
+    # (HTTP 618), so retry it whole; every attempt still verifies the checksum.
     - name: Install mise
       shell: bash
       env:
-        MISE_VERSION: ${{ inputs.version }}
+        MISE_VERSION: v2026.11.10
       run: |
         installer="$RUNNER_TEMP/mise-install.sh"
         for attempt in 1 2 3 4 5; do
