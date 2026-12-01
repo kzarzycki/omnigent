@@ -121,7 +121,12 @@ service.
    provisions `/usr/local/lib/omnigent-sudo-gate/venv` as `0755 root:root` if
    minimal gate dependencies are not already present in root-owned system
    packages). Pass `--python /path/to/python3`
-   to select a specific root-owned Python 3.10+ interpreter.
+   to select a specific root-owned Python 3.9+ interpreter.
+
+   On macOS the stock `/usr/bin/python3` (3.9, root-owned) is enough: the gate
+   runtime is kept 3.9-compatible and the install provisions the root-owned
+   isolated venv with the gate's dependencies. Homebrew and `uv` Pythons are
+   user-owned and are never trusted by the gate.
 
 ## Inspecting and removing
 
