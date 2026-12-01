@@ -9029,17 +9029,29 @@ async def _session_close_via_rest(
             json={
                 "title": new_title,
                 "labels": {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
-                # archived=True triggers the server's _spawn_archive_stop reaper,
-                # which stops the child's harness / tmux / bridge cluster.
-                # Without this the child's OS-process cluster is never reaped.
+                # archived=True triggers remote session stop (for claude-cloud) and the
+                # server's _spawn_archive_stop reaper for local harness / bridge cleanup.
                 "archived": True,
             },
-            timeout=30.0,
+            # Above the server's 65 s session-ended remote stop timeout.
+            timeout=75.0,
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_close failed: {exc}"})
     if patch.status_code != 200:
-        return json.dumps({"error": f"sys_session_close returned {patch.status_code}"})
+        detail = ""
+        try:
+            body = patch.json()
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict) and isinstance(err.get("message"), str):
+                    detail = err["message"]
+                elif isinstance(body.get("detail"), str):
+                    detail = body["detail"]
+        except Exception:  # noqa: BLE001
+            detail = ""
+        suffix = f": {detail}" if detail else ""
+        return json.dumps({"error": f"sys_session_close returned {patch.status_code}{suffix}"})
     return json.dumps(
         {
             "closed": True,
