@@ -187,6 +187,7 @@ export { harnessUnavailableReasonOnHost, harnessUnconfiguredOnHost, harnessWarni
 import {
   isFeatureEnabled,
   pickerCuration,
+  resolveDefaultPermissionMode,
   sandboxOptionLabel,
   sandboxProviderOptions,
   sandboxProfilesEnabled,
@@ -3789,6 +3790,18 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
+  const {
+    data: hostAntigravityModelOptions,
+    isLoading: hostAntigravityModelsLoading,
+    error: hostAntigravityModelsError,
+  } = useHostModelOptions(
+    selectedHostId,
+    "antigravity-native",
+    canLoadHostModels("antigravity-native"),
+    {
+      poll: selectedNativeHarness === "antigravity-native",
+    },
+  );
   const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
@@ -3906,6 +3919,10 @@ function NewChatLandingContent({
     () => (sandboxSelected ? (sandboxCatalog ?? []) : (hostDevinModelOptions ?? [])),
     [hostDevinModelOptions, sandboxSelected, sandboxCatalog],
   );
+  const antigravityModelOptions = useMemo(
+    () => (sandboxSelected ? (sandboxCatalog ?? []) : (hostAntigravityModelOptions ?? [])),
+    [hostAntigravityModelOptions, sandboxSelected, sandboxCatalog],
+  );
   const piModelOptions = useMemo(
     () =>
       sandboxSelected
@@ -4008,16 +4025,14 @@ function NewChatLandingContent({
       // Routing inherits the picked harness's defaults, not a previous selection's mode.
       return [{ label: "Permission mode", value: AUTO_PERMISSION_MODE.label }];
     }
-    if (supportsModelPicker && !supportsPermissionMode) {
+    if (selectedNativeHarness === "pi-native") {
       const modelValue =
         piModelOptions.find((model) => model.id === pickedModel)?.displayName ??
         defaultModelLabel(piModelOptions);
       const thinkingLevelValue = normalizeEffortLabel(pickedEffort);
       return [
         { label: "Model", value: modelValue },
-        ...(selectedNativeHarness === "pi-native" && thinkingLevelValue
-          ? [{ label: "Thinking level", value: thinkingLevelValue }]
-          : []),
+        ...(thinkingLevelValue ? [{ label: "Thinking level", value: thinkingLevelValue }] : []),
         ...sourceRows(piModelOptions),
       ];
     }
@@ -4095,7 +4110,20 @@ function NewChatLandingContent({
     if (supportsAgySkipPermissions) {
       const skipValue =
         AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.label ?? agySkipMode;
-      return [{ label: "Permission mode", value: skipValue }, ...routingRow];
+      const pickedAgyRow = antigravityModelOptions.find((m) => m.id === pickedModel);
+      const modelValue = visibleModelLabel(
+        pickedAgyRow ? nativeModelLabel(pickedAgyRow) : defaultModelLabel(antigravityModelOptions),
+      );
+      const effortRows = pickedEffort
+        ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }]
+        : [];
+      return [
+        { label: "Model", value: modelValue },
+        ...effortRows,
+        { label: "Permission mode", value: skipValue },
+        ...sourceRows(antigravityModelOptions),
+        ...routingRow,
+      ];
     }
     if (supportsDevinPermission) {
       const devinValue =
@@ -4119,7 +4147,6 @@ function NewChatLandingContent({
     supportsAgySkipPermissions,
     supportsDevinPermission,
     devinPermissionMode,
-    supportsModelPicker,
     selectedAgent,
     brainHarnessLabelsAll,
     routingOn,
@@ -4127,6 +4154,7 @@ function NewChatLandingContent({
     claudeModelOptions,
     codexModelOptions,
     piModelOptions,
+    antigravityModelOptions,
     pickedEffort,
     permissionMode,
     approvalMode,
@@ -4152,11 +4180,13 @@ function NewChatLandingContent({
       ? claudeModelOptions
       : selectedNativeHarness === "devin-native"
         ? devinModelOptions
-        : selectedNativeHarness === "pi-native"
-          ? piModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+        : selectedNativeHarness === "antigravity-native"
+          ? antigravityModelOptions
+          : selectedNativeHarness === "pi-native"
+            ? piModelOptions
+            : selectedNativeHarness === "codex-native"
+              ? codexModelOptions
+              : [];
   const pickerModelsLoading =
     sandboxCatalogPending ||
     (!sandboxSelected &&
@@ -4169,7 +4199,9 @@ function NewChatLandingContent({
             ? hostPiModelsLoading
             : selectedNativeHarness === "devin-native"
               ? hostDevinModelsLoading
-              : false));
+              : selectedNativeHarness === "antigravity-native"
+                ? hostAntigravityModelsLoading
+                : false));
   const pickerModelsError = sandboxSelected
     ? sandboxCatalogError || sandboxDefaultCatalogError
       ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
@@ -4180,7 +4212,9 @@ function NewChatLandingContent({
         ? hostCodexModelsError
         : selectedNativeHarness === "devin-native"
           ? hostDevinModelsError
-          : null;
+          : selectedNativeHarness === "antigravity-native"
+            ? hostAntigravityModelsError
+            : null;
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
@@ -4355,16 +4389,20 @@ function NewChatLandingContent({
       return;
     }
     const picked = model === MODEL_SELECT_DEFAULT ? "" : model;
+    const perModelEffortHarness =
+      selectedNativeHarness === "codex-native" ||
+      selectedNativeHarness === "devin-native" ||
+      selectedNativeHarness === "antigravity-native";
     // Gateway catalogs carry no default row, so Default keeps no effort.
     const effortModel = sandboxDefaultModelsEnabled
       ? picked
-      : picked || codexModelOptions.find((option) => option.isDefault)?.id;
+      : picked || pickerModelOptions.find((option) => option.isDefault)?.id;
     const effort =
-      (sandboxDefaultModelsEnabled || selectedNativeHarness === "codex-native") &&
+      (sandboxDefaultModelsEnabled || perModelEffortHarness) &&
       !(
         sandboxDefaultModelsEnabled
           ? sandboxEffortLevels(pickerModelOptions, effortModel)
-          : codexEffortLevelsForModel(codexModelOptions, effortModel)
+          : codexEffortLevelsForModel(pickerModelOptions, effortModel)
       ).includes(pickedEffort)
         ? ""
         : pickedEffort;
@@ -4621,6 +4659,7 @@ function NewChatLandingContent({
     "codex-native": availableCodexModels,
     "pi-native": availablePiModels,
     "devin-native": hostDevinModelOptions,
+    "antigravity-native": hostAntigravityModelOptions,
   };
   const pickerEntrySummaries = Object.fromEntries(
     [...harnessEntries, ...agentEntries].map((agent) => {
@@ -4642,7 +4681,9 @@ function NewChatLandingContent({
               ? piModelOptions
               : native.iconKind === "devin"
                 ? devinModelOptions
-                : [];
+                : native.iconKind === "antigravity"
+                  ? antigravityModelOptions
+                  : [];
       const savedFusion = fusionOption(catalog)?.fusion;
       // Preserve saved IDs while host data is absent; an empty result is authoritative.
       const hostCatalogUnavailable =
@@ -4662,7 +4703,7 @@ function NewChatLandingContent({
       );
       const efforts = native.iconKind === "pi" ? PI_NATIVE_EFFORTS : CLAUDE_NATIVE_EFFORTS;
       const effort =
-        native.iconKind === "codex"
+        native.iconKind === "codex" || native.iconKind === "antigravity"
           ? normalizeEffortLabel(saved.effort ?? "")
           : efforts.find((option) => option.value === saved.effort)?.label;
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
@@ -4747,9 +4788,11 @@ function NewChatLandingContent({
         ? claudeModelOptions
         : selectedNativeHarness === "devin-native"
           ? devinModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+          : selectedNativeHarness === "antigravity-native"
+            ? antigravityModelOptions
+            : selectedNativeHarness === "codex-native"
+              ? codexModelOptions
+              : [];
   const projectDefaultModelValid =
     projectDefaultModel != null && projectModelVocab.some((m) => m.id === projectDefaultModel)
       ? projectDefaultModel
@@ -4769,6 +4812,11 @@ function NewChatLandingContent({
     ).some((option) => option.value === projectDefaultEffort)
       ? projectDefaultEffort
       : null;
+  const configuredDefaultPermissionMode = resolveDefaultPermissionMode(
+    selectedNativeHarness,
+    pickedModel || null,
+    info === "loading" ? undefined : info.default_permission_modes,
+  );
   // Seed the harness's knobs from the user's last picks when the selected
   // harness changes (including the first mount), so a returning user starts a
   // new session on the options they used last for that harness instead of the
@@ -4794,6 +4842,11 @@ function NewChatLandingContent({
     // the current list resolves to the default for the same reason.
     const resolve = (modes: readonly { value: string }[], dflt: string) =>
       stored.mode != null && modes.some((m) => m.value === stored.mode) ? stored.mode : dflt;
+    const resolveDefault = (modes: readonly { value: string }[], builtIn: string) =>
+      configuredDefaultPermissionMode != null &&
+      modes.some((m) => m.value === configuredDefaultPermissionMode)
+        ? configuredDefaultPermissionMode
+        : builtIn;
     // A remembered "route every turn" outranks a remembered concrete model: the
     // two are mutually exclusive, and sending both makes the server treat the
     // session as model-pinned and never route. Read from storage (not state) so
@@ -4845,7 +4898,10 @@ function NewChatLandingContent({
     }
     if (supportsPermissionMode) {
       setPermissionMode(
-        resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
+        resolve(
+          CLAUDE_NATIVE_PERMISSION_MODES,
+          resolveDefault(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
+        ),
       );
       // The model + effort picker remembers its own last pick (same per-harness
       // snapshot the mode knob uses), validated against the current vocab. With
@@ -4870,9 +4926,16 @@ function NewChatLandingContent({
     } else if (supportsApprovalMode) {
       setBypassSandbox(
         selectedNativeHarness === "codex-native" &&
-          stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
+          (stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE ||
+            (stored.mode == null &&
+              configuredDefaultPermissionMode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE)),
       );
-      setApprovalMode(resolve(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE));
+      setApprovalMode(
+        resolve(
+          CODEX_NATIVE_APPROVAL_MODES,
+          resolveDefault(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE),
+        ),
+      );
       // A remembered routing "on" outranks a remembered concrete model, and
       // also drops any model/effort left in the shared state (e.g. seeded for
       // Claude Code before the harness switch).
@@ -4902,12 +4965,43 @@ function NewChatLandingContent({
           : "",
       );
     } else if (supportsCursorMode) {
-      setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
+      setCursorExecMode(
+        resolve(
+          CURSOR_NATIVE_EXEC_MODES,
+          resolveDefault(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE),
+        ),
+      );
     } else if (supportsAgySkipPermissions) {
-      setAgySkipMode(resolve(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE));
+      setAgySkipMode(
+        resolve(
+          AGY_NATIVE_SKIP_MODES,
+          resolveDefault(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE),
+        ),
+      );
+      const seededAgyModel =
+        projectSeed(antigravityModelOptions) ??
+        (stored.model != null && antigravityModelOptions.some((m) => m.id === stored.model)
+          ? stored.model
+          : "");
+      setPickedModel(seededAgyModel);
+      seedEffort(
+        projectEffortSeed(antigravityModelOptions, seededAgyModel),
+        stored.effort != null &&
+          withoutBlockedEfforts(
+            codexEffortLevelsForModel(
+              antigravityModelOptions,
+              seededAgyModel || (antigravityModelOptions.find((m) => m.isDefault)?.id ?? null),
+            ),
+          ).includes(stored.effort)
+          ? stored.effort
+          : "",
+      );
     } else if (supportsDevinPermission) {
       setDevinPermissionMode(
-        resolve(DEVIN_NATIVE_PERMISSION_MODES, DEVIN_NATIVE_DEFAULT_PERMISSION_MODE),
+        resolve(
+          DEVIN_NATIVE_PERMISSION_MODES,
+          resolveDefault(DEVIN_NATIVE_PERMISSION_MODES, DEVIN_NATIVE_DEFAULT_PERMISSION_MODE),
+        ),
       );
     }
     // Reseed on harness, host-catalog, and async project model/effort or
@@ -4916,9 +5010,11 @@ function NewChatLandingContent({
   }, [
     sandboxInferenceConfigured,
     selectedNativeHarness,
+    configuredDefaultPermissionMode,
     claudeModelOptions,
     codexModelOptions,
     piModelOptions,
+    antigravityModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
     readRememberedHarnessOptions,
@@ -6418,7 +6514,8 @@ function NewChatLandingContent({
           agentSupportsPermissionMode ||
           selectedNativeHarness === "pi-native" ||
           nativeAgent?.harness === "codex-native" ||
-          nativeAgent?.harness === "devin-native") &&
+          nativeAgent?.harness === "devin-native" ||
+          nativeAgent?.harness === "antigravity-native") &&
         pickedEffort
           ? pickedEffort
           : null;
@@ -6706,20 +6803,37 @@ function NewChatLandingContent({
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
           // Permission / approval / cursor mode → CLI flag pair, persisted as
-          // terminal_launch_args. Omitted for the default and non-native agents.
+          // terminal_launch_args. Omitted for the default and non-native agents,
+          // unless the server configures a non-default permission mode and the
+          // user explicitly chose the built-in default (sending explicit args so
+          // the server does not override the user's choice).
           terminal_launch_args: smartRoutingHarnessSelected
             ? undefined
             : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
+                (permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE ||
+                  (configuredDefaultPermissionMode != null &&
+                    configuredDefaultPermissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE))
               ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
+              : agentSupportsApprovalMode &&
+                  (approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE ||
+                    (configuredDefaultPermissionMode != null &&
+                      configuredDefaultPermissionMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE))
                 ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
+                : agentSupportsCursorMode &&
+                    (cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE ||
+                      (configuredDefaultPermissionMode != null &&
+                        configuredDefaultPermissionMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE))
                   ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                  : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
+                  : agentSupportsAgySkip &&
+                      (agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE ||
+                        (configuredDefaultPermissionMode != null &&
+                          configuredDefaultPermissionMode !== AGY_NATIVE_DEFAULT_SKIP_MODE))
                     ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
                     : agentSupportsDevinPermission &&
-                        devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
+                        (devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE ||
+                          (configuredDefaultPermissionMode != null &&
+                            configuredDefaultPermissionMode !==
+                              DEVIN_NATIVE_DEFAULT_PERMISSION_MODE))
                       ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
                           ?.args ?? [])
                       : undefined,
@@ -6844,7 +6958,9 @@ function NewChatLandingContent({
           supportsAgySkipPermissions: agentSupportsAgySkip,
           supportsModelPicker: agentSupportsModelPicker || nativeAgent?.harness === "codex-native",
           supportsEffortPicker:
-            selectedNativeHarness === "pi-native" || selectedNativeHarness === "codex-native",
+            selectedNativeHarness === "pi-native" ||
+            selectedNativeHarness === "codex-native" ||
+            selectedNativeHarness === "antigravity-native",
           permissionMode,
           approvalMode,
           bypassSandbox,

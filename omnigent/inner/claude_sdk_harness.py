@@ -117,6 +117,7 @@ _logger = logging.getLogger(__name__)
 # so misconfigurations surface as a single grep target.
 _ENV_MODEL = "HARNESS_CLAUDE_SDK_MODEL"
 _ENV_CONTEXT_WINDOW = "HARNESS_CLAUDE_SDK_CONTEXT_WINDOW"
+_ENV_AUTOCOMPACT_TOKENS = "HARNESS_CLAUDE_SDK_AUTOCOMPACT_TOKENS"
 _ENV_GATEWAY = "HARNESS_CLAUDE_SDK_GATEWAY"
 _ENV_DATABRICKS_PROFILE = "HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE"
 _ENV_GATEWAY_HOST = "HARNESS_CLAUDE_SDK_GATEWAY_HOST"
@@ -238,6 +239,18 @@ def _resolve_context_window() -> int | None:
     return window if window > 0 else None
 
 
+def _resolve_autocompact_tokens() -> int | None:
+    """Resolve auto-compaction token cap from harness env or runner fallback."""
+    from omnigent.autocompact import parse_autocompact_tokens, resolve_effective_autocompact_tokens
+
+    if _ENV_AUTOCOMPACT_TOKENS in os.environ:
+        return parse_autocompact_tokens(
+            os.environ.get(_ENV_AUTOCOMPACT_TOKENS),
+            source=_ENV_AUTOCOMPACT_TOKENS,
+        )
+    return resolve_effective_autocompact_tokens()
+
+
 def _build_claude_sdk_executor() -> Executor:
     """
     Construct a :class:`ClaudeSDKExecutor` from env-var config.
@@ -273,6 +286,7 @@ def _build_claude_sdk_executor() -> Executor:
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),
         context_window=_resolve_context_window(),
+        autocompact_tokens=_resolve_autocompact_tokens(),
         permission_mode=os.environ.get(_ENV_PERMISSION_MODE, _DEFAULT_PERMISSION_MODE),
         system_prompt_preset=os.environ.get(_ENV_SYSTEM_PROMPT_PRESET) or None,
         gateway=gateway,

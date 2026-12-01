@@ -68,6 +68,12 @@ def test_skipping_modes_rank_looser_than_every_asking_mode(harness: str) -> None
         ("codex-native", "full-access", "bypass"),
         ("acp", "auto", "bypassPermissions"),
         ("acp", "bypassPermissions", "bypassPermissions"),
+        ("antigravity-native", "skip", "skip"),
+        ("antigravity-native", "bypassPermissions", "skip"),
+        ("antigravity-native", "bypassPermissions", "bypassPermissions"),
+        ("antigravity-native", "default", "skip"),
+        ("antigravity-native", "default", "bypassPermissions"),
+        ("antigravity-native", "default", None),
     ],
 )
 def test_equal_or_stricter_modes_are_accepted(
@@ -84,6 +90,14 @@ def test_equal_or_stricter_modes_are_accepted(
         ("codex-native", "bypass", "full-access", "looser than this agent's default"),
         ("acp", "bypassPermissions", "auto", "looser than this agent's default"),
         ("acp", "bypassPermissions", None, "skips approval"),
+        ("antigravity-native", "bypassPermissions", None, "declares no default that skips it"),
+        (
+            "antigravity-native",
+            "bypassPermissions",
+            "default",
+            "looser than this agent's default",
+        ),
+        ("antigravity-native", "skip", "default", "looser than this agent's default"),
     ],
 )
 def test_looser_modes_are_refused_with_a_reason(
@@ -130,6 +144,11 @@ def test_a_mode_with_no_table_args_launches_with_its_bypass_flag() -> None:
         "--dangerously-bypass-approvals-and-sandbox"
     ]
     assert launch_args_for_mode("codex-native", "default") is None
+    assert launch_args_for_mode("antigravity-native", "bypassPermissions") == [
+        "--dangerously-skip-permissions"
+    ]
+    assert launch_args_for_mode("antigravity-native", "skip") == ["--dangerously-skip-permissions"]
+    assert launch_args_for_mode("antigravity-native", "default") is None
 
 
 @pytest.mark.parametrize(

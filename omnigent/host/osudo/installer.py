@@ -1,0 +1,831 @@
+"""Install, uninstall, and inspect ``/etc/sudoers.d/omnigent`` + ``omnigent-sudo-gate``."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from omnigent.host.osudo.constants import (
+    DEFAULT_AUDIT_LOG_PATH,
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_CONSUMED_DB_PATH,
+    DEFAULT_GATE_PATH,
+    DEFAULT_RUNTIME_DIR,
+    DEFAULT_SUDOERS_PATH,
+    DEFAULT_WRAPPER_PATH,
+    EXIT_REFUSED,
+    GATE_RUNTIME_IMPORTS,
+    GATE_RUNTIME_PACKAGES,
+)
+from omnigent.host.osudo.security import SudoGateSecurityError, verify_root_owned_tree
+from omnigent.host.osudo.sudoers import (
+    SudoersValidationError,
+    parse_sudoers_allowed_commands,
+    render_sudoers_content,
+    validate_sudoers_content,
+)
+
+_SYSTEM_PYTHON_CANDIDATES: tuple[str, ...] = (
+    "/usr/bin/python3",
+    "/usr/local/bin/python3",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+)
+_MIN_PYTHON_VERSION = (3, 10)
+
+
+class OsudoInstallError(RuntimeError):
+    """Raised when installing or removing ``omnigent-sudo-gate`` fails."""
+
+
+@dataclass(frozen=True)
+class OsudoPaths:
+    """Filesystem layout for ``omnigent-sudo-gate`` (overridable in tests)."""
+
+    sudoers_path: Path = DEFAULT_SUDOERS_PATH
+    config_path: Path = DEFAULT_CONFIG_PATH
+    gate_path: Path = DEFAULT_GATE_PATH
+    runtime_dir: Path = DEFAULT_RUNTIME_DIR
+    wrapper_path: Path = DEFAULT_WRAPPER_PATH
+    audit_log_path: Path = DEFAULT_AUDIT_LOG_PATH
+    consumed_db_path: Path = DEFAULT_CONSUMED_DB_PATH
+
+
+DEFAULT_OSUDO_PATHS = OsudoPaths()
+
+
+def _root_group_id(system: str | None = None) -> int:
+    # root:root (0) on Linux, root:wheel (0) on macOS.
+    _ = system
+    return 0
+
+
+def _harden_tree_permissions(root_dir: Path, *, chown_root: bool) -> None:
+    """Strip group/world write bits across *root_dir* and chown to root when requested."""
+    gid = _root_group_id()
+    do_chown = chown_root and os.geteuid() == 0
+
+    def _harden_entry(entry: Path) -> None:
+        lst = os.lstat(entry)
+        if not stat.S_ISLNK(lst.st_mode):
+            safe_mode = stat.S_IMODE(lst.st_mode) & ~0o022
+            if safe_mode != stat.S_IMODE(lst.st_mode):
+                os.chmod(entry, safe_mode)
+        if do_chown:
+            os.lchown(entry, 0, gid)
+
+    _harden_entry(root_dir)
+    for root, dirs, files in os.walk(root_dir, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            _harden_entry(root_path / name)
+
+
+def _deepest_existing_ancestor(path: Path) -> Path:
+    cur = path
+    while not cur.exists() and not cur.is_symlink():
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return cur
+
+
+def _atomic_write_file(
+    path: Path,
+    content: bytes,
+    *,
+    mode: int,
+    chown_root: bool = False,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if chown_root and os.geteuid() == 0:
+            os.chown(temp_path, 0, _root_group_id())
+        os.replace(temp_path, path)
+        os.chmod(path, mode)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def _render_launcher_script(
+    *,
+    python_executable: str,
+    runtime_dir: Path,
+    module_name: str,
+    extra_sys_paths: Sequence[str] = (),
+    enforce_root_ownership: bool = True,
+) -> bytes:
+    """Render an isolated-mode (``python -I``) launcher with runtime root-trust checks.
+
+    When *enforce_root_ownership* is True (the default for ``omnigent-sudo-gate``),
+    the launcher verifies using only Python stdlib (``os``, ``stat``, ``sys``) that
+    ``sys.executable``, the launcher itself, ``runtime_dir``, and every ``sys.path``
+    directory (plus every ancestor dir and symlink target) are owned by ``uid == 0``
+    and not group/world-writable before importing any third-party or Omnigent module.
+    """
+    paths_literal = repr([str(runtime_dir), *extra_sys_paths])
+    if enforce_root_ownership:
+        guard_block = (
+            "import os, stat\n"
+            "def _fail_trust(_msg):\n"
+            "    sys.stderr.write('omnigent-sudo-gate: ' + _msg + '\\n')\n"
+            f"    raise SystemExit({EXIT_REFUSED})\n"
+            "def _verify_chain(_raw, _allow_missing=False, _depth=0, _seen=None):\n"
+            "    if _seen is None:\n"
+            "        _seen = set()\n"
+            "    if _depth > 40:\n"
+            "        _fail_trust('too many symlink hops while verifying ' + str(_raw))\n"
+            "    if not isinstance(_raw, str) or not _raw or not os.path.isabs(_raw):\n"
+            "        _fail_trust('untrusted non-absolute runtime path: ' + repr(_raw))\n"
+            "    _norm = os.path.normpath(_raw)\n"
+            "    _parts = _norm.split(os.sep)\n"
+            "    _cur = os.sep\n"
+            "    _segs = [os.sep] + [_s for _s in _parts if _s]\n"
+            "    for _i, _seg in enumerate(_segs):\n"
+            "        _cur = os.sep if _i == 0 else os.path.join(_cur, _seg)\n"
+            "        if _cur in _seen:\n"
+            "            continue\n"
+            "        try:\n"
+            "            _st = os.lstat(_cur)\n"
+            "        except OSError:\n"
+            "            if _allow_missing and _i == len(_segs) - 1:\n"
+            "                return _cur\n"
+            "            _fail_trust('missing runtime path: ' + _cur)\n"
+            "        if _st.st_uid != 0:\n"
+            "            _fail_trust('runtime path not owned by root: ' + _cur)\n"
+            "        if not stat.S_ISLNK(_st.st_mode) and (_st.st_mode & 0o022):\n"
+            "            _fail_trust('runtime path is group- or world-writable: ' + _cur)\n"
+            "        if stat.S_ISLNK(_st.st_mode):\n"
+            "            _tgt = os.readlink(_cur)\n"
+            "            _nxt = (\n"
+            "                _tgt if os.path.isabs(_tgt)\n"
+            "                else os.path.join(os.path.dirname(_cur), _tgt)\n"
+            "            )\n"
+            "            _leaf_ok = _allow_missing and _i == len(_segs) - 1\n"
+            "            _cur = _verify_chain(_nxt, _leaf_ok, _depth + 1, _seen)\n"
+            "        _seen.add(_cur)\n"
+            "    return _cur\n"
+            "for _req in (sys.executable, os.path.abspath(__file__)):\n"
+            "    _verify_chain(_req, False)\n"
+            f"for _p in reversed({paths_literal}):\n"
+            "    _verify_chain(_p, False)\n"
+            "    if _p not in sys.path:\n"
+            "        sys.path.insert(0, _p)\n"
+            "for _sp in list(sys.path):\n"
+            "    _verify_chain(_sp, True)\n"
+        )
+    else:
+        guard_block = (
+            f"for _p in reversed({paths_literal}):\n"
+            "    if _p not in sys.path:\n"
+            "        sys.path.insert(0, _p)\n"
+        )
+
+    script = (
+        f"#!{python_executable} -I\n"
+        "import sys\n"
+        f"{guard_block}"
+        f"from {module_name} import main\n"
+        "raise SystemExit(main())\n"
+    )
+    return script.encode("utf-8")
+
+
+def _stage_runtime_package(runtime_dir: Path, *, chown_root: bool = False) -> None:
+    """Copy the self-contained ``omnigent.host.osudo`` modules into root-owned storage.
+
+    Replaces only the ``omnigent/`` subdirectory atomically so an isolated
+    ``runtime_dir/venv`` sibling is preserved intact across upgrades.
+    """
+    import omnigent as omnigent_pkg
+
+    pkg_root = Path(omnigent_pkg.__file__).resolve().parent
+    files_to_copy = [
+        Path("host/osudo/__init__.py"),
+        Path("host/osudo/constants.py"),
+        Path("host/osudo/security.py"),
+        Path("host/osudo/attribution.py"),
+        Path("host/osudo/sudoers.py"),
+        Path("host/osudo/gate.py"),
+        Path("host/osudo/wrapper.py"),
+    ]
+
+    runtime_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if chown_root and os.geteuid() == 0:
+        os.chown(runtime_dir, 0, _root_group_id())
+    os.chmod(runtime_dir, 0o755)
+
+    target_pkg_dir = runtime_dir / "omnigent"
+    staging = runtime_dir / f".omnigent.{os.getpid()}.staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(mode=0o755, parents=True, exist_ok=True)
+    try:
+        init_dirs = [
+            staging,
+            staging / "host",
+        ]
+        for directory in init_dirs:
+            directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+            init_file = directory / "__init__.py"
+            if not init_file.exists():
+                init_file.write_text(
+                    '"""Isolated omnigent-sudo-gate runtime."""\n', encoding="utf-8"
+                )
+                os.chmod(init_file, 0o644)
+
+        for rel in files_to_copy:
+            src = pkg_root / rel
+            if not src.is_file():
+                continue
+            dst = staging / rel
+            dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o644)
+
+        _harden_tree_permissions(staging, chown_root=chown_root)
+
+        backup = runtime_dir / f".omnigent.{os.getpid()}.old"
+        if target_pkg_dir.exists():
+            os.replace(target_pkg_dir, backup)
+        try:
+            os.replace(staging, target_pkg_dir)
+        except Exception:
+            if backup.exists() and not target_pkg_dir.exists():
+                os.replace(backup, target_pkg_dir)
+            raise
+        finally:
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _inspect_python_runtime(
+    python_executable: str,
+) -> tuple[tuple[int, int], list[str], list[str]]:
+    """Inspect a Python interpreter in ``-I`` mode: version, ``sys.path``, missing deps."""
+    probe_code = (
+        "import importlib.util, json, sys\n"
+        f"mods = {list(GATE_RUNTIME_IMPORTS)!r}\n"
+        "missing = [m for m in mods if importlib.util.find_spec(m) is None]\n"
+        "out = {'version': list(sys.version_info[:2]), 'sys_path': list(sys.path), "
+        "'missing': missing}\n"
+        "print(json.dumps(out))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [python_executable, "-I", "-c", probe_code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OsudoInstallError(
+            f"Failed to probe Python interpreter {python_executable}: {exc}"
+        ) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise OsudoInstallError(
+            f"Python interpreter {python_executable} failed isolated probe: {detail}"
+        )
+    try:
+        data = json.loads(proc.stdout)
+        ver = data["version"]
+        version_tuple = (int(ver[0]), int(ver[1]))
+        sys_paths = [str(p) for p in data["sys_path"]]
+        missing = [str(m) for m in data["missing"]]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise OsudoInstallError(
+            f"Unexpected probe output from {python_executable}: {proc.stdout!r}"
+        ) from exc
+    if version_tuple < _MIN_PYTHON_VERSION:
+        raise OsudoInstallError(
+            f"Python interpreter {python_executable} is {version_tuple[0]}.{version_tuple[1]}; "
+            f"requires >= {_MIN_PYTHON_VERSION[0]}.{_MIN_PYTHON_VERSION[1]}"
+        )
+    return version_tuple, sys_paths, missing
+
+
+def verify_python_trust(
+    python_executable: str,
+    *,
+    runtime_dir: Path | None = None,
+    extra_sys_paths: Sequence[str] = (),
+    check_owner: bool = True,
+) -> list[str]:
+    """Verify *python_executable*, its ``-I`` ``sys.path``, and runtime dirs are root-trusted."""
+    try:
+        verify_root_owned_tree(Path(python_executable), check_owner=check_owner)
+    except SudoGateSecurityError as exc:
+        raise OsudoInstallError(
+            f"Untrusted Python interpreter {python_executable}: {exc}"
+        ) from exc
+
+    _ver, sys_paths, _missing = _inspect_python_runtime(python_executable)
+    for entry in sys_paths:
+        if not entry or not os.path.isabs(entry):
+            raise OsudoInstallError(
+                f"Untrusted non-absolute sys.path entry {entry!r} for {python_executable}"
+            )
+        try:
+            verify_root_owned_tree(
+                Path(entry),
+                check_owner=check_owner,
+                allow_missing_leaf=True,
+            )
+        except SudoGateSecurityError as exc:
+            raise OsudoInstallError(
+                f"Untrusted sys.path entry {entry!r} for {python_executable}: {exc}"
+            ) from exc
+
+    if runtime_dir is not None:
+        try:
+            verify_root_owned_tree(runtime_dir, check_owner=check_owner)
+        except SudoGateSecurityError as exc:
+            raise OsudoInstallError(f"Untrusted runtime_dir {runtime_dir}: {exc}") from exc
+
+    for extra in extra_sys_paths:
+        if not extra or not os.path.isabs(extra):
+            raise OsudoInstallError(f"Untrusted extra sys.path entry {extra!r}")
+        try:
+            verify_root_owned_tree(Path(extra), check_owner=check_owner)
+        except SudoGateSecurityError as exc:
+            raise OsudoInstallError(f"Untrusted extra sys.path entry {extra!r}: {exc}") from exc
+
+    return sys_paths
+
+
+def _resolve_trusted_python(
+    python_executable: str | None,
+    *,
+    require_root_owned: bool,
+) -> str:
+    """Resolve a Python 3.10+ interpreter, enforcing root ownership when *require_root_owned*."""
+    if python_executable is not None:
+        candidate = Path(python_executable)
+        if not candidate.is_absolute():
+            raise OsudoInstallError(
+                f"Python interpreter path must be absolute, got {python_executable!r}"
+            )
+        if not candidate.exists() or not os.access(candidate, os.X_OK):
+            raise OsudoInstallError(f"Python interpreter {python_executable!r} is not executable")
+        if require_root_owned:
+            try:
+                verify_root_owned_tree(candidate, check_owner=True)
+            except SudoGateSecurityError as exc:
+                raise OsudoInstallError(
+                    f"Refusing non-root-owned or writable Python interpreter "
+                    f"{python_executable!r}: {exc}"
+                ) from exc
+        _inspect_python_runtime(str(candidate))
+        return str(candidate)
+
+    if not require_root_owned:
+        return sys.executable
+
+    candidates: list[str] = []
+    for cand in (sys.executable, *_SYSTEM_PYTHON_CANDIDATES):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+
+    errors: list[str] = []
+    for cand in candidates:
+        cand_path = Path(cand)
+        if not cand_path.exists() or not os.access(cand_path, os.X_OK):
+            continue
+        try:
+            verify_root_owned_tree(cand_path, check_owner=True)
+            _inspect_python_runtime(cand)
+            return cand
+        except (SudoGateSecurityError, OsudoInstallError) as exc:
+            errors.append(f"{cand}: {exc}")
+    detail = "; ".join(errors) if errors else "no candidates found"
+    raise OsudoInstallError(
+        "No root-owned, non-writable Python 3.10+ interpreter found for omnigent-sudo-gate "
+        f"(pass --python to specify one): {detail}"
+    )
+
+
+def _provision_isolated_venv(
+    base_python: str,
+    venv_dir: Path,
+    *,
+    chown_root: bool,
+) -> Path:
+    """Create a root-owned ``0755`` isolated venv at *venv_dir* with minimal gate deps."""
+    try:
+        create_proc = subprocess.run(
+            [base_python, "-I", "-m", "venv", "--clear", str(venv_dir)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OsudoInstallError(
+            f"Failed to create isolated gate venv at {venv_dir}: {exc}"
+        ) from exc
+    if create_proc.returncode != 0:
+        detail = (create_proc.stderr or create_proc.stdout).strip()
+        raise OsudoInstallError(
+            f"Failed to create isolated gate venv at {venv_dir} using {base_python}: {detail}"
+        )
+
+    venv_python = venv_dir / "bin" / "python3"
+    if not venv_python.exists():
+        venv_python = venv_dir / "bin" / "python"
+    if not venv_python.exists():
+        raise OsudoInstallError(f"Isolated gate venv at {venv_dir} is missing bin/python3")
+
+    pip_proc = subprocess.run(
+        [
+            str(venv_python),
+            "-I",
+            "-m",
+            "pip",
+            "install",
+            "--no-input",
+            "--disable-pip-version-check",
+            *GATE_RUNTIME_PACKAGES,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if pip_proc.returncode != 0:
+        uv_bin = shutil.which("uv")
+        uv_ok = False
+        uv_err = ""
+        if uv_bin:
+            uv_proc = subprocess.run(
+                [uv_bin, "pip", "install", "--python", str(venv_python), *GATE_RUNTIME_PACKAGES],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            uv_ok = uv_proc.returncode == 0
+            uv_err = (uv_proc.stderr or uv_proc.stdout).strip()
+        if not uv_ok:
+            pip_err = (pip_proc.stderr or pip_proc.stdout).strip()
+            pkgs = ", ".join(GATE_RUNTIME_PACKAGES)
+            raise OsudoInstallError(
+                f"Failed to install minimal gate dependencies ({pkgs}) "
+                f"into isolated venv {venv_dir}: {uv_err or pip_err}"
+            )
+
+    _harden_tree_permissions(venv_dir, chown_root=chown_root)
+    try:
+        verify_root_owned_tree(venv_dir, check_owner=chown_root, check_descendants=True)
+    except SudoGateSecurityError as exc:
+        raise OsudoInstallError(
+            f"Isolated gate venv {venv_dir} failed ownership verification: {exc}"
+        ) from exc
+
+    _ver, _paths, missing = _inspect_python_runtime(str(venv_python))
+    if missing:
+        raise OsudoInstallError(
+            f"Isolated gate venv {venv_dir} is missing required modules: {', '.join(missing)}"
+        )
+    return venv_python
+
+
+def public_key_fingerprint(jwk: dict[str, Any]) -> str:
+    """Return a short human-readable SHA-256 fingerprint for a pinned Ed25519 JWK."""
+    raw = f"{jwk.get('kty')}:{jwk.get('crv')}:{jwk.get('x')}".encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def install_osudo(
+    *,
+    username: str,
+    allowed_uid: int | None = None,
+    allowed_commands: Sequence[str],
+    server_url: str,
+    host_id: str,
+    token: str,
+    pinned_public_key: dict[str, Any],
+    allow_unattributed: bool = False,
+    ca_bundle: str | None = None,
+    paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
+    visudo_bin: str | None = None,
+    python_executable: str | None = None,
+    require_root: bool = True,
+    validate_sudoers: bool = True,
+    verify_root_trust: bool | None = None,
+    provision_venv: bool | None = None,
+) -> dict[str, Any]:
+    """Install ``/etc/sudoers.d/omnigent``, ``omnigent-sudo-gate``, ``osudo``, and config."""
+    system = platform.system()
+    if system not in ("Linux", "Darwin"):
+        raise OsudoInstallError(
+            f"osudo is supported on Linux and macOS, not {system or 'unknown'}"
+        )
+    if require_root and os.geteuid() != 0:
+        raise OsudoInstallError("omnigent host osudo install must be run as root (via sudo)")
+
+    resolved_uid = allowed_uid
+    if resolved_uid is None:
+        try:
+            resolved_uid = pwd.getpwnam(username).pw_uid
+        except KeyError as exc:
+            raise OsudoInstallError(f"Unknown local user {username!r}") from exc
+    if resolved_uid <= 0:
+        raise OsudoInstallError("Allowed user must have a non-root UID (> 0)")
+
+    try:
+        sudoers_content = render_sudoers_content(
+            username,
+            allowed_commands,
+            gate_path=paths.gate_path,
+        )
+    except SudoersValidationError as exc:
+        raise OsudoInstallError(str(exc)) from exc
+
+    if validate_sudoers:
+        ok, diag = validate_sudoers_content(sudoers_content, visudo_bin=visudo_bin)
+        if not ok:
+            raise OsudoInstallError(f"visudo -cf rejected generated sudoers file: {diag}")
+
+    trust_check = require_root if verify_root_trust is None else verify_root_trust
+    should_provision_venv = require_root if provision_venv is None else provision_venv
+
+    base_python = _resolve_trusted_python(python_executable, require_root_owned=trust_check)
+
+    if trust_check:
+        for privileged_target in (
+            paths.runtime_dir,
+            paths.gate_path,
+            paths.config_path,
+            paths.sudoers_path,
+        ):
+            ancestor = _deepest_existing_ancestor(privileged_target.parent)
+            try:
+                verify_root_owned_tree(ancestor, check_owner=True)
+            except SudoGateSecurityError as exc:
+                raise OsudoInstallError(
+                    f"Refusing to install privileged target {privileged_target} under untrusted "
+                    f"directory {ancestor}: {exc}"
+                ) from exc
+
+    config_payload: dict[str, Any] = {
+        "server_url": server_url.rstrip("/"),
+        "host_id": host_id,
+        "token": token,
+        "pinned_public_key": pinned_public_key,
+        "pinned_kid": pinned_public_key.get("kid"),
+        "allowed_uids": [resolved_uid],
+        "require_session_attribution": not allow_unattributed,
+        "allow_unattributed": allow_unattributed,
+        "audit_log_path": str(paths.audit_log_path),
+        "consumed_db_path": str(paths.consumed_db_path),
+    }
+    if ca_bundle:
+        config_payload["ca_bundle"] = ca_bundle
+    config_bytes = yaml.safe_dump(config_payload, sort_keys=True).encode("utf-8")
+
+    created_files: list[Path] = []
+    chown_root = require_root and os.geteuid() == 0
+    try:
+        _stage_runtime_package(paths.runtime_dir, chown_root=chown_root)
+
+        gate_python = base_python
+        _ver, _sys_paths, missing_mods = _inspect_python_runtime(base_python)
+        base_paths_trusted = True
+        if trust_check:
+            try:
+                verify_python_trust(
+                    base_python,
+                    runtime_dir=paths.runtime_dir,
+                    check_owner=True,
+                )
+            except OsudoInstallError:
+                base_paths_trusted = False
+
+        if missing_mods or not base_paths_trusted:
+            if should_provision_venv:
+                venv_python = _provision_isolated_venv(
+                    base_python,
+                    paths.runtime_dir / "venv",
+                    chown_root=chown_root,
+                )
+                gate_python = str(venv_python)
+            elif trust_check:
+                verify_python_trust(
+                    base_python,
+                    runtime_dir=paths.runtime_dir,
+                    check_owner=True,
+                )
+                raise OsudoInstallError(
+                    f"Python interpreter {base_python} is missing required gate modules: "
+                    f"{', '.join(missing_mods)}"
+                )
+
+        if trust_check:
+            verify_python_trust(
+                gate_python,
+                runtime_dir=paths.runtime_dir,
+                check_owner=True,
+            )
+
+        gate_script = _render_launcher_script(
+            python_executable=gate_python,
+            runtime_dir=paths.runtime_dir,
+            module_name="omnigent.host.osudo.gate",
+            enforce_root_ownership=trust_check,
+        )
+        wrapper_script = _render_launcher_script(
+            python_executable=base_python,
+            runtime_dir=paths.runtime_dir,
+            module_name="omnigent.host.osudo.wrapper",
+            enforce_root_ownership=False,
+        )
+
+        paths.config_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        _atomic_write_file(paths.config_path, config_bytes, mode=0o600, chown_root=chown_root)
+        created_files.append(paths.config_path)
+
+        _atomic_write_file(paths.gate_path, gate_script, mode=0o755, chown_root=chown_root)
+        created_files.append(paths.gate_path)
+
+        _atomic_write_file(paths.wrapper_path, wrapper_script, mode=0o755, chown_root=chown_root)
+        created_files.append(paths.wrapper_path)
+
+        paths.audit_log_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        paths.consumed_db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if chown_root:
+            os.chown(paths.audit_log_path.parent, 0, _root_group_id())
+            os.chown(paths.consumed_db_path.parent, 0, _root_group_id())
+
+        _atomic_write_file(
+            paths.sudoers_path,
+            sudoers_content.encode("utf-8"),
+            mode=0o440,
+            chown_root=chown_root,
+        )
+        created_files.append(paths.sudoers_path)
+    except Exception as exc:
+        for path in reversed(created_files):
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+        if isinstance(exc, OsudoInstallError):
+            raise
+        raise OsudoInstallError(f"Installation failed and rolled back: {exc}") from exc
+
+    return {
+        "installed": True,
+        "username": username,
+        "allowed_uid": resolved_uid,
+        "allowed_commands": parse_sudoers_allowed_commands(
+            sudoers_content, gate_path=paths.gate_path
+        ),
+        "sudoers_path": str(paths.sudoers_path),
+        "config_path": str(paths.config_path),
+        "gate_path": str(paths.gate_path),
+        "wrapper_path": str(paths.wrapper_path),
+        "runtime_dir": str(paths.runtime_dir),
+        "python_executable": gate_python,
+        "pinned_kid": pinned_public_key.get("kid"),
+        "pinned_fingerprint": public_key_fingerprint(pinned_public_key),
+    }
+
+
+def uninstall_osudo(
+    *,
+    keep_audit_log: bool = False,
+    paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
+    require_root: bool = True,
+) -> dict[str, Any]:
+    """Remove ``/etc/sudoers.d/omnigent``, ``omnigent-sudo-gate``, ``osudo``, and config."""
+    if require_root and os.geteuid() != 0:
+        raise OsudoInstallError("omnigent host osudo uninstall must be run as root (via sudo)")
+
+    removed: list[str] = []
+    for file_path in (
+        paths.sudoers_path,
+        paths.gate_path,
+        paths.wrapper_path,
+        paths.config_path,
+        paths.consumed_db_path,
+    ):
+        if file_path.exists() or file_path.is_symlink():
+            file_path.unlink()
+            removed.append(str(file_path))
+
+    if paths.runtime_dir.exists():
+        shutil.rmtree(paths.runtime_dir)
+        removed.append(str(paths.runtime_dir))
+
+    if paths.consumed_db_path.parent.exists():
+        shutil.rmtree(paths.consumed_db_path.parent, ignore_errors=True)
+
+    if not keep_audit_log and paths.audit_log_path.parent.exists():
+        shutil.rmtree(paths.audit_log_path.parent, ignore_errors=True)
+        removed.append(str(paths.audit_log_path.parent))
+
+    return {
+        "uninstalled": True,
+        "removed": removed,
+        "kept_audit_log": keep_audit_log,
+    }
+
+
+def status_osudo(
+    *,
+    paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
+    visudo_bin: str | None = None,
+) -> dict[str, Any]:
+    """Inspect ``omnigent-sudo-gate`` installation, permissions, sudoers rules, and config."""
+    files_status: dict[str, dict[str, Any]] = {}
+    for label, path in (
+        ("sudoers", paths.sudoers_path),
+        ("config", paths.config_path),
+        ("gate", paths.gate_path),
+        ("wrapper", paths.wrapper_path),
+        ("runtime", paths.runtime_dir),
+    ):
+        exists = path.exists()
+        info: dict[str, Any] = {"path": str(path), "exists": exists}
+        if exists:
+            try:
+                st = os.stat(path)
+                info["uid"] = st.st_uid
+                info["mode"] = oct(stat.S_IMODE(st.st_mode))
+            except OSError as exc:
+                info["error"] = str(exc)
+        files_status[label] = info
+
+    installed = all(
+        files_status[key]["exists"] for key in ("sudoers", "config", "gate", "wrapper")
+    )
+
+    sudoers_valid: bool | None = None
+    sudoers_detail = ""
+    allowed_commands: list[str] = []
+    if paths.sudoers_path.exists():
+        try:
+            content = paths.sudoers_path.read_text(encoding="utf-8")
+            allowed_commands = parse_sudoers_allowed_commands(content, gate_path=paths.gate_path)
+            sudoers_valid, sudoers_detail = validate_sudoers_content(
+                content, visudo_bin=visudo_bin
+            )
+        except PermissionError:
+            sudoers_detail = "Run as root (sudo) to inspect /etc/sudoers.d/omnigent"
+        except OSError as exc:
+            sudoers_detail = str(exc)
+
+    config_summary: dict[str, Any] | None = None
+    if paths.config_path.exists():
+        try:
+            raw = yaml.safe_load(paths.config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                config_summary = {
+                    "server_url": raw.get("server_url"),
+                    "host_id": raw.get("host_id"),
+                    "pinned_kid": raw.get("pinned_kid"),
+                    "allowed_uids": raw.get("allowed_uids"),
+                    "require_session_attribution": raw.get("require_session_attribution", True),
+                    "audit_log_path": raw.get("audit_log_path"),
+                }
+        except PermissionError:
+            config_summary = {"readable": False, "note": "Run as root (sudo) to inspect config"}
+        except (OSError, yaml.YAMLError) as exc:
+            config_summary = {"readable": False, "error": str(exc)}
+
+    return {
+        "installed": installed,
+        "platform": platform.system(),
+        "files": files_status,
+        "sudoers_valid": sudoers_valid,
+        "sudoers_detail": sudoers_detail,
+        "allowed_commands": allowed_commands,
+        "config": config_summary,
+    }

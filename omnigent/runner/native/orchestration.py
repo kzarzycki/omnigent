@@ -78,6 +78,7 @@ from omnigent.harnesses.launch_args import (
     has_flag_before_separator,
     insert_before_separator,
     with_default_flag_value,
+    without_flags_before_separator,
 )
 from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
 from omnigent.inference_config import ModelNotAllowedError
@@ -3806,7 +3807,11 @@ async def _auto_create_goose_terminal(
     # re-creating, so old and new tasks can't both mirror (double-posting), and
     # drop the prior terminal's stale forward cursor.
     await _cancel_auto_forwarder_task(session_id)
-    from omnigent.harnesses.goose_native.bridge import bridge_dir_for_session_id, write_tmux_target
+    from omnigent.harnesses.goose_native.bridge import (
+        bridge_dir_for_session_id,
+        build_goose_extension_command,
+        write_tmux_target,
+    )
     from omnigent.harnesses.goose_native.forwarder import clear_goose_bridge_state
 
     bridge_dir = bridge_dir_for_session_id(session_id)
@@ -3848,12 +3853,11 @@ async def _auto_create_goose_terminal(
         goose_args.extend(
             [
                 "--with-extension",
-                shlex.join(
-                    [
-                        *(f"{key}={value}" for key, value in hindsight.env.items()),
-                        hindsight.command,
-                        *hindsight.args,
-                    ]
+                build_goose_extension_command(
+                    bridge_dir,
+                    command=hindsight.command,
+                    args=hindsight.args,
+                    env=hindsight.env,
                 ),
             ]
         )
@@ -6190,10 +6194,16 @@ async def _auto_create_codex_terminal(
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     app_server = await asyncio.to_thread(
         build_codex_native_server,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         thinking_summaries=runner_thinking_summaries(),
+        autocompact_tokens=resolve_effective_autocompact_tokens(
+            session_id=session_id,
+            agent_spec=agent_spec,
+        ),
         session_id=session_id,
         primary_session_id=runner_primary_session_id(),
         socket_path=socket_path,
@@ -7301,6 +7311,7 @@ async def _run_antigravity_reader(
     auth: httpx.Auth | None,
     session_id: str,
     bridge_dir: Path,
+    resume: bool = False,
 ) -> None:
     """
     Run the agy RPC streaming reader + interaction bridge for one session.
@@ -7323,6 +7334,7 @@ async def _run_antigravity_reader(
     :param session_id: Omnigent conversation id to mirror into, e.g.
         ``"conv_abc123"``.
     :param bridge_dir: Native Antigravity bridge directory for this session.
+    :param resume: ``True`` when resuming an existing agy conversation.
     :returns: None. Runs until cancelled.
     """
     from omnigent.harnesses.antigravity_native.reader import run_reader_with_bridge
@@ -7333,6 +7345,7 @@ async def _run_antigravity_reader(
         auth=auth,
         session_id=session_id,
         bridge_dir=bridge_dir,
+        resume=resume,
     )
 
 
@@ -7343,6 +7356,7 @@ async def _auto_create_antigravity_terminal(
     *,
     server_client: httpx.AsyncClient | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    agent_spec: AgentSpec | ResolvedSpec | None = None,
 ) -> SessionResourceView:
     """
     Auto-create the native Antigravity (agy) terminal for a session.
@@ -7414,7 +7428,10 @@ async def _auto_create_antigravity_terminal(
         write_mcp_config,
         write_tmux_target,
     )
-    from omnigent.harnesses.antigravity_native.launch import build_agy_launch
+    from omnigent.harnesses.antigravity_native.launch import (
+        build_agy_launch,
+        resolve_antigravity_launch_model,
+    )
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
     if server_client is None:
@@ -7454,20 +7471,34 @@ async def _auto_create_antigravity_terminal(
         raise RuntimeError(f"Invalid external_session_id for Antigravity session {session_id!r}.")
     resume = bool(external_session_id)
 
-    # agy model label from the session's model_override (None lets agy default).
+    # agy encodes effort as a suffix on --model; recombine family + effort at launch.
     _model_override = snapshot.get("model_override")
     model = _model_override if isinstance(_model_override, str) and _model_override else None
+    _reasoning_effort = snapshot.get("reasoning_effort")
+    reasoning_effort = (
+        _reasoning_effort if isinstance(_reasoning_effort, str) and _reasoning_effort else None
+    )
+    launch_model = await asyncio.to_thread(
+        resolve_antigravity_launch_model,
+        model,
+        reasoning_effort,
+    )
 
     # Bridge id mirrors the CLI/harness derivation: the session's bridge-id
     # label when present (so the spawn env built by
     # ``build_antigravity_native_spawn_env`` and the reader share one dir),
     # else the session id.
+    from omnigent.native.fork_preamble import clear_fork_preamble, write_fork_preamble
+    from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+
     labels = snapshot.get("labels")
     bridge_id = session_id
+    fork_carry_history = False
     if isinstance(labels, dict):
         _bid = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
         if isinstance(_bid, str) and _bid:
             bridge_id = _bid
+        fork_carry_history = labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
 
     # Cancel any surviving reader BEFORE clearing its conversation state, else it
     # keeps mirroring with stale state alongside the one spawned below (mirrors the
@@ -7477,6 +7508,29 @@ async def _auto_create_antigravity_terminal(
     # Clear stale turn/conversation state so the reader binds this run's real agy
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)
+    # Clear any stale fork preamble before deciding whether to stage one below.
+    clear_fork_preamble(bridge_dir)
+
+    # A fork bound to antigravity-native carries prior history as a text preamble
+    # on its first injected message: agy's protobuf store is opaque and isolated
+    # per session, so there is no local transcript to seed for ``--conversation``.
+    if fork_carry_history and not resume:
+        try:
+            from omnigent.harnesses.claude_native.main import (
+                _fetch_all_session_items_for_claude_resume,
+            )
+
+            fork_items = await _fetch_all_session_items_for_claude_resume(
+                server_client, session_id
+            )
+            write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(fork_items))
+        except Exception:  # context carry-over is best-effort
+            _logger.warning(
+                "antigravity-native: could not build fork history preamble (session=%s).",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
 
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
@@ -7484,19 +7538,33 @@ async def _auto_create_antigravity_terminal(
     # ``--gemini_dir``; seeding the real ``~/.gemini`` marker as well would write
     # the user's tree for a file this launch never reads.
 
+    raw_permission_mode = snapshot.get("permission_mode")
+    permission_mode = (
+        raw_permission_mode
+        if isinstance(raw_permission_mode, str) and raw_permission_mode
+        else None
+    )
+
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
-        model=model,
+        model=launch_model,
         resume=resume,
         # Web-attended: a web client drives agy's request-review prompt over the
-        # tunnel, so this is NOT headless. Bypass comes only via the pass-through
-        # args below (see docstring). permission_mode is left unset for the same
-        # reason — the runner has no separate per-tool mode to map here.
-        permission_mode=None,
+        # tunnel, so this is NOT headless. Forward the snapshot's permission_mode
+        # so bypass modes (``"bypassPermissions"`` / ``"skip"``) append
+        # ``--dangerously-skip-permissions`` even when terminal_launch_args did
+        # not carry it; non-bypass modes still prompt via request-review.
+        permission_mode=permission_mode,
         headless=False,
         extra_args=terminal_launch_args,
         log_dir=bridge_dir,
+        autocompact_tokens=resolve_effective_autocompact_tokens(
+            session_id=session_id,
+            agent_spec=agent_spec,
+        ),
     )
 
     # Wire the Omnigent MCP relay so the wrapped agy gets the sys_* tools
@@ -7686,6 +7754,7 @@ async def _auto_create_antigravity_terminal(
             auth=_RunnerDatabricksAuth(auth_factory),
             session_id=session_id,
             bridge_dir=bridge_dir,
+            resume=resume,
         ),
         name=f"antigravity-reader-{session_id}",
     )
@@ -8319,24 +8388,7 @@ def _strip_claude_tools_args(args: Sequence[str]) -> list[str]:
     :param args: Claude launch args.
     :returns: Args without any ``--tools`` flag or its value before the separator.
     """
-    out: list[str] = []
-    skip_value = False
-    for index, arg in enumerate(args):
-        if arg == "--":
-            out.extend(args[index:])
-            break
-        if skip_value:
-            skip_value = False
-            # An empty value is legal (``--tools ""``); a following flag is not its value.
-            if not arg.startswith("-"):
-                continue
-        if arg == "--tools":
-            skip_value = True
-            continue
-        if arg.startswith("--tools="):
-            continue
-        out.append(arg)
-    return out
+    return without_flags_before_separator(args, ("--tools",), value_may_be_flag=False)
 
 
 def _native_startup_instructions_from_spec(
@@ -10606,6 +10658,12 @@ async def _auto_create_claude_terminal(
 
     claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
+    _claude_autocompact_tokens = resolve_effective_autocompact_tokens(
+        session_id=session_id,
+        agent_spec=agent_spec,
+    )
 
     # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
@@ -10626,6 +10684,9 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
+                autocompact_tokens=_claude_autocompact_tokens,
+                launch_args=tuple(claude_args),
+                cwd=str(workspace),
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
@@ -11425,6 +11486,7 @@ async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:
         ctx.publish_event,
         server_client=ctx.server_client,
         ensure_comment_relay=ctx.ensure_comment_relay,
+        agent_spec=ctx.agent_spec,
     )
 
 

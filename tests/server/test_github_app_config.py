@@ -62,6 +62,7 @@ def test_cipher_missing_hint_names_both_backends() -> None:
     hint = cipher_missing_hint()
     assert "OMNIGENT_CREDENTIAL_KMS_KEY_ID" in hint
     assert "OMNIGENT_CREDENTIAL_VAULT_KEY" in hint
+    assert "OMNIGENT_CREDENTIAL_KEY_FILE" in hint
 
 
 def test_from_env_disabled_without_redirect(monkeypatch: pytest.MonkeyPatch) -> None:

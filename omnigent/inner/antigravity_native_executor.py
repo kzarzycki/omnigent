@@ -85,6 +85,11 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.llms.errors import PermanentLLMError
+from omnigent.native.fork_preamble import (
+    clear_fork_preamble,
+    read_fork_preamble,
+    wrap_fork_preamble,
+)
 from omnigent.util.reasoning_effort import ANTIGRAVITY_EFFORTS, validate_effort_or_llm_error
 
 _logger = logging.getLogger(__name__)
@@ -286,17 +291,23 @@ class AntigravityNativeExecutor(Executor):
                 return "Antigravity native bridge state is missing"
             if not _session_is_active(state.session_id, self._request_session_id):
                 return "Antigravity native session is no longer active"
+            # Prepend any staged fork-history preamble on the first turn, and only
+            # clear it after injection succeeds so retries keep the prior context.
+            preamble = await asyncio.to_thread(read_fork_preamble, self._bridge_dir)
+            delivered_text = wrap_fork_preamble(preamble, text) if preamble else text
             try:
                 await asyncio.to_thread(
                     inject_user_message_via_tui,
                     self._bridge_dir,
-                    content=text,
+                    content=delivered_text,
                 )
             except RuntimeError as exc:
                 # The TUI pane is gone / never advertised / the submit never
                 # started a turn. Surface it so the UI can prompt a restart
                 # rather than reporting a fake success the mirror never fills.
                 return f"Could not deliver the turn to the agy TUI: {exc}"
+            if preamble:
+                await asyncio.to_thread(clear_fork_preamble, self._bridge_dir)
             _logger.info(
                 "antigravity native delivered turn via TUI injection (session=%s)",
                 state.session_id,

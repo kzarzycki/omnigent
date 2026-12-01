@@ -492,7 +492,7 @@ async def _authorize_host_for_workspace(
     :raises WrongReplicaError: When the host is live but its tunnel is on
         another replica.
     """
-    from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.server.routes._host_launch import _deployment_is_sharded, resolve_host_owner
 
     if host_store is None:
         return None
@@ -506,14 +506,19 @@ async def _authorize_host_for_workspace(
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
     # → "host is offline" (invalid_input), which the client can't recover
-    # from. If the host is live per the store but its tunnel isn't on this
-    # replica, the create landed on the wrong replica — surface WRONG_REPLICA
-    # naming the slice key that re-addresses it. A genuinely offline host
-    # falls through to the invalid_input case. Both are 400; the distinct
-    # code, not the status, is what tells the client to re-address rather
-    # than give up. Safe to raise here: workspace validation runs BEFORE
-    # create_conversation, so no orphan row is left.
-    if host_registry is not None and host_registry.get(host_id) is None and host_is_live(host):
+    # from. On a sharded deployment, if the host is live per the store but its
+    # tunnel isn't on this replica, the create landed on the wrong replica —
+    # surface WRONG_REPLICA naming the slice key that re-addresses it. On a
+    # single-replica deployment the local registry is authoritative, so an
+    # absent host (even with a stale-but-online DB row) falls through to the
+    # offline invalid_input case. Safe to raise here: workspace validation runs
+    # BEFORE create_conversation, so no orphan row is left.
+    if (
+        _deployment_is_sharded()
+        and host_registry is not None
+        and host_registry.get(host_id) is None
+        and host_is_live(host)
+    ):
         raise WrongReplicaError(
             f"host {host.name or host_id!r} is on another replica", host_id=host_id
         )

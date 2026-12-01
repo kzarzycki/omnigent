@@ -394,6 +394,9 @@ class MessageData(BaseModel):
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param sender_session_id: Verified source session ID populated server-side
+        exclusively on ``session_message`` orchestration events; omitted when
+        ``None``.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
         Stored as given so clients can act on values added later; ``None``
@@ -407,6 +410,7 @@ class MessageData(BaseModel):
     is_meta: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    sender_session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)

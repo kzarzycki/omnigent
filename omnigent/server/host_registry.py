@@ -545,6 +545,9 @@ class HostConnection:
     # user machine reusing a managed host's id under ordinary login. Read by the
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
+    # True when this tunnel authenticated via X-Omnigent-Host-Token (either a
+    # managed sandbox launch token or an external persistent host token).
+    authenticated_with_host_token: bool = False
     # Latest load/memory report and its epoch-seconds receive time; ``None``
     # until the host reports (older hosts never do).
     resources: HostResourcesFrame | None = None
@@ -699,6 +702,9 @@ class HostRegistry:
         # Answers whether a session's owner asks for thinking summaries; set by
         # the app when it has a settings store. ``None`` leaves launches as they were.
         self.thinking_summaries_resolver: Callable[[Conversation], bool] | None = None
+        # Central auto-compaction token cap pushed to launched runners; ``None`` leaves
+        # every harness on its built-in default.
+        self.autocompact_tokens: int | None = None
         # Refuses a local work session on an orchestration-only host; see
         # ``omnigent.server.orchestration_hosts``.
         self.orchestration_launch_guard: Callable[[Conversation, str], Awaitable[None]] | None = (
@@ -783,6 +789,7 @@ class HostRegistry:
         owner: str | None,
         workspace_id: int | None = None,
         registered_with_managed_token: bool = False,
+        authenticated_with_host_token: bool = False,
     ) -> HostConnection:
         """Register a host connection (newest wins).
 
@@ -827,6 +834,7 @@ class HostRegistry:
             last_frame_at=now,
             last_frame_monotonic=time.monotonic(),
             registered_with_managed_token=registered_with_managed_token,
+            authenticated_with_host_token=authenticated_with_host_token,
         )
         with self._lock:
             key = (ws_id, host_id)

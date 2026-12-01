@@ -987,3 +987,54 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
     assert not _branch_exists(git_repo, "feature/rollback")
     # Every git call, rollback included, is killed by the deadline at the latest.
     assert max(end for _, _, end in timed_git.windows) <= deadline
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("https://user:secret@github.com/example/repo.git", "https://github.com/example/repo.git"),
+        (
+            "https://ghp_token123@github.com/example/repo.git",
+            "https://github.com/example/repo.git",
+        ),
+        (
+            "http://alice:p@ssword@git.example.com:8080/org/repo.git?ref=main",
+            "http://git.example.com:8080/org/repo.git?ref=main",
+        ),
+        (
+            "https://token@[::1]:8443/org/repo.git",
+            "https://[::1]:8443/org/repo.git",
+        ),
+        ("https://github.com/example/repo.git", "https://github.com/example/repo.git"),
+        ("git@github.com:example/repo.git", "git@github.com:example/repo.git"),
+        (
+            "ssh://git@git.example.com/example/repo.git",
+            "ssh://git@git.example.com/example/repo.git",
+        ),
+        ("https://[invalid/repo", "https://[invalid/repo"),
+        ("https://token@[invalid/repo", "https://[invalid/repo"),
+    ],
+)
+def test_redact_git_remote_url(raw_url: str, expected: str) -> None:
+    """HTTP/HTTPS userinfo is stripped while SSH and credential-free URLs stay intact."""
+    from omnigent.host.git_worktree import redact_git_remote_url
+
+    assert redact_git_remote_url(raw_url) == expected
+
+
+def test_get_origin_url_redacts_credentials_and_handles_missing_remote(git_repo: Path) -> None:
+    """get_origin_url returns None without origin, redacts HTTPS auth, and preserves SSH."""
+    from omnigent.host.git_worktree import get_origin_url
+
+    assert get_origin_url(str(git_repo)) is None
+
+    _git(
+        git_repo, "remote", "add", "origin", "https://alice:topsecret@github.com/example/repo.git"
+    )
+    assert get_origin_url(str(git_repo)) == "https://github.com/example/repo.git"
+
+    _git(git_repo, "remote", "set-url", "origin", "https://token_abc@github.com/example/repo.git")
+    assert get_origin_url(str(git_repo)) == "https://github.com/example/repo.git"
+
+    _git(git_repo, "remote", "set-url", "origin", "git@github.com:example/repo.git")
+    assert get_origin_url(str(git_repo)) == "git@github.com:example/repo.git"

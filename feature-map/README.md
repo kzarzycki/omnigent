@@ -244,8 +244,9 @@ map an area, remove it here in the same change.
 **CLI commands:**
 
 - Setup and diagnostics: `omnigent setup`, `omnigent config`, `omnigent doctor`,
-  `omnigent diagnose`, `omnigent debug`, `omnigent usage` (config defaults are
-  mapped; credential configuration and the other commands remain unmapped)
+  `omnigent diagnose`, `omnigent debug`, `omnigent usage`,
+  `omnigent credentials`, `omnigent passkeys` (config defaults are mapped; credential
+  and passkey configuration and the other commands remain unmapped)
 - Install lifecycle: `omnigent upgrade`, `omnigent update`, `omnigent uninstall`
 - Other running-agent and server workflows: `omnigent run` (local/native modes),
   `omnigent start`, `omnigent stop`,

@@ -142,6 +142,7 @@ from omnigent.server.auth import (
     env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
+from omnigent.server.circuit_breaker import FENCE_LABEL_KEY
 from omnigent.server.harness_telemetry import HARNESS_TELEMETRY_LABEL_KEY, harness_telemetry_launch
 from omnigent.server.host_registry import (
     HostConnection,
@@ -4033,6 +4034,8 @@ def _parse_external_conversation_item(
     # Cap a native tool result so a multi-MB output isn't persisted + broadcast as one frame.
     if item_type == "function_call_output" and isinstance(item_data.get("output"), str):
         item_data = {**item_data, "output": cap_tool_output(item_data["output"])}
+    elif item_type == "message" and "sender_session_id" in item_data:
+        item_data = {k: v for k, v in item_data.items() if k != "sender_session_id"}
     try:
         data = parse_item_data(item_type, {"type": item_type, **item_data})
     except (ValueError, TypeError) as exc:
@@ -4049,6 +4052,45 @@ def _parse_external_conversation_item(
         response_id=response_id.strip(),
         data=data,
     )
+
+
+@restart_on_stale_cursor
+def _find_subagent_child_by_label(
+    conversation_store: ConversationStore,
+    parent_id: str,
+    label_key: str,
+    label_value: str,
+) -> Conversation | None:
+    """
+    Look up an existing sub-agent child by a label key/value pair.
+
+    Shared pagination helper that includes archived conversations so that
+    idempotency lookups find children even when they have been archived.
+    This prevents ``create_conversation`` from raising ``NameAlreadyExistsError``
+    on a retry when the existing child row is archived (the unique index on
+    ``(parent_conversation_id, title)`` still fires for archived rows).
+
+    :param conversation_store: Store to query.
+    :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
+    :param label_key: Label key to match, e.g. ``"omnigent.claude_native.subagent_id"``.
+    :param label_value: Label value to match, e.g. ``"a5c7effac5a9a35ab"``.
+    :returns: The matching child :class:`Conversation`, or ``None``.
+    """
+    after: str | None = None
+    while True:
+        page = conversation_store.list_conversations(
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            limit=100,
+            after=after,
+            include_archived=True,
+        )
+        for child in page.data:
+            if child.labels.get(label_key) == label_value:
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
 
 
 @restart_on_stale_cursor
@@ -4075,26 +4117,12 @@ def _find_claude_native_subagent_child(
     :returns: The matching child :class:`Conversation`, or ``None``
         when no row has been minted for this sub-agent yet.
     """
-    # Page through all children so the lookup isn't capped by result
-    # ordering. A parent with > 100 sub-agents would otherwise miss the
-    # existing row for an older ``subagent_id`` and fall through to
-    # ``create_conversation``, which then trips the
-    # ``(parent, title)`` unique constraint instead of returning the
-    # existing child id.
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY,
+        subagent_id,
+    )
 
 
 @restart_on_stale_cursor
@@ -4115,20 +4143,12 @@ def _find_acp_subagent_child(
     :param subagent_id: The agent's own sub-agent id, e.g. ``"a0ac9364"``.
     :returns: The matching child :class:`Conversation`, or ``None``.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _ACP_SUBAGENT_ID_LABEL_KEY,
+        subagent_id,
+    )
 
 
 async def _persist_external_acp_subagent_start(
@@ -4255,6 +4275,12 @@ def _find_subagent_child_by_title(
     ``"codex-native-ui-subagent:<thread_id>"``), so an exact title match
     under the same parent identifies the same physical sub-agent.
 
+    Includes archived conversations so that recovery finds children even
+    when they have been archived. This prevents ``create_conversation`` from
+    raising ``NameAlreadyExistsError`` on a retry when the existing child
+    row is archived (the unique index on ``(parent_conversation_id, title)``
+    still fires for archived rows).
+
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param title: Exact child title, e.g. ``"Explore:a5c7effac5a9a35ab"``.
@@ -4268,6 +4294,7 @@ def _find_subagent_child_by_title(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.title == title:
@@ -4633,6 +4660,12 @@ def _find_codex_native_subagent_child(
     ``item/completed`` for the same collab item, the second POST returns
     the existing child row rather than creating a duplicate.
 
+    Includes archived conversations so that idempotency finds children even
+    when they have been archived. This prevents ``create_conversation`` from
+    raising ``NameAlreadyExistsError`` on a retry when the existing child
+    row is archived (the unique index on ``(parent_conversation_id, title)``
+    still fires for archived rows).
+
     :param conversation_store: Store to query.
     :param parent_id: Parent codex-native conversation id, e.g.
         ``"conv_parent987"``.
@@ -4641,20 +4674,12 @@ def _find_codex_native_subagent_child(
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row exists for this thread id.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+        thread_id,
+    )
 
 
 def _codex_subagent_display_tool(labels: dict[str, str]) -> str:
@@ -4927,6 +4952,7 @@ async def _create_and_publish_codex_child(
     return child.id
 
 
+@restart_on_stale_cursor
 def _find_devin_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4938,25 +4964,23 @@ def _find_devin_native_subagent_child(
     re-posts a sub-agent whenever it reconstructs the (already finished, stable)
     transcript, so a redelivery must resolve to the same child row.
 
+    Includes archived conversations so that idempotency finds children even
+    when they have been archived. This prevents ``create_conversation`` from
+    raising ``NameAlreadyExistsError`` on a retry when the existing child
+    row is archived (the unique index on ``(parent_conversation_id, title)``
+    still fires for archived rows).
+
     :param conversation_store: Store to query.
     :param parent_id: Parent devin-native conversation id, e.g. ``"conv_parent987"``.
     :param agent_id: Devin sub-agent id, e.g. ``"690d786b"``.
     :returns: Matching child :class:`Conversation`, or ``None``.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    return _find_subagent_child_by_label(
+        conversation_store,
+        parent_id,
+        _DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY,
+        agent_id,
+    )
 
 
 def _devin_subagent_labels_from_body(agent_id: str, body: SessionEventInput) -> dict[str, str]:
@@ -7275,6 +7299,7 @@ async def _launch_runner_on_host_locked(
                 harness=_resolve_harness(conv),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 thinking_summaries=thinking_summaries,
+                autocompact_tokens=getattr(host_registry, "autocompact_tokens", None),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None
                 ),
@@ -12119,6 +12144,12 @@ def _reject_server_reserved_label_seed(
     if _TURN_ACTOR_LABEL in labels:
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # The circuit breaker's trip fence: a client write could forge or lift it.
+    if FENCE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {FENCE_LABEL_KEY!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
     # The browser-tool mode is fixed at creation: from the app's header, or the

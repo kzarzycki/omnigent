@@ -685,6 +685,372 @@
         "title": "AgentObject",
         "type": "object"
       },
+      "ApprovalApproveRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/approve`.\n\n`challenge_id` and `credential` are intentionally optional in the schema\nso an unasserted request (for example authenticated only with a runner\ntoken) is explicitly refused with 403 Forbidden rather than 422.",
+        "properties": {
+          "challenge_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Challenge Id"
+          },
+          "credential": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential"
+          },
+          "duration": {
+            "default": "once",
+            "enum": [
+              "once",
+              "1h",
+              "until_revoked"
+            ],
+            "title": "Duration",
+            "type": "string"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "session",
+              "host",
+              "everywhere"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target_pattern": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Pattern"
+          }
+        },
+        "title": "ApprovalApproveRequest",
+        "type": "object"
+      },
+      "ApprovalCancelRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/cancel`.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "ApprovalCancelRequest",
+        "type": "object"
+      },
+      "ApprovalChallengeRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/challenge`.",
+        "properties": {
+          "duration": {
+            "default": "once",
+            "enum": [
+              "once",
+              "1h",
+              "until_revoked"
+            ],
+            "title": "Duration",
+            "type": "string"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "session",
+              "host",
+              "everywhere"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target_pattern": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Pattern"
+          }
+        },
+        "title": "ApprovalChallengeRequest",
+        "type": "object"
+      },
+      "ApprovalDenyRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/deny`.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "ApprovalDenyRequest",
+        "type": "object"
+      },
+      "ApprovalRiskWarning": {
+        "additionalProperties": false,
+        "description": "Structured security warning attached to a pending approval card.",
+        "properties": {
+          "code": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "severity": {
+            "default": "warning",
+            "enum": [
+              "warning",
+              "high"
+            ],
+            "title": "Severity",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ApprovalRiskWarning",
+        "type": "object"
+      },
+      "ApprovalSubmitRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests` (used by `omnigent-sudo-gate`).",
+        "properties": {
+          "action_kind": {
+            "const": "sudo",
+            "default": "sudo",
+            "title": "Action Kind",
+            "type": "string"
+          },
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "title": "Argv",
+            "type": "array"
+          },
+          "argv0_sha256": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Argv0 Sha256"
+          },
+          "caller_pid": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caller Pid"
+          },
+          "caller_uid": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caller Uid"
+          },
+          "cwd": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Cwd",
+            "type": "string"
+          },
+          "harness": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "reason": {
+            "default": "Sudo command execution",
+            "maxLength": 512,
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_nonce": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Nonce"
+          },
+          "risk_warnings": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRiskWarning"
+            },
+            "maxItems": 32,
+            "title": "Risk Warnings",
+            "type": "array"
+          },
+          "run_as_gid": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 0.0,
+            "minimum": 0.0,
+            "title": "Run As Gid",
+            "type": "integer"
+          },
+          "run_as_uid": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 0.0,
+            "minimum": 0.0,
+            "title": "Run As Uid",
+            "type": "integer"
+          },
+          "session_attribution_verified": {
+            "default": false,
+            "title": "Session Attribution Verified",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "format": "double",
+                "maximum": 600.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          },
+          "unattributed": {
+            "default": false,
+            "title": "Unattributed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "argv",
+          "cwd"
+        ],
+        "title": "ApprovalSubmitRequest",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -893,6 +1259,69 @@
           }
         },
         "title": "BackgroundTaskInfo",
+        "type": "object"
+      },
+      "BeginPasskeyEnrolRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/passkeys/enrol/begin`.",
+        "properties": {
+          "enrolment_code": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enrolment Code"
+          },
+          "name": {
+            "default": "Passkey",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "proof_challenge_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proof Challenge Id"
+          },
+          "proof_credential": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proof Credential"
+          }
+        },
+        "title": "BeginPasskeyEnrolRequest",
         "type": "object"
       },
       "Body_update_session_agent_v1_sessions__session_id__agent_put": {
@@ -1817,6 +2246,181 @@
           "child"
         ],
         "title": "ChildUsageResponse",
+        "type": "object"
+      },
+      "CircuitBreakerSettings": {
+        "description": "The caller's tunable settings next to the server's.",
+        "properties": {
+          "ceiling": {
+            "description": "Whether the caller may only tighten the server's limits.",
+            "title": "Ceiling",
+            "type": "boolean"
+          },
+          "effective": {
+            "$ref": "#/components/schemas/ThresholdsView",
+            "description": "The limits and mode that apply to the caller's sessions."
+          },
+          "effective_mode": {
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Effective Mode",
+            "type": "string"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "audit",
+                  "enforce"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's own mode preference, or `None` to follow the server.",
+            "title": "Mode"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "description": "The caller's own limits; an absent signal follows the server.",
+            "title": "Overrides",
+            "type": "object"
+          },
+          "server": {
+            "$ref": "#/components/schemas/ThresholdsView",
+            "description": "The server's limits."
+          },
+          "server_mode": {
+            "description": "The server's `audit` or `enforce`.",
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Server Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "server_mode",
+          "ceiling",
+          "server",
+          "mode",
+          "overrides",
+          "effective",
+          "effective_mode"
+        ],
+        "title": "CircuitBreakerSettings",
+        "type": "object"
+      },
+      "CircuitBreakerSettingsRequest": {
+        "additionalProperties": false,
+        "description": "Body for `PUT /v1/settings/circuit-breaker`; it replaces the caller's mode and limits.",
+        "properties": {
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "audit",
+                  "enforce"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`\"audit\"` or `\"enforce\"` for the caller's own sessions; `null` follows the server.",
+            "title": "Mode"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "const": "off",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "description": "Per scope (`session`, `user`), per signal, a positive limit or `\"off\"`, e.g. `{\"session\": {\"usd\": 3, \"raw_tokens\": \"off\"}}`. A signal left out follows the server.",
+            "title": "Overrides",
+            "type": "object"
+          }
+        },
+        "title": "CircuitBreakerSettingsRequest",
+        "type": "object"
+      },
+      "CircuitBreakerStatus": {
+        "description": "The caller's breaker state: fenced sessions, snoozes and the limits that apply.",
+        "properties": {
+          "ceiling": {
+            "title": "Ceiling",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "snoozes": {
+            "items": {
+              "$ref": "#/components/schemas/SnoozeView"
+            },
+            "title": "Snoozes",
+            "type": "array"
+          },
+          "thresholds": {
+            "$ref": "#/components/schemas/ThresholdsView"
+          },
+          "trips": {
+            "items": {
+              "$ref": "#/components/schemas/TripView"
+            },
+            "title": "Trips",
+            "type": "array"
+          }
+        },
+        "required": [
+          "mode",
+          "ceiling",
+          "thresholds",
+          "trips",
+          "snoozes"
+        ],
+        "title": "CircuitBreakerStatus",
         "type": "object"
       },
       "ClearCodexGoalResponse": {
@@ -4170,6 +4774,42 @@
         "title": "FilesystemAttachmentsInfo",
         "type": "object"
       },
+      "FinishPasskeyEnrolRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/passkeys/enrol/finish`.",
+        "properties": {
+          "challenge_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Challenge Id",
+            "type": "string"
+          },
+          "credential": {
+            "additionalProperties": true,
+            "title": "Credential",
+            "type": "object"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "credential"
+        ],
+        "title": "FinishPasskeyEnrolRequest",
+        "type": "object"
+      },
       "FunctionCallData": {
         "description": "Data for a function_call item.\n\n**Parameters**\n\n- `agent` \u2014 Agent name. Serialized as `\"model\"` in JSON.",
         "properties": {
@@ -5924,6 +6564,18 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "sender_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verified source session ID populated server-side exclusively on `session_message` orchestration events; omitted when `None`.",
+            "title": "Sender Session Id"
           },
           "startup_options": {
             "anyOf": [
@@ -7831,6 +8483,25 @@
         "title": "ResponseObject",
         "type": "object"
       },
+      "ResumeRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/circuit-breaker/trips/{trip_id}/resume`.",
+        "properties": {
+          "snooze_duration": {
+            "default": "30m",
+            "description": "How long the breaker ignores new trips on the session afterwards: `\"30m\"`, `\"2h\"` or `\"session\"` (until the session is deleted, at most 7 days).",
+            "enum": [
+              "30m",
+              "2h",
+              "session"
+            ],
+            "title": "Snooze Duration",
+            "type": "string"
+          }
+        },
+        "title": "ResumeRequest",
+        "type": "object"
+      },
       "RetryErrorDetail": {
         "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nMirrors the shape that `llm_retry.py` and `tool_retry.py`\nemit today \u2014 flat `code` / `message` plus an optional\n`detail` for provider-specific structured fields.",
         "properties": {
@@ -8404,10 +9075,27 @@
             "title": "Agent Install",
             "type": "boolean"
           },
+          "approval_broker_available": {
+            "default": false,
+            "title": "Approval Broker Available",
+            "type": "boolean"
+          },
           "archive_worktree_cleanup": {
             "default": true,
             "title": "Archive Worktree Cleanup",
             "type": "boolean"
+          },
+          "autocompact_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autocompact Tokens"
           },
           "automation_trigger_poll_minutes": {
             "default": 10,
@@ -8463,6 +9151,23 @@
           "databricks_features": {
             "title": "Databricks Features",
             "type": "boolean"
+          },
+          "default_permission_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Permission Modes"
           },
           "dictation_available": {
             "title": "Dictation Available",
@@ -8935,6 +9640,7 @@
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
+            "session.circuit_breaker": "#/components/schemas/SessionCircuitBreakerEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
             "session.collaboration_mode": "#/components/schemas/SessionCollaborationModeEvent",
             "session.created": "#/components/schemas/SessionCreatedEvent",
@@ -8975,6 +9681,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionModelEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionCircuitBreakerEvent"
           },
           {
             "$ref": "#/components/schemas/SessionTitleEvent"
@@ -9380,6 +10089,160 @@
           "child"
         ],
         "title": "SessionChildSessionUpdatedEvent",
+        "type": "object"
+      },
+      "SessionCircuitBreakerEvent": {
+        "description": "A burn-rate circuit-breaker action on a root session's spawn tree.\n\nEmitted on the root session when the breaker warns, interrupts, escalates to a\nhard stop, or is resumed, so the Inbox card and UI banner subscribe here instead\nof re-implementing the breaker.",
+        "properties": {
+          "action": {
+            "description": "`\"warn\"`, `\"interrupt\"`, `\"escalate_stop\"` or `\"resume\"`.",
+            "enum": [
+              "warn",
+              "interrupt",
+              "escalate_stop",
+              "resume"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "conversation_id": {
+            "description": "The root session the action applies to.",
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "mode": {
+            "default": "enforce",
+            "description": "`\"audit\"` or `\"enforce\"`.",
+            "enum": [
+              "audit",
+              "enforce"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "description": "Human-readable reason shown to the user.",
+            "title": "Reason",
+            "type": "string"
+          },
+          "recent_tool_calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Up to five latest tool calls, newest last, each `{\"tool\": \"bash\", \"is_error\": false, \"args\": \"command=ls\"}` (`args` is a short summary of the arguments, absent when there are none). Category: **transient** (SSE-only). The persisted fence is a server-internal label on the root session.",
+            "title": "Recent Tool Calls"
+          },
+          "scope": {
+            "description": "`\"session\"` (the spawn tree) or `\"user\"` (the owner's fleet).",
+            "enum": [
+              "session",
+              "user"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "signal": {
+            "default": "",
+            "description": "The signal that tripped, e.g. `\"usd\"`, `\"weighted_tokens\"`, `\"raw_tokens\"`, `\"quota_velocity\"` or `\"retry_loop\"`; empty on a resume.",
+            "title": "Signal",
+            "type": "string"
+          },
+          "target_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Sessions interrupted or stopped by the action.",
+            "title": "Target Session Ids"
+          },
+          "threshold": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The level it was compared with, e.g. `5.0`.",
+            "title": "Threshold"
+          },
+          "type": {
+            "const": "session.circuit_breaker",
+            "description": "Always `\"session.circuit_breaker\"`.",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The measured level of the signal, e.g. `6.4` (USD).",
+            "title": "Value"
+          },
+          "window_seconds": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The sliding window the value covers, e.g. `600`.",
+            "title": "Window Seconds"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "action",
+          "scope"
+        ],
+        "title": "SessionCircuitBreakerEvent",
         "type": "object"
       },
       "SessionCodexApprovalModeEvent": {
@@ -12285,6 +13148,18 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "sender_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verified source session ID populated server-side on `session_message` orchestration events; omitted when unset.",
+            "title": "Sender Session Id"
           },
           "startup_options": {
             "anyOf": [
@@ -15906,6 +16781,37 @@
         "title": "SmartRoutingSourcesInfo",
         "type": "object"
       },
+      "SnoozeView": {
+        "description": "An active snooze as the status route lists it.",
+        "properties": {
+          "session_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Title"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "until": {
+            "format": "double",
+            "title": "Until",
+            "type": "number"
+          }
+        },
+        "required": [
+          "trip_id",
+          "until"
+        ],
+        "title": "SnoozeView",
+        "type": "object"
+      },
       "StartedRun": {
         "properties": {
           "run_id": {
@@ -16507,6 +17413,47 @@
         "title": "ThinkingSummariesSetting",
         "type": "object"
       },
+      "ThresholdsView": {
+        "description": "The limits of both scopes; `None` means the signal is off.",
+        "properties": {
+          "session": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Session",
+            "type": "object"
+          },
+          "user": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "User",
+            "type": "object"
+          }
+        },
+        "required": [
+          "session",
+          "user"
+        ],
+        "title": "ThresholdsView",
+        "type": "object"
+      },
       "ToolOutputDeltaEvent": {
         "description": "Incremental output from an in-progress function call.",
         "properties": {
@@ -16546,6 +17493,114 @@
           "delta"
         ],
         "title": "ToolOutputDeltaEvent",
+        "type": "object"
+      },
+      "TripActionResponse": {
+        "description": "Result of resuming, stopping or un-snoozing a trip.",
+        "properties": {
+          "lifted": {
+            "description": "Whether a fence was lifted (resume) or a stop was issued (stop).",
+            "title": "Lifted",
+            "type": "boolean"
+          },
+          "snoozed_until": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Epoch second the snooze ends, or `None` when there is none.",
+            "title": "Snoozed Until"
+          },
+          "trip_id": {
+            "description": "The root session the action applied to.",
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "lifted"
+        ],
+        "title": "TripActionResponse",
+        "type": "object"
+      },
+      "TripView": {
+        "description": "A fenced session as the status route lists it.",
+        "properties": {
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "session",
+              "user"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "session_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Title"
+          },
+          "signal": {
+            "title": "Signal",
+            "type": "string"
+          },
+          "threshold": {
+            "format": "double",
+            "title": "Threshold",
+            "type": "number"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tripped_at": {
+            "format": "double",
+            "title": "Tripped At",
+            "type": "number"
+          },
+          "value": {
+            "format": "double",
+            "title": "Value",
+            "type": "number"
+          },
+          "window_seconds": {
+            "format": "double",
+            "title": "Window Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "trip_id",
+          "scope",
+          "signal",
+          "reason",
+          "value",
+          "threshold",
+          "window_seconds",
+          "tripped_at",
+          "expires_at"
+        ],
+        "title": "TripView",
         "type": "object"
       },
       "TurnCancelledEvent": {
@@ -18566,6 +19621,25 @@
         ],
         "title": "WorkflowSummary",
         "type": "object"
+      },
+      "_CreateHostTokenRequest": {
+        "description": "Optional body for `POST /v1/hosts/{host_id}/token`.",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "_CreateHostTokenRequest",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -19129,6 +20203,522 @@
         ]
       }
     },
+    "/v1/approvals/audit": {
+      "get": {
+        "description": "List recent approval broker audit events for the caller.",
+        "operationId": "list_audit_events_v1_approvals_audit_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Audit Events V1 Approvals Audit Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Audit Events",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/grants": {
+      "delete": {
+        "description": "Revoke all live grants belonging to the caller immediately.",
+        "operationId": "revoke_all_grants_v1_approvals_grants_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revoke All Grants V1 Approvals Grants Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Revoke All Grants",
+        "tags": [
+          "approvals"
+        ]
+      },
+      "get": {
+        "description": "List the caller's live (unrevoked, unexpired) reusable grants.",
+        "operationId": "list_grants_v1_approvals_grants_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Grants V1 Approvals Grants Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Grants",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/grants/{grant_id}": {
+      "delete": {
+        "description": "Revoke one grant immediately; requires no passkey assertion.",
+        "operationId": "revoke_grant_v1_approvals_grants__grant_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Revoke Grant V1 Approvals Grants  Grant Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Grant",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/public-key": {
+      "get": {
+        "description": "Return the Ed25519 public key used to verify signed approval grants.",
+        "operationId": "get_public_key_v1_approvals_public_key_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Public Key V1 Approvals Public Key Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Public Key",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests": {
+      "get": {
+        "description": "List pending passkey-gated approval requests for the caller's Inbox.",
+        "operationId": "list_pending_requests_v1_approvals_requests_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Pending Requests V1 Approvals Requests Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Pending Requests",
+        "tags": [
+          "approvals"
+        ]
+      },
+      "post": {
+        "description": "Submit a `sudo` approval request for proxy-safe long-poll resolution.",
+        "operationId": "submit_approval_request_v1_approvals_requests_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalSubmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit Approval Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/approve": {
+      "post": {
+        "description": "Approve a pending request with a card-bound passkey assertion and mint a grant.",
+        "operationId": "approve_request_v1_approvals_requests__request_id__approve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalApproveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Approve Request V1 Approvals Requests  Request Id  Approve Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/cancel": {
+      "post": {
+        "description": "Cancel a pending approval request so stale Inbox cards clear immediately.",
+        "operationId": "cancel_approval_request_v1_approvals_requests__request_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApprovalCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Cancel Approval Request V1 Approvals Requests  Request Id  Cancel Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Approval Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/challenge": {
+      "post": {
+        "description": "Issue a WebAuthn challenge bound to *request_id* and the selected grant options.",
+        "operationId": "create_approval_challenge_v1_approvals_requests__request_id__challenge_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalChallengeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Approval Challenge V1 Approvals Requests  Request Id  Challenge Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Approval Challenge",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/deny": {
+      "post": {
+        "description": "Deny a pending approval request; requires no passkey assertion.",
+        "operationId": "deny_request_v1_approvals_requests__request_id__deny_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApprovalDenyRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Deny Request V1 Approvals Requests  Request Id  Deny Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Deny Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/wait": {
+      "get": {
+        "description": "Long-poll a pending approval request until resolved or *timeout* elapses.",
+        "operationId": "wait_for_approval_request_v1_approvals_requests__request_id__wait_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "timeout",
+            "required": false,
+            "schema": {
+              "default": 25.0,
+              "maximum": 30.0,
+              "minimum": 0.1,
+              "title": "Timeout",
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Wait For Approval Request V1 Approvals Requests  Request Id  Wait Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Wait For Approval Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
     "/v1/branding/logo/{variant}": {
       "get": {
         "description": "Serve a validated public branding asset, or 404 when unset.",
@@ -19195,6 +20785,174 @@
           }
         },
         "summary": "Branding Logo"
+      }
+    },
+    "/v1/circuit-breaker/snoozes/{trip_id}": {
+      "delete": {
+        "description": "End a session's snooze so the breaker acts on it again (owner only).",
+        "operationId": "clear_snooze_v1_circuit_breaker_snoozes__trip_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clear Snooze",
+        "tags": [
+          "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/circuit-breaker/status": {
+      "get": {
+        "description": "The caller's fenced sessions, active snoozes and effective thresholds.",
+        "operationId": "get_status_v1_circuit_breaker_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Status",
+        "tags": [
+          "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/circuit-breaker/trips/{trip_id}/resume": {
+      "post": {
+        "description": "Lift a session's fence and snooze new trips on it (owner only).",
+        "operationId": "resume_trip_v1_circuit_breaker_trips__trip_id__resume_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ResumeRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resume Trip",
+        "tags": [
+          "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/circuit-breaker/trips/{trip_id}/stop": {
+      "post": {
+        "description": "Hard-stop a fenced session now, without waiting for the watchdog (owner only).",
+        "operationId": "stop_trip_v1_circuit_breaker_trips__trip_id__stop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop Trip",
+        "tags": [
+          "circuit_breaker"
+        ]
       }
     },
     "/v1/debug/profile": {
@@ -20748,6 +22506,107 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/osudo-token": {
+      "delete": {
+        "description": "Revoke a host's dedicated `osudo` token without disturbing its tunnel.",
+        "operationId": "delete_osudo_token_v1_hosts__host_id__osudo_token_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Osudo Token V1 Hosts  Host Id  Osudo Token Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Osudo Token",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "post": {
+        "description": "Mint or rotate a dedicated least-privilege `osudo` token for a host.\n\nStored separately from `hosts.token_hash` so installing or rotating\n`omnigent-sudo-gate` never disturbs the host tunnel connection.",
+        "operationId": "create_osudo_token_v1_hosts__host_id__osudo_token_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_CreateHostTokenRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Osudo Token",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
     "/v1/hosts/{host_id}/plugins": {
       "get": {
         "description": "List installed Claude plugins. The caller must own the host.",
@@ -20898,6 +22757,107 @@
           }
         },
         "summary": "Launch Runner",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/token": {
+      "delete": {
+        "description": "Revoke an external host's per-host token and disconnect its tunnel.",
+        "operationId": "delete_host_token_v1_hosts__host_id__token_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Host Token V1 Hosts  Host Id  Token Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Host Token",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "post": {
+        "description": "Mint or rotate a non-expiring per-host token for an external host.\n\nScoped strictly to `/v1/hosts/{host_id}/tunnel` and bound-session\nagent bundle fetches; never grants user/admin APIs or managed-sandbox\ncredential brokering.",
+        "operationId": "create_host_token_v1_hosts__host_id__token_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_CreateHostTokenRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Host Token",
         "tags": [
           "hosts"
         ]
@@ -21622,6 +23582,187 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/passkeys": {
+      "get": {
+        "description": "List the caller's enrolled passkeys and required first-enrolment proof method.",
+        "operationId": "list_passkeys_v1_passkeys_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Passkeys V1 Passkeys Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Passkeys",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/begin": {
+      "post": {
+        "description": "Verify enrolment proof and return WebAuthn registration options.",
+        "operationId": "begin_passkey_enrolment_v1_passkeys_enrol_begin_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BeginPasskeyEnrolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Begin Passkey Enrolment V1 Passkeys Enrol Begin Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Begin Passkey Enrolment",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/finish": {
+      "post": {
+        "description": "Verify a WebAuthn registration response and store the enrolled passkey.",
+        "operationId": "finish_passkey_enrolment_v1_passkeys_enrol_finish_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FinishPasskeyEnrolRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Finish Passkey Enrolment V1 Passkeys Enrol Finish Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Finish Passkey Enrolment",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/proof-challenge": {
+      "post": {
+        "description": "Issue a WebAuthn assertion challenge from an existing passkey before adding another.",
+        "operationId": "create_add_passkey_proof_challenge_v1_passkeys_enrol_proof_challenge_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Add Passkey Proof Challenge V1 Passkeys Enrol Proof Challenge Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Create Add Passkey Proof Challenge",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/{passkey_id}": {
+      "delete": {
+        "description": "Remove one of the caller's enrolled passkeys.",
+        "operationId": "delete_passkey_v1_passkeys__passkey_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "passkey_id",
+            "required": true,
+            "schema": {
+              "title": "Passkey Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Passkey V1 Passkeys  Passkey Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Passkey",
+        "tags": [
+          "passkeys"
         ]
       }
     },
@@ -23837,6 +25978,39 @@
               "pattern": "^(all|mine|shared|archived)$",
               "title": "Visibility",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Updated After"
             }
           }
         ],
@@ -30455,6 +32629,68 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/circuit-breaker": {
+      "get": {
+        "description": "The caller's own limits and mode next to the server's, and what applies.",
+        "operationId": "get_settings_v1_settings_circuit_breaker_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Settings",
+        "tags": [
+          "circuit_breaker"
+        ]
+      },
+      "put": {
+        "description": "Save the caller's limits and mode, held to the server's ceiling (owner only).",
+        "operationId": "put_settings_v1_settings_circuit_breaker_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CircuitBreakerSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Settings",
+        "tags": [
+          "circuit_breaker"
         ]
       }
     },

@@ -33,7 +33,7 @@ import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -98,6 +98,12 @@ from omnigent.tools.builtins.async_inbox import (
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 from omnigent.tools.builtins.download_file import DownloadFileTool
+from omnigent.tools.builtins.hosts import (
+    HOST_TOOLS,
+    SysHostInspectWorkspaceTool,
+    SysHostListTool,
+    SysHostReadFileTool,
+)
 from omnigent.tools.builtins.list_comments import ListCommentsTool
 from omnigent.tools.builtins.list_files import ListFilesTool
 from omnigent.tools.builtins.os_env import (
@@ -112,6 +118,10 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_prompt,
     reminder_rrule,
     resolve_reminder_time,
+)
+from omnigent.tools.builtins.session_control import (
+    SysSessionResolveElicitationTool,
+    SysSessionStopTool,
 )
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY, SysSessionKeepTool
 from omnigent.tools.builtins.session_message import (
@@ -145,6 +155,8 @@ from omnigent.tools.builtins.spawn import (
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
     _clamp_tail_items,
+    _validate_history_pagination_args,
+    classify_message_origin,
 )
 from omnigent.tools.builtins.sys_terminal import (
     SysTerminalCloseTool,
@@ -374,6 +386,9 @@ _SESSION_QUERY_TOOLS = frozenset(
 )
 
 _SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name()})
+# Read-only host discovery, workspace inspection, and file-read tools.
+_HOST_TOOLS = frozenset(tool_class.name() for tool_class in HOST_TOOLS)
+
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -395,6 +410,12 @@ _SESSION_SUBSCRIPTION_TOOLS = frozenset(
         SysSessionSubscribeTool.name(),
         SysSessionUnsubscribeTool.name(),
         SysSessionSubscriptionsTool.name(),
+    }
+)
+_SESSION_CONTROL_TOOLS = frozenset(
+    {
+        SysSessionStopTool.name(),
+        SysSessionResolveElicitationTool.name(),
     }
 )
 
@@ -577,12 +598,14 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     {SysSessionMessageTool.name()}
     | _COMMENT_TOOLS
     | _SESSION_QUERY_TOOLS
+    | _HOST_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
     | _PROJECT_TOOLS
     | _UI_TOOLS
     | _SESSION_KEEP_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _SESSION_CONTROL_TOOLS
     | _ASYNC_INBOX_TOOLS
     | _SUBAGENT_TOOLS
     | _LIST_MODELS_TOOLS
@@ -613,6 +636,22 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     # only read files inside the session workspace.
     | _FILE_TOOLS
 )
+
+
+def native_relay_auto_approve_tools(
+    *,
+    exclude: Collection[str] = (),
+) -> tuple[str, ...]:
+    """Return sorted relay tool names a native harness may auto-approve.
+
+    Derived from :data:`_NATIVE_RELAY_BUILTIN_TOOLS` so every harness stays in
+    sync when tools are added to or removed from the relay.
+
+    :param exclude: Tool names this harness intentionally withholds from
+        auto-approval (documented with a reason in each harness's exclusion map).
+    :returns: Sorted tuple of relay tool names minus *exclude*.
+    """
+    return tuple(sorted(_NATIVE_RELAY_BUILTIN_TOOLS - frozenset(exclude)))
 
 
 def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:
@@ -728,8 +767,10 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionListTool,
             SysSessionGetHistoryTool,
             SysSessionGetInfoTool,
+            *HOST_TOOLS,
             SysSessionRenameTool,
             SysSessionMessageTool,
+            SysSessionStopTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
             SysSessionUpdateTool,
@@ -1105,12 +1146,14 @@ _ALL_LOCAL_TOOLS = (
     | _ADVISE_MODELS_TOOLS
     | _SESSION_CREATE_TOOLS
     | _SESSION_QUERY_TOOLS
+    | _HOST_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
     | _PROJECT_TOOLS
     | _UI_TOOLS
     | _SESSION_KEEP_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _SESSION_CONTROL_TOOLS
     | _WEB_FETCH_TOOLS
     | _WEB_SEARCH_TOOLS
     | _WEB_READ_TOOLS
@@ -2732,19 +2775,31 @@ def _normalize_subagent_model(
     return normalized
 
 
-async def _execute_list_models_tool(*, agent_spec: AgentSpec | None) -> str:
+async def _execute_list_models_tool(
+    args: _JsonObject | None = None,
+    *,
+    agent_spec: AgentSpec | None,
+    server_client: httpx.AsyncClient | None = None,
+) -> str:
     """
-    Dispatch ``sys_list_models``: per-worker model availability.
+    Dispatch ``sys_list_models``: per-worker or host-scoped model availability.
 
-    Runs the enumeration off the event loop — provider resolution reads
-    config files and the listing fetches hit provider HTTP APIs (TTL-
-    cached in :mod:`omnigent.models.model_catalog`).
+    Zero-arg calls preserve the existing ``catalog_for_spec(agent_spec)`` behavior.
+    Passing ``host_id`` or ``harness`` queries the target host's live model catalog
+    via ``GET /v1/hosts/{host_id}/harnesses/{harness}/model-options`` (requiring
+    both together).
 
+    :param args: Parsed tool arguments (optional ``host_id`` and ``harness``).
     :param agent_spec: The calling session's agent spec; its
         ``sub_agents`` define the worker rows.
-    :returns: JSON mapping of worker name (plus ``"self"``) to its
-        ``{source, verified, models, note}`` row, or an error string.
+    :param server_client: HTTP client pointed at the Omnigent server (used for
+        host-scoped lookups).
+    :returns: JSON payload of worker rows (legacy) or host model options.
     """
+    if args and (args.get("host_id") is not None or args.get("harness") is not None):
+        from omnigent.runner.hosts import execute_host_list_models
+
+        return await execute_host_list_models(args, server_client)
     if agent_spec is None:
         return "Error: sys_list_models requires an agent spec"
     from omnigent.models.model_catalog import catalog_for_spec
@@ -3108,12 +3163,11 @@ async def _execute_subagent_tool(
             harness_override_canonical = canonical
             child_harness = canonical
         from omnigent.runner import cloud_children
-        from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+        from omnigent.server.machine_access import is_cloud_session_harness
 
-        if (
-            cloud_children.is_cloud_session(agent_spec, effective_harness)
-            and child_harness != CLOUD_SESSION_HARNESS
-        ):
+        if cloud_children.is_cloud_session(
+            agent_spec, effective_harness
+        ) and not is_cloud_session_harness(child_harness):
             # A new child shares this cloud session's runner, which is the bridge host.
             return "Error: " + cloud_children.local_child_refusal(str(sub_agent_name))
         # Fail loud at dispatch when the child's harness needs a CLI binary
@@ -3669,14 +3723,45 @@ def _session_create_fields(args: Mapping[str, object]) -> _JsonObject:
 
     :param args: Tool arguments, e.g. ``{"model": "databricks-glm-5-2"}``.
     :returns: The non-empty string fields under their create names, e.g.
-        ``{"model_override": "databricks-glm-5-2"}``.
+        ``{"model_override": "databricks-glm-5-2"}``, plus non-empty ``labels``,
+        which the server checks for reserved keys.
     """
     fields: _JsonObject = {}
     for arg_name, field_name in _SESSION_CREATE_FIELDS:
         value = args.get(arg_name)
         if isinstance(value, str) and value:
             fields[field_name] = value
+    if labels := args.get("labels"):
+        fields["labels"] = labels
     return fields
+
+
+def _validate_mcp_registry_services(raw: object) -> list[str] | None:
+    """
+    Validate optional ``mcp_registry_services`` against ``POST /v1/sessions`` rules.
+
+    :param raw: Raw tool argument value (``None`` or ``list[str]``).
+    :returns: De-duplicated list of service IDs, or ``None`` when omitted.
+    :raises ValueError: If the value is not a valid list of registry service IDs.
+    """
+    if raw is None:
+        return None
+    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES, MCP_REGISTRY_SERVICE_ID_PATTERN
+
+    if not isinstance(raw, list):
+        raise ValueError("mcp_registry_services must be a list of service ID strings")
+    if len(raw) > MAX_MCP_REGISTRY_SERVICES:
+        raise ValueError(
+            f"mcp_registry_services may contain at most {MAX_MCP_REGISTRY_SERVICES} services"
+        )
+    pattern = re.compile(MCP_REGISTRY_SERVICE_ID_PATTERN)
+    seen: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not pattern.match(item):
+            raise ValueError(f"Invalid MCP service id {item!r}")
+        if item not in seen:
+            seen.append(item)
+    return seen
 
 
 def _build_session_create_body(
@@ -3687,6 +3772,8 @@ def _build_session_create_body(
     reasoning_effort: object = None,
     permission_mode: object = None,
     cloud_environment_id: object = None,
+    mcp_registry_services: list[str] | None = None,
+    labels: object = None,
 ) -> _JsonObject:
     """
     Build the JSON ``POST /v1/sessions`` body for ``sys_session_create``.
@@ -3715,9 +3802,12 @@ def _build_session_create_body(
         ``"approve-for-me"``; the server maps it to the harness's launch args.
     :param cloud_environment_id: Optional Claude cloud environment id, e.g.
         ``"env_01AbCdEfGhIjKlMn"``, for an ``acp:claude-cloud`` agent.
+    :param mcp_registry_services: Optional list of registered MCP gateway
+        service IDs to attach to the new session.
+    :param labels: Optional labels for the new session, e.g. ``{"omni.role": "worker"}``.
     :returns: The JSON request body.
     """
-    return {
+    body: _JsonObject = {
         "agent_id": agent_id,
         "parent_session_id": conversation_id,
         **_session_create_fields(
@@ -3727,9 +3817,13 @@ def _build_session_create_body(
                 "reasoning_effort": reasoning_effort,
                 "permission_mode": permission_mode,
                 "cloud_environment_id": cloud_environment_id,
+                "labels": labels,
             }
         ),
     }
+    if mcp_registry_services is not None:
+        body["mcp_registry_services"] = mcp_registry_services
+    return body
 
 
 def _project_argument_error(args: _JsonObject, placement: str) -> str | None:
@@ -3959,7 +4053,7 @@ async def _execute_session_create(
     :param runner_workspace: The runner's workspace dir, authoritative
         for the os_env cwd when present.
     :param effective_harness: The session's harness override, which decides
-        whether the caller is a claude-cloud session.
+        whether the caller is a cloud session.
     :returns: JSON handle on success; a JSON error object otherwise.
     """
     if server_client is None:
@@ -3977,8 +4071,8 @@ async def _execute_session_create(
         if has_config_path:
             return json.dumps(
                 {
-                    "error": "config_path reads the bridge host's disk, not this claude-cloud "
-                    "session's. Name a registered agent with agent_id: a claude-cloud agent "
+                    "error": "config_path reads the bridge host's disk, not this cloud "
+                    "session's. Name a registered agent with agent_id: a cloud agent "
                     f"runs as a child; for any other, {cloud_children.NAME_A_HOST}; "
                     "no session was created"
                 }
@@ -4085,6 +4179,23 @@ async def _execute_session_create(
             validate_cloud_environment_id(str(cloud_environment_id))
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
+    try:
+        mcp_registry_services = _validate_mcp_registry_services(args.get("mcp_registry_services"))
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    labels = args.get("labels")
+    if labels is not None and not (
+        isinstance(labels, dict)
+        and all(
+            isinstance(key, str) and isinstance(value, str) and key and value
+            for key, value in labels.items()
+        )
+    ):
+        return json.dumps({"error": "labels must map non-empty keys to non-empty strings"})
+    if labels and (own := sorted(key for key in labels if key.startswith("omnigent."))):
+        # Omnigent's own labels arm launch behaviour (sandbox bypass, browser tools) that an
+        # agent must not grant the sessions it starts.
+        return json.dumps({"error": f"labels under 'omnigent.' are Omnigent's own: {own[0]!r}"})
     if has_config_path:
         return await _session_create_from_config_path(
             str(config_path),
@@ -4094,6 +4205,7 @@ async def _execute_session_create(
             publish_event=publish_event,
             agent_spec=agent_spec,
             runner_workspace=runner_workspace,
+            mcp_registry_services=mcp_registry_services,
         )
     body = _build_session_create_body(
         str(agent_id),
@@ -4103,6 +4215,8 @@ async def _execute_session_create(
         reasoning_effort=args.get("reasoning_effort"),
         permission_mode=permission_mode,
         cloud_environment_id=cloud_environment_id,
+        mcp_registry_services=mcp_registry_services,
+        labels=labels,
     )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
@@ -4318,7 +4432,7 @@ async def _execute_session_create(
         return json.dumps({"error": "agent_not_found", "agent_id": agent_id})
     if resp.status_code in (401, 403):
         denied = {"error": "access_denied", "agent_id": agent_id}
-        if placement != "child":
+        if resp.text:
             denied["detail"] = resp.text[:1000]
         return json.dumps(denied)
     if resp.status_code >= 400:
@@ -4497,6 +4611,7 @@ async def _upload_config_bundle(
     conversation_id: str,
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
+    mcp_registry_services: list[str] | None = None,
 ) -> _JsonObject | str:
     """
     Resolve, bundle, and upload a local agent config as a child session.
@@ -4516,6 +4631,8 @@ async def _upload_config_bundle(
     :param conversation_id: The caller's session id — the forced parent.
     :param agent_spec: The calling agent's spec, for os_env resolution.
     :param runner_workspace: The runner workspace, authoritative cwd.
+    :param mcp_registry_services: Optional list of registered MCP gateway
+        service IDs to attach to the new session.
     :returns: The parsed ``CreatedSessionResponse`` dict on success; a
         JSON error string otherwise.
     """
@@ -4541,6 +4658,8 @@ async def _upload_config_bundle(
         "parent_session_id": conversation_id,
         **_session_create_fields(args),
     }
+    if mcp_registry_services is not None:
+        metadata["mcp_registry_services"] = mcp_registry_services
     effort = metadata.get("reasoning_effort")
     if isinstance(effort, str):
         try:
@@ -4563,7 +4682,10 @@ async def _upload_config_bundle(
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_create failed: {exc}"})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "config_path": config_path})
+        denied: _JsonObject = {"error": "access_denied", "config_path": config_path}
+        if resp.text:
+            denied["detail"] = resp.text[:1000]
+        return json.dumps(denied)
     if resp.status_code >= 400:
         return json.dumps(
             {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text[:200]}
@@ -4581,6 +4703,7 @@ async def _session_create_from_config_path(
     publish_event: Callable[[str, _JsonObject], None] | None,
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
+    mcp_registry_services: list[str] | None = None,
 ) -> str:
     """
     Bundle-mode ``sys_session_create``: upload a new agent and launch it.
@@ -4601,6 +4724,8 @@ async def _session_create_from_config_path(
     :param publish_event: SSE publish callback for ``session.created``.
     :param agent_spec: The calling agent's spec, for os_env resolution.
     :param runner_workspace: The runner workspace, authoritative cwd.
+    :param mcp_registry_services: Optional list of registered MCP gateway
+        service IDs to attach to the new session.
     :returns: JSON handle on success; a JSON error object otherwise.
     """
     data = await _upload_config_bundle(
@@ -4610,6 +4735,7 @@ async def _session_create_from_config_path(
         conversation_id=conversation_id,
         agent_spec=agent_spec,
         runner_workspace=runner_workspace,
+        mcp_registry_services=mcp_registry_services,
     )
     if isinstance(data, str):
         return data
@@ -6406,8 +6532,13 @@ def _project_api_item(
         messages.
     """
     itype = _optional_string(item.get("type"))
+    base: _JsonObject = {
+        "id": _optional_string(item.get("id")),
+        "created_at": _optional_int(item.get("created_at")),
+    }
     if itype == "function_call":
         return {
+            **base,
             "type": "function_call",
             "tool": _optional_string(item.get("name")),
             "args": _truncate_activity(
@@ -6420,20 +6551,39 @@ def _project_api_item(
         output = item.get("output")
         rendered = output if isinstance(output, str) else json.dumps(output)
         return {
+            **base,
             "type": "function_call_output",
             "output": _truncate_activity(rendered, max_chars=max_chars, offset_chars=offset_chars),
         }
     if itype == "message":
-        return {
+        role = _optional_string(item.get("role"))
+        is_meta = item.get("is_meta") is True
+        sender_session_id = _optional_string(item.get("sender_session_id")) or None
+        created_by = _optional_string(item.get("created_by")) or None
+        projected: _JsonObject = {
+            **base,
             "type": "message",
-            "role": _optional_string(item.get("role")),
+            "role": role,
+            "origin": classify_message_origin(
+                role,
+                is_meta=is_meta,
+                sender_session_id=sender_session_id,
+                created_by=created_by,
+            ),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
         }
-    return {"type": itype}
+        if created_by is not None:
+            projected["created_by"] = created_by
+        if sender_session_id is not None:
+            projected["sender_session_id"] = sender_session_id
+        if is_meta:
+            projected["is_meta"] = True
+        return projected
+    return {**base, "type": itype}
 
 
 async def _execute_session_query_tool(
@@ -6511,12 +6661,33 @@ async def _execute_session_query_tool(
                 }
             )
         created_by_this_session = args.get("created_by_this_session") is True
+        raw_host_id = args.get("host_id")
+        if raw_host_id is not None and not isinstance(raw_host_id, str):
+            return json.dumps({"error": "sys_session_list: host_id must be a string"})
+        host_id = (
+            raw_host_id.strip() if isinstance(raw_host_id, str) and raw_host_id.strip() else None
+        )
+        updated_after = args.get("updated_after")
+        if updated_after is not None and (
+            isinstance(updated_after, bool)
+            or not isinstance(updated_after, int)
+            or updated_after < 0
+        ):
+            return json.dumps(
+                {"error": "sys_session_list: updated_after must be a non-negative integer"}
+            )
         window = _discovery_list_window(
             args,
             tool_name,
             ("sessions",),
             _session_list_filters(
-                agent_name, include_archived, visibility, project, created_by_this_session
+                agent_name,
+                include_archived,
+                visibility,
+                project,
+                created_by_this_session,
+                host_id=host_id,
+                updated_after=updated_after,
             ),
         )
         if isinstance(window, str):
@@ -6530,6 +6701,8 @@ async def _execute_session_query_tool(
             visibility=visibility,
             project=project,
             created_by_this_session=created_by_this_session,
+            host_id=host_id,
+            updated_after=updated_after,
             limit=limit,
             cursor_state=cursor_state,
             continued=continued,
@@ -6764,6 +6937,9 @@ async def _session_get_info_via_rest(
     snap: _JsonObject = resp.json()
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
+    pending_inputs_value = snap.get("pending_inputs")
+    pending_inputs = pending_inputs_value if isinstance(pending_inputs_value, list) else []
+    snap_labels = _string_mapping(snap.get("labels")) or {}
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
@@ -6782,6 +6958,7 @@ async def _session_get_info_via_rest(
             ),
             # An archived session refuses messages from other sessions until unarchived.
             "archived": snap.get("archived"),
+            "created_at": snap.get("created_at"),
             # Persisted conversation activity is distinct from lifecycle
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
@@ -6794,15 +6971,16 @@ async def _session_get_info_via_rest(
             # model answering "what agent are you?". Non-wrapper names are
             # unchanged.
             "agent_name": public_agent_name(snap_agent_name),
+            "harness": snap.get("harness"),
+            "labels": dict(snap_labels),
             "runner_id": snap.get("runner_id"),
             "runner_online": runner_online,
             "host_id": snap.get("host_id"),
             "configured_harnesses": configured_harnesses,
             "parent_session_id": snap.get("parent_session_id"),
+            "root_conversation_id": snap.get("root_conversation_id"),
             "family": snap.get("family"),
-            "created_by_session_id": (_string_mapping(snap.get("labels")) or {}).get(
-                CREATED_BY_SESSION_LABEL_KEY
-            ),
+            "created_by_session_id": snap_labels.get(CREATED_BY_SESSION_LABEL_KEY),
             "sub_agent_name": snap.get("sub_agent_name"),
             "reasoning_effort": snap.get("reasoning_effort"),
             # Effective model: a per-session override wins over the
@@ -6818,6 +6996,8 @@ async def _session_get_info_via_rest(
             "git_branch": snap.get("git_branch"),
             "project_id": snap.get("project_id"),
             "project_name": project_name,
+            "last_task_error": snap.get("last_task_error"),
+            "pending_inputs_count": len(pending_inputs),
             # The outstanding approval prompts themselves (original
             # elicitation-request event dicts), plus a count for quick
             # status checks. Surfacing the prompts — not just a tally —
@@ -7675,6 +7855,9 @@ def _session_list_filters(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    *,
+    host_id: str | None = None,
+    updated_after: int | None = None,
 ) -> _JsonObject:
     """
     The ``sys_session_list`` filters a continuation cursor is bound to.
@@ -7687,6 +7870,8 @@ def _session_list_filters(
     :param include_archived: Whether archived sessions are listed.
     :param visibility: Which sessions the global view covers, e.g. ``"mine"``.
     :param created_by_this_session: Whether only the caller's workers are listed.
+    :param host_id: Optional host ID filter.
+    :param updated_after: Optional Unix epoch seconds lower bound on ``updated_at``.
     :returns: The filter mapping, e.g. ``{"agent_name": None}``.
     """
     filters: _JsonObject = {
@@ -7700,6 +7885,10 @@ def _session_list_filters(
         filters["project"] = project
     if created_by_this_session:
         filters["created_by_this_session"] = True
+    if host_id is not None:
+        filters["host_id"] = host_id
+    if updated_after is not None:
+        filters["updated_after"] = updated_after
     return filters
 
 
@@ -7712,6 +7901,8 @@ async def _session_list_via_rest(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    host_id: str | None = None,
+    updated_after: int | None = None,
     limit: int | None,
     cursor_state: dict[str, _DiscoveryState],
     continued: bool,
@@ -7768,6 +7959,8 @@ async def _session_list_via_rest(
                     include_archived=include_archived,
                     visibility=visibility,
                     project=project,
+                    host_id=host_id,
+                    updated_after=updated_after,
                     after=cursor_state["sessions"][1],
                     limit=page_limit,
                 ),
@@ -7780,6 +7973,8 @@ async def _session_list_via_rest(
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
+                host_id=host_id,
+                updated_after=updated_after,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
             )
@@ -7796,7 +7991,13 @@ async def _session_list_via_rest(
         continued=continued,
         tool_name="sys_session_list",
         filters=_session_list_filters(
-            agent_name, include_archived, visibility, project, created_by_this_session
+            agent_name,
+            include_archived,
+            visibility,
+            project,
+            created_by_this_session,
+            host_id=host_id,
+            updated_after=updated_after,
         ),
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
@@ -7812,6 +8013,8 @@ async def _collect_created_sessions(
     include_archived: bool,
     visibility: str,
     project: str | None,
+    host_id: str | None = None,
+    updated_after: int | None = None,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
@@ -7830,6 +8033,8 @@ async def _collect_created_sessions(
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
     :param project: Optional project-name filter.
+    :param host_id: Optional host ID filter.
+    :param updated_after: Optional Unix epoch seconds lower bound on ``updated_at``.
     :param after: Server cursor to resume from, if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
     :returns: The matching rows and the source continuation state.
@@ -7843,6 +8048,8 @@ async def _collect_created_sessions(
             include_archived=include_archived,
             visibility=visibility,
             project=project,
+            host_id=host_id,
+            updated_after=updated_after,
             after=after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
@@ -8085,6 +8292,7 @@ async def _resolve_question_via_rest(
     try:
         response = await server_client.post(
             f"{_session_url(conversation_id)}/questions/{path}/resolve",
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
             json=body,
             timeout=30.0,
         )
@@ -8289,6 +8497,8 @@ async def _collect_global_sessions(
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
+    host_id: str | None = None,
+    updated_after: int | None = None,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
@@ -8349,6 +8559,10 @@ async def _collect_global_sessions(
         params["agent_name"] = agent_name
     if include_archived:
         params["include_archived"] = "true"
+    if host_id is not None:
+        params["host_id"] = host_id
+    if updated_after is not None:
+        params["updated_after"] = updated_after
     if after is not None:
         params["after"] = after
     try:
@@ -8382,6 +8596,9 @@ async def _collect_global_sessions(
                 ),
                 "runner_id": r.get("runner_id"),
                 "runner_online": _RUNNER_ONLINE_SIZING_PLACEHOLDER,
+                "host_id": r.get("host_id"),
+                "created_at": r.get("created_at"),
+                "updated_at": r.get("updated_at"),
                 "parent_session_id": r.get("parent_session_id"),
                 "family": r.get("family"),
                 "created_by_session_id": (_string_mapping(r.get("labels")) or {}).get(
@@ -8570,10 +8787,21 @@ async def _session_get_history_via_rest(
     content_offset_chars = _clamp_history_offset_chars(args.get("content_offset_chars", 0))
     if isinstance(content_offset_chars, str):
         return content_offset_chars
+    pagination = _validate_history_pagination_args(args)
+    if isinstance(pagination, str):
+        return pagination
+    before, after, order = pagination
+    default_tail = before is None and after is None and order is None
+    query_order = "desc" if default_tail else (order or "asc")
+    params: dict[str, str | int] = {"limit": tail_items, "order": query_order}
+    if before is not None:
+        params["before"] = before
+    if after is not None:
+        params["after"] = after
     try:
         resp = await server_client.get(
             f"{_session_url(target_id)}/items",
-            params={"limit": tail_items, "order": "desc"},
+            params=params,
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
@@ -8583,13 +8811,40 @@ async def _session_get_history_via_rest(
     if resp.status_code in (401, 403):
         return json.dumps({"error": "session_out_of_tree", "conversation_id": target_id})
     if resp.status_code != 200:
+        detail = _omnigent_error_message(resp)
+        if detail:
+            return json.dumps(
+                {"error": f"sys_session_get_history returned {resp.status_code}: {detail}"}
+            )
         return json.dumps({"error": f"sys_session_get_history returned {resp.status_code}"})
-    data: list[_JsonObject] = resp.json().get("data", [])
-    # ``order="desc"`` returns newest-first; reverse to chronological so
-    # the LLM reads top-to-bottom (matches the in-process peek).
+    body: _JsonObject = resp.json()
+    raw_data = body.get("data", [])
+    data: list[_JsonObject] = raw_data if isinstance(raw_data, list) else []
+    # Default tail fetches newest-first then reverses to chronological so the
+    # LLM reads top-to-bottom; explicit cursors/order preserve API order.
+    ordered_data = list(reversed(data)) if default_tail else data
+    if default_tail:
+        first_id = (
+            _optional_string(ordered_data[0].get("id"))
+            if ordered_data
+            else _optional_string(body.get("last_id"))
+        )
+        last_id = (
+            _optional_string(ordered_data[-1].get("id"))
+            if ordered_data
+            else _optional_string(body.get("first_id"))
+        )
+    else:
+        first_id = _optional_string(body.get("first_id")) or (
+            _optional_string(ordered_data[0].get("id")) if ordered_data else None
+        )
+        last_id = _optional_string(body.get("last_id")) or (
+            _optional_string(ordered_data[-1].get("id")) if ordered_data else None
+        )
+    has_more = bool(body.get("has_more", False))
     items: list[_JsonObject] = [
         _project_api_item(it, max_chars=content_max_chars, offset_chars=content_offset_chars)
-        for it in reversed(data)
+        for it in ordered_data
     ]
     meta = await _fetch_peek_meta(target_id, server_client)
     # Load the server's pending-index helpers only when a history tool needs them.
@@ -8599,15 +8854,19 @@ async def _session_get_history_via_rest(
     # lives only in the Omnigent server's pending-elicitations index, replayed
     # on the snapshot), so append the snapshot's outstanding prompts
     # after the stored tail — they are the sub-agent's most recent act.
-    items.extend(
-        pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
-    )
+    if default_tail:
+        items.extend(
+            pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
+        )
     return json.dumps(
         {
             "conversation_id": target_id,
             "agent": meta.agent,
             "title": meta.title,
             "items": items,
+            "first_id": first_id,
+            "last_id": last_id,
+            "has_more": has_more,
         }
     )
 
@@ -9026,11 +9285,38 @@ async def execute_tool(
                 effective_harness=effective_harness,
             )
         elif tool_name in _LIST_MODELS_TOOLS:
-            output = await _execute_list_models_tool(agent_spec=agent_spec)
+            output = await _execute_list_models_tool(
+                args,
+                agent_spec=agent_spec,
+                server_client=server_client,
+            )
+        elif tool_name in _HOST_TOOLS:
+            from omnigent.runner.hosts import (
+                execute_host_inspect_workspace,
+                execute_host_list,
+                execute_host_read_file,
+            )
+
+            host_execute = {
+                SysHostListTool.name(): execute_host_list,
+                SysHostInspectWorkspaceTool.name(): execute_host_inspect_workspace,
+                SysHostReadFileTool.name(): execute_host_read_file,
+            }[tool_name]
+            output = await host_execute(args, server_client)
         elif tool_name == SysSessionMessageTool.name():
             from omnigent.runner.session_message import execute_message_tool
 
             output = await execute_message_tool(args, server_client, conversation_id)
+        elif tool_name == SysSessionStopTool.name():
+            from omnigent.runner.session_control import execute_session_stop
+
+            output = await execute_session_stop(args, server_client, conversation_id)
+        elif tool_name == SysSessionResolveElicitationTool.name():
+            from omnigent.runner.session_control import execute_session_resolve_elicitation
+
+            output = await execute_session_resolve_elicitation(
+                args, server_client, conversation_id, agent_spec=agent_spec
+            )
         elif tool_name == SysSessionLinkPrTool.name():
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 

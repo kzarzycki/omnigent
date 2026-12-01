@@ -3593,9 +3593,11 @@ async def test_effort_rejection_surfaces_agent_message_before_prompt() -> None:
     assert ex._active_effort is None
 
 
+@pytest.mark.posix_only
 def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     """Each hop of the session-ended chain waits longer than the hop it wraps."""
     import importlib.util
+    from unittest import mock
 
     from omnigent.runner.app import _SESSION_ENDED_FORWARD_TIMEOUT_S
     from omnigent.server.session_ended import _SESSION_ENDED_TIMEOUT_S
@@ -3604,7 +3606,10 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     spec = importlib.util.spec_from_file_location("claude_cloud_acp_under_test", bridge_path)
     assert spec is not None and spec.loader is not None
     bridge = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge)
+    # Loading the bridge runs top-level code that calls os.environ.setdefault("USER", ...).
+    # Keep the environment clean for the rest of the test process.
+    with mock.patch.dict(os.environ):
+        spec.loader.exec_module(bridge)
 
     executor_wait = (
         acp_executor_module._SESSION_ENDED_TIMEOUT_SECONDS
@@ -3614,6 +3619,7 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     assert executor_wait < _SESSION_ENDED_FORWARD_TIMEOUT_S < _SESSION_ENDED_TIMEOUT_S
 
 
+@pytest.mark.posix_only
 @pytest.mark.asyncio
 async def test_unsupported_effort_refused_at_start_by_claude_cloud_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3675,3 +3681,254 @@ async def test_effort_resent_to_the_new_session_after_a_reset() -> None:
     await ex._apply_effort_override("new", "low")
 
     assert sessions == ["old", "new"]
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_usage_update_reconciles_without_double_count(tmp_path: Path) -> None:
+    """``claude_cloud_acp.UsageTracker`` emits incremental ``usage_update`` mid-turn,
+    and ``AcpExecutor`` forwards them as ``UsageDelta`` and reconciles with
+    ``result.usage`` so ``session_usage`` and ``user_daily_cost`` never double-count.
+    """
+    import importlib.util
+
+    from omnigent.inner.executor import UsageDelta
+    from omnigent.server.routes._sessions.orchestration import _accumulate_session_usage
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    bridge_path = Path(__file__).parents[2] / "integrations/claude-cloud-acp/claude_cloud_acp.py"
+    spec = importlib.util.spec_from_file_location("claude_cloud_acp_test_mod", bridge_path)
+    assert spec is not None and spec.loader is not None
+    bridge_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge_mod)
+
+    tracker = bridge_mod.UsageTracker()
+    tracker.begin_turn()
+    tracker.note({"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"})
+    assert tracker.take_live_update() is None
+
+    # Step 1: assistant message 1 initial snapshot, then updated snapshot with same id.
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 50,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 500,
+                },
+            },
+        }
+    )
+    upd1 = tracker.take_live_update()
+    assert upd1 is not None
+    assert upd1["sessionUpdate"] == "usage_update"
+    assert upd1["inputTokens"] == 1000
+    assert upd1["outputTokens"] == 50
+    assert upd1["cachedReadTokens"] == 4000
+    assert upd1["cachedWriteTokens"] == 500
+    assert upd1["model"] == "claude-sonnet-4-6"
+    assert upd1["costUsd"] > 0
+
+    # Same message id updates output_tokens from 50 -> 200: only delta (+150) emitted.
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 500,
+                },
+            },
+        }
+    )
+    upd2 = tracker.take_live_update()
+    assert upd2 is not None
+    assert "inputTokens" not in upd2
+    assert upd2["outputTokens"] == 150
+
+    # Step 2: second assistant message in the same multi-step turn.
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_2",
+                "usage": {
+                    "input_tokens": 1500,
+                    "output_tokens": 300,
+                    "cache_read_input_tokens": 5000,
+                    "cache_creation_input_tokens": 0,
+                },
+            },
+        }
+    )
+    upd3 = tracker.take_live_update()
+    assert upd3 is not None
+    assert upd3["inputTokens"] == 1500
+    assert upd3["outputTokens"] == 300
+    assert upd3["cachedReadTokens"] == 5000
+
+    # Final cloud result event with authoritative total_cost_usd.
+    tracker.note(
+        {
+            "type": "result",
+            "usage": {
+                "input_tokens": 2500,
+                "output_tokens": 500,
+                "cache_read_input_tokens": 9000,
+                "cache_creation_input_tokens": 500,
+            },
+            "total_cost_usd": 0.042,
+            "modelUsage": {"claude-sonnet-4-6": {"contextWindow": 200_000}},
+        }
+    )
+    final_acp_usage = tracker.take()
+    assert final_acp_usage is not None
+
+    # Now drive AcpExecutor.run_turn with those mid-turn usage_update notifications
+    # followed by the final session/prompt result.
+    ex = AcpExecutor(AcpAgentConfig(command="x", name="claude-cloud"))
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "acp-sess-1"
+    ex._system_prompt_sent = True
+
+    async def fake_send(payload: dict) -> None:
+        req_id = payload["id"]
+        for upd in (upd1, upd2, upd3):
+            await ex._queue.put(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "acp-sess-1", "update": upd},
+                }
+            )
+        await ex._queue.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "done"},
+                    },
+                },
+            }
+        )
+        ex._pending[req_id].set_result(
+            {"result": {"stopReason": "end_turn", "usage": final_acp_usage}}
+        )
+
+    ex._send = fake_send  # type: ignore[method-assign]
+
+    events = [e async for e in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    deltas = [e for e in events if isinstance(e, UsageDelta)]
+    turn = next(e for e in events if isinstance(e, TurnComplete))
+    assert len(deltas) == 3
+    assert all(events.index(d) < events.index(turn) for d in deltas)
+    assert turn.usage is not None
+    # All tokens were already reported mid-turn; only the authoritative cost true-up remains.
+    assert turn.usage["input_tokens"] == 0
+    assert turn.usage["output_tokens"] == 0
+    assert turn.usage["cache_read_input_tokens"] == 0
+    assert turn.usage["cache_creation_input_tokens"] == 0
+    assert turn.usage["cost_usd"] > 0
+
+    # Feed all UsageDeltas + TurnComplete.usage through the server's real chokepoint.
+    from datetime import UTC, datetime
+
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    db_uri = f"sqlite:///{tmp_path / 'acp_usage.db'}"
+    store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    conv = store.create_conversation()
+    perm_store.ensure_user("bob")
+    perm_store.grant("bob", conv.id, LEVEL_OWNER)
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    for delta_evt in deltas:
+        _accumulate_session_usage({"usage": delta_evt.usage}, conv.id, store)
+    _accumulate_session_usage({"usage": turn.usage}, conv.id, store)
+
+    saved = store.get_conversation(conv.id)
+    assert saved is not None and saved.session_usage is not None
+    assert saved.session_usage["input_tokens"] == 2500
+    assert saved.session_usage["output_tokens"] == 500
+    assert saved.session_usage["total_tokens"] == 3000
+    assert saved.session_usage["cache_read_input_tokens"] == 9000
+    assert saved.session_usage["cache_creation_input_tokens"] == 500
+    assert saved.session_usage["total_cost_usd"] == pytest.approx(0.042, rel=1e-6)
+    assert store.get_daily_cost("bob", today) == pytest.approx(0.042, rel=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_legacy_context_only_usage_update_unchanged() -> None:
+    """An ACP agent emitting legacy context-window-only ``usage_update`` (no token fields)
+    updates ``max_context_tokens()``, emits zero ``UsageDelta``s, and preserves full
+    ``result.usage`` on ``TurnComplete``.
+    """
+    from omnigent.inner.executor import UsageDelta
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", name="legacy-acp"))
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "acp-sess-legacy"
+    ex._system_prompt_sent = True
+
+    async def fake_send(payload: dict) -> None:
+        req_id = payload["id"]
+        await ex._queue.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-legacy",
+                    "update": {"sessionUpdate": "usage_update", "size": 200_000, "used": 12_000},
+                },
+            }
+        )
+        await ex._queue.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-legacy",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "hello"},
+                    },
+                },
+            }
+        )
+        ex._pending[req_id].set_result(
+            {
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 400,
+                        "outputTokens": 100,
+                        "totalTokens": 500,
+                        "cachedReadTokens": 1000,
+                    },
+                }
+            }
+        )
+
+    ex._send = fake_send  # type: ignore[method-assign]
+
+    events = [e async for e in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert ex.max_context_tokens() == 200_000
+    assert not [e for e in events if isinstance(e, UsageDelta)]
+    turn = next(e for e in events if isinstance(e, TurnComplete))
+    assert turn.usage == {
+        "input_tokens": 400,
+        "output_tokens": 100,
+        "total_tokens": 500,
+        "cache_read_input_tokens": 1000,
+    }

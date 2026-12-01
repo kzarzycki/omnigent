@@ -151,6 +151,13 @@ describe("shouldShowModelPicker", () => {
     // devin mirrors its live model into model_override (the executor types
     // /model when a routed model changes), like opencode/pi.
     expect(shouldShowModelPicker({ labels: { "omnigent.wrapper": "devin-native-ui" } })).toBe(true);
+    // antigravity applies --model at launch (like kiro-native).
+    expect(shouldShowModelPicker({ labels: { "omnigent.wrapper": "antigravity-native-ui" } })).toBe(
+      true,
+    );
+    expect(
+      modelPickerKindForConv({ labels: { "omnigent.wrapper": "antigravity-native-ui" } }),
+    ).toBe("antigravity");
   });
 
   it("shows the picker for generic ACP sessions with a curated catalog", () => {
@@ -195,6 +202,24 @@ describe("shouldShowEffortPicker", () => {
     // WHY: delegates to supportsEffortControl — only claude-native exposes a
     // Web UI effort dial.
     expect(shouldShowEffortPicker({ labels: { "omnigent.wrapper": NATIVE } })).toBe(true);
+  });
+
+  it("shows effort controls for antigravity-native and resolves per-model rungs", () => {
+    const conv = { labels: { "omnigent.wrapper": "antigravity-native-ui" } };
+    const catalog = [
+      {
+        id: "gemini-4-neon",
+        displayName: "Gemini 4 Neon",
+        isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        aliases: ["gemini-4-neon-high", "gemini-4-neon-low"],
+      },
+      { id: "gemini-pro-orchestrator", displayName: "Orchestrator (Carbon)" },
+    ];
+    expect(shouldShowEffortPicker(conv)).toBe(true);
+    expect(effortLevelsForConv(conv, catalog, "gemini-4-neon")).toEqual(["low", "high"]);
+    expect(effortLevelsForConv(conv, catalog, "gemini-4-neon-low")).toEqual(["low", "high"]);
+    expect(effortLevelsForConv(conv, catalog, "gemini-pro-orchestrator")).toEqual([]);
   });
 
   it("shows effort controls for devin-native (effort is a model-variant suffix)", () => {

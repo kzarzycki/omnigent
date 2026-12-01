@@ -132,12 +132,16 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 if isinstance(item.data, (MessageData, SlashCommandData))
                 else None
             )
+            sender_session_id = (
+                item.data.sender_session_id if isinstance(item.data, MessageData) else None
+            )
             pending_id = pending_inputs.record(
                 session_id,
                 input_content(item),
                 stable_id=item.id,
                 created_by=item.created_by,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                sender_session_id=sender_session_id,
             )
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":

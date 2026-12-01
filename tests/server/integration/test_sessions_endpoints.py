@@ -2821,6 +2821,209 @@ async def test_external_subagent_start_rejects_invalid_fields(
     assert invalid_key in resp.text
 
 
+async def test_external_subagent_start_recovers_archived_child(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A repeated ``external_subagent_start`` for an archived child resolves
+    to the existing child instead of raising 500.
+
+    Regression test for #958: when a sub-agent child is archived and the
+    forwarder re-posts the same ``subagent_id``, the label-based lookup
+    must include archived conversations. Otherwise ``create_conversation``
+    trips the ``(parent_conversation_id, title)`` unique index (which still
+    fires for archived rows) and the unhandled ``NameAlreadyExistsError``
+    becomes a 500.
+    """
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+
+    payload = {
+        "type": "external_subagent_start",
+        "data": {
+            "subagent_id": "archived-child-test",
+            "agent_type": "Explore",
+            "description": "Trace the auth flow",
+        },
+    }
+
+    # First POST creates the child
+    first = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    assert first.status_code in (200, 202), f"unexpected status {first.status_code}: {first.text}"
+    child_id = first.json()["child_session_id"]
+
+    # Archive the child
+    archive_resp = await client.patch(f"/v1/sessions/{child_id}", json={"archived": True})
+    assert archive_resp.status_code == 200, archive_resp.text
+    assert archive_resp.json()["archived"] is True
+
+    # Second POST with same subagent_id should recover the archived child
+    second = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    assert second.status_code in (200, 202), (
+        f"unexpected status {second.status_code}: {second.text}"
+    )
+    assert second.json()["child_session_id"] == child_id, (
+        "should return the existing archived child's id"
+    )
+
+    # Verify the child still exists and is archived by fetching it directly
+    child_resp = await client.get(f"/v1/sessions/{child_id}")
+    assert child_resp.status_code == 200, child_resp.text
+    assert child_resp.json()["archived"] is True, "archived state should be preserved"
+
+    # Verify no second child was created by checking the parent's child count
+    # via the store (which includes archived) would require internal access.
+    # Instead, verify the response is consistent across multiple retries.
+    third = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    assert third.status_code in (200, 202), f"unexpected status {third.status_code}: {third.text}"
+    assert third.json()["child_session_id"] == child_id, (
+        "third retry should also resolve to same child"
+    )
+
+
+async def test_shared_subagent_lookup_includes_archived(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+) -> None:
+    """
+    The shared ``_find_subagent_child_by_label`` and ``_find_subagent_child_by_title``
+    helpers find archived children for all harnesses (ACP, codex-native, devin-native)
+    and the title fallback path.
+
+    This ensures idempotency works across all sub-agent types when the child
+    has been archived (regression test for #958).
+    """
+    from omnigent.server.routes._sessions.helpers import (
+        _find_acp_subagent_child,
+        _find_codex_native_subagent_child,
+        _find_devin_native_subagent_child,
+        _find_subagent_child_by_label,
+        _find_subagent_child_by_title,
+    )
+    from omnigent.stores.conversation_store import ConversationStore
+
+    # Get the store from the app
+    store: ConversationStore = app.state.conversation_store
+
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+    parent_id = parent["id"]
+
+    # Create test children for each harness type and archive them
+    # ACP child
+    acp_child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "title": "ACP Subagent:acp-sub-123",
+            "kind": "sub_agent",
+        },
+    )
+    assert acp_child.status_code == 201, acp_child.text
+    acp_child_id = acp_child.json()["id"]
+    await client.patch(f"/v1/sessions/{acp_child_id}", json={"archived": True})
+    await asyncio.to_thread(
+        store.set_labels,
+        acp_child_id,
+        {"omnigent.acp.subagent_id": "acp-sub-123"},
+    )
+
+    # Codex-native child
+    codex_child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "title": "codex-native-ui-subagent:codex-thread-456",
+            "kind": "sub_agent",
+        },
+    )
+    assert codex_child.status_code == 201, codex_child.text
+    codex_child_id = codex_child.json()["id"]
+    await client.patch(f"/v1/sessions/{codex_child_id}", json={"archived": True})
+    await asyncio.to_thread(
+        store.set_labels,
+        codex_child_id,
+        {"omnigent.codex_native.subagent_thread_id": "codex-thread-456"},
+    )
+
+    # Devin-native child
+    devin_child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "title": "devin-native-subagent:devin-agent-789",
+            "kind": "sub_agent",
+        },
+    )
+    assert devin_child.status_code == 201, devin_child.text
+    devin_child_id = devin_child.json()["id"]
+    await client.patch(f"/v1/sessions/{devin_child_id}", json={"archived": True})
+    await asyncio.to_thread(
+        store.set_labels,
+        devin_child_id,
+        {"omnigent.devin_native.subagent_agent_id": "devin-agent-789"},
+    )
+
+    # Title fallback child (no labels, only title)
+    title_child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "title": "Explore:title-fallback-abc",
+            "kind": "sub_agent",
+        },
+    )
+    assert title_child.status_code == 201, title_child.text
+    title_child_id = title_child.json()["id"]
+    await client.patch(f"/v1/sessions/{title_child_id}", json={"archived": True})
+
+    # Verify all lookups find the archived children
+    acp_found = await asyncio.to_thread(_find_acp_subagent_child, store, parent_id, "acp-sub-123")
+    assert acp_found is not None, "ACP lookup should find archived child"
+    assert acp_found.id == acp_child_id
+
+    codex_found = await asyncio.to_thread(
+        _find_codex_native_subagent_child, store, parent_id, "codex-thread-456"
+    )
+    assert codex_found is not None, "Codex lookup should find archived child"
+    assert codex_found.id == codex_child_id
+
+    devin_found = await asyncio.to_thread(
+        _find_devin_native_subagent_child, store, parent_id, "devin-agent-789"
+    )
+    assert devin_found is not None, "Devin lookup should find archived child"
+    assert devin_found.id == devin_child_id
+
+    title_found = await asyncio.to_thread(
+        _find_subagent_child_by_title, store, parent_id, "Explore:title-fallback-abc"
+    )
+    assert title_found is not None, "Title fallback lookup should find archived child"
+    assert title_found.id == title_child_id
+
+    # Also verify the shared helper works directly
+    shared_acp = await asyncio.to_thread(
+        _find_subagent_child_by_label,
+        store,
+        parent_id,
+        "omnigent.acp.subagent_id",
+        "acp-sub-123",
+    )
+    assert shared_acp is not None, "Shared helper should find archived ACP child"
+    assert shared_acp.id == acp_child_id
+
+
 # ── POST /v1/sessions/{id}/events skill slash_command ─────
 
 
@@ -4864,8 +5067,12 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     app: Any,
     db_uri: str,
     cached_inventory: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Missing or stale replica-local metadata must trigger re-addressing."""
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     host_id = "7b9c07bfb42f687d53af44f018adebee"
     HostStore(db_uri).upsert_on_connect(host_id, "remote-host", "owner@example.com")
     native_agent = await create_test_agent(

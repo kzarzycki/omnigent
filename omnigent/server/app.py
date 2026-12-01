@@ -85,6 +85,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.runtime.policies.session_fence import set_session_fence_check
 from omnigent.server import (
     managed_host_keepalive,
     open_questions,
@@ -98,6 +99,8 @@ from omnigent.server import (
     shutdown_state,
     workflows,
 )
+from omnigent.server.approval_broker import ApprovalBroker
+from omnigent.server.approval_signing import GrantSigner, load_or_generate_grant_signing_key
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -109,6 +112,11 @@ from omnigent.server.auth import (
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     RunnerBackgroundTitleGenerator,
+)
+from omnigent.server.circuit_breaker import (
+    get_circuit_breaker,
+    install_circuit_breaker,
+    set_circuit_breaker,
 )
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
@@ -140,7 +148,9 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.server.routes.circuit_breaker import create_circuit_breaker_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.debug_profile import create_debug_profile_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -151,6 +161,7 @@ from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.passkeys import create_passkeys_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -200,6 +211,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
+from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
     AgentStore,
@@ -207,6 +219,7 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.approval_store import SqlAlchemyApprovalStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
@@ -343,6 +356,8 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether the passkey-enforced approval broker and grants routes are active.
+    approval_broker_available: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -470,6 +485,10 @@ class ServerInfoResponse(BaseModel):
     blocked_efforts: list[str] = []
     # Model ids ``blocked_models`` hides from the web's built-in model lists.
     blocked_models: list[str] = []
+    # Per-harness and per-model default permission modes from server config.
+    default_permission_modes: dict[str, dict[str, str]] | None = None
+    # Central auto-compaction token cap across harnesses; None = harness default.
+    autocompact_tokens: int | None = None
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -2017,6 +2036,7 @@ def create_app(
     github_store: Any | None = None,  # GithubConnectionStore — GitHub App integration
     databricks_config: Any | None = None,  # DatabricksConfig — Databricks Connect
     databricks_store: Any | None = None,  # DatabricksConnectionStore — Databricks Connect
+    harness_credential_store: Any | None = None,  # HarnessCredentialStore — per-user harness creds
     mcp_registry: Any | None = None,
     mcp_gateway_backend: McpGatewayBackend | None = None,
     sharing_mode: SharingMode | Callable[[], SharingMode] | None = None,
@@ -2047,6 +2067,10 @@ def create_app(
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
+    approval_store: SqlAlchemyApprovalStore | None = None,
+    approval_broker: ApprovalBroker | None = None,
+    approval_broker_enabled: DeploymentGate | None = None,
+    approval_signing_key_dir: str | os.PathLike[str] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2249,8 +2273,10 @@ def create_app(
         base_path if base_path is not None else os.environ.get("OMNIGENT_WEB_BASE_PATH")
     )
 
+    from omnigent.server.default_permission_modes import load_default_permission_modes
     from omnigent.server.server_config import (
         automation_trigger_poll_minutes,
+        load_autocompact_tokens,
         load_branding_snapshot,
         load_picker_curation,
         load_server_config,
@@ -2261,6 +2287,8 @@ def create_app(
     resolved_server_config = load_server_config() if server_config is None else server_config
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
+    default_permission_modes = load_default_permission_modes(resolved_server_config)
+    autocompact_tokens = load_autocompact_tokens(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     from omnigent.server.model_block_list import (
@@ -2380,7 +2408,9 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        autocompact_tokens=autocompact_tokens,
     )
+    host_registry.autocompact_tokens = autocompact_tokens
     user_settings_store = open_user_settings_store(conversation_store)
     if user_settings_store is not None:
         host_registry.thinking_summaries_resolver = session_owner_thinking_summaries(
@@ -2494,6 +2524,12 @@ def create_app(
         session_revival.configure(app_inst, conversation_store, permission_store)
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
+        harness_refresh_task: asyncio.Task[None] | None = None
+        _harness_refresher = getattr(app_inst.state, "harness_token_refresher", None)
+        if _harness_refresher is not None:
+            from omnigent.connections.harness.refresher import run_refresh_loop
+
+            harness_refresh_task = asyncio.create_task(run_refresh_loop(_harness_refresher))
 
         from omnigent.runner.resource_registry import (
             SessionResourceRegistry,
@@ -2719,10 +2755,16 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        circuit_breaker = get_circuit_breaker()
+        if circuit_breaker is not None and circuit_breaker is app_inst.state.circuit_breaker:
+            circuit_breaker.attach_loop(asyncio.get_running_loop())
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if circuit_breaker is not None and get_circuit_breaker() is circuit_breaker:
+                set_circuit_breaker(None)
+                set_session_fence_check(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
             if scheduler_start_retry is not None:
@@ -2761,6 +2803,10 @@ def create_app(
             subscription_retry_task.cancel()
             with suppress(asyncio.CancelledError):
                 await subscription_retry_task
+            if harness_refresh_task is not None:
+                harness_refresh_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await harness_refresh_task
             set_resource_registry(None)
             set_runner_ws_factory(None)
             set_runner_direct_attach_resolver(None)
@@ -2874,7 +2920,20 @@ def create_app(
     app.state.sandbox_config = sandbox_config
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
+    app.state.default_permission_modes = default_permission_modes
+    app.state.autocompact_tokens = autocompact_tokens
     app.state.feature_flags = resolved_feature_flags
+    app.state.circuit_breaker = install_circuit_breaker(
+        resolved_server_config,
+        resolved_feature_flags,
+        conversation_store=conversation_store,
+        runner_router=runner_router,
+        host_registry=host_registry,
+        agent_store=agent_store,
+        user_settings=user_settings_store,
+        inbox_store=inbox_item_store,
+        multi_user=auth_provider is not None,
+    )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -2941,6 +3000,48 @@ def create_app(
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
+
+    def _resolve_approval_store_db_uri(*stores: object) -> str | None:
+        """Return the first SQLAlchemy DB URI exposed by a server store."""
+        for store in stores:
+            if store is None:
+                continue
+            for attr in ("storage_location", "_db_uri"):
+                value = getattr(store, attr, None)
+                if isinstance(value, str) and "://" in value:
+                    return value
+        return None
+
+    approval_broker_gate: DeploymentGate = (
+        resolved_feature_flags.enabled(Feature.APPROVAL_BROKER)
+        if approval_broker_enabled is None
+        else approval_broker_enabled
+    )
+    resolved_approval_broker = approval_broker
+    if resolved_approval_broker is None:
+        resolved_approval_store = approval_store
+        if resolved_approval_store is None and deployment_gate_enabled(
+            approval_broker_gate, "approval_broker"
+        ):
+            db_uri = _resolve_approval_store_db_uri(
+                conversation_store, permission_store, account_store
+            )
+            if db_uri is not None:
+                resolved_approval_store = SqlAlchemyApprovalStore(db_uri)
+        if resolved_approval_store is not None:
+            resolved_approval_broker = ApprovalBroker(
+                resolved_approval_store,
+                GrantSigner(load_or_generate_grant_signing_key(approval_signing_key_dir)),
+                WebAuthnService(),
+            )
+
+    def approval_broker_available() -> bool:
+        return resolved_approval_broker is not None and deployment_gate_enabled(
+            approval_broker_gate, "approval_broker"
+        )
+
+    app.state.approval_broker = resolved_approval_broker
+    app.state.approval_broker_available = approval_broker_available
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
@@ -3008,6 +3109,18 @@ def create_app(
             f"{_provider.name}_client",
             _provider.client_factory(_cfg) if _on else None,
         )
+    app.state.harness_credential_store = harness_credential_store
+    # Opt-in (OMNIGENT_HARNESS_SERVER_REFRESH=1): the server keeps rotating-token
+    # claude/codex logins fresh so hosts only ever receive live access tokens.
+    app.state.harness_token_refresher = None
+    if harness_credential_store is not None:
+        from omnigent.connections.harness.refresher import (
+            HarnessTokenRefresher,
+            server_refresh_enabled,
+        )
+
+        if server_refresh_enabled():
+            app.state.harness_token_refresher = HarnessTokenRefresher(harness_credential_store)
     # Managed-sandbox owner identity: a launcher that acts as the host's owner
     # (e.g. the `databricks` provider) resolves that user's
     # connected credential through these, keyed by connection provider.
@@ -4381,6 +4494,8 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "session_title_instructions": user_settings_store is not None,
+                "circuit_breaker_available": app.state.circuit_breaker is not None
+                and user_settings_store is not None,
                 "thinking_summaries": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
@@ -4403,12 +4518,15 @@ def create_app(
                 "memory": app.state.memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "approval_broker_available": app.state.approval_broker_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "blocked_efforts": sorted(current_model_block_list().efforts),
                 "blocked_models": sorted(current_model_block_list().models),
                 "branding": branding_snapshot.config(),
                 "picker": picker_curation.config(),
+                "default_permission_modes": default_permission_modes.config(),
+                "autocompact_tokens": autocompact_tokens,
             }
         )
 
@@ -4707,6 +4825,29 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    if resolved_approval_broker is not None:
+        app.include_router(
+            create_passkeys_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+                account_store=account_store,
+            ),
+            prefix="/v1",
+            tags=["passkeys"],
+        )
+        app.include_router(
+            create_approvals_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+                host_store=host_store,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["approvals"],
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(
@@ -4848,6 +4989,19 @@ def create_app(
             prefix="/v1",
             tags=["settings"],
         )
+
+    # Mounted whether or not the breaker is on, so the API spec documents the routes; each
+    # answers 404 while `app.state.circuit_breaker` is None.
+    app.include_router(
+        create_circuit_breaker_router(
+            conversation_store=conversation_store,
+            settings_store=user_settings_store,
+            permission_store=permission_store,
+            auth_provider=auth_provider,
+        ),
+        prefix="/v1",
+        tags=["circuit_breaker"],
+    )
 
     if preference_store is not None:
         app.include_router(
@@ -6019,6 +6173,21 @@ def create_app(
             create_host_credentials_router(host_store),
             prefix="/v1",
             tags=["hosts"],
+        )
+
+    if harness_credential_store is not None:
+        from omnigent.server.routes.harness_credentials import create_harness_credentials_router
+
+        app.include_router(
+            create_harness_credentials_router(
+                harness_credential_store,
+                host_store,
+                auth_provider=auth_provider,
+                server_config=resolved_server_config,
+                refresher=getattr(app.state, "harness_token_refresher", None),
+            ),
+            prefix="/v1",
+            tags=["credentials"],
         )
 
     if mcp_registry is not None:

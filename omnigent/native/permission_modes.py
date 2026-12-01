@@ -93,6 +93,13 @@ _BYPASS_LAUNCH_ARGS: dict[str, tuple[tuple[str, ...], str]] = {
 }
 
 
+def _canonical_mode(harness: str | None, mode: str | None) -> str | None:
+    """Map cross-harness ``bypassPermissions`` to ``antigravity-native``'s ``skip``."""
+    if harness == "antigravity-native" and mode == "bypassPermissions":
+        return "skip"
+    return mode
+
+
 def mode_for_launch_args(harness: str | None, args: list[str] | None) -> str | None:
     """
     Name the mode that *args* launch *harness* in, for comparing against a requested mode.
@@ -116,16 +123,23 @@ def mode_for_launch_args(harness: str | None, args: list[str] | None) -> str | N
 
 def launch_args_for_mode(harness: str | None, mode: str) -> list[str] | None:
     """Launch args of *mode*, for a mode the agent's default has already allowed."""
+    resolved = _canonical_mode(harness, mode) or mode
     bypass = _BYPASS_LAUNCH_ARGS.get(harness or "")
-    if bypass is not None and mode == bypass[1]:
+    if bypass is not None and resolved == bypass[1]:
         return list(bypass[0])
-    return list(PERMISSION_LAUNCH_ARGS.get(harness or "", {}).get(mode, [])) or None
+    return list(PERMISSION_LAUNCH_ARGS.get(harness or "", {}).get(resolved, [])) or None
 
 
 def permission_mode_is_looser(harness: str | None, mode: str | None, default: str | None) -> bool:
     """Whether *mode* ranks looser than *default* for *harness*; unknown modes never do."""
     order = PERMISSION_MODE_STRICTNESS.get(harness or "", ())
-    return mode in order and default in order and order.index(mode) > order.index(default)
+    resolved_mode = _canonical_mode(harness, mode)
+    resolved_default = _canonical_mode(harness, default)
+    return (
+        resolved_mode in order
+        and resolved_default in order
+        and order.index(resolved_mode) > order.index(resolved_default)
+    )
 
 
 def permission_mode_exceeds_default(
@@ -134,9 +148,10 @@ def permission_mode_exceeds_default(
     """Whether *mode* is looser than *default*, or skips approval when no default is declared."""
     if mode is None:
         return False
+    resolved_mode = _canonical_mode(harness, mode)
     if default is None:
-        return mode in APPROVAL_SKIPPING_PERMISSION_MODES
-    return permission_mode_is_looser(harness, mode, default)
+        return resolved_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+    return permission_mode_is_looser(harness, resolved_mode, default)
 
 
 def check_permission_mode_not_looser(harness: str | None, mode: str, default: str | None) -> None:
@@ -153,21 +168,22 @@ def check_permission_mode_not_looser(harness: str | None, mode: str, default: st
     :raises ValueError: *mode* is looser than the default, or not a mode of the harness.
     """
     order = PERMISSION_MODE_STRICTNESS.get(harness or "", ())
-    if mode not in order:
+    resolved_mode = _canonical_mode(harness, mode)
+    if resolved_mode not in order:
         choices = [name for name in order if name not in APPROVAL_SKIPPING_PERMISSION_MODES]
         supported = f"use one of {', '.join(map(repr, choices))}" if choices else "omit it"
         raise ValueError(
             f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; {supported}"
         )
     if default is None:
-        if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        if resolved_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
             raise ValueError(
                 f"permission_mode {mode!r} skips approval, but this agent's definition "
                 "declares no default that skips it; omit permission_mode or choose a mode "
                 "that asks for approval"
             )
         return
-    if permission_mode_is_looser(harness, mode, default):
+    if permission_mode_is_looser(harness, resolved_mode, default):
         raise ValueError(
             f"permission_mode {mode!r} is looser than this agent's default {default!r}; "
             "a request can only tighten the default, so omit it or choose a stricter mode"

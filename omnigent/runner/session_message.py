@@ -16,6 +16,28 @@ from omnigent.tools.builtins.session_message import (
 # A queued message older than this is dropped instead of landing out of context.
 DEFAULT_MESSAGE_TTL_SECONDS = 3600
 MAX_MESSAGE_TTL_SECONDS = 7 * 24 * 3600
+# Definite refusal codes returned as structured errors even on 5xx (e.g. 503 host_offline).
+_STRUCTURED_REFUSAL_CODES = frozenset({"session_archived", "host_offline"})
+
+
+def _extract_structured_error(response: httpx.Response) -> tuple[str | None, str | None]:
+    """Return ``(error_code, message)`` from a server JSON error body when present."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        message = error.get("message")
+        return (
+            code if isinstance(code, str) else None,
+            message if isinstance(message, str) else None,
+        )
+    return None, None
+
 
 # A failed send's ``delivery``: "refused" when nothing was queued, "unconfirmed" when it
 # may have been. Accepted sends return only the server's acknowledgement.
@@ -57,6 +79,9 @@ async def execute_message_tool(
         return _failed_send(
             f"Provide a non-blank message of 1–{SESSION_MESSAGE_MAX_CHARS} characters", "refused"
         )
+    unarchive = args.get("unarchive", False)
+    if not isinstance(unarchive, bool):
+        return json.dumps({"error": "unarchive must be a boolean"})
     if client is None or source_id is None:
         return _failed_send("Session messaging requires an authenticated runner", "refused")
     if not peer_session_messaging_enabled():
@@ -70,18 +95,33 @@ async def execute_message_tool(
             or not 1 <= ttl <= MAX_MESSAGE_TTL_SECONDS
         ):
             ttl = DEFAULT_MESSAGE_TTL_SECONDS
+        data: dict[str, Any] = {"message": message, "expires_at": time.time() + ttl}
+        if unarchive:
+            data["unarchive"] = True
         payload = {
             "type": "session_message",
-            "data": {"message": message, "expires_at": time.time() + ttl},
+            "data": data,
         }
         headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
         response = await client.post(path, headers=headers, json=payload, timeout=60)
+        error_code, error_message = _extract_structured_error(response)
+        if error_code in _STRUCTURED_REFUSAL_CODES:
+            return json.dumps(
+                {
+                    "error": error_message or "Session message refused",
+                    "error_code": error_code,
+                    "detail": response.text[:1000],
+                }
+            )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except (httpx.HTTPError, ValueError):
         return _failed_send(_UNCONFIRMED_ERROR, "unconfirmed")
     if response.is_error:
-        return _failed_send("Session message refused", "refused", detail=response.text[:1000])
+        extra = {"error_code": error_code} if error_code is not None else {}
+        return _failed_send(
+            "Session message refused", "refused", detail=response.text[:1000], **extra
+        )
     try:
         acknowledgement = response.json()
         if not isinstance(acknowledgement, dict) or not isinstance(

@@ -328,6 +328,10 @@ try:
 
             databricks_store = DatabricksConnectionStore(DB_URI, dbx_cipher)
 
+    from omnigent.connections.harness import build_harness_credential_store_from_env
+
+    harness_credential_store = build_harness_credential_store_from_env(DB_URI)
+
     app = create_app(
         host_session_recovery=True,
         agent_store=agent_store,
@@ -349,6 +353,7 @@ try:
         sandbox_config=sandbox_config,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        harness_credential_store=harness_credential_store,
         mcp_registry=build_mcp_registry_from_env(DB_URI),
     )
 

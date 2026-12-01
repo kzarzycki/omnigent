@@ -77,6 +77,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    MidTurnUsageReconciler,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -87,6 +88,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+    UsageDelta,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -644,6 +646,9 @@ class AcpExecutor(Executor):
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
         self._context_window: int | None = None
+        # Tracks mid-turn UsageDelta emissions within the active turn so
+        # terminal result.usage / error.data.usage reconciles without double-counting.
+        self._turn_usage_reconciler = MidTurnUsageReconciler()
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -1588,24 +1593,8 @@ class AcpExecutor(Executor):
         return self._context_window
 
     @staticmethod
-    def _usage_from_result(result: _AcpJsonObject) -> dict[str, Any] | None:
-        """Map an agent's final ``result.usage`` to Omnigent's usage keys.
-
-        ACP does not standardize usage, but agents that report it (Goose, Devin,
-        jcode) use ``{totalTokens, inputTokens, outputTokens}`` plus optional
-        ``cachedReadTokens`` / ``cachedWriteTokens``; Omnigent's ``TurnComplete.usage``
-        uses ``{input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
-        cache_creation_input_tokens}``. Absent → ``None`` (usage simply isn't shown for
-        agents that don't report).
-
-        ``cachedReadTokens`` is kept as its own key rather than folded into
-        ``input_tokens``: cache reads are real consumption but billed at a
-        fraction of the rate, so collapsing them would overstate cost — in one
-        measured turn 10,944 of 15,637 input tokens were cache reads.
-        ``cache_read_input_tokens`` is the key the rest of the stack already
-        speaks, so it renders without any UI change.
-        """
-        usage = result.get("usage")
+    def _usage_from_acp_dict(usage: Any) -> dict[str, Any] | None:
+        """Map an ACP usage dict (from ``result.usage`` or ``usage_update``) to Omnigent keys."""
         if not isinstance(usage, dict):
             return None
         out: dict[str, Any] = {}
@@ -1630,6 +1619,26 @@ class AcpExecutor(Executor):
         if isinstance(model, str) and model:
             out["model"] = model
         return out or None
+
+    @classmethod
+    def _usage_from_result(cls, result: _AcpJsonObject) -> dict[str, Any] | None:
+        """Map an agent's final ``result.usage`` to Omnigent's usage keys.
+
+        ACP does not standardize usage, but agents that report it (Goose, Devin,
+        jcode) use ``{totalTokens, inputTokens, outputTokens}`` plus optional
+        ``cachedReadTokens`` / ``cachedWriteTokens``; Omnigent's ``TurnComplete.usage``
+        uses ``{input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
+        cache_creation_input_tokens}``. Absent → ``None`` (usage simply isn't shown for
+        agents that don't report).
+
+        ``cachedReadTokens`` is kept as its own key rather than folded into
+        ``input_tokens``: cache reads are real consumption but billed at a
+        fraction of the rate, so collapsing them would overstate cost — in one
+        measured turn 10,944 of 15,637 input tokens were cache reads.
+        ``cache_read_input_tokens`` is the key the rest of the stack already
+        speaks, so it renders without any UI change.
+        """
+        return cls._usage_from_acp_dict(result.get("usage"))
 
     def _usage_with_active_model(self, result: _AcpJsonObject) -> dict[str, Any] | None:
         """Usage from the result, tagged with the active model for cost attribution.
@@ -1813,6 +1822,31 @@ class AcpExecutor(Executor):
             size = update.get("size")
             if isinstance(size, int) and size > 0:
                 self._context_window = size
+            # Optional mid-turn token/cost burn fields (direct or nested under ``usage``).
+            # Legacy context-only ``usage_update`` payloads carry none of these and stay a no-op.
+            delta = self._usage_from_acp_dict(update)
+            if delta is None and isinstance(update.get("usage"), dict):
+                delta = self._usage_from_acp_dict(update["usage"])
+            if delta is not None and any(
+                (
+                    (delta.get("input_tokens") or 0) > 0,
+                    (delta.get("output_tokens") or 0) > 0,
+                    (delta.get("total_tokens") or 0) > 0,
+                    (delta.get("cache_read_input_tokens") or 0) > 0,
+                    (delta.get("cache_creation_input_tokens") or 0) > 0,
+                    (delta.get("cost_usd") or 0) > 0,
+                )
+            ):
+                if self._active_model and "model" not in delta:
+                    delta["model"] = self._active_model
+                if "total_tokens" not in delta and (
+                    "input_tokens" in delta or "output_tokens" in delta
+                ):
+                    delta["total_tokens"] = delta.get("input_tokens", 0) + delta.get(
+                        "output_tokens", 0
+                    )
+                self._turn_usage_reconciler.note_reported(delta)
+                events.append(UsageDelta(usage=delta))
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -2213,6 +2247,7 @@ class AcpExecutor(Executor):
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
         self._cancel_grace_deadline = None
+        self._turn_usage_reconciler = MidTurnUsageReconciler()
 
         await self._send(
             {
@@ -2272,14 +2307,20 @@ class AcpExecutor(Executor):
                     # An agent may report what the failed turn spent in ``error.data.usage``.
                     error_data = response["error"].get("data")
                     failed_usage = (
-                        self._usage_with_active_model(error_data)
+                        self._turn_usage_reconciler.reconcile(
+                            self._usage_with_active_model(error_data)
+                        )
                         if isinstance(error_data, dict)
                         else None
                     )
                     yield ExecutorError(message=error_msg, retryable=True, usage=failed_usage)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                usage = (
+                    self._turn_usage_reconciler.reconcile(self._usage_with_active_model(result))
+                    if isinstance(result, dict)
+                    else None
+                )
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 

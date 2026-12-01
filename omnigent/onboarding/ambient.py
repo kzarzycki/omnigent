@@ -500,6 +500,10 @@ def claude_auth_has_credential(creds_path: Path) -> bool:
     refresh_token = oauth.get("refreshToken")
     if isinstance(refresh_token, str) and refresh_token.strip():
         return True
+    # A long-lived `claude setup-token` credential (materialized by enrollment) has neither a
+    # refresh token nor an expiry; the CLI accepts it as-is.
+    if access_token.strip().startswith("sk-ant-oat01-") and oauth.get("expiresAt") is None:
+        return True
     # No refresh token — the access token must still be unexpired to be usable.
     expires_at = oauth.get("expiresAt")  # epoch milliseconds
     if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):

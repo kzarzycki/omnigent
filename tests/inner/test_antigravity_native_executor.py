@@ -649,16 +649,16 @@ def test_init_requires_bridge_dir_env_when_unset(monkeypatch: pytest.MonkeyPatch
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
 def test_run_turn_valid_effort_is_accepted(
     tmp_path: Path, injected: dict[str, object], effort: str
 ) -> None:
     """
-    A valid Antigravity effort level (low/medium/high) does not block delivery.
+    A valid Antigravity effort level (low/medium/high/xhigh/max) does not block delivery.
 
-    agy's Gemini backend supports these three levels. A valid effort in the
-    config must not surface as an error — the executor validates it and proceeds
-    to inject the turn into the TUI.
+    agy encodes effort as a model-variant suffix over the Anthropic/Devin rung
+    set. A valid effort in the config must not surface as an error — the
+    executor validates it and proceeds to inject the turn into the TUI.
 
     :param tmp_path: Bridge directory (injected by pytest).
     :param injected: Stub recording TUI injects.
@@ -685,17 +685,16 @@ def test_run_turn_valid_effort_is_accepted(
     assert isinstance(events[0], TurnComplete)
 
 
-@pytest.mark.parametrize("bad_effort", ["xhigh", "max", "none", "minimal"])
+@pytest.mark.parametrize("bad_effort", ["none", "minimal", "bogus"])
 def test_run_turn_unsupported_effort_surfaces_error(
     tmp_path: Path, injected: dict[str, object], bad_effort: str
 ) -> None:
     """
-    An effort level unsupported by Antigravity/Gemini yields an ExecutorError.
+    An effort level unsupported by Antigravity yields an ExecutorError.
 
-    ``xhigh`` and ``max`` are OpenAI/Anthropic-only; ``none`` and ``minimal``
-    are OpenAI-only. Passing them to an Antigravity turn should surface a
-    clear non-retryable error so the caller does not silently ignore the
-    mismatch.
+    ``none`` and ``minimal`` are OpenAI/Pi-only. Passing an unsupported value
+    to an Antigravity turn should surface a clear non-retryable error so the
+    caller does not silently ignore the mismatch.
 
     :param tmp_path: Bridge directory.
     :param injected: Stub recording TUI injects.
@@ -756,3 +755,81 @@ def test_content_to_text_handles_string_blocks_none_and_other(tmp_path: Path) ->
     assert _content_to_text(None, tmp_path) == ""
     # Defensive fallback for an unexpected shape: encoded, not crashed.
     assert _content_to_text(123, tmp_path) == "123"
+
+
+# ---------------------------------------------------------------------------
+# Fork history preamble replay
+# ---------------------------------------------------------------------------
+
+
+def test_fork_preamble_prepended_once_and_cleared_after_success(
+    tmp_path: Path, injected: dict[str, object]
+) -> None:
+    """First turn delivers wrapped fork preamble and clears it; second turn is plain."""
+    from omnigent.native.fork_preamble import (
+        FORK_HISTORY_CLOSE_TAG,
+        FORK_HISTORY_OPEN_TAG,
+        read_fork_preamble,
+        write_fork_preamble,
+    )
+
+    _seed_state(tmp_path)
+    write_fork_preamble(tmp_path, "You: secret is 42\n\nAssistant: got it")
+    executor = _executor(tmp_path)
+
+    async def _drive(msg: str) -> list[ExecutorEvent]:
+        return [
+            event
+            async for event in executor.run_turn(
+                messages=[{"role": "user", "content": msg}],
+                tools=[],
+                system_prompt="",
+            )
+        ]
+
+    first_events = asyncio.run(_drive("What was the secret?"))
+    assert [type(e) for e in first_events] == [TurnComplete]
+    assert read_fork_preamble(tmp_path) is None
+
+    second_events = asyncio.run(_drive("Thanks"))
+    assert [type(e) for e in second_events] == [TurnComplete]
+
+    calls = _injected(injected)
+    assert len(calls) == 2
+    first_content = str(calls[0]["content"])
+    assert first_content.startswith(FORK_HISTORY_OPEN_TAG)
+    assert "You: secret is 42" in first_content
+    assert first_content.endswith(f"{FORK_HISTORY_CLOSE_TAG}\n\nWhat was the secret?")
+    assert calls[1]["content"] == "Thanks"
+
+
+def test_fork_preamble_preserved_on_failed_injection_for_retry(
+    tmp_path: Path, injected: dict[str, object]
+) -> None:
+    """A failed first injection leaves the preamble intact so the retry carries history."""
+    from omnigent.native.fork_preamble import read_fork_preamble, write_fork_preamble
+
+    _seed_state(tmp_path)
+    write_fork_preamble(tmp_path, "You: earlier turn\n\nAssistant: earlier reply")
+    executor = _executor(tmp_path)
+
+    async def _drive(msg: str) -> list[ExecutorEvent]:
+        return [
+            event
+            async for event in executor.run_turn(
+                messages=[{"role": "user", "content": msg}],
+                tools=[],
+                system_prompt="",
+            )
+        ]
+
+    injected["raise"] = RuntimeError("pane not ready")
+    failed = asyncio.run(_drive("continue"))
+    assert [type(e) for e in failed] == [ExecutorError]
+    assert read_fork_preamble(tmp_path) is not None
+
+    injected["raise"] = None
+    retried = asyncio.run(_drive("continue"))
+    assert [type(e) for e in retried] == [TurnComplete]
+    assert read_fork_preamble(tmp_path) is None
+    assert "You: earlier turn" in str(_injected(injected)[-1]["content"])

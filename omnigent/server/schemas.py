@@ -4130,6 +4130,9 @@ class SessionMessageItem(_SessionItemCommon):
         preserved user input; omitted when ``False``.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
+    :param sender_session_id: Verified source session ID populated
+        server-side on ``session_message`` orchestration events; omitted
+        when unset.
     :param interrupted: ``True`` for a partial assistant response from an
         interrupted turn; omitted when ``False``.
     :param stream_message_id: Native live-preview stream finalized by this
@@ -4147,6 +4150,7 @@ class SessionMessageItem(_SessionItemCommon):
     is_meta: bool = False
     user_authored: bool = False
     subagent_return_id: str | None = None
+    sender_session_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
     phase: str | None = None
@@ -4851,6 +4855,48 @@ class SessionUsageEvent(_SSEEventBase):
     total_cost_usd: float | None = None
     cost_hidden: bool | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
+
+
+class SessionCircuitBreakerEvent(_SSEEventBase):
+    """
+    A burn-rate circuit-breaker action on a root session's spawn tree.
+
+    Emitted on the root session when the breaker warns, interrupts, escalates to a
+    hard stop, or is resumed, so the Inbox card and UI banner subscribe here instead
+    of re-implementing the breaker.
+
+    :param type: Always ``"session.circuit_breaker"``.
+    :param conversation_id: The root session the action applies to.
+    :param action: ``"warn"``, ``"interrupt"``, ``"escalate_stop"`` or ``"resume"``.
+    :param scope: ``"session"`` (the spawn tree) or ``"user"`` (the owner's fleet).
+    :param signal: The signal that tripped, e.g. ``"usd"``, ``"weighted_tokens"``,
+        ``"raw_tokens"``, ``"quota_velocity"`` or ``"retry_loop"``; empty on a resume.
+    :param mode: ``"audit"`` or ``"enforce"``.
+    :param reason: Human-readable reason shown to the user.
+    :param value: The measured level of the signal, e.g. ``6.4`` (USD).
+    :param threshold: The level it was compared with, e.g. ``5.0``.
+    :param window_seconds: The sliding window the value covers, e.g. ``600``.
+    :param target_session_ids: Sessions interrupted or stopped by the action.
+    :param recent_tool_calls: Up to five latest tool calls, newest last, each
+        ``{"tool": "bash", "is_error": false, "args": "command=ls"}`` (``args`` is a short
+        summary of the arguments, absent when there are none).
+
+    Category: **transient** (SSE-only). The persisted fence is a server-internal label
+    on the root session.
+    """
+
+    type: Literal["session.circuit_breaker"]
+    conversation_id: str
+    action: Literal["warn", "interrupt", "escalate_stop", "resume"]
+    scope: Literal["session", "user"]
+    signal: str = ""
+    mode: Literal["audit", "enforce"] = "enforce"
+    reason: str = ""
+    value: float | None = None
+    threshold: float | None = None
+    window_seconds: float | None = None
+    target_session_ids: list[str] | None = None
+    recent_tool_calls: list[dict[str, Any]] | None = None
 
 
 class SessionModelEvent(_SSEEventBase):
@@ -6467,6 +6513,7 @@ ServerStreamEvent = Annotated[
     SessionStatusEvent
     | SessionUsageEvent
     | SessionModelEvent
+    | SessionCircuitBreakerEvent
     | SessionTitleEvent
     | SessionReasoningEffortEvent
     | SessionCollaborationModeEvent
@@ -6683,6 +6730,19 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class UsageDeltaEvent(_SSEEventBase):
+    """Harness-internal mid-turn incremental usage delta.
+
+    Emitted by multi-call executors (``claude-sdk``, ACP bridges) during a
+    running turn so the server's relay loop feeds the burn-rate circuit breaker
+    and live ``session.usage`` badge before turn completion. Consumed
+    internally by the server relay loop and never forwarded raw to clients.
+    """
+
+    type: Literal["response.usage.delta"]
+    usage: dict[str, Any]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
@@ -6690,6 +6750,7 @@ HarnessStreamEvent = (
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
+    | UsageDeltaEvent
 )
 
 

@@ -215,7 +215,7 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
     assert seen["sessions"][0]["visibility"] == "mine" and seen["sessions"][0]["kind"] == "default"
     assert seen["sessions"][0]["sort_by"] == "updated_at"
     assert seen["projects"][0]["limit"] == "200" and "after" not in seen["projects"][0]
-    assert first["projects"] == [{"name": "First", "id": "1" * 32}]
+    assert first["projects"] == [{"name": "First", "id": "1" * 32, "config": {}}]
     assert first["sessions"][0] == {
         "session_id": SOURCE,
         "title": "Me",
@@ -228,7 +228,7 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
     assert first["next_cursor"] == FAMILY_MEMBER and first["projects_next_cursor"] == "1" * 32
     assert seen["sessions"][1]["after"] == FAMILY_MEMBER
     assert seen["projects"][1]["after"] == "1" * 32
-    assert last["projects"] == [page_two] and last["sessions"] == []
+    assert last["projects"] == [{**page_two, "config": {}}] and last["sessions"] == []
     assert last["next_cursor"] is None and last["projects_next_cursor"] is None
 
 
@@ -916,6 +916,89 @@ async def test_update_archives_and_closes_a_sub_agent_on_the_callers_runner(titl
         assert len(stored_title) <= 200
     assert json.loads(patch.content) == expected
     assert not [r for r in requests if "include_live_status" in r.url.params]
+
+
+async def test_project_list_includes_project_config_and_defaults_to_empty_dict():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/projects":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": PROJECT_ID,
+                            "name": "Alpha",
+                            "config": {"icon": "🚀", "default_agent": "claude"},
+                        },
+                        {"id": "1" * 32, "name": "Bare"},
+                    ],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(200, json={"data": [], "has_more": False})
+
+    async with _client(handler) as client:
+        result = json.loads(await execute_project_list({}, client, SOURCE))
+    assert result["projects"] == [
+        {"name": "Alpha", "id": PROJECT_ID, "config": {"icon": "🚀", "default_agent": "claude"}},
+        {"name": "Bare", "id": "1" * 32, "config": {}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("labels", "message"),
+    [
+        ({}, "labels must be a non-empty object"),
+        ("env=prod", "labels must be a non-empty object"),
+        ({"": "v"}, "non-empty string keys"),
+        ({"  ": "v"}, "non-empty string keys"),
+        ({"env": 123}, "non-empty string keys"),
+        ({"omnigent.pinned": "1"}, "use the 'pinned' parameter"),
+        ({"omnigent.project": "Q3"}, "use the 'project' parameter"),
+        ({"omni_project": "Q3"}, "use the 'project' parameter"),
+        ({"cost_control.mode": "off"}, "policy-owned"),
+        ({"omnigent.codex_native.bypass_sandbox": "1"}, "cannot be modified"),
+    ],
+)
+async def test_update_rejects_invalid_or_managed_labels_before_any_request(labels, message):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    async with _client(handler) as client:
+        result = json.loads(
+            await execute_session_update({"session_id": PARENT, "labels": labels}, client, SOURCE)
+        )
+    assert message in result["error"]
+    assert requests == []
+
+
+async def test_update_sets_and_deletes_user_labels_and_skips_unchanged():
+    requests: list[httpx.Request] = []
+    snapshot = {"id": PARENT, "labels": {"env": "prod", "temp": "1"}}
+    async with _client(_organize_server(requests, snapshot)) as client:
+        unchanged = json.loads(
+            await execute_session_update(
+                {"session_id": PARENT, "labels": {"env": "prod"}}, client, SOURCE
+            )
+        )
+        updated = json.loads(
+            await execute_session_update(
+                {"session_id": PARENT, "labels": {"env": "staging", "temp": ""}},
+                client,
+                SOURCE,
+            )
+        )
+    assert unchanged == {"session_id": PARENT, "status": "unchanged", "labels": {"env": "prod"}}
+    assert updated == {
+        "session_id": PARENT,
+        "status": "updated",
+        "labels": {"env": "staging", "temp": ""},
+    }
+    (patched,) = [r for r in requests if r.method == "PATCH"]
+    assert json.loads(patched.content) == {"labels": {"env": "staging", "temp": ""}}
 
 
 @pytest.mark.parametrize(

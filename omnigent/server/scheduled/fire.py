@@ -96,6 +96,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.bundles import agent_for_user
+from omnigent.server.circuit_breaker import get_circuit_breaker
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
@@ -2793,6 +2794,11 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
         if task.kind == "timer":
             # Before any runner is woken, as for a message to the session.
             await _check_timer_wake(deps, task, conv)
+        breaker = get_circuit_breaker()
+        fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
+        if breaker is not None and fence is not None:
+            # A tripped burn-rate circuit breaker holds scheduled prompts on its tree.
+            raise RuntimeError(breaker.deny_reason(fence))
         with fire_stage("runner_start", session_id=conv.id):
             launch = None
             if conv.host_id is None and task.execution_target == "managed_sandbox":

@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, tuple_, update
+from sqlalchemy import Engine, and_, case, or_, select, true, tuple_, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -27,12 +27,15 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
+    InvalidUuidError,
     SqlConversationMetadata,
     SqlHost,
     SqlPreference,
     SqlScheduledTask,
     SqlSessionPermission,
+    SqlUser,
     current_workspace_id,
+    uuid_to_bytes,
 )
 from omnigent.db.enum_codecs import decode_host_status, encode_host_status
 from omnigent.db.utils import (
@@ -236,6 +239,7 @@ def delete_host_in_session(session: Session, row: SqlHost) -> Host:
         return deleted
     row.token_hash = None
     row.token_expires_at = None
+    row.osudo_token_hash = None
     row.status = encode_host_status("offline")
     row.deleted_at = row.deleted_at or now_epoch()
     return _row_to_host(row)
@@ -385,6 +389,24 @@ class HostStore:
         def write(session: Session) -> Host:
             generation = require_active_account(session, user_id)
             if managed_token is not None:
+                # Revalidate either a managed-sandbox launch token (requires
+                # sandbox_id + unexpired expiry) or a persistent external host
+                # token (sandbox_id/provider NULL, non-expiring or unexpired).
+                token_valid = or_(
+                    and_(
+                        SqlHost.sandbox_id.is_not(None),
+                        SqlHost.token_expires_at.is_not(None),
+                        SqlHost.token_expires_at >= now,
+                    ),
+                    and_(
+                        SqlHost.sandbox_id.is_(None),
+                        SqlHost.sandbox_provider.is_(None),
+                        or_(
+                            SqlHost.token_expires_at.is_(None),
+                            SqlHost.token_expires_at >= now,
+                        ),
+                    ),
+                )
                 result = cast(
                     CursorResult[tuple[object]],
                     session.execute(
@@ -394,9 +416,7 @@ class HostStore:
                             SqlHost.host_id == host_id,
                             SqlHost.user_id == user_id,
                             SqlHost.token_hash == hash_host_launch_token(managed_token),
-                            SqlHost.token_expires_at.is_not(None),
-                            SqlHost.token_expires_at >= now,
-                            SqlHost.sandbox_id.is_not(None),
+                            token_valid,
                             SqlHost.deleted_at.is_(None),
                         )
                         .values(
@@ -404,14 +424,18 @@ class HostStore:
                             status=encode_host_status("online"),
                             updated_at=now,
                             configured_harnesses=harnesses_json,
+                            account_generation=case(
+                                (SqlHost.sandbox_id.is_(None), generation),
+                                else_=SqlHost.account_generation,
+                            ),
                         )
                     ),
                 )
                 if result.rowcount != 1:
-                    raise ValueError("managed host launch token is no longer valid")
+                    raise ValueError("host token is no longer valid")
                 managed_row = session.get(SqlHost, (current_workspace_id(), host_id))
                 if managed_row is None:
-                    raise ValueError("managed host registration disappeared")
+                    raise ValueError("host registration disappeared")
                 return _row_to_host(managed_row)
 
             # Read after any pending disconnect so the ORM restores online status.
@@ -786,16 +810,31 @@ class HostStore:
                 .values(updated_at=updated_at)
             )
             if managed_token is not None:
-                statement = statement.where(
-                    SqlHost.token_hash == hash_host_launch_token(managed_token),
+                managed_valid = and_(
                     SqlHost.token_expires_at.is_not(None),
-                    SqlHost.status == encode_host_status("online"),
                     SqlHost.sandbox_provider.is_not(None),
                     SqlHost.sandbox_id.is_not(None),
                     or_(
                         SqlHost.terminating_sandbox_id.is_(None),
                         SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,
                     ),
+                )
+                if token_ttl_s is not None:
+                    host_kind_clause = managed_valid
+                else:
+                    external_valid = and_(
+                        SqlHost.sandbox_provider.is_(None),
+                        SqlHost.sandbox_id.is_(None),
+                        or_(
+                            SqlHost.token_expires_at.is_(None),
+                            SqlHost.token_expires_at >= updated_at,
+                        ),
+                    )
+                    host_kind_clause = or_(managed_valid, external_valid)
+                statement = statement.where(
+                    SqlHost.token_hash == hash_host_launch_token(managed_token),
+                    SqlHost.status == encode_host_status("online"),
+                    host_kind_clause,
                 )
                 if token_ttl_s is not None:
                     row = session.get(SqlHost, (current_workspace_id(), host_id))
@@ -1528,13 +1567,247 @@ class HostStore:
             # credentialled row always carries both; a row with either
             # cleared (external host, or a revoked credential) never
             # authenticates.
-            if row is None or row.token_hash is None or row.token_expires_at is None:
+            if (
+                row is None
+                or row.token_hash is None
+                or row.token_expires_at is None
+                or row.sandbox_id is None
+            ):
                 return None
             if not hmac.compare_digest(row.token_hash, hash_host_launch_token(token)):
                 return None
             if row.token_expires_at < now_epoch():
                 return None
             return _row_to_host(row)
+
+    def resolve_tunnel_token(self, host_id: str, token: str) -> Host | None:
+        """Resolve a per-host token for tunnel or bound-session bundle auth.
+
+        Accepts both expiring managed-sandbox launch tokens (``sandbox_id``
+        set) and non-expiring external host tokens (``sandbox_id`` and
+        ``sandbox_provider`` NULL, ``token_expires_at`` NULL or unexpired).
+        Fails closed if the owning account has been deleted.
+        """
+        with self._session("resolve_tunnel_token") as session:
+            row = session.execute(
+                select(SqlHost).where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+            ).scalar_one_or_none()
+            if row is None or row.token_hash is None:
+                return None
+            if not hmac.compare_digest(row.token_hash, hash_host_launch_token(token)):
+                return None
+            if row.sandbox_id is not None or row.sandbox_provider is not None:
+                if (
+                    row.sandbox_id is None
+                    or row.token_expires_at is None
+                    or row.token_expires_at < now_epoch()
+                ):
+                    return None
+                return _row_to_host(row)
+            if row.token_expires_at is not None and row.token_expires_at < now_epoch():
+                return None
+            user_row = session.get(SqlUser, (current_workspace_id(), row.user_id))
+            if user_row is not None and user_row.deleted_at is not None:
+                return None
+            return _row_to_host(row)
+
+    def set_host_token(
+        self,
+        host_id: str,
+        user_id: str,
+        token: str,
+        *,
+        name: str | None = None,
+    ) -> Host:
+        """Mint or rotate a non-expiring per-host token for an external host.
+
+        Overwrites any prior token digest atomically. If the host row does
+        not yet exist, pre-registers an offline external host owned by
+        *user_id* so a headless host can connect on its first boot.
+        Refuses managed sandboxes and hosts owned by another user.
+        """
+        canonical_id = uuid_to_bytes(host_id).hex()
+        now = now_epoch()
+        token_hash = hash_host_launch_token(token)
+
+        def write(session: Session) -> Host:
+            generation = require_active_account(session, user_id)
+            row = session.get(
+                SqlHost, (current_workspace_id(), canonical_id), with_for_update=True
+            )
+            if row is not None:
+                if row.deleted_at is not None:
+                    raise OmnigentError("host has been deleted", code=ErrorCode.CONFLICT)
+                if row.user_id != user_id:
+                    raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+                if row.sandbox_id is not None or row.sandbox_provider is not None:
+                    raise OmnigentError(
+                        "managed sandbox hosts use server-issued launch tokens",
+                        code=ErrorCode.CONFLICT,
+                    )
+                row.token_hash = token_hash
+                row.token_expires_at = None
+                row.account_generation = generation
+                row.updated_at = now
+                if name:
+                    row.name = name
+                session.flush()
+                return _row_to_host(row)
+
+            row = SqlHost(
+                account_generation=generation,
+                host_id=canonical_id,
+                name=(name or canonical_id)[:64],
+                user_id=user_id,
+                status=encode_host_status("offline"),
+                created_at=now,
+                updated_at=now,
+                token_hash=token_hash,
+                token_expires_at=None,
+                sandbox_provider=None,
+                sandbox_id=None,
+                terminating_sandbox_id=None,
+            )
+            session.add(row)
+            session.flush()
+            return _row_to_host(row)
+
+        return run_write_transaction(self._session_immediate, "set_external_host_token", write)
+
+    def revoke_host_token(self, host_id: str, user_id: str) -> bool:
+        """Revoke an external host's per-host token.
+
+        Returns True when a token was cleared and False when none was set.
+        Refuses managed sandboxes, missing hosts, and hosts owned by another user.
+        """
+        canonical_id = uuid_to_bytes(host_id).hex()
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            row = session.get(
+                SqlHost, (current_workspace_id(), canonical_id), with_for_update=True
+            )
+            if row is None or row.deleted_at is not None:
+                raise OmnigentError("host not found", code=ErrorCode.NOT_FOUND)
+            if row.user_id != user_id:
+                raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+            if row.sandbox_id is not None or row.sandbox_provider is not None:
+                raise OmnigentError(
+                    "managed sandbox hosts use server-issued launch tokens",
+                    code=ErrorCode.CONFLICT,
+                )
+            had_token = row.token_hash is not None
+            row.token_hash = None
+            row.token_expires_at = None
+            session.flush()
+            return had_token
+
+        return run_write_transaction(self._session_immediate, "revoke_external_host_token", write)
+
+    def resolve_osudo_token(self, host_id: str, token: str) -> Host | None:
+        """Resolve a dedicated per-host ``osudo`` token for ``omnigent-sudo-gate``.
+
+        Fails closed if the host is deleted, has no ``osudo`` token, the digest
+        does not match, or the owning account has been deleted.
+        """
+        if not host_id or not token:
+            return None
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError:
+            return None
+        with self._session("resolve_osudo_token") as session:
+            row = session.execute(
+                select(SqlHost).where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == canonical_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+            ).scalar_one_or_none()
+            if row is None or row.osudo_token_hash is None:
+                return None
+            if not hmac.compare_digest(row.osudo_token_hash, hash_host_launch_token(token)):
+                return None
+            user_row = session.get(SqlUser, (current_workspace_id(), row.user_id))
+            if user_row is not None and user_row.deleted_at is not None:
+                return None
+            return _row_to_host(row)
+
+    def set_osudo_token(
+        self,
+        host_id: str,
+        user_id: str,
+        token: str,
+        *,
+        name: str | None = None,
+    ) -> Host:
+        """Mint or rotate a dedicated per-host ``osudo`` token without touching ``token_hash``."""
+        canonical_id = uuid_to_bytes(host_id).hex()
+        now = now_epoch()
+        token_hash = hash_host_launch_token(token)
+
+        def write(session: Session) -> Host:
+            generation = require_active_account(session, user_id)
+            row = session.get(
+                SqlHost, (current_workspace_id(), canonical_id), with_for_update=True
+            )
+            if row is not None:
+                if row.deleted_at is not None:
+                    raise OmnigentError("host has been deleted", code=ErrorCode.CONFLICT)
+                if row.user_id != user_id:
+                    raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+                row.osudo_token_hash = token_hash
+                row.account_generation = generation
+                row.updated_at = now
+                if name:
+                    row.name = name
+                session.flush()
+                return _row_to_host(row)
+
+            row = SqlHost(
+                account_generation=generation,
+                host_id=canonical_id,
+                name=(name or canonical_id)[:64],
+                user_id=user_id,
+                status=encode_host_status("offline"),
+                created_at=now,
+                updated_at=now,
+                token_hash=None,
+                token_expires_at=None,
+                osudo_token_hash=token_hash,
+                sandbox_provider=None,
+                sandbox_id=None,
+                terminating_sandbox_id=None,
+            )
+            session.add(row)
+            session.flush()
+            return _row_to_host(row)
+
+        return run_write_transaction(self._session_immediate, "set_host_osudo_token", write)
+
+    def revoke_osudo_token(self, host_id: str, user_id: str) -> bool:
+        """Revoke a host's dedicated ``osudo`` token without disturbing its tunnel token."""
+        canonical_id = uuid_to_bytes(host_id).hex()
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            row = session.get(
+                SqlHost, (current_workspace_id(), canonical_id), with_for_update=True
+            )
+            if row is None or row.deleted_at is not None:
+                raise OmnigentError("host not found", code=ErrorCode.NOT_FOUND)
+            if row.user_id != user_id:
+                raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+            had_token = row.osudo_token_hash is not None
+            row.osudo_token_hash = None
+            session.flush()
+            return had_token
+
+        return run_write_transaction(self._session_immediate, "revoke_host_osudo_token", write)
 
     def admit_launch(
         self,

@@ -39,6 +39,8 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Recorded cost of this session alone, excluding sessions it spawned; a
     # native harness resumes its running cost total from it.
     own_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # Central auto-compaction token cap from server config / env; None = harness default.
+    autocompact_tokens: int | None = None
 
 
 def _own_cost_usd(conversation: Conversation) -> float | None:
@@ -104,6 +106,7 @@ def build_runner_session_init_payload(
     recovery_prompt: str | None = None,
     require_recovery_admission: bool = False,
     smart_routing_available: bool | None = None,
+    autocompact_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -149,6 +152,7 @@ def build_runner_session_init_payload(
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
             harness_telemetry=harness_telemetry,
             own_cost_usd=_own_cost_usd(conversation),
+            autocompact_tokens=autocompact_tokens,
         ),
     )
     return {

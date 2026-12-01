@@ -44,6 +44,9 @@ def runner_inference_verified(conversation: Conversation, response: httpx.Respon
     return isinstance(payload, dict) and payload.get("inference_config_verified") is True
 
 
+_UNSET = object()
+
+
 async def post_runner_session_init(
     conversation: Conversation,
     conversation_store: ConversationStore | None,
@@ -54,6 +57,7 @@ async def post_runner_session_init(
     ids_only_without_decision: bool = False,
     ids_only_on_build_error: bool = False,
     store_slot: AbstractAsyncContextManager[object] | None = None,
+    autocompact_tokens: int | object | None = _UNSET,
 ) -> httpx.Response:
     """
     POST one session-init to a runner with the session's harness telemetry decision.
@@ -73,6 +77,10 @@ async def post_runner_session_init(
     :param ids_only_on_build_error: Send the id-only body, without a decision,
         when the envelope cannot be built, for callers that must not fail.
     :param store_slot: Bounds the store read, e.g. a reconnect-storm semaphore.
+    :param autocompact_tokens: Optional central auto-compaction token cap. When
+        omitted, resolves from server env/config via :func:`load_autocompact_tokens`.
+        The session's ``omni.role`` label value (``roles.<role>.autocompact_tokens``)
+        overrides either.
     :returns: The runner's response.
     """
     decision = None
@@ -81,13 +89,30 @@ async def post_runner_session_init(
             decision = await asyncio.to_thread(
                 harness_telemetry_decision, conversation, conversation_store
             )
+    from omnigent.server.server_config import load_autocompact_tokens, load_role_autocompact_tokens
+
+    if autocompact_tokens is _UNSET:
+        resolved_autocompact: int | None = await asyncio.to_thread(load_autocompact_tokens)
+    else:
+        resolved_autocompact = (
+            autocompact_tokens
+            if isinstance(autocompact_tokens, int) and not isinstance(autocompact_tokens, bool)
+            else None
+        )
+    role = (conversation.labels or {}).get("omni.role")
+    if role:
+        role_tokens = await asyncio.to_thread(load_role_autocompact_tokens, role)
+        if role_tokens is not None:
+            resolved_autocompact = role_tokens
     ids_only: dict[str, object] = {
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
         "sub_agent_name": conversation.sub_agent_name,
     }
     payload = ids_only
-    if conversation.agent_id is not None and not (decision is None and ids_only_without_decision):
+    if conversation.agent_id is not None and not (
+        decision is None and resolved_autocompact is None and ids_only_without_decision
+    ):
         if server_version is None:
             from omnigent.version import VERSION
 
@@ -97,6 +122,7 @@ async def post_runner_session_init(
                 conversation,
                 server_version=server_version,
                 harness_telemetry=decision,
+                autocompact_tokens=resolved_autocompact,
                 **payload_options(),
             )
         except Exception:
@@ -177,6 +203,7 @@ class RunnerSessionInitializer:
         file_store: FileStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        autocompact_tokens: int | object | None = _UNSET,
     ) -> None:
         self._registry = registry
         self._server_version = server_version
@@ -189,6 +216,7 @@ class RunnerSessionInitializer:
         self._file_store = file_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
+        self._autocompact_tokens = autocompact_tokens
         self._tasks: dict[
             tuple[str, int, str, str, str | None, bool],
             asyncio.Task[httpx.Response],
@@ -418,6 +446,7 @@ class RunnerSessionInitializer:
                     server_version=self._server_version,
                     payload_options=envelope_options,
                     store_slot=store_slots,
+                    autocompact_tokens=self._autocompact_tokens,
                 )
 
             task = asyncio.create_task(

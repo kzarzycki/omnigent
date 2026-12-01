@@ -30,6 +30,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
+import { resumeTrip, stopTrip, type CircuitBreakerCardData } from "@/lib/circuitBreakerApi";
 import type { Suggestion } from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
@@ -92,6 +93,7 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
 }));
 vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
 vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
+vi.mock("@/lib/circuitBreakerApi", () => ({ resumeTrip: vi.fn(), stopTrip: vi.fn() }));
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
 const advisor = vi.hoisted(() => ({
@@ -2103,6 +2105,7 @@ describe("agent suggestions", () => {
         { label: "Check metrics", prompt: "Check the flag's metrics" },
       ],
       media: [],
+      topic: "rampup-flag",
       sourceSessionId: "sess_src",
       agentId: "agent_advisor",
       status: "unread",
@@ -2439,5 +2442,135 @@ describe("agent suggestions", () => {
 
     selectTab("Awaiting response");
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+});
+
+describe("circuit breaker alerts", () => {
+  const breakerCard: CircuitBreakerCardData = {
+    trip_id: "sess_root",
+    stage: "interrupted",
+    scope: "session",
+    signal: "usd",
+    mode: "enforce",
+    summary: "$6.20 in 10m > $5.00",
+    value: 6.2,
+    threshold: 5,
+    window_seconds: 600,
+    session_title: "Refactor billing",
+    harness: "claude-code",
+    model: null,
+    host: null,
+    contributors: [],
+    tool_calls: [{ tool: "Bash", args: "pytest -x", status: "error" }],
+  };
+
+  function breakerItem(overrides: Partial<Suggestion> = {}): Suggestion {
+    return {
+      id: "sug_breaker",
+      kind: "info",
+      title: "Burn-rate breaker fenced Refactor billing",
+      bodyMd: "$6.20 in 10m > $5.00",
+      links: [],
+      actions: [],
+      media: [{ type: "circuit_breaker", circuit_breaker: breakerCard }],
+      topic: "circuit-breaker",
+      sourceSessionId: "sess_root",
+      agentId: "",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+      ...overrides,
+    };
+  }
+
+  function showBreaker(update = vi.fn().mockResolvedValue(true), item = breakerItem()) {
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [item], unreadCount: 1, update }),
+    );
+    renderPage();
+    return update;
+  }
+
+  it("labels the item Circuit breaker, not a suggestion, and expands to the card", () => {
+    const update = showBreaker();
+
+    const row = screen.getByRole("button", {
+      name: "Circuit breaker: Burn-rate breaker fenced Refactor billing",
+    });
+    expect(screen.getByTestId("inbox-suggestion")).toHaveAttribute("data-kind", "circuit-breaker");
+    expect(screen.queryByText("For your information")).toBeNull();
+    expect(screen.queryByTestId("circuit-breaker-card")).toBeNull();
+
+    fireEvent.click(row);
+
+    // Unread, expand and the card all still work.
+    expect(update).toHaveBeenCalledWith("sug_breaker", { status: "read" });
+    expect(screen.getByTestId("circuit-breaker-stage")).toHaveTextContent("Interrupted & fenced");
+    expect(screen.getByRole("button", { name: "Hard Stop Now" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Refactor billing" })).toHaveAttribute(
+      "href",
+      "/c/sess_root",
+    );
+    expect(screen.queryByTestId("inbox-suggestion-origin")).toBeNull();
+    expect(screen.getByRole("button", { name: /Dismiss/ })).toBeInTheDocument();
+  });
+
+  it("recognizes the alert by its topic when the block cannot be drawn", () => {
+    showBreaker(
+      undefined,
+      breakerItem({ media: [{ type: "circuit_breaker", circuit_breaker: 7 }] }),
+    );
+
+    expect(
+      screen.getByRole("button", { name: /^Circuit breaker: Burn-rate breaker fenced/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+    expect(screen.queryByTestId("circuit-breaker-card")).toBeNull();
+  });
+
+  it("resolves the item as already done after a resume", async () => {
+    vi.mocked(resumeTrip).mockResolvedValue({
+      trip_id: "sess_root",
+      lifted: true,
+      snoozed_until: 1_700_001_800,
+    });
+    const update = showBreaker();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+
+    fireEvent.click(screen.getByRole("button", { name: "30m" }));
+
+    await waitFor(() => expect(resumeTrip).toHaveBeenCalledWith("sess_root", "30m"));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("sug_breaker", { resolution: "already_done" }),
+    );
+  });
+
+  it("resolves the item as already done after a hard stop", async () => {
+    vi.mocked(stopTrip).mockResolvedValue({
+      trip_id: "sess_root",
+      lifted: false,
+      snoozed_until: null,
+    });
+    const update = showBreaker();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Hard Stop Now" }));
+
+    await waitFor(() => expect(stopTrip).toHaveBeenCalledWith("sess_root"));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("sug_breaker", { resolution: "already_done" }),
+    );
+  });
+
+  it("leaves the item open when the resume fails", async () => {
+    vi.mocked(resumeTrip).mockRejectedValue(new Error("Only the owner can resume"));
+    const update = showBreaker();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+    update.mockClear();
+
+    fireEvent.click(screen.getByRole("button", { name: "2h" }));
+
+    expect(await screen.findByText("Only the owner can resume")).toBeInTheDocument();
+    expect(update).not.toHaveBeenCalledWith("sug_breaker", { resolution: "already_done" });
   });
 });

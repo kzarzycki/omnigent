@@ -741,6 +741,9 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
         "status": "idle",
         "runner_id": None,
         "runner_online": None,
+        "host_id": None,
+        "created_at": None,
+        "updated_at": None,
         "parent_session_id": None,
         "created_by_session_id": "conv_caller",
         "archived": True,
@@ -1399,3 +1402,82 @@ async def test_session_project_filter_is_forwarded_and_bound_to_cursor(project):
     assert first["sessions"][0] != second["sessions"][0]
     assert all(query["project"] == project for query in queries)
     assert mismatch == {"error": "sys_session_list: cursor uses different filter arguments"}
+
+
+@pytest.mark.asyncio
+async def test_session_host_id_and_updated_after_filters_bind_cursor_and_project_rows() -> None:
+    queries: list[dict[str, str]] = []
+    rows: list[dict[str, object]] = [
+        {
+            "id": "conv_01",
+            "agent_id": "ag_1",
+            "agent_name": "researcher",
+            "title": "Newer on host A",
+            "status": "idle",
+            "runner_id": None,
+            "host_id": "11111111111111111111111111111111",
+            "created_at": 1700000100,
+            "updated_at": 1700000500,
+            "parent_session_id": None,
+        },
+        {
+            "id": "conv_02",
+            "agent_id": "ag_1",
+            "agent_name": "researcher",
+            "title": "Second on host A",
+            "status": "idle",
+            "runner_id": None,
+            "host_id": "11111111111111111111111111111111",
+            "created_at": 1700000050,
+            "updated_at": 1700000400,
+            "parent_session_id": None,
+        },
+    ]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions":
+            queries.append(dict(request.url.params))
+            return _server_page(request, rows)
+        return httpx.Response(200, json={"data": []})
+
+    host_id = "11111111111111111111111111111111"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        first = await _call_session(
+            client, {"host_id": host_id, "updated_after": 1700000300, "limit": 1}
+        )
+        cursor = first["page"]["next_cursor"]
+        second = await _call_session(
+            client,
+            {
+                "host_id": host_id,
+                "updated_after": 1700000300,
+                "limit": 1,
+                "cursor": cursor,
+            },
+        )
+        mismatch_host = await _call_session(
+            client, {"updated_after": 1700000300, "limit": 1, "cursor": cursor}
+        )
+        mismatch_updated = await _call_session(
+            client,
+            {"host_id": host_id, "updated_after": 1700000301, "limit": 1, "cursor": cursor},
+        )
+        bad_host = await _call_session(client, {"host_id": 42})
+        bad_updated_bool = await _call_session(client, {"updated_after": True})
+        bad_updated_neg = await _call_session(client, {"updated_after": -1})
+
+    assert first["sessions"][0]["host_id"] == host_id
+    assert first["sessions"][0]["created_at"] == 1700000100
+    assert first["sessions"][0]["updated_at"] == 1700000500
+    assert second["sessions"][0]["session_id"] == "conv_02"
+    assert second["sessions"][0]["updated_at"] == 1700000400
+    assert all(q["host_id"] == host_id and q["updated_after"] == "1700000300" for q in queries)
+    assert mismatch_host == {"error": "sys_session_list: cursor uses different filter arguments"}
+    assert mismatch_updated == {
+        "error": "sys_session_list: cursor uses different filter arguments"
+    }
+    assert "host_id must be a string" in bad_host["error"]
+    assert "updated_after must be a non-negative integer" in bad_updated_bool["error"]
+    assert "updated_after must be a non-negative integer" in bad_updated_neg["error"]

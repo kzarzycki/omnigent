@@ -271,7 +271,6 @@ class TestBridge:
             str(tmp_path),
         ]
         assert "sys_session_send" in server["autoApprove"]
-        assert "sys_os_shell" in server["autoApprove"]
         assert "sys_project_list" in server["autoApprove"]
         assert "sys_session_update" in server["autoApprove"]
         assert "sys_project_update" in server["autoApprove"]

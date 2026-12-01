@@ -1184,6 +1184,7 @@ def agent_def_to_agent_spec(
         # ("none"/"non-public"/"public"); map it to the SharePolicy enum
         # AgentSpec expects.
         agent_session_sharing=SharePolicy(agent_def.agent_session_sharing),
+        agent_elicitation_resolution=agent_def.agent_elicitation_resolution,
         skills_filter=skills_filter,
     )
 

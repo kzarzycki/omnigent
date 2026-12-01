@@ -292,13 +292,13 @@ def create_host_tunnel_router(
             # THIS path's host_id, so presenting it for any other path
             # fails closed — a leaked token cannot register arbitrary hosts.
             managed = await asyncio.to_thread(
-                host_store.resolve_launch_token, host_id, managed_token
+                host_store.resolve_tunnel_token, host_id, managed_token
             )
             if managed is None:
                 await ws.close(code=4004, reason="unauthenticated")
                 return
             tunnel_owner = managed.user_id
-            if sandbox_config is not None:
+            if managed.sandbox_id is not None and sandbox_config is not None:
                 provider_config = sandbox_config.for_provider(managed.sandbox_provider)
                 if (
                     provider_config is None
@@ -499,9 +499,13 @@ def create_host_tunnel_router(
                 ws,
                 frame,
                 owner=tunnel_owner,
-                # A resolved launch token is proof this is a server-provisioned
-                # sandbox, not a user machine reconnecting on a managed host id.
-                registered_with_managed_token=managed_token is not None,
+                # Only a sandbox-backed launch token marks this as a server-
+                # provisioned sandbox; external persistent host tokens stay
+                # ordinary user-owned hosts.
+                registered_with_managed_token=(
+                    managed_token is not None and persisted_host.sandbox_id is not None
+                ),
+                authenticated_with_host_token=managed_token is not None,
             )
             # Delivered on the handshake, never persisted: a replica that just
             # started learns the host's gateway backing here, so a server
@@ -1161,6 +1165,7 @@ async def _receive_loop(
                         "status": frame.status,
                         "worktrees": frame.worktrees,
                         "error": frame.error,
+                        "origin_url": frame.origin_url,
                     }
                 )
             continue

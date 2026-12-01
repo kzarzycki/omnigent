@@ -81,6 +81,7 @@ const mocks = vi.hoisted(() => ({
   thinkingSummaries: false,
   projectKanban: false,
   floatingComposer: false,
+  circuitBreaker: false,
   nestedAgents: false,
   advisorAvailable: false,
   authenticatedFetch: vi.fn(),
@@ -122,6 +123,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           archive_worktree_cleanup: mocks.archiveWorktreeCleanup,
           session_title_instructions: mocks.sessionTitleInstructions,
           thinking_summaries: mocks.thinkingSummaries,
+          circuit_breaker_available: mocks.circuitBreaker,
           proactive_agent_available: mocks.advisorAvailable,
           features: {
             project_kanban: mocks.projectKanban,
@@ -149,6 +151,9 @@ vi.mock("@/components/SessionTitleInstructionsControl", () => ({
 }));
 vi.mock("@/components/ThinkingSummariesControl", () => ({
   ThinkingSummariesControl: () => <div data-testid="mock-thinking-summaries" />,
+}));
+vi.mock("@/pages/CircuitBreakerSettings", () => ({
+  CircuitBreakerSettings: () => <div data-testid="mock-circuit-breaker-settings" />,
 }));
 vi.mock("@/shell/ImportSessionsPanel", () => ({
   ImportSessionsPanel: mocks.importSessionsPanel,
@@ -374,6 +379,7 @@ beforeEach(() => {
   mocks.thinkingSummaries = false;
   mocks.projectKanban = false;
   mocks.floatingComposer = false;
+  mocks.circuitBreaker = false;
   mocks.nestedAgents = false;
   mocks.advisorAvailable = false;
   mocks.authenticatedFetch.mockReset();
@@ -749,6 +755,25 @@ describe("SettingsPage", () => {
 
     expect(within(chat).queryByTestId("mock-thinking-summaries") !== null).toBe(shown);
   });
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])(
+    "shows the Circuit Breaker group only when the server offers it (%s)",
+    async (offered, shown) => {
+      mocks.circuitBreaker = offered;
+      renderPage("/settings/general");
+      await screen.findByTestId("settings-group-composer");
+
+      const group = screen.queryByTestId("settings-group-circuit-breaker");
+      expect(group !== null).toBe(shown);
+      if (group) {
+        expect(within(group).getByRole("heading", { name: "Circuit Breaker" })).toBeInTheDocument();
+        expect(within(group).getByTestId("mock-circuit-breaker-settings")).toBeInTheDocument();
+      }
+    },
+  );
 
   it("shows and persists the keep-thinking-expanded switch, off by default", async () => {
     renderPage("/settings/general");
