@@ -324,10 +324,28 @@ def create_auth_router(
         # before the callback redeems it. Only meaningful when invites
         # are enabled; ignored otherwise.
         invite = request.query_params.get("invite") if _invites_enabled else None
+        # Optional step-up ticket (privileged approval or passkey enrolment):
+        # the callback marks it verified after a fresh re-authentication of
+        # the ticket's own user. It always forces re-authentication, so it
+        # needs an IdP that can be asked to (not GitHub OAuth).
+        step_up = request.query_params.get("step_up")
+        if step_up is not None:
+            if not step_up or len(step_up) > 128:
+                return JSONResponse(status_code=400, content={"error": "Invalid step-up id"})
+            if ticket or native is not None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "A step-up re-authentication cannot carry another sign-in"},
+                )
+            if config.provider_type == "github" or not config.reauth_prompt:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "This identity provider cannot re-authenticate for step-up"},
+                )
         # CLI tickets require fresh IdP authentication; device consent can
         # also request it. GitHub OAuth has no reauthentication parameter.
         reauth = config.provider_type != "github" and (
-            bool(ticket) or request.query_params.get("reauth") == "1"
+            bool(ticket) or bool(step_up) or request.query_params.get("reauth") == "1"
         )
 
         # Store state + code_verifier in a short-lived signed cookie.
@@ -343,6 +361,8 @@ def create_auth_router(
             state_payload["native"] = native
         if invite:
             state_payload["invite"] = invite
+        if step_up:
+            state_payload["step_up"] = step_up
         if reauth:
             # Record when we demanded fresh auth so /callback can verify the
             # id_token's auth_time proves the IdP actually re-authenticated
@@ -576,6 +596,22 @@ def create_auth_router(
         # Reject reserved user names.
         if email in _RESERVED_USERS:
             return fail(403, f"Reserved user name {email!r}")
+
+        # Step-up re-authentication: verify the ticket before minting any session,
+        # so a sign-in as someone else neither satisfies the ticket nor logs in.
+        # The auth_time check here never honours OMNIGENT_OIDC_REQUIRE_REAUTH=0:
+        # a privileged approval needs proof the IdP really re-authenticated.
+        step_up_id = state_payload.get("step_up")
+        if isinstance(step_up_id, str) and step_up_id:
+            step_up_failure = _record_step_up(
+                request,
+                step_up_id,
+                identity=email,
+                auth_time=_resolve_oidc_auth_time(claims),
+                reauth_at=reauth_at if isinstance(reauth_at, int) else None,
+            )
+            if step_up_failure is not None:
+                return fail(403, step_up_failure)
 
         # Ensure user exists in the permission store, then apply the
         # file-backed admin list. Promotion is additive (never demotes)
@@ -1564,6 +1600,40 @@ def _resolve_oidc_auth_time(claims: dict[str, object] | None) -> int | None:
         return auth_time
     if isinstance(auth_time, float):
         return int(auth_time)
+    return None
+
+
+def _record_step_up(
+    request: Request,
+    step_up_id: str,
+    *,
+    identity: str,
+    auth_time: int | None,
+    reauth_at: int | None,
+) -> str | None:
+    """Mark a step-up ticket verified by this callback's fresh login; return a failure message.
+
+    The ticket lives on the approval broker's :class:`~omnigent.server.step_up.StepUpService`.
+    Its user must be the identity that just signed in, and the id_token's
+    ``auth_time`` must not predate the re-authentication demand.
+    """
+    from omnigent.server.step_up import StepUpError
+
+    broker = getattr(request.app.state, "approval_broker", None)
+    service = getattr(broker, "step_up", None)
+    if service is None:
+        return "Step-up re-authentication is not available on this server"
+    if auth_time is None:
+        _logger.warning("Rejecting step-up: id_token has no auth_time claim")
+        return "IdP did not confirm re-authentication"
+    if reauth_at is None or auth_time < reauth_at:
+        _logger.warning("Rejecting step-up: id_token auth_time predates the re-auth demand")
+        return "IdP did not re-authenticate the user"
+    try:
+        service.record_oidc_reauth(step_up_id, identity=identity, auth_time=auth_time)
+    except StepUpError as exc:
+        _logger.warning("Rejecting step-up: %s", exc)
+        return str(exc)
     return None
 
 

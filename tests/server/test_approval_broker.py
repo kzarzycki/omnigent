@@ -439,8 +439,10 @@ async def test_assertion_is_bound_to_the_card(tmp_path, monkeypatch) -> None:
 
 
 async def test_no_passkey_fails_closed(tmp_path, monkeypatch) -> None:
-    """With the flag on and no passkey enrolled, a gated call fails closed and names enrolment."""
-    app, _broker, backend, owner_headers, runner_headers = _build_gateway_app(tmp_path)
+    """With no step-up method at all (no passkey, password or OIDC), a gated call fails closed."""
+    app, broker, backend, owner_headers, runner_headers = _build_gateway_app(tmp_path)
+    # Take away the account-password step-up the accounts app offers by default.
+    broker.configure_step_up()
     _install_ask_policy(monkeypatch)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(

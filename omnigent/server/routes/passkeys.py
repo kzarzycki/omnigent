@@ -14,6 +14,7 @@ from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.passwords import InvalidPasswordError, verify_password
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.step_up import StepUpError, oidc_step_up_login_url, passkey_enrol_binding
 from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores.approval_store import DuplicatePasskeyError, UserPasskey
 
@@ -28,6 +29,15 @@ class BeginPasskeyEnrolRequest(BaseModel):
     enrolment_code: str | None = Field(default=None, max_length=256)
     proof_challenge_id: str | None = Field(default=None, max_length=128)
     proof_credential: dict[str, Any] | None = None
+    step_up_id: str | None = Field(default=None, max_length=128)
+
+
+class PasskeyOidcStepUpRequest(BaseModel):
+    """Body for ``POST /v1/passkeys/enrol/step-up/oidc``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    return_to: str | None = Field(default=None, max_length=2048)
 
 
 class FinishPasskeyEnrolRequest(BaseModel):
@@ -97,12 +107,37 @@ def create_passkeys_router(
         owner = _owner(request)
         passkeys = await asyncio.to_thread(broker.store.list_passkeys, owner)
         password_hash = await _password_hash_for(owner)
+        methods = await asyncio.to_thread(broker.step_up_methods, owner)
         return {
             "data": [_passkey_json(pk) for pk in passkeys],
             "first_enrolment_method": "password"
             if password_hash is not None
             else "enrolment_code",
             "additional_password_allowed": password_hash is not None,
+            "oidc_step_up_allowed": "oidc" in methods,
+        }
+
+    @router.post("/passkeys/enrol/step-up/oidc")
+    async def begin_passkey_oidc_step_up(
+        request: Request, body: PasskeyOidcStepUpRequest
+    ) -> dict[str, Any]:
+        """Start a fresh OIDC re-authentication that lets the caller enrol a passkey."""
+        owner = _owner(request)
+        if "oidc" not in await asyncio.to_thread(broker.step_up_methods, owner):
+            raise HTTPException(
+                status_code=403,
+                detail="OIDC re-authentication is not available on this server",
+            )
+        ticket = broker.step_up.begin(
+            user_id=owner, purpose="passkey_enrol", binding=passkey_enrol_binding(owner)
+        )
+        return {
+            "step_up_id": ticket.id,
+            "login_url": oidc_step_up_login_url(
+                base_path=getattr(request.app.state, "base_path", ""),
+                ticket_id=ticket.id,
+                return_to=body.return_to,
+            ),
         }
 
     @router.post("/passkeys/enrol/proof-challenge")
@@ -131,7 +166,20 @@ def create_passkeys_router(
         """Verify enrolment proof and return WebAuthn registration options."""
         owner = _owner(request)
         existing = await asyncio.to_thread(broker.store.list_passkeys, owner)
-        if not existing:
+        if body.step_up_id:
+            # Fresh OIDC re-authentication of this user, issued for passkey enrolment
+            # and consumed once. Serves the first passkey and any later one, so an
+            # OIDC-only account (no password) can enrol on every device.
+            try:
+                broker.step_up.consume(
+                    body.step_up_id,
+                    user_id=owner,
+                    purpose="passkey_enrol",
+                    binding=passkey_enrol_binding(owner),
+                )
+            except StepUpError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        elif not existing:
             password_hash = await _password_hash_for(owner)
             if password_hash is not None:
                 if not body.password:
