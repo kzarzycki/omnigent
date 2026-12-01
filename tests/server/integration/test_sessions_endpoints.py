@@ -5104,6 +5104,23 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     assert terminal_response.status_code == 400
     assert terminal_response.json()["error"]["code"] == "wrong_replica"
 
+    # A custom-named native-harness agent is held to the host inventory on create too.
+    custom_native_agent = await create_test_agent(
+        client,
+        name="custom-remote-native-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    custom_native_session = await _create_session(client, custom_native_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        custom_native_session["id"], host_id=host_id, workspace="/tmp/custom-native"
+    )
+    custom_native_terminal = await client.post(
+        f"/v1/sessions/{custom_native_session['id']}/resources/terminals",
+        json={"terminal": "zsh", "session_key": "shell-1"},
+    )
+    assert custom_native_terminal.status_code == 400
+    assert custom_native_terminal.json()["error"]["code"] == "wrong_replica"
+
     custom_agent = await create_test_agent(
         client,
         name="custom-remote-agent",
