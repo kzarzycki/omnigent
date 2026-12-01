@@ -18,6 +18,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
+from omnigent.autocompact import clear_session_autocompact_tokens, set_session_autocompact_tokens
 from omnigent.entities.session_resources import SessionResourceView
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.antigravity_native.bridge import (
@@ -2899,6 +2900,60 @@ async def test_auto_create_claude_terminal_inherits_agent_sandbox(
     assert captured["parent_os_env"] is agent_os_env
 
     await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_args", "expected_window"),
+    [(["--autocompact", "150k"], None), ([], "300000")],
+)
+async def test_auto_create_claude_terminal_autocompact_respects_configured_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_args: list[str],
+    expected_window: str | None,
+) -> None:
+    """A window in ``harness.claude-native.args`` suppresses the central cap."""
+    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    (config_home / "config.yaml").write_text(
+        "providers:\n  claude:\n    kind: subscription\n    cli: claude\n    default: true\n"
+        f"harness:\n  claude-native:\n    args: {json.dumps(configured_args)}\n"
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    # The user's own settings.json may carry a window, which would hide the cap.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    session_id = "conv_autocompact_configured_args"
+    set_session_autocompact_tokens(session_id, 300_000)
+    captured: dict[str, Any] = {}
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="claude",
+        executor=ExecutorSpec(model="claude-sonnet-4-6", config={"harness": "claude-native"}),
+    )
+
+    try:
+        await _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=NullServerClient(),
+            agent_spec=agent_spec,
+            auth_token_factory=lambda: None,
+        )
+    finally:
+        clear_session_autocompact_tokens(session_id)
+
+    env = captured["spec"].env
+    assert env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected_window
+    assert "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in env
 
 
 @pytest.mark.asyncio
