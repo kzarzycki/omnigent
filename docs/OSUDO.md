@@ -44,6 +44,13 @@ service.
      4. Traces the calling process via `SUDO_UID` + parent-PID process tree +
         runner registries (including managed `tmux` terminals and POSIX
         session-leader fallback), ignoring `OMNIGENT_SESSION_ID`:
+        - **Managed terminals:** each `tmux` server the runner launches is
+          recorded in `terminal-roots.json` with its pid, start stamp, socket
+          path, launching runner, and session id. A native harness (e.g. `agy`)
+          whose runner was started before its session was bound is listed in
+          `*.runners` with no session id; the terminal root supplies it, but only
+          for a live registered runner, and never over a session the registry
+          already names. The result is verified only if both files are trusted.
         - **Same-UID deployments (default):** When the runner shares a Unix UID
           with the agent, files under `~/.omnigent/daemons/` are writable by the
           agent. `session_id` read from caller-writable files is treated strictly
@@ -99,13 +106,21 @@ service.
      --allow '/usr/bin/journalctl *'
    ```
 
-   Non-root invocation mints the `osudo` token to a `0600` temporary file and
-   prints the exact `sudo` command to complete installation.
-3. Run the printed `sudo` command (validates `/etc/sudoers.d/omnigent` with
+   Run as a normal user in a terminal, this mints the `osudo` token to a `0600`
+   temporary file, runs `sudo <absolute path to omnigent> host osudo install ...`
+   for you (the absolute path matters: `sudo`'s `secure_path` hides
+   `~/.local/bin`, where `uv tool install` puts `omnigent`), and deletes the
+   temporary file when `sudo` exits, even if it fails.
+
+   For scripts or non-interactive shells pass `--print-sudo` (alias
+   `--no-sudo`): it prints the `sudo /absolute/path/omnigent ...` command with
+   `--delete-token-file`, so the root side removes the temporary token file
+   when the install ends.
+3. The `sudo` run (validates `/etc/sudoers.d/omnigent` with
    `visudo -cf`, verifies root ownership of the system Python interpreter, and
    provisions `/usr/local/lib/omnigent-sudo-gate/venv` as `0755 root:root` if
    minimal gate dependencies are not already present in root-owned system
-   packages) and remove the temporary token file. Pass `--python /path/to/python3`
+   packages). Pass `--python /path/to/python3`
    to select a specific root-owned Python 3.9+ interpreter.
 
    On macOS the stock `/usr/bin/python3` (3.9, root-owned) is enough: the gate
