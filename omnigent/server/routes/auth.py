@@ -345,7 +345,9 @@ def create_auth_router(
                 )
             # Only the browser that asked for this step-up may sign in for it, so a
             # ticket an agent started cannot be completed by a lured owner.
-            step_up_refusal = _check_step_up_browser(request, step_up)
+            step_up_refusal = _check_step_up_browser(
+                request, step_up, secure=config.secure_cookies
+            )
             if step_up_refusal is not None:
                 return JSONResponse(status_code=403, content={"error": step_up_refusal})
         # CLI tickets require fresh IdP authentication; device consent can
@@ -615,6 +617,7 @@ def create_auth_router(
                 identity=email,
                 auth_time=_resolve_oidc_auth_time(claims),
                 reauth_at=reauth_at if isinstance(reauth_at, int) else None,
+                secure=config.secure_cookies,
             )
             if step_up_failure is not None:
                 return fail(403, step_up_failure)
@@ -1609,7 +1612,7 @@ def _resolve_oidc_auth_time(claims: dict[str, object] | None) -> int | None:
     return None
 
 
-def _check_step_up_browser(request: Request, step_up_id: str) -> str | None:
+def _check_step_up_browser(request: Request, step_up_id: str, *, secure: bool) -> str | None:
     """Refuse a step-up sign-in from a browser other than the one that started it."""
     from omnigent.server.step_up import StepUpError, browser_secret_from
 
@@ -1618,7 +1621,7 @@ def _check_step_up_browser(request: Request, step_up_id: str) -> str | None:
     if service is None:
         return "Step-up re-authentication is not available on this server"
     try:
-        service.check_browser(step_up_id, browser_secret_from(request))
+        service.check_browser(step_up_id, browser_secret_from(request, secure=secure))
     except StepUpError as exc:
         return str(exc)
     return None
@@ -1631,6 +1634,7 @@ def _record_step_up(
     identity: str,
     auth_time: int | None,
     reauth_at: int | None,
+    secure: bool,
 ) -> str | None:
     """Mark a step-up ticket verified by this callback's fresh login; return a failure message.
 
@@ -1655,7 +1659,7 @@ def _record_step_up(
             step_up_id,
             identity=identity,
             auth_time=auth_time,
-            browser_secret=browser_secret_from(request),
+            browser_secret=browser_secret_from(request, secure=secure),
         )
     except StepUpError as exc:
         _logger.warning("Rejecting step-up: %s", exc)
