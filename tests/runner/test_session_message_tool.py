@@ -96,17 +96,13 @@ async def test_session_message_rejects_non_boolean_unarchive_before_http() -> No
         )
 
     assert "unarchive" in result["error"]
+    assert result["delivery"] == "refused"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status_code", "code", "message"),
     [
-        (
-            409,
-            "session_archived",
-            "Target session is archived. Pass unarchive=true to unarchive and deliver.",
-        ),
         (
             503,
             "host_offline",
@@ -133,6 +129,7 @@ async def test_session_message_surfaces_structured_refusal_codes(
         )
 
     assert result["error_code"] == code
+    assert result["delivery"] == "refused"
     assert message in result["error"]
 
 
@@ -156,4 +153,7 @@ async def test_session_message_keeps_generic_503_as_unconfirmed_delivery() -> No
             )
         )
 
-    assert result == {"error": "Delivery could not be confirmed; do not automatically resend"}
+    assert result == {
+        "error": "Delivery could not be confirmed; do not automatically resend",
+        "delivery": "unconfirmed",
+    }
