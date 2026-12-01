@@ -83,7 +83,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _handle_mcp_tools_list,
-    _load_agent_spec_for_session,
+    _load_session_effective_spec,
     _mcp_error_response,
     _mcp_ok_response,
 )
@@ -171,7 +171,7 @@ def register_agent_routes(
         if conv.host_id is not None and host_registry is not None:
             try:
                 spec = await asyncio.to_thread(
-                    _load_agent_spec_for_session, conv, agent_store, agent, agent_cache=agent_cache
+                    _load_session_effective_spec, conv, agent_store, agent, agent_cache=agent_cache
                 )
             except Exception:
                 # An unreadable spec must not fail the endpoint; _to_agent_object degrades too.

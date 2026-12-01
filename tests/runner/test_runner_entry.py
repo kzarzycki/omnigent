@@ -137,8 +137,25 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
         terminals={"project": custom_terminal},
     )
 
+    nested = SimpleNamespace(
+        name="coder",
+        executor=SimpleNamespace(harness_kind="claude-native"),
+        terminals={},
+    )
+    sdk_parent = SimpleNamespace(
+        name="lead",
+        executor=SimpleNamespace(harness_kind="claude-sdk"),
+        terminals={},
+        sub_agents=[nested],
+    )
+
     _apply_host_interactive_shells(native)
     _apply_host_interactive_shells(custom)
+    _apply_host_interactive_shells(sdk_parent)
+
+    # A native sub-agent under a non-native parent gets the inventory; the parent does not.
+    assert list(nested.terminals) == ["zsh", "bash"]
+    assert sdk_parent.terminals == {}
 
     assert list(native.terminals) == ["zsh", "bash"]
     assert native.terminals["zsh"].command is not None

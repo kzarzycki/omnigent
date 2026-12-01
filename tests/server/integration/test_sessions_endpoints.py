@@ -5061,7 +5061,7 @@ async def test_session_agent_endpoint_stays_up_when_spec_is_unreadable(
     def unreadable_spec(*args: Any, **kwargs: Any) -> None:
         raise KeyError("missing bundle")
 
-    monkeypatch.setattr(routes_agent, "_load_agent_spec_for_session", unreadable_spec)
+    monkeypatch.setattr(routes_agent, "_load_session_effective_spec", unreadable_spec)
     agent = await create_test_agent(client, name="unreadable-spec-agent")
     session = await _create_session(client, agent["id"])
     SqlAlchemyConversationStore(db_uri).set_host_id(

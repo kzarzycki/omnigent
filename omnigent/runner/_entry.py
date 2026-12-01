@@ -115,9 +115,13 @@ def _apply_host_interactive_shells(spec: AgentSpec) -> None:
     )
 
     shells = _host_interactive_shells_from_env()
-    if shells is None or native_coding_agent_for_spec(spec) is None:
+    if shells is None:
         return
-    spec.terminals = native_shell_terminal_specs(shells)
+    if native_coding_agent_for_spec(spec) is not None:
+        spec.terminals = native_shell_terminal_specs(shells)
+    # A sub-agent session resolves its own spec from the bundle, so it needs the same inventory.
+    for sub_agent in getattr(spec, "sub_agents", ()):
+        _apply_host_interactive_shells(sub_agent)
 
 
 def _set_runner_auth_factory(factory: Callable[[], str | None] | None) -> None:
