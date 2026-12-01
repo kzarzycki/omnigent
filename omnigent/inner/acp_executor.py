@@ -2382,12 +2382,12 @@ class AcpExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""
 
-    async def end_session(self, session_key: str) -> None:
+    async def end_session(self, session_key: str, *, remote_session_id: str | None = None) -> None:
         """Tell an agent that asked to hear it that its Omnigent session ended.
 
-        An agent that left idle is started again to be told, since it is the one that can
-        end what it holds, then stopped so the next turn spawns afresh; one that exited
-        otherwise is not. A failure is logged, never raised.
+        An agent that left idle (or when a remote session id is known) is started again to
+        be told, since it is the one that can end what it holds, then stopped so the next
+        turn spawns afresh. Raises when the agent fails to end its remote session.
         """
         method, acp_session_id = self._session_ended_method, self._session_id
         handed_off = False
@@ -2400,16 +2400,19 @@ class AcpExecutor(Executor):
                 self._session_id = acp_session_id
                 handed_off = True
         if method is None or acp_session_id is None:
-            if self._advertised_session_ended:
-                logger.warning(
-                    "acp[%s] session %s ended with no session to tell (respawned, no turn since)",
-                    self._config.name,
-                    session_key,
-                )
-            return
+            if remote_session_id is None:
+                if self._advertised_session_ended:
+                    logger.warning(
+                        "acp[%s] session %s ended with no session to tell "
+                        "(respawned, no turn since)",
+                        self._config.name,
+                        session_key,
+                    )
+                return
         restarted = False
+        succeeded = False
         try:
-            if self._proc is None and handed_off:
+            if self._proc is None and (handed_off or remote_session_id is not None):
                 restarted = True
                 await self._start_process(
                     cwd=self._cwd if os.path.isdir(self._cwd) else tempfile.gettempdir()
@@ -2417,6 +2420,7 @@ class AcpExecutor(Executor):
                 await self._ensure_initialized()
                 method = self._session_ended_method
                 if method is None:
+                    succeeded = True
                     return
             elif self._proc is None:
                 logger.warning(
@@ -2426,7 +2430,7 @@ class AcpExecutor(Executor):
                 )
                 return
             if self._proc is not None and self._proc.returncode is not None:
-                if self._proc.returncode != self._idle_exit_status:
+                if self._proc.returncode != self._idle_exit_status and remote_session_id is None:
                     logger.warning(
                         "acp[%s] session %s ended after the agent exited (status %s)",
                         self._config.name,
@@ -2443,19 +2447,27 @@ class AcpExecutor(Executor):
                 await self._ensure_initialized()
                 method = self._session_ended_method
                 if method is None:
+                    succeeded = True
                     return
-            await self._rpc(
-                method, {"sessionId": acp_session_id}, timeout=_SESSION_ENDED_TIMEOUT_SECONDS
-            )
-        except Exception:
+            params: dict[str, str] = {"sessionId": acp_session_id or session_key}
+            if remote_session_id is not None:
+                params["cloudSessionId"] = remote_session_id
+            assert method is not None
+            await self._rpc(method, params, timeout=_SESSION_ENDED_TIMEOUT_SECONDS)
+            succeeded = True
+        except Exception as exc:
             logger.warning(
                 "acp[%s] session-ended notice failed for %s",
                 self._config.name,
                 session_key,
                 exc_info=True,
             )
+            raise RuntimeError(
+                f"acp[{self._config.name}] session-ended notice failed for {session_key}: {exc}"
+            ) from exc
         finally:
-            _clear_idle_handoff(current_session_id() or session_key)
+            if succeeded:
+                _clear_idle_handoff(current_session_id() or session_key)
             if restarted:
                 await self._stop_notice_process()
 
