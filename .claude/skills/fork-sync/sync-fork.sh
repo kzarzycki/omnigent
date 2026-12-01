@@ -79,7 +79,7 @@ if [ -n "$open_sync" ]; then
   created=$(printf '%s' "$pr_json" | sed -n 's/.*"created_at": *"\([^"]*\)".*/\1/p' | head -n1)
   head_sha=$(gh api "repos/$REPO/pulls/$open_sync" --jq .head.sha 2>/dev/null || true)
   queued=$(gh api "repos/$REPO/commits/$head_sha/check-runs?per_page=100" \
-    --jq '[.check_runs[] | select((.name | test("Merge Queue|Embarked"; "i")) and .status != "completed")] | length' 2>/dev/null || echo 0)
+    --jq '[.check_runs[] | select((.name | test("Merge Queue|Embarked"; "i")) and .status != "completed" and ((.output.title // "") | test("embark|queued|in the queue|position"; "i")))] | length' 2>/dev/null || echo 0)
   age_h=0
   [ -z "$created" ] || age_h=$(( ( $(date +%s) - $(date -d "$created" +%s 2>/dev/null || date +%s) ) / 3600 ))
   [ "${queued:-0}" -gt 0 ] && qstate=queued || qstate=not-queued
