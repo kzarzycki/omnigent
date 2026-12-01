@@ -216,10 +216,10 @@ def test_no_sudo_alias_and_wrapper_command_prints(
     ran: list[Any] = []
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
     assert _invoke("--no-sudo").exception is None
-    monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "isaac omni")
+    monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "mytool omni")
     result = _invoke()
     assert result.exception is None and not ran
-    assert "sudo isaac omni host osudo install" in result.output
+    assert "sudo mytool omni host osudo install" in result.output
 
 
 def test_root_side_delete_token_file_runs_even_when_install_fails(
