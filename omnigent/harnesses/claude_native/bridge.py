@@ -3212,6 +3212,7 @@ _OMNIGENT_DISALLOWED_TOOLS: tuple[str, ...] = ()
 # question would block the turn the question exists not to block.
 _OMNIGENT_ALLOWED_TOOLS: tuple[str, ...] = (
     "mcp__omnigent__sys_session_keep",
+    "mcp__omnigent__sys_compact",
     "mcp__omnigent__sys_ask_user_question",
     "mcp__omnigent__sys_read_answer",
     "mcp__omnigent__sys_resolve_question",

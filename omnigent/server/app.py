@@ -100,7 +100,11 @@ from omnigent.server import (
     workflows,
 )
 from omnigent.server.approval_broker import ApprovalBroker
-from omnigent.server.approval_signing import GrantSigner, load_or_generate_grant_signing_key
+from omnigent.server.approval_signing import (
+    GrantSigner,
+    load_or_generate_grant_signing_key,
+    resolve_default_signing_key_dir,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -211,6 +215,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
+from omnigent.server.step_up import oidc_step_up_available
 from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
@@ -3031,7 +3036,16 @@ def create_app(
         if resolved_approval_store is not None:
             resolved_approval_broker = ApprovalBroker(
                 resolved_approval_store,
-                GrantSigner(load_or_generate_grant_signing_key(approval_signing_key_dir)),
+                GrantSigner(
+                    load_or_generate_grant_signing_key(
+                        # Never fall back to an in-memory key: it changes on every
+                        # restart and bricks every enforcement point pinned to the
+                        # old kid.
+                        approval_signing_key_dir
+                        if approval_signing_key_dir is not None
+                        else resolve_default_signing_key_dir()
+                    )
+                ),
                 WebAuthnService(),
             )
 
@@ -4182,6 +4196,21 @@ def create_app(
         """
         return {"version": _server_version()}
 
+    @app.get("/.well-known/assetlinks.json", response_model=None)
+    async def well_known_asset_links() -> JSONResponse:
+        """Digital Asset Links so the Android app's WebView can use passkeys.
+
+        Unauthed (Android fetches it anonymously). 404 unless
+        ``OMNIGENT_ANDROID_ASSET_LINKS_SHA256`` configures at least one valid
+        signing-cert fingerprint; see :mod:`omnigent.server.android_asset_links`.
+        """
+        from omnigent.server.android_asset_links import build_asset_links
+
+        statements = build_asset_links()
+        if statements is None:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return JSONResponse(statements, headers={"Cache-Control": "public, max-age=3600"})
+
     @app.get("/.well-known/omnigent.json")
     async def well_known_manifest() -> dict[str, object]:
         """Version manifest for NON-BROWSER clients — chiefly the desktop shell.
@@ -4826,6 +4855,17 @@ def create_app(
         tags=["workflows"],
     )
     if resolved_approval_broker is not None:
+        # Step-up for approvals and passkey enrolment rides on the deployment's
+        # own sign-in: a fresh OIDC login, or the account password.
+        resolved_approval_broker.configure_step_up(
+            oidc=oidc_step_up_available(auth_provider),
+            password_hash_lookup=(
+                account_store.get_password_hash
+                if account_store is not None
+                and getattr(auth_provider, "_source", None) == "accounts"
+                else None
+            ),
+        )
         app.include_router(
             create_passkeys_router(
                 resolved_approval_broker,

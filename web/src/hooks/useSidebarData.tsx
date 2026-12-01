@@ -45,6 +45,7 @@ import { sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
+import { useHardApprovals } from "./useHardApprovals";
 import {
   usePinnedConversations,
   PINNED_CONVERSATIONS_KEY,
@@ -239,8 +240,12 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
+  const hardApprovals = useHardApprovals(identityReady);
+  // Pending approvals (session prompts plus approval-broker cards) and the
+  // unread comment, automation and suggestion items.
   const inboxCount =
     sumPendingApprovals(inboxRows) +
+    hardApprovals.data.length +
     comments.items.length +
     automationInbox.items.length +
     proactiveInbox.unreadCount;
@@ -353,6 +358,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxCount,
     inboxCountIncomplete: automationInbox.hasNextPage,
     inboxCountCapped,
+    hardApprovals: hardApprovals.data,
     comments,
     automationInbox,
     proactiveInbox,

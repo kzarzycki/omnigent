@@ -97,6 +97,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysReadInboxTool,
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
+from omnigent.tools.builtins.compact import SysCompactTool
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.hosts import (
     HOST_TOOLS,
@@ -401,6 +402,7 @@ _PROJECT_TOOLS = frozenset(
 _UI_TOOLS = frozenset({UiOpenFileTool.name()})
 
 _SESSION_KEEP_TOOLS = frozenset({SysSessionKeepTool.name()})
+_SESSION_COMPACT_TOOLS = frozenset({SysCompactTool.name()})
 _ASK_USER_QUESTION_TOOLS = frozenset(
     {SysAskUserQuestionTool.name(), SysReadAnswerTool.name(), SysResolveQuestionTool.name()}
 )
@@ -603,6 +605,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _PROJECT_TOOLS
     | _UI_TOOLS
     | _SESSION_KEEP_TOOLS
+    | _SESSION_COMPACT_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
     | _SESSION_CONTROL_TOOLS
@@ -777,6 +780,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysProjectUpdateTool,
             UiOpenFileTool,
             SysSessionKeepTool,
+            SysCompactTool,
             SysAskUserQuestionTool,
             SysReadAnswerTool,
             SysResolveQuestionTool,
@@ -1151,6 +1155,7 @@ _ALL_LOCAL_TOOLS = (
     | _PROJECT_TOOLS
     | _UI_TOOLS
     | _SESSION_KEEP_TOOLS
+    | _SESSION_COMPACT_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
     | _SESSION_CONTROL_TOOLS
@@ -9354,6 +9359,17 @@ async def execute_tool(
             )
         elif tool_name in _SESSION_KEEP_TOOLS:
             output = await _keep_current_session_via_rest(args, conversation_id, server_client)
+        elif tool_name in _SESSION_COMPACT_TOOLS:
+            from omnigent.runner.session_compact import execute_compact
+
+            output = await execute_compact(
+                args,
+                server_client,
+                conversation_id,
+                _effective_harness_name(agent_spec, effective_harness)
+                if agent_spec is not None
+                else effective_harness,
+            )
         elif tool_name == SysReadAnswerTool.name():
             output = await _read_answer_via_rest(args, conversation_id, server_client)
         elif tool_name == SysResolveQuestionTool.name():

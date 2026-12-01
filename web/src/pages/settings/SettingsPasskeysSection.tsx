@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
-import { KeyRoundIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import { KeyRoundIcon, LogInIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   beginPasskeyEnrolment,
+  beginPasskeyOidcStepUp,
+  clearStepUpFromUrl,
   createAddPasskeyProofChallenge,
+  currentReturnPath,
+  currentStepUpId,
   deletePasskey,
   finishPasskeyEnrolment,
+  forgetPendingStepUp,
+  goToSignIn,
   listPasskeys,
+  readPendingStepUp,
+  rememberPendingStepUp,
   type EnrolledPasskey,
 } from "@/lib/approvalsApi";
 import { Link } from "@/lib/routing";
@@ -38,7 +46,16 @@ export function SettingsPasskeysSection() {
   const [passkeys, setPasskeys] = useState<EnrolledPasskey[]>([]);
   const [firstMethod, setFirstMethod] = useState<"password" | "enrolment_code">("password");
   const [passwordStepUp, setPasswordStepUp] = useState(false);
-  const [addMethod, setAddMethod] = useState<"password" | "passkey">("password");
+  const [addMethod, setAddMethod] = useState<"password" | "passkey" | "oidc">("password");
+  const [oidcStepUp, setOidcStepUp] = useState(false);
+  const [firstViaOidc, setFirstViaOidc] = useState(true);
+  // Back from an SSO re-authentication: the step-up to enrol with, and the label chosen.
+  const [resumed, setResumed] = useState<{ stepUpId: string; name: string } | null>(() => {
+    const stepUpId = currentStepUpId();
+    if (!stepUpId) return null;
+    const pending = readPendingStepUp(stepUpId);
+    return pending?.purpose === "passkey_enrol" ? { stepUpId, name: pending.name } : null;
+  });
   const [loading, setLoading] = useState(true);
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
@@ -54,7 +71,10 @@ export function SettingsPasskeysSection() {
       const resp = await listPasskeys();
       setPasskeys(resp.data);
       setFirstMethod(resp.first_enrolment_method);
-      setPasswordStepUp(resp.additional_password_allowed ?? false);
+      const passwordAllowed = resp.additional_password_allowed ?? false;
+      setPasswordStepUp(passwordAllowed);
+      setOidcStepUp(resp.oidc_step_up_allowed ?? false);
+      if (!passwordAllowed && resp.oidc_step_up_allowed) setAddMethod("oidc");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load passkeys");
     } finally {
@@ -66,6 +86,66 @@ export function SettingsPasskeysSection() {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    if (resumed) clearStepUpFromUrl();
+  }, [resumed]);
+
+  const reportEnrolError = (err: unknown) => {
+    if (err instanceof PasskeyStepError) {
+      const hint = passkeyRecoveryHint(err.step, err.cause);
+      setError(hint ? `${err.message}. ${hint}` : err.message);
+    } else {
+      setError(err instanceof Error ? err.message : "Passkey enrolment failed");
+    }
+  };
+
+  const registerAndFinish = async (
+    beginResp: Awaited<ReturnType<typeof beginPasskeyEnrolment>>,
+    label: string,
+  ) => {
+    const regCredential = await runStep("create", () => createPasskeyCredential(beginResp.options));
+    const finished = await runStep("finish", () =>
+      finishPasskeyEnrolment({
+        challenge_id: beginResp.challenge_id,
+        name: label,
+        credential: regCredential,
+      }),
+    );
+    setPasskeys((prev) => [...prev, finished.passkey]);
+    setName("");
+    setPassword("");
+    setEnrolmentCode("");
+    setNotice(`Enrolled passkey "${finished.passkey.name}".`);
+  };
+
+  const startOidcStepUp = async (label: string) => {
+    const started = await runStep("begin", () =>
+      beginPasskeyOidcStepUp({ return_to: currentReturnPath() }),
+    );
+    rememberPendingStepUp(started.step_up_id, { purpose: "passkey_enrol", name: label });
+    goToSignIn(started.login_url);
+  };
+
+  // A button press, so the browser lets the page create the passkey.
+  const handleFinishAfterSignIn = async () => {
+    if (!resumed) return;
+    setEnrolling(true);
+    setError(null);
+    setNotice(null);
+    forgetPendingStepUp(resumed.stepUpId);
+    try {
+      const beginResp = await runStep("begin", () =>
+        beginPasskeyEnrolment({ name: resumed.name, step_up_id: resumed.stepUpId }),
+      );
+      await registerAndFinish(beginResp, resumed.name);
+    } catch (err) {
+      reportEnrolError(err);
+    } finally {
+      setResumed(null);
+      setEnrolling(false);
+    }
+  };
+
   const handleEnrol = async (e: React.FormEvent) => {
     e.preventDefault();
     setEnrolling(true);
@@ -73,6 +153,15 @@ export function SettingsPasskeysSection() {
     setNotice(null);
     const label = name.trim() || "Passkey";
     try {
+      const viaOidc =
+        oidcStepUp &&
+        (passkeys.length === 0
+          ? firstMethod === "enrolment_code" && firstViaOidc
+          : effectiveAddMethod === "oidc");
+      if (viaOidc) {
+        await startOidcStepUp(label);
+        return;
+      }
       let beginResp;
       if (passkeys.length === 0) {
         beginResp = await runStep("begin", () =>
@@ -83,7 +172,7 @@ export function SettingsPasskeysSection() {
               : { enrolment_code: enrolmentCode.trim() }),
           }),
         );
-      } else if (passwordStepUp && addMethod === "password") {
+      } else if (effectiveAddMethod === "password") {
         beginResp = await runStep("begin", () => beginPasskeyEnrolment({ name: label, password }));
       } else {
         const proofChallenge = await runStep("begin", () => createAddPasskeyProofChallenge());
@@ -98,28 +187,9 @@ export function SettingsPasskeysSection() {
           }),
         );
       }
-      const regCredential = await runStep("create", () =>
-        createPasskeyCredential(beginResp.options),
-      );
-      const finished = await runStep("finish", () =>
-        finishPasskeyEnrolment({
-          challenge_id: beginResp.challenge_id,
-          name: label,
-          credential: regCredential,
-        }),
-      );
-      setPasskeys((prev) => [...prev, finished.passkey]);
-      setName("");
-      setPassword("");
-      setEnrolmentCode("");
-      setNotice(`Enrolled passkey "${finished.passkey.name}".`);
+      await registerAndFinish(beginResp, label);
     } catch (err) {
-      if (err instanceof PasskeyStepError) {
-        const hint = passkeyRecoveryHint(err.step, err.cause);
-        setError(hint ? `${err.message}. ${hint}` : err.message);
-      } else {
-        setError(err instanceof Error ? err.message : "Passkey enrolment failed");
-      }
+      reportEnrolError(err);
     } finally {
       setEnrolling(false);
     }
@@ -141,14 +211,25 @@ export function SettingsPasskeysSection() {
 
   const webauthnSupported = isWebAuthnSupported();
   const isFirst = passkeys.length === 0;
+  const addOptions = [
+    ...(passwordStepUp ? (["password"] as const) : []),
+    ...(oidcStepUp ? (["oidc"] as const) : []),
+    "passkey" as const,
+  ];
+  const effectiveAddMethod = addOptions.includes(addMethod) ? addMethod : addOptions[0];
+  const ADD_METHOD_LABELS = {
+    password: "Account password",
+    oidc: "Sign in again",
+    passkey: "Existing passkey",
+  } as const;
   return (
     <div className="flex flex-col gap-6 py-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold text-foreground">Passkeys</h1>
           <p className="text-sm text-muted-foreground">
-            Passkeys sign approval broker requests from your phone, laptop, or security key so
-            agents cannot approve their own cards.
+            Passkeys are the fastest way to confirm approval broker requests from your phone,
+            laptop, or security key, so agents cannot approve their own cards.
           </p>
         </div>
         <Button asChild size="sm" variant="outline">
@@ -183,12 +264,29 @@ export function SettingsPasskeysSection() {
         </p>
       )}
 
+      {resumed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-foreground">
+          <span>Signed in again. Finish adding passkey "{resumed.name}" on this device.</span>
+          <Button
+            type="button"
+            size="sm"
+            disabled={enrolling || !webauthnSupported}
+            onClick={() => void handleFinishAfterSignIn()}
+            componentId="settings.passkeys.finish_after_sign_in"
+          >
+            <PlusIcon className="mr-1.5 size-3.5" />
+            {enrolling ? "Enrolling…" : "Finish adding passkey"}
+          </Button>
+        </div>
+      )}
+
       <SettingsGroup title="Enrolled passkeys">
         {loading ? (
           <p className="px-4 py-3 text-sm text-muted-foreground">Loading passkeys…</p>
         ) : passkeys.length === 0 ? (
           <p className="px-4 py-3 text-sm text-muted-foreground">
-            No passkeys enrolled yet. Gated actions fail closed until you enrol one below.
+            No passkeys enrolled yet. Until you add one, approvals need a fresh sign-in or your
+            password where this server offers them; a passkey makes them a single tap.
           </p>
         ) : (
           <div className="flex flex-col divide-y divide-border">
@@ -255,6 +353,20 @@ export function SettingsPasskeysSection() {
                   required
                 />
               </div>
+            ) : oidcStepUp && firstViaOidc ? (
+              <div className="flex flex-col gap-1">
+                <p className="text-xs text-muted-foreground">
+                  You will sign in again with your identity provider to confirm it is you, then come
+                  back here to create the passkey.
+                </p>
+                <button
+                  type="button"
+                  className="self-start text-xs text-muted-foreground underline-offset-2 hover:underline"
+                  onClick={() => setFirstViaOidc(false)}
+                >
+                  Use a one-time enrolment code instead
+                </button>
+              </div>
             ) : (
               <div className="flex flex-col gap-1">
                 <label htmlFor="passkey-code" className="text-xs font-medium text-foreground">
@@ -279,26 +391,32 @@ export function SettingsPasskeysSection() {
             )
           ) : (
             <div className="flex flex-col gap-2">
-              {passwordStepUp && (
-                <div role="radiogroup" aria-label="Verify with" className="flex gap-2">
-                  {(["password", "passkey"] as const).map((m) => (
+              {addOptions.length > 1 && (
+                <div role="radiogroup" aria-label="Verify with" className="flex flex-wrap gap-2">
+                  {addOptions.map((m) => (
                     <Button
                       key={m}
                       type="button"
                       size="sm"
                       role="radio"
-                      aria-checked={addMethod === m}
-                      variant={addMethod === m ? "default" : "outline"}
+                      aria-checked={effectiveAddMethod === m}
+                      variant={effectiveAddMethod === m ? "default" : "outline"}
                       disabled={enrolling}
                       onClick={() => setAddMethod(m)}
                       componentId={`settings.passkeys.verify_with.${m}`}
                     >
-                      {m === "password" ? "Account password" : "Existing passkey"}
+                      {ADD_METHOD_LABELS[m]}
                     </Button>
                   ))}
                 </div>
               )}
-              {passwordStepUp && addMethod === "password" ? (
+              {effectiveAddMethod === "oidc" ? (
+                <p className="text-xs text-muted-foreground">
+                  <LogInIcon className="mr-1 inline size-3.5" />
+                  Sign in again with your identity provider, then come back here to create the
+                  passkey. Use this on a device that does not have your existing passkey.
+                </p>
+              ) : effectiveAddMethod === "password" ? (
                 <div className="flex flex-col gap-1">
                   <label htmlFor="passkey-password" className="text-xs font-medium text-foreground">
                     Account password

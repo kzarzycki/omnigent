@@ -27,6 +27,7 @@ _PLAIN_TOOL_APPROVALS = {
     "sys_scheduled_task_update": {"approval_mode": "approve"},
     "sys_session_get_history": {"approval_mode": "approve"},
     "sys_session_get_info": {"approval_mode": "approve"},
+    "sys_compact": {"approval_mode": "approve"},
     "sys_session_keep": {"approval_mode": "approve"},
     "sys_session_list": {"approval_mode": "approve"},
     "sys_session_rename": {"approval_mode": "approve"},

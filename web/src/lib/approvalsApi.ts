@@ -1,5 +1,5 @@
 /**
- * Client for the passkey-enforced approval broker, passkeys, grants, and audit endpoints.
+ * Client for the approval broker (fresh re-auth step-up), passkeys, grants, and audit endpoints.
  */
 
 import { hostFetch } from "./host";
@@ -12,6 +12,8 @@ import type {
 
 export type ApprovalDuration = "once" | "1h" | "until_revoked";
 export type ApprovalScope = "session" | "host" | "everywhere";
+/** Fresh re-authentication methods the server accepts for an approval, fastest first. */
+export type StepUpMethod = "passkey" | "oidc" | "password";
 
 export interface EnrolledPasskey {
   id: string;
@@ -26,6 +28,8 @@ export interface PasskeysListResponse {
   first_enrolment_method: "password" | "enrolment_code";
   /** True when the account password may also be used to add an additional passkey. */
   additional_password_allowed?: boolean;
+  /** True when a fresh sign-in with the identity provider (SSO) may enrol a passkey. */
+  oidc_step_up_allowed?: boolean;
 }
 
 export interface ApprovalRiskWarning {
@@ -51,6 +55,8 @@ export interface PendingHardApproval {
   target: string;
   session_id: string | null;
   host_id: string | null;
+  /** Human-readable name of `host_id`, when the server knows the host. */
+  host_name?: string | null;
   harness: string | null;
   reason: string;
   arguments_preview: string;
@@ -66,6 +72,8 @@ export interface PendingHardApproval {
   caller_uid?: number | null;
   caller_pid?: number | null;
   unattributed?: boolean;
+  /** Absent from older servers, which accept passkeys only. */
+  step_up_methods?: StepUpMethod[];
 }
 
 export interface ApprovalGrant {
@@ -144,6 +152,7 @@ export async function beginPasskeyEnrolment(body: {
   enrolment_code?: string;
   proof_challenge_id?: string;
   proof_credential?: SerializedAuthenticationCredential;
+  step_up_id?: string;
 }): Promise<{ challenge_id: string; options: ServerRegistrationOptions }> {
   const response = await hostFetch("/v1/passkeys/enrol/begin", {
     method: "POST",
@@ -203,11 +212,16 @@ export async function requestApprovalChallenge(
 export async function approveHardApproval(
   requestId: string,
   body: {
-    challenge_id: string;
     duration: ApprovalDuration;
     scope: ApprovalScope;
     target_pattern?: string;
-    credential: SerializedAuthenticationCredential;
+    /** Passkey proof: the card-bound challenge and its assertion. */
+    challenge_id?: string;
+    credential?: SerializedAuthenticationCredential;
+    /** Password proof (accounts auth). */
+    password?: string;
+    /** OIDC proof: a step-up verified by a fresh sign-in. */
+    step_up_id?: string;
   },
 ): Promise<{ request_id: string; status: string; grant: ApprovalGrant }> {
   const response = await hostFetch(
@@ -219,6 +233,110 @@ export async function approveHardApproval(
     },
   );
   return readJsonOrThrow(response);
+}
+
+export interface OidcStepUpStart {
+  step_up_id: string;
+  /** Where to send the browser: the IdP re-authenticates, then returns with `?step_up=<id>`. */
+  login_url: string;
+}
+
+export async function beginApprovalOidcStepUp(
+  requestId: string,
+  body: {
+    duration: ApprovalDuration;
+    scope: ApprovalScope;
+    target_pattern?: string;
+    return_to: string;
+  },
+): Promise<OidcStepUpStart> {
+  const response = await hostFetch(
+    `/v1/approvals/requests/${encodeURIComponent(requestId)}/step-up/oidc`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  return readJsonOrThrow(response);
+}
+
+export async function beginPasskeyOidcStepUp(body: {
+  return_to: string;
+}): Promise<OidcStepUpStart> {
+  const response = await hostFetch("/v1/passkeys/enrol/step-up/oidc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return readJsonOrThrow(response);
+}
+
+// ── OIDC step-up round-trip ───────────────────────────────────
+//
+// An SSO re-authentication leaves the page. Before it does, the page stores
+// what it was doing under the step-up id; when the IdP sends the browser back
+// with `?step_up=<id>`, the page reads it back and finishes the action.
+
+const STEP_UP_STORAGE_PREFIX = "omnigent.stepUp.";
+
+export type PendingStepUp =
+  | {
+      purpose: "approval";
+      request_id: string;
+      duration: ApprovalDuration;
+      scope: ApprovalScope;
+    }
+  | { purpose: "passkey_enrol"; name: string };
+
+export function rememberPendingStepUp(stepUpId: string, pending: PendingStepUp): void {
+  try {
+    sessionStorage.setItem(STEP_UP_STORAGE_PREFIX + stepUpId, JSON.stringify(pending));
+  } catch {
+    // Storage unavailable: the return trip cannot finish, and the user retries.
+  }
+}
+
+export function readPendingStepUp(stepUpId: string): PendingStepUp | null {
+  try {
+    const raw = sessionStorage.getItem(STEP_UP_STORAGE_PREFIX + stepUpId);
+    return raw ? (JSON.parse(raw) as PendingStepUp) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function forgetPendingStepUp(stepUpId: string): void {
+  try {
+    sessionStorage.removeItem(STEP_UP_STORAGE_PREFIX + stepUpId);
+  } catch {
+    // Nothing to clean up.
+  }
+}
+
+/** The `step_up` id the IdP round-trip brought back in the URL, if any. */
+export function currentStepUpId(): string | null {
+  return new URLSearchParams(window.location.search).get("step_up");
+}
+
+/** Drop `step_up` from the address bar so a reload does not retry a consumed step-up. */
+export function clearStepUpFromUrl(): void {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("step_up")) return;
+  url.searchParams.delete("step_up");
+  window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+}
+
+/** Leave for the identity provider's sign-in page (a step-up's `login_url`). */
+export function goToSignIn(loginUrl: string): void {
+  window.location.assign(loginUrl);
+}
+
+/** The current page as a same-origin return path, without a stale `step_up`. */
+export function currentReturnPath(): string {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("step_up");
+  return url.pathname + url.search;
 }
 
 export async function denyHardApproval(

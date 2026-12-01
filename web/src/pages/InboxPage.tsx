@@ -49,7 +49,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import type { Query } from "@tanstack/react-query";
 import type { Session } from "@/lib/types";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -68,7 +68,7 @@ import {
 } from "lucide-react";
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import { HardApprovalCard } from "@/components/blocks/HardApprovalCard";
-import { listPendingHardApprovals } from "@/lib/approvalsApi";
+import { HARD_APPROVALS_QUERY_KEY } from "@/hooks/useHardApprovals";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -260,21 +260,14 @@ export function InboxPage() {
     comments: commentInbox,
     automationInbox,
     inboxRows,
+    hardApprovals,
     identityReady,
   } = useSidebarData();
   // The header counts pending approvals only; the sidebar badge is a wider total.
-  const pendingCount = sumPendingApprovals(inboxRows);
+  const pendingCount = sumPendingApprovals(inboxRows) + hardApprovals.length;
   const navigate = useNavigate();
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
-  const approvalBrokerEnabled = isFeatureEnabled(serverInfo, "approval_broker");
-  const hardApprovalsQuery = useQuery({
-    queryKey: ["hard-approvals-pending"],
-    queryFn: listPendingHardApprovals,
-    enabled: approvalBrokerEnabled && identityReady,
-    refetchInterval: 3000,
-    retry: 1,
-  });
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
   const {
     available: advisorAvailable,
@@ -442,8 +435,7 @@ export function InboxPage() {
         ? listedSuggestions.filter(isAdvisorItem)
         : listedSuggestions
       : [];
-  const visibleHardApprovals =
-    showApprovals && approvalBrokerEnabled ? (hardApprovalsQuery.data ?? []) : [];
+  const visibleHardApprovals = showApprovals ? hardApprovals : [];
   const visibleCount =
     visibleHardApprovals.length +
     visibleApprovals.length +
@@ -1282,7 +1274,7 @@ export function InboxPage() {
               key={request.id}
               request={request}
               onResolved={() => {
-                void queryClient.invalidateQueries({ queryKey: ["hard-approvals-pending"] });
+                void queryClient.invalidateQueries({ queryKey: HARD_APPROVALS_QUERY_KEY });
               }}
             />
           ))}
