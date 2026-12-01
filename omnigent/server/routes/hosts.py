@@ -49,6 +49,7 @@ from omnigent.host.frames import (
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
+    CAP_SELF_UPDATE,
     CAP_TEXT_FILE_RANGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_RESOURCES_INTERVAL_S,
@@ -65,6 +66,7 @@ from omnigent.host.frames import (
     HostListDirFrame,
     HostRefreshHarnessesFrame,
     HostStoreSecretFrame,
+    HostUpdateFrame,
     classify_launch_refusal,
     encode_host_frame,
     optional_str_bool_map,
@@ -236,7 +238,67 @@ def _same_commit(left: str, right: str) -> bool:
     return left.startswith(right) or right.startswith(left)
 
 
-def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
+# An "Update now" that has not reported back after this long is dropped: the
+# updater restarted the host and the restart did not land on the target.
+_UPDATE_PROGRESS_TTL_S = 900.0
+
+
+def _public_update_progress(
+    progress: dict[str, Any] | None, target: str, now: float
+) -> dict[str, Any] | None:
+    """The part of a host's "Update now" progress the banner may show.
+
+    :param progress: The registry's record, ``None`` when never clicked.
+    :param target: The commit the host should run now; progress for another
+        target is from an earlier round and is dropped.
+    :param now: Epoch seconds.
+    :returns: ``{"state", "message", "exit_code"}``, or ``None``.
+    """
+    if progress is None or progress.get("target") != target:
+        return None
+    if progress.get("state") == "updating" and now - float(progress.get("at", 0)) > (
+        _UPDATE_PROGRESS_TTL_S
+    ):
+        return None
+    return {
+        "state": progress.get("state"),
+        "message": progress.get("message") or "",
+        "exit_code": progress.get("exit_code"),
+    }
+
+
+def _settle_update_progress(
+    host_registry: HostRegistry, host_id: str, conn: HostConnection | None
+) -> None:
+    """Close out an "Update now" the host's reconnect has answered.
+
+    A host on the target build needs no record. A host that reconnected after the
+    click and still runs another build was restarted by an updater that did not
+    land on the target: the banner says so instead of showing "Updating" forever.
+    """
+    progress = host_registry.update_progress(host_id)
+    if progress is None or conn is None:
+        return
+    update = _host_update(conn.hello)
+    if update is None:
+        host_registry.clear_update_progress(host_id)
+    elif progress.get("state") == "updating" and conn.connected_at > float(progress.get("at", 0)):
+        host_registry.record_update_progress(
+            host_id,
+            {
+                **progress,
+                "state": "failed",
+                "message": f"The host restarted but still runs {update['current']}.",
+                "at": time.time(),
+            },
+        )
+
+
+def _host_update(
+    hello: HostHelloFrame | None,
+    progress: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
     """Describe the update a connected host needs, or ``None`` when it needs none.
 
     A host on another commit than ``OMNIGENT_DEPLOY_COMMIT`` is outdated, and so
@@ -244,9 +306,13 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
     ``None`` for a host not connected here, or when the deploy sets no commit.
 
     :param hello: The host's connect hello, ``None`` when not connected here.
-    :returns: ``{"current": ..., "target": ..., "command": ...}`` — the short
-        commit the host runs and should run, and the deploy's update command
-        (``None`` when it sets none) — or ``None``.
+    :param progress: The registry's "Update now" record for this host, if any.
+    :param now: Epoch seconds; defaults to the clock.
+    :returns: ``{"current": ..., "target": ..., "command": ..., "can_update": ...,
+        "progress": ...}`` — the short commit the host runs and should run, the
+        deploy's update command (``None`` when it sets none), whether the host's
+        owner configured an updater the banner may trigger, and how the last
+        click went (``None`` before one) — or ``None``.
     """
     target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
     if hello is None or not target_commit:
@@ -255,7 +321,15 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
         return None
     current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
     command = (os.environ.get(_DEPLOY_UPDATE_COMMAND_ENV) or "").strip() or None
-    return {"current": current, "target": target_commit[:9], "command": command}
+    return {
+        "current": current,
+        "target": target_commit[:9],
+        "command": command,
+        "can_update": CAP_SELF_UPDATE in hello.capabilities,
+        "progress": _public_update_progress(
+            progress, target_commit[:9], time.time() if now is None else now
+        ),
+    }
 
 
 def _host_policy_summary(
@@ -1103,12 +1177,13 @@ def create_hosts_router(
         """
         conn = host_registry.get(host_id)
         hello = conn.hello if conn is not None else None
+        _settle_update_progress(host_registry, host_id, conn)
         return {
             "home_dir": hello.home_dir if hello else None,
             "version": hello.version if hello else None,
             "commit": hello.commit if hello else None,
             "stale_adopted_runners": hello.stale_adopted_runners if hello else None,
-            "update": _host_update(hello),
+            "update": _host_update(hello, host_registry.update_progress(host_id)),
             "resources": _host_resources(conn, time.time()),
         }
 
@@ -2346,6 +2421,61 @@ def create_hosts_router(
             "object": "repository",
             "path": result.get("path"),
         }
+
+    @router.post("/hosts/{host_id}/update", status_code=202)
+    async def update_host(request: Request, host_id: str) -> dict[str, Any]:
+        """Ask a host to run the updater its owner configured, aimed at the target build.
+
+        Only the host's owner may ask. The server sends the host only the target
+        commit (never a command); the host runs its own configured updater and the
+        outcome shows in ``GET /v1/hosts`` under ``update.progress``.
+        """
+        host, conn = await _connected_owned_host(
+            request=request,
+            host_id=host_id,
+            auth_provider=auth_provider,
+            host_registry=host_registry,
+            host_store=host_store,
+        )
+        update = _host_update(conn.hello, host_registry.update_progress(host.host_id))
+        if update is None:
+            raise HTTPException(status_code=409, detail="host already runs the target build")
+        if not update["can_update"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"host '{conn.hello.name}' has no updater configured; "
+                    "run the update command on it"
+                ),
+            )
+        if update["progress"] is not None and update["progress"]["state"] == "updating":
+            raise HTTPException(
+                status_code=409, detail="an update is already running on this host"
+            )
+        target = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()[:9]
+        request_id = secrets.token_hex(8)
+        host_registry.record_update_progress(
+            host.host_id,
+            {
+                "state": "updating",
+                "target": target,
+                "request_id": request_id,
+                "message": "",
+                "exit_code": None,
+                "error": None,
+                "at": time.time(),
+            },
+        )
+        try:
+            host_registry.send_text(
+                conn, encode_host_frame(HostUpdateFrame(request_id=request_id, target=target))
+            )
+        except ConnectionError as exc:
+            host_registry.clear_update_progress(host.host_id)
+            raise HTTPException(
+                status_code=502, detail=f"host '{host.host_id}' connection lost"
+            ) from exc
+        return {"object": "host_update", "state": "updating", "target": target}
 
     @router.post("/hosts/{host_id}/harnesses/refresh")
     async def refresh_host_harnesses(

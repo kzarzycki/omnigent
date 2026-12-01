@@ -64,6 +64,18 @@ export interface HostUpdate {
   target: string;
   /** The deploy's command that updates a host; null when it sets none. */
   command: string | null;
+  /** True when the host's owner configured an updater the banner may start. */
+  can_update?: boolean;
+  /** How the last "Update now" is going; null before a click. */
+  progress?: HostUpdateProgress | null;
+}
+
+export interface HostUpdateProgress {
+  /** "finished" is an updater that exited 0 without the host reaching the target. */
+  state: "updating" | "finished" | "failed";
+  /** The updater's last lines, or the reason it failed. */
+  message: string;
+  exit_code: number | null;
 }
 
 export interface HarnessAccountProvider {
@@ -112,6 +124,8 @@ interface UseHostsOptions {
    *  this; other consumers keep the 30 s stale window to avoid an app-wide bump
    *  in `/v1/hosts` volume on refocus. */
   refetchOnFocus?: boolean;
+  /** Poll every few seconds, while an "Update now" runs, instead of each minute. */
+  fastPoll?: boolean;
 }
 
 export function useHosts(options: UseHostsOptions = {}) {
@@ -137,7 +151,24 @@ export function useHosts(options: UseHostsOptions = {}) {
     // interval remains the in-tab fallback.
     staleTime: refetchOnFocus ? 0 : 30_000,
     refetchOnWindowFocus: refetchOnFocus,
-    refetchInterval: enabled ? 60_000 : false,
+    refetchInterval: enabled ? (options.fastPoll ? 3_000 : 60_000) : false,
+  });
+}
+
+/** Ask a host to run its configured updater, aimed at the server's target build. */
+export async function updateHost(hostId: string): Promise<void> {
+  const res = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}/update`, {
+    method: "POST",
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+export function useUpdateHost(hostId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => updateHost(hostId),
+    // The host list now carries update.progress = "updating".
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["hosts"] }),
   });
 }
 
