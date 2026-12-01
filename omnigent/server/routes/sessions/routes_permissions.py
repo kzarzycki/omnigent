@@ -410,8 +410,8 @@ def _to_agent_object(
 
     :param agent: The runtime agent entity.
     :param cache: Agent cache, or ``None`` in test setups.
-    :param terminals_override: Selected host's shell inventory. Applied only
-        when the loaded spec is a recognized native wrapper.
+    :param terminals_override: Selected host's shell inventory. Replaces the spec's
+        declared terminals; the caller applies it only to native-harness agents.
     :param mcp_selection: Session MCP selection labels, when called for a session.
     :param mcp_registry_editable: Whether the caller can change session MCP selections.
     :param mcp_servers_editable: Whether the authenticated caller may mutate

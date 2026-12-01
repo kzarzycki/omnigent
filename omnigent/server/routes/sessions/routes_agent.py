@@ -29,6 +29,7 @@ from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentEr
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX, selected_mcp_spec
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+from omnigent.native.native_coding_agents import native_coding_agent_for_spec
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
@@ -82,9 +83,9 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _handle_mcp_tools_list,
+    _load_agent_spec_for_session,
     _mcp_error_response,
     _mcp_ok_response,
-    _native_coding_agent_for_session,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _handle_mcp_tools_call,
@@ -167,10 +168,13 @@ def register_agent_routes(
             conversation=conv,
         )
         terminals_override = None
+        spec = await asyncio.to_thread(
+            _load_agent_spec_for_session, conv, agent_store, agent, agent_cache=agent_cache
+        )
         if (
             conv.host_id is not None
             and host_registry is not None
-            and _native_coding_agent_for_session(conv) is not None
+            and native_coding_agent_for_spec(spec) is not None
         ):
             normalized = host_interactive_shells_for_request(
                 conv.host_id,
