@@ -881,7 +881,16 @@ def cached_pr_info(
     """
     if session_id is None:
         return _with_account_rights(pr_info(root, pr_url=pr_url), account_rights)
-    key = (root, session_id, pr_url, _SERVER_TRACKING.get())
+    from omnigent.runner import github_resource
+
+    # A background refresh returns stripped data; it must not answer a foreground poll.
+    key = (
+        root,
+        session_id,
+        pr_url,
+        _SERVER_TRACKING.get(),
+        github_resource._background_read.get(),
+    )
     version = SessionPrRegistry(session_id).version()
     requested_at = time.monotonic()
     with _PANEL_READ_LOCK:

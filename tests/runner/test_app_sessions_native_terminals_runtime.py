@@ -3942,7 +3942,9 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
     assert workspace_key in settings_data.get("trustedWorkspaces", [])
-    assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
+    allowed = settings_data.get("permissions", {}).get("allow", [])
+    assert "mcp(omnigent/sys_session_list)" in allowed
+    assert "mcp(omnigent/*)" not in allowed
     assert settings_data.get("showFeedbackSurvey") is False
 
 

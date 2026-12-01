@@ -252,7 +252,7 @@ describe("QuickPickCommandPalette's Show more", () => {
     fireEvent.change(input, { target: { value: "kestrel" } });
     await waitFor(() => expect(activeLabel(input)).toContain("Message match 1"));
     press(input, "Enter");
-    expect(navigate).toHaveBeenLastCalledWith("/c/m1");
+    expect(navigate).toHaveBeenLastCalledWith("/c/m1?find=kestrel");
   });
 
   it("starts from the top row after a close and reopen", async () => {
@@ -284,7 +284,7 @@ describe("QuickPickCommandPalette's Show more", () => {
     await screen.findByRole("option", { name: /Message match 1/ });
     await waitFor(() => expect(activeLabel(input)).toContain("Message match 1"));
     press(input, "Enter");
-    expect(navigate).toHaveBeenLastCalledWith("/c/m1");
+    expect(navigate).toHaveBeenLastCalledWith("/c/m1?find=kestrel");
   });
 });
 

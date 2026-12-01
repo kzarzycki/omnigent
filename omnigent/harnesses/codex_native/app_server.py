@@ -39,6 +39,7 @@ from websockets.exceptions import ConnectionClosed
 
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
+from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -424,6 +425,11 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     # Host skills
     "load_skill": "Loads host skills; outside codex's framework pre-approval set.",
     "read_skill_file": "Reads host skill files; outside codex's framework pre-approval set.",
+    # Gadgets
+    **dict.fromkeys(
+        sorted(GADGET_TOOL_NAMES),
+        "Gadget tools create, edit and publish gadgets; requires approval in codex.",
+    ),
 }
 
 #: Relay tools a plain (non-routed) codex session withholds from pre-approval,

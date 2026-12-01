@@ -17,6 +17,7 @@ import pytest
 
 import omnigent.harnesses.antigravity_native.bridge as _mod
 from omnigent.harnesses.antigravity_native.bridge import (
+    _AGY_MCP_ALLOW_RULES,
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AntigravityNativeBridgeState,
@@ -2373,7 +2374,7 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
     assert isolated["model"] == "session-pick"
     assert "theme" not in isolated
-    assert isolated["permissions"]["allow"] == ["mcp(omnigent/*)"]
+    assert isolated["permissions"]["allow"] == list(_AGY_MCP_ALLOW_RULES)
 
 
 def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
@@ -2403,7 +2404,7 @@ def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
     assert isolated["theme"] == "dark"
     assert isolated["permissions"] == {
-        "allow": ["mcp(other/*)", "mcp(omnigent/*)"],
+        "allow": ["mcp(other/*)", *_AGY_MCP_ALLOW_RULES],
         "ask": ["shell(git push *)", "mcp(omnigent/*)"],
         "deny": ["shell(rm -rf *)", "mcp(omnigent/memory_search)"],
     }
@@ -2480,7 +2481,7 @@ def test_seed_isolated_agy_home_populates_empty_settings_json(
     seed_isolated_agy_home(bridge_dir)
 
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
-    assert isolated["permissions"] == {"allow": ["mcp(omnigent/*)"]}
+    assert isolated["permissions"] == {"allow": list(_AGY_MCP_ALLOW_RULES)}
 
 
 @pytest.mark.parametrize(

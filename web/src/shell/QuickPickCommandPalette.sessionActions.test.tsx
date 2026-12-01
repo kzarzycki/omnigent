@@ -32,6 +32,7 @@ import {
 const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
   useNavigate: () => navigate,
+  useParams: () => ({}),
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -51,6 +52,7 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
     useConversations: (...args: unknown[]) => useConversations(...args),
     useSessionSearch: (...args: unknown[]) => useSessionSearch(...args),
     useProjects: () => ({ data: [] }),
+    isSearchTimeout: () => false,
     isSessionDeleting,
     PINNED_CONVERSATIONS_KEY,
   };

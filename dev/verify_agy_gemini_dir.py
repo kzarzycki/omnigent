@@ -168,7 +168,8 @@ def main() -> int:
             relay.get("command") == sys.executable
             and relay.get("args") == expected_args
             and "enabledTools" not in relay
-            and allowed.count("mcp(omnigent/*)") == 1
+            and allowed.count("mcp(omnigent/sys_session_list)") == 1
+            and "mcp(omnigent/*)" not in allowed
         ):
             print("PASS  isolated relay command, unrestricted discovery and permission rule")
         else:

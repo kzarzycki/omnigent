@@ -13,6 +13,7 @@ import { PULL_REQUEST_NOT_FOUND, QuickPickCommandPalette } from "./QuickPickComm
 const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
   useNavigate: () => navigate,
+  useParams: () => ({}),
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -24,6 +25,7 @@ vi.mock("@/hooks/useConversations", () => ({
   useConversations: (...args: unknown[]) => useConversations(...args),
   useSessionSearch: (...args: unknown[]) => useSessionSearch(...args),
   useProjects: () => ({ data: [] }),
+  isSearchTimeout: () => false,
 }));
 
 beforeEach(() => {

@@ -2281,7 +2281,7 @@ function FileViewerBody({
                   activeSelection={activeSelection}
                   onSetActiveSelection={handleSetActiveSelection}
                   pendingBodyRef={pendingBodyRef}
-                  panelOpen={open}
+                  panelOpen={findActive}
                   mediaActive={onScreen}
                   searchOpen={searchOpen}
                   setSearchOpen={setSearchOpen}

@@ -850,7 +850,10 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
         (iso_gemini / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")
     )
     assert iso_settings["showFeedbackSurvey"] is False
-    assert "mcp(omnigent/*)" in iso_settings["permissions"]["allow"]
+    allowed = iso_settings["permissions"]["allow"]
+    assert "mcp(omnigent/sys_session_list)" in allowed
+    assert "mcp(omnigent/*)" not in allowed
+    assert "mcp(omnigent/sys_files_upload)" not in allowed
     assert user_settings.read_text(encoding="utf-8") == '{"model":"gemini-3-pro"}'
     warning = capsys.readouterr().err
     assert ("Warning:" in warning) is (startup_case != "authored")

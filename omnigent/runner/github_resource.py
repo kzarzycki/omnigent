@@ -1471,6 +1471,8 @@ _FINISHED_PR_TTL_SECONDS = 6 * 3600.0
 _ACCOUNTS_TTL_SECONDS = 30.0
 # A failed read is remembered briefly so waiters on one lock don't each retry ``gh``.
 _FAILED_READ_TTL_SECONDS = 5.0
+# How often a waiter on a cross-process read lock checks whether the holder went stale.
+_SINGLE_FLIGHT_POLL_SECONDS = 0.05
 
 # Set for the server's own refreshes, which need no conversation (comments, timeline).
 _background_read: ContextVar[bool] = ContextVar("github_background_read", default=False)
@@ -1694,14 +1696,27 @@ def _pr_read(root: str, reference: PullRequestRef) -> tuple[str | None, str | No
 
 @contextmanager
 def _single_flight(key: tuple[str, ...]) -> Iterator[None]:
-    """Let one process at a time fill ``key``; the others wait, then find it cached."""
+    """Let one process at a time fill ``key``; the others wait, then find it cached.
+
+    The holder stamps the lock file when it starts. A waiter stops waiting once a write
+    invalidated ``key``'s PR after that stamp, since the holder's read is stale and a
+    read begun now must not queue behind it.
+    """
     descriptor = None
     try:
         lock_path = _cache_path(key).with_suffix(".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         if fcntl is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os.utime(descriptor)
+                    break
+                except BlockingIOError:
+                    if _invalidated_since(key) >= os.fstat(descriptor).st_mtime:
+                        break
+                    time.sleep(_SINGLE_FLIGHT_POLL_SECONDS)
     except OSError:
         _logger.debug("github_resource: could not lock a cached read", exc_info=True)
     try:

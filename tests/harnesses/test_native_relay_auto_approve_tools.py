@@ -189,7 +189,9 @@ def test_native_harness_allowlists_match_shared_relay_registry(tmp_path: Path) -
         assert destructive_or_permission_tool not in codex_plain
         assert destructive_or_permission_tool not in codex_routed
 
-    assert "sys_session_stop" not in cursor_approved
-    assert "sys_session_resolve_elicitation" not in cursor_approved
+    from omnigent.harnesses.antigravity_native.bridge import _AGY_AUTO_APPROVE_TOOLS
+
+    assert "sys_session_stop" not in _AGY_AUTO_APPROVE_TOOLS
+    assert "sys_session_resolve_elicitation" not in _AGY_AUTO_APPROVE_TOOLS
     assert "sys_session_stop" not in codex_plain
     assert "sys_session_stop" not in codex_routed

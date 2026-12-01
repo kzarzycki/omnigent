@@ -4411,7 +4411,8 @@ async def test_antigravity_native_relay_advertises_and_delivers_sys_session_mess
     config_path = antigravity_native_bridge.write_mcp_config(bridge_dir)
     mcp_config = json.loads(config_path.read_text(encoding="utf-8"))
     omnigent_server = mcp_config["mcpServers"]["omnigent"]
-    assert "sys_session_message" in omnigent_server["enabledTools"]
+    # agy exposes every relay tool; no ``enabledTools`` visibility filter is written.
+    assert "enabledTools" not in omnigent_server
     assert str(bridge_dir) in omnigent_server["args"]
 
     spec = AgentSpec(spec_version=1) if with_spec else None

@@ -371,8 +371,29 @@ _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
 # agy auto-approves MCP calls via ``permissions.allow`` in settings.json (NOT
 # ``enabledTools`` in mcp_config.json, which is a visibility allowlist that
-# hides omitted tools). Omnigent's server-side policy/elicitation stays active.
-_AGY_MCP_ALLOW_RULE = f"mcp({_MCP_SERVER_NAME}/*)"
+# hides omitted tools). Only the read-only tools below are auto-approved, so
+# mutating, sending and execution tools still prompt in agy; all relay tools
+# also stay under Omnigent's server-side policy/elicitation gate.
+_AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
+    "list_comments",
+    "sys_agent_get",
+    "sys_agent_list",
+    "sys_host_inspect_workspace",
+    "sys_host_list",
+    "sys_host_read_file",
+    "sys_list_models",
+    "sys_policy_registry",
+    "sys_project_list",
+    "sys_read_answer",
+    "sys_session_get_history",
+    "sys_session_get_info",
+    "sys_session_list",
+    "sys_terminal_list",
+    "sys_terminal_read",
+)
+_AGY_MCP_ALLOW_RULES: tuple[str, ...] = tuple(
+    f"mcp({_MCP_SERVER_NAME}/{tool})" for tool in _AGY_AUTO_APPROVE_TOOLS
+)
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
@@ -473,7 +494,7 @@ def build_mcp_config(
     under top-level ``mcpServers``. ``enabledTools`` is intentionally omitted so
     agy exposes every tool dynamically advertised by ``serve-mcp``; agy-side
     auto-approval is configured separately in isolated ``settings.json`` via
-    :data:`_AGY_MCP_ALLOW_RULE`.
+    :data:`_AGY_MCP_ALLOW_RULES`.
     The server command is the SAME shared relay claude/codex/cursor use:
     ``<python> -I -m omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>``.
 
@@ -766,7 +787,7 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
 def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the Omnigent relay.
 
-    Merges :data:`_AGY_MCP_ALLOW_RULE` without disturbing existing permission
+    Merges :data:`_AGY_MCP_ALLOW_RULES` without disturbing existing permission
     rules or other keys. Malformed or non-object files are left untouched.
 
     :param bridge_dir: The session-owned bridge directory.
@@ -833,9 +854,10 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
         )
         return
 
-    if _AGY_MCP_ALLOW_RULE in allow:
+    missing = [rule for rule in _AGY_MCP_ALLOW_RULES if rule not in allow]
+    if not missing:
         return
-    allow.append(_AGY_MCP_ALLOW_RULE)
+    allow.extend(missing)
     perms["allow"] = allow
     data["permissions"] = perms
 
