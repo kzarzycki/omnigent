@@ -569,7 +569,9 @@ def create_approvals_router(
                 credential=body.credential,
                 password=body.password,
                 step_up_id=body.step_up_id,
-                browser_secret=browser_secret_from(request),
+                browser_secret=browser_secret_from(
+                    request, secure=step_up_cookies_secure(auth_provider)
+                ),
             )
         except ApprovalNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -29,6 +29,7 @@ from jwt.algorithms import RSAAlgorithm
 from starlette.responses import Response as StarletteResponse
 
 from omnigent.errors import OmnigentError
+from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.admin_list import AdminList
 from omnigent.server.approval_broker import (
     STEP_UP_OIDC_PROOF_ID,
@@ -274,9 +275,21 @@ class _OidcHarness:
 
 @pytest.fixture
 def oidc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_OidcHarness]:
+    yield from _build_oidc(tmp_path, monkeypatch, _oidc_config())
+
+
+@pytest.fixture
+def oidc_https(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_OidcHarness]:
+    """An HTTPS-configured server reached over plain HTTP, like one behind a TLS proxy."""
+    config = _oidc_config(redirect_uri="https://testserver/auth/callback")
+    yield from _build_oidc(tmp_path, monkeypatch, config)
+
+
+def _build_oidc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: OIDCConfig
+) -> Iterator[_OidcHarness]:
     db_uri = f"sqlite:///{tmp_path / 'stepup.db'}"
     idp = _Idp()
-    config = _oidc_config()
     provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
     broker = ApprovalBroker(
         SqlAlchemyApprovalStore(db_uri),
@@ -800,3 +813,75 @@ def test_step_up_cookies_secure_follows_the_auth_config() -> None:
     assert step_up_cookies_secure(https) is True
     assert step_up_cookies_secure(http) is False
     assert step_up_cookies_secure(None) is None
+
+
+_HOST_COOKIE = "__Host-omnigent_step_up_browser"
+
+
+def _assert_host_cookie(response: httpx.Response) -> str:
+    """Assert the response set the hardened step-up cookie; return its value."""
+    header = next(
+        h for h in response.headers.get_list("set-cookie") if h.startswith(f"{_HOST_COOKIE}=")
+    )
+    lowered = header.lower()
+    assert "; secure" in lowered and "; httponly" in lowered and "samesite=lax" in lowered
+    assert "path=/" in lowered and "domain" not in lowered
+    assert not any(
+        h.startswith(f"{STEP_UP_BROWSER_COOKIE}=") for h in response.headers.get_list("set-cookie")
+    )
+    return header.split("=", 1)[1].split(";", 1)[0]
+
+
+def test_https_config_behind_a_proxy_hardens_the_approval_step_up_cookie(
+    oidc_https: _OidcHarness,
+) -> None:
+    """The route sets ``__Host-`` + Secure from the config though the request is plain http."""
+    _future, req_id = oidc_https.park()
+    begin = oidc_https.client.post(f"/v1/approvals/requests/{req_id}/step-up/oidc", json=_ONCE)
+    assert begin.status_code == 200, begin.text
+    secret = _assert_host_cookie(begin)
+    login_url = begin.json()["login_url"]
+    client = oidc_https.client
+
+    # The jar will not resend a Secure cookie over http; present it by hand, as a proxy would.
+    client.cookies.delete(_HOST_COOKIE)
+    # A tossed, unprefixed cookie is not the browser binding: login refuses it.
+    client.cookies.set(STEP_UP_BROWSER_COOKIE, secret)
+    assert client.get(login_url, follow_redirects=False).status_code == 403
+    client.cookies.delete(STEP_UP_BROWSER_COOKIE)
+    # The __Host- cookie is.
+    client.cookies.set(_HOST_COOKIE, secret)
+    assert client.get(login_url, follow_redirects=False).status_code == 302
+
+
+def test_https_config_behind_a_proxy_hardens_the_passkey_enrol_step_up_cookie(
+    oidc_https: _OidcHarness,
+) -> None:
+    started = oidc_https.client.post("/v1/passkeys/enrol/step-up/oidc", json={"return_to": "/"})
+    assert started.status_code == 200, started.text
+    _assert_host_cookie(started)
+
+
+def test_step_up_cookies_secure_reads_the_accounts_config() -> None:
+    def provider(base_url: str) -> UnifiedAuthProvider:
+        accounts = AccountsConfig(
+            cookie_secret=_COOKIE_SECRET,
+            session_ttl_hours=8,
+            base_url=base_url,
+            init_admin_password=None,
+            invite_ttl_seconds=60,
+            magic_ttl_seconds=60,
+        )
+        return UnifiedAuthProvider(source="accounts", accounts_config=accounts)
+
+    assert step_up_cookies_secure(provider("https://x.test")) is True
+    assert step_up_cookies_secure(provider("http://localhost:8080")) is False
+
+
+def test_https_step_up_ignores_an_unprefixed_cookie() -> None:
+    tossed = _FakeRequest(cookies={STEP_UP_BROWSER_COOKIE: "evil"})
+    assert browser_secret_from(tossed, secure=True) is None
+    assert browser_secret_from(tossed, secure=False) == "evil"
+    # bind_browser does not adopt a tossed secret either.
+    secret, _ = _bound_cookie(tossed, secure=True)
+    assert secret != "evil"

@@ -114,9 +114,19 @@ def _browser_digest(browser_secret: str | None) -> str | None:
     return hashlib.sha256(browser_secret.encode("utf-8")).hexdigest()
 
 
-def browser_secret_from(request: Any) -> str | None:
-    """Return the step-up browser cookie a request carries, if any."""
-    for name in (STEP_UP_BROWSER_COOKIE_SECURE, STEP_UP_BROWSER_COOKIE):
+def browser_secret_from(request: Any, *, secure: bool | None = None) -> str | None:
+    """Return the step-up browser cookie a request carries, if any.
+
+    Under HTTPS (``secure=True``) only the ``__Host-`` cookie counts: an unprefixed one can be
+    tossed from a sibling subdomain, so it is ignored. Over HTTP only the plain name counts.
+    ``None`` (config unknown) accepts either.
+    """
+    names = {
+        True: (STEP_UP_BROWSER_COOKIE_SECURE,),
+        False: (STEP_UP_BROWSER_COOKIE,),
+        None: (STEP_UP_BROWSER_COOKIE_SECURE, STEP_UP_BROWSER_COOKIE),
+    }[secure]
+    for name in names:
         value = request.cookies.get(name)
         if isinstance(value, str) and value:
             return value
@@ -144,11 +154,11 @@ def bind_browser(request: Any, response: Any, *, secure: bool | None = None) -> 
         :func:`step_up_cookies_secure`. ``None`` falls back to the request scheme.
         Plain HTTP (local dev) gets the unprefixed name, since browsers drop ``__Host-`` there.
     """
-    secret = browser_secret_from(request)
-    if secret is None:
-        secret = secrets.token_urlsafe(32)
     if secure is None:
         secure = request.url.scheme == "https"
+    secret = browser_secret_from(request, secure=secure)
+    if secret is None:
+        secret = secrets.token_urlsafe(32)
     response.set_cookie(
         key=STEP_UP_BROWSER_COOKIE_SECURE if secure else STEP_UP_BROWSER_COOKIE,
         value=secret,

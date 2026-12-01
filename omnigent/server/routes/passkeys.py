@@ -197,7 +197,9 @@ def create_passkeys_router(
                     user_id=owner,
                     purpose="passkey_enrol",
                     binding=passkey_enrol_binding(owner),
-                    browser_secret=browser_secret_from(request),
+                    browser_secret=browser_secret_from(
+                        request, secure=step_up_cookies_secure(auth_provider)
+                    ),
                 )
             except StepUpError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
