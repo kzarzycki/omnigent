@@ -12078,7 +12078,9 @@ def _osudo_executable_argv() -> list[str]:
     ``sudo``'s ``secure_path`` drops ``~/.local/bin`` (where ``uv tool install`` puts
     ``omnigent``), so a bare ``omnigent`` fails with "command not found".
     """
-    candidates = [os.path.realpath(sys.argv[0]) if sys.argv and sys.argv[0] else ""]
+    # A bare argv[0] ("omnigent") is a PATH lookup, never a file in the working directory.
+    argv0 = sys.argv[0] if sys.argv else ""
+    candidates = [os.path.realpath(argv0) if os.path.dirname(argv0) else ""]
     for name in ("omnigent", "omni"):
         found = shutil.which(name)
         if found:
@@ -12093,7 +12095,9 @@ def _osudo_executable_argv() -> list[str]:
             and os.path.isfile(candidate)
         ):
             return [candidate]
-    return [os.path.realpath(sys.executable), "-m", "omnigent"]
+    # abspath, not realpath: a venv's python is a symlink and only finds the venv's
+    # packages when started through that link (PEP 405).
+    return [os.path.abspath(sys.executable), "-m", "omnigent"]
 
 
 def _osudo_sudo_install_args(
@@ -12218,6 +12222,11 @@ def host_osudo_install(
     from omnigent.chat import _remote_headers
     from omnigent.util.tls import client_ssl_context
 
+    if os.geteuid() == 0 and delete_token_file and token_file is not None:
+        # Runs when the command ends, even if resolving the target below fails.
+        root_token_file = token_file
+        ctx.call_on_close(lambda: root_token_file.unlink(missing_ok=True))
+
     base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
     resolved_user = username or os.environ.get("SUDO_USER") or getpass.getuser()
 
@@ -12252,12 +12261,14 @@ def host_osudo_install(
             else _mint_osudo_token()
         )
         fd, tmp_name = tempfile.mkstemp(prefix="omnigent-osudo-token-")
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(token_value + "\n")
-        wrapped = bool((os.environ.get(WRAPPER_COMMAND_ENV) or "").strip())
-        run_sudo = not print_sudo and not wrapped and _stdin_is_interactive()
+        # The file stays only for a printed command, whose root side deletes it.
+        keep_tmp = False
         try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(token_value + "\n")
+            wrapped = bool((os.environ.get(WRAPPER_COMMAND_ENV) or "").strip())
+            run_sudo = not print_sudo and not wrapped and _stdin_is_interactive()
             exe = _osudo_executable_argv()
             install_args = _osudo_sudo_install_args(
                 server=base_url,
@@ -12272,7 +12283,10 @@ def host_osudo_install(
                 delete_token_file=not run_sudo,
             )
             if run_sudo:
-                click.echo(f"Minted osudo token to {tmp_name} (mode 0600); running sudo ...")
+                # stderr: stdout stays the root install's own output (valid with --json).
+                click.echo(
+                    f"Minted osudo token to {tmp_name} (mode 0600); running sudo ...", err=True
+                )
                 try:
                     completed = subprocess.run(["sudo", *exe, *install_args], check=False)
                 except FileNotFoundError as exc:
@@ -12282,42 +12296,40 @@ def host_osudo_install(
                     ) from exc
                 if completed.returncode != 0:
                     ctx.exit(completed.returncode)
-                return
-            shown = cli_invocation() if wrapped else " ".join(shlex.quote(part) for part in exe)
-            sudo_cmd = f"sudo {shown} " + " ".join(shlex.quote(a) for a in install_args)
-            click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
-            click.echo(
-                "Run as root to complete installation "
-                "(the temp token file is deleted when the install ends):"
-            )
-            click.echo(f"  {sudo_cmd}")
+            else:
+                shown = (
+                    cli_invocation() if wrapped else " ".join(shlex.quote(part) for part in exe)
+                )
+                sudo_cmd = f"sudo {shown} " + " ".join(shlex.quote(a) for a in install_args)
+                click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
+                click.echo(
+                    "Run as root to complete installation "
+                    "(the temp token file is deleted when the install ends):"
+                )
+                click.echo(f"  {sudo_cmd}")
+                keep_tmp = True
         finally:
-            # Printed commands keep the file for the root side (--delete-token-file).
-            if run_sudo:
+            if not keep_tmp:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name)
         return
 
-    try:
-        if token_file is not None:
-            token_value = token_file.read_text(encoding="utf-8").strip()
-        else:
-            token_value = _mint_osudo_token()
-        _host_osudo_install_as_root(
-            token_value=token_value,
-            base_url=base_url,
-            target_host_id=target_host_id,
-            resolved_user=resolved_user,
-            allowed_commands=allowed_commands,
-            allow_unattributed=allow_unattributed,
-            ca_bundle=ca_bundle,
-            python_executable=python_executable,
-            as_json=as_json,
-        )
-    finally:
-        if delete_token_file and token_file is not None:
-            with contextlib.suppress(OSError):
-                token_file.unlink()
+    token_value = (
+        token_file.read_text(encoding="utf-8").strip()
+        if token_file is not None
+        else _mint_osudo_token()
+    )
+    _host_osudo_install_as_root(
+        token_value=token_value,
+        base_url=base_url,
+        target_host_id=target_host_id,
+        resolved_user=resolved_user,
+        allowed_commands=allowed_commands,
+        allow_unattributed=allow_unattributed,
+        ca_bundle=ca_bundle,
+        python_executable=python_executable,
+        as_json=as_json,
+    )
 
 
 def _host_osudo_install_as_root(

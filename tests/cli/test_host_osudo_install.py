@@ -91,10 +91,27 @@ def test_executable_argv_is_absolute_and_never_bare(
     )
     assert _osudo_executable_argv() == [str(fake_omnigent.resolve())]
 
-    # Nothing resolvable: python -m omnigent, still absolute.
+    # Nothing resolvable: python -m omnigent through the venv's own (unresolved) python.
     monkeypatch.setattr("shutil.which", lambda name: None)
-    argv = _osudo_executable_argv()
-    assert os.path.isabs(argv[0]) and argv[1:] == ["-m", "omnigent"]
+    assert _osudo_executable_argv() == [os.path.abspath(sys.executable), "-m", "omnigent"]
+
+
+def test_bare_argv0_never_resolves_against_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hostile = tmp_path / "cwd"
+    hostile.mkdir()
+    planted = hostile / "omnigent"
+    planted.write_text("#!/bin/sh\n", encoding="utf-8")
+    planted.chmod(0o755)
+    trusted = tmp_path / "bin" / "omnigent"
+    trusted.parent.mkdir()
+    trusted.write_text("#!/bin/sh\n", encoding="utf-8")
+    trusted.chmod(0o755)
+    monkeypatch.chdir(hostile)
+    monkeypatch.setattr(sys, "argv", ["omnigent"])
+    monkeypatch.setattr("shutil.which", lambda name: str(trusted) if name == "omnigent" else None)
+    assert _osudo_executable_argv() == [str(trusted.resolve())]
 
 
 def test_install_args_carry_token_file_and_flags() -> None:
@@ -245,3 +262,56 @@ def test_root_side_delete_token_file_runs_even_when_install_fails(
     assert r1.exception is not None and keep.exists()  # not asked to delete it
     r2 = _invoke("--token-file", str(gone), "--delete-token-file")
     assert r2.exception is not None and not gone.exists()
+
+
+def test_status_line_goes_to_stderr_so_json_stdout_stays_clean(
+    fake_omnigent: Path, non_root: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_mod, "_stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0))
+    result = CliRunner().invoke(
+        host_osudo_install,
+        ["--user", "alice", "--allow", _ALLOW, "--json"],
+        obj={},
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+    assert "Minted osudo token" in result.stderr
+
+
+@pytest.mark.parametrize("stage", ["write", "executable", "print_args"])
+def test_temp_token_file_never_leaks_before_the_command_is_shown(
+    fake_omnigent: Path,
+    non_root: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    monkeypatch.setattr(cli_mod, "_stdin_is_interactive", lambda: False)
+    if stage == "write":
+        monkeypatch.setattr(os, "fchmod", lambda *a: (_ for _ in ()).throw(OSError("boom")))
+    elif stage == "executable":
+        monkeypatch.setattr(
+            cli_mod, "_osudo_executable_argv", lambda: (_ for _ in ()).throw(OSError("boom"))
+        )
+    else:
+        monkeypatch.setattr(
+            cli_mod, "_osudo_sudo_install_args", lambda **k: (_ for _ in ()).throw(OSError("boom"))
+        )
+    result = _invoke()
+    assert result.exit_code != 0
+    assert len(non_root) == 1 and not Path(non_root[0]).exists()
+
+
+def test_root_side_token_file_deleted_when_target_resolution_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def _no_target(ctx: Any, server: Any, host_id: Any) -> Any:
+        raise click.ClickException("no server")
+
+    monkeypatch.setattr(cli_mod, "_resolve_token_command_target", _no_target)
+    token = tmp_path / "tok"
+    token.write_text("tok\n", encoding="utf-8")
+    result = _invoke("--token-file", str(token), "--delete-token-file")
+    assert result.exit_code != 0 and not token.exists()

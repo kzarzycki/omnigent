@@ -2190,6 +2190,15 @@ class TerminalInstance:
                 )
                 self._recorded_tmux_pid: int | None = tmux_pid
 
+    def refresh_attribution_session(self, session_id: str) -> None:
+        """Keep the osudo terminal root naming the session that now owns this terminal."""
+        recorded_pid = getattr(self, "_recorded_tmux_pid", None)
+        if isinstance(recorded_pid, int):
+            with contextlib.suppress(Exception):
+                from omnigent.host.osudo.attribution import update_terminal_root_session
+
+                update_terminal_root_session(recorded_pid, session_id)
+
     async def send(
         self,
         text: str | None = None,

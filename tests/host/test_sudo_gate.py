@@ -1159,3 +1159,113 @@ def test_record_terminal_root_stores_session_and_socket(
     assert entry["session_id"] == "conv_agy"
     assert entry["socket_path"] == "/tmp/omnigent-terminal-x/tmux.sock"
     assert entry["runner_pid"] == 200
+
+
+def test_stamps_on_either_clock_match_a_live_process(tmp_path: Path) -> None:
+    """The runner registry may store boot-relative stamps (psutil 7) or wall-clock ones."""
+    procs = _agy_registry(tmp_path, registry_session=None, root_session="conv_agy")
+    base = 1_800_000_000.0
+    shifted = {
+        pid: ProcessInfo(
+            pid=info.pid,
+            ppid=info.ppid,
+            uid=info.uid,
+            started_at=info.started_at,
+            name=info.name,
+            sid=info.sid,
+            alt_started_at=base + info.started_at,
+        )
+        for pid, info in procs.items()
+    }
+    # Files written on the wall clock, process observed boot-relative first.
+    runners = tmp_path / "daemons" / "local.runners"
+    data = json.loads(runners.read_text())
+    data["runners"]["run_agy"]["started_at"] = base + 20.0
+    runners.write_text(json.dumps(data))
+    roots = tmp_path / "daemons" / "terminal-roots.json"
+    root_data = json.loads(roots.read_text())
+    root_data["500"]["tmux_started_at"] = base + 50.0
+    root_data["500"]["runner_started_at"] = base + 20.0
+    roots.write_text(json.dumps(root_data))
+    result = attribute_caller(
+        1000,
+        start_pid=503,
+        user_data_dir=tmp_path,
+        boot_id="boot-agy",
+        process_inspector=shifted.get,
+    )
+    assert result is not None and result.session_id == "conv_agy"
+
+
+def test_update_terminal_root_session_follows_a_session_transfer(tmp_path: Path) -> None:
+    from omnigent.host.osudo.attribution import update_terminal_root_session
+
+    procs = _agy_registry(tmp_path, registry_session=None, root_session="conv_old")
+    update_terminal_root_session(500, "conv_new", base_dir=tmp_path)
+    update_terminal_root_session(999, "conv_ignored", base_dir=tmp_path)  # unknown root: no-op
+    result = attribute_caller(
+        1000,
+        start_pid=503,
+        user_data_dir=tmp_path,
+        boot_id="boot-agy",
+        process_inspector=procs.get,
+    )
+    assert result is not None and result.session_id == "conv_new"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc and real psutil stamps")
+def test_real_registry_roots_and_inspector_attribute_a_late_bound_runner(
+    tmp_path: Path,
+) -> None:
+    """No mocked stamps: the daemon's RunnerRegistry, record_terminal_root and the gate agree."""
+    from omnigent.host.osudo.attribution import record_terminal_root
+    from omnigent.host.runner_registry import RunnerRegistry
+
+    runner = subprocess.Popen(["sleep", "60"])
+    # "tmux server" whose child plays the pane process that calls osudo.
+    server = subprocess.Popen(["sh", "-c", "sleep 60 & wait"])
+    try:
+        deadline = time.monotonic() + 5
+        children: list[Any] = []
+        import psutil
+
+        while not children and time.monotonic() < deadline:
+            children = psutil.Process(server.pid).children()
+            time.sleep(0.02)
+        assert children
+        caller_pid = children[0].pid
+
+        registry = RunnerRegistry(tmp_path / "daemons" / "local.runners")
+        registry.claim()
+        registry.add(
+            "run_agy",
+            runner.pid,
+            session_id=None,
+            log_path=tmp_path / "run.log",
+            connect_marker=None,
+        )
+        record_terminal_root(
+            tmux_pid=server.pid,
+            pane_leader_pid=None,
+            runner_pid=runner.pid,
+            base_dir=tmp_path,
+            session_id="conv_agy",
+            socket_path=tmp_path / "tmux.sock",
+        )
+
+        result = attribute_caller(
+            os.getuid(),
+            start_pid=caller_pid,
+            user_data_dir=tmp_path,
+            trust_checker=lambda path, uid: False,
+        )
+        assert result is not None
+        assert (result.session_id, result.method, result.verified) == (
+            "conv_agy",
+            "managed_tmux",
+            False,
+        )
+    finally:
+        for proc in (runner, server):
+            proc.kill()
+            proc.wait()
