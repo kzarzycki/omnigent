@@ -832,34 +832,73 @@ def _assert_host_cookie(response: httpx.Response) -> str:
     return header.split("=", 1)[1].split(";", 1)[0]
 
 
+def _present(client: TestClient, name: str, secret: str) -> None:
+    """Send only cookie *name*; a jar will not resend a Secure cookie over http."""
+    client.cookies.delete(_HOST_COOKIE)
+    client.cookies.delete(STEP_UP_BROWSER_COOKIE)
+    client.cookies.set(name, secret)
+
+
+def _https_reauth(h: _OidcHarness, begin: httpx.Response) -> str:
+    """Run login and callback for a step-up begun on an HTTPS config; return the step-up id.
+
+    Each hop first presents a tossed unprefixed cookie (refused), then the ``__Host-`` one.
+    """
+    assert begin.status_code == 200, begin.text
+    secret = _assert_host_cookie(begin)
+    client = h.client
+    _present(client, STEP_UP_BROWSER_COOKIE, secret)
+    assert client.get(begin.json()["login_url"], follow_redirects=False).status_code == 403
+    _present(client, _HOST_COOKIE, secret)
+    login = client.get(begin.json()["login_url"], follow_redirects=False)
+    assert login.status_code == 302, login.text
+    state_cookies = {}
+    for header in login.headers.get_list("set-cookie"):
+        name, _, rest = header.partition("=")
+        state_cookies[name] = rest.split(";", 1)[0]
+        client.cookies.set(name, state_cookies[name])
+    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    h.idp.issue(email=_ALICE, auth_time=int(time.time()))
+    callback_url = f"/auth/callback?code=auth-code&state={state}"
+    _present(client, STEP_UP_BROWSER_COOKIE, secret)
+    assert client.get(callback_url, follow_redirects=False).status_code == 403
+    for name, value in state_cookies.items():
+        client.cookies.set(name, value)
+    _present(client, _HOST_COOKIE, secret)
+    callback = client.get(callback_url, follow_redirects=False)
+    assert callback.status_code == 302, callback.text
+    return begin.json()["step_up_id"]
+
+
 def test_https_config_behind_a_proxy_hardens_the_approval_step_up_cookie(
     oidc_https: _OidcHarness,
 ) -> None:
-    """The route sets ``__Host-`` + Secure from the config though the request is plain http."""
+    """The routes set and enforce ``__Host-`` + Secure from the config though requests are http."""
     _future, req_id = oidc_https.park()
     begin = oidc_https.client.post(f"/v1/approvals/requests/{req_id}/step-up/oidc", json=_ONCE)
-    assert begin.status_code == 200, begin.text
-    secret = _assert_host_cookie(begin)
-    login_url = begin.json()["login_url"]
+    step_up_id = _https_reauth(oidc_https, begin)
     client = oidc_https.client
-
-    # The jar will not resend a Secure cookie over http; present it by hand, as a proxy would.
-    client.cookies.delete(_HOST_COOKIE)
-    # A tossed, unprefixed cookie is not the browser binding: login refuses it.
-    client.cookies.set(STEP_UP_BROWSER_COOKIE, secret)
-    assert client.get(login_url, follow_redirects=False).status_code == 403
-    client.cookies.delete(STEP_UP_BROWSER_COOKIE)
-    # The __Host- cookie is.
-    client.cookies.set(_HOST_COOKIE, secret)
-    assert client.get(login_url, follow_redirects=False).status_code == 302
+    secret = _assert_host_cookie(begin)
+    approve = f"/v1/approvals/requests/{req_id}/approve"
+    body = {**_ONCE, "step_up_id": step_up_id}
+    _present(client, STEP_UP_BROWSER_COOKIE, secret)
+    assert client.post(approve, json=body).status_code == 403
+    _present(client, _HOST_COOKIE, secret)
+    assert client.post(approve, json=body).status_code == 200
 
 
 def test_https_config_behind_a_proxy_hardens_the_passkey_enrol_step_up_cookie(
     oidc_https: _OidcHarness,
 ) -> None:
-    started = oidc_https.client.post("/v1/passkeys/enrol/step-up/oidc", json={"return_to": "/"})
-    assert started.status_code == 200, started.text
-    _assert_host_cookie(started)
+    client = oidc_https.client
+    started = client.post("/v1/passkeys/enrol/step-up/oidc", json={"return_to": "/"})
+    step_up_id = _https_reauth(oidc_https, started)
+    secret = _assert_host_cookie(started)
+    body = {"name": "Phone", "step_up_id": step_up_id}
+    _present(client, STEP_UP_BROWSER_COOKIE, secret)
+    assert client.post("/v1/passkeys/enrol/begin", json=body).status_code == 403
+    _present(client, _HOST_COOKIE, secret)
+    assert client.post("/v1/passkeys/enrol/begin", json=body).status_code == 200
 
 
 def test_step_up_cookies_secure_reads_the_accounts_config() -> None:
