@@ -177,6 +177,7 @@ class ToolManager:
         self._register_skill_tools()
         self._register_builtin_tools()
         self._register_sub_agent_tools()
+        self._register_host_tools()
         self._register_session_tools()
         self._register_agent_mgmt_tools()
         self._register_project_tools()
@@ -521,6 +522,10 @@ class ToolManager:
         (Cancellation uses the unified ``sys_cancel_task``; inspection
         is via inbox auto-delivery.)
         """
+        from omnigent.tools.builtins.session_control import (
+            SysSessionResolveElicitationTool,
+            SysSessionStopTool,
+        )
         from omnigent.tools.builtins.session_message import (
             SysSessionMessageTool,
             peer_session_messaging_enabled,
@@ -528,6 +533,11 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+        self._tools[SysSessionStopTool.name()] = SysSessionStopTool()
+        if self._spec.agent_elicitation_resolution:
+            self._tools[SysSessionResolveElicitationTool.name()] = (
+                SysSessionResolveElicitationTool()
+            )
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
@@ -573,6 +583,13 @@ class ToolManager:
         # alone only permits the specified sub-agent types.
         if self._spec.spawn:
             self._tools[SysSessionCreateTool.name()] = SysSessionCreateTool()
+
+    def _register_host_tools(self) -> None:
+        """Register always-on read-only host discovery and file-read tools."""
+        from omnigent.tools.builtins.hosts import HOST_TOOLS
+
+        for tool_class in HOST_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
 
     def _register_session_tools(self) -> None:
         """Register framework-owned tools for the current session."""

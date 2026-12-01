@@ -423,6 +423,9 @@ import {
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
+import { SettingsCredentialsSection } from "./settings/SettingsCredentialsSection";
+import { SettingsPasskeysSection } from "./settings/SettingsPasskeysSection";
+import { CircuitBreakerSettings } from "./CircuitBreakerSettings";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
 import { WidenWindowForRightSidebarControl } from "./settings/WidenWindowForRightSidebarControl";
@@ -502,6 +505,8 @@ export function SettingsPage() {
       {section === "general" && <GeneralSection />}
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
+      {section === "credentials" && <SettingsCredentialsSection />}
+      {section === "passkeys" && <SettingsPasskeysSection />}
       {section === "git" && <GitSection />}
       {section === "integrations" && <IntegrationsSection />}
       {section === "mcp" && (
@@ -2253,6 +2258,7 @@ function GeneralSection() {
   const thinkingSummaries = info !== "loading" && info.thinking_summaries === true;
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  const circuitBreaker = info !== "loading" && info.circuit_breaker_available === true;
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2290,6 +2296,11 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
+        {circuitBreaker && (
+          <SettingsGroup title="Circuit Breaker" testId="settings-group-circuit-breaker">
+            <CircuitBreakerSettings />
+          </SettingsGroup>
+        )}
         {supportsBrowser() && (
           <SettingsGroup title="Links" testId="settings-group-links">
             <OpenLinksInAppControl />

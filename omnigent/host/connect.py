@@ -160,7 +160,9 @@ from omnigent.host.frames import (
 from omnigent.host.git_clone import clone_repository
 from omnigent.host.git_worktree import (
     WorktreeError,
+    WorktreeInfo,
     create_worktree,
+    get_origin_url,
     list_worktrees,
     remove_worktree,
 )
@@ -237,6 +239,7 @@ from omnigent.process_logging import (
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
+    RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR,
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
     RUNNER_FINISH_WORK_SIGNAL,
@@ -1110,6 +1113,7 @@ def _build_runner_env(
     harness: str | None = None,
     mcp_disabled_servers_active_harnesses: list[str] | None = None,
     thinking_summaries: bool | None = None,
+    autocompact_tokens: int | None = None,
     interactive_shells: list[str] | None = None,
     host_owns_global_cleanup: bool = False,
     harness_tmp_parent: Path | None = None,
@@ -1147,6 +1151,8 @@ def _build_runner_env(
         at boot. ``None`` (unknown / older server) omits the stamp.
     :param thinking_summaries: ``True`` stamps the runner so Claude and Codex
         launch with thinking summaries; ``None`` or ``False`` leaves them as before.
+    :param autocompact_tokens: Optional positive integer auto-compaction token
+        cap from the server launch frame. ``None`` leaves harness defaults untouched.
     :param host_owns_global_cleanup: Whether an active host janitor owns the
         machine-global cleanup that standalone runners perform synchronously.
     :param harness_tmp_parent: Absolute harness socket root shared with the
@@ -1205,6 +1211,14 @@ def _build_runner_env(
     else:
         # The host's own environment never decides it; only the launch frame does.
         env.pop(RUNNER_THINKING_SUMMARIES_ENV_VAR, None)
+    if (
+        autocompact_tokens is not None
+        and not isinstance(autocompact_tokens, bool)
+        and autocompact_tokens > 0
+    ):
+        env[RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR] = str(autocompact_tokens)
+    else:
+        env.pop(RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR, None)
     if interactive_shells is not None:
         env[RUNNER_INTERACTIVE_SHELLS_ENV_VAR] = json.dumps(interactive_shells)
     return env
@@ -2455,6 +2469,7 @@ class HostProcess:
             harness=frame.harness,
             mcp_disabled_servers_active_harnesses=frame.mcp_disabled_servers_active_harnesses,
             thinking_summaries=frame.thinking_summaries,
+            autocompact_tokens=frame.autocompact_tokens,
             interactive_shells=self._interactive_shells,
             host_owns_global_cleanup=self._maintenance_janitor is not None,
             harness_tmp_parent=self._harness_tmp_parent,
@@ -3199,14 +3214,14 @@ class HostProcess:
         Dropping it marks the host offline until a reconnect presents one that works.
         Managed hosts are skipped because ``/v1/me`` does not accept their launch token.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+        from omnigent.host.identity import resolve_host_token
 
         ws = self._ws
         if (
             ws is None
             or ws is self._credentials_rejected_ws
             or self._credential_check_running
-            or os.environ.get(HOST_TOKEN_ENV_VAR)
+            or resolve_host_token()
         ):
             return
         self._credential_check_running = True
@@ -4745,7 +4760,17 @@ class HostProcess:
         except Exception:  # no catalog, never a crash
             _logger.warning("Antigravity model catalog unavailable", exc_info=True)
             return None
-        routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
+        routable: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            aliases = row.get("aliases")
+            candidates: list[object] = [row.get("id")]
+            if isinstance(aliases, list):
+                candidates.extend(aliases)
+            for candidate in candidates:
+                if isinstance(candidate, str) and candidate and candidate not in seen:
+                    seen.add(candidate)
+                    routable.append(candidate)
         return ModelOptionsResult(models=rows, routable_models=routable)
 
     async def _handle_model_options(
@@ -5362,15 +5387,20 @@ class HostProcess:
         :returns: Result frame with worktrees on success, or
             ``status: "failed"`` with an error message.
         """
+
+        def _list_with_origin() -> tuple[list[WorktreeInfo], str | None]:
+            listed = list_worktrees(
+                repo_path=frame.repo_path,
+                for_cleanup=frame.for_cleanup,
+            )
+            origin_url = get_origin_url(listed[0].path) if listed else None
+            return listed, origin_url
+
         try:
             # Pause the orphan reaper while git runs — see
             # _handle_create_worktree above and _reap_orphans_once.
             with self._host_subprocess_op():
-                worktrees = await asyncio.to_thread(
-                    list_worktrees,
-                    repo_path=frame.repo_path,
-                    for_cleanup=frame.for_cleanup,
-                )
+                worktrees, origin_url = await asyncio.to_thread(_list_with_origin)
         except WorktreeError as exc:
             return HostListWorktreesResultFrame(
                 request_id=frame.request_id,
@@ -5390,6 +5420,7 @@ class HostProcess:
                 }
                 for wt in worktrees
             ],
+            origin_url=origin_url,
         )
 
     async def _probe_configured_harnesses(
@@ -6235,7 +6266,7 @@ class HostProcess:
             managed-host token header or — only when a token could be
             minted — ``{"Authorization": "Bearer <token>"}``.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
+        from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER, resolve_host_token
         from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 
         # Identify as a first-party client so the server's WebSocket origin
@@ -6254,7 +6285,7 @@ class HostProcess:
             databricks_request_headers(self._server_url, host_id=self._identity.host_id)
         )
 
-        managed_token = os.environ.get(HOST_TOKEN_ENV_VAR)
+        managed_token = resolve_host_token()
         if managed_token:
             headers[MANAGED_HOST_TOKEN_HEADER] = managed_token
             # Behind an authenticating front door (Databricks Apps OAuth proxy)
@@ -6284,9 +6315,9 @@ class HostProcess:
         :returns: Current bearer token, or ``None`` when credentials are not
             available or this is a managed host authenticated by launch token.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+        from omnigent.host.identity import resolve_host_token
 
-        if os.environ.get(HOST_TOKEN_ENV_VAR):
+        if resolve_host_token():
             from omnigent.util.proxy_bearer import read_proxy_bearer
 
             return read_proxy_bearer(self._server_url)
@@ -6380,6 +6411,7 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            home_dir=str(Path.home()),
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7285,6 +7317,24 @@ def _serve_host_until_exit(
     from omnigent.host.databricks_credential import configure_host_databricks
 
     configure_host_databricks(server_url, identity.host_id)
+
+    # Provider-agnostic harness credential sync: materialize the owner's
+    # access-token-only subscription credentials (0600) and wipe revoked files
+    # on any managed/dynamic host (IS_SANDBOX=1, or OMNIGENT_HARNESS_CREDENTIAL_SYNC=1
+    # for other ephemeral hosts holding a host token). Best-effort and never fatal to
+    # host startup; no-op elsewhere or when credentials are not configured.
+    from omnigent.host.harness_credentials import (
+        configure_host_harnesses,
+        start_host_harness_refresh,
+    )
+
+    try:
+        harness_outcomes = configure_host_harnesses(server_url, identity.host_id)
+        if harness_outcomes:
+            _logger.info("Harness credential sync: %s", harness_outcomes)
+        start_host_harness_refresh(server_url, identity.host_id)
+    except Exception:
+        _logger.warning("Harness credential sync failed to start", exc_info=True)
     _generate_ucode_configs()
 
     if lifecycle_lock is None and daemon_target is not None:

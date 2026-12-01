@@ -369,45 +369,42 @@ _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
-# agy auto-approves a relay tool when it is named in the server's ``enabledTools``
-# allowlist (agy's per-server MCP schema; mirrors cursor's ``autoApprove``).
-# Omnigent's own TOOL_CALL policy + elicitation gate still applies on the server
-# side, so auto-approving the agy-side MCP gate only avoids a hidden in-terminal
-# prompt blocking the call before Omnigent ever sees it.
-_AGY_ENABLED_TOOLS = [
+#: Relay tools agy withholds from ``enabledTools``, mapped to each exclusion's
+#: reason. Note that ``enabledTools`` in ``mcp_config.json`` only filters which
+#: relay tools agy exposes (paired with ``disabledTools``); MCP auto-approval
+#: is controlled separately by ``permissions.allow`` rules
+#: ``mcp(omnigent/<tool>)`` in ``<gemini_dir>/antigravity-cli/settings.json``.
+#: All relay tools remain governed by Omnigent's server-side TOOL_CALL policy
+#: and elicitation gate.
+AGY_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
+    "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
+    "sys_session_resolve_elicitation": (
+        "Resolves another session's approval prompt; requires explicit approval."
+    ),
+    "sys_session_share": "Changes session access permissions; requires explicit approval.",
+}
+
+# Read-only subset of the enabled relay tools auto-approved via ``permissions.allow``
+# in the isolated ``settings.json`` so reads/lists never stall on an agy approval
+# card. Mutating, sending, and execution tools are intentionally excluded.
+_AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "list_comments",
-    "sys_add_policy",
-    "sys_agent_download",
     "sys_agent_get",
     "sys_agent_list",
-    "sys_ask_user_question",
-    "sys_call_async",
-    "sys_cancel_async",
-    "sys_cancel_task",
+    "sys_host_inspect_workspace",
+    "sys_host_list",
+    "sys_host_read_file",
     "sys_list_models",
-    "sys_os_edit",
-    "sys_os_read",
-    "sys_os_shell",
-    "sys_os_write",
     "sys_policy_registry",
     "sys_project_list",
-    "sys_project_update",
     "sys_read_answer",
-    "sys_resolve_question",
-    "sys_session_close",
-    "sys_session_create",
     "sys_session_get_history",
     "sys_session_get_info",
     "sys_session_list",
-    "sys_session_send",
-    "sys_session_update",
-    "sys_terminal_close",
-    "sys_terminal_launch",
     "sys_terminal_list",
     "sys_terminal_read",
-    "sys_terminal_send",
-    "update_comment",
-]
+)
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
@@ -505,8 +502,9 @@ def build_mcp_config(
 
     Mirrors cursor #742's :func:`omnigent.harnesses.cursor_native.bridge.build_mcp_config`
     but emits agy's per-server MCP schema (lowercase ``command`` / ``args`` /
-    ``env`` keys plus ``enabledTools``, agy's auto-approve allowlist — verified
-    against agy 1.0.12's config struct) under the top-level ``mcpServers`` key.
+    ``env`` keys plus ``enabledTools``, which filters which relay tools agy
+    exposes — MCP auto-approval is configured separately via ``permissions.allow``
+    in ``settings.json``) under the top-level ``mcpServers`` key.
     The server command is the SAME shared relay claude/codex/cursor use:
     ``<python> -I -m omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>``.
 
@@ -524,6 +522,8 @@ def build_mcp_config(
         defaults to the current interpreter (``sys.executable``).
     :returns: The ``mcp_config.json`` payload as a dict.
     """
+    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
+
     python = python_executable or sys.executable
     return {
         "mcpServers": {
@@ -537,7 +537,11 @@ def build_mcp_config(
                     "--bridge-dir",
                     str(bridge_dir),
                 ],
-                "enabledTools": list(_AGY_ENABLED_TOOLS),
+                # Derive from the relay's canonical builtin tool set so agy's
+                # auto-approve allowlist never drifts from what serve-mcp serves.
+                "enabledTools": list(
+                    native_relay_auto_approve_tools(exclude=AGY_EXCLUDED_AUTO_APPROVE_TOOLS)
+                ),
                 "env": {
                     "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                     # Pin the relay to the RUNNER's real home and data dir so its
@@ -686,6 +690,7 @@ def seed_isolated_agy_home(
             os.chmod(dst, 0o600)
 
     _seed_isolated_agy_settings(real_home, iso_gemini)
+    _seed_isolated_agy_mcp_permissions(iso_gemini)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -703,64 +708,90 @@ def seed_isolated_agy_home(
     return {}
 
 
+# First-run theme key verified against agy 1.5.19: ``colorScheme``
+# (CliSetting.ColorScheme, valid values include "dark"). Interaction data
+# sharing is stored server-side on the Google account and has no local setting
+# or interactive CLI flag in agy 1.5.19.
+_AGY_COLOR_SCHEME_SETTING = "colorScheme"
+_AGY_DEFAULT_COLOR_SCHEME = "dark"
+
+
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the user's real ``settings.json`` as the base of the isolated one.
+    """Seed the isolated ``settings.json`` from the user's real settings plus first-run theme.
 
     The real settings carry backend config agy needs at turn time — notably the
     ``gcp`` block (project + location) for GCP/enterprise logins, without which
-    every turn fails server-side with ``invalid location: ""``. Copied only when
-    the isolated file is absent so a re-seed never clobbers per-session edits
-    (the trust / survey seeders then merge their keys on top). Best-effort: a
-    failed copy only means agy runs without the user's settings.
+    every turn fails server-side with ``invalid location: ""``. A default
+    ``colorScheme`` is layered in when unset. When the real file exists but
+    cannot be parsed as a JSON object (e.g. JSONC with comments), its raw bytes
+    are copied verbatim so backend config such as ``gcp`` is never lost.
+    Written only when the isolated file is absent so a re-seed never clobbers
+    per-session edits. Best-effort and never modifies the real ``~/.gemini``.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     real_settings = real_home / ".gemini" / "antigravity-cli" / "settings.json"
     iso_settings = iso_gemini / "antigravity-cli" / "settings.json"
-    if real_settings.is_file() and not iso_settings.exists():
-        with contextlib.suppress(OSError):
-            iso_settings.write_bytes(real_settings.read_bytes())
-            os.chmod(iso_settings, 0o600)
+    if iso_settings.exists():
+        return
+    data: dict[str, object] = {}
+    if real_settings.is_file():
+        try:
+            raw_bytes = real_settings.read_bytes()
+        except OSError:
+            _logger.warning(
+                "Could not read user agy settings at %s; seeding isolated defaults",
+                real_settings,
+                exc_info=True,
+            )
+        else:
+            try:
+                loaded = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict):
+                data = loaded
+            else:
+                _logger.warning(
+                    "Could not parse user agy settings at %s; copying bytes verbatim",
+                    real_settings,
+                )
+                with contextlib.suppress(OSError):
+                    iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    iso_settings.write_bytes(raw_bytes)
+                    os.chmod(iso_settings, 0o600)
+                return
+    existing_scheme = data.get(_AGY_COLOR_SCHEME_SETTING)
+    if not (isinstance(existing_scheme, str) and existing_scheme.strip()):
+        data[_AGY_COLOR_SCHEME_SETTING] = _AGY_DEFAULT_COLOR_SCHEME
+    with contextlib.suppress(OSError):
+        iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(iso_settings, data)
+        os.chmod(iso_settings, 0o600)
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the onboarding-complete marker so the first-run wizard never blocks.
+    """Copy the user's real onboarding marker into the isolated cache when present.
 
-    The user's real marker is preferred: it carries auth-flow state the
-    synthetic default lacks (``enterpriseOnboardingComplete``,
-    ``previousAuthMethod``), without which an enterprise/GCP login re-enters
-    the first-run wizard and blocks TUI injection. The marker is intentionally
-    re-written on every seed (unlike the guarded settings copy): it is a
-    regenerable, non-secret wizard gate that agy does not meaningfully edit
-    per-session, so the freshest real-home state always wins.
-
-    The synthetic fallback (no real marker, e.g. a cleared agy cache) marks
-    BOTH onboarding flows complete: the marker's only job here is suppressing
-    an unhookable wizard on a headless launch, and ``enterpriseOnboardingComplete:
-    false`` verifiably re-triggers the wizard for enterprise/GCP accounts.
+    The real marker carries the user's completed onboarding and auth-flow state
+    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), which avoids
+    re-opening the wizard on hosts where the user already completed first run.
+    When no real marker exists, nothing is synthesized: ``agy`` has no local
+    setting or interactive CLI flag to turn interaction data sharing off, so
+    synthesizing a completed marker would silently skip the data-use screen.
+    Re-copied on every seed so the freshest real-home state wins.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
     real_onboarding = real_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    if not real_onboarding.is_file():
+        return
     with contextlib.suppress(OSError):
-        if real_onboarding.is_file():
-            onboarding.write_bytes(real_onboarding.read_bytes())
-        else:
-            onboarding.write_text(
-                json.dumps(
-                    {
-                        "consumerOnboardingComplete": True,
-                        "enterpriseOnboardingComplete": True,
-                        "onboardingComplete": True,
-                    },
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+        onboarding.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        onboarding.write_bytes(real_onboarding.read_bytes())
 
 
 def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:
@@ -874,6 +905,124 @@ _AGY_FEEDBACK_SURVEY_SETTING = "showFeedbackSurvey"
 _AGY_MODEL_PROVIDER_SETTING = "modelProvider"
 
 
+def _read_agy_settings(settings_path: Path, *, warn_suffix: str = "") -> dict[str, object] | None:
+    """Read an agy ``settings.json`` object, returning ``None`` if unreadable or malformed.
+
+    Returns ``{}`` when the file does not exist or is blank so callers can create
+    a fresh settings object. Existing-but-unreadable, non-UTF-8, malformed JSON,
+    or non-object files log a warning and return ``None`` so callers leave them
+    untouched.
+    """
+    try:
+        raw = settings_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        _logger.warning(
+            "could not read agy settings.json at %s; leaving it untouched",
+            settings_path,
+            exc_info=True,
+        )
+        return None
+    except UnicodeDecodeError:
+        _logger.warning(
+            "agy settings.json at %s is not valid UTF-8; leaving it untouched",
+            settings_path,
+        )
+        return None
+    if not raw.strip():
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        suffix = f" ({warn_suffix})" if warn_suffix else ""
+        _logger.warning(
+            "agy settings.json at %s is not valid JSON; leaving it untouched%s",
+            settings_path,
+            suffix,
+        )
+        return None
+    if not isinstance(loaded, dict):
+        _logger.warning(
+            "agy settings.json at %s is not a JSON object; leaving it untouched",
+            settings_path,
+        )
+        return None
+    return loaded
+
+
+def _write_agy_settings(
+    settings_path: Path,
+    data: dict[str, object],
+    *,
+    purpose: str = "",
+) -> None:
+    """Atomically write an agy ``settings.json`` object with mode ``0o600`` (best-effort)."""
+    try:
+        settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, settings_path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+    except OSError:
+        suffix = f" {purpose}" if purpose else ""
+        _logger.warning(
+            "could not write agy settings.json at %s%s",
+            settings_path,
+            suffix,
+            exc_info=True,
+        )
+
+
+def _seed_isolated_agy_mcp_permissions(iso_gemini: Path) -> None:
+    """Merge read-only Omnigent MCP allow rules into isolated agy ``settings.json``."""
+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
+    data = _read_agy_settings(settings_path)
+    if data is None:
+        return
+
+    raw_permissions = data.get("permissions")
+    if raw_permissions is None:
+        permissions: dict[str, object] = {}
+    elif isinstance(raw_permissions, dict):
+        permissions = dict(raw_permissions)
+    else:
+        _logger.warning(
+            "agy settings.json at %s has non-object permissions; leaving it untouched",
+            settings_path,
+        )
+        return
+
+    raw_allow = permissions.get("allow")
+    if raw_allow is None:
+        allow: list[object] = []
+    elif isinstance(raw_allow, list):
+        allow = list(raw_allow)
+    else:
+        _logger.warning(
+            "agy settings.json at %s has non-list permissions.allow; leaving it untouched",
+            settings_path,
+        )
+        return
+
+    rules = [f"mcp({_MCP_SERVER_NAME}/{tool})" for tool in _AGY_AUTO_APPROVE_TOOLS]
+    missing = [rule for rule in rules if rule not in allow]
+    if not missing:
+        return
+    allow.extend(missing)
+    permissions["allow"] = allow
+    data["permissions"] = permissions
+    _write_agy_settings(settings_path, data, purpose="to merge Omnigent MCP allow rules")
+
+
 def ensure_agy_feedback_survey_disabled(
     home: Path, *, launch_env: dict[str, str] | None = None
 ) -> None:
@@ -906,48 +1055,9 @@ def ensure_agy_feedback_survey_disabled(
     # than silently replacing the symlink with a regular one. strict=False is a no-op
     # for a normal or not-yet-existing path (it only resolves parent symlinks).
     settings_path = (home / ".gemini" / "antigravity-cli" / "settings.json").resolve(strict=False)
-    data: dict[str, object] = {}
-    try:
-        raw = settings_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raw = ""  # no settings yet -> create a fresh one carrying just this key
-    except OSError:
-        # An EXISTING but unreadable file (perms, stale NFS, …) must NOT be
-        # recreated from scratch — that would drop the user's real settings.
-        _logger.warning(
-            "could not read agy settings.json at %s; leaving it untouched",
-            settings_path,
-            exc_info=True,
-        )
+    data = _read_agy_settings(settings_path, warn_suffix="the feedback survey may still appear")
+    if data is None:
         return
-    except UnicodeDecodeError:
-        # read_text raises this (a ValueError, not an OSError) on non-UTF-8 bytes;
-        # treat it like malformed JSON and never clobber the file (mirrors the
-        # ``(OSError, ValueError)`` read guard in ensure_agy_onboarding_complete).
-        _logger.warning(
-            "agy settings.json at %s is not valid UTF-8; leaving it untouched",
-            settings_path,
-        )
-        return
-    if raw.strip():
-        try:
-            loaded = json.loads(raw)
-        except ValueError:
-            # json.JSONDecodeError subclasses ValueError; catch the supertype to
-            # match the decode-family guard in ensure_agy_onboarding_complete.
-            _logger.warning(
-                "agy settings.json at %s is not valid JSON; leaving it untouched "
-                "(the feedback survey may still appear)",
-                settings_path,
-            )
-            return
-        if not isinstance(loaded, dict):
-            _logger.warning(
-                "agy settings.json at %s is not a JSON object; leaving it untouched",
-                settings_path,
-            )
-            return
-        data = loaded
     desired: dict[str, object] = {_AGY_FEEDBACK_SURVEY_SETTING: False}
     environment = os.environ if launch_env is None else launch_env
     if (environment.get("GEMINI_API_KEY") or "").strip():
@@ -960,44 +1070,16 @@ def ensure_agy_feedback_survey_disabled(
     if not provider_removed and all(data.get(key) == value for key, value in desired.items()):
         return  # already disabled — avoid a needless rewrite
     data.update(desired)
-    # The write is atomic (mkstemp + os.replace) so a concurrent reader/writer never
-    # sees a torn file. Both launch paths pass the per-session isolated agy dir, so
-    # the only writer that can race here is the session's own agy; the idempotent
-    # short-circuit above makes every launch after the first disable read-only, and
-    # a clobbered value fails safe (lost trust is re-prompted, lost model defaults).
-    # A cross-process lock is intentionally not taken (agy would not honor it).
-    try:
-        settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())  # crash-safe, mirrors ensure_agy_onboarding_complete
-            os.replace(tmp_name, settings_path)
-        finally:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-    except OSError:
-        _logger.warning(
-            "could not write agy settings.json at %s to disable the feedback survey",
-            settings_path,
-            exc_info=True,
-        )
+    # Atomic write via mkstemp + os.replace; idempotent guard above keeps later launches read-only.
+    _write_agy_settings(settings_path, data, purpose="to disable the feedback survey")
 
 
 def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> None:
     """Add *workspace* to isolated agy ``trustedWorkspaces`` settings."""
     settings_path = iso_gemini / "antigravity-cli" / "settings.json"
-    data: dict[str, object] = {}
-    if settings_path.is_file():
-        try:
-            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            loaded = None
-        if isinstance(loaded, dict):
-            data = loaded
+    data = _read_agy_settings(settings_path)
+    if data is None:
+        return
     workspace_key = str(workspace.resolve())
     existing = data.get("trustedWorkspaces")
     trusted = list(existing) if isinstance(existing, list) else []
@@ -1005,10 +1087,7 @@ def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> Non
         return
     trusted.append(workspace_key)
     data["trustedWorkspaces"] = trusted
-    settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = settings_path.with_suffix(settings_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, settings_path)
+    _write_agy_settings(settings_path, data, purpose="to seed workspace trust")
 
 
 # Serializes bridge-state writes in this process, so a guarded conversation-id update
@@ -1230,6 +1309,17 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
+# Dismissible agy TUI overlays (/context, /skill, /rewind, /artifact) cover the
+# composer and advertise ``esc Close`` in their footer. Matching only the bottom
+# non-empty lines prevents earlier transcript text from triggering a false Escape.
+_AGY_OVERLAY_CLOSE_RE = re.compile(
+    r"(?:^|\s|[·•│|/])esc\s+close(?=$|\s{2,}|\s*[·•│|/])",
+    re.IGNORECASE,
+)
+_AGY_OVERLAY_FOOTER_LINES = 3
+_AGY_PROMPT_FOOTER_LINES = 5
+# How long to wait for the input box to reappear after dismissing an overlay.
+_OVERLAY_DISMISS_TIMEOUT_S = 2.0
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -1645,6 +1735,67 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
+def _agy_prompt_footer_visible(pane: str) -> bool:
+    """Return whether agy's idle or active composer footer is visible at the pane bottom."""
+    non_empty = [line.strip() for line in pane.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    footer = "\n".join(non_empty[-_AGY_PROMPT_FOOTER_LINES:])
+    return _AGY_IDLE_MARKER in footer or _AGY_ACTIVE_MARKER in footer
+
+
+def _is_dismissible_agy_overlay(pane: str) -> bool:
+    """
+    Return whether *pane* shows a dismissible agy TUI overlay (``esc Close``).
+
+    Matches interactive overlays such as ``/context``, ``/skill``, ``/rewind``,
+    and ``/artifact`` whose footer advertises ``esc Close`` while covering the
+    composer. Never matches when the idle/active composer footer is visible, on
+    approval/permission dialogs, or when ``esc Close`` appears only in earlier
+    transcript text or a ``>`` prompt line.
+    """
+    non_empty = [line.strip() for line in pane.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    prompt_footer = "\n".join(non_empty[-_AGY_PROMPT_FOOTER_LINES:])
+    if _AGY_IDLE_MARKER in prompt_footer or _AGY_ACTIVE_MARKER in prompt_footer:
+        return False
+    overlay_footer = non_empty[-_AGY_OVERLAY_FOOTER_LINES:]
+    return any(
+        not line.startswith(">") and _AGY_OVERLAY_CLOSE_RE.search(line) for line in overlay_footer
+    )
+
+
+def _dismiss_agy_overlay(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float = _OVERLAY_DISMISS_TIMEOUT_S,
+) -> bool:
+    """
+    Send ``Escape`` once if a dismissible ``esc Close`` overlay covers the composer.
+
+    Waits up to *timeout_s* for agy's input box footer to reappear after sending
+    ``Escape``. Returns ``False`` immediately without sending any key when no
+    dismissible overlay is detected (including during an active turn or an
+    approval/permission prompt).
+    """
+    pane = _capture_pane(socket_path, tmux_target)
+    if not _is_dismissible_agy_overlay(pane):
+        return False
+    _logger.info("antigravity-native: dismissing open agy TUI overlay before paste")
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Escape")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _session_alive(socket_path, tmux_target):
+            return True
+        updated = _capture_pane(socket_path, tmux_target)
+        if _agy_prompt_footer_visible(updated) and not _is_dismissible_agy_overlay(updated):
+            return True
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+    return True
+
+
 def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
@@ -1934,6 +2085,11 @@ def inject_user_message_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
+    _dismiss_agy_overlay(
+        socket_path,
+        tmux_target,
+        timeout_s=min(_OVERLAY_DISMISS_TIMEOUT_S, max(0.0, deadline - time.monotonic())),
+    )
     _wait_for_agy_prompt_ready(
         socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
     )
@@ -1956,6 +2112,7 @@ def inject_user_message_via_tui(
             _VERIFY_RETRY_INTERVAL_S,
         )
         time.sleep(_VERIFY_RETRY_INTERVAL_S)
+        _dismiss_agy_overlay(socket_path, tmux_target)
 
 
 def send_interaction_keys_via_tui(

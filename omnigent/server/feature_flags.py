@@ -66,6 +66,8 @@ class Feature(StrEnum):
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     FLOATING_PANES = "floating_panes"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
+    APPROVAL_BROKER = "approval_broker"
+    BURN_RATE_CIRCUIT_BREAKER = "burn_rate_circuit_breaker"
 
 
 class FeatureIntent(StrEnum):
@@ -386,6 +388,25 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Share one session-updates WebSocket between a browser's tabs",
         owner="web",
         review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.APPROVAL_BROKER,
+        description="Passkey-enforced approval broker, signed grants, and passkey enrolment",
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=True,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.BURN_RATE_CIRCUIT_BREAKER,
+        description=(
+            "Burn-rate monitor and circuit breaker that fences and interrupts a runaway "
+            "session; the burn_rate_circuit_breaker server config sets its mode"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
 )
 

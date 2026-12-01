@@ -145,6 +145,10 @@ def _entrypoint_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "0")
     monkeypatch.delenv("OMNIGENT_ARTIFACT_URI", raising=False)
     monkeypatch.delenv("OMNIGENT_MCP_REGISTRY", raising=False)
+    monkeypatch.delenv("OMNIGENT_CREDENTIAL_CIPHER", raising=False)
+    monkeypatch.delenv("OMNIGENT_CREDENTIAL_KEY_FILE", raising=False)
+    monkeypatch.delenv("OMNIGENT_CREDENTIAL_KMS_KEY_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_CREDENTIAL_VAULT_KEY", raising=False)
 
 
 def test_resolve_config_captures_s3_artifact_uri(
@@ -336,3 +340,24 @@ def test_build_app_mounts_mcp_registry_from_env(
 
     assert list(app.state.mcp_registry.services) == ["tracker"]
     assert "/v1/mcp-registry/services" in {route.path for route in app.routes}
+
+
+def test_build_app_mounts_harness_credentials_when_cipher_configured(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Docker entrypoint mounts harness credential routes iff a credential cipher is configured."""
+    app_without_cipher = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+    routes_without = {route.path for route in app_without_cipher.routes}
+    assert app_without_cipher.state.harness_credential_store is None
+    assert "/v1/credentials/harnesses" not in routes_without
+
+    key_file = tmp_path / "credential.key"
+    key_file.write_bytes(b"\x11" * 32)
+    monkeypatch.setenv("OMNIGENT_CREDENTIAL_KEY_FILE", str(key_file))
+
+    app_with_cipher = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+    routes_with = {route.path for route in app_with_cipher.routes}
+    assert app_with_cipher.state.harness_credential_store is not None
+    assert "/v1/credentials/harnesses" in routes_with
+    assert "/v1/hosts/{host_id}/credentials/harness/{harness}" in routes_with
+    assert "/v1/hosts/{host_id}/credentials/apikey/{family}" in routes_with

@@ -145,7 +145,7 @@ class SysReadAnswerTool(Tool):
 
 
 class SysResolveQuestionTool(Tool):
-    """Schema-only tool that resolves a question card posted by a descendant session."""
+    """Schema-only tool that resolves a question card on a descendant, owned peer, or self."""
 
     @classmethod
     def name(cls) -> str:
@@ -156,11 +156,11 @@ class SysResolveQuestionTool(Tool):
     def description(cls) -> str:
         """Return the LLM-facing description."""
         return (
-            f"Dismiss or answer a card a descendant session posted with "
-            f"{ASK_USER_QUESTION_TOOL_NAME} when its user is not going to. The descendant "
-            "is told that your session, not its user, resolved the card, and the UI shows "
-            "it as resolved by your session. Use it only when you can decide it yourself; "
-            "refused for a session that is not your descendant and for your own cards."
+            f"Dismiss or answer a card posted with {ASK_USER_QUESTION_TOOL_NAME} on a "
+            "descendant session or an owned peer session when its user is not going to, "
+            "or dismiss your own moot question card (answering your own card is strictly "
+            "refused). The asking session is told that your session, not its user, "
+            "resolved the card, and sys_read_answer reports status `resolved_by_session`."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -175,7 +175,10 @@ class SysResolveQuestionTool(Tool):
                     "properties": {
                         "session_id": {
                             "type": "string",
-                            "description": "The descendant session that posted the card.",
+                            "description": (
+                                "The session that posted the card (a descendant, an owned "
+                                "peer session, or your own session when dismissing)."
+                            ),
                             "minLength": 1,
                         },
                         "question_id": {
@@ -204,7 +207,7 @@ class SysResolveQuestionTool(Tool):
                         "note": {
                             "type": "string",
                             "maxLength": 500,
-                            "description": "Short reason shown to the descendant.",
+                            "description": "Short reason shown to the asking session.",
                         },
                     },
                     "required": ["session_id", "question_id", "action"],

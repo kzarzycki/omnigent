@@ -134,6 +134,7 @@ async def wt_setup(
                     status=reply.get("status", "ok"),
                     worktrees=reply.get("worktrees"),
                     error=reply.get("error"),
+                    origin_url=reply.get("origin_url"),
                 )
             await comm.send_input(
                 {"type": "websocket.receive", "text": encode_host_frame(reply_frame)}
@@ -276,3 +277,37 @@ async def test_list_worktrees_unknown_host_404(
         )
     # No host record exists for this id → 404, not 409 ("offline").
     assert resp.status_code == 404, resp.text
+
+
+async def test_list_worktrees_includes_origin_url_and_defaults_none_for_legacy(
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """GET /v1/hosts/{id}/worktrees surfaces redacted origin_url and None when omitted."""
+    app, _reg, _comm, replies = wt_setup
+    replies["/workspace/with-origin"] = {
+        "worktrees": [
+            {
+                "path": "/workspace/with-origin",
+                "branch": "main",
+                "is_main": True,
+                "detached": False,
+            }
+        ],
+        "origin_url": "https://github.com/example/project.git",
+    }
+    replies["/workspace/legacy"] = {
+        "worktrees": [
+            {"path": "/workspace/legacy", "branch": "main", "is_main": True, "detached": False}
+        ],
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        with_origin = await client.get(
+            f"/v1/hosts/{_HOST_ID}/worktrees", params={"path": "/workspace/with-origin"}
+        )
+        legacy = await client.get(
+            f"/v1/hosts/{_HOST_ID}/worktrees", params={"path": "/workspace/legacy"}
+        )
+    assert with_origin.status_code == 200, with_origin.text
+    assert with_origin.json()["origin_url"] == "https://github.com/example/project.git"
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["origin_url"] is None

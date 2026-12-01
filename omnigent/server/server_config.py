@@ -59,6 +59,8 @@ RESTRICT_TO_AGENT_NAMES_KEY = "restrict_to_agent_names"
 DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
 SESSION_RECAPS_KEY = "session_recaps"
+AUTOCOMPACT_TOKENS_KEY = "autocompact_tokens"
+ROLES_KEY = "roles"
 
 
 def resolve_config_path() -> Path | None:
@@ -243,6 +245,57 @@ def load_picker_curation(config: Mapping[str, Any]) -> PickerCuration:
 def session_recaps_enabled(config: Mapping[str, Any]) -> bool:
     """Whether turn ends write a recap ``status.line``; on unless ``session_recaps: false``."""
     return config.get(SESSION_RECAPS_KEY) is not False
+
+
+def load_autocompact_tokens(
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve the central ``autocompact_tokens`` cap from env or server config.
+
+    ``OMNIGENT_AUTOCOMPACT_TOKENS`` takes precedence over the ``autocompact_tokens``
+    YAML key when non-empty. Invalid or non-positive values log a warning and
+    resolve to ``None`` so harnesses keep their built-in defaults.
+    """
+    from omnigent.autocompact import AUTOCOMPACT_TOKENS_ENV_VAR, parse_autocompact_tokens
+
+    env = os.environ if environ is None else environ
+    raw_env = env.get(AUTOCOMPACT_TOKENS_ENV_VAR)
+    if raw_env is not None and raw_env.strip():
+        return parse_autocompact_tokens(raw_env, source=AUTOCOMPACT_TOKENS_ENV_VAR)
+    loaded = load_server_config() if config is None else config
+    return parse_autocompact_tokens(
+        loaded.get(AUTOCOMPACT_TOKENS_KEY),
+        source=f"server config {AUTOCOMPACT_TOKENS_KEY}",
+    )
+
+
+def load_role_autocompact_tokens(
+    role: str | None,
+    config: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Resolve ``roles.<role>.autocompact_tokens`` from the server config.
+
+    :param role: A session's ``omni.role`` label, e.g. ``"lead"``; any name works.
+    :param config: Loaded server config; read from disk when ``None``.
+    :returns: Positive token cap, or ``None`` when the role has no valid entry
+        (a bad or non-positive value logs a warning and is ignored).
+    """
+    from omnigent.autocompact import parse_autocompact_tokens
+
+    if not role:
+        return None
+    loaded = load_server_config() if config is None else config
+    roles = loaded.get(ROLES_KEY)
+    if not isinstance(roles, Mapping):
+        return None
+    entry = roles.get(role)
+    if not isinstance(entry, Mapping):
+        return None
+    return parse_autocompact_tokens(
+        entry.get(AUTOCOMPACT_TOKENS_KEY),
+        source=f"server config {ROLES_KEY}.{role}.{AUTOCOMPACT_TOKENS_KEY}",
+    )
 
 
 def _config_positive_int(key: str, default: int) -> int:

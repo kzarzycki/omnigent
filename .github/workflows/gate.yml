@@ -144,6 +144,16 @@ jobs:
           echo "Rerunning after $url (head $sha)." >> "$GITHUB_STEP_SUMMARY"
           { echo "failed=$failed"; echo "run=$url"; echo "sha=$sha"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
 
+      # The pack's `queue-select` (R6) on the draft: when every PR of the batch has an `affected-tests --record`
+      # pass for its head's tree and command, the tests below are already proved and are skipped; a PR
+      # without one, or any error, runs them. Undo: drop this step and the `if:` on "Run the checks".
+      - name: Read the batch's pass records
+        id: records
+        env:
+          DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash .claude/skills/cloud-dev/queue-skip.sh "$DRAFT_HEAD" "$BASE_SHA"
+
       # Peak memory of this shard's runner, for the job summary.
       - name: Sample memory
         run: |
@@ -153,6 +163,7 @@ jobs:
       # check-fast (mise.toml): check:all, then pytest on the tests the change touches. Shard 0 alone runs
       # check:all; the others install the same environment and run only their slice of the tests.
       - name: Run the checks
+        if: steps.records.outputs.skip != 'true'
         env:
           # The matrix's own size, so a shard dropped from the list is never silently skipped.
           AFFECTED_TESTS_SHARDS: ${{ strategy.job-total }}

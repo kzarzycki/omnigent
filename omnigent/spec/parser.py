@@ -361,6 +361,14 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # granting named users; ``public`` also allows ``__public__``
     # anonymous read.
     agent_session_sharing = _parse_share_policy(raw.get("agent_session_sharing"))
+    raw_elicitation_resolution = raw.get("agent_elicitation_resolution", False)
+    if not isinstance(raw_elicitation_resolution, bool):
+        raise OmnigentError(
+            "top-level agent_elicitation_resolution: must be a boolean; "
+            f"got {raw_elicitation_resolution!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    agent_elicitation_resolution = raw_elicitation_resolution
 
     # Honor ``prompt:`` as the legacy alias for ``instructions:`` (per
     # ``_OMNIGENT_SYSTEM_PROMPT_KEYS``); ``instructions:`` wins if both set.
@@ -412,6 +420,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         spawn=spawn,
         tool_groups=tool_groups,
         agent_session_sharing=agent_session_sharing,
+        agent_elicitation_resolution=agent_elicitation_resolution,
     )
 
 
@@ -2447,6 +2456,12 @@ def _parse_compaction(
     """
     if raw is None:
         return None
+    raw_autocompact = raw.get("autocompact_tokens")
+    autocompact_tokens = (
+        _parse_int_field(raw_autocompact, "compaction.autocompact_tokens")
+        if raw_autocompact is not None
+        else None
+    )
     return CompactionConfig(
         trigger_threshold=_parse_float_field(
             raw.get("trigger_threshold", 0.8),
@@ -2456,6 +2471,7 @@ def _parse_compaction(
             raw.get("recent_window", 5),
             "compaction.recent_window",
         ),
+        autocompact_tokens=autocompact_tokens,
     )
 
 

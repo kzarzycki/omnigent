@@ -552,7 +552,9 @@ class SysSessionListTool(Tool):
             "Inspect via sys_agent_get / sys_session_get_info; use sys_session_send "
             "for children or sys_session_message for independent sessions. "
             "Pass agent_name to filter the global list to "
-            "sessions running that agent, and include_archived to also list "
+            "sessions running that agent, host_id to filter to a specific host, "
+            "updated_after (Unix epoch seconds) to list sessions updated at or "
+            "after a timestamp, and include_archived to also list "
             "archived sessions (marked archived). 'sessions' returns the newest 50 by "
             "default; when more remain, pass page.next_cursor as cursor to continue. "
             "sub_agents stays complete."
@@ -615,6 +617,23 @@ class SysSessionListTool(Tool):
                                 "(created_by_session_id is your session ID) in the "
                                 "global 'sessions' view, in one call where possible; "
                                 "sub_agents is then empty. Defaults to false."
+                            ),
+                        },
+                        "host_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional: filter the global 'sessions' list to "
+                                "sessions bound to this host_id. Does not affect "
+                                "'sub_agents'."
+                            ),
+                        },
+                        "updated_after": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional: filter the global 'sessions' list to "
+                                "sessions with updated_at >= this Unix epoch "
+                                "timestamp (seconds). Does not affect 'sub_agents'."
                             ),
                         },
                         "limit": {
@@ -736,14 +755,16 @@ class SysSessionGetInfoTool(Tool):
         return (
             "Return a session's metadata: lifecycle status, whether it is "
             "archived, title, "
-            "agent binding (id/name), runner binding + connectivity, "
-            "host + configured harness readiness, reasoning effort, model, "
+            "agent binding (id/name), harness, labels, runner binding + "
+            "connectivity, host + configured harness readiness, reasoning "
+            "effort, model, "
             "permission_mode (the mode it is in now, named as "
             "sys_session_create's permission_mode names it; a mode that skips "
             "approval shows only if the session launched in it; null when its "
             "harness has no permission modes or the mode is unknown), "
-            "parent session, workspace, project_id, project_name, "
-            "persisted last-activity time, and outstanding approval "
+            "parent and root conversation IDs, workspace, project_id, "
+            "project_name, creation and last-activity timestamps, last task "
+            "error, pending input count, and outstanding approval "
             "prompts. Pass include_usage: true to add a usage object with "
             "cost so far (total_cost_usd) and token totals, overall and per "
             "model. Usage counts the session and the sub-agents it started; "
@@ -1217,6 +1238,25 @@ class SysSessionCreateTool(Tool):
                                 "with the workflow skill."
                             ),
                         },
+                        "mcp_registry_services": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional list of registered MCP gateway service IDs to attach to "
+                                "the new session (e.g. ['openrun']). Omit to inherit the caller's "
+                                "connected registry services or use the agent's defaults."
+                            ),
+                        },
+                        "labels": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                            "description": (
+                                "Optional labels for the new session, e.g. "
+                                "{'omni.role': 'worker'}; reserved keys are refused. "
+                                "The new session also inherits this session's labels "
+                                "whose key starts with 'inherit.', unless it sets them here."
+                            ),
+                        },
                     },
                     # Only the always-optional fields are listed in
                     # ``required`` (none): the agent_id-vs-config_path
@@ -1231,12 +1271,52 @@ class SysSessionCreateTool(Tool):
 # ── Check / result helpers ────────────────────────────
 
 
+def classify_message_origin(
+    role: str | None,
+    *,
+    is_meta: bool,
+    sender_session_id: str | None,
+    created_by: str | None,
+) -> str:
+    """Return authoritative message origin: assistant, session, human, or system."""
+    if role == "assistant":
+        return "assistant"
+    if role == "user":
+        if is_meta:
+            return "system"
+        if sender_session_id:
+            return "session"
+        if created_by:
+            return "human"
+    return "system"
+
+
+def _validate_history_pagination_args(
+    args: dict[str, Any],
+) -> tuple[str | None, str | None, str | None] | str:
+    """Validate optional ``before``, ``after``, and ``order`` history arguments."""
+    before = args.get("before")
+    if before is not None and (not isinstance(before, str) or not before.strip()):
+        return json.dumps({"error": "before must be a non-empty item ID string"})
+    after = args.get("after")
+    if after is not None and (not isinstance(after, str) or not after.strip()):
+        return json.dumps({"error": "after must be a non-empty item ID string"})
+    order = args.get("order")
+    if order is not None and order not in ("asc", "desc"):
+        return json.dumps({"error": "order must be 'asc' or 'desc'"})
+    return (
+        before.strip() if isinstance(before, str) else None,
+        after.strip() if isinstance(after, str) else None,
+        order,
+    )
+
+
 def _project_activity_item(
     item: ConversationItem,
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
-) -> dict[str, str | None]:
+) -> dict[str, Any]:
     """
     Project a conversation item into a compact dict.
 
@@ -1252,14 +1332,16 @@ def _project_activity_item(
     :param max_chars: Maximum characters retained in each content field.
     :param offset_chars: Characters skipped from the start of each
         content field before the window is taken.
-    :returns: A compact dict with ``role``, ``type``, and
-        content fields.
+    :returns: A compact dict with ``id``, ``created_at``, ``role``,
+        ``type``, and content/provenance fields.
     """
     # Convert Pydantic model to dict so .get() works uniformly
     # across all data types (MessageData, FunctionCallData, etc.).
     data = item.data.model_dump()
+    base: dict[str, Any] = {"id": item.id, "created_at": item.created_at}
     if item.type == "function_call":
         return {
+            **base,
             "role": "assistant",
             "type": "tool_call",
             "name": data.get("name"),
@@ -1271,6 +1353,7 @@ def _project_activity_item(
         }
     if item.type == "function_call_output":
         return {
+            **base,
             "role": "tool",
             "type": "tool_result",
             "name": data.get("name"),
@@ -1280,7 +1363,7 @@ def _project_activity_item(
                 offset_chars=offset_chars,
             ),
         }
-    # Message item — extract role and text content.
+    # Message item — extract role, text content, and authoritative provenance.
     role = data.get("role", "unknown")
     text_parts: list[str] = []
     for block in data.get("content", []):
@@ -1290,15 +1373,33 @@ def _project_activity_item(
                 text_parts.append(text)
         elif isinstance(block, str):
             text_parts.append(block)
-    return {
+    is_meta = data.get("is_meta") is True
+    raw_sender = data.get("sender_session_id")
+    sender_session_id = raw_sender if isinstance(raw_sender, str) and raw_sender else None
+    created_by = item.created_by if isinstance(item.created_by, str) and item.created_by else None
+    projected: dict[str, Any] = {
+        **base,
         "role": role,
         "type": "text",
+        "origin": classify_message_origin(
+            role if isinstance(role, str) else None,
+            is_meta=is_meta,
+            sender_session_id=sender_session_id,
+            created_by=created_by,
+        ),
         "content": _truncate(
             "\n".join(text_parts),
             max_chars=max_chars,
             offset_chars=offset_chars,
         ),
     }
+    if created_by is not None:
+        projected["created_by"] = created_by
+    if sender_session_id is not None:
+        projected["sender_session_id"] = sender_session_id
+    if is_meta:
+        projected["is_meta"] = True
+    return projected
 
 
 def _truncate(
@@ -1724,14 +1825,17 @@ class SysSessionGetHistoryTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Read the most recent items from a session's conversation "
-            "without sending input. Global read — any session you can "
-            "access (not just sub-agents in your spawn tree), bounded "
-            "by the server's per-user permission model. Returns the "
-            "tail of conversation items (assistant/user messages, tool "
-            "calls, tool results) in chronological order. Returns "
-            "session_not_found if conversation_id is unknown, or "
-            "session_out_of_tree if the server denies read access."
+            "Read items from a session's conversation without sending input. "
+            "Global read — any session you can access (not just sub-agents in "
+            "your spawn tree), bounded by the server's per-user permission "
+            "model. By default (when before, after, and order are omitted) "
+            "returns the newest tail in chronological order; pass before, "
+            "after, and/or order ('asc' or 'desc') to paginate with first_id, "
+            "last_id, and has_more. Each item includes id and created_at, and "
+            "messages include authoritative origin ('human', 'session', "
+            "'system', or 'assistant'). Returns session_not_found if "
+            "conversation_id is unknown, or session_out_of_tree if the server "
+            "denies read access."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -1796,6 +1900,30 @@ class SysSessionGetHistoryTool(Tool):
                                 "until the ' [truncated]' suffix disappears."
                             ),
                         },
+                        "before": {
+                            "type": "string",
+                            "description": (
+                                "Optional item ID cursor — return items before "
+                                "this item ID in the requested order."
+                            ),
+                        },
+                        "after": {
+                            "type": "string",
+                            "description": (
+                                "Optional item ID cursor — return items after "
+                                "this item ID in the requested order."
+                            ),
+                        },
+                        "order": {
+                            "type": "string",
+                            "enum": ["asc", "desc"],
+                            "description": (
+                                "Optional sort order: 'asc' (oldest-first) or "
+                                "'desc' (newest-first). Omit along with before "
+                                "and after to read the newest tail in "
+                                "chronological order."
+                            ),
+                        },
                     },
                     "required": ["conversation_id"],
                     "additionalProperties": False,
@@ -1840,20 +1968,43 @@ class SysSessionGetHistoryTool(Tool):
         )
         if isinstance(content_offset_chars, str):
             return content_offset_chars
-        page = resolution.conv_store.list_items(
-            resolution.child.id,
-            limit=tail_items,
-            order="desc",
-        )
-        # ``list_items(order="desc")`` returns newest-first; reverse
-        # to chronological order so the LLM reads top-to-bottom.
+        pagination = _validate_history_pagination_args(resolution.args)
+        if isinstance(pagination, str):
+            return pagination
+        before, after, order = pagination
+        default_tail = before is None and after is None and order is None
+        query_order = "desc" if default_tail else (order or "asc")
+        from sqlalchemy.exc import StatementError
+
+        from omnigent.errors import StaleCursorError
+        from omnigent.util.uuid import InvalidUuidError
+
+        try:
+            page = resolution.conv_store.list_items(
+                resolution.child.id,
+                limit=tail_items,
+                after=after,
+                before=before,
+                order=query_order,
+            )
+        except (ValueError, StaleCursorError) as exc:
+            return json.dumps({"error": str(exc)})
+        except StatementError as exc:
+            if isinstance(exc.orig, InvalidUuidError):
+                return json.dumps({"error": str(exc.orig)})
+            raise
+        # Default tail fetches newest-first then reverses to chronological so
+        # the LLM reads top-to-bottom; explicit cursors/order keep API order.
+        ordered_items = list(reversed(page.data)) if default_tail else list(page.data)
+        first_id = ordered_items[0].id if ordered_items else None
+        last_id = ordered_items[-1].id if ordered_items else None
         items: list[dict[str, Any]] = [
             _project_activity_item(
                 item,
                 max_chars=content_max_chars,
                 offset_chars=content_offset_chars,
             )
-            for item in reversed(page.data)
+            for item in ordered_items
         ]
         # The server's pending index imports ORM models for workspace scoping.
         from omnigent.runtime import pending_elicitations
@@ -1864,10 +2015,11 @@ class SysSessionGetHistoryTool(Tool):
         # show no sign it needs input. Append the index's outstanding
         # prompts after the stored tail — they are the most recent
         # thing the sub-agent did.
-        items.extend(
-            pending_elicitations.project_for_peek(event)
-            for event in pending_elicitations.snapshot_for(resolution.child.id)
-        )
+        if default_tail:
+            items.extend(
+                pending_elicitations.project_for_peek(event)
+                for event in pending_elicitations.snapshot_for(resolution.child.id)
+            )
         labelled = _agent_title_from_conversation(resolution.child)
         return json.dumps(
             {
@@ -1875,6 +2027,9 @@ class SysSessionGetHistoryTool(Tool):
                 "agent": labelled.agent,
                 "title": labelled.title,
                 "items": items,
+                "first_id": first_id,
+                "last_id": last_id,
+                "has_more": page.has_more,
             }
         )
 

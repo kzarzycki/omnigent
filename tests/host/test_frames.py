@@ -2398,6 +2398,41 @@ def test_list_worktrees_result_frame_accepts_legacy_entries_without_metadata() -
     assert decoded.worktrees == [
         {"path": "/repo", "branch": "main", "is_main": True, "detached": False}
     ]
+    assert decoded.origin_url is None
+
+
+def test_list_worktrees_result_frame_origin_url_round_trip() -> None:
+    """origin_url survives encode → decode on HostListWorktreesResultFrame."""
+    original = HostListWorktreesResultFrame(
+        request_id="req_wt_origin",
+        status="ok",
+        worktrees=[{"path": "/repo", "branch": "main", "is_main": True, "detached": False}],
+        origin_url="https://github.com/example/repo.git",
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert isinstance(decoded, HostListWorktreesResultFrame)
+    assert decoded == original
+    assert decoded.origin_url == "https://github.com/example/repo.git"
+
+
+def test_host_hello_home_dir_round_trip_and_legacy_default() -> None:
+    """HostHelloFrame carries home_dir and decodes legacy frames without it as None."""
+    original = HostHelloFrame(
+        version="0.1.0",
+        frame_protocol_version=1,
+        name="dev-box",
+        home_dir="/home/example",
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert isinstance(decoded, HostHelloFrame)
+    assert decoded.home_dir == "/home/example"
+
+    legacy_raw = (
+        '{"kind":"host.hello","version":"0.1.0","frame_protocol_version":1,"name":"old-box"}'
+    )
+    legacy = decode_host_frame(legacy_raw)
+    assert isinstance(legacy, HostHelloFrame)
+    assert legacy.home_dir is None
 
 
 def test_list_worktrees_result_frame_failure_round_trip() -> None:

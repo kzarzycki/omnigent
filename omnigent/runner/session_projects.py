@@ -11,13 +11,19 @@ from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.session_host import normalize_session_id
-from omnigent.stores.conversation_store import PINNED_LABEL_KEY, PROJECT_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    PINNED_LABEL_KEY,
+    PROJECT_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+)
 from omnigent.tools.builtins.session_projects import (
     MAX_LISTED_SESSIONS,
     MAX_PROJECT_ICON_LENGTH,
     MAX_PROJECT_NAME_LENGTH,
     MAX_SEARCH_LENGTH,
 )
+from omnigent.util.cost_plan import reserved_cost_control_keys
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -33,7 +39,8 @@ _CALLER_RUNNER_PARAMS = {
     "include_live_status": "false",
 }
 _CONCURRENT_NAME_READS = 8
-_SESSION_UPDATE_FIELDS = ("project", "title", "pinned", "archived")
+_SESSION_UPDATE_FIELDS = ("project", "title", "pinned", "archived", "labels")
+_MANAGED_PROJECT_LABEL_KEY = "omnigent.project"
 # Upper bound on pages walked when resolving a project or listing its members.
 _MAX_LOOKUP_PAGES = 20
 # /v1/info flags: the first covers only project filing, the second every other
@@ -322,7 +329,14 @@ async def execute_project_list(
     projects_have_more = bool(project_page.get("has_more"))
     return json.dumps(
         {
-            "projects": [{"name": p["name"], "id": p.get("id")} for p in projects],
+            "projects": [
+                {
+                    "name": p["name"],
+                    "id": p.get("id"),
+                    "config": p["config"] if isinstance(p.get("config"), dict) else {},
+                }
+                for p in projects
+            ],
             "projects_next_cursor": project_page.get("last_id") if projects_have_more else None,
             "sessions": sessions,
             "has_more": has_more,
@@ -350,14 +364,13 @@ def _refusal(response: httpx.Response) -> str:
 
 
 async def _updatable_snapshot(
-    client: httpx.AsyncClient, session_id: str, *, set_project: bool, archive_only: bool
+    client: httpx.AsyncClient, session_id: str, *, set_project: bool
 ) -> tuple[dict[str, Any] | None, str | None]:
     """
     Return ``(snapshot, None)`` for a session this tool may update, else ``(None, error)``.
 
-    A sub-agent session follows its parent for every field except archiving,
-    so it is updatable only when *archive_only* (the request is just
-    ``archived: true``).
+    A sub-agent session follows its parent's project, so only a project change
+    is refused for one; its other fields (archiving included) are its own.
     """
     try:
         snapshot = await client.get(
@@ -375,15 +388,10 @@ async def _updatable_snapshot(
             return None, "only the session's owner can change its project"
         return None, "only the session's owner can update it"
     parent = current.get("parent_session_id")
-    if parent and not archive_only:
-        if set_project:
-            return (
-                None,
-                f"sub-agent sessions follow their parent's project; update {parent} instead",
-            )
-        return None, (
-            "sub-agent sessions follow their parent; archived: true is the only change "
-            f"that applies to one, otherwise update {parent} instead"
+    if parent and set_project:
+        return (
+            None,
+            f"sub-agent sessions follow their parent's project; update {parent} instead",
         )
     representative = (current.get("family") or {}).get("representative_id")
     if set_project and representative and representative != current.get("id"):
@@ -410,6 +418,10 @@ def _session_changes(
         patch_labels[PINNED_LABEL_KEY] = str(int(time.time() * 1000)) if changes["pinned"] else ""
     if "archived" in changes and (current.get("archived") is True) != changes["archived"]:
         payload["archived"] = changes["archived"]
+    if "labels" in changes:
+        for key, value in changes["labels"].items():
+            if value == "" or labels.get(key) != value:
+                patch_labels[key] = value
     if patch_labels:
         payload["labels"] = patch_labels
     return payload
@@ -478,14 +490,28 @@ def _unchecked_server_error(tool_name: str, where: str) -> str:
     )
 
 
+def _is_direct_sub_agent_child(target: dict[str, Any], source_id: str) -> bool:
+    """Whether *target* is a direct non-side-chat ``sub_agent`` child of *source_id*."""
+    labels = target.get("labels") or {}
+    if labels.get(SIDE_CHAT_LABEL_KEY) == "1" or target.get("side_chat_parent_id"):
+        return False
+    return target.get("kind") == "sub_agent" and _same_session(
+        target.get("parent_session_id"), source_id
+    )
+
+
 async def _shares_runner(
     client: httpx.AsyncClient, target: dict[str, Any], source_id: str
 ) -> bool:
     """Whether archiving *target* would stop the calling session's runner too.
 
     A side chat can run on its parent's runner, so the archive stop of one
-    tears down the other. An unreadable caller counts as shared.
+    tears down the other. Direct ``sub_agent`` children are exempt because the
+    server's ``_owns_host_runner`` guard keeps their parent's runner running.
+    An unreadable caller counts as shared.
     """
+    if _is_direct_sub_agent_child(target, source_id):
+        return False
     runner_id = target.get("runner_id")
     if not runner_id:
         return False
@@ -522,6 +548,39 @@ def _validated_session_changes(args: dict[str, Any]) -> tuple[dict[str, Any], st
             changes[key] = args[key]
     if changes.get("archived") is True and changes.get("pinned") is True:
         return {}, "an archived session cannot be pinned; pass only archived"
+    if "labels" in args:
+        raw_labels = args["labels"]
+        if not isinstance(raw_labels, dict) or not raw_labels:
+            return {}, "labels must be a non-empty object mapping string keys to string values"
+        validated_labels: dict[str, str] = {}
+        for key, value in raw_labels.items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(value, str):
+                return {}, "labels must map non-empty string keys to string values"
+            if key == PINNED_LABEL_KEY:
+                return (
+                    {},
+                    f"use the 'pinned' parameter instead of setting {PINNED_LABEL_KEY!r} "
+                    "in labels",
+                )
+            if key in (_MANAGED_PROJECT_LABEL_KEY, PROJECT_LABEL_KEY):
+                return (
+                    {},
+                    f"use the 'project' parameter instead of setting {key!r} in labels",
+                )
+            if key == CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY:
+                return (
+                    {},
+                    f"label {key!r} cannot be modified via sys_session_update",
+                )
+            validated_labels[key] = value
+        reserved_cc = reserved_cost_control_keys(validated_labels)
+        if reserved_cc:
+            return (
+                {},
+                f"label {reserved_cc[0]!r} is policy-owned and cannot be modified via "
+                "sys_session_update",
+            )
+        changes["labels"] = validated_labels
     return changes, None
 
 
@@ -559,7 +618,7 @@ async def execute_session_update(
         return json.dumps(
             {
                 "session_id": session_id,
-                "error": "nothing to update: pass project, title, pinned or archived",
+                "error": "nothing to update: pass project, title, pinned, archived or labels",
             }
         )
     set_project = "project" in args
@@ -593,7 +652,6 @@ async def execute_session_update(
         client,
         canonical,
         set_project=set_project,
-        archive_only=not set_project and changes == {"archived": True},
     )
     if current is None:
         return json.dumps({"session_id": session_id, "error": error})

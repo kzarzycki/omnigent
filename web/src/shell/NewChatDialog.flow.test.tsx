@@ -3020,6 +3020,50 @@ describe("NewChatLandingScreen create flow", () => {
     expect(screen.queryByTestId("new-chat-landing-agy-skip-banner")).toBeNull();
   });
 
+  it("seeds antigravity-native to the server default permission mode and honors explicit opt-out", async () => {
+    setAgents([
+      agent({ id: "ag_agy", name: "antigravity-native-ui", display_name: "Antigravity" }),
+    ]);
+    vi.mocked(authenticatedFetch).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_agy" }),
+    } as unknown as Response);
+
+    const serverDefault = {
+      default_permission_modes: {
+        harnesses: { "antigravity-native": "skip" },
+        models: {},
+      },
+    };
+
+    renderLanding([], serverDefault);
+    await waitForWorkspaceSeed();
+    // Server default "skip" shows as the initial pick (banner active).
+    expect(screen.getByTestId("new-chat-landing-agy-skip-banner")).toHaveAttribute("role", "alert");
+    typeMessage("go with default");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    const [, firstInit] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(firstInit.body as string).terminal_launch_args).toEqual([
+      "--dangerously-skip-permissions",
+    ]);
+
+    // Explicitly switching to "Ask every time" sends terminal_launch_args: [] so the
+    // server honors the user's explicit choice instead of re-applying the harness default.
+    cleanup();
+    renderLanding([], serverDefault);
+    await waitForWorkspaceSeed();
+    pickPermissionOption("default");
+    expect(screen.queryByTestId("new-chat-landing-agy-skip-banner")).toBeNull();
+    typeMessage("ask every time");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+    const [, secondInit] = vi.mocked(authenticatedFetch).mock.calls[1] as [string, RequestInit];
+    expect(JSON.parse(secondInit.body as string).terminal_launch_args).toEqual([]);
+  });
+
   it("omits model + effort on create when the picker is untouched for claude-native", async () => {
     setAgents([agent({ id: "ag_native", name: "claude-native-ui", display_name: "Claude Code" })]);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({

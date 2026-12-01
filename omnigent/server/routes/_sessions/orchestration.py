@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -195,6 +196,7 @@ from omnigent.server.bundles import (
     uploaded_agent_for,
     validate_agent_bundle,
 )
+from omnigent.server.circuit_breaker import get_circuit_breaker, tool_output_is_error
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.harness_telemetry import (
@@ -2179,6 +2181,87 @@ def _record_usage_metrics(
     usage_metrics.record_usage_growth(growth, model=model, **names)
 
 
+def _observe_burn_rate_usage(
+    growth: dict[str, Any],
+    *,
+    model: str | None,
+    conv: Conversation | None,
+    usd_growth: float | None = None,
+) -> None:
+    """
+    Feed one usage write to the burn-rate circuit breaker, when it is on.
+
+    In memory only: no database query or write on this path. The spend is
+    the growth of the high-water cost (``max(display, policy)``) when the caller supplies
+    ``usd_growth``, so a claude-native session's in-flight sub-agent cost trips early
+    without counting twice once the display total catches up.
+
+    :param growth: Increase per ``session_usage`` key.
+    :param model: Model the growth is attributed to.
+    :param conv: The session row, or ``None`` (nothing is recorded).
+    :param usd_growth: Increase of the high-water cost; ``None`` uses ``total_cost_usd`` growth.
+    """
+    breaker = get_circuit_breaker()
+    if breaker is None or conv is None:
+        return
+    try:
+        breaker.observe_usage(
+            conv,
+            usd=max(
+                float(growth.get("total_cost_usd") or 0.0) if usd_growth is None else usd_growth,
+                0.0,
+            ),
+            input_tokens=growth.get("input_tokens") or 0,
+            output_tokens=growth.get("output_tokens") or 0,
+            cache_read_tokens=growth.get("cache_read_input_tokens") or 0,
+            cache_write_tokens=growth.get("cache_creation_input_tokens") or 0,
+            model=model,
+        )
+    except Exception:  # noqa: BLE001 - the breaker must never fail a usage write
+        _logger.warning("burn-rate observation failed for session=%s", conv.id, exc_info=True)
+
+
+async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: Any) -> None:
+    """
+    Feed a persisted tool call, or its result, to the circuit breaker's retry-loop heuristic.
+
+    A session the breaker has not seen yet costs one conversation read on its first item.
+
+    :param session_id: The session the item belongs to.
+    :param item_type: ``"function_call"`` or ``"function_call_output"``; others are ignored.
+    :param data: The item's data, as a model or a plain mapping.
+    """
+    breaker = get_circuit_breaker()
+    if breaker is None or item_type not in _TOOL_ITEM_TYPES:
+        return
+    fields = data if isinstance(data, dict) else getattr(data, "__dict__", {})
+    try:
+        if item_type == "function_call":
+            observe: Callable[[], None] = functools.partial(
+                breaker.observe_tool_call,
+                session_id,
+                str(fields.get("name") or ""),
+                fields.get("arguments"),
+                fields.get("call_id"),
+            )
+        else:
+            observe = functools.partial(
+                breaker.observe_tool_result,
+                session_id,
+                fields.get("call_id"),
+                tool_output_is_error(fields),
+            )
+        if breaker.knows(session_id):
+            observe()
+        else:
+            await asyncio.to_thread(observe)
+    except Exception:  # noqa: BLE001 - the breaker must never fail an item write
+        _logger.warning("burn-rate tool-call observation failed", exc_info=True)
+
+
+_TOOL_ITEM_TYPES = frozenset({"function_call", "function_call_output"})
+
+
 def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
@@ -2227,13 +2310,28 @@ def _accumulate_session_usage(
     input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
-    if not any((input_tokens, output_tokens, total_tokens)):
-        return None
-
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
     cache_creation_input_tokens = _sane_relay_token_count(
         usage_obj.get("cache_creation_input_tokens", 0)
     )
+    provider_cost_raw = usage_obj.get("cost_usd")
+    has_provider_cost = (
+        isinstance(provider_cost_raw, (int, float))
+        and not isinstance(provider_cost_raw, bool)
+        and math.isfinite(provider_cost_raw)
+        and provider_cost_raw > 0
+    )
+    if not any(
+        (
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            has_provider_cost,
+        )
+    ):
+        return None
 
     # Load conversation metadata for pricing only (NOT for reading session_usage —
     # the atomic increment_session_usage call below handles that separately to
@@ -2347,6 +2445,7 @@ def _accumulate_session_usage(
 
     new_current = conversation_store.increment_session_usage(session_id, delta)
     _record_usage_metrics(delta, model=llm_model or None, conv=conv)
+    _observe_burn_rate_usage(delta, model=llm_model or None, conv=conv)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
     return _priced_cost_for_display(new_current)
@@ -2381,6 +2480,60 @@ async def _persist_relay_reported_model(
             model=model,
         ).model_dump(exclude_none=True),
     )
+
+
+async def _publish_relay_session_usage(
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    resp_usage: dict[str, Any],
+    update_context_labels: bool,
+) -> None:
+    """Persist optional context-window labels and publish ``session.usage`` + ancestor rollups."""
+    context_labels: dict[str, str] = {}
+    if update_context_labels and resp_usage:
+        context_labels = await asyncio.to_thread(_context_labels_from_turn_usage, resp_usage)
+        if context_labels:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                context_labels,
+            )
+    subtree_usage, usage_tree = await asyncio.to_thread(
+        load_session_usage_and_tree,
+        session_id,
+        conversation_store,
+    )
+    subtree_cost = _priced_cost_for_display(subtree_usage)
+    usage_by_model = _usage_by_model_for_display(subtree_usage)
+    if subtree_cost is None and usage_by_model is None and not context_labels:
+        return
+    usage_payload: dict[str, Any] = {
+        "type": "session.usage",
+        "conversation_id": session_id,
+    }
+    ctx_tokens_label = context_labels.get(_LAST_CONTEXT_TOKENS_LABEL_KEY)
+    if ctx_tokens_label is not None:
+        usage_payload["context_tokens"] = int(ctx_tokens_label)
+    ctx_window_label = context_labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
+    if ctx_window_label is not None:
+        usage_payload["context_window"] = int(ctx_window_label)
+    if subtree_cost is not None:
+        usage_payload["total_cost_usd"] = subtree_cost
+    if cost_display_hidden():
+        usage_payload["cost_hidden"] = True
+    if usage_by_model is not None:
+        usage_payload["usage_by_model"] = usage_by_model
+    session_stream.publish(
+        session_id,
+        SessionUsageEvent(**usage_payload).model_dump(exclude_none=True),
+    )
+    if subtree_cost is not None or usage_by_model is not None:
+        await asyncio.to_thread(
+            _publish_ancestor_subtree_costs,
+            usage_tree,
+            session_id,
+        )
 
 
 # Codex reports a handful of limit ids ("codex", "premium"); the cap bounds the
@@ -2703,6 +2856,12 @@ def _persist_native_cumulative_usage(
         limit["captured_at"] = int(time.time())
         current["rate_limits"] = {**known_limits, rate_limits["limit_id"]: limit}
         usage_metrics.record_rate_limits(rate_limits)
+        breaker = get_circuit_breaker()
+        if breaker is not None and conv is not None:
+            try:
+                breaker.observe_rate_limits(conv, rate_limits)
+            except Exception:  # noqa: BLE001 - the breaker must never fail a usage write
+                _logger.warning("burn-rate rate-limit observation failed", exc_info=True)
 
     conversation_store.set_session_usage(session_id, current)
     growth: dict[str, Any] = {
@@ -2711,6 +2870,16 @@ def _persist_native_cumulative_usage(
     growth["total_cost_usd"] = float(current.get("total_cost_usd", 0.0) or 0.0) - old_cost
     _record_usage_metrics(
         growth, model=model_name if isinstance(model_name, str) else None, conv=conv
+    )
+    _observe_burn_rate_usage(
+        growth,
+        model=model_name if isinstance(model_name, str) else None,
+        conv=conv,
+        usd_growth=max(
+            float(current.get("total_cost_usd", 0.0) or 0.0),
+            float(current.get("policy_cost_usd", 0.0) or 0.0),
+        )
+        - max(old_cost, old_policy_cost),
     )
     # Per-user daily rollup. Native reports cumulative totals, so the turn's
     # delta is the increase in cumulative cost. Uses the authoritative
@@ -4092,12 +4261,21 @@ async def _persist_external_conversation_item_unlocked(
             item = _merge_pending_file_blocks(item, drained.content)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
-            if (
-                drained.created_by is not None
-                and item.created_by is None
-                and match_method != "fifo_fallback"
-            ):
-                item = item.model_copy(update={"created_by": drained.created_by})
+            if match_method != "fifo_fallback":
+                if drained.created_by is not None and item.created_by is None:
+                    item = item.model_copy(update={"created_by": drained.created_by})
+                if (
+                    drained.sender_session_id is not None
+                    and isinstance(item.data, MessageData)
+                    and item.data.sender_session_id is None
+                ):
+                    item = item.model_copy(
+                        update={
+                            "data": item.data.model_copy(
+                                update={"sender_session_id": drained.sender_session_id}
+                            )
+                        }
+                    )
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -4321,6 +4499,7 @@ async def _publish_persisted_external_item(
         cleared_pending_id=cleared_pending_id,
         message_id=message_id if isinstance(message_id, str) else None,
     )
+    await _observe_burn_rate_tool_call(session_id, persisted.type, persisted.data)
     await _drive_terminal_resolved_elicitation(session_id, persisted, conversation_store)
 
 
@@ -4652,7 +4831,12 @@ async def _settle_undelivered_native_input(
     item = NewConversationItem(
         type="message",
         response_id=response_id or generate_task_id(),
-        data=MessageData(role="user", content=drained.content, user_authored=True),
+        data=MessageData(
+            role="user",
+            content=drained.content,
+            user_authored=True,
+            sender_session_id=drained.sender_session_id,
+        ),
         created_by=drained.created_by,
         stable_id=drained.stable_id
         or uuid.uuid5(
@@ -4846,7 +5030,12 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="message",
                 response_id=turn_id,
-                data=MessageData(role="user", content=skipped.content, user_authored=True),
+                data=MessageData(
+                    role="user",
+                    content=skipped.content,
+                    user_authored=True,
+                    sender_session_id=skipped.sender_session_id,
+                ),
                 created_by=skipped.created_by,
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
@@ -6760,9 +6949,12 @@ async def _maybe_relaunch_managed_sandbox(
     # nothing to re-address — no host binding, no registry wired (single replica,
     # nothing can misroute), the tunnel IS here, or the host is dead everywhere
     # rather than merely elsewhere.
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
     local_host_registry = getattr(app_state, "host_registry", None)
     if (
-        conv.host_id is not None
+        _deployment_is_sharded()
+        and conv.host_id is not None
         and local_host_registry is not None
         and local_host_registry.get(conv.host_id) is None
         and await asyncio.to_thread(host_store.is_online, conv.host_id)
@@ -10266,6 +10458,12 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        raw_sender_session_id = body.data.get("sender_session_id")
+        sender_session_id = (
+            raw_sender_session_id
+            if isinstance(raw_sender_session_id, str) and raw_sender_session_id
+            else None
+        )
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10273,6 +10471,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                sender_session_id=sender_session_id,
             )
             if queues_message
             else None
@@ -11730,6 +11929,12 @@ async def _relay_runner_stream_once(
                     _item = _raw_item if isinstance(_raw_item, dict) else {}
                     _item_type = _item.get("type")
                     _item_call_id = _item.get("call_id")
+                    if (
+                        isinstance(_item_type, str)
+                        and _item_type in _TOOL_ITEM_TYPES
+                        and (_item_type != "function_call" or _item.get("status") == "completed")
+                    ):
+                        await _observe_burn_rate_tool_call(session_id, _item_type, _item)
                     _persist_rid: str | None
                     if (
                         _item_type == "function_call"
@@ -12000,6 +12205,33 @@ async def _relay_runner_stream_once(
                         )
                         continue
 
+                    # Mid-turn incremental usage deltas from multi-call
+                    # executors (claude-sdk, ACP cloud bridges) feed the same
+                    # accumulation chokepoint as terminal events so the
+                    # burn-rate circuit breaker and live cost badge see spend
+                    # before turn completion. Consumed here; clients receive
+                    # the standard session.usage event.
+                    if evt_type == "response.usage.delta":
+                        _delta_usage = event.get("usage")
+                        if isinstance(_delta_usage, dict) and _delta_usage:
+                            await _persist_relay_reported_model(
+                                event,
+                                session_id,
+                                conversation_store,
+                            )
+                            _accumulate_session_usage(
+                                event,
+                                session_id,
+                                conversation_store,
+                            )
+                            await _publish_relay_session_usage(
+                                session_id,
+                                conversation_store,
+                                resp_usage=_delta_usage,
+                                update_context_labels=bool(_delta_usage.get("context_tokens")),
+                            )
+                        continue
+
                     # Accumulate LLM token usage from the harness
                     # response so policy callables can read
                     # event["context"]["usage"]["total_cost_usd"].
@@ -12054,98 +12286,13 @@ async def _relay_runner_stream_once(
                                 ),
                             )
                         )
-                        _context_labels: dict[str, str] = {}
-                        if evt_type == "response.completed":
-                            # Persist the context-window indicator labels for an
-                            # in-process turn (claude-sdk / openai-agents / pi):
-                            # numerator from usage.context_tokens, denominator
-                            # from the observed model's window. This is the only
-                            # path that gives a model-unpinned claude-sdk session
-                            # a context ring — it has no spec model to size the
-                            # window from — and mirrors the labels the native
-                            # external_session_usage path writes. Empty (a no-op)
-                            # for a turn without context_tokens, so native
-                            # terminal harnesses (which post their own usage) are
-                            # never double-written. Threaded: the label build
-                            # (get_model_context_window may do a cold blocking
-                            # catalog fetch — offload it off the shared relay
-                            # loop, like the snapshot path does) and the DB
-                            # label write below.
-                            _context_labels = await asyncio.to_thread(
-                                _context_labels_from_turn_usage, _resp_usage
-                            )
-                            if _context_labels:
-                                await asyncio.to_thread(
-                                    conversation_store.set_labels,
-                                    session_id,
-                                    _context_labels,
-                                )
                         if evt_type == "response.completed" or _resp_usage:
-                            # Push the server-computed cost AND token breakdown
-                            # to the web client's session indicator, rolled up
-                            # over the spawn subtree. The session's own event
-                            # carries its SUBTREE total (this conversation + its
-                            # sub-agents), and each ancestor gets its own subtree
-                            # total on its own stream — so a supervisor's badge
-                            # includes its sub-agents and a parent updates live
-                            # when a relay sub-agent spends. Mirrors the native
-                            # path (_persist_external_session_usage); the roll-up
-                            # was wired for native only, but relay agents (e.g.
-                            # claude-sdk) need it too. Cost is included only when
-                            # priced; the token breakdown rides along whenever any
-                            # bucket is recorded (so an unpriced session still
-                            # surfaces tokens). context_tokens/window ride on the
-                            # same event so the ring updates live. Threaded: store
-                            # reads + SSE fan-out.
-                            # One tree load (which resolves the root with one
-                            # row read) serves both the subtree sum and the
-                            # ancestor publish below.
-                            _subtree_usage, _usage_tree = await asyncio.to_thread(
-                                load_session_usage_and_tree,
+                            await _publish_relay_session_usage(
                                 session_id,
                                 conversation_store,
+                                resp_usage=_resp_usage,
+                                update_context_labels=evt_type == "response.completed",
                             )
-                            _subtree_cost = _priced_cost_for_display(_subtree_usage)
-                            _usage_by_model = _usage_by_model_for_display(_subtree_usage)
-                            if (
-                                _subtree_cost is not None
-                                or _usage_by_model is not None
-                                or _context_labels
-                            ):
-                                _usage_payload: dict[str, Any] = {
-                                    "type": "session.usage",
-                                    "conversation_id": session_id,
-                                }
-                                _ctx_tokens_label = _context_labels.get(
-                                    _LAST_CONTEXT_TOKENS_LABEL_KEY
-                                )
-                                if _ctx_tokens_label is not None:
-                                    _usage_payload["context_tokens"] = int(_ctx_tokens_label)
-                                _ctx_window_label = _context_labels.get(
-                                    _LAST_CONTEXT_WINDOW_LABEL_KEY
-                                )
-                                if _ctx_window_label is not None:
-                                    _usage_payload["context_window"] = int(_ctx_window_label)
-                                if _subtree_cost is not None:
-                                    _usage_payload["total_cost_usd"] = _subtree_cost
-                                if cost_display_hidden():
-                                    _usage_payload["cost_hidden"] = True
-                                if _usage_by_model is not None:
-                                    _usage_payload["usage_by_model"] = _usage_by_model
-                                session_stream.publish(
-                                    session_id,
-                                    SessionUsageEvent(**_usage_payload).model_dump(
-                                        exclude_none=True
-                                    ),
-                                )
-                                # Ancestors' badges only move on cost/usage, not a
-                                # context-only publish — keep the roll-up gated.
-                                if _subtree_cost is not None or _usage_by_model is not None:
-                                    await asyncio.to_thread(
-                                        _publish_ancestor_subtree_costs,
-                                        _usage_tree,
-                                        session_id,
-                                    )
 
                     failed_response = event.get("response")
                     if (
@@ -13821,6 +13968,22 @@ async def _apply_unpinned_harness_default(
     return body, None if spec.executor.model else defaults.model
 
 
+# A label under this prefix is copied to every session its session starts.
+INHERITED_LABEL_PREFIX = "inherit."
+
+
+def inherited_labels(source: Conversation | None) -> dict[str, str]:
+    """The labels a session *source* starts passes on: data a family shares, such as
+    the work items a lead's workers carry. The new session's own labels win over them."""
+    if source is None:
+        return {}
+    return {
+        key: value
+        for key, value in (source.labels or {}).items()
+        if key.startswith(INHERITED_LABEL_PREFIX)
+    }
+
+
 async def _inherited_mcp_labels(
     request: Request,
     created_by: Conversation,
@@ -13986,6 +14149,7 @@ async def _create_session_from_existing_agent(
     created_by_project_id: str | None = None,
     created_by_scheduled_task_id: str | None = None,
     created_by: Conversation | None = None,
+    mcp_source: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     launcher_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
@@ -14024,8 +14188,12 @@ async def _create_session_from_existing_agent(
         no project is filed there, so it sits beside the session that started it.
     :param created_by_scheduled_task_id: The automation whose run is that source, if
         any. A worker whose request carries no launch args runs in its permission mode.
-    :param created_by: That source session. A worker that picks no MCP services or
-        permission mode of its own starts with the source's.
+    :param created_by: That source session. A worker that picks no permission mode of
+        its own starts with the source's.
+    :param mcp_source: The session whose MCP services a worker that picks none of its
+        own starts with, and whose ``inherit.`` labels it carries: the tool-call
+        source, or a launcher named by ``created_by_session_id``. Defaults to
+        *created_by*.
     :param launched_by_scheduled_task_id: The automation whose run's tree that source
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :returns: The newly created session snapshot, its conversation row, and
@@ -14507,10 +14675,11 @@ async def _create_session_from_existing_agent(
         runner_router=runner_router,
     )
     inherited_mcp_labels: dict[str, str] = {}
-    if created_by is not None and not body.mcp_registry_services and not body.sub_agent_name:
+    mcp_source = mcp_source or created_by
+    if mcp_source is not None and not body.mcp_registry_services and not body.sub_agent_name:
         inherited_mcp_labels = await _inherited_mcp_labels(
             request,
-            created_by,
+            mcp_source,
             body,
             conversation_store,
             spec=selection_spec,
@@ -14552,10 +14721,28 @@ async def _create_session_from_existing_agent(
     # harness turns it into launch args.
     acp_permission_mode: str | None = None
     is_acp_session = canonicalize_harness(selected_harness) == "acp"
+    from omnigent.server.default_permission_modes import load_default_permission_modes
+
+    default_permission_modes = getattr(
+        request.app.state, "default_permission_modes", None
+    ) or load_default_permission_modes({})
+    effective_model_for_permission = model_override or (
+        selection_spec.executor.model if selection_spec is not None else None
+    )
+    configured_default_mode = default_permission_modes.resolve(
+        harness=selected_harness,
+        model=effective_model_for_permission,
+    )
     # The agent's definition is the ceiling a request can only tighten.
     agent_default_mode = _agent_default_permission_mode(
         selection_spec, selected_harness, headless=bool(body.sub_agent_name)
     )
+    if (
+        agent_default_mode is None
+        and configured_default_mode is not None
+        and not (selection_spec is not None and _spec_declares_stance(selection_spec))
+    ):
+        agent_default_mode = configured_default_mode
     if (
         body.permission_mode is not None
         and not is_acp_session
@@ -14820,6 +15007,18 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+    # Apply server-configured per-model / per-harness default permission mode
+    # when neither the caller nor the agent spec specified one.
+    if (
+        validated_launch_args is None
+        and body.permission_mode is None
+        and not is_acp_session
+        and automation_launch_options is None
+        and configured_default_mode is not None
+        and not (selection_spec is not None and _spec_declares_stance(selection_spec))
+        and not (own_spec is not None and _spec_declares_stance(own_spec))
+    ):
+        validated_launch_args = launch_args_for_mode(selected_harness, configured_default_mode)
     if validated_launch_args is None:
         validated_launch_args = spec_default_launch_args
 
@@ -14838,6 +15037,7 @@ async def _create_session_from_existing_agent(
             and created_by is not None
         )
         and body.permission_mode is None
+        and configured_default_mode is None
         and not (selection_spec is not None and _spec_declares_stance(selection_spec))
         and (body.sub_agent_name or needs_launch_args_from_spec)
     ):
@@ -14854,6 +15054,7 @@ async def _create_session_from_existing_agent(
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
+    initial_labels = {**inherited_labels(mcp_source or _parent_for_routing), **initial_labels}
     if acp_permission_mode is not None:
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if cloud_environment_id is not None:
@@ -15454,6 +15655,7 @@ async def _handle_mcp_tools_call(
     request: Request | None = None,
     execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     credential_user: str | None = None,
+    use_approval_broker: bool = False,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -15548,7 +15750,28 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
+    approval_broker: Any = None
+    if request is not None:
+        broker_available = getattr(request.app.state, "approval_broker_available", None)
+        if callable(broker_available) and broker_available():
+            approval_broker = getattr(request.app.state, "approval_broker", None)
+    is_registry_mcp_call = use_approval_broker or (
+        request is not None
+        and getattr(request.app.state, "mcp_registry", None) is not None
+        and any(
+            c.transport == "registry" and namespaced_name.startswith(c.name + "__")
+            for c in spec.mcp_servers
+        )
+    )
+    broker_governs_ask = approval_broker is not None and is_registry_mcp_call
+
     if is_retry:
+        if broker_governs_ask:
+            return _mcp_error_response(
+                rpc_id,
+                -32000,
+                "Elicitation retry is not accepted when the passkey approval broker is enabled",
+            )
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
         try:
@@ -15653,49 +15876,89 @@ async def _handle_mcp_tools_call(
             )
 
         if call_result.action == PolicyAction.ASK:
-            # Emit elicitation SSE event (for REPL approval UI) and return
-            # InputRequiredResult per the MCP MRTR spec so the runner can
-            # park on the approval Future and retry when the user decides.
-            elicitation_id = await _register_policy_elicitation(
-                session_id,
-                call_result,
-                json.dumps(arguments)[:1024],
-                conversation_store,
-            )
-            # Keep the reviewed call and deferred writes together until approval.
-            _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
-                state_updates=call_result.state_updates,
-                set_labels=call_result.set_labels,
-                from_mcp=True,
-                reviewed_arguments=arguments,
-                transformed_arguments=cast("dict[str, object] | None", call_result.data),
-                mcp_call_identity=(
+            if broker_governs_ask:
+                approver_user = credential_user or (actor or {}).get("run_as")
+                if not approver_user:
+                    from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+
+                    if local_single_user_enabled():
+                        approver_user = RESERVED_USER_LOCAL
+                    else:
+                        return _mcp_error_response(
+                            rpc_id,
+                            -32000,
+                            "Approval required, but caller identity could not be determined",
+                        )
+                decision = await approval_broker.request_approval(
+                    user_id=approver_user,
+                    action_kind="mcp_tool",
+                    target=namespaced_name,
+                    session_id=session_id,
+                    host_id=conv.host_id,
+                    harness=spec.executor.harness_kind,
+                    reason=call_result.reason or "Approval required to run this tool",
+                    arguments_preview=json.dumps(arguments, sort_keys=True)[:1024],
+                )
+                if not decision.approved:
+                    return _mcp_error_response(
+                        rpc_id,
+                        -32000,
+                        decision.reason or "Tool call denied",
+                    )
+                if call_result.set_labels:
+                    await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
+                if call_result.state_updates:
+                    with contextlib.suppress(ConversationNotFoundError):
+                        await asyncio.to_thread(
+                            engine.apply_state_updates, call_result.state_updates, approved=True
+                        )
+                if call_result.data is not None:
+                    arguments = cast("dict[str, object]", call_result.data)
+            else:
+                # Emit elicitation SSE event (for REPL approval UI) and return
+                # InputRequiredResult per the MCP MRTR spec so the runner can
+                # park on the approval Future and retry when the user decides.
+                elicitation_id = await _register_policy_elicitation(
                     session_id,
-                    namespaced_name,
-                    (actor or {}).get("run_as"),
-                    credential_user,
-                ),
-            )
-            # The client carries identifiers; reviewed arguments stay on the server.
-            request_state_payload: dict[str, Any] = {
-                "elicitation_id": elicitation_id,
-                "session_id": session_id,
-            }
-            request_state = json.dumps(request_state_payload)
-            return _mcp_input_required_response(
-                rpc_id,
-                elicitation_id=elicitation_id,
-                message=call_result.reason or "Approval required to run this tool",
-                request_state=request_state,
-                session_id=session_id,
-            )
-        # ALLOW — apply labels now that we know the action is not ASK.
-        if call_result.set_labels:
-            await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
-        # If the policy returned transformed arguments (e.g.
-        # PII-redacted args), use them instead of the originals.
-        if call_result.data is not None:
-            arguments = cast("dict[str, object]", call_result.data)
+                    call_result,
+                    json.dumps(arguments)[:1024],
+                    conversation_store,
+                )
+                # Keep the reviewed call and deferred writes together until approval.
+                _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
+                    state_updates=call_result.state_updates,
+                    set_labels=call_result.set_labels,
+                    from_mcp=True,
+                    reviewed_arguments=arguments,
+                    transformed_arguments=cast("dict[str, object] | None", call_result.data),
+                    mcp_call_identity=(
+                        session_id,
+                        namespaced_name,
+                        (actor or {}).get("run_as"),
+                        credential_user,
+                    ),
+                )
+                # The client carries identifiers; reviewed arguments stay on the server.
+                request_state_payload: dict[str, Any] = {
+                    "elicitation_id": elicitation_id,
+                    "session_id": session_id,
+                }
+                request_state = json.dumps(request_state_payload)
+                return _mcp_input_required_response(
+                    rpc_id,
+                    elicitation_id=elicitation_id,
+                    message=call_result.reason or "Approval required to run this tool",
+                    request_state=request_state,
+                    session_id=session_id,
+                )
+        else:
+            # ALLOW — apply labels now that we know the action is not ASK.
+            if call_result.set_labels:
+                await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
+            # If the policy returned transformed arguments (e.g.
+            # PII-redacted args), use them instead of the originals.
+            if call_result.data is not None:
+                arguments = cast("dict[str, object]", call_result.data)
 
     # ── Server-side sys_advise_models intercept ──────────────────────────
     # After policy evaluation (DENY/ASK handled above); arguments may have

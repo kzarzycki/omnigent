@@ -1347,6 +1347,78 @@ async def test_wrong_replica_names_the_slice_key_that_reaches_the_host(
         assert error["message"].endswith(remedy), error["message"]
 
 
+@pytest.mark.asyncio
+async def test_single_replica_dropped_host_reports_offline_not_wrong_replica(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """
+    A single-replica server reports an ungracefully dropped host as offline.
+
+    When a host tunnel drops without ``set_offline``, its DB row stays online
+    and fresh until ``HOST_LIVENESS_TTL_S`` expires. With ``host_sharded=False``
+    (the single-replica default), neither ``POST /v1/sessions`` nor dispatching
+    to a session bound to that host may claim the host is on another replica.
+    """
+    from omnigent.server.app import create_app
+    from omnigent.server.routes._host_launch import configure_host_sharding
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import create_test_agent
+
+    host_store = HostStore(db_uri)
+    # Online and freshly seen in DB, but no tunnel is registered locally.
+    host_store.upsert_on_connect(_LIVE_HOST_ID, "devbox", "local")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    try:
+        app = create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=conv_store,
+            artifact_store=artifact_store,
+            host_store=host_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            agent = await create_test_agent(c)
+            create_resp = await c.post(
+                "/v1/sessions",
+                json={"agent_id": agent["id"], "host_id": _LIVE_HOST_ID, "workspace": "/work"},
+            )
+            fs_resp = await c.get(f"/v1/hosts/{_LIVE_HOST_ID}/filesystem")
+            conv = conv_store.create_conversation(
+                agent_id=agent["id"],
+                host_id=_LIVE_HOST_ID,
+                workspace="/work",
+                runner_id="runner_dropped",
+            )
+            stop_resp = await c.post(
+                f"/v1/sessions/{conv.id}/events",
+                json={"type": "stop_session"},
+            )
+    finally:
+        configure_host_sharding(False)
+
+    assert create_resp.status_code == 400, create_resp.text
+    create_err = create_resp.json()["error"]
+    assert create_err["code"] == "invalid_input"
+    assert "offline" in create_err["message"].lower()
+    assert "another replica" not in create_err["message"].lower()
+
+    assert fs_resp.status_code == 409, fs_resp.text
+    fs_err = fs_resp.json()["error"]
+    assert fs_err["code"] == "conflict"
+    assert "offline" in fs_err["message"].lower()
+    assert "another replica" not in fs_err["message"].lower()
+
+    assert stop_resp.status_code == 503, stop_resp.text
+    stop_err = stop_resp.json()["error"]
+    assert stop_err["code"] == "runner_unavailable"
+    assert "another replica" not in stop_err["message"].lower()
+
+
 @dataclass(frozen=True)
 class _SeedStores:
     """

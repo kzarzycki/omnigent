@@ -4,7 +4,7 @@ import hashlib
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -270,6 +270,7 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
     {
         "omnigent.claude_native.bridge_id",
         "omnigent.codex_native.bridge_id",
+        "omnigent.antigravity_native.bridge_id",
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
         "omnigent.startup",
@@ -724,6 +725,21 @@ class ConversationStore(ABC):
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
 
+    def list_unarchived_host_running_sessions(
+        self,
+        host_ids: Sequence[str],  # noqa: ARG002
+        *,
+        extra_session_ids: Collection[str] = (),  # noqa: ARG002
+    ) -> list[tuple[str, str, str, str | None]]:
+        """Return non-archived sessions running on ``host_ids``.
+
+        :param host_ids: Host IDs to inspect.
+        :param extra_session_ids: Additional session IDs currently marked running
+            in this replica's in-memory status cache.
+        :returns: ``(session_id, root_session_id, host_id, db_live_status)`` tuples.
+        """
+        return []
+
     def __init__(
         self, storage_location: str, conversation_storage_location: str | None = None
     ) -> None:
@@ -1146,6 +1162,8 @@ class ConversationStore(ABC):
         pinned_owner: str | None = None,
         title: str | None = None,
         root_conversation_ids: Sequence[str] | None = None,
+        host_id: str | None = None,
+        updated_after: int | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.

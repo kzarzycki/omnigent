@@ -61,12 +61,15 @@ class SysListModelsTool(Tool):
             "(source 'none' means dispatches to that worker cannot run "
             "in this deployment). Each entry reports {source, verified, "
             "models: [{id, family, context_window?}], note}; pick "
-            "'args.model' values verbatim from the target worker's list."
+            "'args.model' values verbatim from the target worker's list. "
+            "Optionally pass both 'host_id' and 'harness' together to query "
+            "a specific owned host's live harness model and reasoning-effort "
+            "catalog instead."
         )
 
     def get_schema(self) -> dict[str, Any]:
         """
-        Return the OpenAI-format tool schema (no parameters).
+        Return the OpenAI-format tool schema.
 
         :returns: Dict with ``"type": "function"`` and a
             ``"function"`` sub-dict.
@@ -78,7 +81,24 @@ class SysListModelsTool(Tool):
                 "description": SysListModelsTool.description(),
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "host_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional owned host ID (from sys_host_list) to query "
+                                "that host's live harness model catalog. Must be passed "
+                                "together with 'harness'."
+                            ),
+                        },
+                        "harness": {
+                            "type": "string",
+                            "description": (
+                                "Optional harness identifier on the target host (e.g. "
+                                "'claude-native', 'codex-native', 'antigravity-native'). "
+                                "Must be passed together with 'host_id'."
+                            ),
+                        },
+                    },
                     "required": [],
                     "additionalProperties": False,
                 },
@@ -89,12 +109,51 @@ class SysListModelsTool(Tool):
         """
         Enumerate per-worker model availability (in-process path).
 
-        :param arguments: Ignored — the tool takes no parameters.
+        :param arguments: Optional JSON arguments. Zero-arg calls enumerate
+            the calling spec; host-scoped ``(host_id, harness)`` calls require
+            runner server dispatch.
         :param ctx: Tool execution context (unused).
         :returns: JSON mapping of worker name (plus ``"self"``) to its
             ``{source, verified, models, note}`` row.
         """
-        del arguments, ctx
+        del ctx
+        parsed: dict[str, Any] = {}
+        if arguments and arguments.strip():
+            try:
+                raw = json.loads(arguments)
+                if isinstance(raw, dict):
+                    parsed = raw
+            except ValueError:
+                return json.dumps({"error": "invalid_arguments: expected JSON object"})
+        host_id = parsed.get("host_id")
+        harness = parsed.get("harness")
+        if host_id is not None or harness is not None:
+            if (
+                not isinstance(host_id, str)
+                or not host_id.strip()
+                or not isinstance(harness, str)
+                or not harness.strip()
+            ):
+                return json.dumps(
+                    {
+                        "host_id": host_id,
+                        "harness": harness,
+                        "models": [],
+                        "routable_models": [],
+                        "error": (
+                            "invalid_arguments: host_id and harness must both be non-empty strings"
+                        ),
+                    }
+                )
+            return json.dumps(
+                {
+                    "host_id": host_id.strip(),
+                    "harness": harness.strip(),
+                    "models": [],
+                    "routable_models": [],
+                    "error": "sys_list_models with host_id/harness requires server access",
+                }
+            )
         from omnigent.models.model_catalog import catalog_for_spec
 
         return json.dumps(catalog_for_spec(self._spec))

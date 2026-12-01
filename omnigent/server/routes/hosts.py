@@ -82,7 +82,7 @@ from omnigent.onboarding.harness_install import (
 )
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -256,6 +256,35 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
     current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
     command = (os.environ.get(_DEPLOY_UPDATE_COMMAND_ENV) or "").strip() or None
     return {"current": current, "target": target_commit[:9], "command": command}
+
+
+def _host_policy_summary(
+    host: Host,
+    orchestration_hosts: Any,
+    scripted_host_policy: Any,
+) -> dict[str, Any]:
+    """Summarize server-configured orchestration and placement policy for one host."""
+    orchestration_only = bool(orchestration_hosts is not None and orchestration_hosts.marks(host))
+    orchestration_allowed_agents = (
+        sorted(orchestration_hosts.allowed_agents) if orchestration_only else []
+    )
+    if scripted_host_policy is None:
+        placement_policy: dict[str, Any] = {"configured": False, "allowed_agents": []}
+    else:
+        allowed_agents = sorted(
+            {
+                agent
+                for rule in scripted_host_policy.rules
+                if rule.host == host.host_id
+                for agent in rule.agents
+            }
+        )
+        placement_policy = {"configured": True, "allowed_agents": allowed_agents}
+    return {
+        "orchestration_only": orchestration_only,
+        "orchestration_allowed_agents": orchestration_allowed_agents,
+        "placement_policy": placement_policy,
+    }
 
 
 def _host_resources(conn: HostConnection | None, now: float) -> dict[str, Any] | None:
@@ -990,6 +1019,12 @@ async def _resolve_agent_harness(
     return canonicalize_harness(loaded.spec.executor.harness_kind)
 
 
+class _CreateHostTokenRequest(BaseModel):
+    """Optional body for ``POST /v1/hosts/{host_id}/token``."""
+
+    name: str | None = Field(default=None, max_length=64)
+
+
 def create_hosts_router(
     host_registry: HostRegistry,
     host_store: HostStore,
@@ -1062,19 +1097,80 @@ def create_hosts_router(
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     def _reported_build(host_id: str) -> dict[str, Any]:
-        """Version, commit, update target and resources from the live connection.
+        """Version, commit, home_dir, update target and resources from the live connection.
 
         Each is ``None`` when the host is not connected to this replica.
         """
         conn = host_registry.get(host_id)
         hello = conn.hello if conn is not None else None
         return {
+            "home_dir": hello.home_dir if hello else None,
             "version": hello.version if hello else None,
             "commit": hello.commit if hello else None,
             "stale_adopted_runners": hello.stale_adopted_runners if hello else None,
             "update": _host_update(hello),
             "resources": _host_resources(conn, time.time()),
         }
+
+    async def _running_sessions_counts(
+        hosts: list[Host],
+        user_id: str | None,
+    ) -> dict[str, int]:
+        """Count the owner's non-archived running sessions per host."""
+        counts = {host.host_id: 0 for host in hosts}
+        if not hosts:
+            return counts
+        from omnigent.server.routes._sessions.common import _session_status_cache
+        from omnigent.server.routes._sessions.helpers import _session_status_from_cache
+
+        cached_running = [
+            sid
+            for sid, status in _session_status_cache.items()
+            if status in ("running", "waiting")
+        ]
+        candidates = await asyncio.to_thread(
+            conversation_store.list_unarchived_host_running_sessions,
+            [host.host_id for host in hosts],
+            extra_session_ids=cached_running,
+        )
+        running = [
+            (session_id, root_id, host_id)
+            for session_id, root_id, host_id, db_status in candidates
+            if _session_status_from_cache(session_id, db_status) == "running"
+        ]
+        if not running:
+            return counts
+        if permission_store is not None and user_id is not None:
+            perm_ids = list(
+                dict.fromkeys(
+                    cid
+                    for session_id, root_id, _host_id in running
+                    for cid in (session_id, root_id)
+                )
+            )
+            grants_by_session = await asyncio.to_thread(
+                permission_store.list_for_sessions,
+                perm_ids,
+                user_id=user_id,
+            )
+
+            def _is_owner(session_id: str, root_id: str) -> bool:
+                grants = grants_by_session.get(session_id, []) + (
+                    grants_by_session.get(root_id, []) if root_id != session_id else []
+                )
+                return any(
+                    grant.level == LEVEL_OWNER and grant.user_id == user_id for grant in grants
+                )
+
+            running = [
+                (session_id, root_id, host_id)
+                for session_id, root_id, host_id in running
+                if _is_owner(session_id, root_id)
+            ]
+        for _session_id, _root_id, host_id in running:
+            if host_id in counts:
+                counts[host_id] += 1
+        return counts
 
     @router.get("/hosts")
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
@@ -1104,6 +1200,9 @@ def create_hosts_router(
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
+        orchestration_hosts = getattr(request.app.state, "orchestration_hosts", None)
+        scripted_host_policy = getattr(request.app.state, "scripted_host_policy", None)
+        running_counts = await _running_sessions_counts(hosts, user_id)
         result: list[dict[str, Any]] = []
         for host in hosts:
             # Status comes from the DB, not host_registry. The registry
@@ -1137,6 +1236,8 @@ def create_hosts_router(
                 # Tags for what the machine has (``os:macos``, ``tool:xcode``);
                 # ``None`` is "no report on this replica", not "has nothing".
                 "capabilities": host_registry.host_capabilities(host.host_id),
+                "running_sessions_count": running_counts.get(host.host_id, 0),
+                **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
                 **_reported_build(host.host_id),
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
@@ -1190,6 +1291,9 @@ def create_hosts_router(
         # list_hosts above for the full rationale.
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
+        orchestration_hosts = getattr(request.app.state, "orchestration_hosts", None)
+        scripted_host_policy = getattr(request.app.state, "scripted_host_policy", None)
+        running_counts = await _running_sessions_counts([host], user_id)
         result: dict[str, Any] = {
             "host_id": host.host_id,
             "name": host.name,
@@ -1204,6 +1308,8 @@ def create_hosts_router(
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "capabilities": host_registry.host_capabilities(host.host_id),
+            "running_sessions_count": running_counts.get(host.host_id, 0),
+            **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
             **_reported_build(host.host_id),
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
@@ -1770,6 +1876,7 @@ def create_hosts_router(
                 harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 thinking_summaries=thinking_summaries,
+                autocompact_tokens=getattr(host_registry, "autocompact_tokens", None),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
                     if target.conv.inference_snapshot
@@ -2877,7 +2984,7 @@ def create_hosts_router(
         from omnigent.server.routes._host_worktree import (
             WorktreeHostUnavailableError,
             WorktreeProxyError,
-            list_worktrees_on_host,
+            list_worktrees_with_metadata_on_host,
         )
 
         # require_user: unauthenticated callers 401 instead of slipping
@@ -2900,7 +3007,7 @@ def create_hosts_router(
             raise _host_absent_error(host)
 
         try:
-            worktrees = await list_worktrees_on_host(
+            listed = await list_worktrees_with_metadata_on_host(
                 host_registry=host_registry,
                 host_conn=conn,
                 repo_path=path,
@@ -2912,6 +3019,165 @@ def create_hosts_router(
             # treats this as "no worktrees here".
             raise HTTPException(status_code=400, detail=exc.message) from exc
 
-        return {"object": "list", "data": worktrees}
+        return {"object": "list", "data": listed.worktrees, "origin_url": listed.origin_url}
+
+    @router.post("/hosts/{host_id}/token")
+    async def create_host_token(
+        request: Request,
+        host_id: str,
+        body: _CreateHostTokenRequest | None = None,
+    ) -> JSONResponse:
+        """Mint or rotate a non-expiring per-host token for an external host.
+
+        Scoped strictly to ``/v1/hosts/{host_id}/tunnel`` and bound-session
+        agent bundle fetches; never grants user/admin APIs or managed-sandbox
+        credential brokering.
+        """
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        token = secrets.token_urlsafe(32)
+        name = body.name.strip() if body is not None and body.name else None
+        try:
+            host = await asyncio.to_thread(
+                host_store.set_host_token,
+                canonical_id,
+                owner,
+                token,
+                name=name,
+            )
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "host_id": host.host_id,
+                "token": token,
+                "expires_at": None,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @router.delete("/hosts/{host_id}/token")
+    async def delete_host_token(request: Request, host_id: str) -> dict[str, Any]:
+        """Revoke an external host's per-host token and disconnect its tunnel."""
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        try:
+            await asyncio.to_thread(host_store.revoke_host_token, canonical_id, owner)
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        conn = host_registry.get(canonical_id)
+        if conn is not None and conn.authenticated_with_host_token:
+            conn.retirement_reason = "token_revoked"
+            conn.close_requested_code = 4004
+            conn.close_requested_reason = "host token revoked"
+            with contextlib.suppress(asyncio.QueueFull):
+                conn.outbound_queue.put_nowait(None)
+            close_ws: Any = getattr(conn.ws, "close", None)
+            if close_ws is not None:
+                with contextlib.suppress(Exception):
+                    await close_ws(code=4004, reason="host token revoked")
+
+        return {"host_id": canonical_id, "revoked": True}
+
+    @router.post("/hosts/{host_id}/osudo-token")
+    async def create_osudo_token(
+        request: Request,
+        host_id: str,
+        body: _CreateHostTokenRequest | None = None,
+    ) -> JSONResponse:
+        """Mint or rotate a dedicated least-privilege ``osudo`` token for a host.
+
+        Stored separately from ``hosts.token_hash`` so installing or rotating
+        ``omnigent-sudo-gate`` never disturbs the host tunnel connection.
+        """
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        token = secrets.token_urlsafe(32)
+        name = body.name.strip() if body is not None and body.name else None
+        try:
+            host = await asyncio.to_thread(
+                host_store.set_osudo_token,
+                canonical_id,
+                owner,
+                token,
+                name=name,
+            )
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "host_id": host.host_id,
+                "token": token,
+                "expires_at": None,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @router.delete("/hosts/{host_id}/osudo-token")
+    async def delete_osudo_token(request: Request, host_id: str) -> dict[str, Any]:
+        """Revoke a host's dedicated ``osudo`` token without disturbing its tunnel."""
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        try:
+            await asyncio.to_thread(host_store.revoke_osudo_token, canonical_id, owner)
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return {"host_id": canonical_id, "revoked": True}
 
     return router

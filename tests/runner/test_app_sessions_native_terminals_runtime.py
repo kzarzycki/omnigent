@@ -2665,6 +2665,7 @@ async def _run_antigravity_auto_create(
     lsof_attributes_ports: bool = False,
     build_agy_launch_calls: list[dict[str, Any]] | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
+    items: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, list[tuple[int, str]], list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
     """
     Drive ``_auto_create_antigravity_terminal`` with every live collaborator faked.
@@ -2796,6 +2797,12 @@ async def _run_antigravity_auto_create(
         """Server client returning the snapshot + recording external_session_id PATCHes."""
 
         async def get(self, url: str, **_kwargs: Any) -> httpx.Response:
+            if url == f"/v1/sessions/{session_id}/items":
+                return httpx.Response(
+                    200,
+                    json={"data": items or [], "has_more": False},
+                    request=httpx.Request("GET", url),
+                )
             assert url == f"/v1/sessions/{session_id}"
             return httpx.Response(200, json=snapshot, request=httpx.Request("GET", url))
 
@@ -2899,6 +2906,7 @@ async def test_auto_create_antigravity_cold_starts_real_conversation(
     assert patch_calls == []  # cold-start no longer records the phantom cascade (#2 data-loss)
     # The RPC reader spawns (it replaced the transcript forwarder).
     assert len(reader_calls) == 1
+    assert reader_calls[0]["resume"] is False
     assert token_calls == (["resolved"] if authenticated else [])
 
 
@@ -3149,11 +3157,15 @@ async def test_auto_create_goose_launches_approved_hindsight_only_for_its_sessio
     assert launch.args[:2] == ["session", "--name"]
     assert launch.args[2].startswith(session_id + "-")
     assert launch.args[3] == "--with-extension"
-    assert shlex.split(launch.args[4]) == [
-        "HINDSIGHT_MCP_HARNESS=omnigent",
-        "node",
-        "/opt/hindsight/mcp-server.js",
-    ]
+    assert "HINDSIGHT_MCP_HARNESS=omnigent" not in launch.args[4]
+    ext_cmd = shlex.split(launch.args[4])
+    assert ext_cmd[0] == "/bin/sh"
+    wrapper_path = Path(ext_cmd[1])
+    assert wrapper_path.is_file()
+    assert (wrapper_path.stat().st_mode & 0o777) == 0o600
+    wrapper_text = wrapper_path.read_text(encoding="utf-8")
+    assert "export HINDSIGHT_MCP_HARNESS=omnigent\n" in wrapper_text
+    assert "exec node /opt/hindsight/mcp-server.js\n" in wrapper_text
     assert launch.args[-2:] == ["--theme", "dark"]
 
 
@@ -3339,7 +3351,7 @@ async def test_auto_create_antigravity_resume_skips_cold_start(
     """
     session_id = "ac8a43ec8a770428cdb9eb718114efc5"
     resume_id = "68caaeac-2eaf-4e2c-9b95-721b022f4903"
-    state, start_cascade_calls, _reader_calls, patch_calls = await _run_antigravity_auto_create(
+    state, start_cascade_calls, reader_calls, patch_calls = await _run_antigravity_auto_create(
         tmp_path,
         monkeypatch,
         session_id=session_id,
@@ -3350,6 +3362,8 @@ async def test_auto_create_antigravity_resume_skips_cold_start(
     assert state is not None
     assert state.conversation_id == resume_id
     assert patch_calls == []
+    assert len(reader_calls) == 1
+    assert reader_calls[0]["resume"] is True
 
 
 @pytest.mark.asyncio
@@ -4014,6 +4028,124 @@ async def test_auto_create_antigravity_prepends_gemini_dir_to_generated_flags(
     # every generated flag follows in its original order (none dropped or reordered).
     assert captured_spec["command"] == "agy"
     assert captured_spec["args"] == [f"--gemini_dir={iso_gemini}", *generated_tail]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_mode", "expected_mode"),
+    [
+        ("bypassPermissions", "bypassPermissions"),
+        ("skip", "skip"),
+        ("default", "default"),
+        ("", None),
+        (None, None),
+    ],
+)
+async def test_auto_create_antigravity_forwards_snapshot_permission_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str | None,
+    expected_mode: str | None,
+) -> None:
+    """_auto_create_antigravity_terminal forwards snapshot permission_mode to build_agy_launch."""
+    build_calls: list[dict[str, Any]] = []
+    snapshot: dict[str, Any] = {"workspace": str(tmp_path / "workspace")}
+    if snapshot_mode is not None:
+        snapshot["permission_mode"] = snapshot_mode
+
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id="a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        snapshot=snapshot,
+        candidate_ports=[],
+        build_agy_launch_calls=build_calls,
+    )
+
+    assert len(build_calls) == 1
+    assert build_calls[0]["permission_mode"] == expected_mode
+    assert build_calls[0]["headless"] is False
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_stages_fork_preamble_from_copied_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forked antigravity-native session stages its copied turns into fork_preamble.txt."""
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.native.fork_preamble import read_fork_preamble
+    from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+
+    session_id = "b2c3d4e5f60718293a4b5c6d7e8f90a1"
+    snapshot: dict[str, Any] = {
+        "workspace": str(tmp_path / "workspace"),
+        "labels": {FORK_CARRY_HISTORY_LABEL_KEY: "1"},
+    }
+    copied_items: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Remember codename cobalt"}],
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Understood: cobalt."}],
+        },
+    ]
+
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id=session_id,
+        snapshot=snapshot,
+        candidate_ports=[],
+        items=copied_items,
+    )
+
+    bridge_dir = bridge_mod.bridge_dir_for_bridge_id(session_id)
+    preamble = read_fork_preamble(bridge_dir)
+    assert preamble == "You: Remember codename cobalt\n\nAssistant: Understood: cobalt."
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_clears_stale_preamble_on_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resuming with external_session_id clears any stale preamble and skips re-staging."""
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.native.fork_preamble import read_fork_preamble, write_fork_preamble
+    from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+
+    session_id = "c3d4e5f60718293a4b5c6d7e8f90a1b2"
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    bridge_dir = bridge_mod.bridge_dir_for_bridge_id(session_id)
+    write_fork_preamble(bridge_dir, "stale preamble")
+
+    snapshot: dict[str, Any] = {
+        "workspace": str(tmp_path / "workspace"),
+        "external_session_id": "90468e33-38c3-4e48-ae9f-03c843196227",
+        "labels": {FORK_CARRY_HISTORY_LABEL_KEY: "1"},
+    }
+
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id=session_id,
+        snapshot=snapshot,
+        candidate_ports=[],
+        items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Should not re-stage"}],
+            }
+        ],
+    )
+
+    assert read_fork_preamble(bridge_dir) is None
 
 
 @pytest.mark.parametrize("parent_host_id", ["21506f91db53823dba9a99e9b0db742d", None])

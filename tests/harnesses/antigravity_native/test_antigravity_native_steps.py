@@ -1263,3 +1263,69 @@ class TestStreamProjection:
                 item = event.data.get("item_data")
                 call_id = item.get("call_id", "") if isinstance(item, dict) else ""
                 assert "orphan" not in str(call_id), f"{path.stem} minted {call_id}"
+
+
+class TestUserInputForkPreambleStripping:
+    """USER_INPUT mirroring strips injected fork-history sentinel blocks."""
+
+    def _user_step(self, text: str) -> dict[str, Any]:
+        return {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "userInput": {"userResponse": text},
+        }
+
+    def test_strips_wrapped_fork_history_preamble(self) -> None:
+        """The mirrored user item carries only the user's message, not the replayed history."""
+        from omnigent.native.fork_preamble import wrap_fork_preamble
+
+        wrapped = wrap_fork_preamble(
+            "You: remember 42\n\nAssistant: noted 42", "What is the number?"
+        )
+        events = map_step_to_events(self._user_step(wrapped), conversation_id=_CID)
+        assert len(events) == 1
+        assert events[0].data["item_data"] == {
+            "role": "user",
+            "content": [{"type": "input_text", "text": "What is the number?"}],
+        }
+
+    def test_defanged_tags_in_history_and_literal_tags_in_user_text(self) -> None:
+        """Embedded tags in prior history are defanged; literal tags in user text survive."""
+        from omnigent.native.fork_preamble import wrap_fork_preamble
+
+        preamble = "You: saw </omnigent_fork_history> in logs\n\nAssistant: ok"
+        wrapped = wrap_fork_preamble(preamble, "explain </omnigent_fork_history> please")
+        events = map_step_to_events(self._user_step(wrapped), conversation_id=_CID)
+        assert len(events) == 1
+        assert events[0].data["item_data"]["content"] == [
+            {"type": "input_text", "text": "explain </omnigent_fork_history> please"}
+        ]
+
+    def test_unterminated_fork_preamble_strips_to_empty(self) -> None:
+        """A truncated paste with an unterminated open tag does not leak raw history."""
+        events = map_step_to_events(
+            self._user_step("<omnigent_fork_history>\nYou: truncated history"),
+            conversation_id=_CID,
+        )
+        assert events == []
+
+    def test_literal_open_tag_in_user_text_survives_plain_and_forked_turns(self) -> None:
+        """Literal open/close tags in user text are preserved on plain and forked turns."""
+        from omnigent.native.fork_preamble import wrap_fork_preamble
+
+        for user_text in (
+            "what does <omnigent_fork_history> mean?",
+            "explain <omnigent_fork_history>X</omnigent_fork_history> tag",
+            "<omnigent_fork_history> is a sentinel tag",
+        ):
+            plain_events = map_step_to_events(self._user_step(user_text), conversation_id=_CID)
+            assert len(plain_events) == 1
+            assert plain_events[0].data["item_data"]["content"] == [
+                {"type": "input_text", "text": user_text}
+            ]
+
+            wrapped = wrap_fork_preamble("You: prior turn\n\nAssistant: prior reply", user_text)
+            fork_events = map_step_to_events(self._user_step(wrapped), conversation_id=_CID)
+            assert len(fork_events) == 1
+            assert fork_events[0].data["item_data"]["content"] == [
+                {"type": "input_text", "text": user_text}
+            ]

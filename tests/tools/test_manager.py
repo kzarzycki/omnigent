@@ -66,10 +66,15 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        # Read-only host discovery, workspace inspection, and file-read tools.
+        "sys_host_list",
+        "sys_host_inspect_workspace",
+        "sys_host_read_file",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
+        "sys_session_stop",
         "ui_open_file",
         "sys_session_keep",
         "sys_ask_user_question",
@@ -770,7 +775,7 @@ def test_session_get_info_schema_has_optional_session_id() -> None:
     params = schema["function"]["parameters"]
     assert set(params["properties"]) == {"session_id", "include_usage"}
     assert params["properties"]["include_usage"]["type"] == "boolean"
-    # No required fields — session_id is optional by design.
+    # No required fields — session_id and include_usage are optional by design.
     assert params["required"] == []
 
 

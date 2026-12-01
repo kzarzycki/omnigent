@@ -117,6 +117,7 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.circuit_breaker import get_circuit_breaker
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -275,6 +276,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _await_exit_report,
     _best_effort_stop,
+    _cancel_pending_archive_stop,
     _cancel_runner_relays,
     _child_session_summaries_from_conversations,
     _codex_side_chat_thread_id,
@@ -327,7 +329,10 @@ from omnigent.server.session_live_state import (
     last_liveness_stamp,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
-from omnigent.server.session_orchestration import require_orchestration_source
+from omnigent.server.session_orchestration import (
+    require_archive_outside_source_lineage,
+    require_orchestration_source,
+)
 from omnigent.server.startup_inputs import (
     StartupDispatch,
     StartupInputContext,
@@ -369,6 +374,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -376,6 +382,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import normalize_uuid
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -538,6 +545,10 @@ async def _raise_if_runner_on_another_replica(
     :raises WrongReplicaError: When the routing host is live on another
         replica.
     """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if not _deployment_is_sharded():
+        return
     host_registry = getattr(app_state, "host_registry", None)
     host_store = getattr(app_state, "host_store", None)
     if host_registry is None or host_store is None:
@@ -614,8 +625,8 @@ async def _session_offline_host_id(
     launch. A host that is not connected cannot start a runner, so the failure
     is an offline host rather than a runner that failed to start. Managed
     sandboxes are excluded (the server wakes those itself and the user cannot
-    start them), as is a host whose row still reads live, which can only be
-    connected to another replica.
+    start them), as is a host whose row still reads live on a sharded
+    deployment, which can be connected to another replica.
 
     Side chats and sub-agents can inherit their host from an ancestor, so the
     routing host is authoritative rather than only ``conv.host_id``.
@@ -639,7 +650,11 @@ async def _session_offline_host_id(
     if host_store is None:
         return host_id
     host = await asyncio.to_thread(host_store.get_host, host_id)
-    if host is None or host.sandbox_provider is not None or host_is_live(host):
+    if host is None or host.sandbox_provider is not None:
+        return None
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if _deployment_is_sharded() and host_is_live(host):
         return None
     return host_id
 
@@ -720,6 +735,22 @@ def _host_offline_hold_message() -> str:
     return "The host for this session is offline. Your message will be sent when it reconnects."
 
 
+def _peer_message_prompt_status(session_id: str) -> dict[str, Any]:
+    """Report pending elicitations on *session_id* and whether a blocking prompt is open."""
+    own_pending = [
+        event
+        for event in pending_elicitations.snapshot_for(session_id)
+        if (event.get("params") or {}).get("target_session_id") in (None, session_id)
+    ]
+    return {
+        "pending_elicitations_count": len(own_pending),
+        "queued_behind_prompt": any(
+            not str(event.get("elicitation_id") or "").startswith(QUESTION_ID_PREFIX)
+            for event in own_pending
+        ),
+    }
+
+
 def _refuse_offline_host_send(
     *,
     headers: Mapping[str, str],
@@ -727,6 +758,7 @@ def _refuse_offline_host_send(
     runner_id: str | None,
     host_id: str,
     waited_s: float,
+    always_host_offline: bool = False,
 ) -> Never:
     """Refuse an unconsumed send using the caller's supported retry contract."""
     client_holds = _client_holds_host_offline_sends(headers)
@@ -747,6 +779,8 @@ def _refuse_offline_host_send(
     )
     if client_holds:
         raise OmnigentError(_host_offline_hold_message(), code=ErrorCode.HOST_OFFLINE)
+    if always_host_offline:
+        raise OmnigentError(_host_offline_message(), code=ErrorCode.HOST_OFFLINE)
     raise OmnigentError(_host_offline_message(), code=ErrorCode.RUNNER_UNAVAILABLE)
 
 
@@ -1647,6 +1681,12 @@ def register_events_routes(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
             )
         start_fire_stage("input_validation", session_id=session_id)
+        if body.type in _TURN_STARTING_EVENT_TYPES:
+            # A tripped burn-rate circuit breaker holds every follow-up on the fenced tree.
+            breaker = get_circuit_breaker()
+            fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
+            if breaker is not None and fence is not None:
+                raise OmnigentError(breaker.deny_reason(fence), code=ErrorCode.CONFLICT)
         peer_message = body.type == "session_message"
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
@@ -1670,6 +1710,9 @@ def register_events_routes(
                 raise OmnigentError(
                     "Session messages require a runner HTTP request", code=ErrorCode.FORBIDDEN
                 )
+            unarchive_target = body.data.get("unarchive", False)
+            if not isinstance(unarchive_target, bool):
+                raise OmnigentError("unarchive must be a boolean", code=ErrorCode.INVALID_INPUT)
             source = await asyncio.to_thread(
                 require_orchestration_source,
                 request,
@@ -1677,6 +1720,7 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+                allow_archived_target=True,
             )
             from omnigent.server.session_orchestration import orchestration_message
 
@@ -1688,6 +1732,31 @@ def register_events_routes(
                     if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool)
                     else None,
                 }
+            )
+            if conv.archived:
+                if not unarchive_target:
+                    raise OmnigentError(
+                        "Target session is archived. Pass unarchive=true to unarchive and deliver.",
+                        code=ErrorCode.SESSION_ARCHIVED,
+                    )
+                await asyncio.to_thread(
+                    conversation_store.update_conversation, session_id, archived=False
+                )
+                _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
+                refreshed = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id
+                )
+                if refreshed is None:
+                    raise _session_not_found()
+                conv = refreshed
+        elif (
+            isinstance(request, Request)
+            and body.type == "message"
+            and "sender_session_id" in body.data
+        ):
+            # Provenance is server-stamped on verified session_message events only.
+            body = body.model_copy(
+                update={"data": {k: v for k, v in body.data.items() if k != "sender_session_id"}}
             )
         native_shell_authorized = False
         if (
@@ -2050,10 +2119,13 @@ def register_events_routes(
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)
-            return {
+            result: dict[str, Any] = {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+            if peer_message:
+                result.update(_peer_message_prompt_status(current.id))
+            return result
 
         if (held := await wait_for_startup(conv)) is not None:
             return held
@@ -2270,9 +2342,12 @@ def register_events_routes(
                 # the message path) so the client re-addresses with the key it
                 # names, rather than getting a false "reconnect" 503 for a session that
                 # is actually wakeable on another replica.
+                from omnigent.server.routes._host_launch import _deployment_is_sharded
+
                 _host_store = getattr(_app_state, "host_store", None)
                 if (
-                    _host_reg is not None
+                    _deployment_is_sharded()
+                    and _host_reg is not None
                     and _host_store is not None
                     and _host_reg.get(wake_conv.host_id) is None
                 ):
@@ -2348,6 +2423,26 @@ def register_events_routes(
             )
             return wake_conv, _client
 
+        orchestrated_control = (
+            body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE)
+            and isinstance(request, Request)
+            and ORCHESTRATION_SOURCE_HEADER in request.headers
+        )
+        if orchestrated_control:
+            await asyncio.to_thread(
+                require_orchestration_source,
+                cast("Request", request),
+                user_id,
+                conversation_store,
+                permission_store,
+                target_id=session_id,
+            )
+            await asyncio.to_thread(
+                require_archive_outside_source_lineage,
+                cast("Request", request),
+                session_id,
+                conversation_store,
+            )
         if body.type == _STOP_SESSION_TYPE:
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
@@ -2454,6 +2549,8 @@ def register_events_routes(
                     session_id,
                     {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                 )
+            if orchestrated_control:
+                return {"queued": False, "delivered": interrupt_delivered}
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
             control_runner = await _get_runner_client(
@@ -4059,6 +4156,7 @@ def register_events_routes(
                         runner_id=relaunched_runner_id or conv.runner_id,
                         host_id=offline_host_id,
                         waited_s=time.monotonic() - host_wait_started,
+                        always_host_offline=peer_message,
                     )
                 if exit_cause:
                     failure_message = exit_cause
@@ -4083,6 +4181,25 @@ def register_events_routes(
                     created_by=created_by,
                 )
                 return {"queued": True, "item_id": item_id}
+            if (
+                peer_message
+                and not relaunched_launch_acknowledged
+                and not relaunched_launch_refused
+            ):
+                offline_host_id = await _session_offline_host_id(
+                    conv,
+                    request.app.state,
+                    conversation_store,
+                )
+                if offline_host_id is not None:
+                    _refuse_offline_host_send(
+                        headers=request.headers,
+                        session_id=session_id,
+                        runner_id=relaunched_runner_id or conv.runner_id,
+                        host_id=offline_host_id,
+                        waited_s=time.monotonic() - host_wait_started,
+                        always_host_offline=True,
+                    )
             # Raise so the Omnigent server doesn't persist an item the
             # harness will never see. Other event paths (interrupt,
             # approval) are best-effort and silently skip when no
@@ -4413,6 +4530,8 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
+        if peer_message:
+            response.update(_peer_message_prompt_status(conv.id))
         return response
 
     if register_startup_dispatch is not None:

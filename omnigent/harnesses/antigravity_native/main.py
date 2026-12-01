@@ -206,6 +206,7 @@ class PreparedAntigravityTerminal:
     tmux_socket: Path | None
     tmux_target: str | None
     reattached: bool
+    resume: bool = False
 
 
 def run_antigravity_native(
@@ -703,6 +704,7 @@ async def _prepare_antigravity_terminal(
         tmux_socket=launched.tmux_socket,
         tmux_target=launched.tmux_target,
         reattached=False,
+        resume=resume,
     )
 
 
@@ -917,6 +919,7 @@ async def _prepare_antigravity_terminal_via_daemon(
         tmux_socket=launched.tmux_socket,
         tmux_target=launched.tmux_target,
         reattached=False,
+        resume=resume,
     )
 
 
@@ -990,6 +993,8 @@ async def _launch_and_record(
     # ``seed_isolated_agy_home`` — in the isolated dir agy actually reads under
     # ``--gemini_dir``. Seeding the real ``~/.gemini`` marker as well would write
     # the user's tree for a file this launch never reads.
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=conversation_id if resume else None,
@@ -999,6 +1004,7 @@ async def _launch_and_record(
         headless=headless,
         extra_args=antigravity_args,
         log_dir=bridge_dir,
+        autocompact_tokens=resolve_effective_autocompact_tokens(session_id=session_id),
     )
     # Scope agy to a per-session isolated Gemini dir, exactly as the runner-owned
     # launch does. agy has no --mcp-config flag and ignores every ANTIGRAVITY_* env
@@ -1132,6 +1138,7 @@ async def _attach_terminal(
                 auth=None,
                 session_id=prepared.session_id,
                 bridge_dir=prepared.bridge_dir,
+                resume=prepared.resume,
             ),
             name="antigravity-native-rpc-reader",
         )

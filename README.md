@@ -766,6 +766,25 @@ Policies stack across three levels, **server-wide** (admin), **per-agent**
 (developer), and **per-session** (you), with the stricter session rules
 checked first. Spend caps and access limits ship as builtins.
 
+**Cap context size before auto-compaction.** `autocompact_tokens` in the server
+config makes every session compact once its context reaches that many tokens.
+A role can have its own cap, matched against the session's `omni.role` label
+(any role name works):
+
+```yaml
+autocompact_tokens: 300000      # default for every session
+roles:
+  lead:
+    autocompact_tokens: 150000  # sessions labelled omni.role=lead
+```
+
+The most specific value wins: a launch's own window (`--autocompact` or a
+Claude settings `autoCompactWindow`) > the agent spec's
+`compaction.autocompact_tokens` > the role's `autocompact_tokens` > the server's
+`autocompact_tokens` > the runner's env defaults. Claude sessions get the cap in
+tokens as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (Claude Code clamps it to at least
+100k), and a launch with its own window is left alone.
+
 See the [policy guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/POLICIES.md) for the full catalog and trust model.
 
 ---

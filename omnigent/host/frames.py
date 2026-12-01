@@ -370,6 +370,8 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param home_dir: Absolute home directory of the host daemon's OS user,
+        e.g. ``"/Users/corey"``. ``None`` from older hosts.
     """
 
     version: str
@@ -390,6 +392,7 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    home_dir: str | None = None
 
 
 @dataclass
@@ -497,6 +500,8 @@ class HostLaunchRunnerFrame:
     :param thinking_summaries: ``True`` when the session owner asks Claude and
         Codex for thinking summaries. ``None`` (off, or an older server) omits
         the field and launches as before.
+    :param autocompact_tokens: Optional positive integer auto-compaction token
+        cap from central server config. ``None`` leaves harness defaults untouched.
     """
 
     request_id: str
@@ -512,6 +517,7 @@ class HostLaunchRunnerFrame:
     session_env_handoff_id: str | None = None
     thinking_summaries: bool | None = None
     recovery: bool = False
+    autocompact_tokens: int | None = None
 
 
 @dataclass
@@ -972,12 +978,17 @@ class HostListWorktreesResultFrame:
         Older hosts omit the optional metadata. ``None`` on failure.
     :param error: Error message when ``status`` is ``"failed"``, e.g.
         ``"not a git repository"``. ``None`` on success.
+    :param origin_url: Redacted ``origin`` remote URL of the repository,
+        e.g. ``"https://github.com/org/repo.git"`` or
+        ``"git@github.com:org/repo.git"``. ``None`` when no ``origin`` remote
+        exists or from older hosts.
     """
 
     request_id: str
     status: str
     worktrees: list[_JsonObject] | None = None
     error: str | None = None
+    origin_url: str | None = None
 
 
 @dataclass
@@ -1942,6 +1953,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                "home_dir": frame.home_dir,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -1998,6 +2010,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             payload["harness_telemetry"] = frame.harness_telemetry
         if frame.thinking_summaries is not None:
             payload["thinking_summaries"] = frame.thinking_summaries
+        if frame.autocompact_tokens is not None:
+            payload["autocompact_tokens"] = frame.autocompact_tokens
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -2188,6 +2202,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "worktrees": frame.worktrees,
                 "error": frame.error,
+                "origin_url": frame.origin_url,
             }
         )
     if isinstance(frame, HostCreateDirFrame):
@@ -3203,6 +3218,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        home_dir=_optional_nullable_str(msg, "home_dir"),
     )
 
 
@@ -3251,6 +3267,13 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     harness_telemetry = msg.get("harness_telemetry")
     if harness_telemetry is not None and not isinstance(harness_telemetry, dict):
         raise ValueError("harness_telemetry must be an object or null")
+    autocompact_tokens = msg.get("autocompact_tokens")
+    if autocompact_tokens is not None and (
+        isinstance(autocompact_tokens, bool)
+        or not isinstance(autocompact_tokens, int)
+        or autocompact_tokens <= 0
+    ):
+        raise ValueError("autocompact_tokens must be a positive integer or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
@@ -3276,6 +3299,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         thinking_summaries=(
             _optional_bool(msg, "thinking_summaries") if "thinking_summaries" in msg else None
         ),
+        autocompact_tokens=autocompact_tokens,
     )
 
 
@@ -3564,6 +3588,7 @@ def _decode_list_worktrees_result(
         status=_required_str(msg, "status"),
         worktrees=raw,
         error=_optional_nullable_str(msg, "error"),
+        origin_url=_optional_nullable_str(msg, "origin_url"),
     )
 
 

@@ -3,8 +3,9 @@
 An operator marks hosts with ``OMNIGENT_ORCHESTRATION_HOSTS`` (comma-separated
 host ids or names) and lists the agents that may still run there with
 ``OMNIGENT_ORCHESTRATION_ALLOWED_AGENTS`` (comma-separated names of operator
-registered agents). A session on the ``acp:claude-cloud`` harness is always
-allowed, since its work runs in the cloud and the host only carries the bridge.
+registered agents). A session on a cloud-session ACP harness
+(``acp:claude-cloud``, ``acp:agy-cloud``) is always allowed, since its work runs
+in the cloud and the host only carries the bridge.
 Unset ``OMNIGENT_ORCHESTRATION_HOSTS`` changes nothing.
 """
 
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
+from omnigent.server.machine_access import is_cloud_session_harness, spec_harness_id
 
 if TYPE_CHECKING:
     from omnigent.entities import Agent
@@ -97,7 +98,7 @@ def check_host_allows_agent(
             loaded = agent_cache.load(
                 agent.id, agent.bundle_location, expand_env=agent.operator_authored
             )
-            if spec_harness_id(loaded.spec) == CLOUD_SESSION_HARNESS:
+            if is_cloud_session_harness(spec_harness_id(loaded.spec)):
                 return
         except Exception:
             # A spec that can't be read can't be shown to be a cloud bridge.

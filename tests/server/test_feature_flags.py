@@ -70,6 +70,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "sidebar_saved_views": False,
         "floating_panes": False,
         "shared_session_updates_socket": False,
+        "approval_broker": False,
     }
 
 

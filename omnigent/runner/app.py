@@ -3063,6 +3063,7 @@ def create_runner_app(
         session_id: str,
         agent_id: str,
     ) -> _SessionInitContext:
+        from omnigent.autocompact import set_session_autocompact_tokens
         from omnigent.config import set_session_harness_telemetry
         from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -3070,6 +3071,7 @@ def create_runner_app(
             raise ValueError("session initialization envelope identity mismatch")
         validate_runner_inference_config(envelope.snapshot.inference_config)
         set_session_harness_telemetry(session_id, envelope.snapshot.harness_telemetry)
+        set_session_autocompact_tokens(session_id, envelope.snapshot.autocompact_tokens)
 
         global _server_version, _server_accepts_inferred_status
         global _server_accepts_input_only_failures
@@ -9006,6 +9008,13 @@ def create_runner_app(
                 conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
             )
             if not _had_live_turn:
+                if _harness == "antigravity-native":
+                    # antigravity-native's run_turn returns right after prompt injection,
+                    # so active generation has no in-process turn slot; forward directly
+                    # to the harness so CancelCascadeSteps runs.
+                    await _forward_harness_interrupt(
+                        conversation_id, turn_epoch=_turn_bind_epoch.get(conversation_id, 0)
+                    )
                 _settle_stop_without_turn(conversation_id)
             else:
                 await _settle_codex_native_stop(conversation_id)
@@ -9228,6 +9237,14 @@ def create_runner_app(
             await _cancel_inprocess_turn(
                 conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
             )
+            if _harness == "antigravity-native":
+                if not _had_live_turn:
+                    await _forward_harness_interrupt(
+                        conversation_id, turn_epoch=_turn_bind_epoch.get(conversation_id, 0)
+                    )
+                await resource_registry.close_terminal(
+                    conversation_id, terminal_resource_id("antigravity", "main")
+                )
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)
             else:
@@ -10888,7 +10905,25 @@ def _build_spawn_env_from_spec(
         )
 
         if harness == "claude-sdk":
-            env = _build_claude_sdk_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            from omnigent.autocompact import resolve_effective_autocompact_tokens
+
+            autocompact_tokens = resolve_effective_autocompact_tokens(
+                session_id=session_id,
+                agent_spec=effective_spec,
+            )
+            if autocompact_tokens is not None:
+                env = _build_claude_sdk_spawn_env(
+                    effective_spec,
+                    cwd=cwd,
+                    workdir=workdir,
+                    autocompact_tokens=autocompact_tokens,
+                )
+            else:
+                env = _build_claude_sdk_spawn_env(
+                    effective_spec,
+                    cwd=cwd,
+                    workdir=workdir,
+                )
         elif harness == "codex":
             env = _build_codex_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             env["HARNESS_CODEX_SKILLS_DIR"] = (

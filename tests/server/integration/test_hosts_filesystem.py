@@ -672,19 +672,19 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
     assert payload == {
         "models": [
             {
-                "id": "gemini-4-neon-high",
-                "model": "gemini-4-neon-high",
-                "displayName": "Gemini 4 Neon (High)",
+                "id": "gemini-4-neon",
+                "model": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
                 "isDefault": True,
-            },
-            {
-                "id": "gemini-4-neon-medium",
-                "model": "gemini-4-neon-medium",
-                "displayName": "Gemini 4 Neon (Medium)",
-                "isDefault": False,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "medium"},
+                    {"reasoningEffort": "high"},
+                ],
+                "defaultReasoningEffort": "high",
+                "aliases": ["gemini-4-neon-high", "gemini-4-neon-medium"],
             },
         ],
-        "routable_models": ["gemini-4-neon-high", "gemini-4-neon-medium"],
+        "routable_models": ["gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-medium"],
         "error": None,
     }
 

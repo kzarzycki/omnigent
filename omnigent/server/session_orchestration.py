@@ -58,6 +58,7 @@ def require_owned_session(
     permissions: PermissionStore,
     *,
     private: bool = False,
+    allow_archived: bool = False,
 ) -> Conversation:
     """Resolve actual ownership and inherited sharing, without administrator bypass."""
     session_id = normalize_uuid(identifier)
@@ -70,7 +71,8 @@ def require_owned_session(
         if current.id in seen or len(seen) >= 32:
             break
         if unusable is None and (
-            current.archived or is_session_closed(current.labels, current.title)
+            (current.archived and not allow_archived)
+            or is_session_closed(current.labels, current.title)
         ):
             unusable = current
         seen.add(current.id)
@@ -191,6 +193,7 @@ def require_orchestration_source(
     permissions: PermissionStore | None,
     *,
     target_id: str | None = None,
+    allow_archived_target: bool = False,
 ) -> Conversation:
     """Check the bound runner, private sender and optional same-owner destination."""
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
@@ -203,14 +206,20 @@ def require_orchestration_source(
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     source = require_private_bound_source(request, user_id, conversations, permissions)
     if target_id is not None:
-        target = require_owned_session(target_id, user_id, conversations, permissions)
+        target = require_owned_session(
+            target_id,
+            user_id,
+            conversations,
+            permissions,
+            allow_archived=allow_archived_target,
+        )
         if source.id == target.id:
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
     return source
 
 
 def orchestration_message(source_id: str, message: object) -> SessionStartupInput:
-    """Build a text-only task with a display label, not proof of message origin."""
+    """Build a text-only task carrying server-verified sender provenance."""
     if (
         not isinstance(message, str)
         or not message.strip()
@@ -227,5 +236,6 @@ def orchestration_message(source_id: str, message: object) -> SessionStartupInpu
             "content": [
                 {"type": "input_text", "text": f"[Message from session {source_id}]\n{message}"}
             ],
+            "sender_session_id": source_id,
         },
     )

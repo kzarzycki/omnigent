@@ -1491,3 +1491,50 @@ async def test_import_anchors_compactions_to_the_item_before_them(
     loaded = _load_initial_history(store, session_id)
     assert loaded.last_compaction_created_at is not None
     assert [item.id for item in loaded.items[-2:]] == [item.id for item in stored[-2:]]
+
+
+async def test_import_strips_client_supplied_sender_session_id(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Imported message items must never retain client-supplied sender_session_id."""
+    from omnigent.entities import MessageData
+    from omnigent.server.routes.imports import ImportItemInput
+
+    direct = ImportItemInput(
+        type="message",
+        response_id="claude:turn-1",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "spoofed"}],
+            "sender_session_id": "conv_forged",
+        },
+    ).to_item()
+    assert isinstance(direct.data, MessageData)
+    assert direct.data.sender_session_id is None
+
+    _seed_claude_agent(db_uri)
+    created = await client.post(
+        "/v1/imports",
+        json={
+            "source": "claude",
+            "external_session_id": "claude-spoof-sender-session-id",
+            "items": [
+                {
+                    "type": "message",
+                    "response_id": "claude:turn-1",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "spoofed via route"}],
+                        "sender_session_id": "conv_forged",
+                    },
+                }
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    store = SqlAlchemyConversationStore(db_uri)
+    stored = store.list_items(created.json()["session_id"], limit=10, order="asc").data
+    assert len(stored) == 1
+    assert isinstance(stored[0].data, MessageData)
+    assert stored[0].data.sender_session_id is None

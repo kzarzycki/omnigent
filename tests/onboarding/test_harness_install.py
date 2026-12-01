@@ -62,8 +62,21 @@ def _stub_cli_fallback_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
     care about the version can override the stub explicitly.
     """
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: ())
+    # try_install_harness_cli prepends resolved_dir to os.environ["PATH"];
+    # snapshot PATH here so fake stubs never leak to later tests on the worker.
+    if "PATH" in os.environ:
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+    else:
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.delenv("PATH")
     monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
     monkeypatch.delenv("HARNESS_PI_PATH", raising=False)
+    # try_install_harness_cli prepends the resolved binary's parent to PATH;
+    # snapshot PATH here so no test can leak a stub bin dir to later tests.
+    if "PATH" in os.environ:
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+    else:
+        monkeypatch.delenv("PATH", raising=False)
 
     def _stub_version_run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         if len(argv) >= 2 and argv[1] == "--version":

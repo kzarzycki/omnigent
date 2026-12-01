@@ -179,17 +179,14 @@ class TestBuildAgyLaunch:
         assert paths[0] != paths[1]
 
     def test_each_launch_has_a_fresh_csrf_token(self, fake_agy: str) -> None:
-        from omnigent.process_logging import redact_log_text
-
         tokens = []
         for resume in (False, True):
-            argv, _ = build_agy_launch(
+            argv, env = build_agy_launch(
                 conversation_id="existing-conversation", model=None, resume=resume
             )
-            flag = next(arg for arg in argv if arg.startswith("--csrf_token="))
-            token = flag.partition("=")[2]
+            assert not any(arg.startswith("--csrf_token") for arg in argv)
+            token = env["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
             assert len(token) >= 32
-            assert token not in redact_log_text(flag)
             tokens.append(token)
         assert tokens[0] != tokens[1]
 
@@ -197,8 +194,11 @@ class TestBuildAgyLaunch:
     def test_explicit_csrf_token_is_not_duplicated(
         self, fake_agy: str, args: tuple[str, ...]
     ) -> None:
-        argv, _ = build_agy_launch(conversation_id=None, model=None, resume=False, extra_args=args)
+        argv, env = build_agy_launch(
+            conversation_id=None, model=None, resume=False, extra_args=args
+        )
         assert sum(arg.startswith("--csrf_token") for arg in argv) == 1
+        assert "ANTIGRAVITY_SERVER_CSRF_TOKEN" not in env
 
     def test_argv_starts_with_binary(self, fake_agy: str) -> None:
         """argv[0] is the agy binary path."""
@@ -213,14 +213,14 @@ class TestBuildAgyLaunch:
     # Fresh-session path (resume=False)
     # ------------------------------------------------------------------
 
-    def test_fresh_env_is_empty(self, fake_agy: str) -> None:
-        """Fresh session emits no env overrides (agy ignores all knobs)."""
+    def test_fresh_env_has_only_csrf_token(self, fake_agy: str) -> None:
+        """Fresh session emits only the CSRF token env override (agy ignores other knobs)."""
         _, env = build_agy_launch(
             conversation_id=None,
             model=None,
             resume=False,
         )
-        assert env == {}
+        assert list(env) == ["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
 
     def test_fresh_env_has_no_conversation_id(self, fake_agy: str) -> None:
         """Fresh session does NOT set ANTIGRAVITY_CONVERSATION_ID (agy ignores it)."""
@@ -334,24 +334,26 @@ class TestBuildAgyLaunch:
     # Permission-mode → --dangerously-skip-permissions (phase 4 task 1)
     # ------------------------------------------------------------------
 
-    def test_bypass_mode_appends_skip_flag(self, fake_agy: str) -> None:
-        """bypassPermissions → the skip flag is present in argv."""
+    @pytest.mark.parametrize("mode", ["bypassPermissions", "skip"])
+    def test_bypass_mode_appends_skip_flag(self, fake_agy: str, mode: str) -> None:
+        """bypassPermissions and skip both append the skip flag in argv."""
         argv, _ = build_agy_launch(
             conversation_id=None,
             model=None,
             resume=False,
-            permission_mode="bypassPermissions",
+            permission_mode=mode,
             headless=False,
         )
         assert _SKIP_FLAG in argv
 
-    def test_non_bypass_interactive_omits_skip_flag(self, fake_agy: str) -> None:
+    @pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
+    def test_non_bypass_interactive_omits_skip_flag(self, fake_agy: str, mode: str) -> None:
         """Non-bypass mode + interactive (attended) → the skip flag is absent."""
         argv, _ = build_agy_launch(
             conversation_id=None,
             model=None,
             resume=False,
-            permission_mode="default",
+            permission_mode=mode,
             headless=False,
         )
         assert _SKIP_FLAG not in argv
@@ -396,9 +398,10 @@ class TestBuildAgyLaunch:
 class TestShouldSkipPermissions:
     """Tests for :func:`should_skip_permissions` (phase 4 task 1)."""
 
-    def test_bypass_mode_true(self) -> None:
-        """bypassPermissions always skips, even when interactive."""
-        assert should_skip_permissions(permission_mode="bypassPermissions", headless=False) is True
+    @pytest.mark.parametrize("mode", ["bypassPermissions", "skip"])
+    def test_bypass_mode_true(self, mode: str) -> None:
+        """bypassPermissions and skip always skip, even when interactive."""
+        assert should_skip_permissions(permission_mode=mode, headless=False) is True
 
     def test_non_bypass_interactive_false(self) -> None:
         """Non-bypass + interactive does not skip (agy prompts the attended user)."""
@@ -418,30 +421,65 @@ class TestShouldSkipPermissions:
 
 
 class TestAntigravityModelOptions:
-    """Tests for :func:`parse_antigravity_cli_model_options` and CLI listing."""
+    """Tests for :func:`parse_antigravity_cli_model_options`, composition, and CLI listing."""
 
     def test_parses_tab_and_space_padded_rows_ignoring_noise(self) -> None:
         raw = (
             "\r\x1b[2KFetching available models...\n"
             "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
             "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
             "gemini-4-neon-high\tDuplicate Ignored\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
             "\n"
         )
         assert parse_antigravity_cli_model_options(raw) == [
             {
-                "id": "gemini-4-neon-high",
-                "model": "gemini-4-neon-high",
-                "displayName": "Gemini 4 Neon (High)",
+                "id": "gemini-4-neon",
+                "model": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
                 "isDefault": True,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "medium"},
+                    {"reasoningEffort": "high"},
+                    {"reasoningEffort": "xhigh"},
+                ],
+                "defaultReasoningEffort": "high",
+                "aliases": [
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-xhigh",
+                    "gemini-4-neon-medium",
+                ],
             },
             {
-                "id": "gemini-4-neon-medium",
-                "model": "gemini-4-neon-medium",
-                "displayName": "Gemini 4 Neon (Medium)",
+                "id": "gemini-pro-orchestrator-neon",
+                "model": "gemini-pro-orchestrator-neon",
+                "displayName": "Orchestrator (Neon)",
+                "isDefault": False,
+            },
+            {
+                "id": "gemini-pro-orchestrator",
+                "model": "gemini-pro-orchestrator",
+                "displayName": "Orchestrator (Carbon)",
                 "isDefault": False,
             },
         ]
+
+    def test_blocked_efforts_filters_grouped_xhigh_rung(self) -> None:
+        from omnigent.server.model_block_list import ModelBlockList
+
+        rows = parse_antigravity_cli_model_options(
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+        )
+        filtered = ModelBlockList(efforts=frozenset({"xhigh"})).filter_model_options(rows)
+        assert filtered[0]["supportedReasoningEfforts"] == [
+            {"reasoningEffort": "low"},
+            {"reasoningEffort": "high"},
+        ]
+        assert "defaultReasoningEffort" not in filtered[0]
 
     def test_raises_when_no_models_present(self) -> None:
         with pytest.raises(ValueError, match="no"):
@@ -464,9 +502,62 @@ class TestAntigravityModelOptions:
         assert seen_cmd == [["/fake/agy", "models"]]
         assert rows == [
             {
-                "id": "gemini-4-neon-high",
-                "model": "gemini-4-neon-high",
-                "displayName": "Gemini 4 Neon (High)",
+                "id": "gemini-4-neon",
+                "model": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
                 "isDefault": True,
+                "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                "defaultReasoningEffort": "high",
+                "aliases": ["gemini-4-neon-high"],
             }
         ]
+
+    def test_compose_antigravity_model(self) -> None:
+        options = parse_antigravity_cli_model_options(
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+        )
+        # Family + effort -> concrete variant id.
+        assert _mod.compose_antigravity_model("gemini-4-neon", "medium", options=options) == (
+            "gemini-4-neon-medium"
+        )
+        # Family + no effort -> default effort variant.
+        assert _mod.compose_antigravity_model("gemini-4-neon", None, options=options) == (
+            "gemini-4-neon-high"
+        )
+        # Default model (None) + explicit effort -> default family + effort.
+        assert _mod.compose_antigravity_model(None, "low", options=options) == "gemini-4-neon-low"
+        # Already-suffixed id with no effort passes through unchanged.
+        assert _mod.compose_antigravity_model("gemini-4-neon-medium", None, options=options) == (
+            "gemini-4-neon-medium"
+        )
+        # Already-suffixed id + new effort recomposes cleanly without double-suffixing.
+        assert _mod.compose_antigravity_model("gemini-4-neon-high", "low", options=options) == (
+            "gemini-4-neon-low"
+        )
+        # Standalone model keeps its exact id even when effort is passed.
+        assert _mod.compose_antigravity_model(
+            "gemini-pro-orchestrator", "high", options=options
+        ) == ("gemini-pro-orchestrator")
+        # Unsupported effort falls back to family default rung.
+        assert _mod.compose_antigravity_model("gemini-4-neon", "xhigh", options=options) == (
+            "gemini-4-neon-high"
+        )
+        # Offline composition (options=None).
+        assert _mod.compose_antigravity_model("gemini-4-neon", "medium", options=None) == (
+            "gemini-4-neon-medium"
+        )
+        assert _mod.compose_antigravity_model(None, None, options=options) is None
+
+    def test_resolve_antigravity_launch_model_skips_probe_for_suffixed_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _fail_probe() -> list[dict[str, object]]:
+            raise AssertionError("should not probe agy models for already-suffixed id")
+
+        monkeypatch.setattr(_mod, "list_antigravity_cli_model_options", _fail_probe)
+        assert _mod.resolve_antigravity_launch_model("gemini-4-neon-medium", None) == (
+            "gemini-4-neon-medium"
+        )

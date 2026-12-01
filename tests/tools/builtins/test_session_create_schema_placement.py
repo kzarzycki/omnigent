@@ -22,3 +22,15 @@ def test_environment_and_placement_properties_state_top_level() -> None:
 def test_cloud_environment_id_is_an_advertised_argument() -> None:
     properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
     assert properties["cloud_environment_id"]["type"] == "string"
+
+
+def test_mcp_registry_services_is_an_advertised_argument() -> None:
+    properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+    assert properties["mcp_registry_services"]["type"] == "array"
+    assert properties["mcp_registry_services"]["items"] == {"type": "string"}
+
+
+def test_labels_is_an_advertised_argument() -> None:
+    properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+    assert properties["labels"]["type"] == "object"
+    assert properties["labels"]["additionalProperties"] == {"type": "string"}

@@ -1,0 +1,222 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { HardApprovalCard } from "./HardApprovalCard";
+import type { PendingHardApproval } from "@/lib/approvalsApi";
+
+const mockHostFetch = vi.fn();
+vi.mock("@/lib/host", () => ({
+  hostFetch: (...args: unknown[]) => mockHostFetch(...args),
+}));
+
+const SAMPLE_REQUEST: PendingHardApproval = {
+  id: "apr_test123",
+  action_kind: "mcp_tool",
+  target: "tracker__delete_ticket",
+  session_id: "conv_session1",
+  host_id: "host_alpha",
+  harness: "claude",
+  reason: "Deleting a ticket requires passkey confirmation",
+  arguments_preview: '{"ticket_id": 42}',
+  created_at: 1700000000,
+  expires_at: 1700000300,
+  available_durations: ["once", "1h", "until_revoked"],
+  available_scopes: ["session", "host", "everywhere"],
+  default_duration: "once",
+  default_scope: "session",
+  allow_wildcard_lasting: true,
+};
+
+function makeBuffer(text: string): ArrayBuffer {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+  return bytes.buffer;
+}
+
+describe("HardApprovalCard", () => {
+  const mockCredentialsGet = vi.fn();
+  const mockCredentialsCreate = vi.fn();
+
+  beforeEach(() => {
+    mockHostFetch.mockReset();
+    mockCredentialsGet.mockReset();
+    mockCredentialsCreate.mockReset();
+    Object.defineProperty(navigator, "credentials", {
+      configurable: true,
+      value: {
+        get: mockCredentialsGet,
+        create: mockCredentialsCreate,
+      },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("renders request details, defaults to Once / This session, and invokes browser passkey prompt on Approve", async () => {
+    const onResolved = vi.fn();
+    mockHostFetch
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            challenge_id: "ach_123",
+            options: {
+              challenge: "Y2hhbGxlbmdl",
+              rpId: "omnigent.example.test",
+              allowCredentials: [{ id: "Y3JlZDE", type: "public-key" }],
+              userVerification: "required",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            request_id: "apr_test123",
+            status: "approved",
+            grant: { id: "grant_1" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    mockCredentialsGet.mockResolvedValueOnce({
+      id: "Y3JlZDE",
+      rawId: makeBuffer("cred1"),
+      type: "public-key",
+      response: {
+        clientDataJSON: makeBuffer('{"type":"webauthn.get"}'),
+        authenticatorData: makeBuffer("authdata"),
+        signature: makeBuffer("sig"),
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={SAMPLE_REQUEST} onResolved={onResolved} />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("tracker__delete_ticket")).toBeTruthy();
+    expect(screen.getByText("Deleting a ticket requires passkey confirmation")).toBeTruthy();
+    expect(screen.getByText("conv_session1")).toBeTruthy();
+    expect(screen.getByText("host_alpha")).toBeTruthy();
+
+    // Defaults: Once + This session.
+    expect(screen.getByRole("radio", { name: "Once" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "This session" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+
+    // Switch to 1 hour + This host before approving.
+    fireEvent.click(screen.getByRole("radio", { name: "1 hour" }));
+    fireEvent.click(screen.getByRole("radio", { name: "This host" }));
+    fireEvent.click(screen.getByRole("button", { name: /approve with passkey/i }));
+
+    await waitFor(() => {
+      expect(mockCredentialsGet).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(onResolved).toHaveBeenCalledWith("apr_test123", "approved");
+    });
+
+    // Verify challenge and approve endpoints received chosen duration/scope.
+    const [challengeUrl, challengeInit] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    expect(challengeUrl).toBe("/v1/approvals/requests/apr_test123/challenge");
+    expect(JSON.parse(challengeInit.body as string)).toEqual({
+      duration: "1h",
+      scope: "host",
+    });
+
+    const [approveUrl, approveInit] = mockHostFetch.mock.calls[1] as [string, RequestInit];
+    expect(approveUrl).toBe("/v1/approvals/requests/apr_test123/approve");
+    const approveBody = JSON.parse(approveInit.body as string);
+    expect(approveBody.challenge_id).toBe("ach_123");
+    expect(approveBody.duration).toBe("1h");
+    expect(approveBody.scope).toBe("host");
+    expect(approveBody.credential.id).toBe("Y3JlZDE");
+  });
+
+  it("denies without calling the browser passkey prompt", async () => {
+    const onResolved = vi.fn();
+    mockHostFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ request_id: "apr_test123", status: "denied" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={SAMPLE_REQUEST} onResolved={onResolved} />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /deny/i }));
+
+    await waitFor(() => {
+      expect(onResolved).toHaveBeenCalledWith("apr_test123", "denied");
+    });
+    expect(mockCredentialsGet).not.toHaveBeenCalled();
+  });
+
+  it("renders sudo argv, cwd, caller metadata, and writable-path warning while hiding disallowed durations and Everywhere scope", () => {
+    const sudoRequest: PendingHardApproval = {
+      id: "apr_sudo_1",
+      action_kind: "sudo",
+      target: "/tmp/deploy.sh --apply",
+      session_id: "conv_session1",
+      host_id: "host_alpha",
+      harness: "claude",
+      reason: "Sudo requested by alice",
+      arguments_preview: '{"argv":["/tmp/deploy.sh","--apply"],"cwd":"/srv/app"}',
+      created_at: 1700000000,
+      expires_at: 1700000300,
+      available_durations: ["once"],
+      available_scopes: ["session", "host"],
+      default_duration: "once",
+      default_scope: "session",
+      allow_wildcard_lasting: false,
+      exec_constraints: {
+        hid: "host_alpha",
+        argv: ["/tmp/deploy.sh", "--apply"],
+        cwd: "/srv/app",
+        ruid: 0,
+        rgid: 0,
+      },
+      risk_warnings: [
+        {
+          code: "writable_executable",
+          severity: "high",
+          message: "Target executable is writable by caller uid 1000",
+          path: "/tmp/deploy.sh",
+        },
+      ],
+      caller_uid: 1000,
+      caller_pid: 4321,
+    };
+
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={sudoRequest} />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("/tmp/deploy.sh --apply")).toBeTruthy();
+    expect(screen.getByTestId("hard-approval-cwd").textContent).toBe("/srv/app");
+    expect(screen.getByText(/root \(uid 0\)/)).toBeTruthy();
+    expect(screen.getByText("1000")).toBeTruthy();
+    expect(screen.getByText("4321")).toBeTruthy();
+
+    const warningBanner = screen.getByTestId("hard-approval-risk-warnings");
+    expect(warningBanner.textContent).toContain("Target executable is writable by caller uid 1000");
+    expect(warningBanner.textContent).toContain("/tmp/deploy.sh");
+
+    expect(screen.getByRole("radio", { name: "Once" })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "1 hour" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Until revoked" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Everywhere" })).toBeNull();
+  });
+});

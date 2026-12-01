@@ -2499,7 +2499,7 @@ async def test_runner_background_turn_emits_failed_when_spawn_env_build_raises(
         )
 
     def _raising_build(
-        spec: object, *, cwd: object = None, workdir: object = None
+        spec: object, *, cwd: object = None, workdir: object = None, **_kwargs: object
     ) -> dict[str, str]:
         """
         Stand in for ``_build_claude_sdk_spawn_env`` and fail the way the
@@ -2510,7 +2510,7 @@ async def test_runner_background_turn_emits_failed_when_spawn_env_build_raises(
         :returns: Never returns.
         :raises OmnigentError: Always — mirrors the no-model provider error.
         """
-        del spec, workdir
+        del spec, cwd, workdir, _kwargs
         raise OmnigentError(
             "No model resolved for the 'claude-sdk' harness on a generic provider.",
             code=ErrorCode.INVALID_INPUT,
@@ -2733,7 +2733,7 @@ async def test_runner_failed_status_carries_setup_error_message(
         )
 
     def _raising_build(
-        spec: AgentSpec, *, cwd: object = None, workdir: object = None
+        spec: AgentSpec, *, cwd: object = None, workdir: object = None, **_kwargs: object
     ) -> dict[str, str]:
         """
         Script a setup failure until the configuration is corrected.
@@ -2743,7 +2743,7 @@ async def test_runner_failed_status_carries_setup_error_message(
         :returns: Empty spawn environment after correction.
         :raises OmnigentError: While setup is invalid.
         """
-        del workdir
+        del workdir, _kwargs
         if not setup_valid:
             if failure_kind == "provider-protocol":
                 provider = ProviderEntry(
@@ -8289,12 +8289,19 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
 
     assert out["items"] == [
         {
+            "id": "i1",
+            "created_at": None,
             "type": "function_call",
             "tool": "search",
             "args": '{"query":"auth"}',
         },
-        {"type": "function_call_output", "output": '{"matches": 2}'},
-        {"type": "response.error"},
+        {
+            "id": "i2",
+            "created_at": None,
+            "type": "function_call_output",
+            "output": '{"matches": 2}',
+        },
+        {"id": "i3", "created_at": None, "type": "response.error"},
     ]
 
 
@@ -8344,8 +8351,22 @@ async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> No
         )
 
     assert out["items"] == [
-        {"type": "message", "role": "assistant", "text": ""},
-        {"type": "message", "role": "assistant", "text": "first second"},
+        {
+            "id": "i1",
+            "created_at": None,
+            "type": "message",
+            "role": "assistant",
+            "origin": "assistant",
+            "text": "",
+        },
+        {
+            "id": "i2",
+            "created_at": None,
+            "type": "message",
+            "role": "assistant",
+            "origin": "assistant",
+            "text": "first second",
+        },
     ]
 
 
@@ -8398,11 +8419,15 @@ async def test_session_peek_rest_truncates_tool_call_and_result_windows() -> Non
 
     assert out["items"] == [
         {
+            "id": "i1",
+            "created_at": None,
             "type": "function_call",
             "tool": "search",
             "args": "defgh [truncated]",
         },
         {
+            "id": "i2",
+            "created_at": None,
             "type": "function_call_output",
             "output": "34567 [truncated]",
         },
@@ -9125,6 +9150,44 @@ def test_session_create_body_carries_the_cloud_environment_id() -> None:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["omni.role"],
+        {"omni.role": ""},
+        {"omni.role": 1},
+        {"omnigent.codex_native.bypass_sandbox": "1"},
+    ],
+)
+async def test_session_create_refuses_malformed_labels(labels: object) -> None:
+    """``sys_session_create`` names ``labels`` in its error, before any request."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "ag_x", "labels": labels}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+    assert "labels" in out["error"]
+
+
+def test_session_create_body_carries_labels() -> None:
+    """``sys_session_create`` labels are part of the create request; omitted ones are not."""
+    from omnigent.runner.tool_dispatch import _build_session_create_body
+
+    body = _build_session_create_body("ag_worker", "conv_caller", "t", labels={"omni.role": "x"})
+    assert body["labels"] == {"omni.role": "x"}
+    assert "labels" not in _build_session_create_body("ag_worker", "conv_caller", "t")
+
+
 def test_agent_tools_are_runner_local() -> None:
     """
     ``sys_agent_get`` / ``sys_agent_download`` dispatch locally in the
@@ -9439,6 +9502,9 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "status": "running",
             "runner_id": "r1",
             "runner_online": True,
+            "host_id": None,
+            "created_at": None,
+            "updated_at": None,
             "parent_session_id": None,
             "created_by_session_id": "conv_x",
             "family": None,
@@ -9450,6 +9516,9 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "status": "idle",
             "runner_id": "r1",
             "runner_online": True,
+            "host_id": None,
+            "created_at": None,
+            "updated_at": None,
             "parent_session_id": None,
             "created_by_session_id": None,
             "family": None,
@@ -10287,6 +10356,194 @@ async def test_sys_session_create_config_not_found(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("services", "expected_forwarded"),
+    [
+        (["openrun", "openrun", "tracker"], ["openrun", "tracker"]),
+        (None, None),
+    ],
+    ids=["deduped-list", "explicit-null"],
+)
+async def test_sys_session_create_forwards_mcp_registry_services(
+    services: list[str] | None,
+    expected_forwarded: list[str] | None,
+) -> None:
+    """``sys_session_create`` forwards validated ``mcp_registry_services`` and omits ``None``."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    captured: dict[str, Any] = {}
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            captured.update(json.loads(request.content))
+            return httpx.Response(
+                201, json={"id": "conv_child", "agent_id": "ag_x", "status": "idle"}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    args: dict[str, Any] = {"agent_id": "ag_x"}
+    if services is not None:
+        args["mcp_registry_services"] = services
+    else:
+        args["mcp_registry_services"] = None
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(args),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    assert json.loads(output)["conversation_id"] == "conv_child"
+    if expected_forwarded is None:
+        assert "mcp_registry_services" not in captured
+    else:
+        assert captured["mcp_registry_services"] == expected_forwarded
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_forwards_labels_in_both_modes(tmp_path: Path) -> None:
+    """``sys_session_create`` sends its labels in the JSON create and in a bundle's metadata."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    (tmp_path / "helper.yaml").write_text("name: helper\nexecutor:\n  type: claude_agent_sdk\n")
+    creates: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            creates.append(request)
+            return httpx.Response(
+                201, json={"id": "c", "session_id": "c", "agent_id": "ag_x", "status": "idle"}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    labels = {"omni.role": "worker"}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        for args in ({"agent_id": "ag_x"}, {"config_path": "helper.yaml"}):
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({**args, "labels": labels}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+                runner_workspace=tmp_path,
+            )
+
+    assert json.loads(creates[0].content)["labels"] == labels
+    assert _parse_multipart_create(creates[1])["metadata"]["labels"] == labels
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_bundle_mode_forwards_mcp_registry_services(
+    tmp_path: Path,
+) -> None:
+    """Bundle-mode ``sys_session_create`` forwards ``mcp_registry_services`` in metadata."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    config = tmp_path / "helper.yaml"
+    config.write_text("name: helper\nexecutor:\n  type: claude_agent_sdk\n")
+    creates: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            creates.append(request)
+            return httpx.Response(
+                201,
+                json={"session_id": "conv_bundle", "agent_id": "ag_bundle", "status": "idle"},
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"config_path": "helper.yaml", "mcp_registry_services": ["openrun"]}
+            ),
+            server_client=server_client,
+            conversation_id="conv_caller",
+            runner_workspace=tmp_path,
+        )
+
+    assert json.loads(output)["conversation_id"] == "conv_bundle"
+    assert len(creates) == 1
+    assert _parse_multipart_create(creates[0])["metadata"]["mcp_registry_services"] == ["openrun"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "openrun",
+        [123],
+        ["../invalid"],
+        ["UPPER"],
+        ["bad id!"],
+        [""],
+        [f"svc_{i}" for i in range(41)],
+    ],
+    ids=[
+        "non-list",
+        "non-str-item",
+        "path-traversal",
+        "uppercase",
+        "invalid-id",
+        "empty",
+        "too-many",
+    ],
+)
+async def test_sys_session_create_rejects_invalid_mcp_registry_services(
+    bad_value: object,
+) -> None:
+    """Invalid ``mcp_registry_services`` are refused locally before any server request."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"server must not be reached on invalid services: {request.url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": "ag_x", "mcp_registry_services": bad_value}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert "error" in info
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "error_pattern"),
+    [
+        (["bad id!"], "Invalid MCP service id"),
+        ([f"svc_{i}" for i in range(41)], "at most 40"),
+        ("openrun", "must be a list"),
+    ],
+    ids=["invalid-id", "over-long-list", "non-list"],
+)
+def test_validate_mcp_registry_services_rejects_invalid_inputs(
+    raw_value: object,
+    error_pattern: str,
+) -> None:
+    """``_validate_mcp_registry_services`` rejects invalid IDs, over-long lists, and non-lists."""
+    from omnigent.runner.tool_dispatch import _validate_mcp_registry_services
+
+    with pytest.raises(ValueError, match=error_pattern):
+        _validate_mcp_registry_services(raw_value)
+
+
+@pytest.mark.asyncio
 async def test_sys_session_get_info_defaults_to_caller_session() -> None:
     """
     Omitting ``session_id`` describes the caller's own session — the
@@ -10982,6 +11239,281 @@ async def test_sys_session_get_info_reports_null_readiness_without_host() -> Non
 
     assert json.loads(output)["configured_harnesses"] is None
     assert host_calls == []
+
+
+@pytest.mark.asyncio
+async def test_sys_session_get_info_projects_extended_fields_and_opt_in_usage() -> None:
+    """``sys_session_get_info`` always projects core fields and gates usage on include_usage."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    seen_usage_flags: list[str] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target":
+            seen_usage_flags.append(request.url.params["include_usage"])
+            with_usage = request.url.params["include_usage"] == "true"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "agent_id": "ag_1",
+                    "agent_name": "researcher",
+                    "harness": "claude-sdk",
+                    "status": "failed",
+                    "archived": True,
+                    "created_at": 1700000001,
+                    "updated_at": 1700000099,
+                    "title": "Debug run",
+                    "labels": {"env": "prod", "team": "core"},
+                    "root_conversation_id": "conv_root",
+                    "last_task_error": {"code": "tool_error", "message": "boom"},
+                    "pending_inputs": [{"pending_id": "p1"}, {"pending_id": "p2"}],
+                    "usage_by_model": (
+                        {"claude-opus-4-8": {"input_tokens": 100, "output_tokens": 40}}
+                        if with_usage
+                        else None
+                    ),
+                    "total_cost_usd": 0.42 if with_usage else None,
+                    "usage_included": with_usage,
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        without = json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target"}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+        with_usage = json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target", "include_usage": True}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+        invalid = json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=json.dumps({"session_id": "conv_target", "include_usage": "yes"}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+
+    assert seen_usage_flags == ["false", "true"]
+    for payload in (without, with_usage):
+        assert payload["archived"] is True
+        assert payload["created_at"] == 1700000001
+        assert payload["harness"] == "claude-sdk"
+        assert payload["labels"] == {"env": "prod", "team": "core"}
+        assert payload["root_conversation_id"] == "conv_root"
+        assert payload["last_task_error"] == {"code": "tool_error", "message": "boom"}
+        assert payload["pending_inputs_count"] == 2
+    assert "usage_by_model" not in without
+    assert "total_cost_usd" not in without
+    assert "usage_included" not in without
+    assert with_usage["usage_by_model"] == {
+        "claude-opus-4-8": {"input_tokens": 100, "output_tokens": 40}
+    }
+    assert with_usage["total_cost_usd"] == 0.42
+    assert with_usage["usage_included"] is True
+    assert "include_usage" in invalid["error"]
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_provenance_and_cursor_pagination() -> None:
+    """REST history emits authoritative origin, ids, timestamps, and forwards cursors."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    seen_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            params = dict(request.url.params)
+            seen_params.append(params)
+            if params.get("order") == "desc" and "after" not in params and "before" not in params:
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "m5",
+                                "created_at": 105,
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "reply"}],
+                            },
+                            {
+                                "id": "m4",
+                                "created_at": 104,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "sched"}],
+                            },
+                            {
+                                "id": "m3",
+                                "created_at": 103,
+                                "type": "message",
+                                "role": "user",
+                                "is_meta": True,
+                                "created_by": "alice@example.com",
+                                "content": [{"type": "input_text", "text": "skill"}],
+                            },
+                            {
+                                "id": "m2",
+                                "created_at": 102,
+                                "type": "message",
+                                "role": "user",
+                                "created_by": "alice@example.com",
+                                "sender_session_id": "conv_sender",
+                                "content": [{"type": "input_text", "text": "peer"}],
+                            },
+                            {
+                                "id": "m1",
+                                "created_at": 101,
+                                "type": "message",
+                                "role": "user",
+                                "created_by": "alice@example.com",
+                                "content": [{"type": "input_text", "text": "human"}],
+                            },
+                        ],
+                        "first_id": "m5",
+                        "last_id": "m1",
+                        "has_more": True,
+                    },
+                )
+            if params.get("before") == "m1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "m0",
+                                "created_at": 100,
+                                "type": "message",
+                                "role": "user",
+                                "created_by": "alice@example.com",
+                                "content": [{"type": "input_text", "text": "0123456789"}],
+                            }
+                        ],
+                        "first_id": "m0",
+                        "last_id": "m0",
+                        "has_more": False,
+                    },
+                )
+            if params.get("order") == "desc" and params.get("after") == "m3":
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "m2",
+                                "created_at": 102,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "peer"}],
+                            },
+                            {
+                                "id": "m1",
+                                "created_at": 101,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "human"}],
+                            },
+                        ],
+                        "first_id": "m2",
+                        "last_id": "m1",
+                        "has_more": False,
+                    },
+                )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "researcher:auth"})
+        raise AssertionError(f"unexpected {request.url}")
+
+    async with _session_query_client(handler) as client:
+        tail = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", "tail_items": 5}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        before_page = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "before": "m1",
+                        "content_max_chars": 4,
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        desc_page = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "order": "desc",
+                        "after": "m3",
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        bad_before = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", "before": ""}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert tail["first_id"] == "m1"
+    assert tail["last_id"] == "m5"
+    assert tail["has_more"] is True
+    assert [(i["id"], i["created_at"], i["origin"]) for i in tail["items"]] == [
+        ("m1", 101, "human"),
+        ("m2", 102, "session"),
+        ("m3", 103, "system"),
+        ("m4", 104, "system"),
+        ("m5", 105, "assistant"),
+    ]
+    assert tail["items"][0]["created_by"] == "alice@example.com"
+    assert tail["items"][1]["sender_session_id"] == "conv_sender"
+    assert tail["items"][2]["is_meta"] is True
+    assert before_page["first_id"] == "m0"
+    assert before_page["last_id"] == "m0"
+    assert before_page["has_more"] is False
+    assert before_page["items"][0]["text"] == "0123 [truncated]"
+    assert [i["id"] for i in desc_page["items"]] == ["m2", "m1"]
+    assert desc_page["first_id"] == "m2"
+    assert desc_page["last_id"] == "m1"
+    assert seen_params == [
+        {"limit": "5", "order": "desc"},
+        {"limit": "2", "order": "asc", "before": "m1"},
+        {"limit": "2", "order": "desc", "after": "m3"},
+    ]
+    assert "before must be a non-empty item ID string" in bad_before["error"]
 
 
 @pytest.mark.asyncio
@@ -12257,9 +12789,9 @@ async def test_setup_base_exception_does_not_leave_active_turn(
         )
 
     def _raising_build(
-        spec: object, *, cwd: object = None, workdir: object = None
+        spec: object, *, cwd: object = None, workdir: object = None, **_kwargs: object
     ) -> dict[str, str]:
-        del spec, workdir
+        del spec, cwd, workdir, _kwargs
         # A BaseException that is NOT an Exception subclass, raised inside the
         # background setup phase (after the 202).
         raise _SetupBoom("spawn-env aborted")

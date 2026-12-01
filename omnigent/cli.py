@@ -2185,6 +2185,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "codex",
         "config",
         "copilot",
+        "credentials",
         "cursor",
         "debby",
         "debug",
@@ -2207,6 +2208,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "opencode",
         "pane-picker",
         "pane-split",
+        "passkeys",
         "pi",
         "polly",
         "qwen",
@@ -3995,6 +3997,7 @@ def _build_host_daemon_env(
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
         HOST_TOKEN_ENV_VAR,
+        HOST_TOKEN_FILE_ENV_VAR,
     )
     from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
 
@@ -4012,6 +4015,7 @@ def _build_host_daemon_env(
             HOST_ID_ENV_VAR,
             HOST_NAME_ENV_VAR,
             HOST_TOKEN_ENV_VAR,
+            HOST_TOKEN_FILE_ENV_VAR,
         }
     )
 
@@ -5009,6 +5013,7 @@ def server(
     # with "unable to open database file".
     _ensure_sqlite_parent_dir(db_uri)
 
+    from omnigent.stores.approval_store import SqlAlchemyApprovalStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
@@ -5020,6 +5025,7 @@ def server(
     conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
     comment_store = SqlAlchemyCommentStore(db_uri)
     inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
+    approval_store = SqlAlchemyApprovalStore(db_uri)
     proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
     policy_store = SqlAlchemyPolicyStore(db_uri)
     permission_store = SqlAlchemyPermissionStore(db_uri)
@@ -5170,6 +5176,15 @@ def server(
 
     mcp_registry = build_mcp_registry_from_env(db_uri)
 
+    # Per-user harness credentials (subscriptions + API keys): enabled whenever
+    # a credential store cipher (KMS, Vault Transit, or local key file) is set.
+    from omnigent.connections.harness import build_harness_credential_store_from_env
+
+    try:
+        harness_credential_store = build_harness_credential_store_from_env(db_uri)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit
     # OMNIGENT_AUTH_PROVIDER=accounts), supply sensible defaults
@@ -5228,6 +5243,8 @@ def server(
         conversation_store=conversation_store,
         comment_store=comment_store,
         inbox_item_store=inbox_item_store,
+        approval_store=approval_store,
+        approval_signing_key_dir=art_loc,
         proactive_agent_settings_store=proactive_agent_settings_store,
         policy_store=policy_store,
         artifact_store=artifact_store,
@@ -5253,6 +5270,7 @@ def server(
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        harness_credential_store=harness_credential_store,
         server_config=server_config,
     )
 
@@ -6665,6 +6683,12 @@ def upgrade(
 # the same Command object under a second name shares the exact callback,
 # options, and semantics; there is no duplicated implementation to drift.
 cli.add_command(upgrade, name="update")
+
+from omnigent.cli_credentials import credentials_grp as _credentials_grp  # noqa: E402
+from omnigent.cli_passkeys import passkeys_group as _passkeys_group  # noqa: E402
+
+cli.add_command(_credentials_grp)
+cli.add_command(_passkeys_group)
 
 
 def _bundle(source: Path) -> bytes:
@@ -12190,6 +12214,394 @@ def host_reset_id(yes: bool) -> None:
     else:
         click.echo(f"Host id reset: {old_host_id} -> {new_host_id}.")
     click.echo(f"Run `{cli_invocation()} host` to register this machine under the new id.")
+
+
+@host.group("token")
+def host_token() -> None:
+    """Manage non-expiring per-host machine tokens for persistent daemons."""
+
+
+def _resolve_token_command_target(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+) -> tuple[str, str, str | None]:
+    """Resolve ``(server_url, host_id, default_name)`` for ``host token`` commands."""
+    from omnigent.host.identity import load_or_create_host_identity
+
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    resolved_server = _resolve_host_server(server)
+    if resolved_server is None:
+        resolved_server = local_server_url_if_healthy()
+        if resolved_server is None:
+            raise click.ClickException(
+                "No server was supplied and no local Omnigent server is reachable."
+            )
+    default_name: str | None = None
+    if not host_id:
+        identity = load_or_create_host_identity()
+        host_id = identity.host_id
+        default_name = identity.name
+    return resolved_server.rstrip("/"), host_id, default_name
+
+
+@host_token.command("create")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id to mint a token for (defaults to local).")
+@click.option("--name", default=None, help="Optional display name when pre-registering a host.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_token_create(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    name: str | None,
+    as_json: bool,
+) -> None:
+    """Mint or rotate a non-expiring per-host token."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    payload: dict[str, object] = {}
+    chosen_name = name or default_name
+    if chosen_name:
+        payload["name"] = chosen_name
+    try:
+        resp = _httpx.post(
+            f"{base_url}/v1/hosts/{target_host_id}/token",
+            json=payload,
+            headers=_remote_headers(base_url, host_id=target_host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        raise click.ClickException(
+            f"Server refused host token creation (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else "")
+        )
+    data = resp.json()
+    if as_json:
+        click.echo(json.dumps(data))
+        return
+    click.echo(data["token"])
+    click.echo(
+        f"Minted non-expiring token for host {data['host_id']}.\n"
+        "Store it in a 0600 file and set OMNIGENT_HOST_TOKEN_FILE=/path/to/host.token "
+        "(or OMNIGENT_HOST_TOKEN via systemd EnvironmentFile).",
+        err=True,
+    )
+
+
+@host_token.command("revoke")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id to revoke (defaults to local).")
+@click.pass_context
+def host_token_revoke(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+) -> None:
+    """Revoke a host's per-host token and disconnect its tunnel."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
+    try:
+        resp = _httpx.delete(
+            f"{base_url}/v1/hosts/{target_host_id}/token",
+            headers=_remote_headers(base_url, host_id=target_host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        raise click.ClickException(
+            f"Server refused host token revocation (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else "")
+        )
+    click.echo(f"Revoked host token for {target_host_id}.")
+
+
+@host.group("osudo")
+def host_osudo() -> None:
+    """Manage /etc/sudoers.d/omnigent and omnigent-sudo-gate on Linux and macOS."""
+
+
+@host_osudo.command("install")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id (defaults to local host identity).")
+@click.option(
+    "--user",
+    "username",
+    default=None,
+    help="Local non-root Unix user allowed to invoke osudo (default: SUDO_USER / current user).",
+)
+@click.option(
+    "--allow",
+    "allowed_commands",
+    multiple=True,
+    required=True,
+    help=(
+        "Allowed command prefix for /etc/sudoers.d/omnigent "
+        "(repeatable, e.g. '/usr/bin/systemctl *')."
+    ),
+)
+@click.option(
+    "--allow-unattributed",
+    is_flag=True,
+    default=False,
+    help="Permit invocations whose caller cannot be traced to an active Omnigent session.",
+)
+@click.option(
+    "--token-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to a 0600 file containing a pre-minted osudo host token.",
+)
+@click.option("--ca-bundle", default=None, help="Optional CA bundle path for TLS verification.")
+@click.option(
+    "--python",
+    "python_executable",
+    default=None,
+    help=(
+        "Optional root-owned Python 3.10+ interpreter for omnigent-sudo-gate "
+        "(default: auto-detected root-owned system Python)."
+    ),
+)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_osudo_install(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    username: str | None,
+    allowed_commands: tuple[str, ...],
+    allow_unattributed: bool,
+    token_file: Path | None,
+    ca_bundle: str | None,
+    python_executable: str | None,
+    as_json: bool,
+) -> None:
+    """Install /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and sudo-gate.yaml."""
+    import getpass
+    import shlex
+    import tempfile
+
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.host.osudo.installer import OsudoInstallError, install_osudo
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    resolved_user = username or os.environ.get("SUDO_USER") or getpass.getuser()
+
+    def _mint_osudo_token() -> str:
+        payload: dict[str, object] = {}
+        if default_name:
+            payload["name"] = default_name
+        try:
+            resp = _httpx.post(
+                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
+                json=payload,
+                headers=_remote_headers(base_url, host_id=target_host_id),
+                timeout=15.0,
+                verify=client_ssl_context(),
+            )
+        except _httpx.HTTPError as exc:
+            raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+        if resp.status_code != 200:
+            detail = ""
+            with contextlib.suppress(ValueError):
+                detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+            raise click.ClickException(
+                f"Server refused osudo token creation (HTTP {resp.status_code})"
+                + (f": {detail}" if detail else "")
+            )
+        return str(resp.json()["token"])
+
+    if os.geteuid() != 0:
+        token_value = (
+            token_file.read_text(encoding="utf-8").strip()
+            if token_file is not None
+            else _mint_osudo_token()
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix="omnigent-osudo-token-")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token_value + "\n")
+        allow_flags = " ".join(f"--allow {shlex.quote(cmd)}" for cmd in allowed_commands)
+        extra = " --allow-unattributed" if allow_unattributed else ""
+        if python_executable:
+            extra += f" --python {shlex.quote(python_executable)}"
+        sudo_cmd = (
+            f"sudo {cli_invocation()} host osudo install "
+            f"--server {shlex.quote(base_url)} "
+            f"--host-id {shlex.quote(target_host_id)} "
+            f"--user {shlex.quote(resolved_user)} "
+            f"{allow_flags}{extra} "
+            f"--token-file {shlex.quote(tmp_name)}"
+        )
+        click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
+        click.echo("Run as root to complete installation (then delete the temp token file):")
+        click.echo(f"  {sudo_cmd}")
+        return
+
+    if token_file is not None:
+        token_value = token_file.read_text(encoding="utf-8").strip()
+    else:
+        token_value = _mint_osudo_token()
+
+    try:
+        key_resp = _httpx.get(
+            f"{base_url}/v1/approvals/public-key",
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Failed to fetch approval public key: {exc}") from exc
+    if key_resp.status_code != 200:
+        raise click.ClickException(
+            f"Server did not return /v1/approvals/public-key (HTTP {key_resp.status_code}); "
+            "ensure OMNIGENT_FEATURES includes approval_broker."
+        )
+    key_data = key_resp.json()
+    keys = key_data.get("keys")
+    if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
+        raise click.ClickException("Server returned malformed /v1/approvals/public-key payload")
+    pinned_jwk = keys[0]
+
+    try:
+        result = install_osudo(
+            username=resolved_user,
+            allowed_commands=list(allowed_commands),
+            server_url=base_url,
+            host_id=target_host_id,
+            token=token_value,
+            pinned_public_key=pinned_jwk,
+            allow_unattributed=allow_unattributed,
+            ca_bundle=ca_bundle,
+            python_executable=python_executable,
+        )
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2, sort_keys=True))
+        return
+    click.echo(
+        f"Installed omnigent-sudo-gate for {result['username']} (uid {result['allowed_uid']})."
+    )
+    click.echo(f"  sudoers:  {result['sudoers_path']}")
+    click.echo(f"  gate:     {result['gate_path']}")
+    click.echo(f"  wrapper:  {result['wrapper_path']}")
+    click.echo(f"  python:   {result['python_executable']}")
+    click.echo(f"  config:   {result['config_path']}")
+    click.echo(f"  key kid:  {result['pinned_kid']} (sha256:{result['pinned_fingerprint']})")
+    click.echo("Personal sudo rules were not modified.")
+
+
+@host_osudo.command("uninstall")
+@click.option(
+    "--keep-audit-log",
+    is_flag=True,
+    default=False,
+    help="Keep /var/log/omnigent-sudo-gate/audit.jsonl on disk.",
+)
+@click.option(
+    "--revoke-token",
+    is_flag=True,
+    default=False,
+    help="Also revoke this host's osudo token on the server.",
+)
+@click.option("--server", default=None, help="Omnigent server URL (used with --revoke-token).")
+@click.option("--host-id", default=None, help="Host id (used with --revoke-token).")
+@click.pass_context
+def host_osudo_uninstall(
+    ctx: click.Context,
+    keep_audit_log: bool,
+    revoke_token: bool,
+    server: str | None,
+    host_id: str | None,
+) -> None:
+    """Remove /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and root config."""
+    from omnigent.host.osudo.installer import OsudoInstallError, uninstall_osudo
+
+    try:
+        result = uninstall_osudo(keep_audit_log=keep_audit_log)
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if revoke_token:
+        import httpx as _httpx
+
+        from omnigent.chat import _remote_headers
+        from omnigent.util.tls import client_ssl_context
+
+        base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
+        try:
+            resp = _httpx.delete(
+                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
+                headers=_remote_headers(base_url, host_id=target_host_id),
+                timeout=15.0,
+                verify=client_ssl_context(),
+            )
+            if resp.status_code != 200:
+                click.echo(
+                    f"Warning: could not revoke server osudo token (HTTP {resp.status_code}).",
+                    err=True,
+                )
+        except _httpx.HTTPError as exc:
+            click.echo(f"Warning: could not revoke server osudo token: {exc}", err=True)
+
+    click.echo(f"Uninstalled omnigent-sudo-gate ({len(result['removed'])} item(s) removed).")
+
+
+@host_osudo.command("status")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+def host_osudo_status(as_json: bool) -> None:
+    """Show installation state, /etc/sudoers.d/omnigent validation, and config summary."""
+    from omnigent.host.osudo.installer import status_osudo
+
+    info = status_osudo()
+    if as_json:
+        click.echo(json.dumps(info, indent=2, sort_keys=True))
+        return
+    click.echo(f"Installed: {'yes' if info['installed'] else 'no'} ({info['platform']})")
+    for label, entry in info["files"].items():
+        state = f"present ({entry.get('mode', '?')})" if entry["exists"] else "missing"
+        click.echo(f"  {label:8s} {entry['path']} — {state}")
+    if info["sudoers_valid"] is not None:
+        click.echo(f"  visudo:  {'valid' if info['sudoers_valid'] else 'INVALID'}")
+    elif info["sudoers_detail"]:
+        click.echo(f"  visudo:  {info['sudoers_detail']}")
+    if info["allowed_commands"]:
+        click.echo("  allowed commands:")
+        for rule in info["allowed_commands"]:
+            click.echo(f"    - {rule}")
+    if isinstance(info["config"], dict):
+        if "host_id" in info["config"]:
+            click.echo(f"  server:  {info['config'].get('server_url')}")
+            click.echo(f"  host_id: {info['config'].get('host_id')}")
+            click.echo(f"  key kid: {info['config'].get('pinned_kid')}")
+            click.echo(f"  uids:    {info['config'].get('allowed_uids')}")
+        elif info["config"].get("note"):
+            click.echo(f"  config:  {info['config']['note']}")
 
 
 @cli.command(hidden=True)

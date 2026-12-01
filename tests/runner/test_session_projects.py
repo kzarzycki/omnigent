@@ -215,7 +215,7 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
     assert seen["sessions"][0]["visibility"] == "mine" and seen["sessions"][0]["kind"] == "default"
     assert seen["sessions"][0]["sort_by"] == "updated_at"
     assert seen["projects"][0]["limit"] == "200" and "after" not in seen["projects"][0]
-    assert first["projects"] == [{"name": "First", "id": "1" * 32}]
+    assert first["projects"] == [{"name": "First", "id": "1" * 32, "config": {}}]
     assert first["sessions"][0] == {
         "session_id": SOURCE,
         "title": "Me",
@@ -228,7 +228,7 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
     assert first["next_cursor"] == FAMILY_MEMBER and first["projects_next_cursor"] == "1" * 32
     assert seen["sessions"][1]["after"] == FAMILY_MEMBER
     assert seen["projects"][1]["after"] == "1" * 32
-    assert last["projects"] == [page_two] and last["sessions"] == []
+    assert last["projects"] == [{**page_two, "config": {}}] and last["sessions"] == []
     assert last["next_cursor"] is None and last["projects_next_cursor"] is None
 
 
@@ -978,16 +978,13 @@ async def test_update_tombstones_a_label_only_closed_sub_agent(archived):
 @pytest.mark.parametrize(
     ("session_id", "args", "error"),
     [
-        (SUB_AGENT, {"title": "New"}, "archived: true is the only change"),
-        (SUB_AGENT, {"pinned": True}, "archived: true is the only change"),
-        (SUB_AGENT, {"archived": False}, "archived: true is the only change"),
-        (SUB_AGENT, {"archived": True, "title": "New"}, "archived: true is the only change"),
+        (SUB_AGENT, {"project": "Q3"}, "follow their parent's project"),
         (SUB_AGENT, {"archived": True, "project": ""}, "follow their parent's project"),
         (SOURCE, {"archived": True}, "a sub-agent session cannot archive itself"),
     ],
-    ids=["rename", "pin", "restore", "archive-and-rename", "archive-and-unfile", "itself"],
+    ids=["refile", "archive-and-unfile", "itself"],
 )
-async def test_update_only_archives_another_sub_agent(session_id, args, error):
+async def test_update_refuses_a_sub_agents_project_and_its_own_archive(session_id, args, error):
     requests: list[httpx.Request] = []
     snapshot = {"id": session_id, "parent_session_id": PARENT, "title": "a:b", "labels": {}}
     async with _client(_organize_server(requests, snapshot)) as client:
@@ -996,3 +993,166 @@ async def test_update_only_archives_another_sub_agent(session_id, args, error):
         )
     assert error in result["error"], result
     assert not [r for r in requests if r.method != "GET"]
+
+
+async def test_project_list_includes_project_config_and_defaults_to_empty_dict():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/projects":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": PROJECT_ID,
+                            "name": "Alpha",
+                            "config": {"icon": "🚀", "default_agent": "claude"},
+                        },
+                        {"id": "1" * 32, "name": "Bare"},
+                    ],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(200, json={"data": [], "has_more": False})
+
+    async with _client(handler) as client:
+        result = json.loads(await execute_project_list({}, client, SOURCE))
+    assert result["projects"] == [
+        {"name": "Alpha", "id": PROJECT_ID, "config": {"icon": "🚀", "default_agent": "claude"}},
+        {"name": "Bare", "id": "1" * 32, "config": {}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("labels", "message"),
+    [
+        ({}, "labels must be a non-empty object"),
+        ("env=prod", "labels must be a non-empty object"),
+        ({"": "v"}, "non-empty string keys"),
+        ({"  ": "v"}, "non-empty string keys"),
+        ({"env": 123}, "non-empty string keys"),
+        ({"omnigent.pinned": "1"}, "use the 'pinned' parameter"),
+        ({"omnigent.project": "Q3"}, "use the 'project' parameter"),
+        ({"omni_project": "Q3"}, "use the 'project' parameter"),
+        ({"cost_control.mode": "off"}, "policy-owned"),
+        ({"omnigent.codex_native.bypass_sandbox": "1"}, "cannot be modified"),
+    ],
+)
+async def test_update_rejects_invalid_or_managed_labels_before_any_request(labels, message):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    async with _client(handler) as client:
+        result = json.loads(
+            await execute_session_update({"session_id": PARENT, "labels": labels}, client, SOURCE)
+        )
+    assert message in result["error"]
+    assert requests == []
+
+
+async def test_update_sets_and_deletes_user_labels_and_skips_unchanged():
+    requests: list[httpx.Request] = []
+    snapshot = {"id": PARENT, "labels": {"env": "prod", "temp": "1"}}
+    async with _client(_organize_server(requests, snapshot)) as client:
+        unchanged = json.loads(
+            await execute_session_update(
+                {"session_id": PARENT, "labels": {"env": "prod"}}, client, SOURCE
+            )
+        )
+        updated = json.loads(
+            await execute_session_update(
+                {"session_id": PARENT, "labels": {"env": "staging", "temp": ""}},
+                client,
+                SOURCE,
+            )
+        )
+    assert unchanged == {"session_id": PARENT, "status": "unchanged", "labels": {"env": "prod"}}
+    assert updated == {
+        "session_id": PARENT,
+        "status": "updated",
+        "labels": {"env": "staging", "temp": ""},
+    }
+    (patched,) = [r for r in requests if r.method == "PATCH"]
+    assert json.loads(patched.content) == {"labels": {"env": "staging", "temp": ""}}
+
+
+async def test_update_archives_direct_sub_agent_child_but_blocks_side_chat_and_sibling():
+    requests: list[httpx.Request] = []
+    side_chat_id = "2" * 32
+    sibling_child_id = "3" * 32
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if path == "/v1/info":
+            return httpx.Response(200, json=ORGANIZE_INFO)
+        if request.method == "GET" and path.endswith(SUB_AGENT):
+            return httpx.Response(
+                200,
+                json={
+                    "id": SUB_AGENT,
+                    "kind": "sub_agent",
+                    "parent_session_id": SOURCE,
+                    "runner_id": "runner-1",
+                    "labels": {},
+                },
+            )
+        if request.method == "GET" and path.endswith(side_chat_id):
+            return httpx.Response(
+                200,
+                json={
+                    "id": side_chat_id,
+                    "kind": "sub_agent",
+                    "parent_session_id": SOURCE,
+                    "side_chat_parent_id": SOURCE,
+                    "runner_id": "runner-1",
+                    "labels": {"omnigent.side_chat": "1"},
+                },
+            )
+        if request.method == "GET" and path.endswith(sibling_child_id):
+            return httpx.Response(
+                200,
+                json={
+                    "id": sibling_child_id,
+                    "kind": "sub_agent",
+                    "parent_session_id": PARENT,
+                    "runner_id": "runner-1",
+                    "labels": {},
+                },
+            )
+        if request.method == "GET" and path.endswith(SOURCE):
+            return httpx.Response(200, json={"id": SOURCE, "runner_id": "runner-1"})
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as client:
+        child_ok = json.loads(
+            await execute_session_update(
+                {"session_id": SUB_AGENT, "archived": True}, client, SOURCE
+            )
+        )
+        child_project_blocked = json.loads(
+            await execute_session_update(
+                {"session_id": SUB_AGENT, "project": "Q3"}, client, SOURCE
+            )
+        )
+        side_chat_blocked = json.loads(
+            await execute_session_update(
+                {"session_id": side_chat_id, "archived": True}, client, SOURCE
+            )
+        )
+        sibling_blocked = json.loads(
+            await execute_session_update(
+                {"session_id": sibling_child_id, "archived": True}, client, SOURCE
+            )
+        )
+
+    assert child_ok == {"session_id": SUB_AGENT, "status": "updated", "archived": True}
+    assert f"update {SOURCE} instead" in child_project_blocked["error"]
+    assert "shares the calling session's runner" in side_chat_blocked["error"]
+    assert "shares the calling session's runner" in sibling_blocked["error"]
+    patched = [r for r in requests if r.method == "PATCH"]
+    assert [(r.url.path, json.loads(r.content)) for r in patched] == [
+        (f"/v1/sessions/{SUB_AGENT}", {"archived": True})
+    ]

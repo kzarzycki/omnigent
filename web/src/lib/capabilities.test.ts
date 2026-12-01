@@ -577,6 +577,14 @@ describe("custom agents settings capability", () => {
   );
 
   it.each([undefined, false, "true", true])(
+    "parses circuit_breaker_available strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ circuit_breaker_available: stored });
+      expect(parsed.circuit_breaker_available).toBe(stored === true);
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
     "requires explicit support for PR comment anchors: %s",
     async (supported) => {
       expect((await probe({ comment_anchor_metadata: supported })).comment_anchor_metadata).toBe(
@@ -684,5 +692,36 @@ describe("blocked models", () => {
     const { resolveServerInfo, withoutBlockedModels } = await import("./capabilities");
     expect((await resolveServerInfo()).blocked_models).toEqual(["opus"]);
     expect(withoutBlockedModels([{ id: "opus" }, { id: "haiku" }])).toEqual([{ id: "haiku" }]);
+  });
+});
+
+describe("default permission modes", () => {
+  it("parses default_permission_modes and resolves model > harness > null", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        default_permission_modes: {
+          harnesses: { "antigravity-native": "skip", "claude-native": "acceptEdits" },
+          models: { "fixture-model-safe": "default", "fixture-model-opus": "bypassPermissions" },
+        },
+      }),
+    );
+    const { resolveDefaultPermissionMode, resolveServerInfo } = await import("./capabilities");
+    const resolved = await resolveServerInfo();
+    expect(resolved.default_permission_modes).toEqual({
+      harnesses: { "antigravity-native": "skip", "claude-native": "acceptEdits" },
+      models: { "fixture-model-safe": "default", "fixture-model-opus": "bypassPermissions" },
+    });
+    expect(resolveDefaultPermissionMode("antigravity-native")).toBe("skip");
+    expect(resolveDefaultPermissionMode("agy-native")).toBe("skip");
+    expect(resolveDefaultPermissionMode("antigravity-native", "fixture-model-safe")).toBe(
+      "default",
+    );
+    expect(resolveDefaultPermissionMode("claude-native", "Fixture-Model-Opus[1m]")).toBe(
+      "bypassPermissions",
+    );
+    expect(resolveDefaultPermissionMode("claude-native", "fixture-model-other")).toBe(
+      "acceptEdits",
+    );
+    expect(resolveDefaultPermissionMode("cursor-native", "fixture-model-other")).toBeNull();
   });
 });
