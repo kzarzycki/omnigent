@@ -85,8 +85,8 @@ function WhatsNew({ changes }: { changes: HostUpdateChanges }) {
                 {label} ({lines.length})
               </p>
               <ul className="list-disc pl-5">
-                {lines.map((line, index) => (
-                  <li key={index}>{line}</li>
+                {lines.map((line) => (
+                  <li key={line}>{line}</li>
                 ))}
               </ul>
             </div>
