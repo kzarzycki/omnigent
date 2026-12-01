@@ -238,6 +238,7 @@ STUB_OPEN_SYNC=5 STUB_HOURS=31 STUB_HEAD=fedcba9876543210 STUB_QUEUED=true run_s
 grep -q "Check Mergify's queue" "$STUB_COMMENTS" || { echo "a queued PR's stall comment names no queue step" >&2; exit 1; }
 # A label left over after a push (no `land` on the head), or loop:dequeued, is not queued.
 for stale in "STUB_LAND=0" "STUB_DEQUEUED=true"; do
+  # shellcheck disable=SC2163 # $stale holds a NAME=value pair
   out="$(export "$stale"; STUB_OPEN_SYNC=5 STUB_HOURS=2 STUB_QUEUED=true run_sync "$first_target" "$scratch/audit.md")" || true
   case "$out" in *"(not queued, head"*) ;; *) echo "$stale: a PR Mergify does not hold was reported queued: $out" >&2; exit 1 ;; esac
 done
