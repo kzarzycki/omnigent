@@ -100,7 +100,6 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
-  sumPendingApprovals,
   type CommentInboxItem,
   type InboxItem,
   type InboxSource,
@@ -259,12 +258,10 @@ export function InboxPage() {
     serverInboxRows: allRows,
     comments: commentInbox,
     automationInbox,
-    inboxRows,
+    pendingApprovalCount: pendingCount,
     hardApprovals,
     identityReady,
   } = useSidebarData();
-  // The header counts pending approvals only; the sidebar badge is a wider total.
-  const pendingCount = sumPendingApprovals(inboxRows) + hardApprovals.length;
   const navigate = useNavigate();
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");

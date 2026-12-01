@@ -241,11 +241,11 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
   const hardApprovals = useHardApprovals(identityReady);
-  // Pending approvals (session prompts plus approval-broker cards) and the
-  // unread comment, automation and suggestion items.
+  // Pending approvals: session prompts plus approval-broker cards. The Inbox
+  // header shows this; the sidebar badge adds the unread read-only items.
+  const pendingApprovalCount = sumPendingApprovals(inboxRows) + hardApprovals.data.length;
   const inboxCount =
-    sumPendingApprovals(inboxRows) +
-    hardApprovals.data.length +
+    pendingApprovalCount +
     comments.items.length +
     automationInbox.items.length +
     proactiveInbox.unreadCount;
@@ -356,6 +356,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxRows,
     serverInboxRows,
     inboxCount,
+    pendingApprovalCount,
     inboxCountIncomplete: automationInbox.hasNextPage,
     inboxCountCapped,
     hardApprovals: hardApprovals.data,
