@@ -72,7 +72,28 @@ push "$FORK" "$MIRROR"
 open_sync=$(gh api "repos/$REPO/pulls?state=open&base=$PATCHED&per_page=100" \
   --jq '.[] | select(.head.ref | startswith("sync/")) | .number' | head -n1)
 if [ -n "$open_sync" ]; then
-  echo "VERDICT: HOLD sync PR #$open_sync not landed yet"
+  # Never push to the open sync PR here (a push dequeues it from Mergify's queue); report
+  # its state instead: QUEUE_STATE queued|not-queued, AGE_HOURS, and a stall flag past 24h.
+  pr_json=$(gh api "repos/$REPO/pulls/$open_sync" 2>/dev/null || true)
+  pr_url=$(printf '%s' "$pr_json" | sed -n 's/.*"html_url": *"\([^"]*\/pull\/[0-9]*\)".*/\1/p' | head -n1)
+  created=$(printf '%s' "$pr_json" | sed -n 's/.*"created_at": *"\([^"]*\)".*/\1/p' | head -n1)
+  head_sha=$(gh api "repos/$REPO/pulls/$open_sync" --jq .head.sha 2>/dev/null || true)
+  queued=$(gh api "repos/$REPO/commits/$head_sha/check-runs?per_page=100" \
+    --jq '[.check_runs[] | select((.name | test("Merge Queue|Embarked"; "i")) and .status != "completed")] | length' 2>/dev/null || echo 0)
+  age_h=0
+  [ -z "$created" ] || age_h=$(( ( $(date +%s) - $(date -d "$created" +%s 2>/dev/null || date +%s) ) / 3600 ))
+  [ "${queued:-0}" -gt 0 ] && qstate=queued || qstate=not-queued
+  echo "QUEUE_STATE: $qstate AGE_HOURS: $age_h PR: ${pr_url:-#$open_sync} HEAD: ${head_sha:-unknown}"
+  if [ "$qstate" = queued ]; then
+    echo "==> sync PR #$open_sync is in the merge queue: do NOT push to its branch (it would dequeue it)"
+  else
+    echo "==> sync PR #$open_sync is not queued: if it has the owner's go on this head, run 'approvals.py land $open_sync --only' to re-queue it"
+  fi
+  if [ "$age_h" -ge 24 ]; then
+    echo "VERDICT: HOLD sync PR #$open_sync stalled for ${age_h}h (${pr_url:-#$open_sync}): $qstate; USER NEEDED: re-queue after the owner's go, or clear the blocker"
+  else
+    echo "VERDICT: HOLD sync PR #$open_sync not landed yet"
+  fi
   exit 1
 fi
 

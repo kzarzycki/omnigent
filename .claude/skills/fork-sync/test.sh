@@ -116,6 +116,9 @@ echo "$*" >> "$STUB_LOG"
 case "$*" in
   *"--jq .html_url"*) for arg in "$@"; do case "$arg" in body=@*) cat "${arg#body=@}" > "$STUB_BODY" ;; esac; done
     echo "https://example.invalid/pull/1" ;;
+  *"/pulls/"*"--jq .head.sha"*) echo deadbeef ;;
+  *"/pulls/"*) printf '{"html_url": "https://example.invalid/pull/%s", "created_at": "%s"}\n' "$STUB_OPEN_SYNC" "${STUB_CREATED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" ;;
+  *check-runs*) echo "${STUB_QUEUED:-0}" ;;
   *state=open*) [ -z "${STUB_OPEN_SYNC:-}" ] || echo "$STUB_OPEN_SYNC" ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
@@ -151,6 +154,13 @@ code=0; out="$(STUB_OPEN_SYNC=5 run_sync "$first_target" "$scratch/audit.md")" |
 ! git -C "$scratch/fork.git" rev-parse -q --verify "refs/heads/sync/${first_target:0:12}" >/dev/null \
   || { echo "a held run pushed a sync branch" >&2; exit 1; }
 [ "$(posts)" -eq 0 ] || { echo "a held run opened a PR" >&2; exit 1; }
+
+# 2b. Queued: told not to push. Stale and not queued: flagged as stalled with USER NEEDED.
+out="$(STUB_OPEN_SYNC=5 STUB_QUEUED=1 run_sync "$first_target" "$scratch/audit.md")" || true
+case "$out" in *"QUEUE_STATE: queued"*"do NOT push"*) ;; *) echo "queued PR not flagged: $out" >&2; exit 1 ;; esac
+out="$(STUB_OPEN_SYNC=5 STUB_CREATED=2020-01-01T00:00:00Z run_sync "$first_target" "$scratch/audit.md")" || true
+case "$out" in *"QUEUE_STATE: not-queued"*"approvals.py land 5 --only"*"stalled"*"USER NEEDED"*) ;; *) echo "stalled PR not flagged: $out" >&2; exit 1 ;; esac
+! grep -q '^push origin sync/' "$GIT_LOG" || { echo "a held run pushed a sync branch" >&2; exit 1; }
 
 # 3. The verbatim promotion merges with no conflict, as one PR, from a branch off origin/mine.
 run_sync "$first_target" "$scratch/audit.md" >/dev/null || { echo "the clean sync failed" >&2; exit 1; }

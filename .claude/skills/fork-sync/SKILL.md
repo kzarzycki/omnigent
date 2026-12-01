@@ -105,7 +105,16 @@ targets (default `mine`; a scratch branch for a dry run). In order:
 2. `git fetch upstream`, `git fetch origin mine`.
 3. Fast-forward `main` to `upstream/main`, push to `origin`.
 4. An open `sync/*` PR against `mine` stops the run: exit 1,
-   `VERDICT: HOLD sync PR #N not landed yet`. Two syncs never stack.
+   `VERDICT: HOLD sync PR #N not landed yet`. Two syncs never stack. It prints
+   `QUEUE_STATE: queued|not-queued` and the PR's age, and never pushes to that PR:
+   - **queued** (a Mergify queue check is pending on the head): push nothing to the
+     branch, rebases and fixes included; a push dequeues the PR (`PULL_REQUEST_UPDATED`).
+   - **not queued, with the owner's go on the current head:** re-queue it with
+     `approvals.py land <pr> --only` (check mergeability and conflicts first), don't just stop.
+   - **open 24h or more:** it prints `VERDICT: HOLD sync PR #N stalled for Nh (<url>): <state>; USER NEEDED: ...`.
+     Report that line with the PR URL and the exact blocker (conflict, failed check,
+     missing go, dequeued); never wait silently. A fix that must be pushed waits until
+     the PR is out of the queue, and its head needs a fresh go afterwards.
 5. Make `sync/<first 12 chars of TARGET>` from `origin/mine` and merge `TARGET` into
    it with `--no-ff`. Nothing landed in `origin/mine` can be lost: the branch starts
    there. Nothing is rebased or force-pushed.
