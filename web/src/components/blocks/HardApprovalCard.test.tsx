@@ -67,6 +67,33 @@ describe("HardApprovalCard", () => {
     cleanup();
   });
 
+  it("shows the host's friendly name with the raw id as a tooltip", () => {
+    render(
+      <MemoryRouter>
+        <HardApprovalCard
+          request={{
+            ...SAMPLE_REQUEST,
+            host_id: "4673a77ef6ad4a169d5e86c10bafc5ee",
+            host_name: "dev-box",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    const host = screen.getByTestId("hard-approval-host");
+    expect(host.textContent).toBe("Host: dev-box");
+    expect(host.getAttribute("title")).toBe("4673a77ef6ad4a169d5e86c10bafc5ee");
+    expect(screen.queryByText("4673a77ef6ad4a169d5e86c10bafc5ee")).toBeNull();
+  });
+
+  it("falls back to the raw host id when the host has no known name", () => {
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...SAMPLE_REQUEST, host_name: null }} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("hard-approval-host").textContent).toBe("Host: host_alpha");
+  });
+
   it("renders request details, defaults to Once / This session, and invokes browser passkey prompt on Approve", async () => {
     const onResolved = vi.fn();
     mockHostFetch

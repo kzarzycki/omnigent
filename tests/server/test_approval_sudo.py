@@ -255,6 +255,9 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
         card = pending[0]
         assert card["id"] == req_id
         assert card["action_kind"] == "sudo"
+        assert card["host_id"] == host_id
+        # The card carries the host's human-readable name beside the raw id.
+        assert card["host_name"] == "example-host"
         assert card["exec_constraints"]["argv"] == argv
         assert card["exec_constraints"]["cwd"] == cwd
         assert "everywhere" not in card["available_scopes"]
