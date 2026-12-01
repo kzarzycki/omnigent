@@ -37,8 +37,18 @@ COMPACT_HARNESSES = frozenset(
 )
 # Harnesses whose compact command takes a focus argument (``/compact <instructions>``).
 COMPACT_INSTRUCTION_HARNESSES = frozenset({"claude-native", "claude-sdk"})
-# Harnesses that persist a ``compaction`` item once compaction ends, so the end is observable.
-COMPACTION_ITEM_HARNESSES = frozenset({"claude-native", "claude-sdk"})
+# Harnesses whose forwarder persists a ``compaction`` item once compaction ends, so the end is
+# observable. The others (opencode, devin, qwen) only report a status, so resume waits for quiet.
+COMPACTION_ITEM_HARNESSES = frozenset(
+    {
+        "claude-native",
+        "claude-sdk",
+        "codex-native",
+        "cursor-native",
+        "hermes-native",
+        "pi-native",
+    }
+)
 
 # A user message that begins with ``/`` or ``!`` is run as a command by a native terminal.
 RESUME_PREFIX = "[sys_compact resume] "
@@ -108,13 +118,21 @@ async def _wait_for_compaction(
     """Wait until compaction looks finished: a new item, else a quiet time, else the cap."""
     loop = asyncio.get_running_loop()
     if harness not in COMPACTION_ITEM_HARNESSES:
-        # No observable end on this harness: give the compaction a fixed quiet time.
+        # No observable end on this harness: give the compaction a fixed quiet time, then
+        # wait for the session to be idle again, as it is not while a turn or compaction runs.
         await asyncio.sleep(timing.fallback_s)
+        outcome = await self_control.wait_for_idle(
+            client, session_id, poll_s=timing.poll_s, max_wait_s=timing.cap_s
+        )
+        if outcome != "idle":
+            _logger.warning("sys_compact for %s: session %s after compaction", session_id, outcome)
         return
     deadline = loop.time() + timing.cap_s
     while loop.time() < deadline:
         await asyncio.sleep(timing.poll_s)
-        if await _newest_compaction_id(client, session_id) != previous_item_id:
+        newest = await _newest_compaction_id(client, session_id)
+        # A failed lookup answers None: only a real, different id is the new compaction.
+        if newest is not None and newest != previous_item_id:
             return
     _logger.warning("sys_compact for %s: no new compaction item within the cap", session_id)
 
@@ -154,8 +172,14 @@ async def _compact_then_resume(
     )
 
 
-def _text_arg(args: dict[str, Any], name: str, max_chars: int) -> tuple[str | None, str | None]:
-    """Return ``(value, error)`` for an optional text argument; blank counts as absent."""
+def _text_arg(
+    args: dict[str, Any], name: str, max_chars: int, *, blank_is_error: bool = False
+) -> tuple[str | None, str | None]:
+    """Return ``(value, error)`` for an optional text argument.
+
+    A blank value counts as absent, or is an error when *blank_is_error* (``resume``, where a
+    blank is more likely a mistake than a choice, and nothing is scheduled for it).
+    """
     value = args.get(name)
     if value is None:
         return None, None
@@ -163,6 +187,8 @@ def _text_arg(args: dict[str, Any], name: str, max_chars: int) -> tuple[str | No
         return None, f"{name} must be a string"
     if len(value) > max_chars:
         return None, f"{name} must be at most {max_chars} characters"
+    if not value.strip() and blank_is_error:
+        return None, f"{name} must not be blank"
     return (value.strip() or None), None
 
 
@@ -188,7 +214,7 @@ async def execute_compact(
     instructions, instructions_error = _text_arg(
         args, "instructions", COMPACT_INSTRUCTIONS_MAX_CHARS
     )
-    resume, resume_error = _text_arg(args, "resume", COMPACT_RESUME_MAX_CHARS)
+    resume, resume_error = _text_arg(args, "resume", COMPACT_RESUME_MAX_CHARS, blank_is_error=True)
     error = instructions_error or resume_error
     if error is not None:
         return json.dumps({"error": f"sys_compact: {error}"})
@@ -211,8 +237,6 @@ async def execute_compact(
         instructions = one_line(instructions)
     if not applied:
         instructions = None
-    if resume is not None:
-        resume = one_line(resume)
     result = self_control.schedule_after_turn(
         session_id,
         "compact",

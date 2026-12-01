@@ -14,6 +14,7 @@ from omnigent.runner import self_control
 from omnigent.runner.session_compact import (
     COMPACT_HARNESSES,
     COMPACT_INSTRUCTION_HARNESSES,
+    COMPACTION_ITEM_HARNESSES,
     RESUME_PREFIX,
     CompactTiming,
     execute_compact,
@@ -34,10 +35,15 @@ class _Server:
         *,
         compact_status: int = 200,
         item_after_compact: bool = True,
+        prior_item: bool = False,
+        failing_item_polls: int = 0,
     ) -> None:
         self.statuses = statuses or ["idle"]
         self.compact_status = compact_status
         self.item_after_compact = item_after_compact
+        # An earlier compaction of the session, and how many lookups after compact fail.
+        self.prior_item = prior_item
+        self.failing_item_polls = failing_item_polls
         self.log: list[tuple[str, Any]] = []
         self._compacted = False
         self.client = httpx.AsyncClient(
@@ -48,8 +54,13 @@ class _Server:
         path = request.url.path
         if request.method == "GET" and path.endswith("/items"):
             self.log.append(("items", None))
-            has_item = self._compacted and self.item_after_compact
-            return httpx.Response(200, json={"data": [{"id": "cmp_1"}] if has_item else []})
+            if self._compacted and self.failing_item_polls > 0:
+                self.failing_item_polls -= 1
+                return httpx.Response(503)
+            if self._compacted and self.item_after_compact:
+                return httpx.Response(200, json={"data": [{"id": "cmp_new"}]})
+            prior = [{"id": "cmp_old"}] if self.prior_item else []
+            return httpx.Response(200, json={"data": prior})
         if request.method == "GET":
             status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
             self.log.append(("status", status))
@@ -95,6 +106,14 @@ async def test_the_supported_harnesses_are_pinned() -> None:
         "devin-native",
     } == COMPACT_HARNESSES
     assert {"claude-native", "claude-sdk"} == COMPACT_INSTRUCTION_HARNESSES
+    assert {
+        "claude-native",
+        "claude-sdk",
+        "codex-native",
+        "cursor-native",
+        "hermes-native",
+        "pi-native",
+    } == COMPACTION_ITEM_HARNESSES
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "claude-sdk"])
@@ -176,14 +195,29 @@ async def test_resume_is_sent_once_a_new_compaction_item_exists() -> None:
     assert RESUME_PREFIX[0] not in "/!"
 
 
-async def test_resume_on_a_harness_that_records_no_item_waits_a_quiet_time_instead() -> None:
-    server = _Server()
+async def test_resume_on_a_harness_that_records_no_item_waits_for_the_session_to_be_idle() -> None:
+    # Two idle reads end the turn; after compact the session is busy once, then idle twice.
+    server = _Server(["idle", "idle", "running", "idle", "idle"])
 
-    await _call(server, "codex-native", resume="go on")
+    await _call(server, "devin-native", resume="go on")
 
     assert [e["type"] for e in server.events] == ["compact", "message"]
     # No item is looked up at all, neither the baseline nor a new one.
     assert all(kind != "items" for kind, _ in server.log)
+    # The resume is not sent while the session still reports running after the compact.
+    after_compact = server.log[server.log.index(("event", server.events[0])) + 1 :]
+    assert [kind for kind, _ in after_compact] == ["status", "status", "status", "event"]
+    assert [value for kind, value in after_compact[:3]] == ["running", "idle", "idle"]
+
+
+async def test_a_failed_item_lookup_is_not_taken_for_a_finished_compaction() -> None:
+    server = _Server(prior_item=True, failing_item_polls=2)
+
+    await _call(server, "claude-native", resume="go on", timing=CompactTiming(0.001, 5.0, 0.001))
+
+    assert [e["type"] for e in server.events] == ["compact", "message"]
+    # baseline + two failing lookups + the one that found the new item
+    assert server.log.count(("items", None)) == 4
 
 
 async def test_resume_is_still_sent_when_the_compact_event_is_refused() -> None:
@@ -204,17 +238,25 @@ async def test_resume_is_still_sent_when_no_compaction_item_ever_appears() -> No
     assert [e["type"] for e in server.events] == ["compact", "message"]
 
 
-async def test_no_resume_means_no_message_and_blank_resume_counts_as_none(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_no_resume_means_no_message(caplog: pytest.LogCaptureFixture) -> None:
     server = _Server()
 
-    answer = await _call(server, "claude-native", resume="   ")
+    answer = await _call(server, "claude-native", instructions="   ")
 
     assert answer["resume_scheduled"] is False
+    assert answer["instructions_applied"] is False
     assert [e["type"] for e in server.events] == ["compact"]
     assert server.log.count(("items", None)) == 0
     assert "failed" not in caplog.text
+
+
+async def test_resume_keeps_its_line_breaks() -> None:
+    server = _Server()
+
+    await _call(server, "claude-native", resume="Next:\n- fix the test\n- push")
+
+    text = server.events[1]["data"]["content"][0]["text"]
+    assert text == RESUME_PREFIX + "Next:\n- fix the test\n- push"
 
 
 async def test_a_second_call_before_the_boundary_replaces_the_first() -> None:
@@ -235,6 +277,7 @@ async def test_a_second_call_before_the_boundary_replaces_the_first() -> None:
 @pytest.mark.parametrize(
     ("args", "fragment"),
     [
+        ({"resume": "   "}, "resume must not be blank"),
         ({"resume": "x" * 8001}, "resume must be at most 8000"),
         ({"instructions": "x" * 2001}, "instructions must be at most 2000"),
         ({"resume": 5}, "resume must be a string"),

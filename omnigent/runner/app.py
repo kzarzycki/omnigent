@@ -81,7 +81,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
 from omnigent.runner import native as _native
-from omnigent.runner import pending_approvals, pr_reports
+from omnigent.runner import pending_approvals, pr_reports, self_control
 from omnigent.runner import subagent_work as _subagent_work
 from omnigent.runner.acp_subagent_sessions import (
     _chain_acp_subagent_post,
@@ -4331,6 +4331,9 @@ def create_runner_app(
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
         resource_registry.note_terminal_control_request(session_id, "delete_session")
+        # A pending self-steering request (sys_compact) must not fire on a torn-down or
+        # recreated session of the same id.
+        self_control.cancel_for_session(session_id)
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
         _undelivered_input_reports.pop(session_id, None)

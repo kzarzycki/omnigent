@@ -4300,6 +4300,48 @@ def _build_claude_sdk_compact_app(
 
 
 @pytest.mark.asyncio
+async def test_deleting_a_session_cancels_its_pending_self_control_request() -> None:
+    """A sys_compact waiting for the turn boundary must not fire on a deleted session."""
+    from omnigent.runner import self_control
+
+    frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    app, _pm, _hc = _build_claude_sdk_compact_app(frames)
+    sid = "b7d4e5f60718293a4b5c6d7e8f901288"
+    other = "b7d4e5f60718293a4b5c6d7e8f901277"
+    ran: list[str] = []
+
+    async def _action() -> None:
+        ran.append("ran")
+
+    def _busy(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "running"})
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_busy), base_url="http://test"
+        ) as server:
+            for session in (sid, other):
+                self_control.schedule_after_turn(
+                    session, "compact", _action, server_client=server, poll_s=0.001
+                )
+            deleted = await client.delete(f"/v1/sessions/{sid}")
+            assert deleted.status_code < 300, deleted.text
+            pending = sorted(key[0] for key in self_control._pending)
+            self_control.cancel_for_session(other)
+
+    assert pending == [other]
+    assert ran == []
+
+
+@pytest.mark.asyncio
 async def test_events_compact_on_claude_sdk_with_instructions_dispatches_them_standalone() -> None:
     """Focus text rides the synthesized ``/compact <focus>`` turn, which drains on its own."""
     frames = [
