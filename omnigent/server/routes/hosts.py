@@ -3107,4 +3107,77 @@ def create_hosts_router(
 
         return {"host_id": canonical_id, "revoked": True}
 
+    @router.post("/hosts/{host_id}/osudo-token")
+    async def create_osudo_token(
+        request: Request,
+        host_id: str,
+        body: _CreateHostTokenRequest | None = None,
+    ) -> JSONResponse:
+        """Mint or rotate a dedicated least-privilege ``osudo`` token for a host.
+
+        Stored separately from ``hosts.token_hash`` so installing or rotating
+        ``omnigent-sudo-gate`` never disturbs the host tunnel connection.
+        """
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        token = secrets.token_urlsafe(32)
+        name = body.name.strip() if body is not None and body.name else None
+        try:
+            host = await asyncio.to_thread(
+                host_store.set_osudo_token,
+                canonical_id,
+                owner,
+                token,
+                name=name,
+            )
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "host_id": host.host_id,
+                "token": token,
+                "expires_at": None,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @router.delete("/hosts/{host_id}/osudo-token")
+    async def delete_osudo_token(request: Request, host_id: str) -> dict[str, Any]:
+        """Revoke a host's dedicated ``osudo`` token without disturbing its tunnel."""
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        try:
+            await asyncio.to_thread(host_store.revoke_osudo_token, canonical_id, owner)
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return {"host_id": canonical_id, "revoked": True}
+
     return router

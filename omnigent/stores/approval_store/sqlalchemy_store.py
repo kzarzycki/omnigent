@@ -61,6 +61,14 @@ def _passkey_from_row(row: SqlUserPasskey) -> UserPasskey:
 
 
 def _grant_from_row(row: SqlApprovalGrant) -> ApprovalGrant:
+    exec_constraints: dict[str, Any] | None = None
+    if row.exec_constraints_json:
+        try:
+            parsed = json.loads(row.exec_constraints_json)
+            if isinstance(parsed, dict):
+                exec_constraints = parsed
+        except json.JSONDecodeError:
+            exec_constraints = None
     return ApprovalGrant(
         id=row.id,
         user_id=row.user_id,
@@ -78,6 +86,7 @@ def _grant_from_row(row: SqlApprovalGrant) -> ApprovalGrant:
         revoked_at=int(row.revoked_at) if row.revoked_at is not None else None,
         last_used_at=int(row.last_used_at) if row.last_used_at is not None else None,
         use_count=int(row.use_count),
+        exec_constraints=exec_constraints,
     )
 
 
@@ -279,6 +288,11 @@ class SqlAlchemyApprovalStore:
 
     def create_grant(self, grant: ApprovalGrant) -> ApprovalGrant:
         ws = current_workspace_id()
+        exec_constraints_json: str | None = None
+        if grant.exec_constraints is not None:
+            exec_constraints_json = json.dumps(
+                grant.exec_constraints, sort_keys=True, separators=(",", ":")
+            )
         row = SqlApprovalGrant(
             workspace_id=ws,
             id=grant.id,
@@ -291,6 +305,7 @@ class SqlAlchemyApprovalStore:
             passkey_id=grant.passkey_id,
             request_id=grant.request_id,
             signed_token=grant.signed_token,
+            exec_constraints_json=exec_constraints_json,
             created_at=grant.created_at,
             expires_at=grant.expires_at,
             consumed_at=grant.consumed_at,

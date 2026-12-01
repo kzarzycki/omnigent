@@ -750,6 +750,26 @@
         "title": "ApprovalApproveRequest",
         "type": "object"
       },
+      "ApprovalCancelRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/cancel`.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "ApprovalCancelRequest",
+        "type": "object"
+      },
       "ApprovalChallengeRequest": {
         "additionalProperties": false,
         "description": "Body for `POST /v1/approvals/requests/{request_id}/challenge`.",
@@ -809,6 +829,226 @@
           }
         },
         "title": "ApprovalDenyRequest",
+        "type": "object"
+      },
+      "ApprovalRiskWarning": {
+        "additionalProperties": false,
+        "description": "Structured security warning attached to a pending approval card.",
+        "properties": {
+          "code": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "severity": {
+            "default": "warning",
+            "enum": [
+              "warning",
+              "high"
+            ],
+            "title": "Severity",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ApprovalRiskWarning",
+        "type": "object"
+      },
+      "ApprovalSubmitRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests` (used by `omnigent-sudo-gate`).",
+        "properties": {
+          "action_kind": {
+            "const": "sudo",
+            "default": "sudo",
+            "title": "Action Kind",
+            "type": "string"
+          },
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "title": "Argv",
+            "type": "array"
+          },
+          "argv0_sha256": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Argv0 Sha256"
+          },
+          "caller_pid": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caller Pid"
+          },
+          "caller_uid": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caller Uid"
+          },
+          "cwd": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Cwd",
+            "type": "string"
+          },
+          "harness": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "reason": {
+            "default": "Sudo command execution",
+            "maxLength": 512,
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_nonce": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Nonce"
+          },
+          "risk_warnings": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRiskWarning"
+            },
+            "maxItems": 32,
+            "title": "Risk Warnings",
+            "type": "array"
+          },
+          "run_as_gid": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 0.0,
+            "minimum": 0.0,
+            "title": "Run As Gid",
+            "type": "integer"
+          },
+          "run_as_uid": {
+            "default": 0,
+            "format": "int64",
+            "maximum": 0.0,
+            "minimum": 0.0,
+            "title": "Run As Uid",
+            "type": "integer"
+          },
+          "session_attribution_verified": {
+            "default": false,
+            "title": "Session Attribution Verified",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "format": "double",
+                "maximum": 600.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          },
+          "unattributed": {
+            "default": false,
+            "title": "Unattributed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "argv",
+          "cwd"
+        ],
+        "title": "ApprovalSubmitRequest",
         "type": "object"
       },
       "AutomaticSessionRenameRequest": {
@@ -19763,6 +20003,44 @@
         "tags": [
           "approvals"
         ]
+      },
+      "post": {
+        "description": "Submit a `sudo` approval request for proxy-safe long-poll resolution.",
+        "operationId": "submit_approval_request_v1_approvals_requests_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalSubmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit Approval Request",
+        "tags": [
+          "approvals"
+        ]
       }
     },
     "/v1/approvals/requests/{request_id}/approve": {
@@ -19815,6 +20093,68 @@
           }
         },
         "summary": "Approve Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/cancel": {
+      "post": {
+        "description": "Cancel a pending approval request so stale Inbox cards clear immediately.",
+        "operationId": "cancel_approval_request_v1_approvals_requests__request_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApprovalCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Cancel Approval Request V1 Approvals Requests  Request Id  Cancel Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Approval Request",
         "tags": [
           "approvals"
         ]
@@ -19932,6 +20272,63 @@
           }
         },
         "summary": "Deny Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/wait": {
+      "get": {
+        "description": "Long-poll a pending approval request until resolved or *timeout* elapses.",
+        "operationId": "wait_for_approval_request_v1_approvals_requests__request_id__wait_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "timeout",
+            "required": false,
+            "schema": {
+              "default": 25.0,
+              "maximum": 30.0,
+              "minimum": 0.1,
+              "title": "Timeout",
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Wait For Approval Request V1 Approvals Requests  Request Id  Wait Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Wait For Approval Request",
         "tags": [
           "approvals"
         ]
@@ -21719,6 +22116,107 @@
           }
         },
         "summary": "Get Mcp Tools",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/osudo-token": {
+      "delete": {
+        "description": "Revoke a host's dedicated `osudo` token without disturbing its tunnel.",
+        "operationId": "delete_osudo_token_v1_hosts__host_id__osudo_token_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Osudo Token V1 Hosts  Host Id  Osudo Token Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Osudo Token",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "post": {
+        "description": "Mint or rotate a dedicated least-privilege `osudo` token for a host.\n\nStored separately from `hosts.token_hash` so installing or rotating\n`omnigent-sudo-gate` never disturbs the host tunnel connection.",
+        "operationId": "create_osudo_token_v1_hosts__host_id__osudo_token_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_CreateHostTokenRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Osudo Token",
         "tags": [
           "hosts"
         ]
