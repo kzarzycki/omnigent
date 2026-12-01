@@ -64,6 +64,14 @@ export interface HostUpdate {
   target: string;
   /** The deploy's command that updates a host; null when it sets none. */
   command: string | null;
+  /** Feature and fix lines between the host's build and the target, when the
+   *  deploy bakes a changelog; absent otherwise. */
+  changes?: HostUpdateChanges | null;
+}
+
+export interface HostUpdateChanges {
+  features: string[];
+  fixes: string[];
 }
 
 export interface HarnessAccountProvider {

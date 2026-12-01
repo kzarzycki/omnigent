@@ -91,6 +91,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
 )
 from omnigent.server.harness_telemetry import harness_telemetry_launch
+from omnigent.server.host_changelog import changes_for_host
 from omnigent.server.host_registry import (
     HarnessLoginState,
     HostConnection,
@@ -236,7 +237,7 @@ def _same_commit(left: str, right: str) -> bool:
     return left.startswith(right) or right.startswith(left)
 
 
-def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
+def _host_update(hello: HostHelloFrame | None) -> dict[str, Any] | None:
     """Describe the update a connected host needs, or ``None`` when it needs none.
 
     A host on another commit than ``OMNIGENT_DEPLOY_COMMIT`` is outdated, and so
@@ -246,7 +247,8 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
     :param hello: The host's connect hello, ``None`` when not connected here.
     :returns: ``{"current": ..., "target": ..., "command": ...}`` — the short
         commit the host runs and should run, and the deploy's update command
-        (``None`` when it sets none) — or ``None``.
+        (``None`` when it sets none), plus ``changes`` (features and fixes between
+        the two builds) when the deploy bakes a changelog — or ``None``.
     """
     target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
     if hello is None or not target_commit:
@@ -255,7 +257,11 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
         return None
     current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
     command = (os.environ.get(_DEPLOY_UPDATE_COMMAND_ENV) or "").strip() or None
-    return {"current": current, "target": target_commit[:9], "command": command}
+    update: dict[str, Any] = {"current": current, "target": target_commit[:9], "command": command}
+    changes = changes_for_host(hello.commit, hello.version, target_commit)
+    if changes:
+        update["changes"] = changes
+    return update
 
 
 def _host_policy_summary(

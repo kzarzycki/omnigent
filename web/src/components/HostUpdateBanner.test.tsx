@@ -52,6 +52,38 @@ describe("HostUpdateBanner", () => {
     expect(screen.queryByRole("button", { name: /^Copy / })).toBeNull();
   });
 
+  it("lists what changed, grouped into features and fixes with counts", () => {
+    state.hosts = [
+      host({
+        update: {
+          current: "1a2b3c4d5",
+          target: "c25ddceb8",
+          command: "update-host.sh",
+          changes: { features: ["web: add x (#1)", "y (#2)"], fixes: ["z (#3)"] },
+        },
+      }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText("(2 features, 1 fix)")).toBeTruthy();
+    expect(screen.getByText("Features (2)")).toBeTruthy();
+    expect(screen.getByText("Fixes (1)")).toBeTruthy();
+    expect(screen.getByText("web: add x (#1)")).toBeTruthy();
+    expect(screen.getByText("z (#3)")).toBeTruthy();
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["null", null],
+    ["empty", { features: [], fixes: [] }],
+  ])("shows no What's new section when the list is %s", (_label, changes) => {
+    state.hosts = [
+      host({ update: { current: "1a2b3c4d5", target: "c25ddceb8", command: "x", changes } }),
+    ];
+    render(<Banner />);
+    expect(screen.queryByText(/What's new/)).toBeNull();
+    expect(screen.getByRole("status")).toBeTruthy();
+  });
+
   it.each([
     ["is current", host({ update: null })],
     ["is offline", host({ status: "offline" })],
