@@ -48,6 +48,15 @@ _MCP_SERVER_NAME = "omnigent"
 #: to each exclusion's reason. All other relay tools remain governed by
 #: Omnigent's server-side TOOL_CALL policy and elicitation gate.
 CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "sys_files_download": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "sys_files_list": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "sys_files_upload": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
     "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
     "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
     "sys_session_resolve_elicitation": (
@@ -935,8 +944,12 @@ def _live_cursor_model_options() -> list[CursorModelOption]:
 
 
 def _picker_highlighted_row(pane: str) -> str | None:
-    """Return the text of Cursor's currently highlighted picker row."""
-    for line in pane.splitlines():
+    """Return Cursor's highlighted picker row, skipping the ``→ /model <id>`` composer line."""
+    lines = pane.splitlines()
+    header_indexes = [index for index, line in enumerate(lines) if _PICKER_MATCH_MARKER in line]
+    if not header_indexes:
+        return None
+    for line in lines[header_indexes[-1] + 1 :]:
         stripped = line.strip()
         if stripped.startswith("→"):
             return stripped.removeprefix("→").strip()
