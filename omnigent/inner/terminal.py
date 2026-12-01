@@ -2138,6 +2138,13 @@ class TerminalInstance:
                         *pane_command,
                     ],
                     *pane_died_hook,
+                    [
+                        "display-message",
+                        "-p",
+                        "-t",
+                        self.tmux_target,
+                        "#{pid} #{pane_pid}",
+                    ],
                 ]
             ),
         ]
@@ -2147,11 +2154,11 @@ class TerminalInstance:
                 self._clipboard_bridge.start()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
             )
-            _, stderr = await proc.communicate()
+            stdout, stderr = await proc.communicate()
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"tmux launch failed (rc={proc.returncode}): {stderr.decode().strip()}"
@@ -2167,10 +2174,8 @@ class TerminalInstance:
         self.running = True
         self.launch_cwd = effective_cwd
         with contextlib.suppress(Exception):
-            out = await self._tmux(
-                "display-message", "-p", "-t", self.tmux_target, "#{pid} #{pane_pid}"
-            )
-            parts = out.strip().split() if isinstance(out, str) else []
+            out = stdout.decode().strip() if isinstance(stdout, (bytes, bytearray)) else ""
+            parts = out.split()
             if parts and parts[0].isdigit():
                 from omnigent.host.osudo.attribution import record_terminal_root
 
