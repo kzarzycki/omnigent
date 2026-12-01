@@ -598,6 +598,36 @@ async def test_events_compact_on_native_session_returns_503_when_bridge_not_read
 
 
 @pytest.mark.asyncio
+async def test_events_compact_with_instructions_types_them_after_the_slash_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claude-native compact carrying focus text types ``/compact <focus>`` on one line."""
+    commands: list[str] = []
+
+    def _fake_inject(bridge_dir: Any, *, command: str, **_: Any) -> None:
+        commands.append(command)
+
+    monkeypatch.setattr(claude_native_bridge, "inject_slash_command", _fake_inject)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+
+    async with _runner_client(app) as client:
+        session_id = "f70a14aaa23f51a5c4d915b9a29b0ce4"
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        focused = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "compact", "instructions": "keep the plan\nand the open bugs"},
+        )
+        plain = await client.post(f"/v1/sessions/{session_id}/events", json={"type": "compact"})
+
+    assert (focused.status_code, plain.status_code) == (200, 200)
+    assert commands == ["/compact keep the plan and the open bugs", "/compact"]
+
+
+@pytest.mark.asyncio
 async def test_events_compact_on_codex_native_types_settles_then_submits(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

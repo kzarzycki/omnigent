@@ -68,6 +68,7 @@ from omnigent.tools.builtins.nimble_research import NimbleResearchTool
 from omnigent.tools.builtins.read_skill_file import (
     ReadSkillFileTool,
 )
+from omnigent.tools.builtins.compact import SysCompactTool
 from omnigent.tools.builtins.scheduled_tasks import (
     SysReminderSetTool,
     SysScheduledTaskCreateTool,
@@ -141,6 +142,7 @@ __all__ = [
     "SysScheduledTaskDeleteTool",
     "SysScheduledTaskListTool",
     "SysScheduledTaskUpdateTool",
+    "SysCompactTool",
     "SysSessionCloseTool",
     "SysSessionCreateTool",
     "SysSessionGetHistoryTool",

@@ -89,6 +89,30 @@ def _fake_runner_returning(compact_status: int) -> tuple[httpx.AsyncClient, list
     return runner, captured
 
 
+async def test_compact_forwards_instructions_to_the_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Focus text on the compact event reaches the runner, collapsed to one line."""
+    from omnigent.runtime import set_runner_client
+
+    runner, captured = _fake_runner_returning(200)
+    set_runner_client(runner)
+    try:
+        agent = await create_test_agent(client)
+        sid = await _create_session(client, agent["id"])
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "compact", "data": {"instructions": "keep  the plan\nand bugs"}},
+        )
+    finally:
+        await runner.aclose()
+        set_runner_client(None)
+
+    assert resp.status_code == 202, resp.text
+    assert captured == [{"type": "compact", "instructions": "keep the plan and bugs"}]
+
+
 async def test_compact_skips_omnigent_compaction_when_runner_handles_it(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

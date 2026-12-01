@@ -162,6 +162,7 @@ from omnigent.runner.native import (
 from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
+from omnigent.runner.session_compact import COMPACT_HARNESSES, COMPACT_INSTRUCTION_HARNESSES
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
@@ -9163,24 +9164,20 @@ def create_runner_app(
             return codex_goal_response
 
         if body_type == "compact":
-            if _session_harness_name(conversation_id) == "claude-native":
-                return await _handle_claude_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "codex-native":
-                return await _handle_codex_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "opencode-native":
-                return await _handle_opencode_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "cursor-native":
-                return await _handle_cursor_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "pi-native":
-                return await _handle_pi_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "hermes-native":
-                return await _handle_hermes_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "qwen-native":
-                return await _handle_qwen_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "devin-native":
-                return await _handle_devin_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "claude-sdk":
-                return await _handle_claude_sdk_compact(conversation_id)
+            compact_harness = _session_harness_name(conversation_id)
+            if compact_harness in COMPACT_INSTRUCTION_HARNESSES:
+                focus = body.get("instructions") if isinstance(body, dict) else None
+                compact_with_focus = (
+                    _handle_claude_native_compact
+                    if compact_harness == "claude-native"
+                    else _handle_claude_sdk_compact
+                )
+                return await compact_with_focus(
+                    conversation_id, focus if isinstance(focus, str) else None
+                )
+            compact_handler = _compact_handlers.get(compact_harness or "")
+            if compact_handler is not None:
+                return await compact_handler(conversation_id)
             return Response(status_code=204)
 
         if body_type == "clear":
@@ -9564,6 +9561,20 @@ def create_runner_app(
     _handle_pi_native_model_change = _native_controls.handle_pi_native_model_change
     _handle_qwen_native_compact = _native_controls.handle_qwen_native_compact
     _is_sdk_compact_body = _native_controls.is_sdk_compact_body
+    # Harnesses whose compact takes no focus text; claude-native and claude-sdk are
+    # dispatched with theirs in the ``compact`` event branch. ``sys_compact`` reads the same
+    # set (``COMPACT_HARNESSES``), so the tool and the event can't disagree.
+    _compact_handlers = {
+        "codex-native": _handle_codex_native_compact,
+        "opencode-native": _handle_opencode_native_compact,
+        "cursor-native": _handle_cursor_native_compact,
+        "pi-native": _handle_pi_native_compact,
+        "hermes-native": _handle_hermes_native_compact,
+        "qwen-native": _handle_qwen_native_compact,
+        "devin-native": _handle_devin_native_compact,
+    }
+    if set(_compact_handlers) | COMPACT_INSTRUCTION_HARNESSES != COMPACT_HARNESSES:
+        raise RuntimeError("runner compact handlers and COMPACT_HARNESSES have drifted apart")
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
