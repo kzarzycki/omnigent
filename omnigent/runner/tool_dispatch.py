@@ -95,6 +95,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysReadInboxTool,
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
+from omnigent.tools.builtins.compact import SysCompactTool
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.hosts import (
     HOST_TOOLS,
@@ -120,7 +121,6 @@ from omnigent.tools.builtins.session_control import (
     SysSessionResolveElicitationTool,
     SysSessionStopTool,
 )
-from omnigent.tools.builtins.compact import SysCompactTool
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY, SysSessionKeepTool
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,

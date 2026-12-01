@@ -115,7 +115,9 @@ async def test_a_harness_without_a_focus_argument_compacts_and_says_so(harness: 
     assert server.events == [{"type": "compact", "data": {}}]
 
 
-@pytest.mark.parametrize("harness", ["antigravity-native", "acp", "claude-code-sdk", "omnigent", None])
+@pytest.mark.parametrize(
+    "harness", ["antigravity-native", "acp", "claude-code-sdk", "omnigent", None]
+)
 async def test_a_harness_with_no_compaction_command_is_refused_and_nothing_is_sent(
     harness: str | None,
 ) -> None:
@@ -228,7 +230,9 @@ async def test_bad_arguments_are_refused_before_anything_is_scheduled(
 
 
 def test_the_tool_is_advertised_to_every_agent_and_to_native_harnesses() -> None:
-    names = {s["function"]["name"] for s in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()}
+    names = {
+        s["function"]["name"] for s in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()
+    }
     assert "sys_compact" in names
     for spec in (AgentSpec(spec_version=1), None):
         assert "sys_compact" in {s["name"] for s in build_native_relay_tool_schemas(spec)}

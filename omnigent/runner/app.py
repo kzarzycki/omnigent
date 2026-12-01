@@ -162,7 +162,6 @@ from omnigent.runner.native import (
 from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
-from omnigent.runner.session_compact import COMPACT_HARNESSES, COMPACT_INSTRUCTION_HARNESSES
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
@@ -172,6 +171,7 @@ from omnigent.runner.resource_registry import (
     trim_terminal_output,
 )
 from omnigent.runner.resource_routes import register_resource_routes
+from omnigent.runner.session_compact import COMPACT_HARNESSES, COMPACT_INSTRUCTION_HARNESSES
 from omnigent.runner.session_history import build_session_history, is_cancellation_marker
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,

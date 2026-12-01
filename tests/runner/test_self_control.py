@@ -107,7 +107,9 @@ async def test_a_failed_or_missing_session_drops_the_action(statuses: list[str |
     async def action() -> None:
         ran.append("ran")
 
-    self_control.schedule_after_turn("conv_1", "compact", action, server_client=client, poll_s=0.001)
+    self_control.schedule_after_turn(
+        "conv_1", "compact", action, server_client=client, poll_s=0.001
+    )
     await _drain()
 
     assert ran == []
@@ -137,7 +139,9 @@ async def test_a_failing_action_is_logged_and_forgotten(
     async def action() -> None:
         raise RuntimeError("boom")
 
-    self_control.schedule_after_turn("conv_1", "compact", action, server_client=client, poll_s=0.001)
+    self_control.schedule_after_turn(
+        "conv_1", "compact", action, server_client=client, poll_s=0.001
+    )
     await _drain()
 
     assert "self-control compact for conv_1 failed" in caplog.text
@@ -151,8 +155,12 @@ async def test_cancelling_a_session_drops_its_pending_actions() -> None:
     async def action() -> None:
         ran.append("ran")
 
-    self_control.schedule_after_turn("conv_1", "compact", action, server_client=client, poll_s=0.001)
-    self_control.schedule_after_turn("conv_2", "compact", action, server_client=client, poll_s=0.001)
+    self_control.schedule_after_turn(
+        "conv_1", "compact", action, server_client=client, poll_s=0.001
+    )
+    self_control.schedule_after_turn(
+        "conv_2", "compact", action, server_client=client, poll_s=0.001
+    )
 
     assert self_control.cancel_for_session("conv_1") == 1
     assert [key[0] for key in self_control._pending] == ["conv_2"]

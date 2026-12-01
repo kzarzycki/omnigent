@@ -144,9 +144,7 @@ def schedule_after_turn(
         except asyncio.CancelledError:
             raise
         except Exception:
-            _logger.warning(
-                "self-control %s for %s failed", kind, session_id, exc_info=True
-            )
+            _logger.warning("self-control %s for %s failed", kind, session_id, exc_info=True)
         finally:
             if _pending.get(key) is task:
                 del _pending[key]
