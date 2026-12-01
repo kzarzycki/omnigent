@@ -13,28 +13,47 @@ is refused without ``--force``.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from click.testing import CliRunner
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from omnigent.cli import cli
 from omnigent.db.db_models import (
+    ConversationBase,
+    OmnigentBase,
     SqlAccountToken,
+    SqlAgent,
     SqlComment,
+    SqlConversationItem,
     SqlHost,
+    SqlMemory,
     SqlPolicy,
+    SqlPreference,
+    SqlProject,
+    SqlUserDailyCost,
+    SqlWorkflowShare,
 )
 from omnigent.db.enum_codecs import (
     encode_account_token_kind,
+    encode_agent_kind,
     encode_comment_status,
     encode_host_status,
+    encode_item_status,
+    encode_item_type,
+    encode_memory_actor_type,
     encode_policy_scope,
     encode_policy_type,
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
-from omnigent.server.identity_migration import build_domain_mapping, remap_identities
+from omnigent.server.identity_migration import (
+    build_domain_mapping,
+    remap_identities,
+    user_id_columns,
+)
 from omnigent.server.passwords import hash_password
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -340,6 +359,119 @@ def test_skipped_missing_old_user(db_uri: str) -> None:
     )
     assert report.skipped_missing == ["ghost"]
     assert report.per_table == {}
+
+
+# ── every user-id column is covered ───────────────────────────────
+
+# Columns that look like user ids by name but hold something else.
+_NOT_USER_IDS = {
+    ("device_grants", "user_code"),
+    ("memories", "actor_type"),
+    ("omnigent_conversation_metadata", "factory_params"),
+}
+
+
+def test_every_user_looking_column_is_remapped() -> None:
+    """A model that gains a user-id column the remap misses fails here.
+
+    Any column named like a user reference must be rewritten (derived from
+    the models), handled by hand (``users.id``, ``session_permissions``), or
+    listed in ``_NOT_USER_IDS`` with the reason it is not an identity.
+    """
+    covered = {(column.table.name, column.name) for column in user_id_columns()}
+    covered.add(("session_permissions", "user_id"))
+    looks_like_user = re.compile(r"user|owner|actor|_by$|creator|approver|author|requester")
+    missed = (
+        {
+            (table.name, column.name)
+            for metadata in (OmnigentBase.metadata, ConversationBase.metadata)
+            for table in metadata.tables.values()
+            for column in table.columns
+            if looks_like_user.search(column.name)
+        }
+        - covered
+        - _NOT_USER_IDS
+        - {("users", "id")}
+    )
+    assert not missed, f"remap_identities does not rewrite {sorted(missed)}"
+
+
+def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) -> None:
+    """Rows on the old id move to the new id; key collisions keep the new row."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    for user_id in ("alice", "alice@example.com"):
+        account_store.create_user_with_password(user_id, hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    conversation_id = "8af356d908005a65f872c246158c6293"
+    with Session(engine) as s:
+        s.add_all(
+            [
+                # Collisions: the new id already has the same key.
+                SqlPreference(user_id="alice", key="theme", value="old"),
+                SqlPreference(user_id="alice@example.com", key="theme", value="new"),
+                SqlPreference(user_id="alice", key="lang", value="en"),
+                SqlUserDailyCost(user_id="alice", day_utc="2026-01-01", cost_usd=1, updated_at=1),
+                SqlUserDailyCost(
+                    user_id="alice@example.com", day_utc="2026-01-01", cost_usd=2, updated_at=1
+                ),
+                SqlUserDailyCost(user_id="alice", day_utc="2026-01-02", cost_usd=3, updated_at=1),
+                SqlMemory(
+                    actor_type=encode_memory_actor_type("user"),
+                    actor_id="alice",
+                    path="/a",
+                    content="c",
+                    created_at=1,
+                    updated_at=1,
+                ),
+                SqlWorkflowShare(
+                    workflow_id="747618b4b2dd94383e50ddf180ceddc3", user_id="alice", level=1
+                ),
+                # No unique key on the column: plain moves.
+                SqlProject(
+                    id="12a6858438cb1aa1b9e00dc79bb04dd9", name="p", user_id="alice", created_at=1
+                ),
+                SqlAgent(
+                    id="5a719585ea684939a0dc82fd321b8348",
+                    created_at=1,
+                    name="a",
+                    bundle_location="b",
+                    kind=encode_agent_kind("user"),
+                    created_by="alice",
+                ),
+                SqlConversationItem(
+                    id="07d47e6d61e34c79a4fab73c1a1b8790",
+                    conversation_id=conversation_id,
+                    response_id="resp",
+                    created_at=1,
+                    status=encode_item_status("completed"),
+                    position=0,
+                    type=encode_item_type("message"),
+                    data="{}",
+                    search_text="",
+                    created_by="alice",
+                ),
+            ]
+        )
+        s.commit()
+
+    report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False, force=True)
+
+    assert report.per_table["user_daily_cost"] == 2  # one dropped, one moved
+    assert report.per_table["preferences"] == 2
+    with Session(engine) as s:
+        for column in user_id_columns():
+            stale = s.execute(
+                select(func.count()).select_from(column.table).where(column == "alice")
+            ).scalar_one()
+            assert stale == 0, f"{column.table.name}.{column.name} still holds the old id"
+        theme = s.get(SqlPreference, (0, "alice@example.com", "theme"))
+        assert theme is not None and theme.value == "new"  # existing row wins
+        assert s.get(SqlPreference, (0, "alice@example.com", "lang")) is not None
+        assert s.get(SqlUserDailyCost, (0, "alice@example.com", "2026-01-02")) is not None
+        assert (
+            s.get(SqlProject, (0, "12a6858438cb1aa1b9e00dc79bb04dd9")).user_id
+            == "alice@example.com"
+        )
 
 
 # ── CLI wrapper ───────────────────────────────────────────────────
