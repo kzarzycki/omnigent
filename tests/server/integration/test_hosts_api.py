@@ -2226,7 +2226,8 @@ async def test_update_now_sends_only_the_target_and_reports_each_state(
     sent = await comm.receive_output(timeout=budget(1.0))
     frame = decode_host_frame(sent["text"])
     assert isinstance(frame, HostUpdateFrame)
-    assert frame.target == "c25ddceb8"
+    # The updater gets the full commit; only the banner's display is shortened.
+    assert frame.target == _TARGET_COMMIT
     assert set(json.loads(sent["text"])) == {"kind", "request_id", "target"}
     update = (await _updater_host_listing(app))["update"]
     assert update["can_update"] is True

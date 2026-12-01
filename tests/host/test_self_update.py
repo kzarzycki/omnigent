@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -80,6 +81,19 @@ async def test_updater_gets_the_target_and_its_exit_status_is_reported(
         exit_code=0,
         output_tail="updating to c25ddceb8 (c25ddceb8)",
     )
+
+
+async def test_updater_runs_in_its_own_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The updater is a session leader, so restarting this host does not kill it."""
+    script = _updater(tmp_path, 'python3 -c "import os; print(os.getsid(0))"')
+    monkeypatch.setenv(HOST_UPDATER_ENV_VAR, str(script))
+
+    result = await run_updater(HostUpdateFrame(request_id="u-sid", target="c25ddceb8"))
+
+    assert result.status == "finished"
+    assert int(result.output_tail) != os.getsid(0)
 
 
 async def test_updater_that_exits_without_updating_leaves_its_message(

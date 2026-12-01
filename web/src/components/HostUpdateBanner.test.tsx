@@ -7,6 +7,8 @@ const state = vi.hoisted(() => ({
   hosts: [] as Host[],
   mutate: vi.fn(),
   error: null as Error | null,
+  pending: false,
+  reset: vi.fn(),
   fastPollCalls: [] as boolean[],
 }));
 
@@ -15,7 +17,12 @@ vi.mock("@/hooks/useHosts", () => ({
     if (options.fastPoll) state.fastPollCalls.push(options.enabled ?? true);
     return { data: state.hosts, refetch: vi.fn() };
   },
-  useUpdateHost: () => ({ mutate: state.mutate, error: state.error }),
+  useUpdateHost: () => ({
+    mutate: state.mutate,
+    error: state.error,
+    isPending: state.pending,
+    reset: state.reset,
+  }),
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 
@@ -31,13 +38,15 @@ function host(overrides: Partial<Host> = {}): Host {
 }
 
 function Banner({ hostId = "laptop" }: { hostId?: string }) {
-  const { outdated, dismissToday, startUpdate, updateError } = useOutdatedHost(hostId);
+  const { outdated, dismissToday, startUpdate, updateError, updatePending } =
+    useOutdatedHost(hostId);
   return outdated ? (
     <HostUpdateBanner
       outdated={outdated}
       onDismiss={() => dismissToday(outdated)}
       onUpdate={() => startUpdate(outdated)}
       updateError={updateError}
+      updatePending={updatePending}
     />
   ) : null;
 }
@@ -62,6 +71,8 @@ beforeEach(() => {
   state.hosts = [host()];
   state.mutate.mockReset();
   state.error = null;
+  state.pending = false;
+  state.reset.mockReset();
   state.fastPollCalls = [];
 });
 afterEach(() => {
@@ -229,6 +240,31 @@ describe("HostUpdateBanner", () => {
     state.error = new Error("not your host");
     render(<Banner />);
     expect(screen.getByRole("alert").textContent).toBe("not your host");
+  });
+
+  it("disables 'Update now' while the click's request is in flight", () => {
+    state.hosts = [updatable()];
+    state.pending = true;
+    render(<Banner />);
+    expect((screen.getByRole("button", { name: "Update now" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("hides a stale refusal once the update is running", () => {
+    state.hosts = [updatable({ state: "updating", message: "", exit_code: null })];
+    state.error = new Error("not your host");
+    render(<Banner />);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("forgets the last refusal when the session's host changes", () => {
+    state.hosts = [updatable()];
+    const { rerender } = render(<Banner hostId="laptop" />);
+    state.reset.mockClear();
+    state.hosts = [updatable(null, { host_id: "other" })];
+    rerender(<Banner hostId="other" />);
+    expect(state.reset).toHaveBeenCalled();
   });
 
   it("keeps showing 'Updating' while the host restarts, then goes when it is back on target", () => {

@@ -6971,7 +6971,11 @@ class HostProcess:
             # The updater can run for minutes, and may restart this very host
             # (the tunnel then drops and no result is sent: the reconnect on the
             # new build is the answer).
-            await self._send_text(ws, self._encode_frame(await run_updater(frame)))
+            # The updater is an unregistered child: keep the orphan reaper from
+            # stealing its exit status while it runs.
+            with self._host_subprocess_op():
+                updater_result = await run_updater(frame)
+            await self._send_text(ws, self._encode_frame(updater_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))

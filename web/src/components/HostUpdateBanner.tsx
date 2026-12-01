@@ -70,13 +70,21 @@ export function useOutdatedHost(hostId: string | null | undefined) {
   useEffect(() => {
     if (host && settled) awaitingReconnect.delete(host.host_id);
   }, [host, settled]);
+  // A refusal belongs to the host that was clicked: forget it when the session moves.
+  const resetUpdate = updateMutation.reset;
+  useEffect(() => {
+    resetUpdate?.();
+  }, [hostId, resetUpdate]);
   return {
     outdated:
       host && update && (update.progress?.state === "updating" || !isDismissed(host, update))
         ? { host, update }
         : null,
     updating,
-    updateError: updateMutation.error instanceof Error ? updateMutation.error.message : null,
+    updatePending: Boolean(updateMutation.isPending),
+    // Once the click is accepted the progress line takes over from a stale refusal.
+    updateError:
+      !updating && updateMutation.error instanceof Error ? updateMutation.error.message : null,
     startUpdate({ host: target, update: targetUpdate }: OutdatedHost) {
       updateMutation.mutate(undefined, {
         onSuccess: () => {
@@ -176,6 +184,7 @@ export function HostUpdateBanner({
   onDismiss,
   onUpdate,
   updateError = null,
+  updatePending = false,
   hasPinnedAbove = false,
 }: {
   outdated: OutdatedHost;
@@ -184,6 +193,8 @@ export function HostUpdateBanner({
   onUpdate?: () => void;
   /** Why the last click was refused or failed to reach the host. */
   updateError?: string | null;
+  /** True while the click's request is in flight: a second click must not send another. */
+  updatePending?: boolean;
   hasPinnedAbove?: boolean;
 }) {
   const { title, body } = bannerCopy(host, update);
@@ -242,6 +253,7 @@ export function HostUpdateBanner({
               <button
                 type="button"
                 className="font-medium underline underline-offset-2 hover:no-underline"
+                disabled={updatePending}
                 onClick={onUpdate}
               >
                 {progress ? "Try again" : "Update now"}
