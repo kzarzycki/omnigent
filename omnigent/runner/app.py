@@ -5394,7 +5394,7 @@ def create_runner_app(
     def _session_ended_error_detail(resp: httpx.Response) -> str:
         try:
             payload = resp.json()
-        except ValueError:
+        except (ValueError, AttributeError):  # not JSON, or a minimal response object
             payload = None
         if isinstance(payload, dict):
             err = payload.get("error")
@@ -5403,7 +5403,8 @@ def create_runner_app(
             detail = payload.get("detail")
             if isinstance(detail, str) and detail:
                 return detail
-        text = resp.text.strip() if isinstance(resp.text, str) else ""
+        raw_text = getattr(resp, "text", None)
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
         return text or f"harness returned status {resp.status_code}"
 
     async def _tell_idle_worker_session_ended(
@@ -9305,7 +9306,9 @@ def create_runner_app(
             raw_remote_id = body.get("remote_session_id")
             remote_id = raw_remote_id if isinstance(raw_remote_id, str) and raw_remote_id else None
             end_error = await _forward_session_ended(conversation_id, remote_session_id=remote_id)
-            if end_error is not None:
+            if end_error is not None and remote_id is not None:
+                # Fail loud only when a remote session was left running (#2201); any
+                # other harness refusing session_ended is logged by the forward.
                 return JSONResponse(status_code=502, content={"detail": end_error})
             return Response(status_code=204)
 

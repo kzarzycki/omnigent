@@ -4809,7 +4809,17 @@ def register_events_routes(
                 stop_remote_session_or_raise,
             )
 
-            if _resolve_harness(conv, agent_store=agent_store) == CLOUD_SESSION_HARNESS:
+            try:
+                delete_harness = _resolve_harness(conv, agent_store=agent_store)
+            except Exception:
+                # An unreadable spec bundle must not block deleting the session.
+                _logger.warning(
+                    "Could not resolve harness of %s on delete; skipping remote stop",
+                    session_id,
+                    exc_info=True,
+                )
+                delete_harness = None
+            if delete_harness == CLOUD_SESSION_HARNESS:
                 await stop_remote_session_or_raise(
                     conv,
                     runner_router=runner_router,

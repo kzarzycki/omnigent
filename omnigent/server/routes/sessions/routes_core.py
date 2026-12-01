@@ -4764,10 +4764,17 @@ def register_core_routes(
                 from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
                 from omnigent.server.session_ended import stop_remote_session_or_raise
 
-                if (
-                    _resolve_harness(archive_conv, agent_store=agent_store)
-                    == CLOUD_SESSION_HARNESS
-                ):
+                try:
+                    archive_harness = _resolve_harness(archive_conv, agent_store=agent_store)
+                except Exception:
+                    # An unreadable spec bundle must not block archiving the session.
+                    _logger.warning(
+                        "Could not resolve harness of %s on archive; skipping remote stop",
+                        session_id,
+                        exc_info=True,
+                    )
+                    archive_harness = None
+                if archive_harness == CLOUD_SESSION_HARNESS:
                     remote_session_ended = await stop_remote_session_or_raise(
                         archive_conv,
                         runner_router=runner_router,
