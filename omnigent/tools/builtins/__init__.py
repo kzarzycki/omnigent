@@ -41,6 +41,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelAsyncTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.compact import SysCompactTool
 from omnigent.tools.builtins.journal import (
     SysJournalReadTool,
     SysJournalWriteNoteTool,
@@ -126,6 +127,7 @@ __all__ = [
     "SysAskUserQuestionTool",
     "SysCallAsyncTool",
     "SysCancelAsyncTool",
+    "SysCompactTool",
     "SysJournalReadTool",
     "SysJournalWriteNoteTool",
     "SysJournalWritePlanTool",
