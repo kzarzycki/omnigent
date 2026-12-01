@@ -18,7 +18,7 @@ import pwd
 import stat
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -194,8 +194,18 @@ def record_terminal_root(
     pane_leader_pid: int | None,
     runner_pid: int,
     base_dir: Path | None = None,
+    session_id: str | None = None,
+    socket_path: str | os.PathLike[str] | None = None,
 ) -> None:
-    """Record a managed ``tmux`` server/pane -> runner mapping for session attribution."""
+    """Record a managed ``tmux`` server/pane -> runner mapping for session attribution.
+
+    *session_id* is the Omnigent session the terminal belongs to. A runner started
+    before its session exists (e.g. ``omnigent antigravity``: the CLI launches the
+    runner, then binds the session) is listed in ``*.runners`` with no session id;
+    the terminal knows it at launch, so it is kept here and only consulted for a
+    live registered runner (see :func:`_match_terminal_root`). *socket_path* is the
+    private ``tmux -S`` socket, kept for audit.
+    """
     tmux_started = _proc_start_stamp(tmux_pid)
     runner_started = _proc_start_stamp(runner_pid)
     if tmux_started is None or runner_started is None:
@@ -220,6 +230,8 @@ def record_terminal_root(
         "pane_started_at": pane_started,
         "runner_pid": runner_pid,
         "runner_started_at": runner_started,
+        "session_id": session_id or None,
+        "socket_path": str(socket_path) if socket_path is not None else None,
         "boot_id": boot_id,
         "recorded_at": int(time.time()),
     }
@@ -279,11 +291,14 @@ def _load_live_runners(
             if not isinstance(entry, dict):
                 continue
             session_id = entry.get("session_id")
+            if session_id is None:
+                # Runner launched before its session was bound (agy / native
+                # harnesses). Kept: a managed terminal root may name the session.
+                session_id = ""
             pid = entry.get("pid")
             started_at = entry.get("started_at")
             if (
                 not isinstance(session_id, str)
-                or not session_id
                 or isinstance(pid, bool)
                 or not isinstance(pid, int)
                 or isinstance(started_at, bool)
@@ -361,8 +376,20 @@ def _match_terminal_root(
         if not isinstance(runner_pid, int) or not isinstance(runner_started, (int, float)):
             continue
         runner = runners_by_pid.get(runner_pid)
-        if runner is not None and _stamp_close(runner.started_at, float(runner_started)):
-            return runner, bool(runner.verified and roots_trusted)
+        if runner is None or not _stamp_close(runner.started_at, float(runner_started)):
+            continue
+        root_session = entry.get("session_id")
+        if not isinstance(root_session, str) or not root_session:
+            root_session = ""
+        if runner.session_id and root_session and runner.session_id != root_session:
+            continue
+        if not runner.session_id:
+            if not root_session:
+                continue
+            # Late-bound runner: the terminal root supplies the session id, so the
+            # result is only as trustworthy as both files together.
+            runner = replace(runner, session_id=root_session)
+        return runner, bool(runner.verified and roots_trusted)
     return None
 
 

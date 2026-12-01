@@ -2185,6 +2185,8 @@ class TerminalInstance:
                     tmux_pid=tmux_pid,
                     pane_leader_pid=pane_pid,
                     runner_pid=os.getpid(),
+                    session_id=self.lifecycle_trace.session_id,
+                    socket_path=self.socket_path,
                 )
                 self._recorded_tmux_pid: int | None = tmux_pid
 

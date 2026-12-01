@@ -990,3 +990,172 @@ def test_check_single_entry_root_trust_rejects_non_root_owner_even_with_clean_mo
     _check_single_entry_root_trust(Path("/usr/bin/python3"), root_file, check_owner=True)
     # Non-root clean 0o755 passes only when check_owner=False.
     _check_single_entry_root_trust(Path("/opt/user/python3"), non_root_file, check_owner=False)
+
+
+def _agy_registry(
+    tmp_path: Path,
+    *,
+    registry_session: str | None,
+    root_session: str | None,
+    boot: str = "boot-agy",
+) -> dict[int, ProcessInfo]:
+    """Late-bound agy runner: tmux server is reparented to the daemon, not the runner."""
+    daemons = tmp_path / "daemons"
+    daemons.mkdir(exist_ok=True)
+    (daemons / "local.runners").write_text(
+        json.dumps(
+            {
+                "daemon": {"pid": 100, "started_at": 10.0, "released": False, "boot_id": boot},
+                "runners": {
+                    "run_agy": {
+                        "pid": 200,
+                        "started_at": 20.0,
+                        "session_id": registry_session,
+                        "log_path": "/tmp/run.log",
+                        "connect_marker": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (daemons / "terminal-roots.json").write_text(
+        json.dumps(
+            {
+                "500": {
+                    "tmux_pid": 500,
+                    "tmux_started_at": 50.0,
+                    "pane_leader_pid": 501,
+                    "pane_started_at": 51.0,
+                    "runner_pid": 200,
+                    "runner_started_at": 20.0,
+                    "session_id": root_session,
+                    "socket_path": "/tmp/omnigent-terminal-x/tmux.sock",
+                    "boot_id": boot,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {
+        100: ProcessInfo(pid=100, ppid=1, uid=1000, started_at=10.0, name="omnigent", sid=100),
+        # zygote-forked runner: parent is not the tmux server, tmux's parent is the daemon
+        200: ProcessInfo(pid=200, ppid=150, uid=1000, started_at=20.0, name="omnigent", sid=200),
+        500: ProcessInfo(pid=500, ppid=100, uid=1000, started_at=50.0, name="tmux", sid=500),
+        501: ProcessInfo(pid=501, ppid=500, uid=1000, started_at=51.0, name="agy", sid=501),
+        502: ProcessInfo(pid=502, ppid=501, uid=1000, started_at=52.0, name="bash", sid=501),
+        503: ProcessInfo(pid=503, ppid=502, uid=0, started_at=53.0, name="sudo", sid=501),
+    }
+
+
+def test_agy_late_bound_runner_attributed_through_managed_tmux(tmp_path: Path) -> None:
+    procs = _agy_registry(tmp_path, registry_session=None, root_session="conv_agy")
+    result = attribute_caller(
+        1000,
+        start_pid=503,
+        user_data_dir=tmp_path,
+        boot_id="boot-agy",
+        process_inspector=procs.get,
+    )
+    assert result is not None
+    assert (result.session_id, result.runner_id, result.method) == (
+        "conv_agy",
+        "run_agy",
+        "managed_tmux",
+    )
+    # Same-UID files under ~/.omnigent/daemons stay advisory (#2449).
+    assert result.verified is False
+
+
+def test_agy_late_bound_runner_verified_only_when_both_files_trusted(tmp_path: Path) -> None:
+    procs = _agy_registry(tmp_path, registry_session=None, root_session="conv_agy")
+
+    def trust_all(path: Path, uid: int) -> bool:
+        return True
+
+    def trust_runners_only(path: Path, uid: int) -> bool:
+        return path.name.endswith(".runners")
+
+    kwargs: dict[str, Any] = {
+        "start_pid": 503,
+        "user_data_dir": tmp_path,
+        "boot_id": "boot-agy",
+        "process_inspector": procs.get,
+    }
+    trusted = attribute_caller(1000, trust_checker=trust_all, **kwargs)
+    assert trusted is not None and trusted.verified is True
+    mixed = attribute_caller(1000, trust_checker=trust_runners_only, **kwargs)
+    assert mixed is not None and mixed.verified is False
+
+
+def test_agy_late_bound_runner_without_root_session_is_unattributed(tmp_path: Path) -> None:
+    procs = _agy_registry(tmp_path, registry_session=None, root_session=None)
+    assert (
+        attribute_caller(
+            1000,
+            start_pid=503,
+            user_data_dir=tmp_path,
+            boot_id="boot-agy",
+            process_inspector=procs.get,
+        )
+        is None
+    )
+
+
+def test_terminal_root_session_cannot_override_registered_session(tmp_path: Path) -> None:
+    mismatch = _agy_registry(tmp_path, registry_session="conv_real", root_session="conv_other")
+    assert (
+        attribute_caller(
+            1000,
+            start_pid=503,
+            user_data_dir=tmp_path,
+            boot_id="boot-agy",
+            process_inspector=mismatch.get,
+        )
+        is None
+    )
+    agree = _agy_registry(tmp_path, registry_session="conv_real", root_session="conv_real")
+    result = attribute_caller(
+        1000,
+        start_pid=503,
+        user_data_dir=tmp_path,
+        boot_id="boot-agy",
+        process_inspector=agree.get,
+    )
+    assert result is not None and result.session_id == "conv_real"
+
+
+def test_unbound_runner_without_tmux_root_is_still_unattributed(tmp_path: Path) -> None:
+    procs = _agy_registry(tmp_path, registry_session=None, root_session="conv_agy")
+    (tmp_path / "daemons" / "terminal-roots.json").unlink()
+    procs[503] = ProcessInfo(pid=503, ppid=200, uid=0, started_at=53.0, name="sudo", sid=200)
+    assert (
+        attribute_caller(
+            1000,
+            start_pid=503,
+            user_data_dir=tmp_path,
+            boot_id="boot-agy",
+            process_inspector=procs.get,
+        )
+        is None
+    )
+
+
+def test_record_terminal_root_stores_session_and_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.osudo import attribution
+
+    monkeypatch.setattr(attribution, "_proc_start_stamp", lambda pid: float(pid))
+    attribution.record_terminal_root(
+        tmux_pid=500,
+        pane_leader_pid=501,
+        runner_pid=200,
+        base_dir=tmp_path,
+        session_id="conv_agy",
+        socket_path=Path("/tmp/omnigent-terminal-x/tmux.sock"),
+    )
+    entry = json.loads((tmp_path / "daemons" / "terminal-roots.json").read_text())["500"]
+    assert entry["session_id"] == "conv_agy"
+    assert entry["socket_path"] == "/tmp/omnigent-terminal-x/tmux.sock"
+    assert entry["runner_pid"] == 200
