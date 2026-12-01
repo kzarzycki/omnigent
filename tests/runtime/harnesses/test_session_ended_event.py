@@ -99,14 +99,14 @@ async def test_an_agent_that_never_asked_is_not_logged(caplog) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_notice_is_logged_and_not_raised(caplog) -> None:
+async def test_a_failed_notice_is_logged_and_raised(caplog) -> None:
     executor = _acp_executor_with_agent("_omnigent/session_ended", [])
 
     async def failing(*_args: object, **_kwargs: object) -> dict:
         raise TimeoutError("no answer")
 
     executor._rpc = failing  # type: ignore[assignment]
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="no answer"):
         await executor.end_session("key")
     assert "session-ended notice failed" in caplog.text
 
@@ -208,14 +208,14 @@ async def test_an_agent_that_exited_for_another_reason_is_not_started(caplog) ->
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_after_an_idle_exit_is_logged_not_raised(caplog) -> None:
+async def test_a_failed_start_after_an_idle_exit_is_logged_and_raised(caplog) -> None:
     executor, _ = _executor_after_exit("_omnigent/session_ended", 75)
 
-    async def broken() -> None:
+    async def broken(*_args: object, **_kwargs: object) -> None:
         raise OSError("no such file")
 
     executor._start_process = broken  # type: ignore[method-assign]
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="no such file"):
         await executor.end_session("key")
     assert "session-ended notice failed" in caplog.text
 
