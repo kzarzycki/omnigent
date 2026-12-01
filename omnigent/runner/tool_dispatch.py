@@ -4168,9 +4168,16 @@ async def _execute_session_create(
     labels = args.get("labels")
     if labels is not None and not (
         isinstance(labels, dict)
-        and all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in labels.items())
+        and all(
+            isinstance(key, str) and isinstance(value, str) and key and value
+            for key, value in labels.items()
+        )
     ):
         return json.dumps({"error": "labels must map non-empty keys to non-empty strings"})
+    if labels and (own := sorted(key for key in labels if key.startswith("omnigent."))):
+        # Omnigent's own labels arm launch behaviour (sandbox bypass, browser tools) that an
+        # agent must not grant the sessions it starts.
+        return json.dumps({"error": f"labels under 'omnigent.' are Omnigent's own: {own[0]!r}"})
     if has_config_path:
         return await _session_create_from_config_path(
             str(config_path),

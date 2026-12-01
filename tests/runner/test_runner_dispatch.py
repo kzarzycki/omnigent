@@ -8555,7 +8555,15 @@ def test_session_create_body_carries_the_cloud_environment_id() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("labels", [["omni.role"], {"omni.role": ""}, {"omni.role": 1}])
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["omni.role"],
+        {"omni.role": ""},
+        {"omni.role": 1},
+        {"omnigent.codex_native.bypass_sandbox": "1"},
+    ],
+)
 async def test_session_create_refuses_malformed_labels(labels: object) -> None:
     """``sys_session_create`` names ``labels`` in its error, before any request."""
     from omnigent.runner.tool_dispatch import execute_tool
@@ -9799,6 +9807,39 @@ async def test_sys_session_create_forwards_mcp_registry_services(
         assert "mcp_registry_services" not in captured
     else:
         assert captured["mcp_registry_services"] == expected_forwarded
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_forwards_labels_in_both_modes(tmp_path: Path) -> None:
+    """``sys_session_create`` sends its labels in the JSON create and in a bundle's metadata."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    (tmp_path / "helper.yaml").write_text("name: helper\nexecutor:\n  type: claude_agent_sdk\n")
+    creates: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            creates.append(request)
+            return httpx.Response(
+                201, json={"id": "c", "session_id": "c", "agent_id": "ag_x", "status": "idle"}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    labels = {"omni.role": "worker"}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        for args in ({"agent_id": "ag_x"}, {"config_path": "helper.yaml"}):
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({**args, "labels": labels}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+                runner_workspace=tmp_path,
+            )
+
+    assert json.loads(creates[0].content)["labels"] == labels
+    assert _parse_multipart_create(creates[1])["metadata"]["labels"] == labels
 
 
 @pytest.mark.asyncio

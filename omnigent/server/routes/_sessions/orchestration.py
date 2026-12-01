@@ -13663,6 +13663,18 @@ async def _apply_unpinned_harness_default(
 INHERITED_LABEL_PREFIX = "inherit."
 
 
+def inherited_labels(source: Conversation | None) -> dict[str, str]:
+    """The labels a session *source* starts passes on: data a family shares, such as
+    the work items a lead's workers carry. The new session's own labels win over them."""
+    if source is None:
+        return {}
+    return {
+        key: value
+        for key, value in (source.labels or {}).items()
+        if key.startswith(INHERITED_LABEL_PREFIX)
+    }
+
+
 async def _inherited_mcp_labels(
     request: Request,
     created_by: Conversation,
@@ -14616,12 +14628,7 @@ async def _create_session_from_existing_agent(
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
-    if (label_source := mcp_source or _parent_for_routing) is not None:
-        # Data a family shares, e.g. the work items a lead's workers carry; the new
-        # session's own value wins.
-        for key, value in (label_source.labels or {}).items():
-            if key.startswith(INHERITED_LABEL_PREFIX):
-                initial_labels.setdefault(key, value)
+    initial_labels = {**inherited_labels(mcp_source or _parent_for_routing), **initial_labels}
     if acp_permission_mode is not None:
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if cloud_environment_id is not None:

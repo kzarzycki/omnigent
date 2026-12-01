@@ -2152,29 +2152,49 @@ async def test_a_launcher_passes_its_inherit_labels_and_not_the_rest(auth_client
         json={
             "agent_id": source["agent_id"],
             "created_by_session_id": source["id"],
-            "labels": {"omni.role": "worker", "inherit.topic": "y"},
+            "labels": {"inherit.topic": "y"},
         },
     )
     assert created.status_code == 201, created.text
     labels = store.get_conversation(created.json()["id"]).labels
     assert labels["inherit.work_items"] == "a/b#1"
     assert labels["inherit.topic"] == "y"
-    assert labels["omni.role"] == "worker"
+    assert "omni.role" not in labels
 
 
-async def test_a_child_carries_its_parent_inherit_labels(auth_client, peers, db_uri):
-    """A child session, as sys_session_create starts one, carries its parent's ``inherit.`` labels
-    and none of its other labels."""
+@pytest.mark.parametrize(
+    ("own", "expected"), [({}, "a/b#1"), ({"inherit.work_items": "c/d#2"}, "c/d#2")]
+)
+@pytest.mark.parametrize("bundled", [False, True])
+async def test_a_child_carries_its_parent_inherit_labels(
+    auth_client, peers, db_uri, own, expected, bundled
+):
+    """A child session, as sys_session_create starts one with an agent id or a bundle, carries its
+    parent's ``inherit.`` labels unless it sets them, and none of its other labels."""
+    from tests.server.helpers import build_agent_bundle
+
     source, _, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(source["id"], {"inherit.work_items": "a/b#1", "omni.role": "lead"})
-    created = await auth_client.post(
-        "/v1/sessions",
-        json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
-    )
+    if bundled:
+        created = await auth_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"parent_session_id": source["id"], "labels": own})},
+            files={"bundle": ("helper.tar.gz", build_agent_bundle("helper"), "application/gzip")},
+        )
+    else:
+        created = await auth_client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": source["agent_id"],
+                "parent_session_id": source["id"],
+                "labels": own,
+            },
+        )
     assert created.status_code == 201, created.text
-    labels = store.get_conversation(created.json()["id"]).labels
-    assert labels["inherit.work_items"] == "a/b#1"
+    body = created.json()
+    labels = store.get_conversation(body.get("id") or body["session_id"]).labels
+    assert labels["inherit.work_items"] == expected
     assert "omni.role" not in labels
 
 

@@ -270,6 +270,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _spawn_archive_stop,
     _validate_session_model_selection,
     ensure_runner_connected,
+    inherited_labels,
     read_snapshot_extras,
 )
 from omnigent.server.runner_session_init import post_runner_session_init
@@ -2222,6 +2223,7 @@ def register_core_routes(
         parsed_metadata = parsed_metadata.model_copy(
             update={
                 "labels": {
+                    **inherited_labels(parent_conv),
                     **parsed_metadata.labels,
                     CLIENT_SURFACE_LABEL_KEY: resolve_session_surface(
                         request.headers,
