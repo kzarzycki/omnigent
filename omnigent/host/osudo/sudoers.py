@@ -1,0 +1,157 @@
+"""Generate, validate, and parse ``/etc/sudoers.d/omnigent`` allowlist rules."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+from omnigent.host.osudo.constants import DEFAULT_GATE_PATH
+
+_USERNAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.\-]{0,63}$")
+_FORBIDDEN_RULE_CHARS = ("\n", "\r", "\x00", ",", ":", ";", "\\", "=", "(", ")")
+_MANAGED_HEADER = (
+    "# Managed by omnigent host osudo — do not edit without validating via visudo -cf"
+)
+
+
+class SudoersValidationError(ValueError):
+    """Raised when a sudoers rule or file fails safety or ``visudo -cf`` checks."""
+
+
+def validate_username(username: str) -> str:
+    """Validate a POSIX username safe to emit in a sudoers rule."""
+    cleaned = username.strip()
+    if not cleaned or not _USERNAME_RE.fullmatch(cleaned):
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
+    if cleaned == "root":
+        raise SudoersValidationError("Refusing to generate sudoers allowlist rules for root")
+    return cleaned
+
+
+def validate_allowed_command(rule: str) -> str:
+    """Validate one command rule to place after ``omnigent-sudo-gate --`` in sudoers.
+
+    Rules must specify an explicit absolute executable path (optionally followed
+    by arguments or a trailing wildcard such as ``/usr/bin/systemctl *``).
+    Overly broad rules such as ``*`` or ``/*`` are rejected.
+    """
+    cleaned = rule.strip()
+    if not cleaned:
+        raise SudoersValidationError("Allowed command rule cannot be empty")
+    if any(ch in cleaned for ch in _FORBIDDEN_RULE_CHARS):
+        raise SudoersValidationError(
+            f"Allowed command rule {rule!r} contains forbidden sudoers control characters"
+        )
+    parts = cleaned.split()
+    binary = parts[0]
+    if not binary.startswith("/") or len(binary) < 2:
+        raise SudoersValidationError(
+            f"Allowed command rule {rule!r} must begin with an absolute executable path"
+        )
+    if "*" in binary or "?" in binary or "[" in binary:
+        raise SudoersValidationError(
+            f"Allowed command executable {binary!r} must be an explicit path without wildcards"
+        )
+    if os.path.normpath(binary) == "/":
+        raise SudoersValidationError("Allowed command rule cannot target '/'")
+    return " ".join(parts)
+
+
+def render_sudoers_content(
+    username: str,
+    allowed_commands: Sequence[str],
+    *,
+    gate_path: Path = DEFAULT_GATE_PATH,
+) -> str:
+    """Render a minimal default-deny ``/etc/sudoers.d/omnigent`` file."""
+    valid_user = validate_username(username)
+    gate_str = str(gate_path)
+    if not gate_str.startswith("/") or any(ch in gate_str for ch in _FORBIDDEN_RULE_CHARS):
+        raise SudoersValidationError(f"Invalid gate executable path: {gate_str!r}")
+    if not allowed_commands:
+        raise SudoersValidationError(
+            "At least one --allow command rule is required (default-deny)"
+        )
+
+    deduped_rules: list[str] = []
+    seen: set[str] = set()
+    for raw in allowed_commands:
+        normalized = validate_allowed_command(raw)
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped_rules.append(normalized)
+
+    lines = [
+        _MANAGED_HEADER,
+        f"Defaults!{gate_str} !requiretty",
+        *(f"{valid_user} ALL=(root) NOPASSWD: {gate_str} -- {rule}" for rule in deduped_rules),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def find_visudo(visudo_bin: str | None = None) -> str | None:
+    """Locate ``visudo`` in standard system directories."""
+    if visudo_bin:
+        return visudo_bin
+    for candidate in ("/usr/sbin/visudo", "/sbin/visudo", "/usr/local/sbin/visudo"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("visudo")
+
+
+def validate_sudoers_content(
+    content: str,
+    *,
+    visudo_bin: str | None = None,
+) -> tuple[bool, str]:
+    """Validate rendered sudoers content via ``visudo -cf`` using a ``0440`` temporary file."""
+    visudo = find_visudo(visudo_bin)
+    if not visudo:
+        return False, "visudo binary was not found; cannot validate sudoers syntax"
+
+    fd, temp_name = tempfile.mkstemp(prefix="omnigent-sudoers-")
+    temp_path = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o440)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        proc = subprocess.run(
+            [visudo, "-cf", str(temp_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode == 0, output
+    except OSError as exc:
+        return False, f"Failed to execute {visudo}: {exc}"
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def parse_sudoers_allowed_commands(
+    content: str,
+    *,
+    gate_path: Path = DEFAULT_GATE_PATH,
+) -> list[str]:
+    """Extract allowed command specs from a managed ``/etc/sudoers.d/omnigent`` file."""
+    marker = f"NOPASSWD: {gate_path} -- "
+    rules: list[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if marker in line:
+            _, suffix = line.split(marker, 1)
+            rule = suffix.strip()
+            if rule:
+                rules.append(rule)
+    return rules

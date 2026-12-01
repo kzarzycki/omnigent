@@ -30,10 +30,10 @@ const GRANTS: ApprovalGrant[] = [
   {
     id: "grant_2",
     user_id: "alice",
-    action_kind: "mcp_tool",
-    target_pattern: "tracker__*",
-    scope_type: "everywhere",
-    scope_value: null,
+    action_kind: "sudo",
+    target_pattern: "/usr/bin/systemctl status nginx",
+    scope_type: "host",
+    scope_value: "host_alpha",
     duration_kind: "until_revoked",
     passkey_id: "pk_1",
     request_id: "apr_2",
@@ -43,6 +43,13 @@ const GRANTS: ApprovalGrant[] = [
     revoked_at: null,
     last_used_at: null,
     use_count: 0,
+    exec_constraints: {
+      hid: "host_alpha",
+      argv: ["/usr/bin/systemctl", "status", "nginx"],
+      cwd: "/srv/app",
+      ruid: 0,
+      rgid: 0,
+    },
   },
 ];
 
@@ -71,7 +78,7 @@ describe("GrantsPage", () => {
     cleanup();
   });
 
-  it("lists live grants and revokes one", async () => {
+  it("lists live grants (including sudo cwd) and revokes one", async () => {
     mockHostFetch.mockImplementation((url: string, init?: RequestInit) => {
       if (url === "/v1/approvals/grants" && (!init || init.method === undefined)) {
         return Promise.resolve(
@@ -111,7 +118,8 @@ describe("GrantsPage", () => {
     expect(within(row1).getByText(/Host: host_alpha/)).toBeTruthy();
 
     const row2 = screen.getByTestId("grant-row-grant_2");
-    expect(within(row2).getByText("tracker__*")).toBeTruthy();
+    expect(within(row2).getByText("/usr/bin/systemctl status nginx")).toBeTruthy();
+    expect(within(row2).getByText("/srv/app")).toBeTruthy();
     expect(within(row2).getByText(/Until revoked/)).toBeTruthy();
 
     fireEvent.click(within(row1).getByRole("button", { name: /^revoke$/i }));

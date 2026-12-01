@@ -4753,7 +4753,10 @@ def create_app(
         resolved_approval_broker.configure_step_up(
             oidc=oidc_step_up_available(auth_provider),
             password_hash_lookup=(
-                account_store.get_password_hash if account_store is not None else None
+                account_store.get_password_hash
+                if account_store is not None
+                and getattr(auth_provider, "_source", None) == "accounts"
+                else None
             ),
         )
         app.include_router(
@@ -4771,6 +4774,9 @@ def create_app(
                 resolved_approval_broker,
                 enabled=approval_broker_available,
                 auth_provider=auth_provider,
+                host_store=host_store,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
             ),
             prefix="/v1",
             tags=["approvals"],

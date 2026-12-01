@@ -6,15 +6,21 @@ import asyncio
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.passwords import InvalidPasswordError, verify_password
-from omnigent.server.routes._auth_helpers import require_user
-from omnigent.server.step_up import StepUpError, oidc_step_up_login_url, passkey_enrol_binding
+from omnigent.server.routes._auth_helpers import require_human_caller, require_user
+from omnigent.server.step_up import (
+    StepUpError,
+    bind_browser,
+    browser_secret_from,
+    oidc_step_up_login_url,
+    passkey_enrol_binding,
+)
 from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores.approval_store import DuplicatePasskeyError, UserPasskey
 
@@ -83,6 +89,12 @@ def create_passkeys_router(
         user_id = require_user(request, auth_provider)
         return user_id if user_id is not None else RESERVED_USER_LOCAL
 
+    def _human_owner(request: Request, action: str) -> str:
+        """The signed-in owner, refusing an agent's runner credentials (see #2456 F1)."""
+        owner = _owner(request)
+        require_human_caller(request, auth_provider, action=action)
+        return owner
+
     async def require_enabled() -> None:
         if not enabled():
             raise HTTPException(status_code=404, detail="not found")
@@ -119,18 +131,24 @@ def create_passkeys_router(
 
     @router.post("/passkeys/enrol/step-up/oidc")
     async def begin_passkey_oidc_step_up(
-        request: Request, body: PasskeyOidcStepUpRequest
+        request: Request, response: Response, body: PasskeyOidcStepUpRequest
     ) -> dict[str, Any]:
-        """Start a fresh OIDC re-authentication that lets the caller enrol a passkey."""
-        owner = _owner(request)
+        """Start a fresh OIDC re-authentication, bound to this browser, to enrol a passkey."""
+        owner = _human_owner(request, "Enrolling a passkey")
         if "oidc" not in await asyncio.to_thread(broker.step_up_methods, owner):
             raise HTTPException(
                 status_code=403,
                 detail="OIDC re-authentication is not available on this server",
             )
-        ticket = broker.step_up.begin(
-            user_id=owner, purpose="passkey_enrol", binding=passkey_enrol_binding(owner)
-        )
+        try:
+            ticket = broker.step_up.begin(
+                user_id=owner,
+                purpose="passkey_enrol",
+                binding=passkey_enrol_binding(owner),
+                browser_secret=bind_browser(request, response),
+            )
+        except StepUpError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {
             "step_up_id": ticket.id,
             "login_url": oidc_step_up_login_url(
@@ -143,7 +161,7 @@ def create_passkeys_router(
     @router.post("/passkeys/enrol/proof-challenge")
     async def create_add_passkey_proof_challenge(request: Request) -> dict[str, Any]:
         """Issue a WebAuthn assertion challenge from an existing passkey before adding another."""
-        owner = _owner(request)
+        owner = _human_owner(request, "Enrolling a passkey")
         existing = await asyncio.to_thread(broker.store.list_passkeys, owner)
         if not existing:
             raise HTTPException(
@@ -164,7 +182,7 @@ def create_passkeys_router(
         request: Request, body: BeginPasskeyEnrolRequest
     ) -> dict[str, Any]:
         """Verify enrolment proof and return WebAuthn registration options."""
-        owner = _owner(request)
+        owner = _human_owner(request, "Enrolling a passkey")
         existing = await asyncio.to_thread(broker.store.list_passkeys, owner)
         if body.step_up_id:
             # Fresh OIDC re-authentication of this user, issued for passkey enrolment
@@ -176,6 +194,7 @@ def create_passkeys_router(
                     user_id=owner,
                     purpose="passkey_enrol",
                     binding=passkey_enrol_binding(owner),
+                    browser_secret=browser_secret_from(request),
                 )
             except StepUpError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -257,7 +276,7 @@ def create_passkeys_router(
         request: Request, body: FinishPasskeyEnrolRequest
     ) -> dict[str, Any]:
         """Verify a WebAuthn registration response and store the enrolled passkey."""
-        owner = _owner(request)
+        owner = _human_owner(request, "Enrolling a passkey")
         try:
             verified, final_name = broker.webauthn.finish_registration(
                 challenge_id=body.challenge_id,
@@ -287,7 +306,7 @@ def create_passkeys_router(
     @router.delete("/passkeys/{passkey_id}")
     async def delete_passkey(request: Request, passkey_id: str) -> dict[str, Any]:
         """Remove one of the caller's enrolled passkeys."""
-        owner = _owner(request)
+        owner = _human_owner(request, "Removing a passkey")
         removed = await asyncio.to_thread(broker.store.delete_passkey, passkey_id, owner)
         if not removed:
             raise HTTPException(status_code=404, detail="Passkey not found")

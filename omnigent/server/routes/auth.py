@@ -63,6 +63,7 @@ from omnigent.server.routes.device_auth import (
     issue_login_grant,
     login_grant_lifetime_seconds,
 )
+from omnigent.server.step_up import AUTH_TIME_SKEW_SECONDS
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -342,6 +343,11 @@ def create_auth_router(
                     status_code=400,
                     content={"error": "This identity provider cannot re-authenticate for step-up"},
                 )
+            # Only the browser that asked for this step-up may sign in for it, so a
+            # ticket an agent started cannot be completed by a lured owner.
+            step_up_refusal = _check_step_up_browser(request, step_up)
+            if step_up_refusal is not None:
+                return JSONResponse(status_code=403, content={"error": step_up_refusal})
         # CLI tickets require fresh IdP authentication; device consent can
         # also request it. GitHub OAuth has no reauthentication parameter.
         reauth = config.provider_type != "github" and (
@@ -559,7 +565,7 @@ def create_auth_router(
                     "set OMNIGENT_OIDC_REQUIRE_REAUTH=0 if this IdP never issues it"
                 )
                 return fail(403, "IdP did not confirm re-authentication")
-            if auth_time < reauth_at:
+            if auth_time < reauth_at - AUTH_TIME_SKEW_SECONDS:
                 _logger.warning(
                     "Rejecting reauth login: id_token auth_time %d predates the "
                     "re-authentication demand at %d (IdP reused its session; "
@@ -1603,6 +1609,21 @@ def _resolve_oidc_auth_time(claims: dict[str, object] | None) -> int | None:
     return None
 
 
+def _check_step_up_browser(request: Request, step_up_id: str) -> str | None:
+    """Refuse a step-up sign-in from a browser other than the one that started it."""
+    from omnigent.server.step_up import StepUpError, browser_secret_from
+
+    broker = getattr(request.app.state, "approval_broker", None)
+    service = getattr(broker, "step_up", None)
+    if service is None:
+        return "Step-up re-authentication is not available on this server"
+    try:
+        service.check_browser(step_up_id, browser_secret_from(request))
+    except StepUpError as exc:
+        return str(exc)
+    return None
+
+
 def _record_step_up(
     request: Request,
     step_up_id: str,
@@ -1617,7 +1638,7 @@ def _record_step_up(
     Its user must be the identity that just signed in, and the id_token's
     ``auth_time`` must not predate the re-authentication demand.
     """
-    from omnigent.server.step_up import StepUpError
+    from omnigent.server.step_up import StepUpError, browser_secret_from
 
     broker = getattr(request.app.state, "approval_broker", None)
     service = getattr(broker, "step_up", None)
@@ -1626,11 +1647,16 @@ def _record_step_up(
     if auth_time is None:
         _logger.warning("Rejecting step-up: id_token has no auth_time claim")
         return "IdP did not confirm re-authentication"
-    if reauth_at is None or auth_time < reauth_at:
+    if reauth_at is None or auth_time < reauth_at - AUTH_TIME_SKEW_SECONDS:
         _logger.warning("Rejecting step-up: id_token auth_time predates the re-auth demand")
         return "IdP did not re-authenticate the user"
     try:
-        service.record_oidc_reauth(step_up_id, identity=identity, auth_time=auth_time)
+        service.record_oidc_reauth(
+            step_up_id,
+            identity=identity,
+            auth_time=auth_time,
+            browser_secret=browser_secret_from(request),
+        )
     except StepUpError as exc:
         _logger.warning("Rejecting step-up: %s", exc)
         return str(exc)

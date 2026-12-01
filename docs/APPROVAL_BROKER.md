@@ -26,6 +26,15 @@ them in `step_up_methods`, fastest first):
   and mints no session otherwise. The page then approves with `step_up_id`.
 - **Password** (`accounts` auth): the account password, sent with the approval.
 
+Step-up and passkey enrolment are for the person, never the agent: every
+route that starts, completes or redeems one (`…/challenge`, `…/step-up/oidc`,
+`…/approve`, `/v1/passkeys/enrol/*`, passkey removal) refuses an agent's runner
+credentials. An OIDC step-up is also bound to the browser that started it, by
+an HttpOnly cookie (`omnigent_step_up_browser`): `/auth/login` and
+`/auth/callback` only proceed for it in that browser, and only that browser can
+redeem it, so neither a ticket an agent starts nor one the owner verified can be
+used across clients. `auth_time` checks allow 5 seconds of IdP clock skew.
+
 Whichever proof is used, the broker mints the same Ed25519 grant. A grant's
 `passkey_id` names the passkey, or `step_up:oidc` / `step_up:password`, and
 the `approved` audit event records `step_up_method`.
@@ -81,3 +90,12 @@ grants can be inspected and revoked from the **Grants** page or
   Stage 1. Multi-replica deployments are not supported for in-flight approval
   requests, challenges or step-ups without routing all approval and
   `/auth/callback` traffic to a single server process.
+
+## Stage 2: Passkey-gated `sudo` (`osudo` + `omnigent-sudo-gate`)
+
+Host-side `sudo` gating uses stock `/usr/bin/sudo` (`/etc/sudoers.d/omnigent`)
+together with `/usr/local/libexec/omnigent-sudo-gate` and a dedicated
+least-privilege per-host `osudo` token (`POST/DELETE /v1/hosts/{host_id}/osudo-token`).
+See [`docs/OSUDO.md`](OSUDO.md) for the two-layer trust model, installation,
+and verification details.
+

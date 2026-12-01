@@ -21,10 +21,12 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 
+from omnigent.errors import OmnigentError
 from omnigent.server.admin_list import AdminList
 from omnigent.server.approval_broker import (
     STEP_UP_OIDC_PROOF_ID,
@@ -38,6 +40,7 @@ from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.auth import create_auth_router
 from omnigent.server.routes.passkeys import create_passkeys_router
 from omnigent.server.step_up import (
+    STEP_UP_BROWSER_COOKIE,
     StepUpError,
     StepUpService,
     oidc_step_up_available,
@@ -215,17 +218,22 @@ class _OidcHarness:
     def sign_in(self, user: str) -> None:
         cookie = mint_session_cookie(user, _COOKIE_SECRET, 8, "oidc")
         # Drop the session cookie a callback may have set, so this user is the only one.
-        self.client.cookies.clear()
+        self.client.cookies.delete(self.config.session_cookie_name)
         self.client.cookies.set(self.config.session_cookie_name, cookie)
 
-    def park(self, target: str = "git push origin main", user: str = _ALICE):
+    def park(
+        self,
+        target: str = "git push origin main",
+        user: str = _ALICE,
+        action_kind: str = "sudo",
+    ):
         """Park an approval request on the app's loop; return its future and the request id."""
         before = {r.id for r in self.broker.list_pending(user)}
         future = self.client.portal.start_task_soon(
             functools.partial(
                 self.broker.request_approval,
                 user_id=user,
-                action_kind="sudo",
+                action_kind=action_kind,
                 target=target,
                 session_id="conv_1",
                 host_id="host_1",
@@ -286,6 +294,11 @@ def oidc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_OidcHarne
     admins = tmp_path / "admins"
     admins.write_text("")
     app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _omnigent_error(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"error": str(exc)})
+
     app.state.approval_broker = broker
     app.include_router(
         create_auth_router(provider, SqlAlchemyPermissionStore(db_uri), AdminList(admins)),
@@ -415,7 +428,8 @@ def test_oidc_step_up_rejects_a_different_user(oidc: _OidcHarness) -> None:
 
 def test_oidc_step_up_is_bound_to_the_card_and_options(oidc: _OidcHarness) -> None:
     """A step-up for once/session cannot approve wider options nor be replayed via the callback."""
-    future, req_id = oidc.park()
+    # An MCP tool card: sudo cards refuse "everywhere" before any proof is checked.
+    future, req_id = oidc.park(target="tracker__delete_ticket", action_kind="mcp_tool")
     step_up_id, callback = oidc.reauth(
         f"/v1/approvals/requests/{req_id}/step-up/oidc",
         _ONCE,
@@ -432,7 +446,10 @@ def test_oidc_step_up_is_bound_to_the_card_and_options(oidc: _OidcHarness) -> No
     # Replaying the same state through the callback cannot re-verify the ticket.
     with pytest.raises(StepUpError):
         oidc.broker.step_up.record_oidc_reauth(
-            step_up_id, identity=_ALICE, auth_time=int(time.time())
+            step_up_id,
+            identity=_ALICE,
+            auth_time=int(time.time()),
+            browser_secret=oidc.client.cookies.get(STEP_UP_BROWSER_COOKIE),
         )
 
     # Bob, signed in, cannot use Alice's verified step-up (nor see her card).
@@ -529,6 +546,144 @@ def test_approval_step_up_cannot_enrol_a_passkey(oidc: _OidcHarness) -> None:
     future.result(timeout=5)
 
 
+def test_osudo_submit_parks_for_an_oidc_user_without_a_passkey(oidc: _OidcHarness) -> None:
+    """The osudo long-poll path offers SSO step-up instead of failing closed with no passkey."""
+    pending, decision = oidc.client.portal.call(
+        functools.partial(
+            oidc.broker.submit_request,
+            user_id=_ALICE,
+            action_kind="sudo",
+            target="/usr/bin/systemctl status nginx",
+            session_id=None,
+            host_id="host_1",
+            harness=None,
+            reason="sudo",
+            unattributed=True,
+        )
+    )
+    assert decision is None
+    assert pending is not None
+    listed = oidc.client.get("/v1/approvals/requests").json()["data"]
+    assert [r["id"] for r in listed] == [pending.id]
+    assert listed[0]["step_up_methods"] == ["oidc"]
+    oidc.client.post(f"/v1/approvals/requests/{pending.id}/deny")
+
+
+def _second_client(oidc: _OidcHarness, **headers: str) -> TestClient:
+    return TestClient(oidc.client.app, headers={"Origin": _ORIGIN, **headers})
+
+
+def test_runner_token_cannot_enrol_a_passkey_via_step_up(oidc: _OidcHarness) -> None:
+    """Exploit 1A: the agent's runner token can neither start nor redeem an enrolment step-up."""
+    provider = UnifiedAuthProvider(source="oidc", oidc_config=oidc.config)
+    runner_token = provider.mint_runner_token(_ALICE, ttl_seconds=600)
+    assert runner_token is not None
+    with _second_client(oidc, Authorization=f"Bearer {runner_token}") as agent:
+        started = agent.post("/v1/passkeys/enrol/step-up/oidc", json={"return_to": "/"})
+        assert started.status_code == 403, started.text
+
+        # The owner completes a real step-up in their browser; the agent still cannot use it.
+        step_up_id, callback = oidc.reauth(
+            "/v1/passkeys/enrol/step-up/oidc",
+            {"return_to": "/settings/passkeys"},
+            email=_ALICE,
+            auth_time=int(time.time()),
+        )
+        assert callback.status_code == 302
+        for path, body in (
+            ("/v1/passkeys/enrol/begin", {"name": "Rogue", "step_up_id": step_up_id}),
+            ("/v1/passkeys/enrol/proof-challenge", {}),
+            ("/v1/passkeys/enrol/finish", {"challenge_id": "x", "credential": {"id": "x"}}),
+        ):
+            attempt = agent.post(path, json=body)
+            assert attempt.status_code == 403, (path, attempt.text)
+    assert oidc.broker.store.list_passkeys(_ALICE) == []
+    # The step-up is still the owner's to use, in the browser that started it.
+    begin = oidc.client.post(
+        "/v1/passkeys/enrol/begin", json={"name": "Phone", "step_up_id": step_up_id}
+    )
+    assert begin.status_code == 200, begin.text
+
+
+def test_runner_token_cannot_start_or_redeem_an_approval_step_up(oidc: _OidcHarness) -> None:
+    """Exploit 1B: the runner token cannot start a wildcard step-up nor approve with one."""
+    future, req_id = oidc.park(target="tracker__delete_ticket", action_kind="mcp_tool")
+    provider = UnifiedAuthProvider(source="oidc", oidc_config=oidc.config)
+    runner_token = provider.mint_runner_token(_ALICE, ttl_seconds=600)
+    assert runner_token is not None
+    wide = {"duration": "until_revoked", "scope": "everywhere", "target_pattern": "*"}
+    with _second_client(oidc, Authorization=f"Bearer {runner_token}") as agent:
+        started = agent.post(
+            f"/v1/approvals/requests/{req_id}/step-up/oidc", json={**wide, "return_to": "/"}
+        )
+        assert started.status_code == 403, started.text
+        step_up_id, callback = oidc.reauth(
+            f"/v1/approvals/requests/{req_id}/step-up/oidc",
+            wide,
+            email=_ALICE,
+            auth_time=int(time.time()),
+        )
+        assert callback.status_code == 302
+        for path, body in (
+            (f"/v1/approvals/requests/{req_id}/approve", {**wide, "step_up_id": step_up_id}),
+            (f"/v1/approvals/requests/{req_id}/challenge", _ONCE),
+        ):
+            attempt = agent.post(path, json=body)
+            assert attempt.status_code == 403, (path, attempt.text)
+    assert oidc.broker.store.list_live_grants(_ALICE, now=oidc.broker.now()) == []
+    oidc.client.post(f"/v1/approvals/requests/{req_id}/deny")
+    assert future.result(timeout=5).status == "denied"
+
+
+def test_step_up_is_bound_to_the_browser_that_started_it(oidc: _OidcHarness) -> None:
+    """Another browser (even Alice's own) can neither sign in for nor redeem someone's step-up."""
+    future, req_id = oidc.park(target="tracker__delete_ticket", action_kind="mcp_tool")
+    alice_cookie = oidc.client.cookies.get(oidc.config.session_cookie_name)
+    assert alice_cookie is not None
+    with _second_client(oidc) as other:
+        other.cookies.set(oidc.config.session_cookie_name, alice_cookie)
+        # A step-up started in the other client: the owner's browser cannot sign in for it.
+        started = other.post(
+            f"/v1/approvals/requests/{req_id}/step-up/oidc", json={**_ONCE, "return_to": "/"}
+        )
+        assert started.status_code == 200, started.text
+        lured = oidc.client.get(started.json()["login_url"], follow_redirects=False)
+        assert lured.status_code == 403
+
+        # A step-up the owner's browser verified: the other client cannot redeem it.
+        step_up_id, callback = oidc.reauth(
+            f"/v1/approvals/requests/{req_id}/step-up/oidc",
+            _ONCE,
+            email=_ALICE,
+            auth_time=int(time.time()),
+        )
+        assert callback.status_code == 302
+        stolen = other.post(
+            f"/v1/approvals/requests/{req_id}/approve", json={**_ONCE, "step_up_id": step_up_id}
+        )
+        assert stolen.status_code == 403
+    ok = oidc.client.post(
+        f"/v1/approvals/requests/{req_id}/approve", json={**_ONCE, "step_up_id": step_up_id}
+    )
+    assert ok.status_code == 200, ok.text
+    assert future.result(timeout=5).approved
+
+
+def test_oidc_step_up_tolerates_a_small_idp_clock_lag(oidc: _OidcHarness) -> None:
+    """An auth_time 2 s behind our clock (IdP clock skew) is still a fresh re-authentication."""
+    step_up_id, callback = oidc.reauth(
+        "/v1/passkeys/enrol/step-up/oidc",
+        {"return_to": "/settings/passkeys"},
+        email=_ALICE,
+        auth_time=int(time.time()) - 2,
+    )
+    assert callback.status_code == 302, callback.text
+    begin = oidc.client.post(
+        "/v1/passkeys/enrol/begin", json={"name": "Phone", "step_up_id": step_up_id}
+    )
+    assert begin.status_code == 200, begin.text
+
+
 # ── Units ───────────────────────────────────────────────────────
 
 
@@ -550,11 +705,21 @@ def test_step_up_ticket_expires() -> None:
     """A ticket past its TTL can neither be verified nor consumed."""
     service = StepUpService(ttl_seconds=0)
     binding = passkey_enrol_binding(_ALICE)
-    ticket = service.begin(user_id=_ALICE, purpose="passkey_enrol", binding=binding)
+    ticket = service.begin(
+        user_id=_ALICE, purpose="passkey_enrol", binding=binding, browser_secret="b"
+    )
     with pytest.raises(StepUpError):
-        service.record_oidc_reauth(ticket.id, identity=_ALICE, auth_time=int(time.time()))
+        service.record_oidc_reauth(
+            ticket.id, identity=_ALICE, auth_time=int(time.time()), browser_secret="b"
+        )
     with pytest.raises(StepUpError):
-        service.consume(ticket.id, user_id=_ALICE, purpose="passkey_enrol", binding=binding)
+        service.consume(
+            ticket.id,
+            user_id=_ALICE,
+            purpose="passkey_enrol",
+            binding=binding,
+            browser_secret="b",
+        )
 
 
 def test_step_up_login_url_keeps_return_path() -> None:

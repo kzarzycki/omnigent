@@ -174,6 +174,64 @@ describe("HardApprovalCard", () => {
     });
     expect(mockCredentialsGet).not.toHaveBeenCalled();
   });
+
+  it("renders sudo argv, cwd, caller metadata, and writable-path warning while hiding disallowed durations and Everywhere scope", () => {
+    const sudoRequest: PendingHardApproval = {
+      id: "apr_sudo_1",
+      action_kind: "sudo",
+      target: "/tmp/deploy.sh --apply",
+      session_id: "conv_session1",
+      host_id: "host_alpha",
+      harness: "claude",
+      reason: "Sudo requested by alice",
+      arguments_preview: '{"argv":["/tmp/deploy.sh","--apply"],"cwd":"/srv/app"}',
+      created_at: 1700000000,
+      expires_at: 1700000300,
+      available_durations: ["once"],
+      available_scopes: ["session", "host"],
+      default_duration: "once",
+      default_scope: "session",
+      allow_wildcard_lasting: false,
+      exec_constraints: {
+        hid: "host_alpha",
+        argv: ["/tmp/deploy.sh", "--apply"],
+        cwd: "/srv/app",
+        ruid: 0,
+        rgid: 0,
+      },
+      risk_warnings: [
+        {
+          code: "writable_executable",
+          severity: "high",
+          message: "Target executable is writable by caller uid 1000",
+          path: "/tmp/deploy.sh",
+        },
+      ],
+      caller_uid: 1000,
+      caller_pid: 4321,
+    };
+
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={sudoRequest} />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("/tmp/deploy.sh --apply")).toBeTruthy();
+    expect(screen.getByTestId("hard-approval-cwd").textContent).toBe("/srv/app");
+    expect(screen.getByText(/root \(uid 0\)/)).toBeTruthy();
+    expect(screen.getByText("1000")).toBeTruthy();
+    expect(screen.getByText("4321")).toBeTruthy();
+
+    const warningBanner = screen.getByTestId("hard-approval-risk-warnings");
+    expect(warningBanner.textContent).toContain("Target executable is writable by caller uid 1000");
+    expect(warningBanner.textContent).toContain("/tmp/deploy.sh");
+
+    expect(screen.getByRole("radio", { name: "Once" })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "1 hour" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Until revoked" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Everywhere" })).toBeNull();
+  });
 });
 
 describe("HardApprovalCard step-up without a passkey", () => {
