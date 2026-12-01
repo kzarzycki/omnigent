@@ -258,7 +258,7 @@ code=0; STUB_HEAD="$head_sha" APPROVALS_GO=no sync_pr requeue 5 >/dev/null || co
 STUB_HEAD="$head_sha" STUB_QUEUED=true sync_pr requeue 5 >/dev/null
 [ "$(wc -l < "$APPROVALS_LOG")" -eq 1 ] || { echo "requeue touched a queued PR" >&2; exit 1; }
 STUB_HEAD="$head_sha" sync_pr requeue 5 >/dev/null
-grep -qx 'land 5' "$APPROVALS_LOG" || { echo "requeue did not land a PR that has its go" >&2; exit 1; }
+grep -qx 'land 5 --only' "$APPROVALS_LOG" || { echo "requeue did not land a PR that has its go" >&2; exit 1; }
 code=0; sync_pr requeue 5 >/dev/null || code=$?
 [ "$code" -eq 2 ] || { echo "requeue ran from a checkout that is not the PR head (exit $code)" >&2; exit 1; }
 echo "sync-pr.sh: stall flag, refresh and requeue ok"

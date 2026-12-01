@@ -53,7 +53,7 @@ requeue)
   # shellcheck disable=SC2086
   $APPROVALS check merge "$pr" || { echo "no go on ${head:0:9} yet: PR #$pr stays unqueued"; exit 1; }
   # shellcheck disable=SC2086
-  $APPROVALS land "$pr"
+  $APPROVALS land "$pr" --only
   ;;
 *) echo "!! unknown command: $cmd" >&2; exit 2 ;;
 esac

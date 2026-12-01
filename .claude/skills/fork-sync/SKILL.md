@@ -178,7 +178,7 @@ git stash list -n1 | grep -q 'sync-fork autostash' && git stash pop
   the go on the old head, so the PR needs a new go.
 - **`requeue`** runs on the landing host (it needs `approvals.py`, which a cloud
   session cannot reach), from a checkout of the PR's head: it runs `check merge` and,
-  once the go is on that head, `land`. No go yet → exit 1, nothing queued. Already
+  once the go is on that head, `land <pr> --only` (so no other PR is landed with it). No go yet → exit 1, nothing queued. Already
   queued → no-op.
 - Without a caller, nothing requeues a PR after the go. The daily task's cloud
   session only reports `status`; whatever runs on the landing host (the chief of staff's
