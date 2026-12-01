@@ -83,7 +83,7 @@ async def _call(server: _Server, harness: str, timing: CompactTiming = _FAST, **
 
 
 async def test_the_supported_harnesses_are_pinned() -> None:
-    assert COMPACT_HARNESSES == {
+    assert {
         "claude-native",
         "claude-sdk",
         "codex-native",
@@ -93,8 +93,8 @@ async def test_the_supported_harnesses_are_pinned() -> None:
         "hermes-native",
         "qwen-native",
         "devin-native",
-    }
-    assert COMPACT_INSTRUCTION_HARNESSES == {"claude-native", "claude-sdk"}
+    } == COMPACT_HARNESSES
+    assert {"claude-native", "claude-sdk"} == COMPACT_INSTRUCTION_HARNESSES
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "claude-sdk"])

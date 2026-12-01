@@ -4301,7 +4301,7 @@ def _build_claude_sdk_compact_app(
 
 @pytest.mark.asyncio
 async def test_events_compact_on_claude_sdk_with_instructions_dispatches_them_standalone() -> None:
-    """Focus text rides the synthesized ``/compact <focus>`` turn, which still drains on its own."""
+    """Focus text rides the synthesized ``/compact <focus>`` turn, which drains on its own."""
     frames = [
         _sse({"type": "response.created", "response": {"id": "resp_1"}}),
         _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
