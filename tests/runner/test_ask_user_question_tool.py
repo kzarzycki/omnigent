@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from omnigent.harnesses.antigravity_native.bridge import build_mcp_config as build_agy_mcp_config
+from omnigent.harnesses.antigravity_native.bridge import _AGY_MCP_ALLOW_RULES
 from omnigent.harnesses.claude_native.bridge import augment_claude_args
 from omnigent.harnesses.codex_native.app_server import framework_approved_tools
 from omnigent.harnesses.cursor_native.bridge import build_mcp_config as build_cursor_mcp_config
@@ -40,7 +40,7 @@ def test_asking_and_reading_never_prompt_on_a_native_harness(
 ) -> None:
     assert tool in framework_approved_tools(routed_spawns=False)
     assert tool in build_cursor_mcp_config(tmp_path)["mcpServers"]["omnigent"]["autoApprove"]
-    assert tool in build_agy_mcp_config(tmp_path)["mcpServers"]["omnigent"]["enabledTools"]
+    assert f"mcp(omnigent/{tool})" in _AGY_MCP_ALLOW_RULES
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
     args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
