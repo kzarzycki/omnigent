@@ -1059,3 +1059,20 @@ def test_gate_runtime_modules_stay_python39_compatible() -> None:
                 if name in {"realpath", "zip"} and any(kw.arg == "strict" for kw in node.keywords):
                     problems.append(f"{module_path.name}:{node.lineno} {name}(strict=) is 3.10+")
     assert not problems, problems
+
+
+def test_resolve_command_argv_rejects_dotdot_past_missing_or_looping_component(
+    tmp_path: Path,
+) -> None:
+    """Without ``realpath(strict=True)`` (3.10+), ``..`` after a missing directory, a
+    dangling symlink or a symlink loop must still be refused, not collapsed lexically."""
+    real_exe = _make_executable(tmp_path / "real_exe")
+    (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
+    (tmp_path / "loop_a").symlink_to(tmp_path / "loop_b")
+    (tmp_path / "loop_b").symlink_to(tmp_path / "loop_a")
+
+    assert resolve_command_argv([str(real_exe)]) == [str(real_exe)]
+    for component in ("nonexistent", "dangling", "loop_a"):
+        with pytest.raises(SudoGateSecurityError) as excinfo:
+            resolve_command_argv([f"{tmp_path}/{component}/../real_exe"])
+        assert excinfo.value.exit_code == EXIT_NOT_FOUND

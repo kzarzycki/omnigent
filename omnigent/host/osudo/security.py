@@ -169,9 +169,11 @@ def resolve_command_argv(cmd_argv: Sequence[str], *, system: str | None = None) 
         candidate = raw_cmd
 
     try:
-        # ``realpath(strict=True)`` is 3.10+; the gate also runs on stock macOS 3.9,
-        # where ``os.stat`` on the resolved path raises the same OSError for a
-        # missing target or a symlink loop.
+        # ``realpath(strict=True)`` is 3.10+ and the gate also runs on stock macOS
+        # 3.9. Non-strict ``realpath`` collapses ``..`` lexically, so first
+        # ``os.stat`` the unresolved path: the kernel walk raises the OSError a
+        # strict resolve would for a missing component, dangling link or loop.
+        os.stat(candidate)
         resolved = os.path.realpath(candidate)
         st = os.stat(resolved)
     except OSError as exc:
@@ -375,6 +377,7 @@ def detect_risk_warnings(
                 continue
             candidate = arg if arg.startswith("/") else os.path.join(cwd, arg)
             try:
+                os.stat(candidate)  # strict-resolve parity, see resolve_command_argv
                 resolved_arg = os.path.realpath(candidate)
                 arg_stat = os.stat(resolved_arg)
             except OSError:
