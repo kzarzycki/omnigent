@@ -185,15 +185,17 @@ async def execute_compact(
     :param poll_s: Spacing of the idle polls, for tests.
     :returns: A JSON string, ``scheduled: true`` or an error.
     """
-    instructions, error = _text_arg(args, "instructions", COMPACT_INSTRUCTIONS_MAX_CHARS)
-    if error is None:
-        resume, error = _text_arg(args, "resume", COMPACT_RESUME_MAX_CHARS)
+    instructions, instructions_error = _text_arg(
+        args, "instructions", COMPACT_INSTRUCTIONS_MAX_CHARS
+    )
+    resume, resume_error = _text_arg(args, "resume", COMPACT_RESUME_MAX_CHARS)
+    error = instructions_error or resume_error
     if error is not None:
         return json.dumps({"error": f"sys_compact: {error}"})
     if client is None or session_id is None:
         return json.dumps({"error": "sys_compact requires an authenticated runner and a session"})
     canonical = canonicalize_harness(harness) if harness else None
-    if canonical not in COMPACT_HARNESSES:
+    if canonical is None or canonical not in COMPACT_HARNESSES:
         return json.dumps(
             {
                 "scheduled": False,
@@ -203,7 +205,8 @@ async def execute_compact(
                 "has no compaction command. Nothing was scheduled.",
             }
         )
-    applied = instructions is not None and canonical in COMPACT_INSTRUCTION_HARNESSES
+    harness_name: str = canonical
+    applied = instructions is not None and harness_name in COMPACT_INSTRUCTION_HARNESSES
     if instructions is not None:
         instructions = one_line(instructions)
     if not applied:
@@ -214,7 +217,7 @@ async def execute_compact(
         session_id,
         "compact",
         lambda: _compact_then_resume(
-            client, session_id, canonical, instructions, resume, timing or CompactTiming()
+            client, session_id, harness_name, instructions, resume, timing or CompactTiming()
         ),
         server_client=client,
         poll_s=poll_s,
@@ -222,7 +225,7 @@ async def execute_compact(
     return json.dumps(
         {
             "scheduled": True,
-            "harness": canonical,
+            "harness": harness_name,
             "runs": "after_turn",
             "instructions_applied": applied,
             "resume_scheduled": resume is not None,
