@@ -105,7 +105,10 @@ targets (default `mine`; a scratch branch for a dry run). In order:
 2. `git fetch upstream`, `git fetch origin mine`.
 3. Fast-forward `main` to `upstream/main`, push to `origin`.
 4. An open `sync/*` PR against `mine` stops the run: exit 1,
-   `VERDICT: HOLD sync PR #N not landed yet`. Two syncs never stack.
+   `VERDICT: HOLD sync PR #N not landed yet (queued|not queued, head …, committed Nh ago)`
+   from `sync-pr.sh status`. Two syncs never stack. Past 24 h (`SYNC_STALL_HOURS`) the
+   line ends `STALLED` and the PR gets one comment per head naming the next step, so a
+   stuck PR is flagged, not silent.
 5. Make `sync/<first 12 chars of TARGET>` from `origin/mine` and merge `TARGET` into
    it with `--no-ff`. Nothing landed in `origin/mine` can be lost: the branch starts
    there. Nothing is rebased or force-pushed.
@@ -164,6 +167,22 @@ git merge --abort
 git checkout "$START" && git branch -D "sync/${NEW:0:12}"
 git stash list -n1 | grep -q 'sync-fork autostash' && git stash pop
 ```
+
+## Looking after an open sync PR
+
+`sync-pr.sh status|refresh|requeue PR` (status uses REST only, so a cloud session can run it):
+
+- **`refresh`** merges `origin/mine` into the PR's branch and pushes it, and refuses
+  while the PR is queued: a push drops the `land` status and Mergify's queue entry, and
+  nothing queues it again. Take `loop:queued` off on purpose first. A refresh also voids
+  the go on the old head, so the PR needs a new go.
+- **`requeue`** runs on the landing host (it needs `approvals.py`, which a cloud
+  session cannot reach), from a checkout of the PR's head: it runs `check merge` and,
+  once the go is on that head, `land`. No go yet → exit 1, nothing queued. Already
+  queued → no-op.
+- Without a caller, nothing requeues a PR after the go. The daily task's cloud
+  session only reports `status`; whatever runs on the landing host (the chief of staff's
+  loop or a host-side scheduled task) must call `requeue` for each open sync PR.
 
 ## Clearing a HOLD
 

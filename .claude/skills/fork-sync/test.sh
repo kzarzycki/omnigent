@@ -117,6 +117,9 @@ case "$*" in
   *"--jq .html_url"*) for arg in "$@"; do case "$arg" in body=@*) cat "${arg#body=@}" > "$STUB_BODY" ;; esac; done
     echo "https://example.invalid/pull/1" ;;
   *state=open*) [ -z "${STUB_OPEN_SYNC:-}" ] || echo "$STUB_OPEN_SYNC" ;;
+  *"/pulls/"*) printf 'sync/x\t%s\t%s\n' "${STUB_HEAD:-0123456789abcdef}" "${STUB_QUEUED:-false}" ;;
+  *"/commits/"*) echo "${STUB_HOURS:-1}" ;;
+  *"/issues/"*"/comments"*) case "$*" in *" -f body="*) echo "$*" >> "$STUB_COMMENTS" ;; *) cat "$STUB_COMMENTS" 2>/dev/null || true ;; esac ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -126,7 +129,7 @@ echo "\$*" >> "\$GIT_LOG"
 exec "$(command -v git)" "\$@"
 STUB
 chmod +x "$scratch/bin/gh" "$scratch/bin/git"
-export STUB_LOG="$scratch/gh.log" STUB_BODY="$scratch/body.txt" GIT_LOG="$scratch/git.log" SYNC_REPO=example/fork
+export STUB_LOG="$scratch/gh.log" STUB_BODY="$scratch/body.txt" GIT_LOG="$scratch/git.log" STUB_COMMENTS="$scratch/comments.log" SYNC_REPO=example/fork
 : > "$STUB_LOG"; : > "$GIT_LOG"
 sync_checkout="$scratch/work"
 run_sync() { (cd "$sync_checkout" && PATH="$scratch/bin:$PATH" bash "$here/sync-fork.sh" "$@" 2>&1); }
@@ -220,3 +223,42 @@ sync_checkout="$scratch/work"
 ! grep -Eq '^push .*(--force| -f( |$)| \+)' "$GIT_LOG" || { echo "a sync forced a push: $(grep -E '^push .*(--force| -f( |$)| \+)' "$GIT_LOG")" >&2; exit 1; }
 grep -q "^push origin sync/${first_target:0:12}\$" "$GIT_LOG" || { echo "the sync branch push was not observed" >&2; exit 1; }
 echo "sync-fork.sh: merge PR flow ok"
+
+# 9. A sync PR that stands past SYNC_STALL_HOURS is flagged: the verdict says so and one comment
+# per head names the next step; a younger one gets neither. A queued PR says so too.
+code=0; out="$(STUB_OPEN_SYNC=5 STUB_HOURS=30 run_sync "$first_target" "$scratch/audit.md")" || code=$?
+[ "$code" -eq 1 ] && case "$out" in *"VERDICT: HOLD sync PR #5 not landed yet (not queued"*STALLED*) ;; *) false ;; esac \
+  || { echo "a stalled sync PR was not flagged (exit $code): $out" >&2; exit 1; }
+STUB_OPEN_SYNC=5 STUB_HOURS=31 STUB_QUEUED=true run_sync "$first_target" "$scratch/audit.md" >/dev/null || true
+[ "$(grep -c 'Stalled:' "$STUB_COMMENTS")" -eq 1 ] || { echo "want one stall comment per head, got $(grep -c 'Stalled:' "$STUB_COMMENTS")" >&2; exit 1; }
+: > "$STUB_COMMENTS"
+out="$(STUB_OPEN_SYNC=5 STUB_HOURS=2 run_sync "$first_target" "$scratch/audit.md")" || true
+case "$out" in *STALLED*) echo "a fresh sync PR was flagged: $out" >&2; exit 1 ;; esac
+[ ! -s "$STUB_COMMENTS" ] || { echo "a fresh sync PR got a comment" >&2; exit 1; }
+
+# 10. refresh never pushes a queued PR, and pushes an unqueued one with origin/mine merged in.
+sync_pr() { (cd "$sync_checkout" && PATH="$scratch/bin:$PATH" bash "$here/sync-pr.sh" "$@" 2>&1); }
+pushes_before="$(pushes)"
+code=0; out="$(STUB_QUEUED=true sync_pr refresh 5)" || code=$?
+[ "$code" -eq 1 ] && [ "$(pushes)" = "$pushes_before" ] || { echo "refresh touched a queued PR (exit $code): $out" >&2; exit 1; }
+git -C "$scratch/work" push -q origin "HEAD:refs/heads/sync/x"
+sync_pr refresh 5 >/dev/null || { echo "refresh of an unqueued PR failed" >&2; exit 1; }
+[ "$(pushes)" -gt "$pushes_before" ] || { echo "refresh of an unqueued PR pushed nothing" >&2; exit 1; }
+
+# 11. requeue lands a PR only once the go is on its head, and leaves a queued one alone.
+cat > "$scratch/approvals" <<'APPROVALS'
+#!/usr/bin/env bash
+echo "$*" >> "$APPROVALS_LOG"; [ "$1 ${APPROVALS_GO:-yes}" != "check no" ]
+APPROVALS
+chmod +x "$scratch/approvals"
+export APPROVALS_LOG="$scratch/approvals.log" SYNC_APPROVALS="$scratch/approvals"
+head_sha="$(git -C "$scratch/work" rev-parse HEAD)"; : > "$APPROVALS_LOG"
+code=0; STUB_HEAD="$head_sha" APPROVALS_GO=no sync_pr requeue 5 >/dev/null || code=$?
+[ "$code" -eq 1 ] && ! grep -q '^land' "$APPROVALS_LOG" || { echo "requeue landed a PR without a go (exit $code)" >&2; exit 1; }
+STUB_HEAD="$head_sha" STUB_QUEUED=true sync_pr requeue 5 >/dev/null
+[ "$(wc -l < "$APPROVALS_LOG")" -eq 1 ] || { echo "requeue touched a queued PR" >&2; exit 1; }
+STUB_HEAD="$head_sha" sync_pr requeue 5 >/dev/null
+grep -qx 'land 5' "$APPROVALS_LOG" || { echo "requeue did not land a PR that has its go" >&2; exit 1; }
+code=0; sync_pr requeue 5 >/dev/null || code=$?
+[ "$code" -eq 2 ] || { echo "requeue ran from a checkout that is not the PR head (exit $code)" >&2; exit 1; }
+echo "sync-pr.sh: stall flag, refresh and requeue ok"
