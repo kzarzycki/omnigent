@@ -30,7 +30,7 @@ Step-up and passkey enrolment are for the person, never the agent: every
 route that starts, completes or redeems one (`…/challenge`, `…/step-up/oidc`,
 `…/approve`, `/v1/passkeys/enrol/*`, passkey removal) refuses an agent's runner
 credentials. An OIDC step-up is also bound to the browser that started it, by
-an HttpOnly cookie (`omnigent_step_up_browser`): `/auth/login` and
+an HttpOnly cookie (`omnigent_step_up_browser`, or `__Host-omnigent_step_up_browser` with `Secure` when the configured OIDC/accounts origin is HTTPS): `/auth/login` and
 `/auth/callback` only proceed for it in that browser, and only that browser can
 redeem it, so neither a ticket an agent starts nor one the owner verified can be
 used across clients. `auth_time` checks allow 5 seconds of IdP clock skew.
