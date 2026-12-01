@@ -1,11 +1,22 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Host } from "@/hooks/useHosts";
+import type { Host, HostUpdate } from "@/hooks/useHosts";
 import { HostUpdateBanner, useOutdatedHost } from "./HostUpdateBanner";
 
-const state = vi.hoisted(() => ({ hosts: [] as Host[] }));
+const state = vi.hoisted(() => ({
+  hosts: [] as Host[],
+  mutate: vi.fn(),
+  error: null as Error | null,
+  fastPollCalls: [] as boolean[],
+}));
 
-vi.mock("@/hooks/useHosts", () => ({ useHosts: () => ({ data: state.hosts }) }));
+vi.mock("@/hooks/useHosts", () => ({
+  useHosts: (options: { enabled?: boolean; fastPoll?: boolean } = {}) => {
+    if (options.fastPoll) state.fastPollCalls.push(options.enabled ?? true);
+    return { data: state.hosts, refetch: vi.fn() };
+  },
+  useUpdateHost: () => ({ mutate: state.mutate, error: state.error }),
+}));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 
 function host(overrides: Partial<Host> = {}): Host {
@@ -20,10 +31,28 @@ function host(overrides: Partial<Host> = {}): Host {
 }
 
 function Banner({ hostId = "laptop" }: { hostId?: string }) {
-  const { outdated, dismissToday } = useOutdatedHost(hostId);
+  const { outdated, dismissToday, startUpdate, updateError } = useOutdatedHost(hostId);
   return outdated ? (
-    <HostUpdateBanner outdated={outdated} onDismiss={() => dismissToday(outdated)} />
+    <HostUpdateBanner
+      outdated={outdated}
+      onDismiss={() => dismissToday(outdated)}
+      onUpdate={() => startUpdate(outdated)}
+      updateError={updateError}
+    />
   ) : null;
+}
+
+function updatable(progress: HostUpdate["progress"] = null, overrides: Partial<Host> = {}): Host {
+  return host({
+    update: {
+      current: "1a2b3c4d5",
+      target: "c25ddceb8",
+      command: "update-host.sh",
+      can_update: true,
+      progress,
+    },
+    ...overrides,
+  });
 }
 
 beforeEach(() => {
@@ -31,6 +60,9 @@ beforeEach(() => {
   vi.setSystemTime(new Date(2026, 9, 27, 10, 0));
   localStorage.clear();
   state.hosts = [host()];
+  state.mutate.mockReset();
+  state.error = null;
+  state.fastPollCalls = [];
 });
 afterEach(() => {
   cleanup();
@@ -144,5 +176,73 @@ describe("HostUpdateBanner", () => {
     vi.setSystemTime(new Date(2026, 9, 28, 10, 0));
     rerender(<Banner />);
     expect(screen.getByRole("status")).toBeTruthy();
+  });
+
+  it("offers no button on a host without a configured updater, only the command", () => {
+    render(<Banner />);
+    expect(screen.queryByRole("button", { name: /Update now/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
+  });
+
+  it("offers 'Update now' on a host that can update itself, and a click asks for it", () => {
+    state.hosts = [updatable()];
+    render(<Banner />);
+    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    expect(state.mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows 'Updating' in place, without the button, while the updater runs", () => {
+    state.hosts = [updatable({ state: "updating", message: "", exit_code: null })];
+    render(<Banner />);
+    expect(screen.getByTestId("host-updating").textContent).toContain("Updating zarz-mbp");
+    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
+    // It polls the host list closely only while an update runs.
+    expect(state.fastPollCalls).toContain(true);
+  });
+
+  it("does not poll closely when no update runs", () => {
+    state.hosts = [updatable()];
+    render(<Banner />);
+    expect(state.fastPollCalls.every((enabled) => enabled === false)).toBe(true);
+  });
+
+  it("shows the updater's message when it ended without updating, with a retry", () => {
+    state.hosts = [
+      updatable({ state: "finished", message: "deferred: a session is mid-turn", exit_code: 0 }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText("zarz-mbp did not update.")).toBeTruthy();
+    expect(screen.getByText("deferred: a session is mid-turn")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("shows a failing updater's error and exit status", () => {
+    state.hosts = [updatable({ state: "failed", message: "signature check failed", exit_code: 3 })];
+    render(<Banner />);
+    expect(screen.getByText("Updating zarz-mbp failed (exit status 3).")).toBeTruthy();
+    expect(screen.getByText("signature check failed")).toBeTruthy();
+  });
+
+  it("shows why the host refused a click", () => {
+    state.hosts = [updatable()];
+    state.error = new Error("not your host");
+    render(<Banner />);
+    expect(screen.getByRole("alert").textContent).toBe("not your host");
+  });
+
+  it("keeps showing 'Updating' while the host restarts, then goes when it is back on target", () => {
+    state.hosts = [updatable()];
+    const { rerender } = render(<Banner />);
+    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    state.mutate.mock.calls[0][1].onSuccess();
+
+    state.hosts = [updatable(null, { status: "offline", update: null })];
+    rerender(<Banner />);
+    expect(screen.getByTestId("host-updating")).toBeTruthy();
+
+    state.hosts = [host({ update: null })];
+    rerender(<Banner />);
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });

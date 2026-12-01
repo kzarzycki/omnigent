@@ -20,6 +20,7 @@ from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
+    CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_RESOURCES_INTERVAL_S,
     WORKSPACE_MISSING_ERROR_CODE,
@@ -27,6 +28,8 @@ from omnigent.host.frames import (
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
     HostResourcesFrame,
+    HostUpdateFrame,
+    HostUpdateResultFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -661,7 +664,13 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             _TARGET_COMMIT,
             "update-host.sh",
             "1a2b3c4d5",
-            {"current": "1a2b3c4d5", "target": "c25ddceb8", "command": "update-host.sh"},
+            {
+                "current": "1a2b3c4d5",
+                "target": "c25ddceb8",
+                "command": "update-host.sh",
+                "can_update": False,
+                "progress": None,
+            },
         ),
         # A host that reports no commit predates the build that reports one.
         (
@@ -672,6 +681,8 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
                 "current": "0.1.0-test (unknown commit)",
                 "target": "c25ddceb8",
                 "command": "update-host.sh",
+                "can_update": False,
+                "progress": None,
             },
         ),
         # No update command set: the banner shows no command, never `omni upgrade`.
@@ -679,7 +690,13 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             _TARGET_COMMIT,
             None,
             "1a2b3c4d5",
-            {"current": "1a2b3c4d5", "target": "c25ddceb8", "command": None},
+            {
+                "current": "1a2b3c4d5",
+                "target": "c25ddceb8",
+                "command": None,
+                "can_update": False,
+                "progress": None,
+            },
         ),
     ],
 )
@@ -689,7 +706,7 @@ async def test_hosts_api_reports_the_update_a_host_needs(
     target_commit: str | None,
     command: str | None,
     host_commit: str | None,
-    expected_update: dict[str, str | None] | None,
+    expected_update: dict[str, object] | None,
 ) -> None:
     """
     Verify both host endpoints report the update a host needs: a host on
@@ -2166,3 +2183,205 @@ async def test_hosts_inventory_unconfigured_policy_defaults(
     assert body["placement_policy"] == {"configured": False, "allowed_agents": []}
     assert body["running_sessions_count"] == 0
     assert body["home_dir"] is None
+
+
+_UPDATER_HOST_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+async def _updater_host_listing(app: FastAPI) -> dict[str, object]:
+    """The hosts listing's single host entry, as the banner reads it."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listing = await client.get("/v1/hosts")
+    return listing.json()["hosts"][0]
+
+
+async def _click_update(app: FastAPI, host_id: str = _UPDATER_HOST_ID, user: str | None = None):
+    """POST the banner's "Update now" for *host_id*."""
+    headers = {"x-test-user": user} if user else {}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        return await client.post(f"/v1/hosts/{host_id}/update", headers=headers)
+
+
+async def test_update_now_sends_only_the_target_and_reports_each_state(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A click sends the host only the server's target commit, the listing then
+    shows "updating", and the host's reported exit status and last lines show
+    in the same place; a failing updater shows its error.
+
+    The server never sends a command: a frame carrying anything but the target
+    would let the web UI run code on a laptop.
+    """
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    monkeypatch.setenv("OMNIGENT_DEPLOY_UPDATE_COMMAND", "update-host.sh")
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit="1a2b3c4d5"
+    )
+
+    clicked = await _click_update(app)
+    assert clicked.status_code == 202, clicked.text
+    sent = await comm.receive_output(timeout=budget(1.0))
+    frame = decode_host_frame(sent["text"])
+    assert isinstance(frame, HostUpdateFrame)
+    assert frame.target == "c25ddceb8"
+    assert set(json.loads(sent["text"])) == {"kind", "request_id", "target"}
+    update = (await _updater_host_listing(app))["update"]
+    assert update["can_update"] is True
+    assert update["progress"] == {"state": "updating", "message": "", "exit_code": None}
+
+    # A second click while it runs is refused rather than starting a second updater.
+    assert (await _click_update(app)).status_code == 409
+
+    # The updater ended without updating: its message stays in the banner.
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostUpdateResultFrame(
+                    request_id=frame.request_id,
+                    status="finished",
+                    exit_code=0,
+                    output_tail="deferred: a session is mid-turn",
+                )
+            ),
+        }
+    )
+    for _ in range(100):
+        update = (await _updater_host_listing(app))["update"]
+        if update["progress"]["state"] != "updating":
+            break
+        await asyncio.sleep(0.01)
+    assert update["progress"] == {
+        "state": "finished",
+        "message": "deferred: a session is mid-turn",
+        "exit_code": 0,
+    }
+
+    # Another click starts a new round; a failing updater shows its error.
+    assert (await _click_update(app)).status_code == 202
+    retry = decode_host_frame((await comm.receive_output(timeout=budget(1.0)))["text"])
+    assert isinstance(retry, HostUpdateFrame)
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostUpdateResultFrame(
+                    request_id=retry.request_id,
+                    status="failed",
+                    exit_code=3,
+                    output_tail="signature check failed",
+                    error="the updater exited with status 3",
+                )
+            ),
+        }
+    )
+    for _ in range(100):
+        update = (await _updater_host_listing(app))["update"]
+        if update["progress"]["state"] != "updating":
+            break
+        await asyncio.sleep(0.01)
+    assert update["progress"] == {
+        "state": "failed",
+        "message": "signature check failed",
+        "exit_code": 3,
+    }
+
+
+async def test_update_now_refused_without_updater_capability(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that did not advertise an updater is never sent an update frame."""
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry, _UPDATER_HOST_ID, commit="1a2b3c4d5")
+
+    response = await _click_update(app)
+
+    assert response.status_code == 409
+    assert "no updater" in response.text
+    assert registry.update_progress(_UPDATER_HOST_ID) is None
+
+
+async def test_update_now_refused_for_a_current_host(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host already on the target build has nothing to update."""
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit="c25ddceb8"
+    )
+
+    assert (await _click_update(app)).status_code == 409
+
+
+async def test_update_now_refused_on_another_users_host(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a host's owner can make it run its updater; nothing is sent otherwise."""
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, host_store, _cs = multi_user_app
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_error(request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    host_store.upsert_on_connect(_UPDATER_HOST_ID, "alice-laptop", "alice@test.com")
+    sent: list[str] = []
+    registry.register(
+        _UPDATER_HOST_ID,
+        type("FakeWS", (), {"send_text": lambda self, d: sent.append(d)})(),
+        HostHelloFrame(
+            version="0.1.0",
+            frame_protocol_version=1,
+            name="alice-laptop",
+            capabilities=[CAP_SELF_UPDATE],
+            commit="1a2b3c4d5",
+        ),
+        owner="alice@test.com",
+    )
+
+    refused = await _click_update(app, user="bob@test.com")
+    anonymous = await _click_update(app)
+
+    assert refused.status_code == 403
+    assert anonymous.status_code == 401
+    assert sent == []
+    assert registry.update_progress(_UPDATER_HOST_ID) is None
+
+
+@pytest.mark.parametrize("host_commit", ["1a2b3c4d5", "c25ddceb8"])
+async def test_update_progress_ends_when_host_reconnects(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    host_commit: str,
+) -> None:
+    """
+    An updater that restarts the host sends no result: the reconnect answers.
+    On the target build the record and the banner's data go away; on another
+    build the banner says the restart did not land on the target.
+    """
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    registry.record_update_progress(
+        _UPDATER_HOST_ID,
+        {"state": "updating", "target": "c25ddceb8", "request_id": "r1", "at": time.time() - 5},
+    )
+
+    _comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit=host_commit
+    )
+
+    update = (await _updater_host_listing(app))["update"]
+    if host_commit == "c25ddceb8":
+        assert update is None
+        assert registry.update_progress(_UPDATER_HOST_ID) is None
+    else:
+        assert update["progress"]["state"] == "failed"
+        assert "still runs 1a2b3c4d5" in update["progress"]["message"]
