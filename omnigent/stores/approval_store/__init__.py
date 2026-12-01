@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 DurationKind = Literal["once", "1h", "until_revoked"]
 ScopeType = Literal["session", "host", "everywhere"]
@@ -12,6 +12,7 @@ AuditEventType = Literal[
     "approved",
     "denied",
     "timed_out",
+    "cancelled",
     "no_passkey",
     "grant_used",
     "grant_revoked",
@@ -54,6 +55,7 @@ class ApprovalGrant:
     revoked_at: int | None = None
     last_used_at: int | None = None
     use_count: int = 0
+    exec_constraints: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

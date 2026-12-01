@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { KeyRoundIcon, ShieldAlertIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, KeyRoundIcon, ShieldAlertIcon, XIcon } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,12 +39,6 @@ export interface HardApprovalCardProps {
 }
 
 export function HardApprovalCard({ request, onResolved, className }: HardApprovalCardProps) {
-  const [duration, setDuration] = useState<ApprovalDuration>(request.default_duration ?? "once");
-  const [scope, setScope] = useState<ApprovalScope>(request.default_scope ?? "session");
-  const [busy, setBusy] = useState<"approving" | "denying" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [resolved, setResolved] = useState<"approved" | "denied" | null>(null);
-
   const durations: ApprovalDuration[] =
     request.available_durations?.length > 0
       ? request.available_durations
@@ -52,9 +46,26 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
   const scopes: ApprovalScope[] =
     request.available_scopes?.length > 0
       ? request.available_scopes
-      : request.host_id
-        ? ["session", "host", "everywhere"]
-        : ["session", "everywhere"];
+      : request.action_kind === "sudo"
+        ? request.session_id
+          ? ["session", "host"]
+          : ["host"]
+        : request.host_id
+          ? ["session", "host", "everywhere"]
+          : ["session", "everywhere"];
+
+  const initialDuration: ApprovalDuration = durations.includes(request.default_duration)
+    ? request.default_duration
+    : durations[0];
+  const initialScope: ApprovalScope = scopes.includes(request.default_scope)
+    ? request.default_scope
+    : scopes[0];
+
+  const [duration, setDuration] = useState<ApprovalDuration>(initialDuration);
+  const [scope, setScope] = useState<ApprovalScope>(initialScope);
+  const [busy, setBusy] = useState<"approving" | "denying" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<"approved" | "denied" | null>(null);
 
   const handleApprove = async () => {
     setBusy("approving");
@@ -95,6 +106,9 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
   };
 
   const actionLabel = ACTION_KIND_LABELS[request.action_kind] ?? request.action_kind;
+  const isSudo = request.action_kind === "sudo";
+  const execConstraints = request.exec_constraints ?? null;
+  const riskWarnings = request.risk_warnings ?? [];
 
   return (
     <Alert data-testid="hard-approval-card" className={cn("flex flex-col gap-3", className)}>
@@ -104,17 +118,72 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
         <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
           {actionLabel}
         </span>
+        {request.unattributed && (
+          <span
+            data-testid="hard-approval-unattributed"
+            className="rounded bg-destructive/15 px-1.5 py-0.5 text-xs font-medium text-destructive"
+          >
+            Unattributed caller
+          </span>
+        )}
       </AlertTitle>
       <AlertDescription className="flex flex-col gap-3 text-sm">
+        {riskWarnings.length > 0 && (
+          <div
+            role="alert"
+            data-testid="hard-approval-risk-warnings"
+            className="flex flex-col gap-1.5 rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangleIcon className="size-3.5 shrink-0" />
+              <span>Security warning — agent-writable or unverified target</span>
+            </div>
+            <ul className="list-disc space-y-1 pl-4">
+              {riskWarnings.map((warning) => (
+                <li key={`${warning.code}-${warning.path ?? warning.message}`}>
+                  <span>{warning.message}</span>
+                  {warning.path && (
+                    <>
+                      {" "}
+                      <code className="break-all rounded bg-destructive/15 px-1 py-0.5 font-mono">
+                        {warning.path}
+                      </code>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <div className="flex flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-muted-foreground">Target:</span>
+            <span className="text-muted-foreground">{isSudo ? "Command:" : "Target:"}</span>
             <code className="break-all rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
               {request.target}
             </code>
           </div>
+          {isSudo && execConstraints?.cwd && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-muted-foreground">Working directory:</span>
+              <code
+                data-testid="hard-approval-cwd"
+                className="break-all rounded bg-muted px-1.5 py-0.5 font-mono text-foreground"
+              >
+                {execConstraints.cwd}
+              </code>
+            </div>
+          )}
           {request.reason && <p className="text-foreground">{request.reason}</p>}
           <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            {isSudo && (
+              <span>
+                Run as:{" "}
+                <code className="font-mono text-foreground">
+                  root (uid {execConstraints?.ruid ?? 0})
+                </code>
+              </span>
+            )}
             {request.session_id && (
               <span>
                 Session:{" "}
@@ -132,6 +201,16 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
                 Host: <code className="font-mono text-foreground">{request.host_id}</code>
               </span>
             )}
+            {request.caller_uid != null && (
+              <span>
+                Caller UID: <code className="font-mono text-foreground">{request.caller_uid}</code>
+              </span>
+            )}
+            {request.caller_pid != null && (
+              <span>
+                PID: <code className="font-mono text-foreground">{request.caller_pid}</code>
+              </span>
+            )}
             {request.harness && (
               <span>
                 Harness: <span className="text-foreground">{request.harness}</span>
@@ -140,7 +219,7 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
           </div>
         </div>
 
-        {request.arguments_preview && request.arguments_preview !== "{}" && (
+        {!isSudo && request.arguments_preview && request.arguments_preview !== "{}" && (
           <pre className="max-h-40 overflow-y-auto rounded bg-muted px-2 py-1.5 font-mono text-xs whitespace-pre-wrap break-words text-foreground">
             {request.arguments_preview}
           </pre>

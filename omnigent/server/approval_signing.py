@@ -52,29 +52,30 @@ def derive_approval_challenge(
     duration: str,
     scope_type: str,
     scope_value: str | None,
+    exec_constraints: dict[str, Any] | None = None,
 ) -> bytes:
     """Derive a 32-byte WebAuthn challenge cryptographically bound to one approval card.
 
-    Changing any bound field (request id, action, target pattern, duration, or
-    scope) yields a different challenge so an assertion signed for one card or
-    narrower scope can never verify for another.
+    Changing any bound field (request id, action, target pattern, duration,
+    scope, or structured sudo execution constraints) yields a different
+    challenge so an assertion signed for one card or narrower scope can never
+    verify for another.
     """
-    payload = json.dumps(
-        {
-            "v": 1,
-            "purpose": "approval",
-            "nonce": _b64u_nopad(nonce),
-            "request_id": request_id,
-            "user_id": user_id,
-            "action_kind": action_kind,
-            "target_pattern": target_pattern,
-            "duration": duration,
-            "scope_type": scope_type,
-            "scope_value": scope_value,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    body: dict[str, Any] = {
+        "v": 1,
+        "purpose": "approval",
+        "nonce": _b64u_nopad(nonce),
+        "request_id": request_id,
+        "user_id": user_id,
+        "action_kind": action_kind,
+        "target_pattern": target_pattern,
+        "duration": duration,
+        "scope_type": scope_type,
+        "scope_value": scope_value,
+    }
+    if exec_constraints is not None:
+        body["exec_constraints"] = exec_constraints
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).digest()
 
 
@@ -251,6 +252,7 @@ class GrantSigner:
         duration_kind: str,
         created_at: int,
         expires_at: int | None,
+        exec_constraints: dict[str, Any] | None = None,
     ) -> str:
         payload: dict[str, Any] = {
             "jti": grant_id,
@@ -264,6 +266,14 @@ class GrantSigner:
         }
         if expires_at is not None:
             payload["exp"] = expires_at
+        if exec_constraints is not None:
+            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid"):
+                if key in exec_constraints:
+                    payload[key] = exec_constraints[key]
+            if duration_kind == "once" and exec_constraints.get("nonce"):
+                payload["nonce"] = exec_constraints["nonce"]
+            if exec_constraints.get("argv0_sha256"):
+                payload["argv0_sha256"] = exec_constraints["argv0_sha256"]
         return jwt.encode(
             payload,
             self._private_key,
@@ -278,7 +288,7 @@ class GrantSigner:
             claims = verify_grant_token(grant.signed_token, self._public_key, now=check_now)
         except jwt.InvalidTokenError:
             return False
-        return (
+        if not (
             claims.get("jti") == grant.id
             and claims.get("sub") == grant.user_id
             and claims.get("act") == grant.action_kind
@@ -288,4 +298,13 @@ class GrantSigner:
             and claims.get("dur") == grant.duration_kind
             and claims.get("iat") == grant.created_at
             and claims.get("exp") == grant.expires_at
-        )
+        ):
+            return False
+        if grant.exec_constraints is not None:
+            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid"):
+                if (
+                    key in grant.exec_constraints
+                    and claims.get(key) != grant.exec_constraints[key]
+                ):
+                    return False
+        return True
