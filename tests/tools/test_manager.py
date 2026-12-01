@@ -77,6 +77,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_stop",
         "ui_open_file",
         "sys_session_keep",
+        "sys_compact",
         "sys_ask_user_question",
         "sys_read_answer",
         "sys_resolve_question",
