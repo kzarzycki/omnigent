@@ -190,6 +190,28 @@ def create_approvals_router(
             return host.user_id, host.host_id, True
         return _owner(request), None, False
 
+    async def _host_names_for(owner: str, host_ids: set[str]) -> dict[str, str]:
+        """Map each of *owner*'s *host_ids* to its human-readable host name.
+
+        Hosts the owner does not hold (or that were never registered) are left
+        out, so a card falls back to the raw id instead of leaking another
+        user's host name.
+        """
+        if host_store is None or not host_ids:
+            return {}
+        hosts = await asyncio.to_thread(host_store.list_hosts, owner)
+        by_id = {host.host_id: host.name for host in hosts}
+        names: dict[str, str] = {}
+        for host_id in host_ids:
+            try:
+                canonical = uuid_to_bytes(host_id).hex()
+            except InvalidUuidError:
+                canonical = host_id
+            name = by_id.get(host_id) or by_id.get(canonical)
+            if name:
+                names[host_id] = name
+        return names
+
     async def require_enabled() -> None:
         if not enabled():
             raise HTTPException(status_code=404, detail="not found")
@@ -414,7 +436,17 @@ def create_approvals_router(
         """List pending passkey-gated approval requests for the caller's Inbox."""
         owner = _owner(request)
         pending = broker.list_pending(owner)
-        return {"data": [req.to_dict() for req in pending]}
+        host_names = await _host_names_for(
+            owner, {req.host_id for req in pending if req.host_id is not None}
+        )
+        cards = []
+        for req in pending:
+            card = req.to_dict()
+            host_name = host_names.get(req.host_id) if req.host_id else None
+            if host_name:
+                card["host_name"] = host_name
+            cards.append(card)
+        return {"data": cards}
 
     @router.post("/approvals/requests/{request_id}/challenge")
     async def create_approval_challenge(

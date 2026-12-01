@@ -51,6 +51,8 @@ export interface PendingHardApproval {
   target: string;
   session_id: string | null;
   host_id: string | null;
+  /** Human-readable name of `host_id`, when the server knows the host. */
+  host_name?: string | null;
   harness: string | null;
   reason: string;
   arguments_preview: string;

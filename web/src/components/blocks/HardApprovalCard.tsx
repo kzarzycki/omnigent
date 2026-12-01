@@ -197,8 +197,13 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
               </span>
             )}
             {request.host_id && (
-              <span>
-                Host: <code className="font-mono text-foreground">{request.host_id}</code>
+              <span data-testid="hard-approval-host" title={request.host_id}>
+                Host:{" "}
+                {request.host_name ? (
+                  <span className="font-medium text-foreground">{request.host_name}</span>
+                ) : (
+                  <code className="font-mono text-foreground">{request.host_id}</code>
+                )}
               </span>
             )}
             {request.caller_uid != null && (
