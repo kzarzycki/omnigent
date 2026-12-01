@@ -454,9 +454,15 @@ def _evict_sqlite_entries_added_since(
 
     Entries that were in a snapshot, and entries whose URI is not ``sqlite…``, are kept.
     """
+
+    def _is_sqlite(key: object) -> bool:
+        # A store keyed by (uri, option) names its URI first.
+        uri = key[0] if isinstance(key, tuple) else key
+        return isinstance(uri, str) and uri.startswith("sqlite")
+
     for stores, known in zip(store_dicts, stores_before, strict=True):
-        for uri in [u for u in stores if u not in known and u.startswith("sqlite")]:
-            stores.pop(uri, None)
+        for key in [k for k in stores if k not in known and _is_sqlite(k)]:
+            stores.pop(key, None)
     with engine_lock:
         created = [
             uri for uri in engine_cache if uri not in engines_before and uri.startswith("sqlite")
@@ -730,6 +736,8 @@ def _isolate_claude_managed_settings(
     would otherwise add a phantom Claude credential to every detection assertion.
     ``claude_native`` resolves this same tuple at call time, so neutralizing it
     here covers its Smart-Routing gateway check and managed model overrides too.
+    MDM plist discovery is isolated as well, so containment tests never inspect
+    the host's real managed credentials.
 
     ``autouse=True`` because the alternative leaves us one missed test away from
     host-dependent failures that reproduce only on configured machines. Tests
@@ -744,6 +752,9 @@ def _isolate_claude_managed_settings(
     if "claude_managed_settings" in request.fixturenames:
         return
     monkeypatch.setattr("omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
+    monkeypatch.setattr(
+        "omnigent.inner.claude_model_access._claude_managed_preferences_paths", lambda: ()
+    )
 
 
 @pytest.fixture()
