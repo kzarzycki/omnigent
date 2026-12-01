@@ -723,6 +723,18 @@
             "title": "Duration",
             "type": "string"
           },
+          "password": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
           "scope": {
             "default": "session",
             "enum": [
@@ -732,6 +744,18 @@
             ],
             "title": "Scope",
             "type": "string"
+          },
+          "step_up_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step Up Id"
           },
           "target_pattern": {
             "anyOf": [
@@ -829,6 +853,59 @@
           }
         },
         "title": "ApprovalDenyRequest",
+        "type": "object"
+      },
+      "ApprovalOidcStepUpRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/step-up/oidc`.",
+        "properties": {
+          "duration": {
+            "default": "once",
+            "enum": [
+              "once",
+              "1h",
+              "until_revoked"
+            ],
+            "title": "Duration",
+            "type": "string"
+          },
+          "return_to": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Return To"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "session",
+              "host",
+              "everywhere"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target_pattern": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Pattern"
+          }
+        },
+        "title": "ApprovalOidcStepUpRequest",
         "type": "object"
       },
       "ApprovalRiskWarning": {
@@ -1319,6 +1396,18 @@
               }
             ],
             "title": "Proof Credential"
+          },
+          "step_up_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step Up Id"
           }
         },
         "title": "BeginPasskeyEnrolRequest",
@@ -7007,6 +7096,26 @@
           "delta"
         ],
         "title": "OutputTextDeltaEvent",
+        "type": "object"
+      },
+      "PasskeyOidcStepUpRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/passkeys/enrol/step-up/oidc`.",
+        "properties": {
+          "return_to": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Return To"
+          }
+        },
+        "title": "PasskeyOidcStepUpRequest",
         "type": "object"
       },
       "PermissionObject": {
@@ -19279,6 +19388,23 @@
   },
   "openapi": "3.2.0",
   "paths": {
+    "/.well-known/assetlinks.json": {
+      "get": {
+        "description": "Digital Asset Links so the Android app's WebView can use passkeys.\n\nUnauthed (Android fetches it anonymously). 404 unless\n`OMNIGENT_ANDROID_ASSET_LINKS_SHA256` configures at least one valid\nsigning-cert fingerprint; see `omnigent.server.android_asset_links`.",
+        "operationId": "well_known_asset_links__well_known_assetlinks_json_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Well Known Asset Links"
+      }
+    },
     "/.well-known/omnigent.json": {
       "get": {
         "description": "Version manifest for NON-BROWSER clients \u2014 chiefly the desktop shell.\n\nThe desktop shell ships and updates on its own cadence, so any\ninstalled build can meet any server version. The shell is the side\nthat must adapt (the user may not update it for months), and to adapt\nit first has to know what it is talking to. This endpoint is that\nanswer, fetched BEFORE the SPA loads \u2014 unlike `/v1/info`, which the\nSPA reads after boot and which is therefore useless to the shell when\ndeciding how to open a window in the first place.\n\nContract, in the order a client should apply it:\n\n1. `manifest_version` (int) versions this ENVELOPE. Clients gate on\n   `>=`, never `==`, so a newer server keeps working with an older\n   shell. See `WELL_KNOWN_MANIFEST_VERSION` for when it bumps \u2014\n   adding a field never does.\n2. `server_version` (str) is the installed omnigent package version,\n   the same value as `/api/version` and `/v1/info.server_version`.\n   Informational: for display and bug reports, NOT for gating. Gate on\n   the fields below, which state capability directly rather than making\n   every client hardcode \"which release added X\".\n3. `min_desktop_version` (str | null) is the oldest desktop build this\n   server still supports. Null means no floor \u2014 the overwhelmingly\n   common case, and what every shipped shell must treat as \"fine\".\n   A server sets it only to signal a genuinely breaking change.\n4. Everything else is additive detail an older client may ignore\n   wholesale. `ui` describes where server-driven chrome lives, so a\n   shell can place its own window furniture without guessing from the\n   version number: `server_picker` is `\"sidebar\"` on builds that\n   dock the picker at the sidebar's bottom (it was `\"titlebar\"`,\n   centered in the macOS title-bar strip, before this).\n5. `auth` tells a native client how this server signs users in,\n   before it loads anything. `mode` is `\"oidc\"`, `\"accounts\"`,\n   `\"header\"`, `\"custom\"` (an embedding app's own provider), or\n   `\"none\"`. `\"oidc\"` also promises the native loopback sign-in\n   (`/auth/login` native parameters + `POST /auth/native-token`).\n   `session_cookie` names the session cookie for `oidc` and\n   `accounts` and is `null` otherwise. `native_redirect_uris`\n   lists the private-use-scheme redirects (the iOS and Android apps'\n   `ai.omnigent.ios:/oauth/callback` and\n   `ai.omnigent.android:/oauth/callback`) the native sign-in accepts\n   besides loopback, sorted, for `oidc`; `null` otherwise. Each\n   app gates on its own URI being listed, because servers that don't\n   accept it answer that redirect with 400. A missing\n   `auth` (older servers) means \"sign in as before\".\n6. `server_name` (str | null) is the operator's display name for\n   this deployment (`branding.server_name`), for clients that list\n   several servers. Self-asserted by the server, so clients show it\n   for display only and keep the host in any trust decision. Null\n   when unset; it never falls back to `branding.app_name`.\n\nUnknown fields MUST be ignored, and a missing manifest (404 \u2014 every\nserver older than this route) MUST be treated as the pre-manifest\nbaseline, not an error: the shell falls back to its current behavior.\nThat is what makes an old shell + new server and a new shell + old\nserver both work.\n\nAuthentication: intentionally UNAUTHED, like `/v1/info`. A client\nmust be able to read this before it holds a session cookie \u2014 the whole\npoint is to consult it before loading the app. It exposes only the\nversion already public via `/api/version`, coarse UI-shape\nstrings, and the sign-in mode and cookie name any visitor already\nlearns from `/v1/info` and the login redirect, so there is\nnothing here to leak.\n\nServed under `/.well-known/` (RFC 8615) so it sits at a fixed,\nguessable path that never collides with an SPA client route.\n\n**Returns:** The manifest described above.",
@@ -19983,7 +20109,7 @@
     },
     "/v1/approvals/requests": {
       "get": {
-        "description": "List pending passkey-gated approval requests for the caller's Inbox.",
+        "description": "List pending approval requests for the caller's Inbox, with their step-up methods.",
         "operationId": "list_pending_requests_v1_approvals_requests_get",
         "responses": {
           "200": {
@@ -20045,7 +20171,7 @@
     },
     "/v1/approvals/requests/{request_id}/approve": {
       "post": {
-        "description": "Approve a pending request with a card-bound passkey assertion and mint a grant.",
+        "description": "Approve a pending request with a fresh card-bound re-authentication; mint a grant.",
         "operationId": "approve_request_v1_approvals_requests__request_id__approve_post",
         "parameters": [
           {
@@ -20272,6 +20398,61 @@
           }
         },
         "summary": "Deny Request",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/requests/{request_id}/step-up/oidc": {
+      "post": {
+        "description": "Start a fresh OIDC re-authentication bound to the card, its options and this browser.",
+        "operationId": "begin_oidc_step_up_v1_approvals_requests__request_id__step_up_oidc_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalOidcStepUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Begin Oidc Step Up V1 Approvals Requests  Request Id  Step Up Oidc Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Begin Oidc Step Up",
         "tags": [
           "approvals"
         ]
@@ -23331,6 +23512,50 @@
           }
         },
         "summary": "Create Add Passkey Proof Challenge",
+        "tags": [
+          "passkeys"
+        ]
+      }
+    },
+    "/v1/passkeys/enrol/step-up/oidc": {
+      "post": {
+        "description": "Start a fresh OIDC re-authentication, bound to this browser, to enrol a passkey.",
+        "operationId": "begin_passkey_oidc_step_up_v1_passkeys_enrol_step_up_oidc_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyOidcStepUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Begin Passkey Oidc Step Up V1 Passkeys Enrol Step Up Oidc Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Begin Passkey Oidc Step Up",
         "tags": [
           "passkeys"
         ]
