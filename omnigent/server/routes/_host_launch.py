@@ -33,6 +33,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.machine_access import MachineSessionAccess
 from omnigent.server.permissions import check_session_access
+from omnigent.server.routes._host_min_build import require_minimum_host_build
 from omnigent.stores import ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -291,6 +292,8 @@ def resolve_host_launch(
     conn = host_registry.get(host_id)
     if conn is None:
         raise host_absent_error(host)
+    # Before any session state is touched; running sessions never pass here.
+    require_minimum_host_build(conn)
 
     if conversation is not None and conversation.id != session_id:
         raise HTTPException(status_code=404, detail="session not found")

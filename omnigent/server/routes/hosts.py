@@ -30,7 +30,6 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, Field
 
 from omnigent.db.utils import now_epoch
@@ -113,6 +112,7 @@ from omnigent.server.routes._host_launch import (
     resolve_host_launch,
     resolve_launch_timeout_s,
 )
+from omnigent.server.routes._host_min_build import min_build_notice, release_tuple
 from omnigent.server.routes._machine_start import (
     machine_access_for,
     require_machine_agent_allowed,
@@ -199,25 +199,6 @@ _host_absent_error = host_absent_error
 _HARNESS_SETUP_MIN_HOST_VERSION = (0, 7, 0)
 
 
-def _release_tuple(version: str) -> tuple[int, int, int] | None:
-    """Parse the release component of a reported version, PEP 440 style.
-
-    Handles every shape omnigent has shipped — ``"0.6.0"``, ``"0.6.0rc1"``,
-    ``"0.13.0.dev0"`` — so a prerelease of an old daemon is still judged
-    against the floor rather than falling through as unparseable.
-
-    :param version: Hello-reported version.
-    :returns: The release tuple padded to ``(major, minor, patch)``, or
-        ``None`` when the version isn't PEP 440 at all.
-    """
-    try:
-        release = Version(version).release
-    except InvalidVersion:
-        return None
-    padded = (*release, 0, 0, 0)[:3]
-    return (padded[0], padded[1], padded[2])
-
-
 # Deploy settings for the host update banner: the commit hosts should run (the
 # server image has no git, so only the deploy knows it) and the command that
 # updates a host. A fork's builds all share one version, so only the commit says
@@ -236,7 +217,7 @@ def _same_commit(left: str, right: str) -> bool:
     return left.startswith(right) or right.startswith(left)
 
 
-def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
+def _host_update(hello: HostHelloFrame | None) -> dict[str, str | bool | None] | None:
     """Describe the update a connected host needs, or ``None`` when it needs none.
 
     A host on another commit than ``OMNIGENT_DEPLOY_COMMIT`` is outdated, and so
@@ -248,14 +229,27 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
         commit the host runs and should run, and the deploy's update command
         (``None`` when it sets none) — or ``None``.
     """
-    target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
-    if hello is None or not target_commit:
+    if hello is None:
         return None
-    if hello.commit and _same_commit(hello.commit, target_commit):
-        return None
-    current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
     command = (os.environ.get(_DEPLOY_UPDATE_COMMAND_ENV) or "").strip() or None
-    return {"current": current, "target": target_commit[:9], "command": command}
+    # A host below the minimum build gets the banner whatever its commit: the
+    # minimum says when the update stops being optional.
+    minimum = min_build_notice(hello)
+    target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
+    if target_commit and not (hello.commit and _same_commit(hello.commit, target_commit)):
+        current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
+        update: dict[str, str | bool | None] = {
+            "current": current,
+            "target": target_commit[:9],
+            "command": command,
+        }
+    elif minimum is not None:
+        update = {"current": hello.version, "target": str(minimum["minimum"]), "command": command}
+    else:
+        return None
+    if minimum is not None:
+        update.update(minimum)
+    return update
 
 
 def _host_policy_summary(
@@ -317,7 +311,7 @@ def _require_harness_setup_support(host_conn: HostConnection, action: str) -> No
     :raises HTTPException: 409 with an update-the-host hint when too old.
     """
     hello = host_conn.hello
-    release = _release_tuple(hello.version)
+    release = release_tuple(hello.version)
     if release is None or release >= _HARNESS_SETUP_MIN_HOST_VERSION:
         return
     raise HTTPException(
