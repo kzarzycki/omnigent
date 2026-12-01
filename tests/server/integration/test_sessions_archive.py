@@ -1088,3 +1088,105 @@ async def test_claude_cloud_archive_fails_naming_remote_session_when_stop_fails(
     assert conv is not None
     assert conv.archived is False
     assert conv.labels.get("omnigent.closed") is None
+
+
+def _append_cloud_marker(app: FastAPI, session_id: str, remote_id: str) -> None:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    app.state.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": f"cloud session: https://claude.ai/code/{remote_id}\n\nworking",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+
+async def test_claude_cloud_delete_calls_remote_stop_before_deleting(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DELETE of a claude-cloud session posts session_ended with its remote id, then deletes."""
+    session = await create_test_session(client, name="cloud-delete-ok")
+    session_id = session["id"]
+    remote_id = "session_01CloudDeleteOk1"
+    _append_cloud_marker(app, session_id, remote_id)
+
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    class _OnlineRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            # The row must still exist while the remote stop is in flight.
+            assert app.state.conversation_store.get_conversation(session_id) is not None
+            calls.append(("post", url, json))
+            return httpx.Response(204)
+
+        async def delete(self, url: str, *, timeout: float) -> httpx.Response:
+            calls.append(("delete", url, None))
+            return httpx.Response(204)
+
+    async def get_runner(*_args: object, **_kwargs: object) -> _OnlineRunner:
+        return _OnlineRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+    assert resp.status_code == 200, resp.text
+    assert calls[0] == (
+        "post",
+        f"/v1/sessions/{session_id}/events",
+        {"type": "session_ended", "remote_session_id": remote_id},
+    )
+    assert app.state.conversation_store.get_conversation(session_id) is None
+
+
+@pytest.mark.parametrize("failure_mode", ["runner_offline", "api_error"])
+async def test_claude_cloud_delete_fails_naming_remote_session_when_stop_fails(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """DELETE must fail loud naming the remote session and keep the row when remote stop fails."""
+    session = await create_test_session(client, name=f"cloud-delete-{failure_mode}")
+    session_id = session["id"]
+    remote_id = "session_01CloudDeleteFail9"
+    _append_cloud_marker(app, session_id, remote_id)
+
+    class _FailingRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            return httpx.Response(
+                502,
+                json={"detail": f"archiving cloud session {remote_id}: HTTP 500"},
+            )
+
+        async def delete(self, url: str, *, timeout: float) -> httpx.Response:
+            return httpx.Response(204)
+
+    async def get_runner(*_args: object, **_kwargs: object) -> object | None:
+        return None if failure_mode == "runner_offline" else _FailingRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+    assert resp.status_code == 503, resp.text
+    assert remote_id in resp.text
+    assert app.state.conversation_store.get_conversation(session_id) is not None
