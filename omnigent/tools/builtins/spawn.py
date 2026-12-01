@@ -1228,6 +1228,16 @@ class SysSessionCreateTool(Tool):
                                 "connected registry services or use the agent's defaults."
                             ),
                         },
+                        "labels": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                            "description": (
+                                "Optional labels for the new session, e.g. "
+                                "{'omni.role': 'worker'}; reserved keys are refused. "
+                                "The new session also inherits this session's labels "
+                                "whose key starts with 'inherit.', unless it sets them here."
+                            ),
+                        },
                     },
                     # Only the always-optional fields are listed in
                     # ``required`` (none): the agent_id-vs-config_path
