@@ -1,0 +1,27 @@
+name: "Set up mise"
+description: "Install the pinned mise (v2026.11.10) through its verified installer, retrying transient download failures"
+
+runs:
+  using: composite
+  steps:
+    # The installer's checksum fetch from GitHub Releases fails transiently
+    # (HTTP 618), so retry it whole; every attempt still verifies the checksum.
+    - name: Install mise
+      shell: bash
+      env:
+        MISE_VERSION: v2026.11.10
+      run: |
+        installer="$RUNNER_TEMP/mise-install.sh"
+        for attempt in 1 2 3 4 5; do
+          if curl -fsSL https://mise.run -o "$installer" && sh "$installer"; then
+            echo "mise installed on attempt $attempt/5"
+            break
+          fi
+          if [ "$attempt" = 5 ]; then
+            echo "::error::mise install failed after 5 attempts"
+            exit 1
+          fi
+          echo "::warning::mise install attempt $attempt/5 failed; retrying in $((attempt * 5))s"
+          sleep "$((attempt * 5))"
+        done
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
