@@ -1100,6 +1100,7 @@ async def _archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    skip_session_ended: bool = False,
 ) -> None:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1186,7 +1187,10 @@ async def _archive_stop(
 
     await _facade._best_effort_stop(session_id, conversation_store, runner_router)
     # The cloud session of a claude-cloud agent outlives its runner; its bridge ends it.
-    await notify_session_ended(conv, runner_router=runner_router)
+    if not skip_session_ended:
+        await notify_session_ended(
+            conv, runner_router=runner_router, conversation_store=conversation_store
+        )
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
     try:
@@ -1317,6 +1321,7 @@ def _spawn_archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
+    skip_session_ended: bool = False,
 ) -> None:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1375,6 +1380,7 @@ def _spawn_archive_stop(
             host_store=host_store,
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
+            skip_session_ended=skip_session_ended,
         )
 
     task = asyncio.create_task(_stop_after_grace())
