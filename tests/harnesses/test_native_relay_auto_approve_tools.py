@@ -4,12 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from omnigent.harnesses.antigravity_native.bridge import (
-    AGY_EXCLUDED_AUTO_APPROVE_TOOLS,
-)
-from omnigent.harnesses.antigravity_native.bridge import (
-    build_mcp_config as build_agy_mcp_config,
-)
 from omnigent.harnesses.codex_native.app_server import (
     CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS,
     CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS,
@@ -25,7 +19,7 @@ from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
 
 # Spell out each harness's expected auto-approved relay tools so any unintended
 # expansion of the auto-approve surface fails CI instead of passing silently.
-_EXPECTED_AGY_AND_CURSOR_TOOLS: frozenset[str] = frozenset(
+_EXPECTED_CURSOR_TOOLS: frozenset[str] = frozenset(
     {
         "browser_check",
         "browser_click",
@@ -141,18 +135,16 @@ def test_native_harness_allowlists_match_shared_relay_registry(tmp_path: Path) -
     shared = set(native_relay_auto_approve_tools())
     assert shared
 
-    agy_enabled = build_agy_mcp_config(tmp_path)["mcpServers"]["omnigent"]["enabledTools"]
     cursor_approved = build_cursor_mcp_config(tmp_path)["mcpServers"]["omnigent"]["autoApprove"]
     codex_plain = list(framework_approved_tools(routed_spawns=False))
     codex_routed = list(framework_approved_tools(routed_spawns=True))
 
     cases = (
-        ("agy", agy_enabled, AGY_EXCLUDED_AUTO_APPROVE_TOOLS, _EXPECTED_AGY_AND_CURSOR_TOOLS),
         (
             "cursor",
             cursor_approved,
             CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS,
-            _EXPECTED_AGY_AND_CURSOR_TOOLS,
+            _EXPECTED_CURSOR_TOOLS,
         ),
         (
             "codex_plain",
@@ -186,21 +178,18 @@ def test_native_harness_allowlists_match_shared_relay_registry(tmp_path: Path) -
         "sys_ask_user_question",
         "sys_read_answer",
         "sys_resolve_question",
-    } <= set(agy_enabled)
+    } <= set(cursor_approved)
     for destructive_or_permission_tool in (
         "memory_delete",
         "sys_scheduled_task_delete",
         "sys_session_resolve_elicitation",
         "sys_session_share",
     ):
-        assert destructive_or_permission_tool not in agy_enabled
         assert destructive_or_permission_tool not in cursor_approved
         assert destructive_or_permission_tool not in codex_plain
         assert destructive_or_permission_tool not in codex_routed
 
-    from omnigent.harnesses.antigravity_native.bridge import _AGY_AUTO_APPROVE_TOOLS
-
-    assert "sys_session_stop" not in _AGY_AUTO_APPROVE_TOOLS
-    assert "sys_session_resolve_elicitation" not in _AGY_AUTO_APPROVE_TOOLS
+    assert "sys_session_stop" not in cursor_approved
+    assert "sys_session_resolve_elicitation" not in cursor_approved
     assert "sys_session_stop" not in codex_plain
     assert "sys_session_stop" not in codex_routed
