@@ -2434,14 +2434,16 @@ def main() -> None:
     setup_cli_logging(argv)
 
     # Do not recommend the off-switch when it is already running. Commands
-    # unrelated to runner startup are excluded to avoid a misleading hint.
+    # unrelated to runner startup are excluded to avoid a misleading hint:
+    # `host osudo` manages local root-owned files and never opens a runner
+    # tunnel, so a tunnel-401 hint on its errors only misdirects.
     suggest_stale_host_recovery = argv[0] not in {
         "integration",
         "setup",
         "stop",
         "update",
         "upgrade",
-    }
+    } and argv[:2] != ["host", "osudo"]
 
     # Lightweight update notice: only on an interactive terminal and only
     # for user-facing commands. Reads a cached "latest PyPI version" and
@@ -12104,7 +12106,7 @@ def host_osudo() -> None:
     "python_executable",
     default=None,
     help=(
-        "Optional root-owned Python 3.10+ interpreter for omnigent-sudo-gate "
+        "Optional root-owned Python 3.9+ interpreter for omnigent-sudo-gate "
         "(default: auto-detected root-owned system Python)."
     ),
 )

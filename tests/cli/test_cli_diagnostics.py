@@ -741,6 +741,47 @@ def test_main_reports_unknown_command_without_recovery_hint(
     assert "stale host processes" not in output
 
 
+@pytest.mark.parametrize(
+    ("argv", "expect_hint"),
+    [
+        # `host osudo` only touches local root-owned files: no runner tunnel is involved.
+        (["omnigent", "host", "osudo", "install"], False),
+        (["omnigent", "host", "osudo", "status"], False),
+        # Other `host` commands do open runner tunnels, so the hint stays.
+        (["omnigent", "host", "connect"], True),
+    ],
+)
+def test_main_withholds_stale_host_hint_for_host_osudo_errors(
+    argv: list[str],
+    expect_hint: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local `host osudo` failure must not blame a runner tunnel HTTP 401."""
+    import contextlib
+    import io
+
+    import click
+
+    import omnigent.cli as cli
+
+    monkeypatch.setattr("omnigent.cli_diagnostics.setup_cli_logging", lambda argv: None)
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise click.ClickException("No root-owned, non-writable Python 3.9+ interpreter found")
+
+    monkeypatch.setattr(cli, "cli", _fail)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    output = stderr.getvalue()
+    assert "No root-owned, non-writable Python 3.9+ interpreter found" in output
+    assert ("runner tunnel rejection (HTTP 401)" in output) is expect_hint
+
+
 def test_daemon_exit_error_carries_server_log_tail(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
