@@ -86,6 +86,12 @@ def native_coding_agent_for_harness(harness: str | None) -> NativeCodingAgent | 
     return _BY_HARNESS.get(canonicalize_harness(harness) or "")
 
 
+def native_coding_agent_for_spec(spec: object) -> NativeCodingAgent | None:
+    """Return the native coding-agent metadata for the harness *spec* runs, whatever its name."""
+    executor = getattr(spec, "executor", None)
+    return native_coding_agent_for_harness(executor.harness_kind) if executor is not None else None
+
+
 def native_coding_agent_for_wrapper_label(wrapper: str | None) -> NativeCodingAgent | None:
     """Return the native coding-agent metadata for *wrapper*, if any."""
     return _BY_WRAPPER_LABEL.get(wrapper or "")
