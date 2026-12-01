@@ -17,7 +17,7 @@ from omnigent.tools.builtins.session_message import (
 DEFAULT_MESSAGE_TTL_SECONDS = 3600
 MAX_MESSAGE_TTL_SECONDS = 7 * 24 * 3600
 # Definite refusal codes returned as structured errors even on 5xx (e.g. 503 host_offline).
-_STRUCTURED_REFUSAL_CODES = frozenset({"session_archived", "host_offline"})
+_STRUCTURED_REFUSAL_CODES = frozenset({"host_offline"})
 
 
 def _extract_structured_error(response: httpx.Response) -> tuple[str | None, str | None]:

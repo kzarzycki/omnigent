@@ -2677,7 +2677,9 @@ async def test_a_child_carries_its_parent_inherit_labels(
 
     source, _, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
-    store.set_labels(source["id"], {"inherit.work_items": "a/b#1", "omni.role": "lead"})
+    store.set_labels(
+        source["id"], {"inherit.work_items": "a/b#1", "inherit.topic": "", "omni.role": "lead"}
+    )
     if bundled:
         created = await auth_client.post(
             "/v1/sessions",
@@ -2697,6 +2699,7 @@ async def test_a_child_carries_its_parent_inherit_labels(
     body = created.json()
     labels = store.get_conversation(body.get("id") or body["session_id"]).labels
     assert labels["inherit.work_items"] == expected
+    assert "inherit.topic" not in labels  # a cleared (empty) label is not passed on
     assert "omni.role" not in labels
 
 
@@ -4456,7 +4459,6 @@ async def test_session_message_unarchive_still_enforces_orchestration_source(
         )
     )
     assert "error" in result
-    assert result.get("error_code") != "session_archived"
     assert store.get_conversation(target["id"]).archived is True
     assert not captured.get("posts")
 
