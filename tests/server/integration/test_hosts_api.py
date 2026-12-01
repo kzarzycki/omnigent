@@ -717,6 +717,47 @@ async def test_hosts_api_reports_the_update_a_host_needs(
         assert body["update"] == expected_update
 
 
+async def test_hosts_api_update_lists_what_changed_when_a_changelog_is_baked(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Verify ``update.changes`` holds the feat/fix commits between the host's
+    commit and the target, and is absent when the host's commit isn't covered.
+
+    The banner's "What's new" section keys on it; an uncovered host must look as
+    it did before the list existed.
+    """
+    changelog = tmp_path / "changelog.json"
+    changelog.write_text(
+        json.dumps(
+            {
+                "commits": [
+                    {"sha": _TARGET_COMMIT, "title": "feat(web): show it (#3)"},
+                    {"sha": "9999999aaaaaa", "title": "fix: mend it (#2)"},
+                    {"sha": "1a2b3c4d5aaaa", "title": "feat: already had it (#1)"},
+                ]
+            }
+        )
+    )
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry, commit="1a2b3c4d5")  # keep the tunnel open
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+    assert body["update"]["changes"] == {
+        "features": ["web: show it (#3)"],
+        "fixes": ["mend it (#2)"],
+    }
+
+    changelog.write_text(json.dumps({"commits": []}))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+    assert "changes" not in body["update"]
+
+
 async def test_hosts_api_gateway_inference_null_for_older_host(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:

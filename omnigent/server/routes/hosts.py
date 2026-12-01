@@ -90,6 +90,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
 )
 from omnigent.server.harness_telemetry import harness_telemetry_launch
+from omnigent.server.host_changelog import changes_for_host, same_commit
 from omnigent.server.host_registry import (
     HarnessLoginState,
     HostConnection,
@@ -205,19 +206,9 @@ _HARNESS_SETUP_MIN_HOST_VERSION = (0, 7, 0)
 # a host is behind, and only the deploy knows its team's updater.
 _DEPLOY_COMMIT_ENV = "OMNIGENT_DEPLOY_COMMIT"
 _DEPLOY_UPDATE_COMMAND_ENV = "OMNIGENT_DEPLOY_UPDATE_COMMAND"
-# Shortest commit prefix trusted to name one commit (git's own default abbreviation).
-_MIN_COMMIT_PREFIX = 7
 
 
-def _same_commit(left: str, right: str) -> bool:
-    """Whether two commit ids, either possibly abbreviated, name the same commit."""
-    left, right = left.lower(), right.lower()
-    if min(len(left), len(right)) < _MIN_COMMIT_PREFIX:
-        return False
-    return left.startswith(right) or right.startswith(left)
-
-
-def _host_update(hello: HostHelloFrame | None) -> dict[str, str | bool | None] | None:
+def _host_update(hello: HostHelloFrame | None) -> dict[str, Any] | None:
     """Describe the update a connected host needs, or ``None`` when it needs none.
 
     A host on another commit than ``OMNIGENT_DEPLOY_COMMIT`` is outdated, and so
@@ -227,7 +218,8 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | bool | None] |
     :param hello: The host's connect hello, ``None`` when not connected here.
     :returns: ``{"current": ..., "target": ..., "command": ...}`` — the short
         commit the host runs and should run, and the deploy's update command
-        (``None`` when it sets none) — or ``None``.
+        (``None`` when it sets none), plus ``changes`` (features and fixes between
+        the two builds) when the deploy bakes a changelog — or ``None``.
     """
     if hello is None:
         return None
@@ -236,15 +228,22 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | bool | None] |
     # minimum says when the update stops being optional.
     minimum = min_build_notice(hello)
     target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
-    if target_commit and not (hello.commit and _same_commit(hello.commit, target_commit)):
+    if target_commit and not (hello.commit and same_commit(hello.commit, target_commit)):
         current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
-        update: dict[str, str | bool | None] = {
+        update: dict[str, Any] = {
             "current": current,
             "target": target_commit[:9],
             "command": command,
         }
+        target_version = str(minimum["minimum"]) if minimum is not None else None
+        changes = changes_for_host(hello.commit, hello.version, target_commit, target_version)
+        if changes:
+            update["changes"] = changes
     elif minimum is not None:
         update = {"current": hello.version, "target": str(minimum["minimum"]), "command": command}
+        changes = changes_for_host(None, hello.version, None, str(minimum["minimum"]))
+        if changes:
+            update["changes"] = changes
     else:
         return None
     if minimum is not None:

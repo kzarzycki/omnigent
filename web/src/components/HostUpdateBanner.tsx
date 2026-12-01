@@ -1,6 +1,6 @@
 import { useReducer } from "react";
 import { ArrowUpCircleIcon } from "lucide-react";
-import { useHosts, type Host, type HostUpdate } from "@/hooks/useHosts";
+import { useHosts, type Host, type HostUpdate, type HostUpdateChanges } from "@/hooks/useHosts";
 import { cn } from "@/lib/utils";
 import { CommandCopyButton } from "./ArcaShutdownBanner";
 
@@ -91,6 +91,45 @@ function bannerCopy(host: Host, update: HostUpdate): { title: string; body: stri
   };
 }
 
+function plural(count: number, singular: string, pluralForm: string): string {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
+}
+
+function WhatsNew({ changes }: { changes: HostUpdateChanges }) {
+  const groups: [string, string[]][] = [
+    ["Features", changes.features],
+    ["Fixes", changes.fixes],
+  ];
+  const summary = [
+    changes.features.length > 0 && plural(changes.features.length, "feature", "features"),
+    changes.fixes.length > 0 && plural(changes.fixes.length, "fix", "fixes"),
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return (
+    <details className="mt-1.5" data-testid="host-update-whats-new">
+      <summary className="cursor-pointer font-medium">
+        What&apos;s new <span className="font-normal text-muted-foreground">({summary})</span>
+      </summary>
+      {groups.map(
+        ([label, lines]) =>
+          lines.length > 0 && (
+            <div key={label} className="mt-1">
+              <p className="text-muted-foreground">
+                {label} ({lines.length})
+              </p>
+              <ul className="list-disc pl-5">
+                {lines.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          ),
+      )}
+    </details>
+  );
+}
+
 export function HostUpdateBanner({
   outdated: { host, update },
   onDismiss,
@@ -114,6 +153,10 @@ export function HostUpdateBanner({
         <div className="min-w-0 flex-1 text-ui">
           <p className="font-medium">{title}</p>
           <p className="mt-0.5 text-muted-foreground">{body}</p>
+          {update.changes &&
+            (update.changes.features.length > 0 || update.changes.fixes.length > 0) && (
+              <WhatsNew changes={update.changes} />
+            )}
           {update.command && (
             <div className="mt-1.5 flex flex-wrap gap-2">
               <CommandCopyButton command={update.command} />
