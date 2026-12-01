@@ -68,10 +68,11 @@ def test_group_titles_keeps_features_and_fixes_only() -> None:
     assert grouped == {"features": ["web: a (#1)", "e"], "fixes": ["b"]}
 
 
-def _write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: object) -> None:
+def _write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: object) -> Path:
     path = tmp_path / "changelog.json"
     path.write_text(json.dumps(data))
     monkeypatch.setenv(hc.CHANGELOG_ENV, str(path))
+    return path
 
 
 def test_changes_for_host_by_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -98,7 +99,10 @@ def test_changes_for_host_by_release_when_commit_unknown(
             ],
         },
     )
-    assert hc.changes_for_host(None, "0.20.0", "eeeeeee") == {"features": ["c"], "fixes": ["d"]}
+    assert hc.changes_for_host(None, "0.20.0", "eeeeeee", "0.21.0") == {
+        "features": ["c"],
+        "fixes": ["d"],
+    }
 
 
 def test_no_list_when_unconfigured_missing_or_malformed(
@@ -120,4 +124,60 @@ def test_no_list_when_range_has_no_feature_or_fix(
 ) -> None:
     """A range of only chores yields no list, so the banner stays as before."""
     _write(tmp_path, monkeypatch, {"commits": COMMITS})
-    assert hc.changes_for_host("ddddddd", "0.20.0", "ccccccc") is None
+    assert hc.changes_for_host("bbbbbbb", "0.20.0", "ccccccc") is None
+
+
+def test_release_fallback_stops_at_target_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Releases newer than the target version never reach the list; no target, no list."""
+    _write(
+        tmp_path,
+        monkeypatch,
+        {
+            "releases": [
+                {"version": "0.22.0", "changes": ["feat: future"]},
+                {"version": "0.21.0", "changes": ["feat: c"]},
+                {"version": "0.20.0", "changes": ["fix: a"]},
+            ]
+        },
+    )
+    assert hc.changes_for_host(None, "0.19.0", None, "0.21.0") == {
+        "features": ["c"],
+        "fixes": ["a"],
+    }
+    assert hc.changes_for_host(None, "0.19.0", None, None) is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"commits": ["junk", None, 7], "releases": [1, "x"]},
+        {"releases": [1, "x", None]},
+        {"releases": [{"version": "0.21.0", "changes": 123}]},
+        {"releases": [{"version": "0.21.0", "changes": True}]},
+        {"releases": [{"version": "0.21.0", "changes": "feat: char by char"}]},
+    ],
+)
+def test_malformed_entries_give_no_list_not_a_crash(
+    data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-dict entries and non-list ``changes`` are skipped, never raised or split."""
+    _write(tmp_path, monkeypatch, data)
+    assert hc.changes_for_host("bbbbbbb", "0.20.0", "eeeeeee", "0.21.0") is None
+
+
+def test_non_dict_commit_entries_do_not_shift_titles() -> None:
+    """A junk entry between real ones leaves each sha paired with its own title."""
+    commits = [COMMITS[0], "junk", *COMMITS[1:]]
+    assert hc.commit_range(commits, "bbbbbbb", "eeeeeee") == [c["title"] for c in COMMITS[:3]]
+
+
+def test_changelog_reloads_when_file_changes_in_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache key includes size and inode, so an in-place edit is never served stale."""
+    path = _write(tmp_path, monkeypatch, {"commits": COMMITS})
+    assert hc.changes_for_host("bbbbbbb", None, "eeeeeee") is not None
+    path.write_text(json.dumps({"commits": []}))
+    assert hc.changes_for_host("bbbbbbb", None, "eeeeeee") is None

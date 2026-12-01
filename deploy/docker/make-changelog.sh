@@ -4,12 +4,18 @@
 #
 #   deploy/docker/make-changelog.sh [<since-ref> [<until-ref>]] > changelog.json
 #
-# Defaults: the last 200 commits up to HEAD. Run it where the repo has git (the
-# server image has none), then mount the file into the server and point
+# Defaults: the last 200 commits up to HEAD. With <since-ref>, the range is every
+# commit after it AND <since-ref> itself (the oldest build a host may still run must
+# be in the list for its range to resolve), with no 200 cap. Run it where the repo
+# has git (the server image has none), then mount the file into the server and point
 # OMNIGENT_DEPLOY_CHANGELOG at it. Needs jq.
 set -euo pipefail
 since="${1:-}"
 until="${2:-HEAD}"
-range="${since:+${since}..}${until}"
-git log --first-parent -n 200 --format='%H%x09%s' "$range" |
-  jq -R -s '{commits: (split("\n") | map(select(length > 0) | split("\t") | {sha: .[0], title: .[1]}))}'
+if [ -n "$since" ]; then
+  log_args=("${since}^..${until}")
+else
+  log_args=(-n 200 "$until")
+fi
+git log --first-parent --format='%H%x09%s' "${log_args[@]}" |
+  jq -R -s '{commits: (split("\n") | map(select(length > 0) | split("\t") | {sha: .[0], title: (.[1:] | join("\t"))}))}'

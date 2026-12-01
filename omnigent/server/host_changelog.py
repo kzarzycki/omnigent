@@ -34,10 +34,10 @@ _TITLE = re.compile(
     r"^(?P<type>[a-z]+)(?:\((?P<scope>[^)]*)\))?!?:\s*(?P<text>.+)$", re.IGNORECASE
 )
 
-_cache: tuple[str, float, dict[str, Any]] | None = None
+_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
 
 
-def _same_commit(left: str, right: str) -> bool:
+def same_commit(left: str, right: str) -> bool:
     left, right = left.lower(), right.lower()
     if min(len(left), len(right)) < _MIN_COMMIT_PREFIX:
         return False
@@ -48,16 +48,17 @@ def _load(path: str) -> dict[str, Any] | None:
     """Read the changelog file, re-reading only when it changes on disk."""
     global _cache
     try:
-        mtime = Path(path).stat().st_mtime
-        if _cache and _cache[0] == path and _cache[1] == mtime:
-            return _cache[2]
+        st = Path(path).stat()
+        key = (path, st.st_mtime_ns, st.st_size, st.st_ino)
+        if _cache and _cache[0] == key:
+            return _cache[1]
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         logger.warning("host changelog %s is missing or not JSON; banner shows no list", path)
         return None
     if not isinstance(data, dict):
         return None
-    _cache = (path, mtime, data)
+    _cache = (key, data)
     return data
 
 
@@ -68,12 +69,13 @@ def commit_range(commits: list[dict[str, Any]], host_commit: str, target: str) -
     :returns: Titles newest first, or ``None`` when either end isn't in the list
         (the range would be a guess) or the target sits at or behind the host.
     """
-    shas = [str(c.get("sha") or "") for c in commits if isinstance(c, dict)]
-    end = next((i for i, s in enumerate(shas) if s and _same_commit(s, target)), None)
-    start = next((i for i, s in enumerate(shas) if s and _same_commit(s, host_commit)), None)
+    entries = [c for c in commits if isinstance(c, dict)]
+    shas = [str(c.get("sha") or "") for c in entries]
+    end = next((i for i, s in enumerate(shas) if s and same_commit(s, target)), None)
+    start = next((i for i, s in enumerate(shas) if s and same_commit(s, host_commit)), None)
     if end is None or start is None or start <= end:
         return None
-    return [str(commits[i].get("title") or "") for i in range(end, start)]
+    return [str(entries[i].get("title") or "") for i in range(end, start)]
 
 
 def release_range(
@@ -94,12 +96,15 @@ def release_range(
         return None
     picked: list[tuple[Version, list[str]]] = []
     for entry in releases:
+        if not isinstance(entry, dict):
+            continue
         try:
             version = Version(str(entry.get("version")))
-        except (InvalidVersion, AttributeError):
+        except InvalidVersion:
             continue
-        if low < version <= high:
-            picked.append((version, [str(c) for c in entry.get("changes") or []]))
+        changes = entry.get("changes")
+        if low < version <= high and isinstance(changes, list):
+            picked.append((version, [str(c) for c in changes]))
     picked.sort(key=lambda p: p[0], reverse=True)
     return [change for _, changes in picked for change in changes]
 
@@ -124,13 +129,17 @@ def group_titles(titles: list[str]) -> dict[str, list[str]]:
 
 
 def changes_for_host(
-    host_commit: str | None, host_version: str | None, target_commit: str
+    host_commit: str | None,
+    host_version: str | None,
+    target_commit: str | None,
+    target_version: str | None = None,
 ) -> dict[str, list[str]] | None:
     """The banner's "What's new": changes between the host's build and the target.
 
     Commits first: when the host reports a commit that the list covers, the list
     holds exactly the commits after it up to the target. Otherwise, a host on an
-    older release gets the changelog entries of the releases since its version.
+    older release gets the changelog entries of the releases since its version, up to
+    ``target_version`` (no release fallback without one: the range would be a guess).
 
     :returns: ``{"features": [...], "fixes": [...]}``, or ``None`` when no list is
         configured or available, or it holds no feature or fix.
@@ -141,24 +150,12 @@ def changes_for_host(
         return None
     titles: list[str] | None = None
     commits = data.get("commits")
-    if host_commit and isinstance(commits, list):
+    if host_commit and target_commit and isinstance(commits, list):
         titles = commit_range(commits, host_commit, target_commit)
     releases = data.get("releases")
-    if titles is None and host_version and isinstance(releases, list) and releases:
-        newest = max(
-            (str(r.get("version")) for r in releases if isinstance(r, dict)),
-            key=lambda v: Version(v) if _valid(v) else Version("0"),
-        )
-        titles = release_range(releases, host_version, newest)
+    if titles is None and host_version and target_version and isinstance(releases, list):
+        titles = release_range(releases, host_version, target_version)
     if titles is None:
         return None
     grouped = group_titles(titles)
     return grouped if grouped["features"] or grouped["fixes"] else None
-
-
-def _valid(version: str) -> bool:
-    try:
-        Version(version)
-    except InvalidVersion:
-        return False
-    return True
