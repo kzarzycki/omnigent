@@ -13978,7 +13978,7 @@ def inherited_labels(source: Conversation | None) -> dict[str, str]:
     return {
         key: value
         for key, value in (source.labels or {}).items()
-        if key.startswith(INHERITED_LABEL_PREFIX)
+        if key.startswith(INHERITED_LABEL_PREFIX) and value
     }
 
 

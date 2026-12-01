@@ -106,8 +106,8 @@ class SysSessionUpdateTool(Tool):
             "actions; pass only the fields to change. project files the session into a "
             'project by name; a project that does not exist yet is created, and "" '
             "removes the session from its project. title renames it. pinned pins or "
-            "unpins it for the user. labels sets non-empty user label values and "
-            'deletes keys set to "" (reserved keys, omnigent.pinned, and '
+            "unpins it for the user. labels sets user label values "
+            "(reserved keys, omnigent.pinned, and "
             "omnigent.project are refused). archived: true archives it, which stops its "
             "runner (except direct sub-agent children, whose parent runner stays up) "
             "and unpins it, so a running session's turn ends; archived: false restores "
@@ -164,7 +164,7 @@ class SysSessionUpdateTool(Tool):
                             "additionalProperties": {"type": "string"},
                             "description": (
                                 "Optional user label updates mapping key to value. "
-                                'Non-empty string sets the label; "" deletes the key. '
+                                "Sets each label to the given string. "
                                 "Refuses omnigent.pinned, omnigent.project, and "
                                 "server-reserved/cost-control/bypass keys."
                             ),

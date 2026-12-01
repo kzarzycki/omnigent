@@ -329,6 +329,9 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 #: destructive, cross-session, browser, mutation, or non-framework tool still
 #: requires approval in codex.
 CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "sys_files_download": "Reads workspace files into the file store; requires approval in codex.",
+    "sys_files_list": "Reads workspace files into the file store; requires approval in codex.",
+    "sys_files_upload": "Reads workspace files into the file store; requires approval in codex.",
     # Desktop browser control
     "browser_check": "Drives the user's desktop browser; requires approval in codex.",
     "browser_click": "Drives the user's desktop browser; requires approval in codex.",

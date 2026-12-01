@@ -4846,6 +4846,7 @@ async def test_launch_removes_env_file_when_tmux_spawn_fails(
             create_subprocess_exec=failing_spawn,
             subprocess=asyncio.subprocess,
             to_thread=asyncio.to_thread,
+            create_task=asyncio.create_task,
         ),
     )
     instance = TerminalInstance(

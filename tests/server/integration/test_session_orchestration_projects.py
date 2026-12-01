@@ -1031,7 +1031,7 @@ async def test_sys_session_update_labels_set_delete_and_server_guards(auth_clien
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
 
-    # Set non-empty labels, then delete one with "" and verify DB removes the key.
+    # Set labels through the tool and verify the DB holds them.
     added = await _project_tool(
         auth_client,
         source,
@@ -1042,18 +1042,6 @@ async def test_sys_session_update_labels_set_delete_and_server_guards(auth_clien
     assert added["status"] == "updated", added
     assert store.get_conversation(target["id"]).labels.get("env") == "prod"
     assert store.get_conversation(target["id"]).labels.get("temp") == "remove"
-
-    deleted = await _project_tool(
-        auth_client,
-        source,
-        "sys_session_update",
-        session_id=target["id"],
-        labels={"temp": ""},
-    )
-    assert deleted["status"] == "updated", deleted
-    after_labels = store.get_conversation(target["id"]).labels
-    assert after_labels.get("env") == "prod"
-    assert "temp" not in after_labels
 
     # Server-reserved label refused by server guard through sys_session_update.
     reserved = await _project_tool(
@@ -1140,7 +1128,12 @@ async def test_sys_session_update_archives_direct_sub_agent_child_leaving_parent
         session_id=child.id,
         archived=True,
     )
-    assert archived_child == {"session_id": child.id, "status": "updated", "archived": True}
+    assert archived_child == {
+        "session_id": child.id,
+        "status": "updated",
+        "archived": True,
+        "closed": True,
+    }
     assert store.get_conversation(child.id).archived is True
     await asyncio.wait_for(asyncio.gather(*list(orchestration._detached_stop_tasks)), 5)
     assert stopped_host_runners == []

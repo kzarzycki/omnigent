@@ -15,7 +15,6 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_LABEL_KEY,
-    SIDE_CHAT_LABEL_KEY,
 )
 from omnigent.tools.builtins.session_projects import (
     MAX_LISTED_SESSIONS,
@@ -426,7 +425,7 @@ def _session_changes(
         payload["archived"] = changes["archived"]
     if "labels" in changes:
         for key, value in changes["labels"].items():
-            if value == "" or labels.get(key) != value:
+            if labels.get(key) != value:
                 patch_labels[key] = value
     if patch_labels:
         payload["labels"] = patch_labels
@@ -496,28 +495,14 @@ def _unchecked_server_error(tool_name: str, where: str) -> str:
     )
 
 
-def _is_direct_sub_agent_child(target: dict[str, Any], source_id: str) -> bool:
-    """Whether *target* is a direct non-side-chat ``sub_agent`` child of *source_id*."""
-    labels = target.get("labels") or {}
-    if labels.get(SIDE_CHAT_LABEL_KEY) == "1" or target.get("side_chat_parent_id"):
-        return False
-    return target.get("kind") == "sub_agent" and _same_session(
-        target.get("parent_session_id"), source_id
-    )
-
-
 async def _shares_runner(
     client: httpx.AsyncClient, target: dict[str, Any], source_id: str
 ) -> bool:
     """Whether archiving *target* would stop the calling session's runner too.
 
     A side chat can run on its parent's runner, so the archive stop of one
-    tears down the other. Direct ``sub_agent`` children are exempt because the
-    server's ``_owns_host_runner`` guard keeps their parent's runner running.
-    An unreadable caller counts as shared.
+    tears down the other. An unreadable caller counts as shared.
     """
-    if _is_direct_sub_agent_child(target, source_id):
-        return False
     runner_id = target.get("runner_id")
     if not runner_id:
         return False

@@ -95,7 +95,9 @@ const UsagePage = withPageView(
 );
 const GrantsPage = withPageView(
   "grants",
-  lazy(() => import("@/pages/GrantsPage").then((m) => ({ default: m.GrantsPage }))),
+  withPaneLoading(
+    lazy(() => import("@/pages/GrantsPage").then((m) => ({ default: m.GrantsPage }))),
+  ),
 );
 const TaskDetailPage = withPageView(
   "tasks.detail",

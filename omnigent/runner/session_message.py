@@ -81,7 +81,7 @@ async def execute_message_tool(
         )
     unarchive = args.get("unarchive", False)
     if not isinstance(unarchive, bool):
-        return json.dumps({"error": "unarchive must be a boolean"})
+        return _failed_send("unarchive must be a boolean", "refused")
     if client is None or source_id is None:
         return _failed_send("Session messaging requires an authenticated runner", "refused")
     if not peer_session_messaging_enabled():
@@ -105,13 +105,12 @@ async def execute_message_tool(
         headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
         response = await client.post(path, headers=headers, json=payload, timeout=60)
         error_code, error_message = _extract_structured_error(response)
-        if error_code in _STRUCTURED_REFUSAL_CODES:
-            return json.dumps(
-                {
-                    "error": error_message or "Session message refused",
-                    "error_code": error_code,
-                    "detail": response.text[:1000],
-                }
+        if error_code is not None and error_code in _STRUCTURED_REFUSAL_CODES:
+            return _failed_send(
+                error_message or "Session message refused",
+                "refused",
+                error_code=error_code,
+                detail=response.text[:1000],
             )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")

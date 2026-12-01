@@ -48,6 +48,15 @@ _MCP_SERVER_NAME = "omnigent"
 #: to each exclusion's reason. All other relay tools remain governed by
 #: Omnigent's server-side TOOL_CALL policy and elicitation gate.
 CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "sys_files_download": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "sys_files_list": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "sys_files_upload": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
     "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
     "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
     "sys_session_resolve_elicitation": (

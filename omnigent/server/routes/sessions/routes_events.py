@@ -1720,7 +1720,7 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
-                allow_archived_target=True,
+                allow_archived_target=unarchive_target,
             )
             from omnigent.server.session_orchestration import orchestration_message
 
@@ -1734,11 +1734,6 @@ def register_events_routes(
                 }
             )
             if conv.archived:
-                if not unarchive_target:
-                    raise OmnigentError(
-                        "Target session is archived. Pass unarchive=true to unarchive and deliver.",
-                        code=ErrorCode.SESSION_ARCHIVED,
-                    )
                 await asyncio.to_thread(
                     conversation_store.update_conversation, session_id, archived=False
                 )

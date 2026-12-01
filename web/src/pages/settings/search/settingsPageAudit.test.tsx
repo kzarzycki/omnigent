@@ -1343,6 +1343,8 @@ const ALL_AUDITS: ScenarioAudits = {
  * for coverage; putting one back is a deliberate change to this list.
  */
 const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
+  credentials: "No catalog entries yet; its controls are in the unowned baseline.",
+  passkeys: "No catalog entries yet; its controls are in the unowned baseline.",
   sharing:
     "The scope radios' help buttons, About Managed hosts only and About All sessions, have no owner: no rule owns a choice's help button, and the source guard doesn't read the label component that draws it.",
   policies:

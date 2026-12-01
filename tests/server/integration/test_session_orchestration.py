@@ -4388,19 +4388,19 @@ async def test_session_message_archived_refuses_by_default_and_unarchives_when_r
     orchestration._pending_archive_stops[target["id"]] = pending_stop
     try:
         refused = await _send(auth_client, source, target, "Wake up")
-        assert refused["error_code"] == "session_archived", refused
+        assert refused["delivery"] == "refused", refused
+        assert "archived" in refused["error"] or "archived" in refused["detail"], refused
         assert store.get_conversation(target["id"]).archived is True
         assert not captured.get("posts")
         assert not pending_stop.cancelled()
 
-        # Direct HTTP check verifies HTTP 409 and structured error code.
+        # Without unarchive the server refuses with upstream's 403.
         raw = await auth_client.post(
             f"/v1/sessions/{target['id']}/events",
             headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
             json={"type": "session_message", "data": {"message": "Wake up"}},
         )
-        assert raw.status_code == 409, raw.text
-        assert raw.json()["error"]["code"] == "session_archived"
+        assert raw.status_code == 403, raw.text
         assert store.get_conversation(target["id"]).archived is True
 
         # unarchive=true unarchives, cancels pending archive stop, and delivers.
