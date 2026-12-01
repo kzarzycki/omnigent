@@ -2726,10 +2726,16 @@ def register_events_routes(
             # TUI budget, not the 5s default: the claude-native handler
             # drives a delivery-verified slash-command inject, and a timeout
             # here would surface as an error mid-TUI-compact.
+            # Optional focus text for harnesses whose compact command takes one; a
+            # runner that predates it ignores the field.
+            compact_event: dict[str, Any] = {"type": _COMPACT_TYPE}
+            compact_instructions = body.data.get("instructions")
+            if isinstance(compact_instructions, str) and compact_instructions.strip():
+                compact_event["instructions"] = " ".join(compact_instructions.split())[:2000]
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
-                {"type": _COMPACT_TYPE},
+                compact_event,
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
             if runner_result is not None and runner_result.status_code == 200:
@@ -2759,7 +2765,7 @@ def register_events_routes(
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
-                        {"type": _COMPACT_TYPE},
+                        compact_event,
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
                     if runner_result is not None and runner_result.status_code == 200:
