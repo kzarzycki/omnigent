@@ -343,7 +343,7 @@ OMNIGENT_ANDROID_ASSET_LINKS_PACKAGE=ai.omnigent.android         # optional, thi
 ```
 
 Get a fingerprint with `keytool -list -v -keystore <keystore>` (or Play Console > App signing).
-Unset, the route 404s. For a self-hosted origin such as `https://cc-experiments.taile39822.ts.net:6767`
+Unset, the route 404s. For a self-hosted origin such as `https://omnigent.example.ts.net:6767`
 the file must be reachable at that origin's `/.well-known/assetlinks.json` over HTTPS. The passkey's
 RP ID is that hostname, so OIDC/SSO sign-in is unaffected (it uses the separate Auth Tab flow).
 Fallback: if the WebView is too old or no statement is configured, finish passkey enrolment in Chrome.
