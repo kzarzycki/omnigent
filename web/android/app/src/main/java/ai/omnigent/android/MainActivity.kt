@@ -903,6 +903,7 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
+            WebAuthnSupport.enable(settings)
 
             webViewClient =
                 OmnigentWebViewClient(

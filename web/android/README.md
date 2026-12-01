@@ -329,3 +329,21 @@ builds are unaffected. Change the target track via `track.set(...)` in
 > debug APK with 0 lint errors (JDK 17, Gradle 9.3 wrapper, `compileSdk 36`).
 > Implementation for omnigent-ai/omnigent#1604; not yet exercised on a device
 > (no runtime/instrumented testing here), so treat device behavior as unverified.
+
+## Passkeys (WebAuthn) in the app WebView
+
+The WebView calls `WebSettingsCompat.setWebAuthenticationSupport(..., WEB_AUTHENTICATION_SUPPORT_FOR_APP)`
+(see `WebAuthnSupport.kt`) so `navigator.credentials.create()/get()` reach Credential Manager
+(Google Password Manager, 1Password). Android only allows this when the server's origin vouches for the
+app via Digital Asset Links, so the Omnigent server serves `/.well-known/assetlinks.json` from env vars:
+
+```
+OMNIGENT_ANDROID_ASSET_LINKS_SHA256="AA:BB:..:FF,11:22:..:99"   # debug + release/Play signing certs
+OMNIGENT_ANDROID_ASSET_LINKS_PACKAGE=ai.omnigent.android         # optional, this is the default
+```
+
+Get a fingerprint with `keytool -list -v -keystore <keystore>` (or Play Console > App signing).
+Unset, the route 404s. For a self-hosted origin such as `https://cc-experiments.taile39822.ts.net:6767`
+the file must be reachable at that origin's `/.well-known/assetlinks.json` over HTTPS. The passkey's
+RP ID is that hostname, so OIDC/SSO sign-in is unaffected (it uses the separate Auth Tab flow).
+Fallback: if the WebView is too old or no statement is configured, finish passkey enrolment in Chrome.
