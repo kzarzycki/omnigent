@@ -100,7 +100,11 @@ from omnigent.server import (
     workflows,
 )
 from omnigent.server.approval_broker import ApprovalBroker
-from omnigent.server.approval_signing import GrantSigner, load_or_generate_grant_signing_key
+from omnigent.server.approval_signing import (
+    GrantSigner,
+    load_or_generate_grant_signing_key,
+    resolve_default_signing_key_dir,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -2997,7 +3001,16 @@ def create_app(
         if resolved_approval_store is not None:
             resolved_approval_broker = ApprovalBroker(
                 resolved_approval_store,
-                GrantSigner(load_or_generate_grant_signing_key(approval_signing_key_dir)),
+                GrantSigner(
+                    load_or_generate_grant_signing_key(
+                        # Never fall back to an in-memory key: it changes on every
+                        # restart and bricks every enforcement point pinned to the
+                        # old kid.
+                        approval_signing_key_dir
+                        if approval_signing_key_dir is not None
+                        else resolve_default_signing_key_dir()
+                    )
+                ),
                 WebAuthnService(),
             )
 

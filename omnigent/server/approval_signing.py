@@ -107,6 +107,29 @@ def _parse_private_key(raw: str) -> Ed25519PrivateKey:
     return Ed25519PrivateKey.from_private_bytes(seed)
 
 
+def resolve_default_signing_key_dir() -> Path:
+    """Return the persistent directory the signing key lives in by default.
+
+    Used when the server is started without an explicit key directory, so a
+    restart reloads the same key (and ``kid``) rather than minting a new one
+    that every pinned enforcement point would reject. Resolution mirrors the
+    server's other persistent state:
+
+    1. The parent of ``OMNIGENT_ADMIN_CREDENTIALS_PATH`` (the Docker volume).
+    2. ``OMNIGENT_DATA_DIR`` (the data-isolation override; pytest sets it).
+    3. ``~/.omnigent``.
+
+    :returns: The directory; not created here.
+    """
+    explicit_creds = os.environ.get("OMNIGENT_ADMIN_CREDENTIALS_PATH", "").strip()
+    if explicit_creds:
+        return Path(explicit_creds).parent
+    data_dir = os.environ.get("OMNIGENT_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir).expanduser()
+    return Path.home() / ".omnigent"
+
+
 def load_or_generate_grant_signing_key(
     data_dir: str | os.PathLike[str] | None = None,
 ) -> Ed25519PrivateKey:
