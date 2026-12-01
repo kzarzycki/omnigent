@@ -2445,8 +2445,10 @@ def create_hosts_router(
             raise HTTPException(
                 status_code=409, detail="an update is already running on this host"
             )
-        target_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
-        target = target_commit[:9]  # display / progress matching only
+        target = str(update["target"])  # display / progress matching
+        deploy_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
+        # The full commit when the target is the deploy's; else the minimum version.
+        frame_target = deploy_commit if deploy_commit and target == deploy_commit[:9] else target
         request_id = secrets.token_hex(8)
         host_registry.record_update_progress(
             host.host_id,
@@ -2463,7 +2465,7 @@ def create_hosts_router(
         try:
             host_registry.send_text(
                 conn,
-                encode_host_frame(HostUpdateFrame(request_id=request_id, target=target_commit)),
+                encode_host_frame(HostUpdateFrame(request_id=request_id, target=frame_target)),
             )
         except ConnectionError as exc:
             host_registry.clear_update_progress(host.host_id)

@@ -65,8 +65,11 @@ def _make_hello(
     capabilities: list[str] | None = None,
     commit: str | None = None,
     stale_adopted_runners: int = 0,
+    version: str = "0.1.0-test",
 ) -> str:
     """Encode a HostHelloFrame for tests.
+
+    :param version: Host version to report, e.g. ``"0.20.0"``.
 
     :param commit: Source-install commit to report, e.g. ``"abc123def"``.
     :param stale_adopted_runners: Adopted runners on another commit, e.g. ``2``.
@@ -82,7 +85,7 @@ def _make_hello(
     """
     return encode_host_frame(
         HostHelloFrame(
-            version="0.1.0-test",
+            version=version,
             frame_protocol_version=1,
             name=name,
             configured_harnesses=configured_harnesses,
@@ -170,6 +173,7 @@ async def _connect_host(
     capabilities: list[str] | None = None,
     commit: str | None = None,
     stale_adopted_runners: int = 0,
+    version: str = "0.1.0-test",
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -200,6 +204,7 @@ async def _connect_host(
                 capabilities,
                 commit,
                 stale_adopted_runners,
+                version,
             ),
         },
     )
@@ -2289,6 +2294,41 @@ async def test_update_now_sends_only_the_target_and_reports_each_state(
         "message": "signature check failed",
         "exit_code": 3,
     }
+
+
+async def test_update_now_targets_the_minimum_version_without_a_deploy_commit(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A host below ``OMNIGENT_MIN_HOST_VERSION`` with no deploy commit set is sent the
+    minimum version as its target, and its "updating" progress survives in the listing.
+
+    The banner offers "Update now" there; a click that sent an empty target or
+    dropped the progress would leave the host unaimed or the banner blank.
+    """
+    monkeypatch.delenv("OMNIGENT_DEPLOY_COMMIT", raising=False)
+    monkeypatch.setenv("OMNIGENT_MIN_HOST_VERSION", "0.24.0")
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(
+        app,
+        registry,
+        _UPDATER_HOST_ID,
+        capabilities=[CAP_SELF_UPDATE],
+        commit="1a2b3c4d5",
+        version="0.20.0",
+    )
+
+    clicked = await _click_update(app)
+    assert clicked.status_code == 202, clicked.text
+    assert clicked.json()["target"] == "0.24.0"
+    sent = await comm.receive_output(timeout=budget(1.0))
+    frame = decode_host_frame(sent["text"])
+    assert isinstance(frame, HostUpdateFrame)
+    assert frame.target == "0.24.0"
+    update = (await _updater_host_listing(app))["update"]
+    assert update["target"] == "0.24.0"
+    assert update["progress"] == {"state": "updating", "message": "", "exit_code": None}
 
 
 async def test_update_now_refused_without_updater_capability(
