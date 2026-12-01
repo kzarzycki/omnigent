@@ -82,14 +82,30 @@ async def _call(server: _Server, harness: str, timing: CompactTiming = _FAST, **
     return out
 
 
-async def test_nothing_is_sent_until_the_session_has_been_idle_twice() -> None:
+async def test_the_supported_harnesses_are_pinned() -> None:
+    assert COMPACT_HARNESSES == {
+        "claude-native",
+        "claude-sdk",
+        "codex-native",
+        "opencode-native",
+        "cursor-native",
+        "pi-native",
+        "hermes-native",
+        "qwen-native",
+        "devin-native",
+    }
+    assert COMPACT_INSTRUCTION_HARNESSES == {"claude-native", "claude-sdk"}
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "claude-sdk"])
+async def test_nothing_is_sent_until_the_session_has_been_idle_twice(harness: str) -> None:
     server = _Server(["running", "running", "idle", "idle"])
 
-    answer = await _call(server, "claude-native", instructions="keep   the\nplan")
+    answer = await _call(server, harness, instructions="keep   the\nplan")
 
     assert answer == {
         "scheduled": True,
-        "harness": "claude-native",
+        "harness": harness,
         "runs": "after_turn",
         "instructions_applied": True,
         "resume_scheduled": False,
@@ -176,6 +192,8 @@ async def test_resume_is_still_sent_when_the_compact_event_is_refused() -> None:
     await _call(server, "claude-native", resume="go on")
 
     assert [e["type"] for e in server.events] == ["compact", "message"]
+    # Compaction never started, so nothing waits for a new item: only the baseline lookup ran.
+    assert server.log.count(("items", None)) == 1
 
 
 async def test_resume_is_still_sent_when_no_compaction_item_ever_appears() -> None:
@@ -186,13 +204,17 @@ async def test_resume_is_still_sent_when_no_compaction_item_ever_appears() -> No
     assert [e["type"] for e in server.events] == ["compact", "message"]
 
 
-async def test_no_resume_means_no_message_and_blank_resume_counts_as_none() -> None:
+async def test_no_resume_means_no_message_and_blank_resume_counts_as_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     server = _Server()
 
     answer = await _call(server, "claude-native", resume="   ")
 
     assert answer["resume_scheduled"] is False
     assert [e["type"] for e in server.events] == ["compact"]
+    assert server.log.count(("items", None)) == 0
+    assert "failed" not in caplog.text
 
 
 async def test_a_second_call_before_the_boundary_replaces_the_first() -> None:

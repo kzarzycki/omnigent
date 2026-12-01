@@ -4300,6 +4300,58 @@ def _build_claude_sdk_compact_app(
 
 
 @pytest.mark.asyncio
+async def test_events_compact_on_claude_sdk_with_instructions_dispatches_them_standalone() -> None:
+    """Focus text rides the synthesized ``/compact <focus>`` turn, which still drains on its own."""
+    frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    app, _pm, hc = _build_claude_sdk_compact_app(frames)
+
+    sid = "b7d4e5f60718293a4b5c6d7e8f901299"
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "compact", "instructions": "keep the plan"},
+        )
+        for _ in range(100):
+            if hc.posted_bodies:
+                break
+            await asyncio.sleep(0.02)
+        assert resp.status_code == 200, resp.text
+        assert _body_carries_text(hc.posted_bodies[0], "/compact keep the plan")
+
+        # A buffered focused compact is not coalesced behind a later message.
+        hc.posted_bodies.clear()
+        app.state.session_message_buffers[sid] = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "/compact keep the plan"}],
+                "conversation_id": sid,
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "a follow-up message"}],
+                "conversation_id": sid,
+            },
+        ]
+        await app.state.check_and_start_next_turn(sid)
+        for _ in range(200):
+            if len(hc.posted_bodies) >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+    assert len(hc.posted_bodies) == 2
+
+
+@pytest.mark.asyncio
 async def test_events_compact_on_claude_sdk_publishes_in_progress_up_front() -> None:
     """A claude-sdk `/compact` publishes `response.compaction.in_progress` at once.
 
