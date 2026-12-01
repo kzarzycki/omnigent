@@ -650,6 +650,17 @@ def test_migrated_rows_keep_working_after_the_switch(db_uri: str, merge: bool) -
                 expires_at=10_000_000_000,
             )
         )
+        session.add(
+            SqlAccountToken(
+                id="tok_stale",
+                kind=encode_account_token_kind("invite"),
+                user_id="alice",
+                account_generation="revoked-generation",
+                created_by="alice",
+                created_at=1,
+                expires_at=10_000_000_000,
+            )
+        )
         session.commit()
 
     remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False, force=merge)
@@ -664,6 +675,12 @@ def test_migrated_rows_keep_working_after_the_switch(db_uri: str, merge: bool) -
             (SqlAccountToken, "tok_1"),
         ):
             assert session.get(model, (0, key)).account_generation == new_generation
+        # A row revoked before the move stays revoked.
+        stale = session.get(SqlAccountToken, (0, "tok_stale"))
+        assert (stale.user_id, stale.account_generation) == (
+            "alice@example.com",
+            "revoked-generation",
+        )
     with account_checks_scope(False):
         assert not asyncio.run(
             _owner_is_deleted(SimpleNamespace(permission_store=perms), tasks.get(task.id))
