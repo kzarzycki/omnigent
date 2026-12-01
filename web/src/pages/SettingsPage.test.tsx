@@ -17,7 +17,8 @@ import {
 } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import type * as IdentityApi from "@/lib/identity";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_CORNERS_STORAGE_KEY, paneCornersPreference } from "@/lib/paneCornersPreference";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -82,6 +83,7 @@ const mocks = vi.hoisted(() => ({
   projectKanban: false,
   floatingComposer: false,
   circuitBreaker: false,
+  workspaceSidebarV2: false,
   nestedAgents: false,
   advisorAvailable: false,
   authenticatedFetch: vi.fn(),
@@ -128,6 +130,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           features: {
             project_kanban: mocks.projectKanban,
             floating_composer: mocks.floatingComposer,
+            workspace_sidebar_v2: mocks.workspaceSidebarV2,
           },
         },
 }));
@@ -380,6 +383,7 @@ beforeEach(() => {
   mocks.projectKanban = false;
   mocks.floatingComposer = false;
   mocks.circuitBreaker = false;
+  mocks.workspaceSidebarV2 = false;
   mocks.nestedAgents = false;
   mocks.advisorAvailable = false;
   mocks.authenticatedFetch.mockReset();
@@ -410,6 +414,20 @@ afterEach(() => {
     if (property.startsWith("--custom-")) document.documentElement.style.removeProperty(property);
   }
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
+});
+
+describe("Keyboard shortcuts", () => {
+  it("offers a search field, and lets Settings search reveal every row", () => {
+    renderPage("/settings/shortcuts");
+
+    expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeTruthy();
+    expect(screen.getAllByRole("searchbox", { name: "Search shortcuts" })).toHaveLength(1);
+    const row = (label: string) => screen.getByText(label, { selector: "span" }).closest("li");
+    expect(row("Open command palette")?.getAttribute("data-settings-item")).toBe(
+      "shortcut.palette.commands",
+    );
+    expect(row("Stop response")?.getAttribute("data-settings-item")).toBe("shortcut.response.stop");
+  });
 });
 
 describe("Import sessions", () => {
@@ -1247,6 +1265,19 @@ describe("SettingsPage", () => {
       setServerDefaultPalette(DEFAULT_PALETTE);
       setServerDefaultCustomTheme(DEFAULT_CUSTOM_THEME);
     }
+  });
+
+  it("saves this device's Pane corners choice from its dropdown, where the design exists", () => {
+    mocks.workspaceSidebarV2 = true;
+    onTestFinished(() => void paneCornersPreference.write("automatic"));
+    renderPage("/settings/appearance");
+    const select = screen.getByTestId("pane-corners-select") as HTMLSelectElement;
+    expect(select.value).toBe("automatic");
+
+    fireEvent.change(select, { target: { value: "floating" } });
+    expect(select.value).toBe("floating");
+    expect(paneCornersPreference.read()).toBe("floating");
+    expect(localStorage.getItem(PANE_CORNERS_STORAGE_KEY)).toContain("floating");
   });
 
   it("creates and applies a custom theme when a guided color control changes", () => {
