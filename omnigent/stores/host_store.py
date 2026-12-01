@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
+    InvalidUuidError,
     SqlConversationMetadata,
     SqlHost,
     SqlPreference,
@@ -238,6 +239,7 @@ def delete_host_in_session(session: Session, row: SqlHost) -> Host:
         return deleted
     row.token_hash = None
     row.token_expires_at = None
+    row.osudo_token_hash = None
     row.status = encode_host_status("offline")
     row.deleted_at = row.deleted_at or now_epoch()
     return _row_to_host(row)
@@ -1705,6 +1707,107 @@ class HostStore:
             return had_token
 
         return run_write_transaction(self._session_immediate, "revoke_external_host_token", write)
+
+    def resolve_osudo_token(self, host_id: str, token: str) -> Host | None:
+        """Resolve a dedicated per-host ``osudo`` token for ``omnigent-sudo-gate``.
+
+        Fails closed if the host is deleted, has no ``osudo`` token, the digest
+        does not match, or the owning account has been deleted.
+        """
+        if not host_id or not token:
+            return None
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError:
+            return None
+        with self._session("resolve_osudo_token") as session:
+            row = session.execute(
+                select(SqlHost).where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == canonical_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+            ).scalar_one_or_none()
+            if row is None or row.osudo_token_hash is None:
+                return None
+            if not hmac.compare_digest(row.osudo_token_hash, hash_host_launch_token(token)):
+                return None
+            user_row = session.get(SqlUser, (current_workspace_id(), row.user_id))
+            if user_row is not None and user_row.deleted_at is not None:
+                return None
+            return _row_to_host(row)
+
+    def set_osudo_token(
+        self,
+        host_id: str,
+        user_id: str,
+        token: str,
+        *,
+        name: str | None = None,
+    ) -> Host:
+        """Mint or rotate a dedicated per-host ``osudo`` token without touching ``token_hash``."""
+        canonical_id = uuid_to_bytes(host_id).hex()
+        now = now_epoch()
+        token_hash = hash_host_launch_token(token)
+
+        def write(session: Session) -> Host:
+            generation = require_active_account(session, user_id)
+            row = session.get(
+                SqlHost, (current_workspace_id(), canonical_id), with_for_update=True
+            )
+            if row is not None:
+                if row.deleted_at is not None:
+                    raise OmnigentError("host has been deleted", code=ErrorCode.CONFLICT)
+                if row.user_id != user_id:
+                    raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+                row.osudo_token_hash = token_hash
+                row.account_generation = generation
+                row.updated_at = now
+                if name:
+                    row.name = name
+                session.flush()
+                return _row_to_host(row)
+
+            row = SqlHost(
+                account_generation=generation,
+                host_id=canonical_id,
+                name=(name or canonical_id)[:64],
+                user_id=user_id,
+                status=encode_host_status("offline"),
+                created_at=now,
+                updated_at=now,
+                token_hash=None,
+                token_expires_at=None,
+                osudo_token_hash=token_hash,
+                sandbox_provider=None,
+                sandbox_id=None,
+                terminating_sandbox_id=None,
+            )
+            session.add(row)
+            session.flush()
+            return _row_to_host(row)
+
+        return run_write_transaction(self._session_immediate, "set_host_osudo_token", write)
+
+    def revoke_osudo_token(self, host_id: str, user_id: str) -> bool:
+        """Revoke a host's dedicated ``osudo`` token without disturbing its tunnel token."""
+        canonical_id = uuid_to_bytes(host_id).hex()
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            row = session.get(
+                SqlHost, (current_workspace_id(), canonical_id), with_for_update=True
+            )
+            if row is None or row.deleted_at is not None:
+                raise OmnigentError("host not found", code=ErrorCode.NOT_FOUND)
+            if row.user_id != user_id:
+                raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+            had_token = row.osudo_token_hash is not None
+            row.osudo_token_hash = None
+            session.flush()
+            return had_token
+
+        return run_write_transaction(self._session_immediate, "revoke_host_osudo_token", write)
 
     def admit_launch(
         self,

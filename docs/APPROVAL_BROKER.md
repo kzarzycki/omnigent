@@ -51,3 +51,12 @@ grants can be inspected and revoked from the **Grants** page or
   challenges are stored in server process memory in Stage 1. Multi-replica
   deployments are not supported for in-flight approval requests or WebAuthn
   challenges without routing all approval traffic to a single server process.
+
+## Stage 2: Passkey-gated `sudo` (`osudo` + `omnigent-sudo-gate`)
+
+Host-side `sudo` gating uses stock `/usr/bin/sudo` (`/etc/sudoers.d/omnigent`)
+together with `/usr/local/libexec/omnigent-sudo-gate` and a dedicated
+least-privilege per-host `osudo` token (`POST/DELETE /v1/hosts/{host_id}/osudo-token`).
+See [`docs/OSUDO.md`](OSUDO.md) for the two-layer trust model, installation,
+and verification details.
+
