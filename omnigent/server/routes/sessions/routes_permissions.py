@@ -19,7 +19,6 @@ from omnigent.entities import (
     Agent,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -448,7 +447,6 @@ def _to_agent_object(
             terminals = (
                 list(terminals_override)
                 if terminals_override is not None
-                and native_coding_agent_for_agent_name(loaded.spec.name) is not None
                 else list(loaded.spec.terminals or {})
             )
             # Bundled suggestions stay available while the host catalog loads.

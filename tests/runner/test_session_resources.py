@@ -1351,11 +1351,8 @@ async def test_create_terminal_rejects_unavailable_native_shell(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A mixed-version request cannot silently substitute another shell."""
-    from omnigent.inner.datamodel import AgentDef
-    from omnigent.native.native_coding_agents import (
-        CLAUDE_NATIVE_AGENT_NAME,
-        native_shell_terminal_specs,
-    )
+    from omnigent.native.native_coding_agents import native_shell_terminal_specs
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
 
     fish = tmp_path / "nix-profile" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
@@ -1365,15 +1362,17 @@ async def test_create_terminal_rejects_unavailable_native_shell(
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr("omnigent._platform._INTERACTIVE_SHELL_DIRS", ())
 
-    agent = AgentDef(
-        name=CLAUDE_NATIVE_AGENT_NAME,
+    agent = AgentSpec(
+        spec_version=1,
+        name="custom-native",
+        executor=ExecutorSpec(config={"harness": "claude-native"}),
         terminals=native_shell_terminal_specs(["fish"]),
     )
 
     async def _session_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_native"})
 
-    async def _resolver(agent_id: str, session_id: str) -> AgentDef:
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
         return agent
 
     server_client = httpx.AsyncClient(

@@ -124,12 +124,18 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     """Custom agent terminals remain authored while native fallbacks change."""
     from types import SimpleNamespace
 
-    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
-
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
-    native = SimpleNamespace(name=CLAUDE_NATIVE_AGENT_NAME, terminals={"bash": object()})
+    native = SimpleNamespace(
+        name="custom-native",
+        executor=SimpleNamespace(harness_kind="claude-native"),
+        terminals={"bash": object()},
+    )
     custom_terminal = object()
-    custom = SimpleNamespace(name="custom", terminals={"project": custom_terminal})
+    custom = SimpleNamespace(
+        name="claude-native-ui",
+        executor=SimpleNamespace(harness_kind="claude-sdk"),
+        terminals={"project": custom_terminal},
+    )
 
     _apply_host_interactive_shells(native)
     _apply_host_interactive_shells(custom)
