@@ -45,6 +45,43 @@ describe("HostUpdateBanner", () => {
     expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
   });
 
+  it("says from when the update is required, before the date", () => {
+    state.hosts = [
+      host({
+        update: {
+          current: "0.19.0",
+          target: "0.20.0",
+          command: "update-host.sh",
+          minimum: "0.20.0",
+          required_from: "2026-12-15T00:00:00+00:00",
+          required: false,
+        },
+      }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText(/zarz-mbp must update by .*2026/)).toBeTruthy();
+    expect(screen.getByText(/new sessions need 0\.20\.0 or newer/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
+  });
+
+  it("says new sessions are refused once the minimum is enforced", () => {
+    state.hosts = [
+      host({
+        update: {
+          current: "0.19.0",
+          target: "0.20.0",
+          command: "update-host.sh",
+          minimum: "0.20.0",
+          required_from: null,
+          required: true,
+        },
+      }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText("zarz-mbp must update to start new sessions.")).toBeTruthy();
+    expect(screen.getByText(/Running sessions are not affected/)).toBeTruthy();
+  });
+
   it("shows no command when the deploy sets none", () => {
     state.hosts = [host({ update: { current: "1a2b3c4d5", target: "c25ddceb8", command: null } })];
     render(<Banner />);
