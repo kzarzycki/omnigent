@@ -3165,8 +3165,12 @@ def register_core_routes(
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
             with shared_read_scope():
-                page = _list_page_without_side_chats(
-                    _list_store_page, limit, allow_reread=before is None
+                page = (
+                    _list_store_page(limit)
+                    if include_side_chats
+                    else _list_page_without_side_chats(
+                        _list_store_page, limit, allow_reread=before is None
+                    )
                 )
                 boundary_row = page.data[-1] if page.data else None
                 page_boundary = (

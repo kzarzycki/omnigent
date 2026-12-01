@@ -213,10 +213,12 @@ def test_the_whole_read_stays_within_the_gh_call_cap(monkeypatch: pytest.MonkeyP
 def test_a_read_on_an_enterprise_host_stays_within_the_gh_call_cap(
     monkeypatch: pytest.MonkeyPatch, status_json: bool
 ) -> None:
-    """The sign-in check there can ask for the listing, its fallback, then the host."""
+    """With no token, the sign-in check asks for the listing, its fallback, then the host."""
     monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "github.example.com")
     monkeypatch.setattr(github_stack, "MAX_DEPTH", 50)
     graph = StackGraph(monkeypatch, _chain(github_stack.MAX_GH_CALLS + 5), current=1)
+    # A readable token proves the host without the sign-in check, so there is none.
+    graph.token_readable = False
     graph.status_json = status_json
 
     stack = github_stack.pull_request_stack("/workspace", _reference(1, "github.example.com"))

@@ -8619,7 +8619,6 @@ async def _collect_global_sessions(
                 "runner_id": r.get("runner_id"),
                 "runner_online": _RUNNER_ONLINE_SIZING_PLACEHOLDER,
                 "host_id": r.get("host_id"),
-                "created_at": r.get("created_at"),
                 "updated_at": r.get("updated_at"),
                 "parent_session_id": r.get("parent_session_id"),
                 "family": r.get("family"),
