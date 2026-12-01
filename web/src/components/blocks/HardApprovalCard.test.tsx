@@ -2,12 +2,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { HardApprovalCard } from "./HardApprovalCard";
+import type * as ApprovalsApi from "@/lib/approvalsApi";
 import type { PendingHardApproval } from "@/lib/approvalsApi";
 
 const mockHostFetch = vi.fn();
 vi.mock("@/lib/host", () => ({
   hostFetch: (...args: unknown[]) => mockHostFetch(...args),
 }));
+const mockGoToSignIn = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/approvalsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof ApprovalsApi>()),
+  goToSignIn: mockGoToSignIn,
+}));
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
 const SAMPLE_REQUEST: PendingHardApproval = {
   id: "apr_test123",
@@ -245,5 +258,132 @@ describe("HardApprovalCard", () => {
     expect(screen.queryByRole("radio", { name: "1 hour" })).toBeNull();
     expect(screen.queryByRole("radio", { name: "Until revoked" })).toBeNull();
     expect(screen.queryByRole("radio", { name: "Everywhere" })).toBeNull();
+  });
+});
+
+describe("HardApprovalCard step-up without a passkey", () => {
+  beforeEach(() => {
+    mockHostFetch.mockReset();
+    mockGoToSignIn.mockReset();
+    sessionStorage.clear();
+    window.history.replaceState(null, "", "/inbox");
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("offers sign-in (not a passkey) and leaves for the IdP with the chosen options remembered", async () => {
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ step_up_id: "stepup_1", login_url: "/auth/login?reauth=1&step_up=stepup_1" }),
+    );
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["oidc"] }} />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("button", { name: /approve with passkey/i })).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "1 hour" }));
+    fireEvent.click(screen.getByRole("button", { name: /approve with sign-in/i }));
+
+    await waitFor(() =>
+      expect(mockGoToSignIn).toHaveBeenCalledWith("/auth/login?reauth=1&step_up=stepup_1"),
+    );
+    const [url, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/v1/approvals/requests/apr_test123/step-up/oidc");
+    expect(JSON.parse(init.body as string)).toEqual({
+      duration: "1h",
+      scope: "session",
+      return_to: "/inbox",
+    });
+    expect(JSON.parse(sessionStorage.getItem("omnigent.stepUp.stepup_1") ?? "null")).toEqual({
+      purpose: "approval",
+      request_id: "apr_test123",
+      duration: "1h",
+      scope: "session",
+    });
+  });
+
+  it("finishes the approval with the step-up when the IdP sends the browser back", async () => {
+    sessionStorage.setItem(
+      "omnigent.stepUp.stepup_2",
+      JSON.stringify({
+        purpose: "approval",
+        request_id: "apr_test123",
+        duration: "1h",
+        scope: "host",
+      }),
+    );
+    window.history.replaceState(null, "", "/inbox?step_up=stepup_2");
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ request_id: "apr_test123", status: "approved", grant: { id: "g" } }),
+    );
+    const onResolved = vi.fn();
+    render(
+      <MemoryRouter>
+        <HardApprovalCard
+          request={{ ...SAMPLE_REQUEST, step_up_methods: ["oidc"] }}
+          onResolved={onResolved}
+        />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(onResolved).toHaveBeenCalledWith("apr_test123", "approved"));
+    const [url, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/v1/approvals/requests/apr_test123/approve");
+    expect(JSON.parse(init.body as string)).toEqual({
+      duration: "1h",
+      scope: "host",
+      step_up_id: "stepup_2",
+    });
+    expect(window.location.search).toBe("");
+    expect(sessionStorage.getItem("omnigent.stepUp.stepup_2")).toBeNull();
+  });
+
+  it("ignores a step-up that belongs to another card", async () => {
+    sessionStorage.setItem(
+      "omnigent.stepUp.stepup_3",
+      JSON.stringify({
+        purpose: "approval",
+        request_id: "apr_other",
+        duration: "once",
+        scope: "session",
+      }),
+    );
+    window.history.replaceState(null, "", "/inbox?step_up=stepup_3");
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["oidc"] }} />
+      </MemoryRouter>,
+    );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(mockHostFetch).not.toHaveBeenCalled();
+  });
+
+  it("approves with the account password", async () => {
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ request_id: "apr_test123", status: "approved", grant: { id: "g" } }),
+    );
+    const onResolved = vi.fn();
+    render(
+      <MemoryRouter>
+        <HardApprovalCard
+          request={{ ...SAMPLE_REQUEST, step_up_methods: ["password"] }}
+          onResolved={onResolved}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /approve with password/i }));
+    fireEvent.change(screen.getByLabelText("Account password"), { target: { value: "hunter2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(onResolved).toHaveBeenCalledWith("apr_test123", "approved"));
+    const [url, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/v1/approvals/requests/apr_test123/approve");
+    expect(JSON.parse(init.body as string)).toEqual({
+      duration: "once",
+      scope: "session",
+      password: "hunter2",
+    });
   });
 });

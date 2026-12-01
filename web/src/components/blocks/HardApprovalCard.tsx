@@ -1,14 +1,31 @@
-import { useState } from "react";
-import { AlertTriangleIcon, KeyRoundIcon, ShieldAlertIcon, XIcon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangleIcon,
+  KeyRoundIcon,
+  LockKeyholeIcon,
+  LogInIcon,
+  ShieldAlertIcon,
+  XIcon,
+} from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   approveHardApproval,
+  beginApprovalOidcStepUp,
+  clearStepUpFromUrl,
+  currentReturnPath,
+  currentStepUpId,
   denyHardApproval,
+  forgetPendingStepUp,
+  goToSignIn,
+  readPendingStepUp,
+  rememberPendingStepUp,
   requestApprovalChallenge,
   type ApprovalDuration,
   type ApprovalScope,
   type PendingHardApproval,
+  type StepUpMethod,
 } from "@/lib/approvalsApi";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -38,6 +55,8 @@ export interface HardApprovalCardProps {
   className?: string;
 }
 
+type Busy = "passkey" | "oidc" | "password" | "denying" | null;
+
 export function HardApprovalCard({ request, onResolved, className }: HardApprovalCardProps) {
   const durations: ApprovalDuration[] =
     request.available_durations?.length > 0
@@ -63,12 +82,51 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
 
   const [duration, setDuration] = useState<ApprovalDuration>(initialDuration);
   const [scope, setScope] = useState<ApprovalScope>(initialScope);
-  const [busy, setBusy] = useState<"approving" | "denying" | null>(null);
+  const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [resolved, setResolved] = useState<"approved" | "denied" | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [password, setPassword] = useState("");
+  const resumedStepUp = useRef(false);
+
+  // Older servers send no methods and accept only passkeys.
+  const methods: StepUpMethod[] = request.step_up_methods ?? ["passkey"];
+  const hasPasskey = methods.includes("passkey");
+  const hasOidc = methods.includes("oidc");
+  const hasPassword = methods.includes("password");
+
+  // Back from an SSO re-authentication started on this card: finish the approval
+  // with the choices made before leaving.
+  useEffect(() => {
+    if (resumedStepUp.current) return;
+    const stepUpId = currentStepUpId();
+    if (!stepUpId) return;
+    const pending = readPendingStepUp(stepUpId);
+    if (pending?.purpose !== "approval" || pending.request_id !== request.id) return;
+    resumedStepUp.current = true;
+    forgetPendingStepUp(stepUpId);
+    clearStepUpFromUrl();
+    setDuration(pending.duration);
+    setScope(pending.scope);
+    setBusy("oidc");
+    setError(null);
+    approveHardApproval(request.id, {
+      duration: pending.duration,
+      scope: pending.scope,
+      step_up_id: stepUpId,
+    })
+      .then(() => {
+        setResolved("approved");
+        onResolved?.(request.id, "approved");
+      })
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : "Sign-in approval failed");
+      })
+      .finally(() => setBusy(null));
+  }, [request.id, onResolved]);
 
   const handleApprove = async () => {
-    setBusy("approving");
+    setBusy("passkey");
     setError(null);
     try {
       const challenge = await requestApprovalChallenge(request.id, {
@@ -86,6 +144,44 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
       onResolved?.(request.id, "approved");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Passkey approval failed");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleOidcApprove = async () => {
+    setBusy("oidc");
+    setError(null);
+    try {
+      const started = await beginApprovalOidcStepUp(request.id, {
+        duration,
+        scope,
+        return_to: currentReturnPath(),
+      });
+      rememberPendingStepUp(started.step_up_id, {
+        purpose: "approval",
+        request_id: request.id,
+        duration,
+        scope,
+      });
+      goToSignIn(started.login_url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start sign-in");
+      setBusy(null);
+    }
+  };
+
+  const handlePasswordApprove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy("password");
+    setError(null);
+    try {
+      await approveHardApproval(request.id, { duration, scope, password });
+      setPassword("");
+      setResolved("approved");
+      onResolved?.(request.id, "approved");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Password approval failed");
     } finally {
       setBusy(null);
     }
@@ -114,7 +210,9 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
     <Alert data-testid="hard-approval-card" className={cn("flex flex-col gap-3", className)}>
       <AlertTitle className="flex flex-wrap items-center gap-2 text-ui">
         <ShieldAlertIcon className="size-4 text-status-yellow" />
-        <span>Passkey approval required</span>
+        <span>
+          {hasPasskey && methods.length === 1 ? "Passkey approval required" : "Approval required"}
+        </span>
         <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
           {actionLabel}
         </span>
@@ -295,17 +393,75 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
               </p>
             )}
 
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button
-                type="button"
-                size="sm"
-                disabled={busy !== null}
-                onClick={() => void handleApprove()}
-                componentId="hard_approval.approve"
+            {showPassword && hasPassword && (
+              <form
+                onSubmit={(e) => void handlePasswordApprove(e)}
+                className="flex flex-wrap items-center gap-2"
               >
-                <KeyRoundIcon className="mr-1.5 size-3.5" />
-                {busy === "approving" ? "Waiting for passkey…" : "Approve with passkey"}
-              </Button>
+                <label htmlFor={`hard-approval-password-${request.id}`} className="sr-only">
+                  Account password
+                </label>
+                <Input
+                  id={`hard-approval-password-${request.id}`}
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Account password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  disabled={busy !== null}
+                  required
+                  className="h-8 w-56"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={busy !== null || !password}
+                  componentId="hard_approval.approve_password_submit"
+                >
+                  {busy === "password" ? "Checking…" : "Confirm"}
+                </Button>
+              </form>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {hasPasskey && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => void handleApprove()}
+                  componentId="hard_approval.approve"
+                >
+                  <KeyRoundIcon className="mr-1.5 size-3.5" />
+                  {busy === "passkey" ? "Waiting for passkey…" : "Approve with passkey"}
+                </Button>
+              )}
+              {hasOidc && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={hasPasskey ? "outline" : "default"}
+                  disabled={busy !== null}
+                  onClick={() => void handleOidcApprove()}
+                  componentId="hard_approval.approve_oidc"
+                >
+                  <LogInIcon className="mr-1.5 size-3.5" />
+                  {busy === "oidc" ? "Signing in…" : "Approve with sign-in"}
+                </Button>
+              )}
+              {hasPassword && !showPassword && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={hasPasskey || hasOidc ? "outline" : "default"}
+                  disabled={busy !== null}
+                  onClick={() => setShowPassword(true)}
+                  componentId="hard_approval.approve_password"
+                >
+                  <LockKeyholeIcon className="mr-1.5 size-3.5" />
+                  Approve with password
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"
