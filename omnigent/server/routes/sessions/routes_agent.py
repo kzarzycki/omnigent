@@ -29,7 +29,7 @@ from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentEr
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX, selected_mcp_spec
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
-from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.native.native_coding_agents import native_coding_agent_for_spec
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
@@ -83,6 +83,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _handle_mcp_tools_list,
+    _load_session_effective_spec,
     _mcp_error_response,
     _mcp_ok_response,
 )
@@ -167,21 +168,27 @@ def register_agent_routes(
             conversation=conv,
         )
         terminals_override = None
-        if (
-            conv.host_id is not None
-            and host_registry is not None
-            and native_coding_agent_for_agent_name(agent.name) is not None
-        ):
-            normalized = host_interactive_shells_for_request(
-                conv.host_id,
-                host_registry=host_registry,
-                runner_router=runner_router or get_server_runner_router(),
-            )
-            terminals_override = normalized or None
+        if conv.host_id is not None and host_registry is not None:
+            try:
+                spec = await asyncio.to_thread(
+                    _load_session_effective_spec, conv, agent_store, agent, agent_cache=agent_cache
+                )
+            except Exception:
+                # An unreadable spec must not fail the endpoint; _to_agent_object degrades too.
+                _logger.debug("agent spec unreadable for session %s", session_id, exc_info=True)
+                spec = None
+            if native_coding_agent_for_spec(spec) is not None:
+                normalized = host_interactive_shells_for_request(
+                    conv.host_id,
+                    host_registry=host_registry,
+                    runner_router=runner_router or get_server_runner_router(),
+                )
+                terminals_override = normalized or None
         result = _to_agent_object(
             agent,
             agent_cache,
             terminals_override=terminals_override,
+            sub_agent_name=conv.sub_agent_name,
             mcp_servers_editable=mcp_servers_editable,
             mcp_selection=conv.labels,
         )
