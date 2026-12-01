@@ -57,6 +57,40 @@ export function useOutdatedHost(hostId: string | null | undefined) {
   };
 }
 
+/** The day the update becomes mandatory, in the viewer's locale, e.g. "Dec 15, 2026". */
+function requiredFromLabel(isoDate: string): string {
+  const date = new Date(isoDate);
+  return Number.isNaN(date.getTime())
+    ? isoDate
+    : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function bannerCopy(host: Host, update: HostUpdate): { title: string; body: string } {
+  const how = update.command
+    ? `Run this on ${host.name} to update it.`
+    : `Update ${host.name} to continue.`;
+  if (update.required) {
+    return {
+      title: `${host.name} must update to start new sessions.`,
+      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how} Running sessions are not affected.`,
+    };
+  }
+  if (update.minimum && update.required_from) {
+    return {
+      title: `${host.name} must update by ${requiredFromLabel(update.required_from)}.`,
+      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how} Running sessions will keep running.`,
+    };
+  }
+  return {
+    title: `Omnigent ${update.target} is available for ${host.name}.`,
+    body: `It runs ${update.current}. ${
+      update.command
+        ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
+        : `Update ${host.name} to get the latest fixes.`
+    }`,
+  };
+}
+
 function plural(count: number, singular: string, pluralForm: string): string {
   return `${count} ${count === 1 ? singular : pluralForm}`;
 }
@@ -105,6 +139,7 @@ export function HostUpdateBanner({
   onDismiss: () => void;
   hasPinnedAbove?: boolean;
 }) {
+  const { title, body } = bannerCopy(host, update);
   return (
     <div
       role="status"
@@ -116,15 +151,8 @@ export function HostUpdateBanner({
       <div className="mx-auto flex max-w-3xl items-start gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-foreground">
         <ArrowUpCircleIcon className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
         <div className="min-w-0 flex-1 text-ui">
-          <p className="font-medium">
-            Omnigent {update.target} is available for {host.name}.
-          </p>
-          <p className="mt-0.5 text-muted-foreground">
-            It runs {update.current}.{" "}
-            {update.command
-              ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
-              : `Update ${host.name} to get the latest fixes.`}
-          </p>
+          <p className="font-medium">{title}</p>
+          <p className="mt-0.5 text-muted-foreground">{body}</p>
           {update.changes &&
             (update.changes.features.length > 0 || update.changes.fixes.length > 0) && (
               <WhatsNew changes={update.changes} />

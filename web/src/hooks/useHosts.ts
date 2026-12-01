@@ -64,6 +64,13 @@ export interface HostUpdate {
   target: string;
   /** The deploy's command that updates a host; null when it sets none. */
   command: string | null;
+  /** Lowest host version the server accepts for new sessions; absent when it sets none
+   *  or the host meets it. */
+  minimum?: string;
+  /** ISO date the minimum starts being enforced; null when already enforced. */
+  required_from?: string | null;
+  /** Whether new sessions on this host are refused now. */
+  required?: boolean;
   /** Feature and fix lines between the host's build and the target, when the
    *  deploy bakes a changelog; absent otherwise. */
   changes?: HostUpdateChanges | null;
