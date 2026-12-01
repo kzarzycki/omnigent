@@ -2407,6 +2407,47 @@ async def test_update_frame_runs_the_updater_and_replies_on_the_tunnel(
     _cleanup_host(host)
 
 
+async def test_update_frame_keeps_the_orphan_reaper_off_the_updater(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The reaper sweeping mid-update must not steal the updater's exit status.
+
+    Without ``_host_subprocess_op`` around the updater, a sweep that lands after
+    the updater exits but before asyncio collects it reaps it, and the result
+    comes back as exit 255 instead of the true status.
+    """
+    script = tmp_path / "update-host.sh"
+    script.write_text("#!/bin/sh\nsleep 0.3\nexit 3\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_HOST_UPDATER", str(script))
+    host = _make_host_process()
+    ws = _RecordingWS()
+    sweeping = True
+    swept_during_op = 0
+
+    async def sweep() -> None:
+        nonlocal swept_during_op
+        while sweeping:
+            if host._owned_subprocess_ops > 0:
+                swept_during_op += 1
+            host._reap_orphans_once()
+            await asyncio.sleep(0.005)
+
+    sweeper = asyncio.create_task(sweep())
+    try:
+        await host._dispatch_host_frame(ws, HostUpdateFrame(request_id="u1", target="c25ddceb8"))  # type: ignore[arg-type]
+    finally:
+        sweeping = False
+        await sweeper
+
+    reply = json.loads(ws.sent[0])
+    assert swept_during_op > 0, "the reaper never ran while the updater was in flight"
+    assert reply["status"] == "failed"
+    assert reply["exit_code"] == 3
+    assert host._owned_subprocess_ops == 0
+    _cleanup_host(host)
+
+
 async def test_live_host_refreshes_harness_readiness_without_reconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

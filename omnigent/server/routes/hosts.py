@@ -2437,6 +2437,8 @@ def create_hosts_router(
             host_registry=host_registry,
             host_store=host_store,
         )
+        # A reconnect on a build that missed the target closes out the previous click.
+        _settle_update_progress(host_registry, host.host_id, conn)
         update = _host_update(conn.hello, host_registry.update_progress(host.host_id))
         if update is None:
             raise HTTPException(status_code=409, detail="host already runs the target build")
@@ -2452,7 +2454,8 @@ def create_hosts_router(
             raise HTTPException(
                 status_code=409, detail="an update is already running on this host"
             )
-        target = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()[:9]
+        target_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
+        target = target_commit[:9]  # display / progress matching only
         request_id = secrets.token_hex(8)
         host_registry.record_update_progress(
             host.host_id,
@@ -2468,7 +2471,8 @@ def create_hosts_router(
         )
         try:
             host_registry.send_text(
-                conn, encode_host_frame(HostUpdateFrame(request_id=request_id, target=target))
+                conn,
+                encode_host_frame(HostUpdateFrame(request_id=request_id, target=target_commit)),
             )
         except ConnectionError as exc:
             host_registry.clear_update_progress(host.host_id)
