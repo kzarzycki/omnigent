@@ -401,3 +401,37 @@ async def test_signature(tmp_path) -> None:
         forged_token = f"{header_b64}.{tampered_b64}.{sig_b64}"
         with pytest.raises(jwt.InvalidSignatureError):
             verify_grant_token(forged_token, jwk, now=clock())
+
+
+async def test_default_signing_key_persists_across_app_restarts(tmp_path, monkeypatch) -> None:
+    """Two server starts on one data dir keep the same signing key id, with no explicit key dir."""
+    data_dir = tmp_path / "data"
+    monkeypatch.delenv("OMNIGENT_APPROVAL_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(data_dir))
+
+    async def start_and_read_kid() -> str:
+        db_uri = f"sqlite:///{tmp_path / 'restart.db'}"
+        artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+        app = create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+            auth_provider=None,
+            approval_store=SqlAlchemyApprovalStore(db_uri),
+            feature_flags=FeatureFlags(frozenset({Feature.APPROVAL_BROKER})),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN) as client:
+            response = await client.get("/v1/approvals/public-key")
+        assert response.status_code == 200
+        return response.json()["kid"]
+
+    first_kid = await start_and_read_kid()
+    key_path = data_dir / "approval-signing-key.pem"
+    assert key_path.is_file()
+    assert key_path.stat().st_mode & 0o777 == 0o600
+
+    assert await start_and_read_kid() == first_kid

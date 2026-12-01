@@ -523,6 +523,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         databricks_config=databricks_config,
         databricks_store=databricks_store,
         harness_credential_store=harness_credential_store,
+        # Persist the approval grant signing key on the volume (like the cookie
+        # secret), so a container restart keeps the same key id.
+        approval_signing_key_dir=artifact_dir,
     )
 
     log_capabilities(sandbox_config, github_config, github_store)
