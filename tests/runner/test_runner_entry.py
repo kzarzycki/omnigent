@@ -121,7 +121,7 @@ def test_host_interactive_shells_from_env_normalizes_inventory(
 def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Custom agent terminals remain authored while native fallbacks change."""
+    """Only agents on a native harness get host shells; others keep authored terminals."""
     from types import SimpleNamespace
 
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')

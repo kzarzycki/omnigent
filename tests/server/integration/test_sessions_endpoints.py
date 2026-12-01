@@ -5050,6 +5050,29 @@ async def test_session_agent_terminals_follow_selected_host(
     assert custom_response.json()["terminals"] == ["bash"]
 
 
+async def test_session_agent_endpoint_stays_up_when_spec_is_unreadable(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host-bound session whose spec cannot load still gets a 200 agent object."""
+    from omnigent.server.routes.sessions import routes_agent
+
+    def unreadable_spec(*args: Any, **kwargs: Any) -> None:
+        raise KeyError("missing bundle")
+
+    monkeypatch.setattr(routes_agent, "_load_agent_spec_for_session", unreadable_spec)
+    agent = await create_test_agent(client, name="unreadable-spec-agent")
+    session = await _create_session(client, agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        session["id"], host_id="8b9c07bfb42f687d53af44f018adebee", workspace="/tmp/unreadable"
+    )
+
+    response = await client.get(f"/v1/sessions/{session['id']}/agent")
+
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("cached_inventory", [False, True])
 async def test_host_shell_inventory_miss_returns_wrong_replica(
     client: httpx.AsyncClient,

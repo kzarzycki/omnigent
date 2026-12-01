@@ -168,20 +168,22 @@ def register_agent_routes(
             conversation=conv,
         )
         terminals_override = None
-        spec = await asyncio.to_thread(
-            _load_agent_spec_for_session, conv, agent_store, agent, agent_cache=agent_cache
-        )
-        if (
-            conv.host_id is not None
-            and host_registry is not None
-            and native_coding_agent_for_spec(spec) is not None
-        ):
-            normalized = host_interactive_shells_for_request(
-                conv.host_id,
-                host_registry=host_registry,
-                runner_router=runner_router or get_server_runner_router(),
-            )
-            terminals_override = normalized or None
+        if conv.host_id is not None and host_registry is not None:
+            try:
+                spec = await asyncio.to_thread(
+                    _load_agent_spec_for_session, conv, agent_store, agent, agent_cache=agent_cache
+                )
+            except Exception:
+                # An unreadable spec must not fail the endpoint; _to_agent_object degrades too.
+                _logger.debug("agent spec unreadable for session %s", session_id, exc_info=True)
+                spec = None
+            if native_coding_agent_for_spec(spec) is not None:
+                normalized = host_interactive_shells_for_request(
+                    conv.host_id,
+                    host_registry=host_registry,
+                    runner_router=runner_router or get_server_runner_router(),
+                )
+                terminals_override = normalized or None
         result = _to_agent_object(
             agent,
             agent_cache,
