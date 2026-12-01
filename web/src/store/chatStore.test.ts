@@ -24117,6 +24117,64 @@ describe("coalesced queued inputs", () => {
     expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t3"]);
   });
 
+  it("clears the follower on the already-committed FIFO-head path", () => {
+    consumed("msg_combined", "first msg\nsecond msg");
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        pend("t2", "second msg", "pending_2"),
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg");
+
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("keeps an image-only follower", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        {
+          tempId: "t2",
+          pendingId: "pending_2",
+          posted: true,
+          content: [{ type: "input_image" as const, file_id: "file_1", filename: "a.png" }],
+        },
+      ],
+    });
+
+    consumed("msg_combined", "first msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("keeps an unsent draft follower", () => {
+    useChatStore.setState({
+      pendingUserMessages: [
+        pend("t1", "first msg", "pending_1"),
+        {
+          ...pend("t2", "second msg", "pending_2"),
+          initialDraft: { text: "second msg", files: [] },
+        },
+      ],
+    });
+
+    consumed("msg_combined", "first msg\nsecond msg", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("does not treat a mid-word prefix as a coalesced follower", () => {
+    useChatStore.setState({
+      pendingUserMessages: [pend("t1", "go", "pending_1"), pend("t2", "ahead", "pending_2")],
+    });
+
+    consumed("msg_one", "going aheadish", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
   it("still pops only one bubble for a single, unrelated delivery", () => {
     useChatStore.setState({
       pendingUserMessages: [pend("t1", "first msg", "pending_1"), pend("t2", "other", "pending_2")],

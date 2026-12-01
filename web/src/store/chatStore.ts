@@ -8680,6 +8680,14 @@ function messageContentText(content: MessageContentBlock[]): string {
     .trim();
 }
 
+/** Whether `haystack` begins with `prefix` and the match ends on a word boundary. */
+function startsAtWordEnd(haystack: string, prefix: string): boolean {
+  return (
+    haystack.startsWith(prefix) &&
+    (haystack.length === prefix.length || haystack[prefix.length] === " ")
+  );
+}
+
 /**
  * Drop the queued bubbles that a coalesced delivery also carried.
  *
@@ -8705,7 +8713,7 @@ function withoutCoalescedFollowers(
 ): PendingUserMessage[] {
   if (!eventContent || consumedText === "") return pending;
   const eventText = messageContentText(eventContent);
-  if (!eventText.startsWith(consumedText)) return pending;
+  if (!startsAtWordEnd(eventText, consumedText)) return pending;
   let cursor = consumedText.length;
   let end = from;
   while (end < pending.length) {
@@ -8713,7 +8721,7 @@ function withoutCoalescedFollowers(
     const text = messageContentText(next.content);
     if (next.initialDraft || text === "") break;
     const rest = eventText.slice(cursor).trimStart();
-    if (!rest.startsWith(text)) break;
+    if (!startsAtWordEnd(rest, text)) break;
     cursor = eventText.length - rest.length + text.length;
     end += 1;
   }
