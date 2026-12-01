@@ -8554,6 +8554,36 @@ def test_session_create_body_carries_the_cloud_environment_id() -> None:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labels", [["omni.role"], {"omni.role": ""}, {"omni.role": 1}])
+async def test_session_create_refuses_malformed_labels(labels: object) -> None:
+    """``sys_session_create`` names ``labels`` in its error, before any request."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "ag_x", "labels": labels}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+    assert "labels" in out["error"]
+
+
+def test_session_create_body_carries_labels() -> None:
+    """``sys_session_create`` labels are part of the create request; omitted ones are not."""
+    from omnigent.runner.tool_dispatch import _build_session_create_body
+
+    body = _build_session_create_body("ag_worker", "conv_caller", "t", labels={"omni.role": "x"})
+    assert body["labels"] == {"omni.role": "x"}
+    assert "labels" not in _build_session_create_body("ag_worker", "conv_caller", "t")
+
+
 def test_agent_tools_are_runner_local() -> None:
     """
     ``sys_agent_get`` / ``sys_agent_download`` dispatch locally in the

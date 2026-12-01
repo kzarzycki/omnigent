@@ -2138,6 +2138,46 @@ async def test_a_launcher_outside_a_tool_call_passes_its_mcp_services(
         await auth_app.state.startup_inputs.shutdown()
 
 
+async def test_a_launcher_passes_its_inherit_labels_and_not_the_rest(auth_client, peers, db_uri):
+    """A REST create naming its launcher carries the launcher's ``inherit.`` labels, unless it sets
+    one itself, and none of its other labels."""
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(
+        source["id"],
+        {"inherit.work_items": "a/b#1", "inherit.topic": "x", "omni.role": "lead"},
+    )
+    created = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": source["agent_id"],
+            "created_by_session_id": source["id"],
+            "labels": {"omni.role": "worker", "inherit.topic": "y"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    labels = store.get_conversation(created.json()["id"]).labels
+    assert labels["inherit.work_items"] == "a/b#1"
+    assert labels["inherit.topic"] == "y"
+    assert labels["omni.role"] == "worker"
+
+
+async def test_a_child_carries_its_parent_inherit_labels(auth_client, peers, db_uri):
+    """A child session, as sys_session_create starts one, carries its parent's ``inherit.`` labels
+    and none of its other labels."""
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(source["id"], {"inherit.work_items": "a/b#1", "omni.role": "lead"})
+    created = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+    )
+    assert created.status_code == 201, created.text
+    labels = store.get_conversation(created.json()["id"]).labels
+    assert labels["inherit.work_items"] == "a/b#1"
+    assert "omni.role" not in labels
+
+
 @pytest.mark.parametrize("configured", [False, True])
 async def test_managed_creation_requires_launchable_provider(
     auth_client, auth_app, peers, monkeypatch, configured

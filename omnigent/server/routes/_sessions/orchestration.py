@@ -13659,6 +13659,10 @@ async def _apply_unpinned_harness_default(
     return body, None if spec.executor.model else defaults.model
 
 
+# A label under this prefix is copied to every session its session starts.
+INHERITED_LABEL_PREFIX = "inherit."
+
+
 async def _inherited_mcp_labels(
     request: Request,
     created_by: Conversation,
@@ -13803,8 +13807,9 @@ async def _create_session_from_existing_agent(
         any. A worker whose request carries no launch args runs in its permission mode.
     :param created_by: That source session.
     :param mcp_source: The session whose MCP services a worker that picks none of its
-        own starts with: the tool-call source, or a launcher named by
-        ``created_by_session_id``. Defaults to *created_by*.
+        own starts with, and whose ``inherit.`` labels it carries: the tool-call
+        source, or a launcher named by ``created_by_session_id``. Defaults to
+        *created_by*.
     :param launched_by_scheduled_task_id: The automation whose run's tree that source
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :returns: The newly created session snapshot, its conversation row, and
@@ -14611,6 +14616,12 @@ async def _create_session_from_existing_agent(
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
+    if (label_source := mcp_source or _parent_for_routing) is not None:
+        # Data a family shares, e.g. the work items a lead's workers carry; the new
+        # session's own value wins.
+        for key, value in (label_source.labels or {}).items():
+            if key.startswith(INHERITED_LABEL_PREFIX):
+                initial_labels.setdefault(key, value)
     if acp_permission_mode is not None:
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if cloud_environment_id is not None:
