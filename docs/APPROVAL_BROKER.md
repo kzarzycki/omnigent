@@ -1,10 +1,43 @@
 # Hard-Enforced Approval Broker (Stage 1)
 
 The Stage 1 approval broker gates policy `ASK` decisions on the registry MCP
-gateway behind WebAuthn passkeys and Ed25519-signed approval grants. When
-enabled, gated calls fail closed if the owner has no enrolled passkey, pass
-immediately when covered by a live verified grant, or park until the owner
-approves with a passkey assertion (or denies/times out) from the Inbox.
+gateway (and `osudo`) behind a fresh re-authentication of the owner and
+Ed25519-signed approval grants. When enabled, gated calls fail closed if the
+owner has no way to re-authenticate, pass immediately when covered by a live
+verified grant, or park until the owner approves (or denies/times out) from
+the Inbox.
+
+## Step-up: fresh re-authentication for every approval
+
+Approving a card never trusts the session cookie alone. The owner proves a
+fresh authentication bound to that card and its chosen duration, scope and
+target, with whichever method Omnigent's auth offers them (the card lists
+them in `step_up_methods`, fastest first):
+
+- **Passkey** (when one is enrolled): a 1-tap WebAuthn assertion over a
+  challenge derived from the card and the grant options.
+- **OIDC / SSO** (`oidc` auth, not GitHub OAuth, not with
+  `OMNIGENT_OIDC_REAUTH_PROMPT=0`): `POST /v1/approvals/requests/{id}/step-up/oidc`
+  issues a single-use step-up ticket (5 minutes) bound to the user, the card and
+  the options, and returns a `/auth/login?reauth=1&step_up=…` URL. The IdP is sent
+  `prompt=login` and `max_age`; `/auth/callback` accepts the ticket only when the
+  id_token's identity is the ticket's user and its `auth_time` is not older than
+  the demand (always checked here, even with `OMNIGENT_OIDC_REQUIRE_REAUTH=0`),
+  and mints no session otherwise. The page then approves with `step_up_id`.
+- **Password** (`accounts` auth): the account password, sent with the approval.
+
+Step-up and passkey enrolment are for the person, never the agent: every
+route that starts, completes or redeems one (`…/challenge`, `…/step-up/oidc`,
+`…/approve`, `/v1/passkeys/enrol/*`, passkey removal) refuses an agent's runner
+credentials. An OIDC step-up is also bound to the browser that started it, by
+an HttpOnly cookie (`omnigent_step_up_browser`): `/auth/login` and
+`/auth/callback` only proceed for it in that browser, and only that browser can
+redeem it, so neither a ticket an agent starts nor one the owner verified can be
+used across clients. `auth_time` checks allow 5 seconds of IdP clock skew.
+
+Whichever proof is used, the broker mints the same Ed25519 grant. A grant's
+`passkey_id` names the passkey, or `step_up:oidc` / `step_up:password`, and
+the `approved` audit event records `step_up_method`.
 
 ## Enabling and configuring
 
@@ -32,8 +65,13 @@ OMNIGENT_FEATURES=approval_broker
 
 ### Passkey enrolment
 
-Owners enrol at least one passkey via **Settings → Passkeys**
-(`/settings/passkeys`) or manage passkeys with `omnigent passkeys`. Reusable
+Passkeys are optional: they make approvals a single tap. Owners enrol them via
+**Settings → Passkeys** (`/settings/passkeys`) or manage them with
+`omnigent passkeys`. Enrolling one needs the same kind of proof: the account
+password, an existing passkey, a one-time enrolment code, or a fresh OIDC
+sign-in (`POST /v1/passkeys/enrol/step-up/oidc`, then `step_up_id` on
+`/v1/passkeys/enrol/begin`), so an OIDC-only account with no password can enrol
+a passkey on each of its devices. Reusable
 grants can be inspected and revoked from the **Grants** page or
 `/v1/approvals/grants`.
 
@@ -47,10 +85,11 @@ grants can be inspected and revoked from the **Grants** page or
 - **Explicit WebAuthn origin in production:** Always configure
   `OMNIGENT_WEBAUTHN_ORIGIN` explicitly in production deployments instead of
   relying on the request `Origin` header.
-- **Single-process in-memory state:** Pending approval requests and WebAuthn
-  challenges are stored in server process memory in Stage 1. Multi-replica
-  deployments are not supported for in-flight approval requests or WebAuthn
-  challenges without routing all approval traffic to a single server process.
+- **Single-process in-memory state:** Pending approval requests, WebAuthn
+  challenges and OIDC step-up tickets are stored in server process memory in
+  Stage 1. Multi-replica deployments are not supported for in-flight approval
+  requests, challenges or step-ups without routing all approval and
+  `/auth/callback` traffic to a single server process.
 
 ## Stage 2: Passkey-gated `sudo` (`osudo` + `omnigent-sudo-gate`)
 

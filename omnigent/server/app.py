@@ -210,6 +210,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
+from omnigent.server.step_up import oidc_step_up_available
 from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
@@ -4747,6 +4748,17 @@ def create_app(
         tags=["workflows"],
     )
     if resolved_approval_broker is not None:
+        # Step-up for approvals and passkey enrolment rides on the deployment's
+        # own sign-in: a fresh OIDC login, or the account password.
+        resolved_approval_broker.configure_step_up(
+            oidc=oidc_step_up_available(auth_provider),
+            password_hash_lookup=(
+                account_store.get_password_hash
+                if account_store is not None
+                and getattr(auth_provider, "_source", None) == "accounts"
+                else None
+            ),
+        )
         app.include_router(
             create_passkeys_router(
                 resolved_approval_broker,
