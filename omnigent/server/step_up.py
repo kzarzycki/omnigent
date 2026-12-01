@@ -47,6 +47,9 @@ _MAX_TICKETS = 1024
 AUTH_TIME_SKEW_SECONDS = 5
 # HttpOnly cookie naming the browser that started a step-up (random, per browser).
 STEP_UP_BROWSER_COOKIE = "omnigent_step_up_browser"
+# Over HTTPS the cookie takes the ``__Host-`` prefix (like ``__Host-ap_session``): the browser
+# then refuses it unless it is Secure, host-only and Path=/, which blocks subdomain cookie tossing.
+STEP_UP_BROWSER_COOKIE_SECURE = "__Host-" + STEP_UP_BROWSER_COOKIE
 
 
 class StepUpError(Exception):
@@ -113,21 +116,45 @@ def _browser_digest(browser_secret: str | None) -> str | None:
 
 def browser_secret_from(request: Any) -> str | None:
     """Return the step-up browser cookie a request carries, if any."""
-    value = request.cookies.get(STEP_UP_BROWSER_COOKIE)
-    return value if isinstance(value, str) and value else None
+    for name in (STEP_UP_BROWSER_COOKIE_SECURE, STEP_UP_BROWSER_COOKIE):
+        value = request.cookies.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
-def bind_browser(request: Any, response: Any) -> str:
-    """Return this browser's step-up secret, setting the HttpOnly cookie when it has none."""
+def step_up_cookies_secure(auth_provider: object | None) -> bool | None:
+    """Whether the auth config serves over HTTPS (its ``secure_cookies``); ``None`` if unknown.
+
+    Derived from the configured external origin (OIDC ``redirect_uri`` / accounts ``base_url``),
+    so it stays true behind a TLS-terminating proxy where ``request.url.scheme`` is ``http``.
+    """
+    for attr in ("_oidc_config", "_accounts_config"):
+        config = getattr(auth_provider, attr, None)
+        secure = getattr(config, "secure_cookies", None)
+        if isinstance(secure, bool):
+            return secure
+    return None
+
+
+def bind_browser(request: Any, response: Any, *, secure: bool | None = None) -> str:
+    """Return this browser's step-up secret, setting the HttpOnly cookie when it has none.
+
+    :param secure: Whether to set ``Secure`` and the ``__Host-`` prefix, normally
+        :func:`step_up_cookies_secure`. ``None`` falls back to the request scheme.
+        Plain HTTP (local dev) gets the unprefixed name, since browsers drop ``__Host-`` there.
+    """
     secret = browser_secret_from(request)
     if secret is None:
         secret = secrets.token_urlsafe(32)
+    if secure is None:
+        secure = request.url.scheme == "https"
     response.set_cookie(
-        key=STEP_UP_BROWSER_COOKIE,
+        key=STEP_UP_BROWSER_COOKIE_SECURE if secure else STEP_UP_BROWSER_COOKIE,
         value=secret,
         max_age=STEP_UP_TICKET_TTL_SECONDS * 2,
         httponly=True,
-        secure=request.url.scheme == "https",
+        secure=secure,
         samesite="lax",
         path="/",
     )

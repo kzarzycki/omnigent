@@ -15,6 +15,7 @@ import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -25,6 +26,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
+from starlette.responses import Response as StarletteResponse
 
 from omnigent.errors import OmnigentError
 from omnigent.server.admin_list import AdminList
@@ -43,9 +45,12 @@ from omnigent.server.step_up import (
     STEP_UP_BROWSER_COOKIE,
     StepUpError,
     StepUpService,
+    bind_browser,
+    browser_secret_from,
     oidc_step_up_available,
     oidc_step_up_login_url,
     passkey_enrol_binding,
+    step_up_cookies_secure,
 )
 from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.stores.approval_store import SqlAlchemyApprovalStore
@@ -737,3 +742,61 @@ def test_step_up_login_url_keeps_return_path() -> None:
         ).query
     )
     assert fallback["return_to"] == ["/?step_up=t"]
+
+
+# ── Step-up browser cookie hardening ────────────────────────────
+
+
+class _FakeRequest:
+    def __init__(self, scheme: str = "http", cookies: dict[str, str] | None = None) -> None:
+        self.url = SimpleNamespace(scheme=scheme)
+        self.cookies = cookies or {}
+
+
+def _bound_cookie(request: _FakeRequest, **kwargs: object) -> tuple[str, str]:
+    response = StarletteResponse()
+    secret = bind_browser(request, response, **kwargs)  # type: ignore[arg-type]
+    return secret, response.headers["set-cookie"]
+
+
+def test_step_up_cookie_is_host_prefixed_and_secure_over_https() -> None:
+    """An HTTPS config gets ``__Host-`` + Secure though a TLS proxy makes the request look http."""
+    secret, header = _bound_cookie(_FakeRequest(scheme="http"), secure=True)
+    assert header.startswith(f"__Host-omnigent_step_up_browser={secret};")
+    assert "Secure" in header and "HttpOnly" in header and "Path=/" in header
+    assert "Domain" not in header
+
+
+def test_step_up_cookie_stays_plain_over_http() -> None:
+    """Local HTTP keeps the unprefixed, non-Secure cookie (browsers drop ``__Host-`` there)."""
+    _secret, header = _bound_cookie(_FakeRequest(), secure=False)
+    assert header.startswith("omnigent_step_up_browser=")
+    assert "Secure" not in header and "__Host-" not in header
+
+
+def test_step_up_cookie_without_config_falls_back_to_request_scheme() -> None:
+    assert "Secure" in _bound_cookie(_FakeRequest(scheme="https"))[1]
+    assert "Secure" not in _bound_cookie(_FakeRequest(scheme="http"))[1]
+
+
+def test_step_up_browser_secret_reads_either_cookie_name() -> None:
+    assert (
+        browser_secret_from(_FakeRequest(cookies={"__Host-omnigent_step_up_browser": "a"})) == "a"
+    )
+    assert browser_secret_from(_FakeRequest(cookies={STEP_UP_BROWSER_COOKIE: "b"})) == "b"
+    assert browser_secret_from(_FakeRequest()) is None
+    # A returning browser keeps its secret.
+    secret, _ = _bound_cookie(
+        _FakeRequest(cookies={"__Host-omnigent_step_up_browser": "a"}), secure=True
+    )
+    assert secret == "a"
+
+
+def test_step_up_cookies_secure_follows_the_auth_config() -> None:
+    https = UnifiedAuthProvider(
+        source="oidc", oidc_config=_oidc_config(redirect_uri="https://x.test/auth/callback")
+    )
+    http = UnifiedAuthProvider(source="oidc", oidc_config=_oidc_config())
+    assert step_up_cookies_secure(https) is True
+    assert step_up_cookies_secure(http) is False
+    assert step_up_cookies_secure(None) is None

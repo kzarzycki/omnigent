@@ -20,6 +20,7 @@ from omnigent.server.step_up import (
     browser_secret_from,
     oidc_step_up_login_url,
     passkey_enrol_binding,
+    step_up_cookies_secure,
 )
 from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores.approval_store import DuplicatePasskeyError, UserPasskey
@@ -145,7 +146,9 @@ def create_passkeys_router(
                 user_id=owner,
                 purpose="passkey_enrol",
                 binding=passkey_enrol_binding(owner),
-                browser_secret=bind_browser(request, response),
+                browser_secret=bind_browser(
+                    request, response, secure=step_up_cookies_secure(auth_provider)
+                ),
             )
         except StepUpError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

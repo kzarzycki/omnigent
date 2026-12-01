@@ -26,7 +26,12 @@ from omnigent.server.routes._auth_helpers import (
     require_human_caller,
     require_user,
 )
-from omnigent.server.step_up import bind_browser, browser_secret_from, oidc_step_up_login_url
+from omnigent.server.step_up import (
+    bind_browser,
+    browser_secret_from,
+    oidc_step_up_login_url,
+    step_up_cookies_secure,
+)
 from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores import ConversationStore
 from omnigent.stores.approval_store import (
@@ -514,7 +519,9 @@ def create_approvals_router(
     ) -> dict[str, Any]:
         """Start a fresh OIDC re-authentication bound to the card, its options and this browser."""
         owner = _human_owner(request, "Approving a privileged request")
-        browser_secret = bind_browser(request, response)
+        browser_secret = bind_browser(
+            request, response, secure=step_up_cookies_secure(auth_provider)
+        )
         try:
             ticket = await asyncio.to_thread(
                 broker.begin_oidc_step_up,

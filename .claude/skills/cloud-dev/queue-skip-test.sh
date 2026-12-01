@@ -54,7 +54,7 @@ record "$fixed" || fail "could not push the fixed head's record"
 # R2: a PR that edits its own `Affected tests:` line and records a pass of that command: the draft is read with the
 # base's policy, so the record names another command and the tests run
 git checkout -q -b own-policy "$base"
-sed -i 's/^Affected tests:.*/Affected tests: echo own-policy/' docs/agents/loop.md; echo own > o.txt
+sed 's/^Affected tests:.*/Affected tests: echo own-policy/' docs/agents/loop.md > docs/agents/loop.md.new && mv docs/agents/loop.md.new docs/agents/loop.md; echo own > o.txt
 git add -A; git commit -q -m "own policy"; own_head=$(git rev-parse HEAD)
 git checkout -q mine; git reset -q --hard "$base"; git merge -q --no-ff own-policy -m "Merge of PR 8"; draft=$(git rev-parse HEAD)
 git checkout -q --detach "$own_head"
