@@ -2435,6 +2435,8 @@ def main() -> None:
 
     # Do not recommend the off-switch when it is already running. Commands
     # unrelated to runner startup are excluded to avoid a misleading hint.
+    # `host osudo` errors opt out themselves (see `_OsudoGroup`), so the
+    # exclusion holds wherever `host`/global flags sit before `osudo`.
     suggest_stale_host_recovery = argv[0] not in {
         "integration",
         "setup",
@@ -12062,7 +12064,34 @@ def host_token_revoke(
     click.echo(f"Revoked host token for {target_host_id}.")
 
 
-@host.group("osudo")
+class _OsudoGroup(click.Group):
+    """
+    ``host osudo`` group whose errors never carry the runner-tunnel recovery hint.
+
+    ``osudo`` manages local root-owned files and never opens a runner tunnel, so
+    the stale-host "HTTP 401" footer would only misdirect. Marking the exception
+    here, instead of matching ``argv`` in :func:`main`, holds for any flag
+    placement (``omnigent host --server URL osudo ...``, ``--profiling``, ...).
+    """
+
+    def invoke(self, ctx: click.Context) -> object:
+        """
+        Dispatch the subcommand, opting its ``ClickException``s out of the hint.
+
+        :param ctx: Click context for the ``osudo`` group.
+        :returns: The subcommand's return value.
+        :raises click.ClickException: Re-raised with the suppress marker set.
+        """
+        from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+        try:
+            return super().invoke(ctx)
+        except click.ClickException as exc:
+            setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+            raise
+
+
+@host.group("osudo", cls=_OsudoGroup)
 def host_osudo() -> None:
     """Manage /etc/sudoers.d/omnigent and omnigent-sudo-gate on Linux and macOS."""
 
@@ -12168,7 +12197,7 @@ def _osudo_sudo_install_args(
     "python_executable",
     default=None,
     help=(
-        "Optional root-owned Python 3.10+ interpreter for omnigent-sudo-gate "
+        "Optional root-owned Python 3.9+ interpreter for omnigent-sudo-gate "
         "(default: auto-detected root-owned system Python)."
     ),
 )

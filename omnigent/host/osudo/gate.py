@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -252,7 +252,8 @@ def load_config(
 def append_audit_entry(audit_log_path: Path, entry: dict[str, Any]) -> None:
     """Append one structured JSONL audit record (best-effort dir creation with ``0750``)."""
     payload = {
-        "ts": datetime.now(UTC).isoformat(),
+        # `datetime.UTC` is 3.11+; the gate runs under stock macOS Python 3.9.
+        "ts": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
         **entry,
     }
     line = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")

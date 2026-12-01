@@ -44,7 +44,10 @@ _SYSTEM_PYTHON_CANDIDATES: tuple[str, ...] = (
     "/usr/local/bin/python3",
     "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
 )
-_MIN_PYTHON_VERSION = (3, 10)
+# The gate runtime (the modules `_stage_runtime_package` copies) is kept 3.9-compatible so
+# stock macOS `/usr/bin/python3` (3.9, root-owned) works out of the box. The installer
+# itself runs under the CLI's own (>= 3.12) interpreter.
+_MIN_PYTHON_VERSION = (3, 9)
 
 
 class OsudoInstallError(RuntimeError):
@@ -384,7 +387,7 @@ def _resolve_trusted_python(
     *,
     require_root_owned: bool,
 ) -> str:
-    """Resolve a Python 3.10+ interpreter, enforcing root ownership when *require_root_owned*."""
+    """Resolve a Python 3.9+ interpreter, enforcing root ownership when *require_root_owned*."""
     if python_executable is not None:
         candidate = Path(python_executable)
         if not candidate.is_absolute():
@@ -425,7 +428,7 @@ def _resolve_trusted_python(
             errors.append(f"{cand}: {exc}")
     detail = "; ".join(errors) if errors else "no candidates found"
     raise OsudoInstallError(
-        "No root-owned, non-writable Python 3.10+ interpreter found for omnigent-sudo-gate "
+        "No root-owned, non-writable Python 3.9+ interpreter found for omnigent-sudo-gate "
         f"(pass --python to specify one): {detail}"
     )
 
