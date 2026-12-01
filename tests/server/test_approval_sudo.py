@@ -136,7 +136,7 @@ async def _enrol_passkey(
 
 
 async def test_osudo_token_least_privilege_and_tunnel_isolation(tmp_path) -> None:
-    app, _broker, host_store, owner_headers = _build_app(tmp_path)
+    app, broker, host_store, owner_headers = _build_app(tmp_path)
     host_id = uuid.uuid4().hex
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN) as client:
@@ -169,7 +169,9 @@ async def test_osudo_token_least_privilege_and_tunnel_isolation(tmp_path) -> Non
             OSUDO_TOKEN_HEADER: osudo_token,
         }
 
-        # Public key & submit endpoints accept osudo token (no_passkey when none enrolled).
+        # Public key & submit endpoints accept osudo token (no_passkey when the owner
+        # has no step-up method: no passkey, and the account password turned off here).
+        broker.configure_step_up()
         pub = await client.get("/v1/approvals/public-key", headers=osudo_headers)
         assert pub.status_code == 200
 
