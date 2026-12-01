@@ -24165,12 +24165,22 @@ describe("coalesced queued inputs", () => {
     expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
   });
 
-  it("does not treat a mid-word prefix as a coalesced follower", () => {
+  it("does not treat a mid-word prefix of the consumed text as a boundary", () => {
+    useChatStore.setState({
+      pendingUserMessages: [pend("t1", "go", "pending_1"), pend("t2", "ing", "pending_2")],
+    });
+
+    consumed("msg_one", "going", "pending_1");
+
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("does not treat a mid-word prefix of a follower as a match", () => {
     useChatStore.setState({
       pendingUserMessages: [pend("t1", "go", "pending_1"), pend("t2", "ahead", "pending_2")],
     });
 
-    consumed("msg_one", "going aheadish", "pending_1");
+    consumed("msg_one", "go aheadish", "pending_1");
 
     expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
   });
