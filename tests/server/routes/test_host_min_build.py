@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -181,6 +183,27 @@ class TestBannerNotice:
         assert update["minimum"] == "0.20.0"
         assert update["required_from"] == "2999-01-01T00:00:00+00:00"
         assert update["required"] is False
+
+    def test_host_update_release_only_lists_changes_up_to_the_minimum(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _configure(monkeypatch, from_date="2999-01-01")
+        changelog = tmp_path / "changelog.json"
+        changelog.write_text(
+            json.dumps(
+                {
+                    "releases": [
+                        {"version": "0.21.0", "changes": ["feat: future"]},
+                        {"version": "0.20.0", "changes": ["feat: now", "chore: x"]},
+                        {"version": "0.19.0", "changes": ["fix: had it"]},
+                    ]
+                }
+            )
+        )
+        monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
+        update = _host_update(_hello())
+        assert update is not None
+        assert update["changes"] == {"features": ["now"], "fixes": []}
 
     def test_host_update_adds_the_minimum_to_a_commit_update(
         self, monkeypatch: pytest.MonkeyPatch

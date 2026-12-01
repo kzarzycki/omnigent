@@ -71,6 +71,14 @@ export interface HostUpdate {
   required_from?: string | null;
   /** Whether new sessions on this host are refused now. */
   required?: boolean;
+  /** Feature and fix lines between the host's build and the target, when the
+   *  deploy bakes a changelog; absent otherwise. */
+  changes?: HostUpdateChanges | null;
+}
+
+export interface HostUpdateChanges {
+  features: string[];
+  fixes: string[];
 }
 
 export interface HarnessAccountProvider {
