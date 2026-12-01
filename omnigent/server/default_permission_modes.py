@@ -13,9 +13,10 @@ Configured in the server config file (``<data_dir>/config.yaml`` or
         example-model-safe: default
 
 Lookup order: explicit session mode (``permission_mode`` or
-``terminal_launch_args``), then model default, then harness default, then
-``None``. Shipped defaults map ``antigravity-native`` to ``"skip"``
-(``--dangerously-skip-permissions``) and leave all other harnesses unset.
+``terminal_launch_args``), then the creating session's mode (same host),
+then model default, then harness default, then ``None``. Shipped defaults map
+``antigravity-native`` to ``"skip"`` (``--dangerously-skip-permissions``) and leave all
+other harnesses unset.
 Setting a harness entry to ``null`` clears a shipped default.
 """
 

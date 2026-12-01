@@ -211,7 +211,14 @@ def is_subagent_delivery_not_confirmed_response(response: httpx.Response) -> boo
         return False
     error = body.get("error")
     if isinstance(error, dict):
-        error = error.get("code")
+        code = error.get("code")
+        if code == _SUBAGENT_DELIVERY_NOT_CONFIRMED:
+            return True
+        # The server may relay the runner refusal as a ``runner_unavailable``
+        # 503 whose message quotes the runner body.
+        return code == "runner_unavailable" and _SUBAGENT_DELIVERY_NOT_CONFIRMED in str(
+            error.get("message", "")
+        )
     return error == _SUBAGENT_DELIVERY_NOT_CONFIRMED
 
 
