@@ -44,11 +44,13 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests.budgets import budget
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import (
     build_agent_bundle,
     create_test_agent,
     start_session_stream_collector,
+    websocket_scope,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -3965,7 +3967,7 @@ _SESSION_ROUTE_CLASSES = {
             "data": {"role": "user", "content": [{"type": "input_text", "text": "x"}]},
         },
     ),
-    "terminal_attach": ("get", "/resources/terminals", None),
+    "terminal_list": ("get", "/resources/terminals", None),
     "absolute_file_read": (
         "get",
         "/resources/environments/default/filesystem/%2Fetc%2Fpasswd",
@@ -3986,7 +3988,7 @@ _SESSION_ROUTE_CLASSES = {
 _OWNER_STATUS: dict[str, set[int]] = {
     "absolute_file_read": {502},
     "shell_command": {502},
-    "terminal_attach": {502},
+    "terminal_list": {502},
     "post_event": {503},
     "fork": {201},
     "delete": {200},
@@ -4142,3 +4144,46 @@ async def test_invalid_admin_session_access_fails_app_startup(
             permission_store=SqlAlchemyPermissionStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         )
+
+
+_WS_POLICY_VIOLATION = 1008
+
+
+async def _attach_first_frame(
+    app: FastAPI, session_id: str, user: str, query: str
+) -> dict[str, Any]:
+    """First ASGI frame the server sends for a terminal attach handshake."""
+    from asgiref.testing import ApplicationCommunicator
+
+    scope = websocket_scope(f"/v1/sessions/{session_id}/resources/terminals/terminal_x/attach")
+    scope["query_string"] = query.encode()
+    scope["headers"] = [(b"x-forwarded-email", user.encode())]
+    communicator = ApplicationCommunicator(app, scope)
+    await communicator.send_input({"type": "websocket.connect"})
+    return await communicator.receive_output(timeout=budget(5.0))
+
+
+@pytest.mark.parametrize("query", ["read_only=true", "read_only=false"])
+async def test_grant_mode_admin_is_refused_terminal_attach(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+) -> None:
+    """Under ``grant`` an unshared admin's attach handshake is closed 1008 before accept.
+
+    The owner's identical handshake is accepted (``websocket.accept``), so the 1008
+    close is the permission check and not a broken route.
+    """
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin-user", is_admin=True)
+
+    refused = await _attach_first_frame(auth_app, session["id"], "admin-user", query)
+    assert refused["type"] == "websocket.close", refused
+    assert refused["code"] == _WS_POLICY_VIOLATION, refused
+
+    owner = await _attach_first_frame(auth_app, session["id"], "user-a", query)
+    assert owner["type"] == "websocket.accept", owner
