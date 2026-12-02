@@ -128,6 +128,25 @@ service.
    isolated venv with the gate's dependencies. Homebrew and `uv` Pythons are
    user-owned and are never trusted by the gate.
 
+### Broad mode: `--allow-all`
+
+Per-binary `--allow` rules stay the default. For ad-hoc admin work (for
+example editing `/etc/omnigent/.env`) where enumerating binaries is
+impractical, opt in explicitly:
+
+```bash
+omnigent host osudo install --server https://omnigent.example.com --allow-all
+```
+
+This writes one rule, `alice ALL=(root) NOPASSWD: /usr/local/libexec/omnigent-sudo-gate -- *`,
+validated with `visudo -cf`. `--allow-all` cannot be combined with `--allow`,
+and `--allow '*'` is still rejected. Layer 1 then no longer narrows commands, so
+the real control is Layer 2, unchanged: every call needs a passkey approval in
+the Inbox showing the exact resolved binary and argv, the gate still verifies
+root-owned executables, scrubs the environment, requires session attribution,
+and writes the JSONL audit log. `osudo status` reports `allow_all`. Re-run
+install with `--allow` rules to narrow again.
+
 ## Inspecting and removing
 
 ```bash

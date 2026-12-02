@@ -33,6 +33,7 @@ from omnigent.host.osudo.constants import (
 )
 from omnigent.host.osudo.security import SudoGateSecurityError, verify_root_owned_tree
 from omnigent.host.osudo.sudoers import (
+    ALLOW_ALL_RULE,
     SudoersValidationError,
     parse_sudoers_allowed_commands,
     render_sudoers_content,
@@ -529,6 +530,7 @@ def install_osudo(
     username: str,
     allowed_uid: int | None = None,
     allowed_commands: Sequence[str],
+    allow_all: bool = False,
     server_url: str,
     host_id: str,
     token: str,
@@ -566,6 +568,7 @@ def install_osudo(
             username,
             allowed_commands,
             gate_path=paths.gate_path,
+            allow_all=allow_all,
         )
     except SudoersValidationError as exc:
         raise OsudoInstallError(str(exc)) from exc
@@ -710,6 +713,7 @@ def install_osudo(
         "allowed_commands": parse_sudoers_allowed_commands(
             sudoers_content, gate_path=paths.gate_path
         ),
+        "allow_all": allow_all,
         "sudoers_path": str(paths.sudoers_path),
         "config_path": str(paths.config_path),
         "gate_path": str(paths.gate_path),
@@ -830,5 +834,6 @@ def status_osudo(
         "sudoers_valid": sudoers_valid,
         "sudoers_detail": sudoers_detail,
         "allowed_commands": allowed_commands,
+        "allow_all": ALLOW_ALL_RULE in allowed_commands,
         "config": config_summary,
     }

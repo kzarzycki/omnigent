@@ -315,3 +315,45 @@ def test_root_side_token_file_deleted_when_target_resolution_fails(
     token.write_text("tok\n", encoding="utf-8")
     result = _invoke("--token-file", str(token), "--delete-token-file")
     assert result.exit_code != 0 and not token.exists()
+
+
+def test_install_args_forward_allow_all() -> None:
+    args = _osudo_sudo_install_args(
+        server="s",
+        host_id="h",
+        user="u",
+        allowed_commands=[],
+        allow_unattributed=False,
+        python_executable=None,
+        ca_bundle=None,
+        as_json=False,
+        token_file="/t",
+        delete_token_file=False,
+        allow_all=True,
+    )
+    assert "--allow-all" in args and "--allow" not in args
+
+
+def test_allow_all_and_allow_are_mutually_exclusive(
+    fake_omnigent: Path, non_root: list[str]
+) -> None:
+    result = _invoke("--allow-all")
+    assert result.exit_code == 2 and "cannot be combined" in result.output
+    assert non_root == []
+
+
+def test_allow_or_allow_all_is_required(fake_omnigent: Path, non_root: list[str]) -> None:
+    result = CliRunner().invoke(host_osudo_install, ["--user", "alice"], obj={})
+    assert result.exit_code == 2 and "--allow-all" in result.output
+    assert non_root == []
+
+
+def test_allow_all_prints_sudo_command(
+    fake_omnigent: Path, non_root: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_mod, "_stdin_is_interactive", lambda: False)
+    result = CliRunner().invoke(
+        host_osudo_install, ["--user", "alice", "--allow-all", "--print-sudo"], obj={}
+    )
+    assert result.exception is None, result.output
+    assert "--allow-all" in result.output and "--allow " not in result.output
