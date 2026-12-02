@@ -45,18 +45,28 @@ export const HARNESSES_GRID_ENTRY = settingsEntry({
   section: "harnesses",
   label: "Harnesses",
   description: "Which agent harnesses are set up on a machine, and setting them up.",
-  keywords: ["harness", "agent", "machine", "host", "install", "setup"],
+  keywords: ["harness", "agent", "machine", "host", "install", "setup", "default", "default agent"],
   parts: {
     search: "Search agent harnesses",
     filter: "Harness filter",
     machine: "Machine",
+    defaultAgent: "Default agent",
   },
   partChoices: { filter: ["All", "Configured"] },
   // Named by the host it shows, or "Select a host" when none is selected.
-  nameTemplates: { machine: { before: "Machine: " } },
+  nameTemplates: {
+    machine: { before: "Machine: " },
+    defaultAgent: { before: "Default agent: " },
+  },
   // The picker shows only once a machine is connected.
-  presence: { machine: { states: ["has hosts"] } },
-  overlays: { machine: { runtimeChoices: {} } },
+  presence: {
+    machine: { states: ["has hosts"] },
+    defaultAgent: { states: ["has hosts"] },
+  },
+  overlays: {
+    machine: { runtimeChoices: {} },
+    defaultAgent: { runtimeChoices: {} },
+  },
   focus: "search",
 });
 

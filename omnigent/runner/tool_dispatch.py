@@ -3789,7 +3789,7 @@ def _validate_mcp_registry_services(raw: object) -> list[str] | None:
 
 
 def _build_session_create_body(
-    agent_id: str,
+    agent_id: str | None,
     conversation_id: str,
     title: object,
     model: object = None,
@@ -3834,7 +3834,6 @@ def _build_session_create_body(
     :returns: The JSON request body.
     """
     body: _JsonObject = {
-        "agent_id": agent_id,
         "parent_session_id": conversation_id,
         **_session_create_fields(
             {
@@ -3849,6 +3848,8 @@ def _build_session_create_body(
             }
         ),
     }
+    if agent_id is not None:
+        body["agent_id"] = agent_id
     if mcp_registry_services is not None:
         body["mcp_registry_services"] = mcp_registry_services
     return body
@@ -4094,6 +4095,27 @@ async def _execute_session_create(
     config_path = args.get("config_path")
     has_agent_id = isinstance(agent_id, str) and bool(agent_id)
     has_config_path = isinstance(config_path, str) and bool(config_path)
+    placement = args.get("placement", "child")
+    use_host_default_agent = False
+    if (
+        not has_agent_id
+        and not has_config_path
+        and placement == "host"
+        and isinstance(args.get("host_id"), str)
+        and str(args["host_id"]).strip()
+    ):
+        target_host_id = str(args["host_id"]).strip()
+        try:
+            host_resp = await server_client.get(f"/v1/hosts/{target_host_id}", timeout=30.0)
+            if host_resp.status_code == 200:
+                host_payload = host_resp.json()
+                raw_default = (
+                    host_payload.get("default_agent") if isinstance(host_payload, dict) else None
+                )
+                if isinstance(raw_default, str) and raw_default.strip():
+                    use_host_default_agent = True
+        except httpx.HTTPError:
+            pass
     cloud_caller: cloud_children.CloudCaller | None = None
     if cloud_children.is_cloud_session(agent_spec, effective_harness):
         if has_config_path:
@@ -4106,10 +4128,10 @@ async def _execute_session_create(
                 }
             )
         cloud_caller = await cloud_children.read_caller(server_client, conversation_id)
-        if not has_agent_id and cloud_caller.agent_id is not None:
+        if not has_agent_id and not use_host_default_agent and cloud_caller.agent_id is not None:
             # A cloud session's default child is another session of its own cloud agent.
             agent_id, has_agent_id = cloud_caller.agent_id, True
-    if has_agent_id == has_config_path:
+    if not use_host_default_agent and has_agent_id == has_config_path:
         # Fail loud on both-or-neither: the two modes create different
         # agents, so silently preferring one would mislaunch.
         return json.dumps(
@@ -4121,7 +4143,6 @@ async def _execute_session_create(
                 )
             }
         )
-    placement = args.get("placement", "child")
     if placement not in ("child", "same_host", "host", "managed"):
         return json.dumps({"error": "placement must be child, same_host, host or managed"})
     if placement != "child" and has_config_path:
@@ -4256,7 +4277,7 @@ async def _execute_session_create(
             mcp_registry_services=mcp_registry_services,
         )
     body = _build_session_create_body(
-        str(agent_id),
+        str(agent_id) if has_agent_id else None,
         conversation_id,
         args.get("title"),
         model=args.get("model"),

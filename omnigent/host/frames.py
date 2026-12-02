@@ -385,6 +385,9 @@ class HostHelloFrame:
         ``workspace_socket``; never logged.
     :param home_dir: Absolute home directory of the host daemon's OS user,
         e.g. ``"/Users/corey"``. ``None`` from older hosts.
+    :param default_agent: Optional per-host default agent configured in
+        ``host.default_agent`` (e.g. ``"claude-cloud"``). ``None`` when unset
+        or from older hosts.
     """
 
     version: str
@@ -406,6 +409,7 @@ class HostHelloFrame:
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
     home_dir: str | None = None
+    default_agent: str | None = None
 
 
 @dataclass
@@ -2036,6 +2040,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
                 "home_dir": frame.home_dir,
+                "default_agent": frame.default_agent,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -3345,6 +3350,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
         home_dir=_optional_nullable_str(msg, "home_dir"),
+        default_agent=_optional_nullable_str(msg, "default_agent"),
     )
 
 

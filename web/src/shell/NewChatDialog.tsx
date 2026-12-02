@@ -182,6 +182,7 @@ import {
   skillInvocationPrefix,
   supportsNativeShellInput,
 } from "@/lib/harnessSetup";
+import { resolveHostDefaultAgent } from "@/lib/hostDefaultAgent";
 
 // Re-exported for tests that import the readiness helpers from this module.
 export { harnessUnavailableReasonOnHost, harnessUnconfiguredOnHost, harnessWarningBadgeText };
@@ -3670,7 +3671,28 @@ function NewChatLandingContent({
       ),
     [harnessEntries, harnessWarningHost, rememberedNativeAgent?.harness],
   );
+  const hasProjectSavedAgent =
+    projectParam !== "" &&
+    (prefillConfig === undefined ||
+      (prefillConfig.launchAgentId != null &&
+        agentList.some((a) => a.id === prefillConfig.launchAgentId)) ||
+      (prefillConfig.agentId != null && prefillConfig.agentId.trim() !== ""));
+  const hostDefaultApplies =
+    !sandboxSelected &&
+    !agentExplicitlySelectedRef.current &&
+    !hasProjectSavedAgent &&
+    selectedHost != null;
+  const hostDefaultResolution = useMemo(
+    () =>
+      hostDefaultApplies
+        ? resolveHostDefaultAgent(selectedHost, agentList, {
+            agentsLoaded: agents !== undefined && !agentsArePlaceholder,
+          })
+        : ({ status: "none" } as const),
+    [hostDefaultApplies, selectedHost, agentList, agents, agentsArePlaceholder],
+  );
   const automaticHarnessFallback =
+    hostDefaultResolution.status !== "ready" &&
     projectParam === "" &&
     !sandboxSelected &&
     !agentExplicitlySelectedRef.current &&
@@ -3693,7 +3715,10 @@ function NewChatLandingContent({
               (agentList.find((agent) => agent.name === curation.defaultAgentName)?.id ??
               agentList[0]?.id ??
               null);
-  const effectiveAgentId = automaticHarnessFallback?.candidate?.value.id ?? defaultEffectiveAgentId;
+  const effectiveAgentId =
+    hostDefaultResolution.status === "ready"
+      ? hostDefaultResolution.agent.id
+      : (automaticHarnessFallback?.candidate?.value.id ?? defaultEffectiveAgentId);
   // The remembered agent is not one this deployment offers, so the configured
   // default runs in its place. Drives the harness re-seed below: an override
   // belongs to the agent it was stored under, not to whatever runs instead.
@@ -8670,6 +8695,21 @@ function NewChatLandingContent({
                   hostName: harnessWarningHost?.name,
                   fallbackAgentName: selectedAgent?.display_name,
                 })}
+              </span>
+            </p>
+          )}
+
+          {hostDefaultResolution.status === "unavailable" && (
+            <p
+              className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
+              data-testid="new-chat-host-default-fallback"
+            >
+              <TriangleAlertIcon className="size-3.5 shrink-0" />
+              <span>
+                Host default agent “
+                {hostDefaultResolution.agent?.display_name ?? hostDefaultResolution.configuredName}”
+                is unavailable ({hostDefaultResolution.reason}).
+                {selectedAgent ? ` Using ${selectedAgent.display_name} instead.` : ""}
               </span>
             </p>
           )}

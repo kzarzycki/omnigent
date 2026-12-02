@@ -113,6 +113,7 @@ class Host:
     sandbox_provider: str | None = None
     sandbox_id: str | None = None
     configured_harnesses: dict[str, HarnessAvailability] | None = None
+    default_agent: str | None = None
     terminating_sandbox_id: str | None = None
     deleted_at: int | None = None
     account_generation: str | None = None
@@ -191,6 +192,7 @@ def _row_to_host(row: SqlHost) -> Host:
         deleted_at=row.deleted_at,
         account_generation=row.account_generation,
         configured_harnesses=_parse_configured_harnesses(row.configured_harnesses),
+        default_agent=row.default_agent,
     )
 
 
@@ -337,6 +339,7 @@ class HostStore:
         *,
         allow_host_id_reown: bool = False,
         configured_harnesses: dict[str, HarnessAvailability] | None = None,
+        default_agent: str | None = None,
         managed_token: str | None = None,
     ) -> Host:
         """
@@ -386,6 +389,11 @@ class HostStore:
         harnesses_json = (
             json.dumps(configured_harnesses) if configured_harnesses is not None else None
         )
+        normalized_default_agent = (
+            default_agent.strip()
+            if isinstance(default_agent, str) and default_agent.strip()
+            else None
+        )
 
         def write(session: Session) -> Host:
             generation = require_active_account(session, user_id)
@@ -408,6 +416,18 @@ class HostStore:
                         ),
                     ),
                 )
+                managed_values: dict[str, object] = {
+                    "name": name,
+                    "status": encode_host_status("online"),
+                    "updated_at": now,
+                    "configured_harnesses": harnesses_json,
+                    "account_generation": case(
+                        (SqlHost.sandbox_id.is_(None), generation),
+                        else_=SqlHost.account_generation,
+                    ),
+                }
+                if normalized_default_agent is not None:
+                    managed_values["default_agent"] = normalized_default_agent
                 result = cast(
                     CursorResult[tuple[object]],
                     session.execute(
@@ -420,16 +440,7 @@ class HostStore:
                             token_valid,
                             SqlHost.deleted_at.is_(None),
                         )
-                        .values(
-                            name=name,
-                            status=encode_host_status("online"),
-                            updated_at=now,
-                            configured_harnesses=harnesses_json,
-                            account_generation=case(
-                                (SqlHost.sandbox_id.is_(None), generation),
-                                else_=SqlHost.account_generation,
-                            ),
-                        )
+                        .values(**managed_values)
                     ),
                 )
                 if result.rowcount != 1:
@@ -461,6 +472,8 @@ class HostStore:
                 row.status = encode_host_status("online")
                 row.updated_at = now
                 row.configured_harnesses = harnesses_json
+                if normalized_default_agent is not None:
+                    row.default_agent = normalized_default_agent
                 return _row_to_host(row)
 
             # host_id is new — check whether (workspace_id, user_id, name)
@@ -477,6 +490,7 @@ class HostStore:
                     generation=generation,
                     now=now,
                     configured_harnesses_json=harnesses_json,
+                    default_agent=normalized_default_agent,
                 )
                 if reowned is not None:
                     return reowned
@@ -500,6 +514,7 @@ class HostStore:
                     host_id,
                     now,
                     harnesses_json,
+                    default_agent=normalized_default_agent,
                 )
                 return _row_to_host(row)
 
@@ -513,6 +528,7 @@ class HostStore:
                 created_at=now,
                 updated_at=now,
                 configured_harnesses=harnesses_json,
+                default_agent=normalized_default_agent,
             )
             session.add(row)
             return _row_to_host(row)
@@ -533,6 +549,8 @@ class HostStore:
         new_host_id: str,
         now: int,
         harnesses_json: str | None,
+        *,
+        default_agent: str | None = None,
     ) -> SqlHost:
         """Replace a host row's host_id while repointing its conversations.
 
@@ -566,6 +584,7 @@ class HostStore:
         sandbox_provider = row.sandbox_provider
         sandbox_id = row.sandbox_id
         terminating_sandbox_id = row.terminating_sandbox_id
+        preserved_default_agent = default_agent if default_agent is not None else row.default_agent
 
         bound_ids = list(
             session.execute(
@@ -610,6 +629,7 @@ class HostStore:
             sandbox_id=sandbox_id,
             terminating_sandbox_id=terminating_sandbox_id,
             configured_harnesses=harnesses_json,
+            default_agent=preserved_default_agent,
         )
         session.add(new_row)
         session.flush()
@@ -637,6 +657,7 @@ class HostStore:
         generation: str | None,
         now: int,
         configured_harnesses_json: str | None = None,
+        default_agent: str | None = None,
     ) -> Host | None:
         """Re-own an existing host_id row under a new ``(user_id, name)``.
 
@@ -674,6 +695,9 @@ class HostStore:
         if existing is None:
             return None
         created_at = existing.created_at
+        effective_default_agent = (
+            default_agent if default_agent is not None else existing.default_agent
+        )
         session.execute(
             update(SqlHost)
             .where(
@@ -688,6 +712,7 @@ class HostStore:
                 status=encode_host_status("online"),
                 updated_at=now,
                 configured_harnesses=configured_harnesses_json,
+                default_agent=effective_default_agent,
             )
         )
         return Host(
@@ -701,6 +726,7 @@ class HostStore:
             sandbox_provider=existing.sandbox_provider,
             sandbox_id=existing.sandbox_id,
             configured_harnesses=_parse_configured_harnesses(configured_harnesses_json),
+            default_agent=effective_default_agent,
         )
 
     def set_offline(self, host_id: str, *, cancelled: Callable[[], bool] | None = None) -> None:
@@ -762,6 +788,36 @@ class HostStore:
             )
 
         run_write_transaction(self._session_immediate, "update_harness_readiness", write)
+
+    def set_default_agent(self, host_id: str, default_agent: str | None) -> Host | None:
+        """Persist or clear a host's default agent setting.
+
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :param default_agent: Agent name or id to set, or ``None`` to clear.
+        :returns: The updated :class:`Host`, or ``None`` when not found.
+        """
+        normalized = (
+            default_agent.strip()
+            if isinstance(default_agent, str) and default_agent.strip()
+            else None
+        )
+
+        def write(session: Session) -> Host | None:
+            row = session.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            row.default_agent = normalized
+            return _row_to_host(row)
+
+        return run_write_transaction(self._session_immediate, "set_host_default_agent", write)
 
     def heartbeat(
         self,

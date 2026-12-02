@@ -30,6 +30,11 @@ export interface Host {
    * "nothing configured".
    */
   configured_harnesses?: Record<string, boolean | string> | null;
+  /**
+   * Optional per-host default agent name or id (e.g. `"claude-cloud"`),
+   * configured on the host or updated by its owner.
+   */
+  default_agent?: string | null;
   /** Non-secret account metadata reported by newer hosts. */
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
@@ -707,5 +712,41 @@ export function useHarnessStartup(hostId: string, harness: string) {
     },
     retry: false,
     staleTime: 30_000,
+  });
+}
+
+export interface HostPatchResult {
+  host_id: string;
+  name: string;
+  owner: string;
+  status: "online" | "offline";
+  default_agent: string | null;
+}
+
+export async function updateHostDefaultAgent(
+  hostId: string,
+  defaultAgent: string | null,
+): Promise<HostPatchResult> {
+  const res = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ default_agent: defaultAgent }),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as HostPatchResult;
+}
+
+export function useUpdateHostDefaultAgent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ hostId, defaultAgent }: { hostId: string; defaultAgent: string | null }) =>
+      updateHostDefaultAgent(hostId, defaultAgent),
+    onSuccess: (result) => {
+      queryClient.setQueriesData<Host[]>({ queryKey: ["hosts"] }, (existing) =>
+        existing?.map((host) =>
+          host.host_id === result.host_id ? { ...host, default_agent: result.default_agent } : host,
+        ),
+      );
+    },
   });
 }
