@@ -7,6 +7,8 @@ always tell what a grant covers at a glance.
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from typing import Any
 
 from omnigent.stores.approval_store import ApprovalGrant, DurationKind, ScopeType
@@ -41,6 +43,74 @@ def target_matches_pattern(target: str, pattern: str) -> bool:
     return target == pattern
 
 
+@dataclass(frozen=True)
+class EgressTarget:
+    """A canonical egress request: the broker target plus whether only an exact grant may match."""
+
+    method: str
+    host: str
+    path: str
+    target: str
+    exact_only: bool
+
+    @property
+    def host_wildcard(self) -> str:
+        """The widened pattern: the whole host for this one method."""
+        return f"{self.method} {self.host}/*"
+
+
+_ENCODED_SEGMENT_RE = re.compile(r"%(?:2f|2e|5c|00|2a)", re.IGNORECASE)
+_METHOD_RE = re.compile(r"\A[A-Z]{1,16}\Z")
+_HOST_RE = re.compile(r"\A[a-z0-9.-]{1,253}\Z")
+EGRESS_ACTION_KIND = "egress"
+EGRESS_EXACT_ONLY_KEY = "exact_only"
+
+
+def canonical_egress_target(method: str, host: str, path: str) -> EgressTarget:
+    """Build the one canonical broker target ``METHOD host/path`` for an egress request.
+
+    The host is lower-cased, the query string and fragment are dropped, and literal
+    dot-segments are resolved. A path with an encoded ``/``, ``.``, ``\\``, NUL or ``*`` can
+    be asked exactly but never matches a wildcard grant (``exact_only``).
+
+    :raises ValueError: On a method or host outside the proxy's grammar, a path with control
+        characters or whitespace, or a target over 512 characters.
+    """
+    method = method.strip().upper()
+    if not _METHOD_RE.match(method):
+        raise ValueError("Invalid HTTP method")
+    host = host.strip().lower().rstrip(".")
+    if not _HOST_RE.match(host):
+        raise ValueError("Invalid host")
+    for sep in ("?", "#"):
+        path = path.split(sep, 1)[0]
+    if not path.startswith("/"):
+        path = "/" + path
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in path):
+        raise ValueError("Path contains control characters or whitespace")
+    exact_only = bool(_ENCODED_SEGMENT_RE.search(path) or "\\" in path or "*" in path)
+    path = path.replace("*", "%2A")
+    segments: list[str] = []
+    parts = path.split("/")[1:]
+    for index, segment in enumerate(parts):
+        last = index == len(parts) - 1
+        if segment == "..":
+            if segments:
+                segments.pop()
+            if last:
+                segments.append("")
+        elif segment == ".":
+            if last:
+                segments.append("")
+        else:
+            segments.append(segment)
+    resolved = "/" + "/".join(segments)
+    target = f"{method} {host}{resolved}"
+    if len(target) > 512:
+        raise ValueError("Egress target exceeds 512 characters")
+    return EgressTarget(method, host, resolved, target, exact_only)
+
+
 def validate_grant_parameters(
     *,
     action_kind: str,
@@ -51,6 +121,7 @@ def validate_grant_parameters(
     scope_value: str | None,
     has_writable_path_warning: bool = False,
     session_attribution_verified: bool = True,
+    exact_only: bool = False,
 ) -> None:
     """Validate grant parameters before issuing a challenge or creating a grant.
 
@@ -61,6 +132,8 @@ def validate_grant_parameters(
       disallow ``everywhere`` scope, require verified session attribution for
       ``session`` scope, and disallow lasting durations when the target
       executable or script is agent-writable
+    - ``egress`` grants cover only the asked request or, unless it is ``exact_only``, the whole
+      host for the same method (``METHOD host/*``): never a wider method, host or subdomain
     - ``session`` and ``host`` scopes carry a non-empty ``scope_value``
     """
     if duration not in VALID_DURATIONS:
@@ -90,6 +163,15 @@ def validate_grant_parameters(
         validate_target_pattern(target_pattern)
         if target is not None and not target_matches_pattern(target, target_pattern):
             raise ValueError("Target pattern does not cover the requested target")
+        if action_kind == EGRESS_ACTION_KIND and target is not None:
+            method, _, rest = target.partition(" ")
+            allowed = {target}
+            if not exact_only:
+                allowed.add(f"{method} {rest.partition('/')[0]}/*")
+            if target_pattern not in allowed:
+                raise ValueError(
+                    "A network grant covers this request or the whole host for the same method"
+                )
     if scope_type in ("session", "host") and not scope_value:
         raise ValueError(f"Scope {scope_type!r} requires a non-empty {scope_type} identifier")
     if scope_type == "everywhere" and scope_value is not None:
@@ -164,6 +246,13 @@ def grant_matches_request(
             if not target_matches_pattern(target, grant.target_pattern):
                 return False
         except ValueError:
+            return False
+        if (
+            action_kind == EGRESS_ACTION_KIND
+            and grant.target_pattern.endswith("*")
+            and isinstance(exec_constraints, dict)
+            and exec_constraints.get(EGRESS_EXACT_ONLY_KEY)
+        ):
             return False
     if grant.scope_type == "everywhere":
         return True
