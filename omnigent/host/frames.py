@@ -114,6 +114,10 @@ CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 # Added to the hello only on a host whose owner configured an updater
 # (`OMNIGENT_HOST_UPDATER`): the host can run it when asked to update.
 CAP_SELF_UPDATE = "self_update"
+# Added to the hello only on a host with ``host.keep_runners_on_restart`` set: its
+# runners keep serving while the daemon restarts (the service files it was
+# enabled with already leave them running).
+CAP_KEEPS_RUNNERS_ON_RESTART = "keeps_runners_on_restart"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [

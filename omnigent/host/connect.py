@@ -72,6 +72,7 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
@@ -6424,6 +6425,7 @@ class HostProcess:
             capabilities=[
                 *HOST_CAPABILITIES,
                 *([CAP_SELF_UPDATE] if configured_updater_argv() else []),
+                *([CAP_KEEPS_RUNNERS_ON_RESTART] if self._keep_runners_on_restart else []),
             ],
             connection_id=connection_id,
             commit=await asyncio.to_thread(source_install_commit),

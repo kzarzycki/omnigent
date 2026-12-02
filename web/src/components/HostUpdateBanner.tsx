@@ -1,4 +1,4 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { ArrowUpCircleIcon, Loader2Icon } from "lucide-react";
 import {
   useHosts,
@@ -114,8 +114,12 @@ function requiredFromLabel(isoDate: string): string {
     : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
-function bannerCopy(host: Host, update: HostUpdate): { title: string; body: string } {
-  const how = update.command
+function bannerCopy(
+  host: Host,
+  update: HostUpdate,
+  command: string | null,
+): { title: string; body: string } {
+  const how = command
     ? `Run this on ${host.name} to update it.`
     : `Update ${host.name} to continue.`;
   if (update.required) {
@@ -133,7 +137,7 @@ function bannerCopy(host: Host, update: HostUpdate): { title: string; body: stri
   return {
     title: `Omnigent ${update.target} is available for ${host.name}.`,
     body: `It runs ${update.current}. ${
-      update.command
+      command
         ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
         : `Update ${host.name} to get the latest fixes.`
     }`,
@@ -197,10 +201,15 @@ export function HostUpdateBanner({
   updatePending?: boolean;
   hasPinnedAbove?: boolean;
 }) {
-  const { title, body } = bannerCopy(host, update);
   const progress = update.progress ?? null;
   const updating = progress?.state === "updating";
   const canUpdate = Boolean(update.can_update && onUpdate);
+  // A host that updates itself shows the command only behind "Or run it by hand".
+  const inlineCommand = canUpdate ? null : update.command;
+  const { title, body } = bannerCopy(host, update, inlineCommand);
+  const [byHand, setByHand] = useState(false);
+  const failed = progress?.state === "failed" || progress?.state === "finished";
+  const shownCommand = inlineCommand ?? (failed && byHand ? update.command : null);
   return (
     <div
       role="status"
@@ -243,9 +252,9 @@ export function HostUpdateBanner({
               {updateError}
             </p>
           )}
-          {!updating && update.command && (
+          {!updating && shownCommand && (
             <div className="mt-1.5 flex flex-wrap gap-2">
-              <CommandCopyButton command={update.command} />
+              <CommandCopyButton command={shownCommand} />
             </div>
           )}
           <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
@@ -268,7 +277,23 @@ export function HostUpdateBanner({
                 Not now
               </button>
             )}
+            {canUpdate && failed && update.command && !byHand && (
+              <button
+                type="button"
+                className="underline underline-offset-2 hover:no-underline"
+                onClick={() => setByHand(true)}
+              >
+                Or run it by hand
+              </button>
+            )}
           </div>
+          {canUpdate && !updating && (
+            <p className="mt-1.5 text-muted-foreground" data-testid="host-update-keeps-runners">
+              {update.keeps_runners
+                ? "Running sessions keep going through the restart."
+                : "Restarting stops running sessions mid-turn; they resume on your next message."}
+            </p>
+          )}
         </div>
       </div>
     </div>

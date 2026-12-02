@@ -228,6 +228,43 @@ describe("HostUpdateBanner", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 
+  it.each([
+    [true, "Running sessions keep going through the restart."],
+    [false, "Restarting stops running sessions mid-turn; they resume on your next message."],
+  ])("tells whether a restart keeps running sessions (keeps_runners %s)", (keeps, line) => {
+    state.hosts = [updatable()];
+    state.hosts[0].update!.keeps_runners = keeps;
+    render(<Banner />);
+    expect(screen.getByTestId("host-update-keeps-runners").textContent).toBe(line);
+    expect(screen.getByRole("button", { name: "Update now" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeTruthy();
+  });
+
+  it("shows no restart line on a host without a configured updater", () => {
+    render(<Banner />);
+    expect(screen.queryByTestId("host-update-keeps-runners")).toBeNull();
+  });
+
+  it("keeps the command behind 'Or run it by hand' on a host that updates itself", () => {
+    state.hosts = [updatable()];
+    render(<Banner />);
+    expect(screen.queryByRole("button", { name: "Copy update-host.sh" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Or run it by hand" })).toBeNull();
+  });
+
+  it("after a failure shows the last lines, 'Try again' and a by-hand link for the command", () => {
+    state.hosts = [
+      updatable({ state: "failed", message: "line 1\nsignature check failed", exit_code: 3 }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText(/signature check failed/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Copy update-host.sh" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(state.mutate).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Or run it by hand" }));
+    expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
+  });
+
   it("shows a failing updater's error and exit status", () => {
     state.hosts = [updatable({ state: "failed", message: "signature check failed", exit_code: 3 })];
     render(<Banner />);
