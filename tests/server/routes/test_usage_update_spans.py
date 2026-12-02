@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 
 import pytest
@@ -12,11 +13,16 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from omnigent.runtime import usage_metrics, usage_spans
+from omnigent.runtime import telemetry, usage_metrics, usage_spans
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _LAST_CONTEXT_TOKENS_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 _AGENT_ID = "0123456789abcdef0123456789abcdef"
+
+
+def _run(coro: object) -> None:
+    asyncio.run(coro)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("harness", ["codex-native", "antigravity-native"])
@@ -26,6 +32,7 @@ def test_span_tokens_match_counters_for_a_native_session(
     reader = InMemoryMetricReader()
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
+    provider.add_span_processor(telemetry._make_session_id_processor())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
     monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: provider.get_tracer("t"))
@@ -45,8 +52,19 @@ def test_span_tokens_match_counters_for_a_native_session(
             (1000, 800, 50, 1000),
             (3000, 2500, 120, 3000),
             (3000, 2500, 120, 3000),
+            (4000, 3000, 200, 400),  # context fell: a compaction
         ]:
-            usage_spans.note_tool_output(conv.id, {"output": "x" * 10})
+            # Through the real hook; a non-output item adds nothing.
+            _run(
+                orchestration._observe_burn_rate_tool_call(
+                    conv.id, "function_call_output", {"output": "x" * 10}
+                )
+            )
+            _run(
+                orchestration._observe_burn_rate_tool_call(
+                    conv.id, "function_call", {"name": "t", "arguments": "y" * 99}
+                )
+            )
             orchestration._persist_native_cumulative_usage(
                 conv.id,
                 {
@@ -59,6 +77,8 @@ def test_span_tokens_match_counters_for_a_native_session(
                 },
                 store,
             )
+            # The server stores the context label after each write.
+            store.set_labels(conv.id, {_LAST_CONTEXT_TOKENS_LABEL_KEY: str(ctx)})
         data = reader.get_metrics_data()
         assert data is not None
     finally:
@@ -73,7 +93,8 @@ def test_span_tokens_match_counters_for_a_native_session(
                         counters[str((point.attributes or {})["token.type"])] += int(point.value)
     spans = [dict(s.attributes or {}) for s in exporter.get_finished_spans()]
 
-    assert len(spans) == 2  # the repeated cumulative post grew nothing
+    assert len(spans) == 3  # the repeated cumulative post grew nothing
+    assert {s["session.id"] for s in spans} == {conv.id}
     assert {s["omnigent.harness"] for s in spans} == {harness}
     assert {(s["omnigent.role"], s["omnigent.pr"]) for s in spans} == {("verifier", "7")}
     for span_key, token_type in [
@@ -82,6 +103,13 @@ def test_span_tokens_match_counters_for_a_native_session(
         ("gen_ai.usage.output_tokens", "output"),
     ]:
         assert sum(int(s[span_key]) for s in spans) == counters[token_type] > 0
-    assert [s["omnigent.usage.context_tokens"] for s in spans] == [1000, 3000]
+    assert [s["omnigent.usage.context_tokens"] for s in spans] == [1000, 3000, 400]
+    assert [s["omnigent.usage.compaction"] for s in spans] == [False, False, True]
+    assert spans[2]["omnigent.usage.compaction_tokens_saved"] == 2600
+    assert sum(float(s.get("omnigent.usage.cost_usd", 0.0)) for s in spans) == pytest.approx(1.0)
     # Tool output noted before each post is reported once, then reset.
-    assert [s["omnigent.usage.tool_output_bytes"] for s in spans] == [10, 10]
+    assert [s["omnigent.usage.tool_output_bytes"] for s in spans] == [
+        10,
+        10,
+        20,
+    ]  # the no-growth repeat's 10 carries over

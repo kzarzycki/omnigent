@@ -16,6 +16,7 @@ def spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
     """Route ``telemetry.span`` to an in-memory exporter with telemetry on."""
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
+    provider.add_span_processor(telemetry._make_session_id_processor())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: provider.get_tracer("t"))
     monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: True)
@@ -50,13 +51,19 @@ def test_native_update_span_carries_dimensions_and_deltas(
             "output_tokens": 250,
             "total_tokens": 450,
             "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 30,
             "reasoning_output_tokens": 90,
             "total_cost_usd": 0.5,
         },
         harness=harness,
         context_tokens=1000,
     )
+    (span,) = spans.get_finished_spans()
+    assert span.name == usage_spans.SPAN_NAME
     (a,) = _attrs(spans)
+    assert a["session.id"] == "conv_a"
+    assert a["omnigent.usage.cost_usd"] == pytest.approx(0.5)
+    assert a["gen_ai.usage.cache_creation_input_tokens"] == 30
     assert a["omnigent.harness"] == harness
     assert (a["omnigent.role"], a["omnigent.repo"], a["omnigent.pr"]) == ("verifier", "o/r", "12")
     assert a["gen_ai.request.model"] == "gpt-5.5"
