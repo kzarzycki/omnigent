@@ -6929,6 +6929,19 @@
             "description": "Cumulative output (completion) tokens, e.g. `3400`. `None` when not recorded.",
             "title": "Output Tokens"
           },
+          "reasoning_output_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of `output_tokens`, the reasoning tokens, e.g. `900`. A subset, not additional. `None` when the harness reports none.",
+            "title": "Reasoning Output Tokens"
+          },
           "total_cost_usd": {
             "anyOf": [
               {
