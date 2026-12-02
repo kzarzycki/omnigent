@@ -369,38 +369,16 @@ _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
-#: Relay tools agy withholds from ``enabledTools``, mapped to each exclusion's
-#: reason. Note that ``enabledTools`` in ``mcp_config.json`` only filters which
-#: relay tools agy exposes (paired with ``disabledTools``); MCP auto-approval
-#: is controlled separately by ``permissions.allow`` rules
-#: ``mcp(omnigent/<tool>)`` in ``<gemini_dir>/antigravity-cli/settings.json``.
-#: All relay tools remain governed by Omnigent's server-side TOOL_CALL policy
-#: and elicitation gate.
-AGY_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
-    "sys_files_download": (
-        "Session file tools read workspace files into the file store; prompt before use."
-    ),
-    "sys_files_list": (
-        "Session file tools read workspace files into the file store; prompt before use."
-    ),
-    "sys_files_upload": (
-        "Session file tools read workspace files into the file store; prompt before use."
-    ),
-    "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
-    "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
-    "sys_session_resolve_elicitation": (
-        "Resolves another session's approval prompt; requires explicit approval."
-    ),
-    "sys_session_share": "Changes session access permissions; requires explicit approval.",
-}
-
-# Read-only subset of the enabled relay tools auto-approved via ``permissions.allow``
-# in the isolated ``settings.json`` so reads/lists never stall on an agy approval
-# card. Mutating, sending, and execution tools are intentionally excluded.
+# agy auto-approves MCP calls via ``permissions.allow`` in settings.json (NOT
+# ``enabledTools`` in mcp_config.json, which is a visibility allowlist that
+# hides omitted tools). Only the read-only tools below are auto-approved, so
+# mutating, sending and execution tools still prompt in agy; all relay tools
+# also stay under Omnigent's server-side policy/elicitation gate.
 _AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "list_comments",
     "sys_agent_get",
     "sys_agent_list",
+    "sys_ask_user_question",
     "sys_host_inspect_workspace",
     "sys_host_list",
     "sys_host_read_file",
@@ -408,11 +386,15 @@ _AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "sys_policy_registry",
     "sys_project_list",
     "sys_read_answer",
+    "sys_resolve_question",
     "sys_session_get_history",
     "sys_session_get_info",
     "sys_session_list",
     "sys_terminal_list",
     "sys_terminal_read",
+)
+_AGY_MCP_ALLOW_RULES: tuple[str, ...] = tuple(
+    f"mcp({_MCP_SERVER_NAME}/{tool})" for tool in _AGY_AUTO_APPROVE_TOOLS
 )
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
@@ -509,11 +491,12 @@ def build_mcp_config(
 ) -> dict[str, object]:
     """Build agy's ``mcp_config.json`` payload for the Omnigent relay server.
 
-    Mirrors cursor #742's :func:`omnigent.harnesses.cursor_native.bridge.build_mcp_config`
-    but emits agy's per-server MCP schema (lowercase ``command`` / ``args`` /
-    ``env`` keys plus ``enabledTools``, which filters which relay tools agy
-    exposes — MCP auto-approval is configured separately via ``permissions.allow``
-    in ``settings.json``) under the top-level ``mcpServers`` key.
+    Mirrors cursor's :func:`omnigent.harnesses.cursor_native.bridge.build_mcp_config`
+    using agy's per-server MCP schema (lowercase ``command`` / ``args`` / ``env``)
+    under top-level ``mcpServers``. ``enabledTools`` is intentionally omitted so
+    agy exposes every tool dynamically advertised by ``serve-mcp``; agy-side
+    auto-approval is configured separately in isolated ``settings.json`` via
+    :data:`_AGY_MCP_ALLOW_RULES`.
     The server command is the SAME shared relay claude/codex/cursor use:
     ``<python> -I -m omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>``.
 
@@ -531,8 +514,6 @@ def build_mcp_config(
         defaults to the current interpreter (``sys.executable``).
     :returns: The ``mcp_config.json`` payload as a dict.
     """
-    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
-
     python = python_executable or sys.executable
     return {
         "mcpServers": {
@@ -546,11 +527,6 @@ def build_mcp_config(
                     "--bridge-dir",
                     str(bridge_dir),
                 ],
-                # Derive from the relay's canonical builtin tool set so agy's
-                # auto-approve allowlist never drifts from what serve-mcp serves.
-                "enabledTools": list(
-                    native_relay_auto_approve_tools(exclude=AGY_EXCLUDED_AUTO_APPROVE_TOOLS)
-                ),
                 "env": {
                     "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                     # Pin the relay to the RUNNER's real home and data dir so its
@@ -561,6 +537,36 @@ def build_mcp_config(
             }
         }
     }
+
+
+def write_agent_instructions(bridge_dir: Path, instructions: str | None) -> Path | None:
+    """Write composed startup text as a private, always-on agy rule."""
+    gemini_dir = agy_gemini_dir(bridge_dir)
+    path = gemini_dir / "config" / "rules" / "omnigent_instructions.md"
+    try:
+        contained = gemini_dir.resolve().is_relative_to(bridge_dir.resolve()) and (
+            path.parent.resolve().is_relative_to(gemini_dir.resolve())
+        )
+    except RuntimeError:
+        contained = False
+    if not contained:
+        raise ValueError("Antigravity startup rules must stay inside the isolated Gemini dir.")
+    if instructions is None or not instructions.strip():
+        path.unlink(missing_ok=True)
+        return None
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="omnigent_instructions.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("---\ntrigger: always_on\n---\n\n")
+            handle.write(instructions)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+    return path
 
 
 def write_mcp_bridge_config(bridge_dir: Path) -> None:
@@ -699,7 +705,7 @@ def seed_isolated_agy_home(
             os.chmod(dst, 0o600)
 
     _seed_isolated_agy_settings(real_home, iso_gemini)
-    _seed_isolated_agy_mcp_permissions(iso_gemini)
+    _seed_isolated_agy_mcp_permissions(bridge_dir)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -778,6 +784,106 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
         iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_json(iso_settings, data)
         os.chmod(iso_settings, 0o600)
+
+
+def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
+    """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the Omnigent relay.
+
+    Merges :data:`_AGY_MCP_ALLOW_RULES` without disturbing existing permission
+    rules or other keys. Malformed or non-object files are left untouched.
+
+    :param bridge_dir: The session-owned bridge directory.
+    """
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
+    try:
+        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
+            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
+        )
+    except (OSError, RuntimeError):
+        contained = False
+    if not contained:
+        _logger.warning("Skipping agy relay permissions outside the isolated session")
+        return
+    data: dict[str, object] = {}
+    if settings_path.is_file():
+        try:
+            raw = settings_path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            _logger.warning(
+                "Could not read agy settings.json at %s; leaving permissions untouched",
+                settings_path,
+            )
+            return
+        if raw.strip():
+            try:
+                loaded = json.loads(raw)
+            except ValueError:
+                _logger.warning(
+                    "Could not parse agy settings.json at %s; leaving permissions untouched",
+                    settings_path,
+                )
+                return
+            if not isinstance(loaded, dict):
+                _logger.warning(
+                    "agy settings.json at %s is not a JSON object; leaving permissions untouched",
+                    settings_path,
+                )
+                return
+            data = loaded
+
+    raw_perms = data.get("permissions")
+    if raw_perms is None:
+        perms: dict[str, object] = {}
+    elif isinstance(raw_perms, dict):
+        perms = dict(raw_perms)
+    else:
+        _logger.warning(
+            "agy settings.json permissions at %s is not a JSON object; leaving untouched",
+            settings_path,
+        )
+        return
+
+    raw_allow = perms.get("allow")
+    if raw_allow is None:
+        allow: list[object] = []
+    elif isinstance(raw_allow, list):
+        allow = list(raw_allow)
+    else:
+        _logger.warning(
+            "agy settings.json permissions.allow at %s is not a list; leaving untouched",
+            settings_path,
+        )
+        return
+
+    missing = [rule for rule in _AGY_MCP_ALLOW_RULES if rule not in allow]
+    if not missing:
+        return
+    allow.extend(missing)
+    perms["allow"] = allow
+    data["permissions"] = perms
+
+    try:
+        settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, settings_path)
+        finally:
+            with contextlib.suppress(OSError):
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+    except OSError:
+        _logger.warning(
+            "Could not write agy settings.json at %s to allow Omnigent MCP tools",
+            settings_path,
+            exc_info=True,
+        )
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
@@ -989,47 +1095,6 @@ def _write_agy_settings(
             suffix,
             exc_info=True,
         )
-
-
-def _seed_isolated_agy_mcp_permissions(iso_gemini: Path) -> None:
-    """Merge read-only Omnigent MCP allow rules into isolated agy ``settings.json``."""
-    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
-    data = _read_agy_settings(settings_path)
-    if data is None:
-        return
-
-    raw_permissions = data.get("permissions")
-    if raw_permissions is None:
-        permissions: dict[str, object] = {}
-    elif isinstance(raw_permissions, dict):
-        permissions = dict(raw_permissions)
-    else:
-        _logger.warning(
-            "agy settings.json at %s has non-object permissions; leaving it untouched",
-            settings_path,
-        )
-        return
-
-    raw_allow = permissions.get("allow")
-    if raw_allow is None:
-        allow: list[object] = []
-    elif isinstance(raw_allow, list):
-        allow = list(raw_allow)
-    else:
-        _logger.warning(
-            "agy settings.json at %s has non-list permissions.allow; leaving it untouched",
-            settings_path,
-        )
-        return
-
-    rules = [f"mcp({_MCP_SERVER_NAME}/{tool})" for tool in _AGY_AUTO_APPROVE_TOOLS]
-    missing = [rule for rule in rules if rule not in allow]
-    if not missing:
-        return
-    allow.extend(missing)
-    permissions["allow"] = allow
-    data["permissions"] = permissions
-    _write_agy_settings(settings_path, data, purpose="to merge Omnigent MCP allow rules")
 
 
 def ensure_agy_feedback_survey_disabled(

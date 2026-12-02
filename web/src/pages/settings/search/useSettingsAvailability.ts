@@ -13,6 +13,7 @@ import {
   supportsGlobalShortcut,
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
+import { usePaneCorners } from "@/shell/useFloatingPanes";
 
 import type { SettingsAvailability } from "./catalog/types";
 
@@ -49,6 +50,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const thinkingSummaries = loaded?.thinking_summaries === true;
+  const floatingPanes = usePaneCorners().available;
   return useMemo(
     () => ({
       globalShortcut,
@@ -65,6 +67,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       thinkingSummaries,
+      floatingPanes,
     }),
     [
       globalShortcut,
@@ -82,6 +85,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       thinkingSummaries,
+      floatingPanes,
     ],
   );
 }
