@@ -30,6 +30,7 @@ Resolution order for the config path:
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -372,6 +373,44 @@ def _config_positive_int(key: str, default: int) -> int:
         )
         return default
     return value
+
+
+ADMIN_SESSION_ACCESS_ENV = "OMNIGENT_ADMIN_SESSION_ACCESS"
+ADMIN_SESSION_ACCESS_MODES = ("owner", "grant")
+
+
+@functools.cache
+def _configured_admin_session_access() -> object:
+    admins = load_server_config().get("admins")
+    return admins.get("session_access") if isinstance(admins, Mapping) else None
+
+
+def admin_session_access() -> str:
+    """How admins reach sessions they don't own: ``"owner"`` (default) or ``"grant"``.
+
+    Env ``OMNIGENT_ADMIN_SESSION_ACCESS`` (when non-empty) overrides
+    ``admins.session_access`` in the server config; absent means ``"owner"``. The config
+    file is read once per process.
+
+    :raises ValueError: when the value is anything but ``owner`` or ``grant``, so a typo
+        can't leave admins with full access while the operator expects none.
+    """
+    env_value = os.environ.get(ADMIN_SESSION_ACCESS_ENV)
+    if env_value:
+        raw: object = env_value
+        source = ADMIN_SESSION_ACCESS_ENV
+    else:
+        raw = _configured_admin_session_access()
+        source = "admins.session_access"
+    if raw is None:
+        return "owner"
+    mode = raw.strip().lower() if isinstance(raw, str) else raw
+    if mode not in ADMIN_SESSION_ACCESS_MODES:
+        raise ValueError(
+            f"{source}={raw!r} is invalid: allowed values are "
+            + " or ".join(ADMIN_SESSION_ACCESS_MODES)
+        )
+    return str(mode)
 
 
 def copy_file_count_limit() -> int:
