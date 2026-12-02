@@ -143,10 +143,25 @@ def test_enable_launchd_keeps_the_old_definition_when_the_job_never_unloads(
 
     assert path.read_bytes() == b"old definition"
     assert not any(args[:2] == ["launchctl", "bootstrap"] for args in calls)
-    # The job still stops later; the helper loads the unchanged definition then.
+    # The job still stops later; the helper loads the unchanged definition then, unless
+    # a newer step removed its marker.
+    marker = tmp_path / "state/host/ai.omnigent.host.reload-pending"
     assert [args[4:] for args in spawned] == [
-        ["gui/501/ai.omnigent.host", "gui/501", str(path), "300"]
+        ["gui/501/ai.omnigent.host", "gui/501", str(path), "300", str(marker)]
     ]
+    assert marker.exists()
+    installed = service.HostService("launchd", path, service.LAUNCHD_LABEL, tmp_path / "log")
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_TIMEOUT", 1.0)
+    calls.clear()
+    monkeypatch.setattr(
+        service.subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 1 if args[:2] == ["launchctl", "print"] else 0, "", ""
+        ),
+    )
+    service.stop_user_host_service(installed)
+    assert not marker.exists(), "a stop after the failed enable must cancel the pending reload"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs launchd")
@@ -178,12 +193,23 @@ def test_launchd_reload_script_loads_a_job_that_stops_after_the_wait(tmp_path: P
         time.sleep(1)
         subprocess.run(["launchctl", "bootout", target], check=True)  # returns while it stops
         script = service._LAUNCHD_RELOAD_SCRIPT
+        marker = tmp_path / "reload-pending"
+        marker.touch()
         subprocess.run(
-            ["/bin/sh", "-c", script, "reload", target, domain, str(plist), "30"],
+            ["/bin/sh", "-c", script, "reload", target, domain, str(plist), "30", str(marker)],
             check=True,
             timeout=60,
         )
         assert loaded(), "the helper did not load the job again"
+        assert not marker.exists()
+        # Without its marker (a newer stop removed it) the helper leaves the stopped job alone.
+        subprocess.run(["launchctl", "bootout", target], check=True)
+        subprocess.run(
+            ["/bin/sh", "-c", script, "reload", target, domain, str(plist), "30", str(marker)],
+            check=True,
+            timeout=60,
+        )
+        assert not loaded(), "the helper reloaded a job a newer step had stopped"
     finally:
         subprocess.run(["launchctl", "bootout", target], capture_output=True)
 

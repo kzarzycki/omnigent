@@ -27,11 +27,13 @@ _LAUNCHD_UNLOAD_TIMEOUT = 10.0
 _LAUNCHD_UNLOAD_POLL_INTERVAL = 0.2
 # A booted-out job still stops after the timeout: a detached helper waits this long for that,
 # then loads the unchanged definition again, so a slow shutdown never leaves no host loaded.
+# It reloads only while its marker file ($5) is there: any later stop, start, enable or disable
+# removes the marker first, so the helper never undoes a newer lifecycle step.
 _LAUNCHD_RELOAD_AFTER_SECONDS = 300
 _LAUNCHD_RELOAD_SCRIPT = (
     'i=0; while launchctl print "$1" >/dev/null 2>&1; do'
-    ' [ "$i" -ge "$4" ] && exit 0; i=$((i + 1)); sleep 1; done;'
-    ' exec launchctl bootstrap "$2" "$3"'
+    ' [ "$i" -ge "$4" ] && { rm -f "$5"; exit 0; }; i=$((i + 1)); sleep 1; done;'
+    ' [ -e "$5" ] || exit 0; rm -f "$5"; exec launchctl bootstrap "$2" "$3"'
 )
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -272,8 +274,18 @@ def _restore_file(path: Path, previous: bytes | None) -> None:
         _atomic_write(path, previous)
 
 
+def _launchd_reload_marker(label: str) -> Path:
+    return data_dir() / "host" / f"{label}.reload-pending"
+
+
+def _cancel_launchd_reload(label: str) -> None:
+    """Stop a pending reload helper from acting: the caller's step is newer."""
+    _launchd_reload_marker(label).unlink(missing_ok=True)
+
+
 def _enable_launchd(service: HostService, content: bytes) -> None:
     assert service.log_path is not None
+    _cancel_launchd_reload(service.label)
     service.log_path.parent.mkdir(parents=True, exist_ok=True)
     previous = service.path.read_bytes() if service.path.exists() else None
     domain = f"gui/{os.getuid()}"
@@ -283,6 +295,9 @@ def _enable_launchd(service: HostService, content: bytes) -> None:
     # would leave no job loaded.
     if not _wait_for_launchd_unload(service_target):
         # The definition is unchanged, so once the job stops it is loaded again as it was.
+        marker = _launchd_reload_marker(service.label)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
         subprocess.Popen(
             [
                 "/bin/sh",
@@ -293,6 +308,7 @@ def _enable_launchd(service: HostService, content: bytes) -> None:
                 domain,
                 str(service.path),
                 str(_LAUNCHD_RELOAD_AFTER_SECONDS),
+                str(marker),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -451,6 +467,7 @@ def _recorded_server_url(service: HostService) -> str | None:
 def stop_user_host_service(service: HostService) -> None:
     """Stop the service process but keep its definition so it returns at login."""
     if service.kind == "launchd":
+        _cancel_launchd_reload(service.label)
         service_target = f"gui/{os.getuid()}/{service.label}"
         _run_best_effort(["launchctl", "bootout", service_target])
         if not _wait_for_launchd_unload(service_target):
@@ -462,6 +479,7 @@ def stop_user_host_service(service: HostService) -> None:
 def start_user_host_service(service: HostService) -> None:
     """Start the installed service definition as-is."""
     if service.kind == "launchd":
+        _cancel_launchd_reload(service.label)
         _run_checked(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(service.path)])
     else:
         _run_checked(["systemctl", "--user", "start", service.label])
@@ -472,6 +490,7 @@ def disable_user_host_service() -> HostService:
     service = _service_for_current_platform()
     still_running = False
     if service.kind == "launchd":
+        _cancel_launchd_reload(service.label)
         domain = f"gui/{os.getuid()}"
         service_target = f"{domain}/{service.label}"
         _run_best_effort(["launchctl", "bootout", service_target])
