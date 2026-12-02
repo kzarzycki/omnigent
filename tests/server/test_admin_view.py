@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from omnigent.server.auth import AdminViewMiddleware, effective_admin
+from omnigent.server.auth import AdminViewMiddleware, effective_admin, session_admin
 from omnigent.server.permissions import resolved_allows, resolved_level
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -38,3 +38,33 @@ async def test_admin_view_is_scoped_to_each_connection(transport: str, db_uri: s
         )
     )
     assert effective_admin(True)
+
+
+@pytest.mark.parametrize(
+    ("env", "config", "expected"),
+    [
+        (None, None, "owner"),
+        (None, {"admins": {"session_access": "grant"}}, "grant"),
+        ("owner", {"admins": {"session_access": "grant"}}, "owner"),
+        (" GRANT ", None, "grant"),
+        ("bogus", {"admins": {"session_access": "grant"}}, "owner"),
+        (None, {"admins": "grant"}, "owner"),
+    ],
+)
+def test_admin_session_access_resolution(
+    monkeypatch: pytest.MonkeyPatch, env: str | None, config: dict | None, expected: str
+) -> None:
+    from omnigent.server import server_config
+
+    server_config._configured_admin_session_access.cache_clear()
+    monkeypatch.setattr(server_config, "load_server_config", lambda: config or {})
+    if env is None:
+        monkeypatch.delenv("OMNIGENT_ADMIN_SESSION_ACCESS", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", env)
+    try:
+        assert server_config.admin_session_access() == expected
+        assert session_admin(True) is (expected == "owner")
+        assert not session_admin(False)
+    finally:
+        server_config._configured_admin_session_access.cache_clear()

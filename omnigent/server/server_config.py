@@ -30,6 +30,7 @@ Resolution order for the config path:
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -372,6 +373,34 @@ def _config_positive_int(key: str, default: int) -> int:
         )
         return default
     return value
+
+
+ADMIN_SESSION_ACCESS_ENV = "OMNIGENT_ADMIN_SESSION_ACCESS"
+ADMIN_SESSION_ACCESS_MODES = ("owner", "grant")
+
+
+@functools.cache
+def _configured_admin_session_access() -> str | None:
+    admins = load_server_config().get("admins")
+    value = admins.get("session_access") if isinstance(admins, Mapping) else None
+    return value if isinstance(value, str) else None
+
+
+def admin_session_access() -> str:
+    """How admins reach sessions they don't own: ``"owner"`` (default) or ``"grant"``.
+
+    Env ``OMNIGENT_ADMIN_SESSION_ACCESS`` overrides ``admins.session_access`` in the
+    server config. An unknown value falls back to ``"owner"``. The config file is read
+    once per process.
+    """
+    raw = os.environ.get(ADMIN_SESSION_ACCESS_ENV) or _configured_admin_session_access()
+    if raw is None:
+        return "owner"
+    mode = raw.strip().lower()
+    if mode not in ADMIN_SESSION_ACCESS_MODES:
+        logger.warning("admins.session_access=%r is not owner|grant — using owner", raw)
+        return "owner"
+    return mode
 
 
 def copy_file_count_limit() -> int:

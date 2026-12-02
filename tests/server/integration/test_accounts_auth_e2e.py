@@ -425,6 +425,19 @@ async def test_admin_list_users(
     assert _ADMIN_USERNAME in user_ids
 
 
+async def test_admin_list_users_under_grant_session_access(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``admins.session_access: grant`` leaves the members page to admins."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
+    cookies = await _login(client, _ADMIN_USERNAME, _ADMIN_PASSWORD)
+
+    resp = await client.get("/auth/users", headers=_cookie_header(cookies))
+    assert resp.status_code == 200
+    assert _ADMIN_USERNAME in {u["id"] for u in resp.json()["users"]}
+
+
 async def test_non_admin_cannot_list_users(
     client: httpx.AsyncClient,
 ) -> None:

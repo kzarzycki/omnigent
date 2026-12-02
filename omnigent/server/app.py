@@ -219,6 +219,7 @@ from omnigent.server.seeded_agents import (
 )
 from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
+    admin_session_access,
     PickerCuration,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
@@ -4596,7 +4597,8 @@ def create_app(
                 "thinking_summaries": user_settings_store is not None,
                 "inbox_badge_setting": user_settings_store is not None,
                 "inbox_badge_default": inbox_badge_default,
-                "admin_view": admin_view_supported,
+                # Under ``grant`` the switch does nothing for sessions, so the UI hides it.
+                "admin_view": admin_view_supported and admin_session_access() != "grant",
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),
                     "all_types": filesystem_attachment_policy.all_types,

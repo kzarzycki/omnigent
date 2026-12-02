@@ -61,6 +61,17 @@ def effective_admin(eligible: bool) -> bool:
     return eligible and _admin_view_enabled.get()
 
 
+def session_admin(eligible: bool) -> bool:
+    """Whether an admin bypasses session permission checks.
+
+    Always ``False`` under ``admins.session_access: grant``; otherwise
+    :func:`effective_admin`. Admin powers outside sessions call ``effective_admin``.
+    """
+    from omnigent.server.server_config import admin_session_access
+
+    return effective_admin(eligible) and admin_session_access() != "grant"
+
+
 class AdminViewMiddleware:
     """Apply the browser preference to HTTP requests and WebSocket connections."""
 

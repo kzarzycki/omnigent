@@ -3945,3 +3945,119 @@ async def test_shared_parent_readiness_remains_private(
         )
     assert response.status_code == 201, response.text
     assert "harness_not_configured" not in response.text
+
+
+# ── Admin session access: grant ──────────────────────────────
+
+
+_ADMIN = {"X-Forwarded-Email": "admin-user"}
+_SESSION_ROUTE_CLASSES = {
+    "read_session": ("get", "", None),
+    "read_items": ("get", "/items", None),
+    "read_stream": ("get", "/stream", None),
+    "read_files": ("get", "/resources/files", None),
+    "read_comments": ("get", "/comments", None),
+    "post_event": (
+        "post",
+        "/events",
+        {"type": "message", "data": {"role": "user", "content": [{"type": "input_text", "text": "x"}]}},
+    ),
+    "terminal_attach": ("get", "/resources/terminals", None),
+    "absolute_file_read": (
+        "get",
+        "/resources/environments/default/filesystem/%2Fetc%2Fpasswd",
+        None,
+    ),
+    "shell_command": (
+        "post",
+        "/resources/environments/default/shell",
+        {"command": "id"},
+    ),
+    "permission_change": ("put", "/permissions", {"user_id": "admin-user", "level": LEVEL_MANAGE}),
+    "fork": ("post", "/fork", {}),
+    "delete": ("delete", "", None),
+}
+
+
+async def _admin_call(client: httpx.AsyncClient, session_id: str, route_class: str):
+    method, suffix, body = _SESSION_ROUTE_CLASSES[route_class]
+    return await client.request(
+        method.upper(), f"/v1/sessions/{session_id}{suffix}", headers=_ADMIN, json=body
+    )
+
+
+@pytest.mark.parametrize("route_class", sorted(_SESSION_ROUTE_CLASSES))
+async def test_grant_mode_admin_is_denied_on_other_users_session(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    route_class: str,
+) -> None:
+    """Under ``grant`` an admin with no share gets 403/404 on every session route class."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin-user", is_admin=True)
+
+    resp = await asyncio.wait_for(_admin_call(auth_client, session["id"], route_class), 10)
+    assert resp.status_code in (403, 404), (route_class, resp.status_code, resp.text)
+    owner_view = await auth_client.get(
+        f"/v1/sessions/{session['id']}", headers={"X-Forwarded-Email": "user-a"}
+    )
+    assert owner_view.status_code == 200, "a denied admin call must not delete or alter the session"
+
+
+@pytest.mark.parametrize("route_class", ["read_session", "read_items", "read_comments"])
+async def test_owner_mode_admin_still_reaches_other_users_session(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    route_class: str,
+) -> None:
+    """The default (and explicit ``owner``) keeps the admin bypass."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "owner")
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin-user", is_admin=True)
+
+    resp = await _admin_call(auth_client, session["id"], route_class)
+    assert resp.status_code == 200, (route_class, resp.status_code, resp.text)
+
+
+async def test_grant_mode_admin_gets_exactly_the_shared_level(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared admin reads at the granted level and cannot edit or manage."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin-user", is_admin=True)
+    url = f"/v1/sessions/{session['id']}"
+    await _grant_permission(
+        auth_client, session["id"], granter="user-a", target_user="admin-user", level=LEVEL_READ
+    )
+
+    snapshot = await auth_client.get(url, headers=_ADMIN)
+    assert snapshot.status_code == 200
+    assert snapshot.json()["permission_level"] == LEVEL_READ
+    assert (await auth_client.patch(url, headers=_ADMIN, json={"title": "x"})).status_code == 403
+    assert (await auth_client.delete(url, headers=_ADMIN)).status_code in (403, 404)
+    assert (await _list_permissions(auth_client, session["id"], user="admin-user")).status_code in (
+        403,
+        404,
+    )
+
+
+async def test_grant_mode_admin_keeps_server_settings(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Server settings stay admin-only-reachable, and the UI switch is hidden."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin-user", is_admin=True)
+
+    assert (await auth_client.get("/v1/sharing", headers=_ADMIN)).status_code == 200
+    assert (await auth_client.get("/v1/info")).json()["admin_view"] is False
