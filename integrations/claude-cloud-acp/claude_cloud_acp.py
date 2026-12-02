@@ -506,7 +506,7 @@ def create_cloud_session(
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
     proc = subprocess.Popen(
-        [CLAUDE_CLI, "--cloud", text, "--settings", launch_settings()]
+        [_resolve_cli(CLAUDE_CLI), "--cloud", text, "--settings", launch_settings()]
         + (["--model", model] if model else [])
         + (["--effort", effort or EFFORT] if effort or EFFORT else []),
         cwd=cwd,
