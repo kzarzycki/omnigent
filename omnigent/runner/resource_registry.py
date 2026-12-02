@@ -1344,6 +1344,7 @@ class SessionResourceRegistry:
                     sandbox_policy=sandbox,
                     additional_read_roots=[self._codex_skills_dir_locked(session_id)],
                     relaunch_when_stale=True,
+                    egress_session_id=session_id,
                 )
                 if environment is None:
                     raise RuntimeError(f"Failed to create OS environment for {session_id!r}")
@@ -1527,6 +1528,7 @@ class SessionResourceRegistry:
             env = create_os_environment(
                 effective_spec,
                 additional_read_roots=[self._codex_skills_dir_locked(session_id)],
+                egress_session_id=session_id,
             )
             if env is not None:
                 return env

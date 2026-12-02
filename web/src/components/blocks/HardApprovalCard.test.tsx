@@ -387,3 +387,137 @@ describe("HardApprovalCard step-up without a passkey", () => {
     });
   });
 });
+
+describe("HardApprovalCard network egress", () => {
+  const EGRESS_REQUEST: PendingHardApproval = {
+    ...SAMPLE_REQUEST,
+    id: "apr_net1",
+    action_kind: "egress",
+    target: "GET api.github.com/repos/x/y",
+    reason: "Network request outside the session's egress rules",
+    arguments_preview: "GET api.github.com/repos/x/y",
+    available_scopes: ["session", "host", "everywhere"],
+    default_duration: "1h",
+    default_scope: "session",
+    step_up_methods: ["password"],
+    target_options: [
+      { kind: "exact", label: "This request", target_pattern: "GET api.github.com/repos/x/y" },
+      { kind: "host", label: "Any GET to api.github.com", target_pattern: "GET api.github.com/*" },
+    ],
+  };
+
+  beforeEach(() => {
+    mockHostFetch.mockReset();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  async function approveWithPassword() {
+    fireEvent.click(screen.getByRole("button", { name: /approve with password/i }));
+    fireEvent.change(screen.getByLabelText("Account password"), { target: { value: "hunter2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+  }
+
+  it("shows the request, preselects 1 hour for this session, and offers only this request or the host for the same method", () => {
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={EGRESS_REQUEST} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("Network egress")).toBeTruthy();
+    expect(screen.getByText("GET api.github.com/repos/x/y", { selector: "code" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "1 hour" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "This session" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    const covers = screen.getAllByRole("radio").filter((node) => {
+      return node.closest('[aria-label="Grant covers"]') !== null;
+    });
+    expect(covers.map((node) => node.textContent)).toEqual([
+      "This request",
+      "Any GET to api.github.com",
+    ]);
+    expect(covers[0].getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("approves the exact request by default", async () => {
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ request_id: "apr_net1", status: "approved", grant: { id: "g" } }),
+    );
+    const onResolved = vi.fn();
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={EGRESS_REQUEST} onResolved={onResolved} />
+      </MemoryRouter>,
+    );
+    await approveWithPassword();
+    await waitFor(() => expect(onResolved).toHaveBeenCalledWith("apr_net1", "approved"));
+    const [, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      duration: "1h",
+      scope: "session",
+      target_pattern: "GET api.github.com/repos/x/y",
+      password: "hunter2",
+    });
+  });
+
+  it("widens to the whole host for the same method only", async () => {
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ request_id: "apr_net1", status: "approved", grant: { id: "g" } }),
+    );
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={EGRESS_REQUEST} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "Any GET to api.github.com" }));
+    await approveWithPassword();
+    await waitFor(() => expect(screen.getByTestId("hard-approval-resolved")).toBeTruthy());
+    const [, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string) as { target_pattern: string };
+    expect(body.target_pattern).toBe("GET api.github.com/*");
+    expect(screen.getByTestId("hard-approval-resolved").textContent).toContain(
+      "GET api.github.com/*",
+    );
+  });
+
+  it("offers no choice of coverage when the card has a single option, and sends no pattern for other cards", async () => {
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ request_id: "apr_test123", status: "approved", grant: { id: "g" } }),
+    );
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["password"] }} />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("radiogroup", { name: "Grant covers" })).toBeNull();
+    await approveWithPassword();
+    await waitFor(() => expect(mockHostFetch).toHaveBeenCalled());
+    const [, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).not.toHaveProperty("target_pattern");
+  });
+
+  it("remembers the chosen coverage across the sign-in round trip", async () => {
+    mockHostFetch.mockResolvedValueOnce(
+      jsonResponse({ step_up_id: "stepup_n", login_url: "/auth/login?step_up=stepup_n" }),
+    );
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...EGRESS_REQUEST, step_up_methods: ["oidc"] }} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "Any GET to api.github.com" }));
+    fireEvent.click(screen.getByRole("button", { name: /approve with sign-in/i }));
+    await waitFor(() => expect(mockGoToSignIn).toHaveBeenCalled());
+    expect(JSON.parse(sessionStorage.getItem("omnigent.stepUp.stepup_n") ?? "null")).toEqual({
+      purpose: "approval",
+      request_id: "apr_net1",
+      duration: "1h",
+      scope: "session",
+      target_pattern: "GET api.github.com/*",
+    });
+  });
+});

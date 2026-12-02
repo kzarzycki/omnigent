@@ -2442,6 +2442,7 @@ class TerminalInstance:
             # still apply; see the controller's docstring for the
             # full trade-off discussion.
             require_auth=False,
+            session_id=self.lifecycle_trace.session_id or None,
             model_access=self.model_access,
             request_body_transform=gateway_body_transform(self.model_access.base_url)
             if self.model_access is not None

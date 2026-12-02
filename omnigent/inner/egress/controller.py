@@ -45,10 +45,11 @@ import threading
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.inner.credential_proxy import CredentialRewriteRule
+from omnigent.inner.egress.ask_owner import egress_ask_owner_for
 from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
 from omnigent.inner.egress.rules import parse_rules
@@ -140,6 +141,7 @@ def start_egress_proxy(
     credential_rewrites: Sequence[CredentialRewriteRule] | None = None,
     request_body_transform: RequestBodyTransform | None = None,
     model_access: ClaudeModelAccess | None = None,
+    session_id: str | None = None,
 ) -> EgressProxyHandle:
     """Start the parent-side MITM egress proxy.
 
@@ -169,6 +171,9 @@ def start_egress_proxy(
         support). Requires ``require_auth=True`` when non-empty.
     :param request_body_transform: Trusted compatibility patch applied only
         after the request passes egress policy checks.
+    :param session_id: The session this proxy serves. With the ``egress_ask_owner`` feature on in
+        this process (see :mod:`omnigent.inner.egress.ask_owner`), a request no rule allows asks
+        that session's owner instead of answering ``403``. ``None`` never asks.
     :returns: A live :class:`EgressProxyHandle`. Caller must invoke
         :meth:`EgressProxyHandle.stop` on cleanup.
     :raises OSError: If the listener cannot start, or on Windows, where the
@@ -208,6 +213,11 @@ def start_egress_proxy(
         auth_token = secrets.token_urlsafe(32)
 
     proxy_factory = EgressProxy if model_access is None else model_access.create_proxy
+    # The model-access proxy has its own policy; only the plain egress proxy may ask the owner.
+    ask_kwargs: dict[str, Any] = {}
+    ask_owner = egress_ask_owner_for(session_id) if model_access is None else None
+    if ask_owner is not None:
+        ask_kwargs["ask_owner"] = ask_owner
     proxy = proxy_factory(
         parsed_rules,
         ca_cert_path,
@@ -232,6 +242,7 @@ def start_egress_proxy(
         auth_token=auth_token,
         credential_rewrites=list(credential_rewrites or []),
         request_body_transform=request_body_transform,
+        **ask_kwargs,
     )
 
     loop = asyncio.new_event_loop()
