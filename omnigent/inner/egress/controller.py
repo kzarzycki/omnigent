@@ -45,7 +45,7 @@ import threading
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.inner.credential_proxy import CredentialRewriteRule
@@ -214,7 +214,7 @@ def start_egress_proxy(
 
     proxy_factory = EgressProxy if model_access is None else model_access.create_proxy
     # The model-access proxy has its own policy; only the plain egress proxy may ask the owner.
-    ask_kwargs: dict[str, object] = {}
+    ask_kwargs: dict[str, Any] = {}
     ask_owner = egress_ask_owner_for(session_id) if model_access is None else None
     if ask_owner is not None:
         ask_kwargs["ask_owner"] = ask_owner
