@@ -2374,6 +2374,11 @@ def prepare_claude_cli_path(
                 )
                 for key in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
                     staged_env.pop(key, None)
+                ask_kwargs: dict[str, Any] = (
+                    {"ask_owner": egress_ask_owner}
+                    if egress_rules and egress_ask_owner is not None
+                    else {}
+                )
                 egress_handle = start_egress_proxy(
                     rules=egress_rules,
                     tmpdir=runtime_tmpdir,
@@ -2382,7 +2387,7 @@ def prepare_claude_cli_path(
                     credential_rewrites=credential_runtime.rewrites,
                     request_body_transform=request_body_transform,
                     model_access=model_access,
-                    ask_owner=egress_ask_owner if egress_rules else None,
+                    **ask_kwargs,
                 )
                 apply_egress_env(
                     staged_env,

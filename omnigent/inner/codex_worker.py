@@ -7,6 +7,7 @@ import os
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from .credential_proxy import CODEX_GATEWAY_TOKEN_ENV, prepare_credential_proxy_runtime
 from .datamodel import CredentialProxySpec, OSEnvSpec
@@ -287,6 +288,9 @@ def prepare_codex_worker(
                     raise ValueError("brokered Codex gateway token placeholder is unavailable")
                 staged_env.update(credential_runtime.helper_env_updates)
             with harness_sandbox_preparation():
+                ask_kwargs: dict[str, Any] = (
+                    {"ask_owner": egress_ask_owner} if egress_ask_owner is not None else {}
+                )
                 egress_handle = start_egress_proxy(
                     rules=egress_rules,
                     tmpdir=egress_tmpdir,
@@ -295,7 +299,7 @@ def prepare_codex_worker(
                     credential_rewrites=(
                         credential_runtime.rewrites if credential_runtime is not None else None
                     ),
-                    ask_owner=egress_ask_owner,
+                    **ask_kwargs,
                 )
                 apply_egress_env(
                     staged_env,
