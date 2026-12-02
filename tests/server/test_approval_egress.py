@@ -431,3 +431,46 @@ async def test_broker_timeout_leaves_no_card(tmp_path) -> None:
         assert waited.json()["status"] == "timed_out"
         assert waited.json()["approved"] is False
         assert (await owner_client.get("/v1/approvals/requests")).json()["data"] == []
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*",
+        "GET *",
+        "GET api.*",
+        "POST api.example.test/*",
+        "GET evil.example.test/*",
+        "GET api.example.test/v*",
+    ],
+)
+async def test_a_grant_never_widens_beyond_the_card(harness, pattern) -> None:
+    request_id = (await harness.submit()).json()["request_id"]
+    choice = {"duration": "1h", "scope": "session", "target_pattern": pattern}
+    for step, body in (("approve", {**choice, "password": _PASSWORD}), ("challenge", choice)):
+        resp = await harness.owner_client.post(
+            f"/v1/approvals/requests/{request_id}/{step}", json=body
+        )
+        assert resp.status_code == 400, (step, resp.text)
+    assert harness.broker.list_live_grants("alice") == []
+
+
+async def test_exact_only_request_cannot_be_approved_for_the_host(harness) -> None:
+    request_id = (await harness.submit(path="/a/..%2fb")).json()["request_id"]
+    wide = await harness.approve(request_id, pattern="GET api.example.test/*")
+    assert wide.status_code == 400
+    exact = await harness.approve(request_id, pattern="GET api.example.test/a/..%2fb")
+    assert exact.status_code == 200, exact.text
+
+
+async def test_expired_pending_cards_do_not_wedge_the_session(harness) -> None:
+    import time
+
+    for index in range(10):
+        assert (await harness.submit(path=f"/p{index}")).status_code == 202
+    assert (await harness.submit(path="/p10")).status_code == 429
+    for pending in harness.broker._pending.values():
+        pending.expires_at = int(time.time()) - 1
+    again = await harness.submit(path="/p0")
+    assert again.status_code == 202, again.text
+    assert (await harness.submit(path="/p11")).status_code == 202

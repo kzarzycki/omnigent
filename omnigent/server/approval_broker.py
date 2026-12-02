@@ -839,7 +839,9 @@ class ApprovalBroker:
                     or req.future.done()
                 ):
                     continue
-                if req.target == target and req.expires_at > now:
+                if req.expires_at <= now:
+                    continue  # expired: swept on the next submit, never counted or shared
+                if req.target == target:
                     return req, None
                 session_pending += 1
         if session_pending >= MAX_PENDING_EGRESS_PER_SESSION:
@@ -1216,6 +1218,7 @@ class ApprovalBroker:
                 scope_value=scope_value,
                 has_writable_path_warning=req.has_writable_path_warning(),
                 session_attribution_verified=req.session_attribution_verified,
+                exact_only=bool((req.exec_constraints or {}).get(EGRESS_EXACT_ONLY_KEY)),
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc
@@ -1333,6 +1336,7 @@ class ApprovalBroker:
                 scope_value=scope_value,
                 has_writable_path_warning=req.has_writable_path_warning(),
                 session_attribution_verified=req.session_attribution_verified,
+                exact_only=bool((req.exec_constraints or {}).get(EGRESS_EXACT_ONLY_KEY)),
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc

@@ -121,6 +121,7 @@ def validate_grant_parameters(
     scope_value: str | None,
     has_writable_path_warning: bool = False,
     session_attribution_verified: bool = True,
+    exact_only: bool = False,
 ) -> None:
     """Validate grant parameters before issuing a challenge or creating a grant.
 
@@ -131,6 +132,8 @@ def validate_grant_parameters(
       disallow ``everywhere`` scope, require verified session attribution for
       ``session`` scope, and disallow lasting durations when the target
       executable or script is agent-writable
+    - ``egress`` grants cover only the asked request or, unless it is ``exact_only``, the whole
+      host for the same method (``METHOD host/*``): never a wider method, host or subdomain
     - ``session`` and ``host`` scopes carry a non-empty ``scope_value``
     """
     if duration not in VALID_DURATIONS:
@@ -160,6 +163,15 @@ def validate_grant_parameters(
         validate_target_pattern(target_pattern)
         if target is not None and not target_matches_pattern(target, target_pattern):
             raise ValueError("Target pattern does not cover the requested target")
+        if action_kind == EGRESS_ACTION_KIND and target is not None:
+            method, _, rest = target.partition(" ")
+            allowed = {target}
+            if not exact_only:
+                allowed.add(f"{method} {rest.partition('/')[0]}/*")
+            if target_pattern not in allowed:
+                raise ValueError(
+                    "A network grant covers this request or the whole host for the same method"
+                )
     if scope_type in ("session", "host") and not scope_value:
         raise ValueError(f"Scope {scope_type!r} requires a non-empty {scope_type} identifier")
     if scope_type == "everywhere" and scope_value is not None:
