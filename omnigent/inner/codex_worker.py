@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .credential_proxy import CODEX_GATEWAY_TOKEN_ENV, prepare_credential_proxy_runtime
 from .datamodel import CredentialProxySpec, OSEnvSpec
+from .egress.ask_owner import EgressAskOwner
 from .egress.controller import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .egress.rules import parse_rules
 from .model_signer import SignerReadiness
@@ -131,6 +132,7 @@ def prepare_codex_worker(
     spawn_env_names: Sequence[str],
     signer_readiness: SignerReadiness | None = None,
     worker_env: MutableMapping[str, str] | None = None,
+    egress_ask_owner: EgressAskOwner | None = None,
 ) -> CodexWorkerLaunch:
     """Prepare a contained worker or propagate the containment failure."""
     brokered_gateway = worker_env is not None and worker_env.get(BROKERED_CODEX_ENV) == "1"
@@ -293,6 +295,7 @@ def prepare_codex_worker(
                     credential_rewrites=(
                         credential_runtime.rewrites if credential_runtime is not None else None
                     ),
+                    ask_owner=egress_ask_owner,
                 )
                 apply_egress_env(
                     staged_env,

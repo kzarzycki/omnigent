@@ -96,6 +96,7 @@ from .claude_gateway_shim import (
 from .claude_model_access import ClaudeModelAccess, resolve_claude_model_access
 from .claude_sdk_key_file import PrivateStaticKeyFile
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
+from .egress.ask_owner import EgressAskOwner
 from .egress.controller import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .egress.proxy import RequestBodyTransform
 from .executor import (
@@ -2220,6 +2221,7 @@ def prepare_claude_cli_path(
     user_settings_source_paths: tuple[pathlib.Path, ...] = (),
     user_settings_has_api_key_helper: bool = False,
     response_header_timeout_seconds: float | None = None,
+    egress_ask_owner: EgressAskOwner | None = None,
 ) -> PreparedClaudeCli:
     """Contain the whole Claude CLI when the agent requires a sandbox.
 
@@ -2380,6 +2382,7 @@ def prepare_claude_cli_path(
                     credential_rewrites=credential_runtime.rewrites,
                     request_body_transform=request_body_transform,
                     model_access=model_access,
+                    ask_owner=egress_ask_owner if egress_rules else None,
                 )
                 apply_egress_env(
                     staged_env,
@@ -2670,6 +2673,7 @@ class ClaudeSDKExecutor(Executor):
         system_prompt_preset: str | None = None,
         context_window: int | None = None,
         autocompact_tokens: int | None = None,
+        egress_ask_owner: EgressAskOwner | None = None,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
@@ -2780,6 +2784,7 @@ class ClaudeSDKExecutor(Executor):
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
+        self._egress_ask_owner = egress_ask_owner
         # Write the bundle's plugin manifest now (idempotent) so that
         # ``--plugin-dir <bundle>`` produces clean
         # ``<agent-name>:<skill-name>`` labels in Claude's skill
@@ -2937,6 +2942,7 @@ class ClaudeSDKExecutor(Executor):
                     )
                     if self._gateway
                     else None,
+                    egress_ask_owner=self._egress_ask_owner,
                 )
                 self._prepared_cli = prepared
                 self._cli_sandbox = prepared.sandbox

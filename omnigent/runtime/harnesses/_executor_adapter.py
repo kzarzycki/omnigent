@@ -28,6 +28,7 @@ from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.inner.egress.ask_owner import AskDecision, EgressAskOwner
 from omnigent.inner.executor import (
     CompactionComplete,
     CompactionStarted,
@@ -179,6 +180,37 @@ def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
         ctx.provider_usage = event.usage
 
 
+class RelayedEgressAskOwner:
+    """Thread-safe :class:`EgressAskOwner` bridging an egress proxy thread to an adapter.
+
+    ``EgressProxy`` runs on its own background thread and asyncio event loop,
+    while :class:`ExecutorAdapter` and :class:`TurnContext` live on the harness
+    app's event loop. Each ``ask`` marshals across loops via
+    :func:`asyncio.run_coroutine_threadsafe` and fails closed on any error.
+    """
+
+    def __init__(self, adapter: ExecutorAdapter) -> None:
+        self._adapter = adapter
+
+    async def ask(self, method: str, host: str, path: str) -> AskDecision:
+        loop = self._adapter._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return AskDecision(False, "approval unavailable")
+        if asyncio.get_running_loop() is loop:
+            return await self._adapter._stable_egress_ask_owner(method, host, path)
+        try:
+            cf = asyncio.run_coroutine_threadsafe(
+                self._adapter._stable_egress_ask_owner(method, host, path),
+                loop,
+            )
+            return await asyncio.wrap_future(cf)
+        except asyncio.CancelledError:
+            return AskDecision(False, "request cancelled")
+        except Exception as exc:
+            _logger.warning("Egress ask-owner bridge failed for %s %s: %s", method, host, exc)
+            return AskDecision(False, f"approval unavailable: {type(exc).__name__}")
+
+
 class InnerExecutorError(RuntimeError):
     """
     An executor-reported failure with a code or explicit delivery evidence.
@@ -257,6 +289,7 @@ class ExecutorAdapter(HarnessApp):
         # Consecutive orphaned-callback counter and reset guard for the Tier-1 SDK watchdog.
         self._orphan_callback_count = 0
         self._resyncing = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         # Call ids round-tripped via _stable_tool_executor → dispatch_tool this turn.
         # dispatch_tool emits the function_call_output, so ToolCallComplete for these ids
         # must be suppressed in _translate_event to avoid duplicates.
@@ -277,6 +310,7 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
+        self._loop = asyncio.get_running_loop()
         executor = await self._ensure_executor_for_turn()
         messages = _translate_input_to_messages(
             request.input,
@@ -1206,6 +1240,26 @@ class ExecutorAdapter(HarnessApp):
             )
         evaluation_id = f"poleval_{secrets.token_hex(16)}"
         return await ctx.evaluate_policy(evaluation_id, phase, data)
+
+    def egress_ask_owner_bridge(self) -> EgressAskOwner:
+        """Return a thread-safe :class:`EgressAskOwner` bound to this adapter."""
+        return RelayedEgressAskOwner(self)
+
+    async def _stable_egress_ask_owner(
+        self,
+        method: str,
+        host: str,
+        path: str,
+    ) -> AskDecision:
+        """Stable bridge for egress ask-owner; routes through ``ctx.ask_egress_owner``."""
+        ctx = self._current_ctx
+        if ctx is None:
+            return AskDecision(False, "no active turn")
+        request_id = f"egress_ask_{secrets.token_hex(16)}"
+        try:
+            return await ctx.ask_egress_owner(request_id, method, host, path)
+        except asyncio.CancelledError:
+            return AskDecision(False, "turn cancelled")
 
     def supports_live_mcp_control(self) -> bool:
         """Whether the inner executor reports its MCP connections.

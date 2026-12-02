@@ -130,6 +130,5 @@ A runner with the flag and a server without it fails closed: `403`, as today.
 - Identical pending requests share one card; a deny is remembered for 60 s; at most 10 pending
   egress cards per session.
 - Deny, hold timeout, broker timeout or an unreachable broker all answer `403` with the reason.
-- The proxies of terminal panes and of the runner-owned `sys_os_*` environments ask. The
-  Claude/Codex SDK workers run in the harness process, start their proxies without a session id
-  and keep answering `403`.
+- The proxies of terminal panes, runner-owned `sys_os_*` environments, and Claude/Codex SDK workers
+  all ask (SDK worker proxies relay through the runner to the approval broker).

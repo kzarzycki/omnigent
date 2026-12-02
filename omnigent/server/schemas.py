@@ -6696,6 +6696,25 @@ class PolicyEvaluationRequestEvent(_SSEEventBase):
     data: dict[str, Any]
 
 
+class EgressAskOwnerRequestEvent(_SSEEventBase):
+    """Runner-internal marker: harness egress proxy asks the session owner.
+
+    Emitted by an SDK worker's egress proxy (via the executor adapter) when a
+    request matches no static egress rule and ``egress_ask_owner`` is enabled.
+    The runner intercepts this event, calls its session-attributed
+    :class:`~omnigent.inner.egress.ask_owner.EgressAskOwner` (raising or joining
+    an Inbox approval card on the server), and posts the decision back as an
+    ``egress_ask_owner_decision`` inbound event. **Never** relayed to external
+    clients.
+    """
+
+    type: Literal["egress_ask_owner.requested"]
+    request_id: str
+    method: str
+    host: str
+    path: str
+
+
 class SubagentStartedEvent(_SSEEventBase):
     """
     Runner-internal marker: the harness agent spawned a sub-agent.
@@ -6785,6 +6804,7 @@ HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | EgressAskOwnerRequestEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent

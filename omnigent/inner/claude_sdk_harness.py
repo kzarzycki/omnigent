@@ -104,6 +104,7 @@ from fastapi import FastAPI
 
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.inner.egress.ask_owner import EgressAskOwner
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
@@ -251,7 +252,7 @@ def _resolve_autocompact_tokens() -> int | None:
     return resolve_effective_autocompact_tokens()
 
 
-def _build_claude_sdk_executor() -> Executor:
+def _build_claude_sdk_executor(*, egress_ask_owner: EgressAskOwner | None = None) -> Executor:
     """
     Construct a :class:`ClaudeSDKExecutor` from env-var config.
 
@@ -301,6 +302,7 @@ def _build_claude_sdk_executor() -> Executor:
         agent_name=agent_name,
         skills_filter=_resolve_skills_filter(),
         api_key_helper=os.environ.get(_ENV_API_KEY_HELPER) or None,
+        egress_ask_owner=egress_ask_owner,
     )
 
 
@@ -319,7 +321,13 @@ def create_app() -> FastAPI:
         :class:`ClaudeSDKExecutor` is constructed lazily on the
         first turn.
     """
-    adapter = ExecutorAdapter(
-        executor_factory=_build_claude_sdk_executor, executor_factory_on_thread=True
-    )
+
+    def _factory() -> Executor:
+        from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+        if resolve_feature_flags().enabled(Feature.EGRESS_ASK_OWNER):
+            return _build_claude_sdk_executor(egress_ask_owner=adapter.egress_ask_owner_bridge())
+        return _build_claude_sdk_executor()
+
+    adapter = ExecutorAdapter(executor_factory=_factory, executor_factory_on_thread=True)
     return adapter.build()
