@@ -42,6 +42,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysReadInboxTool,
 )
 from omnigent.tools.builtins.compact import SysCompactTool
+from omnigent.tools.builtins.gadgets import GADGET_TOOLS
 from omnigent.tools.builtins.journal import (
     SysJournalReadTool,
     SysJournalWriteNoteTool,
@@ -109,6 +110,7 @@ from omnigent.tools.builtins.web_search import WebSearchTool
 
 __all__ = [
     "BUILTIN_NAMES",
+    "GADGET_TOOLS",
     "INSTANTIABLE_BUILTINS",
     "ListCommentsTool",
     "LoadSkillTool",
