@@ -2404,9 +2404,16 @@
             ],
             "title": "Server Mode",
             "type": "string"
+          },
+          "window_seconds": {
+            "description": "The burn-rate rolling window, in seconds, that every limit is measured over.",
+            "format": "int64",
+            "title": "Window Seconds",
+            "type": "integer"
           }
         },
         "required": [
+          "window_seconds",
           "server_mode",
           "ceiling",
           "server",

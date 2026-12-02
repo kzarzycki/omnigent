@@ -37,6 +37,36 @@ const SIGNAL_LABELS: Record<string, string> = {
   quota_velocity_percent: "Quota velocity (% of quota)",
 };
 
+const SIGNAL_DESCRIPTIONS: Record<string, string> = {
+  usd: "Money spent on model calls.",
+  weighted_tokens:
+    "Tokens counted by cost: output and cache tokens are weighted differently from plain input.",
+  raw_tokens: "Every token, input and output, counted one-for-one.",
+  quota_velocity_percent:
+    "How fast you are using up your plan's usage quota, as a % of that quota.",
+};
+
+const MODE_DESCRIPTION =
+  "Audit only alerts you and never interrupts. Enforce warns first, then interrupts and fences the session.";
+
+const DEFAULT_WINDOW_SECONDS = 600;
+
+/** The window as words ("10 minutes") and as a short unit ("10m"). */
+function describeWindow(seconds: number): { long: string; short: string } {
+  const units: [number, string, string][] = [
+    [86_400, "day", "d"],
+    [3_600, "hour", "h"],
+    [60, "minute", "m"],
+  ];
+  for (const [size, name, abbr] of units) {
+    if (seconds >= size && seconds % size === 0) {
+      const n = seconds / size;
+      return { long: `${n} ${name}${n === 1 ? "" : "s"}`, short: `${n}${abbr}` };
+    }
+  }
+  return { long: `${seconds} seconds`, short: `${seconds}s` };
+}
+
 const CEILING_HINT =
   "Your administrator only allows tightening: limits can't exceed the server value.";
 
@@ -118,6 +148,7 @@ interface LimitRowProps {
   server: ThresholdMap;
   effective: ThresholdMap;
   ceiling: boolean;
+  windowShort: string;
   limit: string;
   off: boolean;
   disabled: boolean;
@@ -131,6 +162,7 @@ function LimitRow({
   server,
   effective,
   ceiling,
+  windowShort,
   limit,
   off,
   disabled,
@@ -150,13 +182,19 @@ function LimitRow({
         <div id={labelId} className="text-ui">
           {label}
         </div>
+        <div
+          className="text-sm text-muted-foreground"
+          data-testid={`circuit-breaker-description-${signal}`}
+        >
+          {SIGNAL_DESCRIPTIONS[signal] ?? ""}
+        </div>
         <div id={hintId} className="text-sm text-muted-foreground">
           <span data-testid="circuit-breaker-server-hint">
-            Server: {formatLimit(signal, serverValue)}
+            Server: {formatLimit(signal, serverValue)} per {windowShort}
           </span>
           {" · "}
           <span data-testid="circuit-breaker-effective">
-            Effective: {formatLimit(signal, effective[signal])}
+            Effective: {formatLimit(signal, effective[signal])} per {windowShort}
           </span>
         </div>
       </div>
@@ -309,14 +347,16 @@ export function CircuitBreakerSettings() {
     if (mountedRef.current) setClearing(null);
   };
 
+  const window = describeWindow(settings.window_seconds ?? DEFAULT_WINDOW_SECONDS);
   const auditBlocked = settings.ceiling && settings.server_mode === "enforce";
 
   return (
     <div className="flex flex-col gap-6" data-testid="circuit-breaker-settings">
       <p className="text-sm text-muted-foreground">
         The circuit breaker watches how fast your sessions burn money and tokens. It warns first,
-        then interrupts and fences a session that keeps burning past a limit. Leave a limit blank to
-        follow the server.
+        then interrupts and fences a session that keeps burning past a limit. Limits are measured
+        over a rolling <span data-testid="circuit-breaker-window">{window.long}</span> window. Leave
+        a limit blank to follow the server.
       </p>
 
       {SCOPES.map((scope) => (
@@ -335,6 +375,7 @@ export function CircuitBreakerSettings() {
               server={settings.server[scope]}
               effective={settings.effective[scope]}
               ceiling={settings.ceiling}
+              windowShort={window.short}
               limit={form.limits[scope][signal]}
               off={form.off[scope][signal]}
               disabled={saving}
@@ -365,6 +406,12 @@ export function CircuitBreakerSettings() {
           <label htmlFor={modeId} className="text-ui">
             Mode
           </label>
+          <div
+            className="text-sm text-muted-foreground"
+            data-testid="circuit-breaker-mode-description"
+          >
+            {MODE_DESCRIPTION}
+          </div>
           <div className="text-sm text-muted-foreground">
             Server: {settings.server_mode === "enforce" ? "Enforce" : "Audit only"} · Effective:{" "}
             {settings.effective_mode === "enforce" ? "Enforce" : "Audit only"}

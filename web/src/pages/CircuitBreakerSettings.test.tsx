@@ -26,6 +26,7 @@ vi.mock("@/lib/circuitBreakerApi", () => ({
 
 function settings(overrides: Partial<Settings> = {}): Settings {
   return {
+    window_seconds: 600,
     server_mode: "enforce",
     ceiling: false,
     server: {
@@ -213,7 +214,7 @@ describe("CircuitBreakerSettings", () => {
 
     expect(
       await within(screen.getByTestId("circuit-breaker-limit-session-usd")).findByText(
-        "Effective: $3",
+        "Effective: $3 per 10m",
       ),
     ).toBeInTheDocument();
   });
@@ -355,5 +356,40 @@ describe("CircuitBreakerSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(await screen.findByTestId("circuit-breaker-settings")).toBeInTheDocument();
+  });
+
+  it("states the rolling window, per-limit unit, and plain-English descriptions", async () => {
+    vi.mocked(getCircuitBreakerSettings).mockResolvedValue(settings({ window_seconds: 600 }));
+    await renderSettings();
+
+    expect(screen.getByTestId("circuit-breaker-window")).toHaveTextContent("10 minutes");
+    const usd = screen.getByTestId("circuit-breaker-limit-session-usd");
+    expect(within(usd).getByTestId("circuit-breaker-server-hint")).toHaveTextContent(
+      "Server: $5 per 10m",
+    );
+    for (const signal of ["usd", "weighted_tokens", "raw_tokens"]) {
+      expect(
+        within(screen.getByTestId(`circuit-breaker-limit-session-${signal}`)).getByTestId(
+          `circuit-breaker-description-${signal}`,
+        ),
+      ).toBeInTheDocument();
+    }
+    expect(
+      within(screen.getByTestId("circuit-breaker-limit-user-quota_velocity_percent")).getByTestId(
+        "circuit-breaker-description-quota_velocity_percent",
+      ),
+    ).toHaveTextContent(/quota/i);
+    expect(screen.getByTestId("circuit-breaker-mode-description")).toHaveTextContent(
+      /Audit only alerts.*Enforce warns first/,
+    );
+  });
+
+  it("falls back to 10 minutes when an older server omits window_seconds", async () => {
+    const legacy = settings();
+    delete legacy.window_seconds;
+    vi.mocked(getCircuitBreakerSettings).mockResolvedValue(legacy);
+    await renderSettings();
+
+    expect(screen.getByTestId("circuit-breaker-window")).toHaveTextContent("10 minutes");
   });
 });

@@ -45,6 +45,7 @@ async def test_user_overrides_and_admin_ceiling(tmp_path: Path) -> None:
         async with app.client(app.alice) as client:
             current = (await client.get("/v1/settings/circuit-breaker")).json()
             assert current["ceiling"] is True and current["server_mode"] == "enforce"
+            assert current["window_seconds"] == 600
             assert current["overrides"] == {} and current["mode"] is None
             assert current["server"]["session"]["usd"] == 5.0
 
