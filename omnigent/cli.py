@@ -11644,6 +11644,7 @@ def host_enable(
             non_interactive=non_interactive or not _stdin_is_tty(),
         )
 
+    from omnigent.host.identity import host_config_path, load_keep_runners_on_restart
     from omnigent.host.service import (
         HostServiceError,
         enable_user_host_service,
@@ -11653,21 +11654,29 @@ def host_enable(
     environment = _build_host_daemon_env(server_url=resolved_server)
     try:
         # Keep a running host if its replacement service cannot be defined.
-        validate_user_host_service(resolved_server, environment=environment)
-    except HostServiceError as exc:
+        service_spec = validate_user_host_service(resolved_server, environment=environment)
+        keep_runners = load_keep_runners_on_restart(host_config_path())
+    except (HostServiceError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     target = _normalize_daemon_target(resolved_server)
     record = _find_daemon_record(target)
     if record is not None:
-        # Replacing the daemon kills its runners, so let running turns finish first.
-        if not force and _daemon_owner_is_live(record):
-            _wait_for_running_sessions(
-                lambda: _count_running_daemon_sessions(record),
-                force_hint="re-run with --force to replace the host now",
-            )
-        _record_daemon_stop_requested(record, reason="host_enable", force=False)
-        _terminate_daemon(record, force=False)
+        if keep_runners:
+            _record_daemon_stop_requested(record, reason="host_enable", force=False)
+            # On macOS, let launchd's bootout stop an installed service so KeepAlive
+            # has no window to relaunch a transient host before bootout runs.
+            if not (service_spec.kind == "launchd" and service_spec.path.exists()):
+                _terminate_daemon_process(record, force=False)
+        else:
+            # Replacing the daemon kills its runners, so let running turns finish first.
+            if not force and _daemon_owner_is_live(record):
+                _wait_for_running_sessions(
+                    lambda: _count_running_daemon_sessions(record),
+                    force_hint="re-run with --force to replace the host now",
+                )
+            _record_daemon_stop_requested(record, reason="host_enable", force=False)
+            _terminate_daemon(record, force=False)
 
     try:
         service = enable_user_host_service(resolved_server, environment=environment)
