@@ -371,9 +371,10 @@ _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
 # agy auto-approves MCP calls via ``permissions.allow`` in settings.json (NOT
 # ``enabledTools`` in mcp_config.json, which is a visibility allowlist that
-# hides omitted tools). Only the read-only tools below are auto-approved, so
-# mutating, sending and execution tools still prompt in agy; all relay tools
-# also stay under Omnigent's server-side policy/elicitation gate.
+# hides omitted tools). Only the read-only tools and the question tools
+# (ask/resolve) below are auto-approved, so mutating, sending and execution
+# tools still prompt in agy; all relay tools also stay under Omnigent's
+# server-side policy/elicitation gate.
 _AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "list_comments",
     "sys_agent_get",
