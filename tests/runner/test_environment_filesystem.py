@@ -2144,6 +2144,131 @@ async def test_filesystem_endpoints_return_404_when_spec_has_no_os_env(
     )
 
 
+@pytest.mark.asyncio
+async def test_native_harness_agent_without_declared_os_env_serves_workspace_files(
+    workspace: Path,
+) -> None:
+    """Custom native-harness agents (e.g. code-mode on claude-native) omit
+    ``os_env`` in YAML yet run directly in the session workspace, so the
+    session file API must serve their workspace files instead of 404ing.
+    """
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_codemode"
+        return httpx.Response(
+            200,
+            json={
+                "id": "conv_codemode",
+                "agent_id": "ag_codemode",
+                "workspace": str(workspace),
+            },
+        )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        assert agent_id == "ag_codemode"
+        return AgentSpec(
+            spec_version=1,
+            name="code-mode",
+            executor=ExecutorSpec(
+                type="omnigent",
+                config={
+                    "harness": "claude-native",
+                    "settings": {"env": {"CODE_MODE_GUIDE": "system"}},
+                },
+            ),
+            os_env=None,
+        )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    reg = SessionResourceRegistry(runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=reg,
+        runner_workspace=workspace,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    base = f"/v1/sessions/conv_codemode/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    try:
+        async with (
+            server_client,
+            httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+        ):
+            file_resp = await client.get(f"{base}/filesystem/hello.txt")
+            assert file_resp.status_code == 200, file_resp.text
+            assert file_resp.json()["content"] == "hello world"
+
+            root_resp = await client.get(f"{base}/filesystem")
+            assert root_resp.status_code == 200, root_resp.text
+            entry_names = {entry["name"] for entry in root_resp.json()["data"]}
+            assert "hello.txt" in entry_names
+
+            env_resp = await client.get(base)
+            assert env_resp.status_code == 200, env_resp.text
+            metadata = env_resp.json()["metadata"]
+            assert metadata["root"] == str(workspace.resolve())
+            assert metadata["reachable"]["unconfined"] is True
+    finally:
+        await reg.cleanup_session("conv_codemode")
+
+
+@pytest.mark.asyncio
+async def test_portable_agent_with_native_harness_override_serves_workspace_files(
+    workspace: Path,
+) -> None:
+    """A portable spec with no declared harness or ``os_env`` serves workspace
+    files when the session runs on a native harness override.
+    """
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_portable"
+        return httpx.Response(
+            200,
+            json={
+                "id": "conv_portable",
+                "agent_id": "ag_portable",
+                "harness": "claude-native",
+                "workspace": str(workspace),
+            },
+        )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        assert agent_id == "ag_portable"
+        return AgentSpec(
+            spec_version=1,
+            name="portable",
+            executor=ExecutorSpec(type="omnigent", config={}),
+            os_env=None,
+        )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    reg = SessionResourceRegistry(runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=reg,
+        runner_workspace=workspace,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    base = f"/v1/sessions/conv_portable/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    try:
+        async with (
+            server_client,
+            httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+        ):
+            file_resp = await client.get(f"{base}/filesystem/hello.txt")
+            assert file_resp.status_code == 200, file_resp.text
+            assert file_resp.json()["content"] == "hello world"
+    finally:
+        await reg.cleanup_session("conv_portable")
+
+
 # ── diff endpoint ────────────────────────────────────────────────────────────
 
 

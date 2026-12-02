@@ -11478,7 +11478,12 @@ async def _apply_agent_start_gate(
     resolution. DENY/ASK verdicts never gate agent start; see
     :meth:`RunnerToolPolicyGate.evaluate_agent_start`.
     """
+    from omnigent.environments import effective_os_env_for_harness
     from omnigent.runner.policy import RunnerToolPolicyGate
+
+    effective_os_env = effective_os_env_for_harness(spec, harness)
+    if effective_os_env is not None and spec.os_env is None:
+        spec = dataclasses.replace(spec, os_env=effective_os_env)
 
     gate = RunnerToolPolicyGate.from_spec(spec)
     if gate.is_empty:
