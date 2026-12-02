@@ -341,6 +341,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.spec.tar_utils import ExtractionError
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -2304,6 +2305,7 @@ def _resolve_llm_model(
         # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
         # degrade the same as a missing agent, not crash the caller.
         OmnigentError,
+        ExtractionError,
     ):
         # ``RuntimeError`` covers ``get_agent_cache()`` before the runtime is
         # initialized: this is a best-effort display resolver (now also called
@@ -2405,6 +2407,7 @@ def _resolve_harness_impl(
         # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
         # degrade the same as a missing agent, not crash the caller.
         OmnigentError,
+        ExtractionError,
     ):
         return None
 

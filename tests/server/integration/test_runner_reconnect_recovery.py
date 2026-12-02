@@ -602,6 +602,15 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
             assert "direct_attach_url" not in terminal.get("metadata", {})
         response = await client.delete(terminal_path)
         assert response.status_code == 200, response.text
+        if bundle_state in ("missing", "invalid"):
+            from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+            assert (
+                _resolve_harness(
+                    store.get_conversation(failed.id), agent_store=app.state.agent_store
+                )
+                is None
+            )
         response = await client.delete(f"/v1/sessions/{failed.id}")
         assert response.status_code == 200, response.text
         assert terminal_path in deletions and f"/v1/sessions/{failed.id}" in deletions
