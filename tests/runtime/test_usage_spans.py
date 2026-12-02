@@ -1,0 +1,120 @@
+"""Contract tests for the per-update ``omnigent.usage.update`` span."""
+
+from __future__ import annotations
+
+import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from omnigent.runtime import telemetry, usage_spans
+
+
+@pytest.fixture
+def spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    """Route ``telemetry.span`` to an in-memory exporter with telemetry on."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: provider.get_tracer("t"))
+    monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: True)
+    usage_spans._tool_output_bytes.clear()
+    return exporter
+
+
+def _attrs(exporter: InMemorySpanExporter) -> list[dict[str, object]]:
+    return [dict(s.attributes or {}) for s in exporter.get_finished_spans()]
+
+
+def _update(growth: dict[str, object], **kw: object) -> None:
+    usage_spans.record_usage_update(
+        growth,  # type: ignore[arg-type]
+        session_id="conv_a",
+        model="gpt-5.5",
+        harness=str(kw.pop("harness", "codex-native")),
+        role="verifier",
+        repo="o/r",
+        pr="12",
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "antigravity-native"])
+def test_native_update_span_carries_dimensions_and_deltas(
+    spans: InMemorySpanExporter, harness: str
+) -> None:
+    _update(
+        {
+            "input_tokens": 200,
+            "output_tokens": 250,
+            "total_tokens": 450,
+            "cache_read_input_tokens": 800,
+            "reasoning_output_tokens": 90,
+            "total_cost_usd": 0.5,
+        },
+        harness=harness,
+        context_tokens=1000,
+    )
+    (a,) = _attrs(spans)
+    assert a["omnigent.harness"] == harness
+    assert (a["omnigent.role"], a["omnigent.repo"], a["omnigent.pr"]) == ("verifier", "o/r", "12")
+    assert a["gen_ai.request.model"] == "gpt-5.5"
+    assert a["gen_ai.usage.input_tokens"] == 200
+    assert a["gen_ai.usage.cache_read_input_tokens"] == 800
+    assert a["gen_ai.usage.output_tokens"] == 250
+    assert a["omnigent.usage.reasoning_tokens"] == 90
+    assert a["omnigent.usage.context_tokens"] == 1000
+    assert a["omnigent.usage.compaction"] is False
+
+
+def test_span_sum_equals_growth_and_repeat_post_emits_nothing(
+    spans: InMemorySpanExporter,
+) -> None:
+    _update({"input_tokens": 100, "output_tokens": 10})
+    _update({"input_tokens": 50, "output_tokens": 5})
+    _update({"input_tokens": 0, "output_tokens": 0, "total_cost_usd": 0.0})  # repeated cumulative
+    got = _attrs(spans)
+    assert len(got) == 2
+    assert sum(a["gen_ai.usage.input_tokens"] for a in got) == 150  # type: ignore[misc]
+    assert sum(a["gen_ai.usage.output_tokens"] for a in got) == 15  # type: ignore[misc]
+
+
+def test_tool_output_bytes_are_reported_once_then_reset(spans: InMemorySpanExporter) -> None:
+    usage_spans.note_tool_output("conv_a", {"output": "abcd"})
+    usage_spans.note_tool_output("conv_a", {"output": "é"})  # 2 bytes
+    usage_spans.note_tool_output("conv_b", {"output": "zzzzzzzz"})
+    _update({"input_tokens": 1})
+    _update({"input_tokens": 1})
+    first, second = _attrs(spans)
+    assert first["omnigent.usage.tool_output_bytes"] == 6
+    assert second["omnigent.usage.tool_output_bytes"] == 0
+
+
+def test_compaction_flag_and_tokens_saved(spans: InMemorySpanExporter) -> None:
+    _update({"input_tokens": 1}, context_tokens=200, previous_context_tokens="1000")
+    _update({"input_tokens": 1}, context_tokens=900, previous_context_tokens="1000")
+    compacted, normal = _attrs(spans)
+    assert compacted["omnigent.usage.compaction"] is True
+    assert compacted["omnigent.usage.compaction_tokens_saved"] == 800
+    assert normal["omnigent.usage.compaction"] is False
+    assert normal["omnigent.usage.compaction_tokens_saved"] == 0
+
+
+def test_claude_native_span_has_why_fields_but_no_token_attrs(
+    spans: InMemorySpanExporter,
+) -> None:
+    _update({"input_tokens": 100, "output_tokens": 5}, harness="claude-native", context_tokens=7)
+    (a,) = _attrs(spans)
+    assert a["omnigent.usage.context_tokens"] == 7
+    assert "gen_ai.usage.input_tokens" not in a
+
+
+def test_telemetry_off_emits_nothing(
+    spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: False)
+    usage_spans.note_tool_output("conv_a", {"output": "abc"})
+    _update({"input_tokens": 100})
+    assert _attrs(spans) == []
+    assert usage_spans._tool_output_bytes == {}

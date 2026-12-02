@@ -144,6 +144,7 @@ from omnigent.runtime import (
     pending_elicitations,
     pending_inputs,
     usage_metrics,
+    usage_spans,
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import (
@@ -2173,7 +2174,12 @@ def _sane_relay_token_count(value: object) -> int:
 
 @telemetry_guarded
 def _record_usage_metrics(
-    growth: dict[str, Any], *, model: str | None, conv: Conversation | None
+    growth: dict[str, Any],
+    *,
+    model: str | None,
+    conv: Conversation | None,
+    external_context_tokens: int | None = None,
+    emit_span: bool = False,
 ) -> None:
     """
     Record a usage write on the counters, split by the session's harness, host,
@@ -2187,6 +2193,9 @@ def _record_usage_metrics(
     :param growth: Increase per ``session_usage`` key.
     :param model: Model the growth is attributed to.
     :param conv: The session row, or ``None``.
+    :param external_context_tokens: Context size an external (native) harness reported with
+        this write, for the usage span's "why" fields.
+    :param emit_span: Also emit one ``omnigent.usage.update`` span (native harness writes).
     """
     from omnigent.runtime import _globals
 
@@ -2211,6 +2220,18 @@ def _record_usage_metrics(
         if setting is not None and usage_metrics_excluded(setting, conv, names.get("user")):
             return
     usage_metrics.record_usage_growth(growth, model=model, **names)
+    if emit_span and conv is not None:
+        usage_spans.record_usage_update(
+            growth,
+            session_id=conv.id,
+            model=model,
+            context_tokens=external_context_tokens,
+            previous_context_tokens=(conv.labels or {}).get(_LAST_CONTEXT_TOKENS_LABEL_KEY),
+            harness=names.get("harness"),
+            role=names.get("role"),
+            repo=names.get("repo"),
+            pr=names.get("pr"),
+        )
 
 
 def _observe_burn_rate_usage(
@@ -2263,6 +2284,8 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
     :param item_type: ``"function_call"`` or ``"function_call_output"``; others are ignored.
     :param data: The item's data, as a model or a plain mapping.
     """
+    if item_type == "function_call_output":
+        usage_spans.note_tool_output(session_id, data)
     breaker = get_circuit_breaker()
     if breaker is None or item_type not in _TOOL_ITEM_TYPES:
         return
@@ -2888,7 +2911,11 @@ def _persist_native_cumulative_usage(
     }
     growth["total_cost_usd"] = float(current.get("total_cost_usd", 0.0) or 0.0) - old_cost
     _record_usage_metrics(
-        growth, model=model_name if isinstance(model_name, str) else None, conv=conv
+        growth,
+        model=model_name if isinstance(model_name, str) else None,
+        conv=conv,
+        external_context_tokens=data.get("context_tokens"),
+        emit_span=True,
     )
     _observe_burn_rate_usage(
         growth,
