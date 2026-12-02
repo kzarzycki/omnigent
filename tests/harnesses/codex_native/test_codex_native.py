@@ -10779,6 +10779,31 @@ def test_session_usage_data_forwards_reasoning_output_tokens_as_a_subset() -> No
     assert "cumulative_reasoning_output_tokens" not in data(None)
 
 
+def test_usage_coalescer_drops_reasoning_when_a_child_inherited_usage() -> None:
+    """A forked child's inherited reasoning share is unknown, so none is reported."""
+    params = {
+        "tokenUsage": {
+            "total": {"inputTokens": 100, "outputTokens": 50, "reasoningOutputTokens": 20}
+        }
+    }
+    inherited = codex_native_forwarder._SessionUsageCoalescer(
+        None,  # type: ignore[arg-type]
+        "conv_x",
+        baseline=(40, 10, 30),
+    )
+    inherited.record(params)
+    assert inherited._pending["cumulative_output_tokens"] == 20
+    assert "cumulative_reasoning_output_tokens" not in inherited._pending
+
+    fresh = codex_native_forwarder._SessionUsageCoalescer(
+        None,  # type: ignore[arg-type]
+        "conv_x",
+        baseline=(0, 0, 0),
+    )
+    fresh.record(params)
+    assert fresh._pending["cumulative_reasoning_output_tokens"] == 20
+
+
 def test_session_usage_data_forwards_cached_input_tokens() -> None:
     """
     ``cachedInputTokens`` is forwarded as ``cumulative_cache_read_input_tokens``

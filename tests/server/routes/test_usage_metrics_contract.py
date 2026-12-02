@@ -15,6 +15,7 @@ import pytest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
+from omnigent.harnesses.antigravity_native import reader as agy_reader
 from omnigent.harnesses.claude_native.forwarder import _cumulative_token_fields
 from omnigent.harnesses.codex_native.forwarder import _session_usage_data_from_params
 from omnigent.inner.acp_executor import AcpExecutor
@@ -48,10 +49,26 @@ _CODEX = _session_usage_data_from_params(
         }
     }
 )
+# agy encodes its counts as strings; the reader's own parser turns them into the usage payload.
 _AGY = {
-    "cumulative_input_tokens": 1000,
-    "cumulative_output_tokens": 200,
-    "cumulative_cache_read_input_tokens": 700,
+    key: value
+    for key, value in (
+        agy_reader._model_usage_from_step(
+            {
+                "type": agy_reader._TYPE_PLANNER_RESPONSE,
+                "status": agy_reader._STATUS_DONE,
+                "metadata": {
+                    "modelUsage": {
+                        "inputTokens": "1000",
+                        "outputTokens": "200",
+                        "cacheReadTokens": "700",
+                    }
+                },
+            }
+        )
+        or {}
+    ).items()
+    if key != "model"
 }
 _ACP = AcpExecutor._usage_from_result(
     {
