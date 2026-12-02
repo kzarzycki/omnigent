@@ -9484,6 +9484,11 @@
           "branding": {
             "$ref": "#/components/schemas/BrandingInfo"
           },
+          "circuit_breaker_available": {
+            "default": false,
+            "title": "Circuit Breaker Available",
+            "type": "boolean"
+          },
           "cloud_kind_capabilities": {
             "additionalProperties": {
               "items": {

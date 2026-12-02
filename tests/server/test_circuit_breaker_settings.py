@@ -25,6 +25,20 @@ def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_info_advertises_circuit_breaker_available(tmp_path: Path) -> None:
+    """
+    ``/v1/info`` declares ``circuit_breaker_available: true`` when the breaker and the user
+    settings store are active; the field must survive ``ServerInfoResponse`` validation or
+    the Settings page hides the Circuit Breaker group.
+    """
+    with build_breaker_app(tmp_path) as app:
+        async with app.client(app.alice) as client:
+            resp = await client.get("/v1/info")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["circuit_breaker_available"] is True
+
+
+@pytest.mark.asyncio
 async def test_user_overrides_and_admin_ceiling(tmp_path: Path) -> None:
     """Overrides persist through the store; with the ceiling on they can only tighten."""
     with build_breaker_app(tmp_path, enforce_ceiling=True) as app:
