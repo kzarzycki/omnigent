@@ -692,6 +692,10 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        # Where each host's "Update now" stands, kept across the reconnect an
+        # updater causes (that reconnect is how a successful update shows) and
+        # lost with the process.
+        self._update_progress: dict[str, dict[str, Any]] = {}
         self._host_capabilities: dict[str, list[str]] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
@@ -1064,6 +1068,27 @@ class HostRegistry:
         with self._lock:
             reported = self._gateway_inference.get(_canonical_host_id(host_id))
         return dict(reported) if reported is not None else None
+
+    def record_update_progress(self, host_id: str, progress: dict[str, Any]) -> None:
+        """Remember how a host's "Update now" is going.
+
+        :param host_id: Host identifier, in any accepted spelling.
+        :param progress: ``{"state": "updating" | "finished" | "failed", "target": ...,
+            "request_id": ..., "message": ..., "exit_code": ..., "at": <epoch s>}``.
+        """
+        with self._lock:
+            self._update_progress[_canonical_host_id(host_id)] = dict(progress)
+
+    def update_progress(self, host_id: str) -> dict[str, Any] | None:
+        """Return a copy of the host's last "Update now" progress, if any."""
+        with self._lock:
+            progress = self._update_progress.get(_canonical_host_id(host_id))
+        return dict(progress) if progress is not None else None
+
+    def clear_update_progress(self, host_id: str) -> None:
+        """Forget the host's "Update now" progress (it runs the target build)."""
+        with self._lock:
+            self._update_progress.pop(_canonical_host_id(host_id), None)
 
     def host_capabilities(self, host_id: str) -> list[str] | None:
         """Return the capability tags last reported by *host_id*.
