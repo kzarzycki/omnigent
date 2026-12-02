@@ -1359,9 +1359,7 @@ def test_real_registry_roots_and_inspector_attribute_a_late_bound_runner(
 
 def test_allow_all_sudoers_rule_render_parse_and_status(tmp_path: Path) -> None:
     rendered = render_sudoers_content("alice", [], allow_all=True)
-    assert (
-        "alice ALL=(root) NOPASSWD: /usr/local/libexec/omnigent-sudo-gate -- *\n" in rendered
-    )
+    assert "alice ALL=(root) NOPASSWD: /usr/local/libexec/omnigent-sudo-gate -- *\n" in rendered
     assert parse_sudoers_allowed_commands(rendered) == ["*"]
     if find_visudo():
         ok, diag = validate_sudoers_content(rendered)
