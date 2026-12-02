@@ -357,3 +357,38 @@ def test_allow_all_prints_sudo_command(
     )
     assert result.exception is None, result.output
     assert "--allow-all" in result.output and "--allow " not in result.output
+
+
+def test_root_side_forwards_allow_all_to_install_osudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", "host_1", None),
+    )
+
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {"keys": [{"kid": "k"}]}
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _Resp())
+    captured: dict[str, Any] = {}
+
+    def _install(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"installed": True}
+
+    monkeypatch.setattr("omnigent.host.osudo.installer.install_osudo", _install)
+    token = tmp_path / "tok"
+    token.write_text("tok\n", encoding="utf-8")
+    result = CliRunner().invoke(
+        host_osudo_install,
+        ["--user", "alice", "--allow-all", "--token-file", str(token), "--json"],
+        obj={},
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["allow_all"] is True and captured["allowed_commands"] == []
