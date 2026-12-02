@@ -1141,12 +1141,13 @@ async def test_forward_session_cost_adds_a_seeded_cost_claude_did_not_restore(
             bridge_dir, transcript, dedupe, cost, api_duration_ms=api_duration_ms
         )
     # A forwarder restarted under the same Claude process keeps the decision.
+    # Claude's own total only rises within a process, so it continues from its last one.
     restarted = forwarder._ForwardDedupeState()
     posted += await _forward_status_cost(
-        bridge_dir, transcript, restarted, 0.5, api_duration_ms=5_000
+        bridge_dir, transcript, restarted, snapshots[-1][0] + 0.5, api_duration_ms=5_000
     )
 
-    totals = [*expected, seed + 0.5]
+    totals = [*expected, expected[-1] + 0.5]
     assert [entry["cumulative_cost_usd"] for entry in posted] == pytest.approx(totals)
     assert [entry["policy_cost_usd"] for entry in posted] == pytest.approx(totals)
     assert bridge.read_resume_cost_baseline(bridge_dir) == bridge.ResumeCostBaseline(
@@ -1192,3 +1193,87 @@ async def test_forward_session_cost_keeps_a_cost_that_needs_no_seed(
     )
     baseline = bridge.read_resume_cost_baseline(bridge_dir)
     assert baseline is not None and baseline.restored is restored
+
+
+def test_segment_aware_cost_banks_peak_when_counter_restarts(tmp_path: Path) -> None:
+    """
+    A restarted Claude process (total drops) adds to, not replaces, prior spend (#495).
+
+    Failure means a Claude Code upgrade or crash relaunch hides the new
+    process's first dollars behind the server's monotonic clamp.
+    """
+    cost = forwarder._segment_aware_cost
+    assert cost(tmp_path, None) is None
+    assert cost(tmp_path, 10.0) == pytest.approx(10.0)
+    assert cost(tmp_path, 0.0) == pytest.approx(10.0)
+    assert cost(tmp_path, 4.0) == pytest.approx(14.0)
+    assert cost(tmp_path, 1.0) == pytest.approx(15.0)  # second restart
+    assert cost(tmp_path, 1.0 - 1e-9) == pytest.approx(15.0)  # float noise is no restart
+    (tmp_path / "cost_segments.json").write_text("not json", encoding="utf-8")
+    assert cost(tmp_path, 0.7) == pytest.approx(0.7)  # corrupt state falls back
+
+
+@pytest.mark.asyncio
+async def test_forward_status_cost_banks_a_mid_session_counter_drop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no cold-resume seed, a drop in the total is banked, across a forwarder restart too."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "sid.jsonl"
+    posted: list[dict[str, Any]] = []
+    for cost, restart in ((10.0, False), (2.0, False), (6.0, True), (1.0, False)):
+        dedupe = forwarder._ForwardDedupeState()
+        if not restart:
+            pass
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=900
+        )
+    totals = [10.0, 12.0, 16.0, 17.0]
+    assert [p["cumulative_cost_usd"] for p in posted] == pytest.approx(totals)
+    assert [p["policy_cost_usd"] for p in posted] == pytest.approx(totals)
+
+
+@pytest.mark.asyncio
+async def test_cold_resume_seed_and_mid_session_drop_do_not_double_count(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """
+    A cold resume whose seed Claude did not restore, then a later restart.
+
+    The seed is added once; the previous process's banked peak is not banked on
+    top of it; a later restart banks the new process's peak without re-adding
+    the seed.
+    """
+    bridge_dir = _seed_resume_cost(monkeypatch, tmp_path, cost_usd=10.0)
+    transcript = tmp_path / "sid-resumed.jsonl"
+    # The previous Claude process had banked its spend in this bridge dir.
+    (bridge_dir / "cost_segments.json").write_text(
+        json.dumps({"base": 4.0, "last": 6.0}), encoding="utf-8"
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+    for cost, api_ms in ((0.0, 0), (0.5, 900), (3.0, 5_000), (0.2, 100), (1.0, 900)):
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=api_ms
+        )
+    # seed + 0.0, + 0.5, + 3.0; the drop to 0.2 banks 3.0: seed + 3.2, seed + 4.0.
+    assert [p["cumulative_cost_usd"] for p in posted] == pytest.approx(
+        [10.0, 10.5, 13.0, 13.2, 14.0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_cold_resume_that_claude_restored_then_drop_is_banked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A restored seed is not added again, and a later counter drop still banks."""
+    bridge_dir = _seed_resume_cost(monkeypatch, tmp_path, cost_usd=10.0)
+    transcript = tmp_path / "sid-resumed.jsonl"
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+    for cost, api_ms in ((10.0, 0), (11.0, 900), (0.5, 100)):
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=api_ms
+        )
+    assert [p["cumulative_cost_usd"] for p in posted] == pytest.approx([10.0, 11.0, 11.5])
