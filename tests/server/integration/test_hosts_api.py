@@ -19,6 +19,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_LONG_SESSION_MESSAGES,
     CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -674,6 +675,7 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
                 "target": "c25ddceb8",
                 "command": "update-host.sh",
                 "can_update": False,
+                "keeps_runners": False,
                 "progress": None,
             },
         ),
@@ -687,6 +689,7 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
                 "target": "c25ddceb8",
                 "command": "update-host.sh",
                 "can_update": False,
+                "keeps_runners": False,
                 "progress": None,
             },
         ),
@@ -700,6 +703,7 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
                 "target": "c25ddceb8",
                 "command": None,
                 "can_update": False,
+                "keeps_runners": False,
                 "progress": None,
             },
         ),
@@ -737,6 +741,33 @@ async def test_hosts_api_reports_the_update_a_host_needs(
 
     for body in (listing.json()["hosts"][0], single.json()):
         assert body["update"] == expected_update
+
+
+@pytest.mark.parametrize("keeps_runners", [False, True])
+async def test_hosts_api_update_reports_whether_a_restart_keeps_runners(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    keeps_runners: bool,
+) -> None:
+    """
+    Verify ``update.keeps_runners`` follows the host's capability token.
+
+    The banner tells the person clicking "Update now" whether running sessions
+    survive the restart; a wrong value promises what the host won't do.
+    """
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(
+        app,
+        registry,
+        capabilities=[CAP_KEEPS_RUNNERS_ON_RESTART] if keeps_runners else [],
+        commit="1a2b3c4d5",
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listing = await client.get("/v1/hosts")
+        single = await client.get(f"/v1/hosts/{_HOST_ID}")
+    for body in (listing.json()["hosts"][0], single.json()):
+        assert body["update"]["keeps_runners"] is keeps_runners
 
 
 async def test_hosts_api_update_lists_what_changed_when_a_changelog_is_baked(

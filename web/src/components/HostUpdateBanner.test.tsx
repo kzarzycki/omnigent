@@ -228,6 +228,99 @@ describe("HostUpdateBanner", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 
+  it.each([
+    [true, "Running sessions keep going through the restart."],
+    [false, "Restarting stops running sessions mid-turn; they resume on your next message."],
+  ])("tells whether a restart keeps running sessions (keeps_runners %s)", (keeps, line) => {
+    state.hosts = [updatable()];
+    state.hosts[0].update!.keeps_runners = keeps;
+    render(<Banner />);
+    expect(screen.getByTestId("host-update-keeps-runners").textContent).toBe(line);
+    expect(screen.getByRole("button", { name: "Update now" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeTruthy();
+  });
+
+  it("shows no restart line on a host without a configured updater", () => {
+    render(<Banner />);
+    expect(screen.queryByTestId("host-update-keeps-runners")).toBeNull();
+  });
+
+  it("keeps the command behind 'Or run it by hand' on a host that updates itself", () => {
+    state.hosts = [updatable()];
+    render(<Banner />);
+    expect(screen.queryByRole("button", { name: "Copy update-host.sh" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Or run it by hand" })).toBeNull();
+  });
+
+  it("after a failure shows the last lines, 'Try again' and a by-hand link for the command", () => {
+    state.hosts = [
+      updatable({ state: "failed", message: "line 1\nsignature check failed", exit_code: 3 }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText(/signature check failed/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Copy update-host.sh" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(state.mutate).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Or run it by hand" }));
+    expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
+    // The link gives way to the command it revealed.
+    expect(screen.queryByRole("button", { name: "Or run it by hand" })).toBeNull();
+  });
+
+  it("offers the by-hand link when the updater ended without updating", () => {
+    state.hosts = [updatable({ state: "finished", message: "deferred", exit_code: 0 })];
+    render(<Banner />);
+    fireEvent.click(screen.getByRole("button", { name: "Or run it by hand" }));
+    expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
+  });
+
+  it("starts each host's by-hand reveal hidden, and again on 'Try again'", () => {
+    const failed = { state: "failed", message: "boom", exit_code: 1 } as const;
+    state.hosts = [updatable(failed), updatable(failed, { host_id: "other", name: "other-mbp" })];
+    const { rerender } = render(<Banner hostId="laptop" />);
+    fireEvent.click(screen.getByRole("button", { name: "Or run it by hand" }));
+    rerender(<Banner hostId="other" />);
+    expect(screen.queryByRole("button", { name: "Copy update-host.sh" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Or run it by hand" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Or run it by hand" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.queryByRole("button", { name: "Copy update-host.sh" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Or run it by hand" })).toBeTruthy();
+  });
+
+  it("drops the restart line while the update runs", () => {
+    state.hosts = [updatable({ state: "updating", message: "", exit_code: null })];
+    render(<Banner />);
+    expect(screen.queryByTestId("host-update-keeps-runners")).toBeNull();
+  });
+
+  it("does not point a self-updating host at its command in the copy", () => {
+    state.hosts = [updatable()];
+    render(<Banner />);
+    expect(screen.getByText(/Update zarz-mbp to get the latest fixes\.$/)).toBeTruthy();
+    expect(screen.queryByText(/Running sessions finish first/)).toBeNull();
+  });
+
+  it.each([
+    ["enforced", { minimum: "0.20.0", required_from: null, required: true }],
+    [
+      "upcoming",
+      { minimum: "0.20.0", required_from: "2026-12-15T00:00:00+00:00", required: false },
+    ],
+  ])(
+    "leaves the restart line to say what happens to sessions when the minimum is %s",
+    (_l, minimum) => {
+      state.hosts = [updatable()];
+      state.hosts[0].update = { ...state.hosts[0].update!, ...minimum };
+      render(<Banner />);
+      expect(
+        screen.queryByText(/Running sessions (are not affected|will keep running)/),
+      ).toBeNull();
+      expect(screen.getByTestId("host-update-keeps-runners")).toBeTruthy();
+    },
+  );
+
   it("shows a failing updater's error and exit status", () => {
     state.hosts = [updatable({ state: "failed", message: "signature check failed", exit_code: 3 })];
     render(<Banner />);
