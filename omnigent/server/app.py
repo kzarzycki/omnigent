@@ -501,6 +501,10 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/thinking-summaries; absent on older servers, which
     # clients treat as unsupported.
     thinking_summaries: bool = False
+    # GET/PUT /v1/settings/circuit-breaker; true only when the burn-rate breaker and the
+    # user settings store are both active. Absent on older servers, which clients treat
+    # as unsupported.
+    circuit_breaker_available: bool = False
     # GET/PUT /v1/settings/inbox-badge; absent on older servers, which clients treat as
     # unsupported.
     inbox_badge_setting: bool = False
