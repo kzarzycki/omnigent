@@ -14181,9 +14181,10 @@ def debug_migrate_accounts_to_oidc(
 
     The accounts provider keys users by username (``alice``); OIDC keys
     them by IdP email (``alice@example.com``). This rewrites every
-    user-id-bearing row (permission grants, comments, policies, tokens,
-    host ownership) so the team keeps its admin and data across the
-    switch. Provider-agnostic: it touches only the database, so run it
+    user-id-bearing row (every ``user_id`` / ``created_by`` column:
+    grants, agents, projects, scheduled tasks, connections, preferences,
+    cost, comments, policies, tokens, hosts, ...) so the team keeps its
+    admin and data across the switch. Provider-agnostic: it touches only the database, so run it
     against your live DB *before* flipping ``OMNIGENT_AUTH_PROVIDER``.
 
     URL is a SQLAlchemy database URL, e.g.
