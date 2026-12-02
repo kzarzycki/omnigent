@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -130,6 +131,10 @@ def test_enable_launchd_keeps_the_old_definition_when_the_job_never_unloads(
         return subprocess.CompletedProcess(args, 0, "", "")  # print keeps finding the job
 
     monkeypatch.setattr(service.subprocess, "run", _run)
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        service.subprocess, "Popen", lambda args, **kwargs: spawned.append(list(args))
+    )
 
     with pytest.raises(service.HostServiceError, match="did not stop"):
         service.enable_user_host_service(
@@ -138,6 +143,49 @@ def test_enable_launchd_keeps_the_old_definition_when_the_job_never_unloads(
 
     assert path.read_bytes() == b"old definition"
     assert not any(args[:2] == ["launchctl", "bootstrap"] for args in calls)
+    # The job still stops later; the helper loads the unchanged definition then.
+    assert [args[4:] for args in spawned] == [
+        ["gui/501/ai.omnigent.host", "gui/501", str(path), "300"]
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs launchd")
+def test_launchd_reload_script_loads_a_job_that_stops_after_the_wait(tmp_path: Path) -> None:
+    """The helper waits out a real job that stops late, then loads its definition again."""
+    label = f"ai.omnigent.test-reload.{os.getpid()}"
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{label}"
+    plist = tmp_path / f"{label}.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": label,
+                "ProgramArguments": [
+                    "/bin/sh",
+                    "-c",
+                    "trap 'sleep 3; exit 0' TERM; while :; do sleep 1; done",
+                ],
+                "RunAtLoad": True,
+            }
+        )
+    )
+
+    def loaded() -> bool:
+        return subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0
+
+    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+    try:
+        time.sleep(1)
+        subprocess.run(["launchctl", "bootout", target], check=True)  # returns while it stops
+        script = service._LAUNCHD_RELOAD_SCRIPT
+        subprocess.run(
+            ["/bin/sh", "-c", script, "reload", target, domain, str(plist), "30"],
+            check=True,
+            timeout=60,
+        )
+        assert loaded(), "the helper did not load the job again"
+    finally:
+        subprocess.run(["launchctl", "bootout", target], capture_output=True)
 
 
 def test_installed_user_host_service_reads_launchd_target(

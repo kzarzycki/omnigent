@@ -25,6 +25,14 @@ SYSTEMD_UNIT = "omnigent-host.service"
 # launchctl bootout returns before the job is gone; poll for the unload to land.
 _LAUNCHD_UNLOAD_TIMEOUT = 10.0
 _LAUNCHD_UNLOAD_POLL_INTERVAL = 0.2
+# A booted-out job still stops after the timeout: a detached helper waits this long for that,
+# then loads the unchanged definition again, so a slow shutdown never leaves no host loaded.
+_LAUNCHD_RELOAD_AFTER_SECONDS = 300
+_LAUNCHD_RELOAD_SCRIPT = (
+    'i=0; while launchctl print "$1" >/dev/null 2>&1; do'
+    ' [ "$i" -ge "$4" ] && exit 0; i=$((i + 1)); sleep 1; done;'
+    ' exec launchctl bootstrap "$2" "$3"'
+)
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -272,9 +280,30 @@ def _enable_launchd(service: HostService, content: bytes) -> None:
     service_target = f"{domain}/{service.label}"
     _run_best_effort(["launchctl", "bootout", service_target])
     # bootstrap fails with EIO while the booted-out job is still unloading, which
-    # would leave no job loaded; a job that never unloads keeps its old definition.
+    # would leave no job loaded.
     if not _wait_for_launchd_unload(service_target):
-        raise HostServiceError(f"launchd service {service.label!r} did not stop.")
+        # The definition is unchanged, so once the job stops it is loaded again as it was.
+        subprocess.Popen(
+            [
+                "/bin/sh",
+                "-c",
+                _LAUNCHD_RELOAD_SCRIPT,
+                "omnigent-host-reload",
+                service_target,
+                domain,
+                str(service.path),
+                str(_LAUNCHD_RELOAD_AFTER_SECONDS),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        raise HostServiceError(
+            f"launchd service {service.label!r} did not stop within "
+            f"{_LAUNCHD_UNLOAD_TIMEOUT:g}s; it is loaded again unchanged once it stops. "
+            "Run `omnigent host enable` again after that."
+        )
     _atomic_write(service.path, content)
     try:
         _run_checked(["launchctl", "bootstrap", domain, str(service.path)])
