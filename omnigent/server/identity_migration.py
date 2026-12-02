@@ -21,7 +21,9 @@ User-id-bearing columns rewritten: ``users.id`` (the principal row — PK),
 every other ``user_id`` / ``created_by`` column in the schema plus
 ``memories.actor_id`` for user-owned memories. The latter set is read from the
 SQLAlchemy models (:func:`user_id_columns`), so a table that gains such a
-column is covered without editing this module. Only the leading
+column is covered without editing this module. User ids also sit in
+``conversation_labels``: the per-user label keys (pin, mute, family pin) and the
+``omnigent.turn_actor`` value, which :func:`_remap_labels` rewrites. Only the leading
 ``workspace_id`` scopes the rewrite; none of these columns has a foreign key
 to ``users``, so nothing else would catch a missed one.
 
@@ -65,6 +67,7 @@ from sqlalchemy.sql.expression import FromClause
 from omnigent.db.db_models import (
     ConversationBase,
     OmnigentBase,
+    SqlConversationLabel,
     SqlHost,
     SqlMemory,
     SqlSessionPermission,
@@ -74,6 +77,12 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_memory_actor_type
 from omnigent.db.query_context import query_name_scope
 from omnigent.server.auth import _RESERVED_USERS
+from omnigent.stores.conversation_store import (
+    TURN_ACTOR_LABEL_KEY,
+    family_pinned_label_key,
+    muted_label_key,
+    pinned_label_key,
+)
 from omnigent.stores.gadget_store import GadgetStore, NotFound
 
 # Columns that hold a user id, by name. ``session_permissions`` has its own
@@ -81,6 +90,12 @@ from omnigent.stores.gadget_store import GadgetStore, NotFound
 _USER_ID_COLUMN_NAMES = frozenset({"user_id", "created_by"})
 _HANDLED_SEPARATELY = frozenset({SqlUser.__tablename__, SqlSessionPermission.__tablename__})
 _MEMORY_ACTOR_ID_COLUMN = cast(Column, SqlMemory.__table__.c.actor_id)
+
+# ``conversation_labels`` holds user ids too: in the key of the per-user labels
+# (built by these helpers, so a hashed long id maps as the server maps it) and in
+# the value of ``TURN_ACTOR_LABEL_KEY``.
+_USER_SCOPED_LABEL_KEYS = (pinned_label_key, muted_label_key, family_pinned_label_key)
+_LABEL_DELETE_CHUNK = 500
 
 
 def user_id_columns() -> list[Column]:
@@ -158,6 +173,59 @@ def _drop_colliding_rows(session: Session, column: Column, old_id: str, new_id: 
             )
         )
     return len(doomed)
+
+
+def _remap_labels(session: Session, old_id: str, new_id: str) -> int:
+    """Move ``old_id``'s labels to ``new_id``: per-user keys and turn-actor values.
+
+    A per-user key the new id already holds on the same conversation wins; the
+    old row is dropped.
+
+    :returns: Number of label rows deleted or changed, e.g. ``3``.
+    """
+    labels = SqlConversationLabel
+    in_workspace = labels.workspace_id == current_workspace_id()
+    changed = 0
+    for key_for in _USER_SCOPED_LABEL_KEYS:
+        old_key, new_key = key_for(old_id), key_for(new_id)
+        kept = set(
+            session.execute(
+                select(labels.conversation_id).where(in_workspace, labels.key == new_key)
+            ).scalars()
+        )
+        doomed = [
+            conversation_id
+            for conversation_id in session.execute(
+                select(labels.conversation_id).where(in_workspace, labels.key == old_key)
+            ).scalars()
+            if conversation_id in kept
+        ]
+        for start in range(0, len(doomed), _LABEL_DELETE_CHUNK):
+            changed += cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    delete(labels).where(
+                        in_workspace,
+                        labels.key == old_key,
+                        labels.conversation_id.in_(doomed[start : start + _LABEL_DELETE_CHUNK]),
+                    )
+                ),
+            ).rowcount
+        changed += cast(
+            CursorResult[tuple[object]],
+            session.execute(
+                update(labels).where(in_workspace, labels.key == old_key).values(key=new_key)
+            ),
+        ).rowcount
+    changed += cast(
+        CursorResult[tuple[object]],
+        session.execute(
+            update(labels)
+            .where(in_workspace, labels.key == TURN_ACTOR_LABEL_KEY, labels.value == old_id)
+            .values(value=new_id)
+        ),
+    ).rowcount
+    return changed
 
 
 def _carry_account_generation(
@@ -388,6 +456,9 @@ def remap_identities(
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (see :func:`user_id_columns`; grants merge by max level on a
        conversation collision, other rows keep the existing ``new`` row).
+       Per-user ``conversation_labels`` keys (pinned, muted, family-pinned)
+       move to ``new``'s key and ``omnigent.turn_actor`` values are
+       rewritten; a key ``new`` already holds on a conversation wins.
     4. Delete the ``old`` ``users`` row.
 
     :param engine: SQLAlchemy engine bound to the target database.
@@ -501,6 +572,10 @@ def remap_identities(
                     ),
                 )
                 report._bump(table.name, result.rowcount or 0)
+            if SqlConversationLabel.__tablename__ in existing_tables:
+                report._bump(
+                    SqlConversationLabel.__tablename__, _remap_labels(session, old_id, new_id)
+                )
             session.flush()
 
             # ── Finally remove the old principal; children are repointed.

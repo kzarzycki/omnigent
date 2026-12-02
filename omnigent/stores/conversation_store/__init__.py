@@ -166,6 +166,10 @@ SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 # A side chat's own items get random ids, which match by chance once in 16**12.
 SIDE_CHAT_COPY_ID_PREFIX_LEN = 12
 
+# Server-owned: the user id whose turn is running; dispatched items take their
+# ``created_by`` from it. The value is a user id, so an identity remap rewrites it.
+TURN_ACTOR_LABEL_KEY = "omnigent.turn_actor"
+
 # Single-user / no-auth sentinel for the per-user pin key suffix, mirroring the
 # reserved ``"local"`` identity used elsewhere (see ``RESERVED_USER_LOCAL``).
 _PINNED_LABEL_LOCAL_USER = "local"

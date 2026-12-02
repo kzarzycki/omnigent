@@ -14,6 +14,7 @@ is refused without ``--force``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import shutil
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from omnigent.db.db_models import (
     SqlAgent,
     SqlComment,
     SqlConversationItem,
+    SqlConversationLabel,
     SqlDeviceGrant,
     SqlHost,
     SqlMemory,
@@ -59,12 +61,20 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.identity_migration import (
+    _USER_SCOPED_LABEL_KEYS,
     build_domain_mapping,
     remap_identities,
     user_id_columns,
 )
 from omnigent.server.passwords import hash_password
 from omnigent.server.scheduled.fire import _owner_is_deleted
+from omnigent.stores import conversation_store
+from omnigent.stores.conversation_store import (
+    TURN_ACTOR_LABEL_KEY,
+    family_pinned_label_key,
+    muted_label_key,
+    pinned_label_key,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -1195,3 +1205,169 @@ def test_remap_refuses_a_user_with_records_in_another_users_gadget(
 
     assert report.refused_gadgets == ["alice -> alice@example.com"]
     assert not [path for path in listed if path.startswith("viewer-data")]
+
+
+# ── conversation_labels ───────────────────────────────────────────
+
+
+def _add_labels(engine, conversation_id: str, labels: dict[str, str]) -> None:  # type: ignore[no-untyped-def]
+    with Session(engine) as session:
+        session.add_all(
+            SqlConversationLabel(
+                conversation_id=conversation_id, key=key, value=value, updated_at=1
+            )
+            for key, value in labels.items()
+        )
+        session.commit()
+
+
+def _labels(engine, conversation_id: str) -> dict[str, str]:  # type: ignore[no-untyped-def]
+    with Session(engine) as session:
+        rows = session.execute(
+            select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                SqlConversationLabel.conversation_id == conversation_id
+            )
+        ).all()
+    return dict(rows)
+
+
+def _two_users(db_uri: str, old_id: str = "alice", new_id: str = "alice@example.com"):  # type: ignore[no-untyped-def]
+    account_store = SqlAlchemyAccountStore(db_uri)
+    account_store.create_user_with_password(old_id, hash_password("password123"))
+    return get_or_create_engine(db_uri)
+
+
+def test_remap_moves_user_scoped_labels_and_turn_actor_values(db_uri: str) -> None:
+    """Pins, mutes, family pins and the turn actor follow the user; others are untouched."""
+    engine = _two_users(db_uri)
+    conversation_id = _conversation(db_uri)
+    _add_labels(
+        engine,
+        conversation_id,
+        {
+            pinned_label_key("alice"): "1700000000000",
+            muted_label_key("alice"): "1",
+            family_pinned_label_key("alice"): "1700000000001",
+            pinned_label_key("bob"): "1700000000002",
+            TURN_ACTOR_LABEL_KEY: "alice",
+            "omnigent.archived_at": "5",
+        },
+    )
+    other_conversation = _conversation(db_uri)
+    _add_labels(engine, other_conversation, {TURN_ACTOR_LABEL_KEY: "bob"})
+
+    report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+
+    assert report.per_table["conversation_labels"] == 4
+    assert _labels(engine, conversation_id) == {
+        pinned_label_key("alice@example.com"): "1700000000000",
+        muted_label_key("alice@example.com"): "1",
+        family_pinned_label_key("alice@example.com"): "1700000000001",
+        pinned_label_key("bob"): "1700000000002",
+        TURN_ACTOR_LABEL_KEY: "alice@example.com",
+        "omnigent.archived_at": "5",
+    }
+    assert _labels(engine, other_conversation) == {TURN_ACTOR_LABEL_KEY: "bob"}
+
+
+def test_remap_label_collision_keeps_the_existing_row(db_uri: str) -> None:
+    """A pin the new id already holds on the conversation wins; the old pin is dropped."""
+    engine = _two_users(db_uri)
+    SqlAlchemyAccountStore(db_uri).create_user_with_password(
+        "alice@example.com", hash_password("password123")
+    )
+    both, only_old = _conversation(db_uri), _conversation(db_uri)
+    _add_labels(
+        engine,
+        both,
+        {pinned_label_key("alice"): "old", pinned_label_key("alice@example.com"): "new"},
+    )
+    _add_labels(engine, only_old, {pinned_label_key("alice"): "old"})
+
+    remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False, force=True)
+
+    assert _labels(engine, both) == {pinned_label_key("alice@example.com"): "new"}
+    assert _labels(engine, only_old) == {pinned_label_key("alice@example.com"): "old"}
+
+
+def test_remap_moves_labels_of_a_long_id(db_uri: str) -> None:
+    """An id too long for the key column is stored hashed; its labels still move."""
+    long_id = "a" * 200
+    engine = _two_users(db_uri, old_id=long_id)
+    assert pinned_label_key(long_id).startswith("omnigent.pinned.h:")
+    conversation_id = _conversation(db_uri)
+    _add_labels(engine, conversation_id, {pinned_label_key(long_id): "1"})
+
+    remap_identities(engine, {long_id: "alice@example.com"}, dry_run=False)
+
+    assert _labels(engine, conversation_id) == {pinned_label_key("alice@example.com"): "1"}
+
+
+def test_dry_run_leaves_labels_alone(db_uri: str) -> None:
+    engine = _two_users(db_uri)
+    conversation_id = _conversation(db_uri)
+    labels = {pinned_label_key("alice"): "1", TURN_ACTOR_LABEL_KEY: "alice"}
+    _add_labels(engine, conversation_id, labels)
+
+    report = remap_identities(engine, {"alice": "alice@example.com"})
+
+    assert report.per_table["conversation_labels"] == 2
+    assert _labels(engine, conversation_id) == labels
+
+
+# Label keys that hold no user id, with what they hold instead.
+_LABELS_WITHOUT_A_USER_ID = {
+    "FORK_SOURCE_LABEL_KEY": "a conversation id",
+    "SEED_ORIGIN_HOST_LABEL_KEY": "a host id",
+    "SEED_ORIGIN_CWD_LABEL_KEY": "a path",
+    "FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY": "a native session id",
+    "FORK_CARRY_HISTORY_LABEL_KEY": "a flag",
+    "CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY": "a flag",
+    "CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY": "a mode name",
+    "PROJECT_LABEL_KEY": "a project id",
+    "SIDE_CHAT_LABEL_KEY": "a flag",
+    "SIDE_CHAT_SOURCE_LABEL_KEY": "a conversation id",
+    "ARCHIVED_AT_LABEL_KEY": "a timestamp",
+    "SCHEDULED_TASK_ORIGIN_LABEL_KEY": "a task id",
+    "SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY": "a digest",
+    "SCHEDULED_TASK_RUN_LABEL_KEY": "a run id",
+    "SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY": "a run id",
+    "SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX": "a run id",
+    "SCHEDULED_TASK_ACTIVITY_LABEL_KEY": "a run id",
+    "SCHEDULED_TASK_SOURCE_LABEL_KEY": "a task id",
+    "SCHEDULED_TASK_LAUNCH_LABEL_KEY": "a task id",
+    "CREATED_BY_SESSION_LABEL_KEY": "a session id",
+    "_SANDBOX_REPO_LABEL_KEY": "a repository",
+    "_SANDBOX_REQUESTED_HOST_ID_LABEL_KEY": "a host id",
+    "CLOSED_LABEL_KEY": "a flag",
+    "LATEST_ACTIVITY_ERROR_LABEL_KEY": "an error message",
+    "LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY": "a response id",
+}
+# Handled by remap_identities: per-user keys (see _USER_SCOPED_LABEL_KEYS) and a user-id value.
+_LABELS_WITH_A_USER_ID = {"PINNED_LABEL_KEY", "MUTED_LABEL_KEY", "FAMILY_PIN_LABEL_PREFIX"}
+
+
+def test_every_user_scoped_label_is_remapped() -> None:
+    """A label key the store gains must be remapped or listed as holding no user id.
+
+    Covers the key constants of the conversation store and its per-user key
+    helpers (any ``*_label_key(user_id)``).
+    """
+    constants = {
+        name
+        for name in vars(conversation_store)
+        if name.endswith(("_LABEL_KEY", "_LABEL_PREFIX")) and name != "TURN_ACTOR_LABEL_KEY"
+    }
+    unknown = constants - _LABELS_WITHOUT_A_USER_ID.keys() - _LABELS_WITH_A_USER_ID
+    assert not unknown, (
+        f"{sorted(unknown)}: does the label hold a user id? If so remap it in "
+        "identity_migration._remap_labels, else add it to _LABELS_WITHOUT_A_USER_ID"
+    )
+    per_user_helpers = {
+        name
+        for name, function in vars(conversation_store).items()
+        if name.endswith("_label_key")
+        and callable(function)
+        and "user_id" in inspect.signature(function).parameters
+    }
+    assert per_user_helpers == {key_for.__name__ for key_for in _USER_SCOPED_LABEL_KEYS}
