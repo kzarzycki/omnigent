@@ -88,6 +88,8 @@ export interface CircuitBreakerOverrides {
 }
 
 export interface CircuitBreakerSettings {
+  /** The rolling window, in seconds, every limit is measured over; absent on an older server. */
+  window_seconds?: number;
   server_mode: BreakerMode;
   /** The administrator only allows tightening: limits cannot exceed the server value. */
   ceiling: boolean;

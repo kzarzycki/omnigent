@@ -113,8 +113,11 @@ class CircuitBreakerSettings(BaseModel):
     :param mode: The caller's own mode preference, or ``None`` to follow the server.
     :param overrides: The caller's own limits; an absent signal follows the server.
     :param effective: The limits and mode that apply to the caller's sessions.
+    :param window_seconds: The burn-rate rolling window, in seconds, that every limit is
+        measured over.
     """
 
+    window_seconds: int
     server_mode: Literal["audit", "enforce"]
     ceiling: bool
     server: ThresholdsView
@@ -232,6 +235,7 @@ def create_circuit_breaker_router(
         effective = breaker.effective_for(user)
         setting = breaker.setting
         return CircuitBreakerSettings(
+            window_seconds=round(setting.window_seconds),
             server_mode=_mode(setting.mode),
             ceiling=effective.ceiling,
             server=ThresholdsView(
