@@ -14,7 +14,7 @@ import {
   writeOpenInDesktopApp,
 } from "@/lib/desktopAppHandoff";
 
-vi.mock("sonner", () => ({ toast: vi.fn() }));
+vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { dismiss: vi.fn() }) }));
 
 const CONVERSATION_ID = "e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9";
 
@@ -73,7 +73,13 @@ function browserPermission(state: PermissionState | null) {
 function offer() {
   const call = vi.mocked(toast).mock.calls.find(([message]) => String(message).includes("?"));
   return call?.[1] as
-    { description: string; action: { label: string; onClick: () => void } } | undefined;
+    | {
+        description: string;
+        id: string;
+        action: { label: string; onClick: () => void };
+        cancel: { label: string; onClick: () => void };
+      }
+    | undefined;
 }
 
 beforeEach(() => {
@@ -339,19 +345,41 @@ describe("handOffToDesktopApp", () => {
     expect(handedOverConversationId()).toBeNull();
   });
 
-  it("offers again, on every visit, while the browser's own permission is still to ask", async () => {
+  it("offers once per browser session while the browser's own permission is still to ask", async () => {
     writeOpenInDesktopApp(true);
     browserPermission("prompt");
     const fetchMock = appOn(DESKTOP_OPEN_PORTS[0]);
+    const offers = () =>
+      vi.mocked(toast).mock.calls.filter(([message]) => String(message).includes("?"));
 
     await handOffToDesktopApp(CONVERSATION_ID);
     await handOffToDesktopApp(CONVERSATION_ID);
 
     // Only a click may bring up the browser's prompt.
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(
-      vi.mocked(toast).mock.calls.filter(([message]) => String(message).includes("?")),
-    ).toHaveLength(2);
+    expect(offers()).toHaveLength(1);
+    expect(offer()?.id).toBe("desktop-app-handoff");
+
+    // Turning the hand-off on again in Settings lets it ask again.
+    writeOpenInDesktopApp(true);
+    await handOffToDesktopApp(CONVERSATION_ID);
+    expect(offers()).toHaveLength(2);
+  });
+
+  it("lets the user stay in the browser from the offer, and stops asking", async () => {
+    writeOpenInDesktopApp(true);
+    browserPermission("prompt");
+    appOn(DESKTOP_OPEN_PORTS[0]);
+
+    await handOffToDesktopApp(CONVERSATION_ID);
+    expect(offer()?.cancel.label).toBe("Stay in browser");
+    offer()?.cancel.onClick();
+
+    expect(readOpenInDesktopApp()).toBe(false);
+    expect(toast.dismiss).toHaveBeenCalledWith("desktop-app-handoff");
+    vi.mocked(toast).mockClear();
+    await handOffToDesktopApp(CONVERSATION_ID);
+    expect(toast).not.toHaveBeenCalled();
   });
 
   it.each([
