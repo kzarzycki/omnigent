@@ -76,6 +76,8 @@ export interface HostUpdate {
   changes?: HostUpdateChanges | null;
   /** True when the host's owner configured an updater the banner may start. */
   can_update?: boolean;
+  /** True when the host's running sessions keep going through the updater's restart. */
+  keeps_runners?: boolean;
   /** How the last "Update now" is going; null before a click. */
   progress?: HostUpdateProgress | null;
 }

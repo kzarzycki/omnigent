@@ -46,6 +46,7 @@ from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
     CAP_SELF_UPDATE,
@@ -281,9 +282,10 @@ def _host_update(
     :param progress: The registry's "Update now" record for this host, if any.
     :param now: Epoch seconds; defaults to the clock.
     :returns: ``{"current": ..., "target": ..., "command": ..., "can_update": ...,
-        "progress": ...}`` — the short commit the host runs and should run, the
-        deploy's update command (``None`` when it sets none), whether the host's
-        owner configured an updater the banner may trigger, and how the last click
+        "keeps_runners": ..., "progress": ...}`` — the short commit the host runs and
+        should run, the deploy's update command (``None`` when it sets none), whether
+        the host's owner configured an updater the banner may trigger, whether its
+        runners survive a restart, and how the last click
         went (``None`` before one), plus ``changes`` (features and fixes between
         the two builds) when the deploy bakes a changelog — or ``None``.
     """
@@ -315,6 +317,7 @@ def _host_update(
     else:
         return None
     update["can_update"] = can_update
+    update["keeps_runners"] = CAP_KEEPS_RUNNERS_ON_RESTART in hello.capabilities
     update["progress"] = _public_update_progress(
         progress, str(update["target"]), time.time() if now is None else now
     )
