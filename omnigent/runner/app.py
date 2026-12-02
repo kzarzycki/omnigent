@@ -1515,6 +1515,31 @@ _SESSION_SKILLS_CACHE_TTL_SECONDS = 60.0
 _SESSION_INIT_ENVELOPE_TTL_SECONDS = 60.0
 
 
+def _configure_egress_ask_owner(
+    client_factory: Callable[[], httpx.AsyncClient] | None,
+) -> None:
+    """Let this runner's sandboxed sessions ask their owner about unlisted egress.
+
+    Needs the ``egress_ask_owner`` feature on here (the server must have it, and
+    ``approval_broker``, on too) and a way to build server clients. Without either, no proxy
+    asks and an unlisted request is answered ``403``, exactly as without the feature.
+    """
+    from omnigent.inner.egress.ask_owner import BrokerEgressAskOwner, set_egress_ask_owner_provider
+    from omnigent.runner.identity import RUNNER_SLICE_KEY_ENV_VAR
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    if client_factory is None or not resolve_feature_flags().enabled(Feature.EGRESS_ASK_OWNER):
+        set_egress_ask_owner_provider(None)
+        return
+    # A host-launched runner is stamped with its host's id; a CLI-local runner has no host.
+    host_id = (os.environ.get(RUNNER_SLICE_KEY_ENV_VAR) or "").strip() or None
+    set_egress_ask_owner_provider(
+        lambda session_id: BrokerEgressAskOwner(
+            client_factory=client_factory, session_id=session_id or "", host_id=host_id
+        )
+    )
+
+
 def create_runner_app(
     *,
     process_manager: HarnessProcessManager | None = None,
@@ -2415,6 +2440,7 @@ def create_runner_app(
             per_session_workspace=per_session_workspace,
         )
     app.state.session_resource_registry = resource_registry
+    _configure_egress_ask_owner(mcp_reattach_client_factory)
 
     def _publish_terminal_activity(session_id: str, terminal_id: str) -> None:
         if process_manager is not None:

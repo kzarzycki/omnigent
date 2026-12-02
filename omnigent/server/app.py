@@ -3099,8 +3099,15 @@ def create_app(
             approval_broker_gate, "approval_broker"
         )
 
+    def egress_ask_owner_available() -> bool:
+        # Asking the owner rides on the broker's step-up and grants, so it needs both.
+        return approval_broker_available() and resolved_feature_flags.enabled(
+            Feature.EGRESS_ASK_OWNER
+        )
+
     app.state.approval_broker = resolved_approval_broker
     app.state.approval_broker_available = approval_broker_available
+    app.state.egress_ask_owner_available = egress_ask_owner_available
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
@@ -4938,6 +4945,7 @@ def create_app(
                 host_store=host_store,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                egress_enabled=egress_ask_owner_available,
             ),
             prefix="/v1",
             tags=["approvals"],

@@ -49,6 +49,14 @@ export interface ApprovalExecConstraints {
   argv0_sha256?: string;
 }
 
+/** One thing a card can grant for: this exact request, or its whole host for the same method. */
+export interface ApprovalTargetOption {
+  kind: "exact" | "host";
+  label: string;
+  /** Sent as `target_pattern`; exact, or ending in a single `*`. */
+  target_pattern: string;
+}
+
 export interface PendingHardApproval {
   id: string;
   action_kind: string;
@@ -67,6 +75,8 @@ export interface PendingHardApproval {
   default_duration: ApprovalDuration;
   default_scope: ApprovalScope;
   allow_wildcard_lasting: boolean;
+  /** Network egress cards only: what the grant may cover (never a wider HTTP method). */
+  target_options?: ApprovalTargetOption[];
   exec_constraints?: ApprovalExecConstraints | null;
   risk_warnings?: ApprovalRiskWarning[];
   caller_uid?: number | null;
@@ -286,6 +296,7 @@ export type PendingStepUp =
       request_id: string;
       duration: ApprovalDuration;
       scope: ApprovalScope;
+      target_pattern?: string;
     }
   | { purpose: "passkey_enrol"; name: string };
 

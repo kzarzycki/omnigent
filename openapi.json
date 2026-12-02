@@ -3830,6 +3830,81 @@
         "title": "DailyCost",
         "type": "object"
       },
+      "EgressApprovalSubmitRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/approvals/egress-requests`, sent by a session's egress proxy.",
+        "properties": {
+          "harness": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host": {
+            "maxLength": 253,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "method": {
+            "maxLength": 16,
+            "minLength": 1,
+            "title": "Method",
+            "type": "string"
+          },
+          "path": {
+            "default": "/",
+            "maxLength": 2048,
+            "title": "Path",
+            "type": "string"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "format": "double",
+                "maximum": 600.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          }
+        },
+        "required": [
+          "method",
+          "host",
+          "session_id"
+        ],
+        "title": "EgressApprovalSubmitRequest",
+        "type": "object"
+      },
       "ElicitationRequestEvent": {
         "description": "Synchronous request for a decision from upstream.\n\nEmitted by Omnigent (or, under the new contract, by a harness)\nwhen the LLM / a tool / a policy needs a verdict before\nproceeding. The consumer replies via\n`POST /v1/sessions/{session_id}/events` with\n`type == \"approval\"` and\n`omnigent.server.schemas.ElicitationResult` fields in\n`data`. This preserves MCP request/reply correlation by id\nwithout threading elicitations through PATCH.\n\nWire shape matches the existing emit at\n`omnigent/runtime/policies/approval.py:175`.",
         "properties": {
@@ -20583,6 +20658,46 @@
           }
         },
         "summary": "List Audit Events",
+        "tags": [
+          "approvals"
+        ]
+      }
+    },
+    "/v1/approvals/egress-requests": {
+      "post": {
+        "description": "Ask the owner whether a sandboxed session may make one egress request.\n\nSent by the session's egress proxy with the owner's runner credentials. The session must\nexist, belong to the caller and, when bound to a host, be bound to the host named here:\nthe broker treats the session id as verified for every non-`sudo` kind, so this route\nchecks it. A live matching grant answers at once; otherwise a card is raised. Submitting\nnever creates a grant: only a step-up approval does.",
+        "operationId": "submit_egress_approval_request_v1_approvals_egress_requests_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EgressApprovalSubmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit Egress Approval Request",
         "tags": [
           "approvals"
         ]

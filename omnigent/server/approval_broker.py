@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from omnigent.server.approval_matching import (
+    EGRESS_ACTION_KIND,
+    EGRESS_EXACT_ONLY_KEY,
     compute_grant_expiry,
     grant_matches_request,
     validate_grant_parameters,
@@ -57,6 +59,9 @@ APPROVAL_TIMEOUT_ENV_VAR = "OMNIGENT_APPROVAL_TIMEOUT_SECONDS"
 ENROLMENT_PAGE_PATH = "/settings/passkeys"
 DEFAULT_MAX_PENDING_PER_HOST = 8
 _CHALLENGE_TTL_SECONDS = 120
+# An agent's retry loop must not raise a new card every second after a deny.
+EGRESS_DENY_MEMORY_SECONDS = 60.0
+MAX_PENDING_EGRESS_PER_SESSION = 10
 _MAX_CHALLENGES = 1024
 _RESOLVED_STATE_TTL_SECONDS = 3600.0
 _MAX_RESOLVED_STATES = 1024
@@ -196,6 +201,9 @@ class PendingApprovalRequest:
             available_scopes.append("everywhere")
             default_scope = "session" if self.session_id else "everywhere"
             available_durations = ["once", "1h", "until_revoked"]
+        # One `pip install` or `git fetch` makes dozens of requests, so a network card
+        # preselects a one-hour grant instead of asking again at every request.
+        default_duration: DurationKind = "1h" if self.action_kind == EGRESS_ACTION_KIND else "once"
         payload: dict[str, Any] = {
             "id": self.id,
             "action_kind": self.action_kind,
@@ -209,7 +217,7 @@ class PendingApprovalRequest:
             "expires_at": self.expires_at,
             "available_durations": available_durations,
             "available_scopes": available_scopes,
-            "default_duration": "once",
+            "default_duration": default_duration,
             "default_scope": default_scope,
             "allow_wildcard_lasting": self.action_kind != "sudo",
         }
@@ -225,7 +233,29 @@ class PendingApprovalRequest:
             payload["unattributed"] = True
         if self.action_kind == "sudo":
             payload["session_attribution_verified"] = self.session_attribution_verified
+        if self.action_kind == EGRESS_ACTION_KIND:
+            payload["target_options"] = self._egress_target_options()
         return payload
+
+    def _egress_target_options(self) -> list[dict[str, str]]:
+        """The choices the card offers: this exact request, or the whole host for its method.
+
+        Never wider than the asked method, and an exact-only request (an encoded or odd path)
+        offers no wildcard because the broker would never match it.
+        """
+        options = [{"kind": "exact", "label": "This request", "target_pattern": self.target}]
+        method, _, rest = self.target.partition(" ")
+        host = rest.partition("/")[0]
+        exact_only = bool((self.exec_constraints or {}).get(EGRESS_EXACT_ONLY_KEY))
+        if method and host and not exact_only:
+            options.append(
+                {
+                    "kind": "host",
+                    "label": f"Any {method} to {host}",
+                    "target_pattern": f"{method} {host}/*",
+                }
+            )
+        return options
 
 
 @dataclass(frozen=True)
@@ -287,6 +317,8 @@ class ApprovalBroker:
             str, tuple[str, str | None, RequestState, ApprovalDecision, float]
         ] = {}
         self._challenges: dict[str, _PendingApprovalChallenge] = {}
+        # (user, session, target) -> monotonic time until which a denied egress request is refused.
+        self._egress_denied: dict[tuple[str, str | None, str], float] = {}
         self.step_up = StepUpService(clock=self._clock)
         self._oidc_step_up = False
         self._password_hash_lookup: Callable[[str], str | None] | None = None
@@ -690,6 +722,15 @@ class ApprovalBroker:
                     ),
                 )
 
+        if action_kind == EGRESS_ACTION_KIND:
+            shared, refused = self._egress_share_or_refuse(
+                user_id=user_id, session_id=session_id, target=target
+            )
+            if refused is not None:
+                return None, refused
+            if shared is not None:
+                return shared, None
+
         effective_timeout = (
             timeout_seconds if timeout_seconds is not None else self.default_timeout_seconds
         )
@@ -771,6 +812,41 @@ class ApprovalBroker:
             now=now,
         )
         return pending, None
+
+    def _egress_share_or_refuse(
+        self, *, user_id: str, session_id: str | None, target: str
+    ) -> tuple[PendingApprovalRequest | None, ApprovalDecision | None]:
+        """Share an identical pending egress card, or refuse a request denied moments ago."""
+        now_mono = time.monotonic()
+        now = self.now()
+        with self._lock:
+            denied_until = self._egress_denied.get((user_id, session_id, target))
+            if denied_until is not None:
+                if denied_until > now_mono:
+                    return None, ApprovalDecision(
+                        approved=False,
+                        status="denied",
+                        reason="Denied by owner moments ago; not asking again yet",
+                    )
+                self._egress_denied.pop((user_id, session_id, target), None)
+            session_pending = 0
+            for req in self._pending.values():
+                if (
+                    req.action_kind != EGRESS_ACTION_KIND
+                    or req.user_id != user_id
+                    or req.session_id != session_id
+                    or req.state != "pending"
+                    or req.future.done()
+                ):
+                    continue
+                if req.target == target and req.expires_at > now:
+                    return req, None
+                session_pending += 1
+        if session_pending >= MAX_PENDING_EGRESS_PER_SESSION:
+            raise ApprovalConflictError(
+                "Too many pending network approval requests for this session", status_code=429
+            )
+        return None, None
 
     async def wait_for_request(
         self,
@@ -1593,8 +1669,19 @@ class ApprovalBroker:
             self._record_resolved_locked(
                 req.id, user_id, "denied", host_id=req.host_id, decision=decision
             )
+        if req.action_kind == EGRESS_ACTION_KIND:
+            with self._lock:
+                self._remember_egress_denial_locked(req)
         _resolve_future(req.future, decision)
         return req
+
+    def _remember_egress_denial_locked(self, req: PendingApprovalRequest) -> None:
+        now_mono = time.monotonic()
+        if len(self._egress_denied) > _MAX_RESOLVED_STATES:
+            self._egress_denied = {k: v for k, v in self._egress_denied.items() if v > now_mono}
+        self._egress_denied[(req.user_id, req.session_id, req.target)] = (
+            now_mono + EGRESS_DENY_MEMORY_SECONDS
+        )
 
     # ── Grants & audit management ─────────────────────────────────
 

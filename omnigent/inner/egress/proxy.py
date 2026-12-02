@@ -47,6 +47,7 @@ from omnigent.inner.credential_proxy import (
     CredentialRewriteRule,
     CredentialSourceUnavailable,
 )
+from omnigent.inner.egress.ask_owner import EgressAskOwner
 from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.rules import (
     EgressRule,
@@ -285,6 +286,10 @@ class EgressProxy:
         KERN_PROCARGS2``. The header is stripped before forwarding
         upstream (``Proxy-Authorization`` is hop-by-hop per RFC 7235
         but be paranoid). ``None`` (the default) disables the check.
+    :param ask_owner: Optional :class:`~omnigent.inner.egress.ask_owner.EgressAskOwner`. When
+        set, an unlisted (DNS-safe, non-private, not credential-bound) host is TLS-intercepted
+        and each request no rule allows is held while the owner decides; without it an unlisted
+        request is answered ``403`` as before.
     :param credential_rewrites: Optional host-scoped real-credential
         rules. By default (swap-on-access) the proxy attaches the real
         credential to a bound-host request that carries no
@@ -306,8 +311,13 @@ class EgressProxy:
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
+        ask_owner: EgressAskOwner | None = None,
     ) -> None:
         self._rules = rules
+        # With an ask-owner, a request no rule allows asks the owner instead of answering 403.
+        # The destination guard still runs first, so private, loopback and metadata hosts
+        # never reach a card.
+        self._ask_owner = ask_owner
         self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
         # Build the upstream TLS verification context ONCE, at
@@ -570,7 +580,7 @@ class EgressProxy:
             await self._send_forbidden(writer, "host contains forbidden character")
             return
 
-        if not check_host(self._rules, host):
+        if not check_host(self._rules, host) and not self._may_ask_owner_about(host):
             await self._send_forbidden(writer, f"Host {host!r} not allowed")
             return
 
@@ -711,10 +721,11 @@ class EgressProxy:
                     return
 
                 if not check_request(self._rules, inner_method, host, inner_path):
-                    logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
-                    msg = f"{inner_method} https://{host}{inner_path} denied by policy"
-                    await self._send_forbidden(tls_writer, msg)
-                    return
+                    denial = await self._ask_owner_or_denial(inner_method, host, inner_path)
+                    if denial is not None:
+                        logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
+                        await self._send_forbidden(tls_writer, denial)
+                        return
 
                 logger.info("ALLOW %s https://%s%s", inner_method, host, inner_path)
 
@@ -786,6 +797,40 @@ class EgressProxy:
                 await asyncio.wait_for(tls_writer.wait_closed(), timeout=2)
             except Exception:  # noqa: BLE001 — TLS close is best-effort
                 pass
+
+    def _may_ask_owner_about(self, host: str) -> bool:
+        """Whether an unlisted *host* may go on to TLS interception so the owner can be asked.
+
+        Credential-bound hosts stay hard denials: a card can't unlock them.
+        """
+        return self._ask_owner is not None and host.lower() not in self._cred_by_host
+
+    async def _ask_owner_or_denial(
+        self, method: str, host: str, path: str, *, port: int = 443, scheme: str = "https"
+    ) -> str | None:
+        """Decide a request no rule allows: ``None`` to let it through, else the 403 message.
+
+        With no ask-owner this is today's "denied by policy". Otherwise the destination guard
+        runs first (private, loopback and metadata hosts never raise a card), then the owner
+        is asked and the request held for the decision.
+        """
+        denied = f"{method} {scheme}://{host}{path} denied by policy"
+        if self._ask_owner is None or host.lower() in self._cred_by_host:
+            return denied
+        try:
+            await self._assert_destination_allowed(host, port)
+        except PermissionError as exc:
+            logger.warning("BLOCKED-DEST %s %s://%s%s - %s", method, scheme, host, path, exc)
+            return str(exc)
+        try:
+            decision = await self._ask_owner.ask(method, host, path)
+        except Exception:
+            logger.exception("egress ask-owner raised for %s %s%s", method, host, path)
+            return f"{denied}: approval unavailable"
+        if decision.allowed:
+            logger.info("ALLOW-ASKED %s %s://%s%s", method, scheme, host, path)
+            return None
+        return f"{denied}: {decision.reason}" if decision.reason else denied
 
     def _allows_unrestricted_host(self, host: str) -> bool:
         """Return whether one rule allows every method and path for *host*."""
@@ -1066,9 +1111,11 @@ class EgressProxy:
             return
 
         if not check_request(self._rules, method, host, path):
-            logger.warning("BLOCKED %s http://%s%s", method, host, path)
-            await self._send_forbidden(writer, f"{method} http://{host}{path} denied by policy")
-            return
+            denial = await self._ask_owner_or_denial(method, host, path, port=port, scheme="http")
+            if denial is not None:
+                logger.warning("BLOCKED %s http://%s%s", method, host, path)
+                await self._send_forbidden(writer, denial)
+                return
 
         logger.info("ALLOW %s http://%s%s", method, host, path)
 

@@ -82,6 +82,13 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
 
   const [duration, setDuration] = useState<ApprovalDuration>(initialDuration);
   const [scope, setScope] = useState<ApprovalScope>(initialScope);
+  // Network cards offer this exact request or the whole host for the same method; the first
+  // option (the exact request) is preselected so a wider grant is a deliberate tap.
+  const targetOptions = request.target_options ?? [];
+  const [targetPattern, setTargetPattern] = useState<string | undefined>(
+    targetOptions[0]?.target_pattern,
+  );
+  const targetBody = targetPattern ? { target_pattern: targetPattern } : {};
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [resolved, setResolved] = useState<"approved" | "denied" | null>(null);
@@ -108,11 +115,13 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
     clearStepUpFromUrl();
     setDuration(pending.duration);
     setScope(pending.scope);
+    setTargetPattern(pending.target_pattern);
     setBusy("oidc");
     setError(null);
     approveHardApproval(request.id, {
       duration: pending.duration,
       scope: pending.scope,
+      ...(pending.target_pattern ? { target_pattern: pending.target_pattern } : {}),
       step_up_id: stepUpId,
     })
       .then(() => {
@@ -132,12 +141,14 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
       const challenge = await requestApprovalChallenge(request.id, {
         duration,
         scope,
+        ...targetBody,
       });
       const credential = await getPasskeyAssertion(challenge.options);
       await approveHardApproval(request.id, {
         challenge_id: challenge.challenge_id,
         duration,
         scope,
+        ...targetBody,
         credential,
       });
       setResolved("approved");
@@ -156,6 +167,7 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
       const started = await beginApprovalOidcStepUp(request.id, {
         duration,
         scope,
+        ...targetBody,
         return_to: currentReturnPath(),
       });
       rememberPendingStepUp(started.step_up_id, {
@@ -163,6 +175,7 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
         request_id: request.id,
         duration,
         scope,
+        ...targetBody,
       });
       goToSignIn(started.login_url);
     } catch (err) {
@@ -176,7 +189,7 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
     setBusy("password");
     setError(null);
     try {
-      await approveHardApproval(request.id, { duration, scope, password });
+      await approveHardApproval(request.id, { duration, scope, ...targetBody, password });
       setPassword("");
       setResolved("approved");
       onResolved?.(request.id, "approved");
@@ -334,12 +347,38 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
             data-testid="hard-approval-resolved"
           >
             {resolved === "approved"
-              ? `Approved (${DURATION_LABELS[duration]}, ${SCOPE_LABELS[scope]})`
+              ? `Approved (${DURATION_LABELS[duration]}, ${SCOPE_LABELS[scope]}${
+                  targetPattern ? `, ${targetPattern}` : ""
+                })`
               : "Denied"}
           </p>
         ) : (
           <>
             <div className="flex flex-col gap-2">
+              {targetOptions.length > 1 && (
+                <div
+                  role="radiogroup"
+                  aria-label="Grant covers"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="mr-1 text-xs font-medium text-muted-foreground">Covers:</span>
+                  {targetOptions.map((option) => (
+                    <Button
+                      key={option.target_pattern}
+                      type="button"
+                      size="sm"
+                      variant={targetPattern === option.target_pattern ? "default" : "outline"}
+                      role="radio"
+                      aria-checked={targetPattern === option.target_pattern}
+                      disabled={busy !== null}
+                      onClick={() => setTargetPattern(option.target_pattern)}
+                      componentId={`hard_approval.target.${option.kind}`}
+                    >
+                      {option.label}
+                    </Button>
+                  ))}
+                </div>
+              )}
               <div
                 role="radiogroup"
                 aria-label="Grant duration"

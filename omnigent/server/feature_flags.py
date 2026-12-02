@@ -70,6 +70,7 @@ class Feature(StrEnum):
     APPROVAL_BROKER = "approval_broker"
     BURN_RATE_CIRCUIT_BREAKER = "burn_rate_circuit_breaker"
     PULL_REQUESTS_V2 = "pull_requests_v2"
+    EGRESS_ASK_OWNER = "egress_ask_owner"
 
 
 class FeatureIntent(StrEnum):
@@ -413,6 +414,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.EGRESS_ASK_OWNER,
+        description=(
+            "Sandboxed sessions ask the owner (Inbox card, step-up, signed grant) before an "
+            "egress request that no rule allows, instead of answering 403. Needs "
+            "approval_broker on the server; enable it on the runner too"
+        ),
+        owner="server",
+        review_by_release="0.29.0",
         frontend_visible=False,
         default_enabled=False,
     ),
