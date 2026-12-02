@@ -269,7 +269,12 @@ def _enable_launchd(service: HostService, content: bytes) -> None:
     service.log_path.parent.mkdir(parents=True, exist_ok=True)
     previous = service.path.read_bytes() if service.path.exists() else None
     domain = f"gui/{os.getuid()}"
-    _run_best_effort(["launchctl", "bootout", f"{domain}/{service.label}"])
+    service_target = f"{domain}/{service.label}"
+    _run_best_effort(["launchctl", "bootout", service_target])
+    # bootstrap fails with EIO while the booted-out job is still unloading, which
+    # would leave no job loaded; a job that never unloads keeps its old definition.
+    if not _wait_for_launchd_unload(service_target):
+        raise HostServiceError(f"launchd service {service.label!r} did not stop.")
     _atomic_write(service.path, content)
     try:
         _run_checked(["launchctl", "bootstrap", domain, str(service.path)])

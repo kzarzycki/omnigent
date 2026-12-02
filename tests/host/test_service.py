@@ -60,6 +60,7 @@ def test_enable_launchd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "ProcessType" not in payload
     assert calls == [
         ["launchctl", "bootout", "gui/501/ai.omnigent.host"],
+        ["launchctl", "print", "gui/501/ai.omnigent.host"],
         [
             "launchctl",
             "bootstrap",
@@ -68,6 +69,75 @@ def test_enable_launchd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
         ],
     ]
     assert installed.path.stat().st_mode & 0o777 == 0o600
+
+
+def _enable_launchd_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(service.os, "getuid", lambda: 501)
+    monkeypatch.setattr(service.sys, "executable", "/opt/omnigent/bin/python")
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_POLL_INTERVAL", 0.0)
+    monkeypatch.setattr(service, "_record_service", lambda installed: None)
+    path = tmp_path / "Library/LaunchAgents/ai.omnigent.host.plist"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"old definition")
+    return path
+
+
+def test_enable_launchd_bootstraps_only_after_the_old_job_unloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``bootout`` returns before the job is gone, and a ``bootstrap`` then fails with EIO.
+
+    Re-enabling over a running host must wait out the unload, or launchd is left
+    with no job and the host stays offline.
+    """
+    _enable_launchd_env(tmp_path, monkeypatch)
+    calls: list[list[str]] = []
+    print_answers = iter([0, 113])  # still unloading, then gone
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        returncode = next(print_answers) if args[:2] == ["launchctl", "print"] else 0
+        return subprocess.CompletedProcess(args, returncode, "", "")
+
+    monkeypatch.setattr(service.subprocess, "run", _run)
+
+    installed = service.enable_user_host_service(
+        "https://example.com", environment={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    )
+
+    assert calls == [
+        ["launchctl", "bootout", "gui/501/ai.omnigent.host"],
+        ["launchctl", "print", "gui/501/ai.omnigent.host"],
+        ["launchctl", "print", "gui/501/ai.omnigent.host"],
+        ["launchctl", "bootstrap", "gui/501", str(installed.path)],
+    ]
+    assert plistlib.loads(installed.path.read_bytes())["Label"] == "ai.omnigent.host"
+
+
+def test_enable_launchd_keeps_the_old_definition_when_the_job_never_unloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A job stuck past the timeout is left running on its old plist, never half-replaced."""
+    path = _enable_launchd_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_TIMEOUT", 0.0)
+    calls: list[list[str]] = []
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")  # print keeps finding the job
+
+    monkeypatch.setattr(service.subprocess, "run", _run)
+
+    with pytest.raises(service.HostServiceError, match="did not stop"):
+        service.enable_user_host_service(
+            "https://example.com", environment={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+        )
+
+    assert path.read_bytes() == b"old definition"
+    assert not any(args[:2] == ["launchctl", "bootstrap"] for args in calls)
 
 
 def test_installed_user_host_service_reads_launchd_target(
@@ -285,6 +355,7 @@ def test_wrapper_launched_service_survives_interpreter_cache_cleanup(
     reloads = {
         "Darwin": [
             ["launchctl", "bootout", f"gui/501/{installed.label}"],
+            ["launchctl", "print", f"gui/501/{installed.label}"],
             ["launchctl", "bootstrap", "gui/501", str(installed.path)],
         ],
         "Linux": [
