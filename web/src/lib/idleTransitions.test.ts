@@ -315,4 +315,26 @@ describe("computeUnreadBadgeIds", () => {
   it("returns an empty set for an empty list", () => {
     expect(computeUnreadBadgeIds([], undefined, true, unseenIds("a")).size).toBe(0);
   });
+
+  it("limits badge ids to pending elicitations in 'questions' mode", () => {
+    const next = computeUnreadBadgeIds(
+      [convB("unseen"), convB("awaiting", { pending: 1 }), convB("both", { pending: 2 })],
+      undefined,
+      true,
+      unseenIds("unseen", "both"),
+      "questions",
+    );
+    expect([...next].sort()).toEqual(["awaiting", "both"]);
+  });
+
+  it("returns an empty set in 'off' mode even with unseen and awaiting sessions", () => {
+    const next = computeUnreadBadgeIds(
+      [convB("unseen"), convB("awaiting", { pending: 1 })],
+      undefined,
+      false,
+      unseenIds("unseen"),
+      "off",
+    );
+    expect(next.size).toBe(0);
+  });
 });

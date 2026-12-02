@@ -61,6 +61,10 @@ import { isNativeShell, onNativeNotificationActivated, setBadgeCount } from "@/l
 import { fetchLastAssistantText } from "@/lib/lastAssistantText";
 import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
 import {
+  NOTIFICATION_MODE_STORAGE_KEY,
+  writeNotificationMode,
+} from "@/lib/notificationPreferences";
+import {
   resetReadStateForTests,
   markConversationSeen,
   seedReadState,
@@ -163,6 +167,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   clearSessionMuteState();
+  localStorage.removeItem(NOTIFICATION_MODE_STORAGE_KEY);
 });
 
 describe("useIdleNotifications turn-end transitions", () => {
@@ -965,4 +970,155 @@ it("cancels a deferred notification when its scope leaves the loaded rows", asyn
   expect(showMock).not.toHaveBeenCalled();
   expect(fetchPreviewMock).not.toHaveBeenCalled();
   expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+});
+
+describe("useIdleNotifications notification filter", () => {
+  function unseenConv(id: string, pendingElicitations = 0): Conversation {
+    markConversationSeen(id, 50);
+    return {
+      ...conv(id, "idle", pendingElicitations),
+      updated_at: 200,
+    };
+  }
+
+  it("suppresses turn-end notifications in 'questions' mode while still notifying on new elicitations", async () => {
+    writeNotificationMode("questions");
+    setConversations([conv("a", "running", 0), conv("b", "running", 0)]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+
+    // Turn completion is suppressed in 'questions' mode.
+    setConversations([conv("a", "idle", 0), conv("b", "running", 0)]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+    expect(fetchPreviewMock).not.toHaveBeenCalled();
+
+    // New elicitation / question card still notifies immediately.
+    setConversations([conv("a", "idle", 0), conv("b", "running", 1)]);
+    rerender();
+    expect(showMock).toHaveBeenCalledOnce();
+    expect(showMock.mock.calls[0][0]).toMatchObject({
+      title: "b",
+      body: "Agent is asking for your input.",
+      tag: "omnigent:session:b",
+    });
+  });
+
+  it("limits badge counts to pending elicitations in 'questions' mode and updates immediately on mode switch", () => {
+    setConversations([unseenConv("unseen", 0), unseenConv("question", 1)]);
+    renderHook(() => useIdleNotifications());
+
+    // Default 'all' counts both unseen and awaiting sessions.
+    expect(setBadgeMock).toHaveBeenLastCalledWith(2, {
+      navigatePath: "/inbox",
+      body: "2 sessions need your attention",
+    });
+
+    // Switching to 'questions' immediately recomputes the badge to only the awaiting session.
+    act(() => {
+      writeNotificationMode("questions");
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(1, {
+      navigatePath: "/c/question",
+      body: "question needs your attention",
+    });
+
+    // Switching to 'off' immediately clears the badge to 0.
+    act(() => {
+      writeNotificationMode("off");
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+
+    // Switching back to 'all' restores both sessions.
+    act(() => {
+      writeNotificationMode("all");
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(2, {
+      navigatePath: "/inbox",
+      body: "2 sessions need your attention",
+    });
+  });
+
+  it("suppresses all notifications and keeps badge at 0 in 'off' mode", async () => {
+    writeNotificationMode("off");
+    setConversations([conv("a", "running", 0)]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+
+    setConversations([{ ...conv("a", "idle", 1), updated_at: 200 }]);
+    rerender();
+    await settle();
+
+    expect(showMock).not.toHaveBeenCalled();
+    expect(fetchPreviewMock).not.toHaveBeenCalled();
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+  });
+
+  it.each(["questions", "off"] as const)(
+    "clears pending deferred turn-end timers when switching from 'all' to '%s'",
+    async (nextMode) => {
+      setConversations([conv("a", "running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+
+      // Turn finishes under 'all' -> schedules deferred settle timer.
+      setConversations([conv("a", "idle")]);
+      rerender();
+
+      // Switch mode before settle window elapses -> pending timer must be cancelled.
+      act(() => {
+        writeNotificationMode(nextMode);
+      });
+      await settle();
+
+      expect(showMock).not.toHaveBeenCalled();
+      expect(fetchPreviewMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["questions", "off"] as const)(
+    "suppresses an in-flight turn-end preview when switching from 'all' to '%s'",
+    async (nextMode) => {
+      let resolvePreview: (text: string) => void = () => {};
+      fetchPreviewMock.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolvePreview = resolve;
+        }),
+      );
+      setConversations([conv("a", "running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      setConversations([conv("a", "idle")]);
+      rerender();
+      await settle();
+      expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+
+      act(() => {
+        writeNotificationMode(nextMode);
+      });
+      await act(async () => {
+        resolvePreview("Completed task.");
+        await Promise.resolve();
+      });
+
+      expect(showMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not request web notification permission while mode is 'off'", () => {
+    writeNotificationMode("off");
+    getPermMock.mockReturnValue("default");
+    renderHook(() => useIdleNotifications());
+
+    act(() => {
+      window.dispatchEvent(new Event("pointerdown"));
+    });
+    expect(requestPermMock).not.toHaveBeenCalled();
+
+    act(() => {
+      writeNotificationMode("questions");
+    });
+    act(() => {
+      window.dispatchEvent(new Event("pointerdown"));
+    });
+    expect(requestPermMock).toHaveBeenCalledOnce();
+  });
 });
