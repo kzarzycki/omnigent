@@ -15,6 +15,10 @@ const PREFERENCE_KEY = "omnigent:open-in-desktop-app";
 const OFFERED_KEY = "omnigent:open-in-desktop-app-offered";
 /** Set once this tab handed its conversation over, so a reload stays in the browser. */
 const HANDED_OVER_KEY = "omnigent:open-in-desktop-app-done";
+/** Set once the offer toast has been shown in this browser session, so it doesn't nag on every conversation. */
+const PROMPTED_KEY = "omnigent:open-in-desktop-app-prompted";
+/** Fixed toast id: a repeated offer replaces the showing one instead of stacking. */
+export const HANDOFF_TOAST_ID = "desktop-app-handoff";
 
 /** Long enough for an app on this machine to answer, short enough to go unnoticed. */
 const AUTOMATIC_TIMEOUT_MS = 1500;
@@ -50,6 +54,8 @@ export function readOpenInDesktopApp(): boolean {
 export function writeOpenInDesktopApp(value: boolean): void {
   try {
     window.localStorage.setItem(PREFERENCE_KEY, String(value));
+    // Turning the hand-off back on (e.g. in Settings) lets it ask again this session.
+    if (value) window.sessionStorage.removeItem(PROMPTED_KEY);
   } catch {
     // localStorage quota or access errors shouldn't break the app.
   }
@@ -221,12 +227,23 @@ function announceOpened(conversationId: string): void {
  * where it has one, follows the click.
  */
 function offerDesktopApp(conversationId: string, browserWillAsk: boolean): void {
+  // Already shown (or dismissed) in this browser session: don't nag on every conversation.
+  if (flagged(() => window.sessionStorage, PROMPTED_KEY)) return;
+  flag(() => window.sessionStorage, PROMPTED_KEY);
   toast("Open conversations in the Omnigent desktop app?", {
     description: browserWillAsk
       ? "Your browser will ask to let this site reach apps on this device."
       : "Links you open in this browser will move to the app when it's running.",
     duration: 20_000,
+    id: HANDOFF_TOAST_ID,
     testId: "desktop-app-handoff-offer",
+    cancel: {
+      label: "Stay in browser",
+      onClick: () => {
+        writeOpenInDesktopApp(false);
+        toast.dismiss(HANDOFF_TOAST_ID);
+      },
+    },
     action: {
       label: "Open in app",
       onClick: () => {
