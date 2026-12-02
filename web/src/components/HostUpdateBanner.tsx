@@ -114,24 +114,26 @@ function requiredFromLabel(isoDate: string): string {
     : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
+// A host that updates itself says what the restart does on its own line under the buttons.
 function bannerCopy(
   host: Host,
   update: HostUpdate,
-  command: string | null,
+  selfUpdates: boolean,
 ): { title: string; body: string } {
+  const command = selfUpdates ? null : update.command;
   const how = command
     ? `Run this on ${host.name} to update it.`
     : `Update ${host.name} to continue.`;
   if (update.required) {
     return {
       title: `${host.name} must update to start new sessions.`,
-      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how} Running sessions are not affected.`,
+      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions are not affected."}`,
     };
   }
   if (update.minimum && update.required_from) {
     return {
       title: `${host.name} must update by ${requiredFromLabel(update.required_from)}.`,
-      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how} Running sessions will keep running.`,
+      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions will keep running."}`,
     };
   }
   return {
@@ -206,10 +208,12 @@ export function HostUpdateBanner({
   const canUpdate = Boolean(update.can_update && onUpdate);
   // A host that updates itself shows the command only behind "Or run it by hand".
   const inlineCommand = canUpdate ? null : update.command;
-  const { title, body } = bannerCopy(host, update, inlineCommand);
-  const [byHand, setByHand] = useState(false);
-  const failed = progress?.state === "failed" || progress?.state === "finished";
-  const shownCommand = inlineCommand ?? (failed && byHand ? update.command : null);
+  const { title, body } = bannerCopy(host, update, canUpdate);
+  // The host whose by-hand command is revealed: another host's banner starts hidden.
+  const [manualCommandHost, setManualCommandHost] = useState<string | null>(null);
+  const showManualCommand = manualCommandHost === host.host_id;
+  const didNotUpdate = progress?.state === "failed" || progress?.state === "finished";
+  const shownCommand = inlineCommand ?? (didNotUpdate && showManualCommand ? update.command : null);
   return (
     <div
       role="status"
@@ -263,7 +267,10 @@ export function HostUpdateBanner({
                 type="button"
                 className="font-medium underline underline-offset-2 hover:no-underline"
                 disabled={updatePending}
-                onClick={onUpdate}
+                onClick={() => {
+                  setManualCommandHost(null);
+                  onUpdate?.();
+                }}
               >
                 {progress ? "Try again" : "Update now"}
               </button>
@@ -277,11 +284,11 @@ export function HostUpdateBanner({
                 Not now
               </button>
             )}
-            {canUpdate && failed && update.command && !byHand && (
+            {canUpdate && didNotUpdate && update.command && !showManualCommand && (
               <button
                 type="button"
                 className="underline underline-offset-2 hover:no-underline"
-                onClick={() => setByHand(true)}
+                onClick={() => setManualCommandHost(host.host_id)}
               >
                 Or run it by hand
               </button>

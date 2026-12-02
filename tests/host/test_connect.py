@@ -2347,10 +2347,12 @@ async def test_hello_readiness_follows_upgrade_capability_header(
     assert hello["configured_harnesses"] == {"devin-native": expected_native, "claude-sdk": True}
 
 
-@pytest.mark.parametrize("keeps_runners", [False, True], ids=["stops-runners", "keeps-runners"])
+@pytest.mark.parametrize(
+    "keeps_runners", [None, False, True], ids=["default", "stops-runners", "keeps-runners"]
+)
 @pytest.mark.parametrize("configured", [False, True], ids=["no-updater", "updater"])
-async def test_hello_advertises_self_update_only_with_a_configured_updater(
-    monkeypatch: pytest.MonkeyPatch, configured: bool, keeps_runners: bool
+async def test_hello_advertises_update_capabilities_from_the_host_setup(
+    monkeypatch: pytest.MonkeyPatch, configured: bool, keeps_runners: bool | None
 ) -> None:
     """
     The banner offers "Update now" only for a host whose owner set up an updater,
@@ -2373,7 +2375,7 @@ async def test_hello_advertises_self_update_only_with_a_configured_updater(
         host = HostProcess(
             identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
             server_url=f"http://127.0.0.1:{port}",
-            keep_runners_on_restart=keeps_runners,
+            **({} if keeps_runners is None else {"keep_runners_on_restart": keeps_runners}),
         )
         monkeypatch.setattr(host, "_build_connect_headers", dict)
         monkeypatch.setattr(host, "_initialize_capabilities", AsyncMock())
@@ -2388,7 +2390,7 @@ async def test_hello_advertises_self_update_only_with_a_configured_updater(
             _cleanup_host(host)
 
     assert ("self_update" in hello["capabilities"]) is configured
-    assert ("keeps_runners_on_restart" in hello["capabilities"]) is keeps_runners
+    assert ("keeps_runners_on_restart" in hello["capabilities"]) is bool(keeps_runners)
 
 
 async def test_update_frame_runs_the_updater_and_replies_on_the_tunnel(

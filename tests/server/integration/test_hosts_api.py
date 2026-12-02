@@ -764,8 +764,10 @@ async def test_hosts_api_update_reports_whether_a_restart_keeps_runners(
         commit="1a2b3c4d5",
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
-    assert body["update"]["keeps_runners"] is keeps_runners
+        listing = await client.get("/v1/hosts")
+        single = await client.get(f"/v1/hosts/{_HOST_ID}")
+    for body in (listing.json()["hosts"][0], single.json()):
+        assert body["update"]["keeps_runners"] is keeps_runners
 
 
 async def test_hosts_api_update_lists_what_changed_when_a_changelog_is_baked(
