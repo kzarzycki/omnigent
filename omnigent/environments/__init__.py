@@ -27,6 +27,9 @@ by an ``OSEnvSpec`` (Phase 2 step 9 / 12 / 11 candidates).
 
 from __future__ import annotations
 
+from typing import Any
+
+from omnigent.harness_aliases import is_native_harness
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
     CallerProcessOSEnvironment,
@@ -35,6 +38,30 @@ from omnigent.inner.os_env import (
     default_os_env_spec_for_type,
 )
 
+
+def effective_os_env_for_harness(
+    spec: Any,
+    harness: str | None,
+) -> OSEnvSpec | None:
+    """Return *spec*'s OS environment, defaulting to ``caller_process`` for native harnesses.
+
+    Native CLI harnesses always run a local CLI directly on the session's
+    workspace, so a custom agent YAML that omits ``os_env`` (e.g. a
+    ``claude-native`` agent with custom ``settings``) still has an unconfined
+    ``caller_process`` workspace — matching the built-in native wrapper specs.
+    Non-native specs without ``os_env`` keep ``None`` so headless agents never
+    expose the filesystem API.
+    """
+    if spec is None:
+        return None
+    declared = getattr(spec, "os_env", None)
+    if declared is not None:
+        return declared
+    if is_native_harness(harness):
+        return OSEnvSpec(type="caller_process", cwd=".", sandbox=OSEnvSandboxSpec(type="none"))
+    return None
+
+
 __all__ = [
     "CallerProcessOSEnvironment",
     "OSEnvSandboxSpec",
@@ -42,4 +69,5 @@ __all__ = [
     "OSEnvironment",
     "create_os_environment",
     "default_os_env_spec_for_type",
+    "effective_os_env_for_harness",
 ]

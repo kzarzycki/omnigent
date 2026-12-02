@@ -850,6 +850,7 @@ def register_resources_routes(
         :returns: ``(roots, unconfined, workspace)``, or ``None`` when the
             session has no workspace or spec to resolve.
         """
+        from omnigent.environments import effective_os_env_for_harness
         from omnigent.inner.sandbox import declared_filesystem_reach
 
         workspace = workspace or conversation.workspace
@@ -860,7 +861,13 @@ def register_resources_routes(
             conversation,
             agent_store,
         )
-        spec_os_env = getattr(spec, "os_env", None) if spec is not None else None
+        executor = getattr(spec, "executor", None) if spec is not None else None
+        harness = (
+            (conversation.harness_override if conversation.harness_override != "auto" else None)
+            or (executor.config.get("harness") if executor is not None else None)
+            or (executor.type if executor is not None else None)
+        )
+        spec_os_env = effective_os_env_for_harness(spec, harness)
         if spec_os_env is None:
             return None
         roots, unconfined = declared_filesystem_reach(Path(workspace), spec_os_env)
