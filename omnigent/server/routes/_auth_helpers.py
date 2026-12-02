@@ -33,6 +33,7 @@ from omnigent.server.auth import (
     AuthProvider,
     effective_admin,
     local_single_user_enabled,
+    session_admin,
 )
 from omnigent.server.permissions import (
     check_session_access,
@@ -377,7 +378,7 @@ def require_access_and_level_sync(
         # check_session_access's admin short-circuit, which never reads the
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
-        if effective_admin(access.is_admin):
+        if session_admin(access.is_admin):
             return SessionAccess(level=level, conversation=None)
 
         conv = conversation_store.get_conversation(conversation_id)

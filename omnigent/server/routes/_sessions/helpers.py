@@ -139,8 +139,8 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
-    effective_admin,
     env_var_is_truthy,
+    session_admin,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
 from omnigent.server.circuit_breaker import FENCE_LABEL_KEY
@@ -1335,7 +1335,7 @@ def _permission_level_from_grants(
     """
     if user_id is None:
         return None
-    if effective_admin(is_admin):
+    if session_admin(is_admin):
         return LEVEL_OWNER
     user_grant = next((g for g in grants if g.user_id == user_id), None)
     if user_grant is not None:

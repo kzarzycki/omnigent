@@ -220,6 +220,7 @@ from omnigent.server.seeded_agents import (
 from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
+    admin_session_access,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
 from omnigent.server.step_up import oidc_step_up_available
@@ -3439,6 +3440,7 @@ def create_app(
     # outermost WS middleware — a forbidden origin is closed without even
     # reaching the metrics counter (which only counts on accept anyway).
     app.add_middleware(WebSocketOriginMiddleware)
+    admin_session_access()  # an invalid setting fails startup
     admin_view_supported = (
         authentication_requires_identity(auth_provider) and permission_store is not None
     )
@@ -4600,7 +4602,8 @@ def create_app(
                 "thinking_summaries": user_settings_store is not None,
                 "inbox_badge_setting": user_settings_store is not None,
                 "inbox_badge_default": inbox_badge_default,
-                "admin_view": admin_view_supported,
+                # Under ``grant`` the switch does nothing for sessions, so the UI hides it.
+                "admin_view": admin_view_supported and admin_session_access() != "grant",
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),
                     "all_types": filesystem_attachment_policy.all_types,
