@@ -5,6 +5,7 @@
 
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
+import type { InboxBadgeMode } from "./capabilities";
 import type { ElicitationRequest } from "./events";
 import { parseEvent } from "./sse";
 import { showsUnreadFor } from "./sessionMute";
@@ -163,6 +164,19 @@ export function sumPendingApprovals(rows: Conversation[]): number {
     total += row.pending_elicitations_count ?? 0;
   }
   return total;
+}
+
+/**
+ * The number the sidebar Inbox badge shows. `approvals_only` is exactly the pending
+ * questions and approval cards, never comments, automations, suggestions or unread
+ * sessions; `all` is the caller's total of everything unread.
+ */
+export function inboxBadgeCount(
+  mode: InboxBadgeMode,
+  pendingApprovalCount: number,
+  allUnreadCount: number,
+): number {
+  return mode === "approvals_only" ? pendingApprovalCount : allUnreadCount;
 }
 
 /** Recency bucket the Inbox lists an item under. */

@@ -501,6 +501,12 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/thinking-summaries; absent on older servers, which
     # clients treat as unsupported.
     thinking_summaries: bool = False
+    # GET/PUT /v1/settings/inbox-badge; absent on older servers, which clients treat as
+    # unsupported.
+    inbox_badge_setting: bool = False
+    # Setup default for the sidebar Inbox badge when a user has not chosen: "all"
+    # (upstream behavior) or "approvals_only". Absent on older servers (treated as "all").
+    inbox_badge_default: Literal["all", "approvals_only"] = "all"
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
@@ -2313,6 +2319,7 @@ def create_app(
         automation_trigger_poll_minutes,
         load_autocompact_tokens,
         load_branding_snapshot,
+        load_inbox_badge,
         load_picker_curation,
         load_server_config,
         read_only_code_hosts,
@@ -2325,6 +2332,7 @@ def create_app(
     picker_curation = load_picker_curation(resolved_server_config)
     default_permission_modes = load_default_permission_modes(resolved_server_config)
     autocompact_tokens = load_autocompact_tokens(resolved_server_config)
+    inbox_badge_default = load_inbox_badge(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     from omnigent.server.model_block_list import (
@@ -4579,6 +4587,8 @@ def create_app(
                 "circuit_breaker_available": app.state.circuit_breaker is not None
                 and user_settings_store is not None,
                 "thinking_summaries": user_settings_store is not None,
+                "inbox_badge_setting": user_settings_store is not None,
+                "inbox_badge_default": inbox_badge_default,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),
@@ -5100,7 +5110,9 @@ def create_app(
 
     if user_settings_store is not None:
         app.include_router(
-            create_user_settings_router(user_settings_store, auth_provider),
+            create_user_settings_router(
+                user_settings_store, auth_provider, inbox_badge_default=inbox_badge_default
+            ),
             prefix="/v1",
             tags=["settings"],
         )

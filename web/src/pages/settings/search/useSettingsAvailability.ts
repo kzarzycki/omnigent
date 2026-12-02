@@ -50,6 +50,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const thinkingSummaries = loaded?.thinking_summaries === true;
+  const inboxBadge = loaded?.inbox_badge_setting === true;
   const floatingPanes = usePaneCorners().available;
   return useMemo(
     () => ({
@@ -67,6 +68,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       thinkingSummaries,
+      inboxBadge,
       floatingPanes,
     }),
     [
@@ -85,6 +87,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       thinkingSummaries,
+      inboxBadge,
       floatingPanes,
     ],
   );
