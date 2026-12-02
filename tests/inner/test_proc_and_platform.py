@@ -22,6 +22,7 @@ import pytest
 
 from omnigent import _platform
 from omnigent.inner import _proc
+from tests.budgets import budget
 
 
 def _spin_cmd() -> list[str]:
@@ -526,17 +527,23 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
     # A non-timeout failure from communicate() must still tear down the tree and
     # propagate the original exception, not just the timeout path.
     child_pid_path = tmp_path / "child.pid"
-    script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
+    pending_pid_path = tmp_path / "child.pid.pending"
+    script = (
+        f"sleep 300 & printf '%s' \"$!\" > '{pending_pid_path}' "
+        f"&& mv '{pending_pid_path}' '{child_pid_path}'; exec sleep 300"
+    )
 
     real_communicate = subprocess.Popen.communicate
-    state = {"raised": False}
+    state: dict[str, object] = {"raised": False, "child_create_time": None}
 
     def flaky_communicate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
         if not state["raised"]:
             # Let the grandchild come up so there is a real tree to tear down.
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + budget(5.0)
             while time.monotonic() < deadline:
-                if child_pid_path.exists() and child_pid_path.read_text().strip():
+                if child_pid_path.exists():
+                    child_pid = int(child_pid_path.read_text())
+                    state["child_create_time"] = _proc.process_create_time(child_pid)
                     break
                 time.sleep(0.02)
             state["raised"] = True
@@ -548,19 +555,40 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
     monkeypatch.setattr(subprocess.Popen, "communicate", flaky_communicate)
 
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         started = time.monotonic()
         with pytest.raises(RuntimeError, match="boom"):
             _proc.run_isolated(["sh", "-c", script], timeout=30, capture_output=True, text=True)
-        assert time.monotonic() - started < 10
+        assert time.monotonic() - started < budget(10.0)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
-        deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        raw_create_time = state["child_create_time"]
+        child_create_time = raw_create_time if isinstance(raw_create_time, float) else None
+
+        def _grandchild_gone() -> bool:
+            if not _proc.process_alive(child_pid):
+                return True
+            return (
+                child_create_time is not None
+                and _proc.process_create_time(child_pid) != child_create_time
+            )
+
+        # drain-error skips real_communicate, so it returns right after SIGKILL
+        # without waiting for the grandchild's pipes to close; scale the wait.
+        deadline = time.monotonic() + budget(5.0)
+        while not _grandchild_gone() and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert _grandchild_gone()
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if (
+            child_pid is not None
+            and _proc.process_alive(child_pid)
+            and (
+                child_create_time is None
+                or _proc.process_create_time(child_pid) == child_create_time
+            )
+        ):
             with contextlib.suppress(psutil.Error):
                 psutil.Process(child_pid).kill()
 
