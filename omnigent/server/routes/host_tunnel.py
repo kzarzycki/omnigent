@@ -79,6 +79,7 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
+    HostUpdateResultFrame,
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
@@ -1317,6 +1318,23 @@ async def _receive_loop(
                         "gateway_inference": frame.gateway_inference,
                         "error": frame.error,
                     }
+                )
+            continue
+
+        if isinstance(frame, HostUpdateResultFrame):
+            progress = host_registry.update_progress(conn.host_id)
+            # A late result for an earlier click must not overwrite a newer one.
+            if progress is not None and progress.get("request_id") == frame.request_id:
+                host_registry.record_update_progress(
+                    conn.host_id,
+                    {
+                        **progress,
+                        "state": "failed" if frame.status == "failed" else "finished",
+                        "exit_code": frame.exit_code,
+                        "message": frame.output_tail or frame.error or "",
+                        "error": frame.error,
+                        "at": time.time(),
+                    },
                 )
             continue
 

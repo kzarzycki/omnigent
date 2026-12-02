@@ -72,6 +72,7 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     HOST_RESOURCES_INTERVAL_S,
@@ -148,6 +149,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostUpdateFrame,
     HostWorkspaceCallFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
@@ -187,6 +189,7 @@ from omnigent.host.runner_registry import (
     session_leaders,
 )
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.self_update import configured_updater_argv, run_updater
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.host.session_slice import (
     SESSION_SLICE_ENV_VAR,
@@ -4657,10 +4660,19 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
+        )
+
         path = quote(frame.session_id or "", safe="")
         return httpx.get(
             f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
+            # This host parses every tool group, so it reads the bundle as written.
+            headers={
+                **self._build_connect_headers(),
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
             timeout=10.0,
             # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
             # deleted bundle; verify like the host tunnel does instead.
@@ -5026,6 +5038,8 @@ class HostProcess:
                 session_id,
                 cast("str | None", params.get("pr_url")),
                 background=params.get("background"),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_threads":
             return r.github_review_threads(
@@ -5034,6 +5048,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -5041,6 +5057,7 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
             return r.github_changes(
@@ -6404,7 +6421,10 @@ class HostProcess:
             host_capabilities=await asyncio.to_thread(self._host_capability_tags),
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
-            capabilities=list(HOST_CAPABILITIES),
+            capabilities=[
+                *HOST_CAPABILITIES,
+                *([CAP_SELF_UPDATE] if configured_updater_argv() else []),
+            ],
             connection_id=connection_id,
             commit=await asyncio.to_thread(source_install_commit),
             stale_adopted_runners=self._stale_adopted_runner_count(),
@@ -6961,6 +6981,15 @@ class HostProcess:
             # off the event loop.
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, self._encode_frame(credentials_result))
+        elif isinstance(frame, HostUpdateFrame):
+            # The updater can run for minutes, and may restart this very host
+            # (the tunnel then drops and no result is sent: the reconnect on the
+            # new build is the answer).
+            # The updater is an unregistered child: keep the orphan reaper from
+            # stealing its exit status while it runs.
+            with self._host_subprocess_op():
+                updater_result = await run_updater(frame)
+            await self._send_text(ws, self._encode_frame(updater_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))

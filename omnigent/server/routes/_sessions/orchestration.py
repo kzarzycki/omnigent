@@ -61,6 +61,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
+    TerminalCommandSubmission,
     parse_item_data,
 )
 from omnigent.entities.pagination import PagedList
@@ -473,6 +474,7 @@ from omnigent.server.schemas import (
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
+    SessionFamily,
     SessionListItem,
     SessionModelEvent,
     SessionPullRequestSummary,
@@ -1098,6 +1100,7 @@ async def _archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    skip_session_ended: bool = False,
 ) -> None:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1184,7 +1187,10 @@ async def _archive_stop(
 
     await _facade._best_effort_stop(session_id, conversation_store, runner_router)
     # The cloud session of a claude-cloud agent outlives its runner; its bridge ends it.
-    await notify_session_ended(conv, runner_router=runner_router)
+    if not skip_session_ended:
+        await notify_session_ended(
+            conv, runner_router=runner_router, conversation_store=conversation_store
+        )
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
     try:
@@ -1315,6 +1321,7 @@ def _spawn_archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
+    skip_session_ended: bool = False,
 ) -> None:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1373,6 +1380,7 @@ def _spawn_archive_stop(
             host_store=host_store,
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
+            skip_session_ended=skip_session_ended,
         )
 
     task = asyncio.create_task(_stop_after_grace())
@@ -2113,6 +2121,30 @@ def _resolve_session_provider_entry(
         return None
 
 
+def _resolve_session_pricing_context(conv: Any) -> tuple[str | None, Any | None]:
+    """Prefer a session's saved inference binding, with legacy pricing as fallback."""
+    snapshot = getattr(conv, "inference_snapshot", None)
+    if snapshot is not None:
+        try:
+            from omnigent.inference_config import resolve_bound_provider
+
+            harness = snapshot["harness"]
+            provider = resolve_bound_provider(
+                snapshot["runtime_config"], harness, allow_empty=True
+            )
+            if provider is not None:
+                return harness, provider
+        except Exception:  # noqa: BLE001 — a saved configuration must not break accounting
+            warn_key = f"snapshot-lookup-error:{getattr(conv, 'agent_id', None)}"
+            if warn_key not in _WARNED_PRICING_LOOKUPS:
+                _WARNED_PRICING_LOOKUPS.add(warn_key)
+                _logger.warning(
+                    "saved inference provider lookup failed for session %s; using legacy pricing",
+                    getattr(conv, "id", None),
+                )
+    return _resolve_harness(conv) if conv else None, _resolve_session_provider_entry(conv)
+
+
 def _sane_relay_token_count(value: object) -> int:
     """
     Coerce a runner-reported token count to a trusted non-negative int.
@@ -2381,14 +2413,8 @@ def _accumulate_session_usage(
             )
             from omnigent.onboarding.provider_config import load_config
 
-            # Load provider config to check for custom pricing
-            provider_config = load_config()
-            # Resolve harness from conversation (agent spec + overrides)
-            harness = _resolve_harness(conv) if conv else None
-            # Resolve the actual provider the session was launched with so
-            # sessions on a non-default named provider are priced at their
-            # configured rate rather than the harness default's rate.
-            provider_entry = _resolve_session_provider_entry(conv)
+            harness, provider_entry = _resolve_session_pricing_context(conv)
+            provider_config = load_config() if provider_entry is None else None
             pricing = fetch_model_pricing_with_provider(
                 llm_model,
                 provider_config=provider_config,
@@ -2777,13 +2803,8 @@ def _persist_native_cumulative_usage(
             )
             from omnigent.onboarding.provider_config import load_config
 
-            # Load provider config to check for custom pricing
-            provider_config = load_config()
-            # Resolve harness from conversation (agent spec + overrides)
-            harness = _resolve_harness(conv) if conv else None
-            # Resolve the actual named provider so non-default sessions are
-            # priced at their configured rate, not the harness default's rate.
-            provider_entry = _resolve_session_provider_entry(conv)
+            harness, provider_entry = _resolve_session_pricing_context(conv)
+            provider_config = load_config() if provider_entry is None else None
             pricing = fetch_model_pricing_with_provider(
                 model_name,
                 provider_config=provider_config,
@@ -4306,6 +4327,19 @@ async def _persist_external_conversation_item_unlocked(
         drained = pending_inputs.resolve_shell_command(session_id, shell_command, hold=True)
         if drained is not None:
             cleared_pending_id = drained.pending_id
+    if isinstance(item.data, TerminalCommandData) and item.data.kind == "input":
+        item = item.model_copy(
+            update={
+                "data": item.data.model_copy(
+                    update={
+                        "submission": TerminalCommandSubmission(
+                            pending_id=drained.pending_id if drained else None,
+                            stable_id=drained.stable_id if drained else None,
+                        )
+                    }
+                )
+            }
+        )
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
     # Build the batch: skipped entries first (their positions must precede
@@ -6764,6 +6798,8 @@ async def _bind_and_launch_managed_runner(
                 tunnel_registry,
                 tracker,
                 settle_failure=False,
+                conversation_store=conversation_store,
+                host_id=managed.host_id,
             )
             if not connected:
                 reason = "managed runner did not connect after launch"
@@ -7902,6 +7938,7 @@ async def _run_managed_wake(
                 on_stage=_on_stage,
                 agent_name=agent_name,
                 slice_key_enabled=host_slice_key_enabled(conv.labels, host_id),
+                launch_state=tracker.get(session_id),
             )
         except SandboxGoneError:
             _logger.info(
@@ -16979,46 +17016,70 @@ async def _get_session_snapshot(
         observed = int(raw_window_label)
         if observed > 0:
             context_window = observed
-    # Resolve strict runner + host liveness for the open-session view.
-    # The lookup hits the conversations + hosts tables, so offload it to
-    # a worker thread (mirroring _apply_liveness_to_items). Left None on
-    # both fields when no lookup is wired (focused tests).
+    permission_store = (
+        getattr(request.app.state, "permission_store", None) if request is not None else None
+    )
+
+    def _read_overlays() -> tuple[
+        dict[str, SessionLiveness] | None,
+        dict[str, Any],
+        Host | None,
+        list[dict[str, Any]],
+        dict[str, SessionFamily] | None,
+    ]:
+        # Independent reads share one worker-thread hop: each hop waits in the
+        # default executor's queue, which dominates latency on a busy replica.
+        # Liveness hits the conversations + hosts tables; left None when no
+        # lookup is wired (focused tests).
+        liveness = None
+        if liveness_lookup is not None:
+            liveness = (
+                prefetched.liveness
+                if prefetched is not None and prefetched.liveness is not None
+                else liveness_lookup([session_id])
+            )
+        # Display costs include descendants. Empty usage marks a skipped aggregate;
+        # None would fall back to the parent's own spend and under-report it.
+        if not include_usage:
+            usage: dict[str, Any] = {}
+        elif prefetched is not None and prefetched.subtree_usage is not None:
+            usage = prefetched.subtree_usage
+        else:
+            usage = load_session_usage(
+                conv.id, conv_store, root_conversation_id=conv.root_conversation_id
+            )
+        # Static signal telling the open view a host-bound, host-down session is a
+        # resumable managed host it can wake by sending a message, vs a terminal
+        # host_offline dead-end. Computed independently of liveness_lookup (the web
+        # chat passes include_liveness=False, so host_online is None here and
+        # liveness arrives via the poll/stream). One indexed host read, gated to
+        # host-bound sessions.
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and sandbox_config is not None and conv.host_id is not None
+            else None
+        )
+        pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
+        families = None
+        if request is not None:
+            from omnigent.server.session_families import project_families
+
+            _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+        return liveness, usage, host, pending, families
+
+    liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(
+        _read_overlays
+    )
     runner_online: bool | None = None
     host_online: bool | None = None
-    if liveness_lookup is not None:
-        liveness = (
-            prefetched.liveness
-            if prefetched is not None and prefetched.liveness is not None
-            else await asyncio.to_thread(liveness_lookup, [session_id])
-        )
+    if liveness is not None:
         result = liveness.get(session_id)
         if result is not None:
             runner_online = result.runner_online
             host_online = result.host_online
-    # Display costs include descendants. Empty usage marks a skipped aggregate;
-    # None would fall back to the parent's own spend and under-report it.
-    if not include_usage:
-        subtree_usage: dict[str, Any] = {}
-    elif prefetched is not None and prefetched.subtree_usage is not None:
-        subtree_usage = prefetched.subtree_usage
-    else:
-        subtree_usage = await asyncio.to_thread(
-            load_session_usage,
-            conv.id,
-            conv_store,
-            root_conversation_id=conv.root_conversation_id,
-        )
-    # Static signal telling the open view a host-bound, host-down session is a
-    # resumable managed host it can wake by sending a message, vs a terminal
-    # host_offline dead-end. Computed independently of liveness_lookup (the web
-    # chat passes include_liveness=False, so host_online is None here and
-    # liveness arrives via the poll/stream). One indexed host read, gated to
-    # host-bound sessions.
     host_resumable = False
-    if host_store is not None and sandbox_config is not None and conv.host_id is not None:
-        host_for_resume = await asyncio.to_thread(host_store.get_host, conv.host_id)
-        if host_for_resume is not None:
-            host_resumable = host_resume_supported(host_for_resume, sandbox_config)
+    if host_for_resume is not None and sandbox_config is not None:
+        host_resumable = host_resume_supported(host_for_resume, sandbox_config)
     # A claude-native turn waiting on its background agent keeps the collapsed
     # ``running`` status: released headless ``-p`` clients stop polling on any
     # other value and would return before the agent's result. The agents ride
@@ -17045,11 +17106,7 @@ async def _get_session_snapshot(
         runner_online=runner_online,
         host_online=host_online,
         host_resumable=host_resumable,
-        pending_elicitation_events=await asyncio.to_thread(
-            _pending_elicitation_snapshot_for_session,
-            conv_store,
-            conv,
-        ),
+        pending_elicitation_events=pending_events,
         subtree_usage=subtree_usage,
         viewer_id=viewer_id,
         agent_store=agent_store,
@@ -17058,16 +17115,7 @@ async def _get_session_snapshot(
         agent=agent,
         agents_by_id=agents_read,
     )
-    if request is not None:
-        from omnigent.server.session_families import project_families
-
-        _, families = await asyncio.to_thread(
-            project_families,
-            conv_store,
-            getattr(request.app.state, "permission_store", None),
-            [conv],
-            viewer_id,
-        )
+    if families is not None:
         response.family = families.get(conv.id)
         if (
             response.family

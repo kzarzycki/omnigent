@@ -339,9 +339,12 @@ class SessionEndedEvent(BaseModel):
     so a harness whose agent holds state outside the runner may end it.
 
     :param type: Event discriminator; always ``"session_ended"``.
+    :param remote_session_id: Optional external/cloud session id known to the server,
+        e.g. ``"session_01..."``, forwarded so the bridge can end it even after an idle exit.
     """
 
     type: Literal["session_ended"]
+    remote_session_id: str | None = None
 
 
 class ToolResultEvent(BaseModel):
@@ -981,7 +984,7 @@ class HarnessApp:
         # shutdown started.
         self._shutting_down = asyncio.Event()
 
-    async def on_session_ended(self) -> None:
+    async def on_session_ended(self, *, remote_session_id: str | None = None) -> None:
         """
         Subclass hook for a ``session_ended`` event; the base implementation is a no-op.
         """
@@ -1431,7 +1434,15 @@ class HarnessApp:
             return await self._handle_interrupt_event()
         if isinstance(body, SessionEndedEvent):
             with current_session_id_scope(conversation_id):
-                await self.on_session_ended()
+                try:
+                    await self.on_session_ended(remote_session_id=body.remote_session_id)
+                except OmnigentError:
+                    raise
+                except Exception as exc:
+                    raise OmnigentError(
+                        str(exc) or "session-ended notice failed",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    ) from exc
             return Response(status_code=204)
         if isinstance(body, ToolResultEvent):
             return await self._handle_tool_result_event(body)

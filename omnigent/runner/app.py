@@ -3944,6 +3944,13 @@ def create_runner_app(
 
                 _launch_pre = _antigravity_pre_launch
 
+                async def _antigravity_resolve_spec() -> AgentSpec | None:
+                    return await _native_runtime._antigravity_startup_agent_spec(
+                        session_id, _resolve_session_agent_spec_or_none
+                    )
+
+                _launch_resolve_spec = _antigravity_resolve_spec
+
             elif harness_name == "pi-native":
                 # pi resolves its spec unwrapped — a resolution error surfaces as
                 # a terminal-start error (the resolver does not swallow it).
@@ -5391,23 +5398,44 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
 
-    async def _tell_idle_worker_session_ended(conv_id: str) -> bool:
+    def _session_ended_error_detail(resp: httpx.Response) -> str:
+        try:
+            payload = resp.json()
+        except (ValueError, AttributeError):  # not JSON, or a minimal response object
+            payload = None
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"]:
+                return err["message"]
+            detail = payload.get("detail")
+            if isinstance(detail, str) and detail:
+                return detail
+        raw_text = getattr(resp, "text", None)
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        return text or f"harness returned status {resp.status_code}"
+
+    async def _tell_idle_worker_session_ended(
+        conv_id: str, *, remote_session_id: str | None = None
+    ) -> tuple[bool, str | None]:
         """Start an ACP worker just to hear ``session_ended`` after the session's worker left idle.
 
         The worker of an idle-exited agent is gone, and only an agent can end what it holds
         (a cloud session). A new worker reads what the old one noted and tells the agent.
-        Returns whether the event was delivered; any other harness, or a session this runner
+        Returns ``(delivered, error_detail)``; any other harness, or a session this runner
         has no spec for, is not started.
         """
         if process_manager is None or _session_harness_name(conv_id) != "acp":
-            return False
+            return False, None
         entry = _session_spec_cache.get(conv_id)
         spec = _unwrap_spec_entry(entry)
         raw_harness = _session_harness_overrides.get(conv_id) or (
             spec.executor.config.get("harness") or spec.executor.type if spec else None
         )
         if spec is None or raw_harness is None:
-            return False
+            return False, None
+        event_payload: dict[str, Any] = {"type": "session_ended"}
+        if remote_session_id is not None:
+            event_payload["remote_session_id"] = remote_session_id
         try:
             spawn_env = _build_spawn_env_from_spec(
                 spec,
@@ -5420,27 +5448,39 @@ def create_runner_app(
             client = await process_manager.get_client(conv_id, "acp", env=spawn_env)
             resp = await client.post(
                 f"/v1/sessions/{conv_id}/events",
-                json={"type": "session_ended"},
+                json=event_payload,
                 timeout=_SESSION_ENDED_FORWARD_TIMEOUT_S,
             )
-        except Exception:
+        except Exception as exc:
             _logger.warning(
                 "Could not start a worker to tell session %s it ended",
                 conv_id,
                 exc_info=True,
                 extra={"session_id": conv_id},
             )
-            return False
-        return resp.status_code < 400
+            return False, f"could not start worker to end session: {exc}"
+        if resp.status_code >= 400:
+            return False, _session_ended_error_detail(resp)
+        return True, None
 
-    async def _forward_session_ended(conv_id: str) -> None:
-        """Best-effort POST ``{"type":"session_ended"}`` to a conversation's harness.
+    async def _forward_session_ended(
+        conv_id: str, *, remote_session_id: str | None = None, require_stop: bool = False
+    ) -> str | None:
+        """POST ``{"type":"session_ended"}`` to a conversation's harness.
 
         The session was archived or deleted; a harness whose agent holds state outside
-        this runner ends it. No live harness, or a failed post, is logged and swallowed.
+        this runner ends it. Returns an error description when the harness refused or
+        failed to end the remote session, or ``None`` when delivered (or nothing held).
         """
         if process_manager is None:
-            return
+            if remote_session_id is not None:
+                return f"runner has no process manager to stop remote session {remote_session_id}"
+            if require_stop:
+                return "runner has no process manager to stop the remote session"
+            return None
+        event_payload: dict[str, Any] = {"type": "session_ended"}
+        if remote_session_id is not None:
+            event_payload["remote_session_id"] = remote_session_id
         try:
             harness_client = await process_manager.get_client(conv_id, "any")
             resp = await post_event(
@@ -5449,31 +5489,49 @@ def create_runner_app(
                 "any",
                 harness_client,
                 f"/v1/sessions/{conv_id}/events",
-                json={"type": "session_ended"},
+                json=event_payload,
                 timeout=_SESSION_ENDED_FORWARD_TIMEOUT_S,
             )
             if resp.status_code >= 400:
+                detail = _session_ended_error_detail(resp)
                 _logger.warning(
-                    "Harness refused session_ended for %s (status %s)",
+                    "Harness refused session_ended for %s (status %s): %s",
                     conv_id,
                     resp.status_code,
+                    detail,
                     extra={"session_id": conv_id},
                 )
+                return detail
+            return None
         except NoLiveHarnessError:
-            if await _tell_idle_worker_session_ended(conv_id):
-                return
+            delivered, idle_error = await _tell_idle_worker_session_ended(
+                conv_id, remote_session_id=remote_session_id
+            )
+            if delivered:
+                return None
+            if idle_error is not None:
+                return idle_error
             _logger.warning(
                 "Session %s ended with no live harness to tell",
                 conv_id,
                 extra={"session_id": conv_id},
             )
-        except Exception:
+            if remote_session_id is not None:
+                return (
+                    f"no live harness or cached spec on runner to stop remote session "
+                    f"{remote_session_id}"
+                )
+            if require_stop:
+                return "no live harness or cached spec on runner to stop the remote session"
+            return None
+        except Exception as exc:
             _logger.warning(
                 "session_ended forward to harness failed for %s",
                 conv_id,
                 exc_info=True,
                 extra={"session_id": conv_id},
             )
+            return f"session_ended forward to harness failed: {exc}"
 
     async def _cancel_inprocess_turn(conv_id: str, *, settle_grace_s: float = 0.0) -> None:
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
@@ -7226,7 +7284,10 @@ def create_runner_app(
             antigravity_bdir = antigravity_bridge_dir_for_id(antigravity_bid or conv)
             write_mcp_bridge_config(antigravity_bdir)
             await _ensure_comment_relay_started(
-                conv, explicit_bridge_dir=antigravity_bdir, await_notify=False
+                conv,
+                explicit_bridge_dir=antigravity_bdir,
+                await_notify=False,
+                session_labels=antigravity_labels,
             )
         elif harness_name == "hermes":
             from omnigent.harnesses.hermes_native.bridge import (
@@ -7691,6 +7752,7 @@ def create_runner_app(
                 dispatch_tool_locally,
                 get_arguments,
                 get_call_id,
+                get_item_id,
                 get_tool_name,
                 is_action_required,
                 should_dispatch_locally,
@@ -8245,6 +8307,7 @@ def create_runner_app(
                                                 dispatch_tool_locally(
                                                     tool_name=tool_name,
                                                     call_id=get_call_id(event),
+                                                    invocation_id=get_item_id(event) or None,
                                                     arguments=get_arguments(event),
                                                     response_id=_response_id,
                                                     harness_client=client,
@@ -9256,7 +9319,18 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "session_ended":
-            await _forward_session_ended(conversation_id)
+            raw_remote_id = body.get("remote_session_id")
+            remote_id = raw_remote_id if isinstance(raw_remote_id, str) and raw_remote_id else None
+            require_stop = body.get("require_stop") is True
+            end_error = await _forward_session_ended(
+                conversation_id, remote_session_id=remote_id, require_stop=require_stop
+            )
+            if end_error is not None and (require_stop or remote_id is not None):
+                # Fail loud only when a remote session may be left running; any
+                # other harness refusing session_ended is logged by the forward.
+                if remote_id is None:
+                    end_error = f"Could not stop claude.ai cloud session: {end_error}"
+                return JSONResponse(status_code=502, content={"detail": end_error})
             return Response(status_code=204)
 
         if body_type == "policy_change":

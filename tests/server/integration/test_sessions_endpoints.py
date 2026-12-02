@@ -5014,6 +5014,7 @@ async def test_session_agent_terminals_follow_selected_host(
     native_agent = await create_test_agent(
         client,
         name=CLAUDE_NATIVE_AGENT_NAME,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
         terminals=terminal_spec,
     )
     native_session = await _create_session(client, native_agent["id"])
@@ -5046,6 +5047,21 @@ async def test_session_agent_terminals_follow_selected_host(
     assert new_native_response.status_code == 200, new_native_response.text
     assert new_native_response.json()["terminals"] == ["zsh", "bash"]
 
+    # A custom-named agent on a native harness gets the host's shells too.
+    custom_native_agent = await create_test_agent(
+        client,
+        name="custom-native-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    custom_native_session = await _create_session(client, custom_native_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        custom_native_session["id"], host_id=host_id, workspace="/tmp/custom-native"
+    )
+    custom_native_response = await client.get(f"/v1/sessions/{custom_native_session['id']}/agent")
+    assert custom_native_response.status_code == 200, custom_native_response.text
+    assert custom_native_response.json()["terminals"] == ["zsh", "bash"]
+
+    # A non-native agent keeps the terminals its spec declares.
     custom_agent = await create_test_agent(
         client,
         name="custom-shell-agent",
@@ -5059,6 +5075,105 @@ async def test_session_agent_terminals_follow_selected_host(
     custom_response = await client.get(f"/v1/sessions/{custom_session['id']}/agent")
     assert custom_response.status_code == 200, custom_response.text
     assert custom_response.json()["terminals"] == ["bash"]
+
+
+async def test_sub_agent_session_shells_follow_the_sub_agents_harness(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+) -> None:
+    """A sub-agent session lists and accepts shells by its own spec, not the root's."""
+    host_id = "9b9c07bfb42f687d53af44f018adebee"
+    HostStore(db_uri).upsert_on_connect(host_id, "zsh-host", "owner@example.com")
+    app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="zsh-host",
+            interactive_shells=["zsh", "bash"],
+        ),
+        owner="owner@example.com",
+    )
+    native_executor = {"type": "omnigent", "config": {"harness": "claude-native"}}
+    shell = lambda command: {  # noqa: E731
+        command: {"command": command, "os_env": {"type": "caller_process", "cwd": "."}}
+    }
+
+    async def child_session(agent: dict[str, Any]) -> str:
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": agent["_session_id"],
+                "sub_agent_name": "child",
+            },
+        )
+        assert created.status_code == 201, created.text
+        SqlAlchemyConversationStore(db_uri).set_host_id(
+            created.json()["id"], host_id=host_id, workspace="/tmp/child"
+        )
+        return created.json()["id"]
+
+    # Native root, non-native child: the child keeps the terminals it declares.
+    native_root = await create_test_agent(
+        client,
+        name="native-root",
+        executor=native_executor,
+        terminals=shell("bash"),
+        sub_agents=[{"name": "child", "terminals": shell("project")}],
+    )
+    session_id = await child_session(native_root)
+    listed = await client.get(f"/v1/sessions/{session_id}/agent")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["terminals"] == ["project"]
+    created = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "bash", "session_key": "shell-1"},
+    )
+    assert created.status_code == 400
+    assert created.json()["error"]["code"] == "invalid_input"
+
+    # Non-native root, native child: the child gets the host's shells.
+    plain_root = await create_test_agent(
+        client,
+        name="plain-root",
+        sub_agents=[{"name": "child", "executor": native_executor}],
+    )
+    session_id = await child_session(plain_root)
+    listed = await client.get(f"/v1/sessions/{session_id}/agent")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["terminals"] == ["zsh", "bash"]
+    created = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "fish", "session_key": "shell-1"},
+    )
+    assert created.status_code == 400
+    assert "zsh" in created.text
+
+
+async def test_session_agent_endpoint_stays_up_when_spec_is_unreadable(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host-bound session whose spec cannot load still gets a 200 agent object."""
+    from omnigent.server.routes.sessions import routes_agent
+
+    def unreadable_spec(*args: Any, **kwargs: Any) -> None:
+        raise KeyError("missing bundle")
+
+    monkeypatch.setattr(routes_agent, "_load_session_effective_spec", unreadable_spec)
+    agent = await create_test_agent(client, name="unreadable-spec-agent")
+    session = await _create_session(client, agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        session["id"], host_id="8b9c07bfb42f687d53af44f018adebee", workspace="/tmp/unreadable"
+    )
+
+    response = await client.get(f"/v1/sessions/{session['id']}/agent")
+
+    assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("cached_inventory", [False, True])
@@ -5078,6 +5193,7 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     native_agent = await create_test_agent(
         client,
         name=CLAUDE_NATIVE_AGENT_NAME,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
         terminals={
             "zsh": {
                 "command": "zsh",
@@ -5113,6 +5229,23 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     assert agent_response.json()["error"]["code"] == "wrong_replica"
     assert terminal_response.status_code == 400
     assert terminal_response.json()["error"]["code"] == "wrong_replica"
+
+    # A custom-named native-harness agent is held to the host inventory on create too.
+    custom_native_agent = await create_test_agent(
+        client,
+        name="custom-remote-native-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    custom_native_session = await _create_session(client, custom_native_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        custom_native_session["id"], host_id=host_id, workspace="/tmp/custom-native"
+    )
+    custom_native_terminal = await client.post(
+        f"/v1/sessions/{custom_native_session['id']}/resources/terminals",
+        json={"terminal": "zsh", "session_key": "shell-1"},
+    )
+    assert custom_native_terminal.status_code == 400
+    assert custom_native_terminal.json()["error"]["code"] == "wrong_replica"
 
     custom_agent = await create_test_agent(
         client,
@@ -5885,6 +6018,51 @@ async def test_post_external_assistant_message_rejects_over_length_response_id(
     assert [item["response_id"] for item in items] == [at_limit]
 
 
+@pytest.mark.parametrize("kind", ["input", "output"])
+async def test_direct_terminal_event_cannot_claim_pending_submission(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Client-authored terminal history cannot acknowledge another queued input."""
+    from omnigent.runtime import pending_inputs
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    pending_id = pending_inputs.record(
+        sid, [{"type": "input_text", "text": "!ls"}], stable_id="a" * 32
+    )
+    try:
+        async with _runtime_runner(
+            lambda _request: httpx.Response(202, json={"queued": True})
+        ) as runner:
+            _route_to_runner(monkeypatch, runner)
+            response = await client.post(
+                f"/v1/sessions/{sid}/events",
+                json={
+                    "type": "terminal_command",
+                    "data": {
+                        "kind": kind,
+                        "input": "unrelated",
+                        "stdout": "result",
+                        "submission": {"pending_id": pending_id, "stable_id": "a" * 32},
+                    },
+                },
+            )
+        assert response.status_code == 202, response.text
+        history = await client.get(f"/v1/sessions/{sid}/items")
+        assert history.status_code == 200
+        [item] = [item for item in history.json()["data"] if item["type"] == "terminal_command"]
+        if kind == "input":
+            assert item["submission"] == {}
+        else:
+            assert "submission" not in item
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [pending_id]
+    finally:
+        pending_inputs.resolve(sid, pending_id)
+
+
 async def test_post_external_conversation_item_persists_and_streams_visible_items(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -5953,7 +6131,17 @@ async def test_post_external_conversation_item_persists_and_streams_visible_item
         },
     ]
 
+    from omnigent.runtime import pending_inputs
+
+    pending_id = None
     for event_data in events:
+        if (
+            event_data["item_type"] == "terminal_command"
+            and event_data["item_data"]["kind"] == "input"
+        ):
+            pending_id = pending_inputs.record(
+                session["id"], [{"type": "input_text", "text": "!pwd"}], stable_id="a" * 32
+            )
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
             json={"type": "external_conversation_item", "data": event_data},
@@ -5982,13 +6170,24 @@ async def test_post_external_conversation_item_persists_and_streams_visible_item
         "input": "pwd",
         "stdout": None,
         "stderr": None,
+        "submission": {"pending_id": pending_id, "stable_id": "a" * 32},
     }
     assert body["items"][5]["data"] == {
         "kind": "output",
         "input": None,
         "stdout": "/tmp/project",
         "stderr": "",
+        "submission": None,
     }
+    assert pending_inputs.snapshot_for(session["id"]) == []
+    history = await client.get(f"/v1/sessions/{session['id']}/items")
+    assert history.status_code == 200
+    terminal_input = next(
+        item
+        for item in history.json()["data"]
+        if item["type"] == "terminal_command" and item["kind"] == "input"
+    )
+    assert terminal_input["submission"] == {"pending_id": pending_id, "stable_id": "a" * 32}
 
     assert [event["type"] for _, event in published] == [
         "session.input.consumed",
@@ -6003,6 +6202,7 @@ async def test_post_external_conversation_item_persists_and_streams_visible_item
     assert published[2][1]["item"]["type"] == "function_call_output"
     assert published[3][1]["item"]["type"] == "message"
     assert published[3][1]["message_id"] == "codex:thread_1:turn_1:agentMessage:item_1"
+    assert published[4][1]["item"]["submission"] == terminal_input["submission"]
     assert published[4][1]["item"]["type"] == "terminal_command"
     assert published[5][1]["item"]["type"] == "terminal_command"
 

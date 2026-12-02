@@ -4003,6 +4003,8 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
     from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.runner.tool_dispatch import _execute_os_env_tool
 
+    # Unsupported kernels/launchers keep the established disposable shell path.
+    monkeypatch.setattr("omnigent.inner._bwrap_shell_request.request_launcher", lambda *_: None)
     shell_started = asyncio.Event()
     shell_blocked = asyncio.Event()
     shell_result = {
@@ -8793,6 +8795,57 @@ async def test_session_close_patches_tombstoned_title() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_close_surfaces_remote_session_failure_detail() -> None:
+    """``sys_session_close`` includes the server's error detail naming the remote session."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    remote_id = "session_01CloseFailDetail"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "title": "worker:fix",
+                    "root_conversation_id": "conv_root",
+                    "parent_session_id": "conv_caller",
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(
+                200,
+                json={"id": "conv_caller", "root_conversation_id": "conv_root"},
+            )
+        if request.method == "PATCH" and request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "code": "runner_unavailable",
+                        "message": (
+                            f"Could not stop claude.ai cloud session {remote_id}: runner offline"
+                        ),
+                    }
+                },
+            )
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_close",
+                json.dumps({"conversation_id": "conv_target"}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+    assert "closed" not in out
+    assert "503" in out["error"]
+    assert remote_id in out["error"]
+
+
+@pytest.mark.asyncio
 async def test_session_close_closes_child_made_by_session_create() -> None:
     """
     ``sys_session_close`` closes a child ``sys_session_create`` made.
@@ -9503,7 +9556,6 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "runner_id": "r1",
             "runner_online": True,
             "host_id": None,
-            "created_at": None,
             "updated_at": None,
             "parent_session_id": None,
             "created_by_session_id": "conv_x",
@@ -9517,7 +9569,6 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "runner_id": "r1",
             "runner_online": True,
             "host_id": None,
-            "created_at": None,
             "updated_at": None,
             "parent_session_id": None,
             "created_by_session_id": None,
@@ -9528,6 +9579,58 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
     # r1, so exactly one status call (not one per session). A count of 2
     # would mean the dedup regressed into a per-session fan-out.
     assert runner_status_calls == ["r1"]
+
+
+@pytest.mark.asyncio
+async def test_session_list_reports_session_times() -> None:
+    """
+    Each global ``sessions`` row carries the session's ``created_at`` and its
+    ``last_activity_at`` (the server's ``updated_at``), in Unix seconds, so an
+    agent can keep only the sessions active within a window. A row the server
+    sends without times keeps its old shape.
+    """
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sessions/conv_x/child_sessions":
+            return httpx.Response(200, json={"object": "list", "data": []})
+        if path == "/v1/sessions/conv_x":
+            return httpx.Response(200, json={"id": "conv_x", "parent_session_id": None})
+        if path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "s1",
+                            "title": "rollout",
+                            "status": "idle",
+                            "created_at": 1_700_000_000,
+                            "updated_at": 1_700_086_400,
+                        },
+                        {"id": "s2", "title": "no times", "status": "idle"},
+                    ],
+                },
+            )
+        raise AssertionError(f"unexpected path {path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_list",
+                json.dumps({}),
+                conversation_id="conv_x",
+                server_client=client,
+            )
+        )
+
+    first, second = out["sessions"]
+    assert first["created_at"] == 1_700_000_000
+    assert first["last_activity_at"] == 1_700_086_400
+    assert "created_at" not in second
+    assert "last_activity_at" not in second
 
 
 @pytest.mark.asyncio
