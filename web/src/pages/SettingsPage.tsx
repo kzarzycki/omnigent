@@ -156,6 +156,7 @@ import {
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
 import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
+import { InboxBadgeControl } from "@/components/InboxBadgeControl";
 import { ThinkingSummariesControl } from "@/components/ThinkingSummariesControl";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
@@ -2309,6 +2310,7 @@ function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const thinkingSummaries = info !== "loading" && info.thinking_summaries === true;
+  const inboxBadge = info !== "loading" && info.inbox_badge_setting === true;
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const circuitBreaker = info !== "loading" && info.circuit_breaker_available === true;
@@ -2345,6 +2347,11 @@ function GeneralSection() {
             </div>
           )}
         </SettingsGroup>
+        {inboxBadge && (
+          <SettingsGroup title="Inbox" testId="settings-group-inbox">
+            <InboxBadgeControl />
+          </SettingsGroup>
+        )}
         <SettingsGroup title="Terminal" testId="settings-group-terminal">
           <TerminalClipboardControl />
         </SettingsGroup>
