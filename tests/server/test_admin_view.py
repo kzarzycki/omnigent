@@ -99,7 +99,10 @@ def test_admin_session_access_rejects_invalid_value(
     else:
         monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", env)
     try:
-        with pytest.raises(ValueError, match=r"(admins\.session_access|OMNIGENT_ADMIN_SESSION_ACCESS).*owner or grant"):
+        with pytest.raises(
+            ValueError,
+            match=r"(admins\.session_access|OMNIGENT_ADMIN_SESSION_ACCESS).*owner or grant",
+        ):
             server_config.admin_session_access()
     finally:
         server_config._configured_admin_session_access.cache_clear()

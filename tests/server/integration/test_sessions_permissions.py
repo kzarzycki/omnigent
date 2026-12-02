@@ -4108,7 +4108,7 @@ async def test_grant_mode_ignores_admin_view_off_cookie(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Under ``grant`` an ``omnigent_admin_view=off`` cookie costs the admin nothing outside sessions."""
+    """Under ``grant`` an ``omnigent_admin_view=off`` cookie keeps admin powers off sessions."""
     monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
     agent = await create_test_agent(auth_client, user="bryan")
     session = await _create_session_as(auth_client, agent["id"], "user-a")
