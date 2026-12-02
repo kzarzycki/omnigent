@@ -4127,6 +4127,8 @@ async def test_invalid_admin_session_access_fails_app_startup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A typo in the setting stops the server instead of leaving admins with full access."""
+    from omnigent.server.auth import UnifiedAuthProvider
+
     monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grnat")
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     with pytest.raises(ValueError, match="OMNIGENT_ADMIN_SESSION_ACCESS"):
@@ -4138,4 +4140,5 @@ async def test_invalid_admin_session_access_fails_app_startup(
             agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
             comment_store=SqlAlchemyCommentStore(db_uri),
             permission_store=SqlAlchemyPermissionStore(db_uri),
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         )
