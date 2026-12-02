@@ -57,8 +57,14 @@ _admin_view_enabled: ContextVar[bool] = ContextVar("admin_view_enabled", default
 
 
 def effective_admin(eligible: bool) -> bool:
-    """Apply the browser view without changing the account's admin role."""
-    return eligible and _admin_view_enabled.get()
+    """Apply the browser view without changing the account's admin role.
+
+    Under ``admins.session_access: grant`` the view preference is ignored: it has no
+    session effect, and it must not take members and settings away from an admin.
+    """
+    from omnigent.server.server_config import admin_session_access
+
+    return eligible and (_admin_view_enabled.get() or admin_session_access() == "grant")
 
 
 def session_admin(eligible: bool) -> bool:

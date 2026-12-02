@@ -19,10 +19,13 @@ Set it with either:
     session_access: grant
   ```
 
-Values are `owner` or `grant` (case and surrounding whitespace ignored); an unknown value logs a
-warning and means `owner`. Restart the server after changing it.
+Values are `owner` or `grant` (case and surrounding whitespace ignored). Absent (key missing, or
+the variable unset or empty) means `owner`. Any other value, including a non-string config value,
+stops the server at startup with an error naming the setting, so a typo never leaves admins with
+full access. Restart the server after changing it.
 
 Under `grant` this covers everything below a session: items, stream, files, comments,
 terminals, the filesystem and shell routes, permissions, fork and delete. Admin powers outside
-sessions (members, server settings, agents) are unchanged. The web UI hides the Admin view
+sessions (members, server settings, agents) are unchanged, and the Admin view preference
+(`omnigent_admin_view` cookie) is ignored, so it can't take them away. The web UI hides the Admin view
 switch, because it would do nothing (`admin_view` is `false` in `GET /v1/info`).

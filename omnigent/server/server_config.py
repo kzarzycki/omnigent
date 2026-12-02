@@ -380,27 +380,37 @@ ADMIN_SESSION_ACCESS_MODES = ("owner", "grant")
 
 
 @functools.cache
-def _configured_admin_session_access() -> str | None:
+def _configured_admin_session_access() -> object:
     admins = load_server_config().get("admins")
-    value = admins.get("session_access") if isinstance(admins, Mapping) else None
-    return value if isinstance(value, str) else None
+    return admins.get("session_access") if isinstance(admins, Mapping) else None
 
 
 def admin_session_access() -> str:
     """How admins reach sessions they don't own: ``"owner"`` (default) or ``"grant"``.
 
-    Env ``OMNIGENT_ADMIN_SESSION_ACCESS`` overrides ``admins.session_access`` in the
-    server config. An unknown value falls back to ``"owner"``. The config file is read
-    once per process.
+    Env ``OMNIGENT_ADMIN_SESSION_ACCESS`` (when non-empty) overrides
+    ``admins.session_access`` in the server config; absent means ``"owner"``. The config
+    file is read once per process.
+
+    :raises ValueError: when the value is anything but ``owner`` or ``grant``, so a typo
+        can't leave admins with full access while the operator expects none.
     """
-    raw = os.environ.get(ADMIN_SESSION_ACCESS_ENV) or _configured_admin_session_access()
+    env_value = os.environ.get(ADMIN_SESSION_ACCESS_ENV)
+    if env_value:
+        raw: object = env_value
+        source = ADMIN_SESSION_ACCESS_ENV
+    else:
+        raw = _configured_admin_session_access()
+        source = "admins.session_access"
     if raw is None:
         return "owner"
-    mode = raw.strip().lower()
+    mode = raw.strip().lower() if isinstance(raw, str) else raw
     if mode not in ADMIN_SESSION_ACCESS_MODES:
-        logger.warning("admins.session_access=%r is not owner|grant — using owner", raw)
-        return "owner"
-    return mode
+        raise ValueError(
+            f"{source}={raw!r} is invalid: allowed values are "
+            + " or ".join(ADMIN_SESSION_ACCESS_MODES)
+        )
+    return str(mode)
 
 
 def copy_file_count_limit() -> int:

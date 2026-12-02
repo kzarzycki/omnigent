@@ -3436,6 +3436,7 @@ def create_app(
     # outermost WS middleware — a forbidden origin is closed without even
     # reaching the metrics counter (which only counts on accept anyway).
     app.add_middleware(WebSocketOriginMiddleware)
+    admin_session_access()  # an invalid setting fails startup
     admin_view_supported = (
         authentication_requires_identity(auth_provider) and permission_store is not None
     )

@@ -55,8 +55,8 @@ async def test_admin_view_is_scoped_to_each_connection(transport: str, db_uri: s
         (None, {"admins": {"session_access": "grant"}}, "grant"),
         ("owner", {"admins": {"session_access": "grant"}}, "owner"),
         (" GRANT ", None, "grant"),
-        ("bogus", {"admins": {"session_access": "grant"}}, "owner"),
-        (None, {"admins": "grant"}, "owner"),
+        ("", {"admins": {"session_access": "grant"}}, "grant"),
+        ("", None, "owner"),
     ],
 )
 def test_admin_session_access_resolution(
@@ -74,5 +74,32 @@ def test_admin_session_access_resolution(
         assert server_config.admin_session_access() == expected
         assert session_admin(True) is (expected == "owner")
         assert not session_admin(False)
+    finally:
+        server_config._configured_admin_session_access.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("env", "config"),
+    [
+        ("bogus", {"admins": {"session_access": "grant"}}),
+        (None, {"admins": {"session_access": "granted"}}),
+        (None, {"admins": {"session_access": True}}),
+        (None, {"admins": {"session_access": ["grant"]}}),
+    ],
+)
+def test_admin_session_access_rejects_invalid_value(
+    monkeypatch: pytest.MonkeyPatch, env: str | None, config: dict
+) -> None:
+    from omnigent.server import server_config
+
+    server_config._configured_admin_session_access.cache_clear()
+    monkeypatch.setattr(server_config, "load_server_config", lambda: config)
+    if env is None:
+        monkeypatch.delenv("OMNIGENT_ADMIN_SESSION_ACCESS", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", env)
+    try:
+        with pytest.raises(ValueError, match=r"(admins\.session_access|OMNIGENT_ADMIN_SESSION_ACCESS).*owner or grant"):
+            server_config.admin_session_access()
     finally:
         server_config._configured_admin_session_access.cache_clear()

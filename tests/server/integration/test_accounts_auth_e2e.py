@@ -432,10 +432,16 @@ async def test_admin_list_users_under_grant_session_access(
     """``admins.session_access: grant`` leaves the members page to admins."""
     monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
     cookies = await _login(client, _ADMIN_USERNAME, _ADMIN_PASSWORD)
+    headers = _cookie_header(cookies)
 
-    resp = await client.get("/auth/users", headers=_cookie_header(cookies))
+    resp = await client.get("/auth/users", headers=headers)
     assert resp.status_code == 200
     assert _ADMIN_USERNAME in {u["id"] for u in resp.json()["users"]}
+
+    # The admin-view preference does not apply under grant.
+    off = {"cookie": headers.get("cookie", "") + "; omnigent_admin_view=off"}
+    resp = await client.get("/auth/users", headers=off)
+    assert resp.status_code == 200
 
 
 async def test_non_admin_cannot_list_users(

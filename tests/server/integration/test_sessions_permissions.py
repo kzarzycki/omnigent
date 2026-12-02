@@ -3976,17 +3976,43 @@ _SESSION_ROUTE_CLASSES = {
         "/resources/environments/default/shell",
         {"command": "id"},
     ),
-    "permission_change": ("put", "/permissions", {"user_id": "admin-user", "level": LEVEL_MANAGE}),
+    "permission_change": ("put", "/permissions", {"user_id": "user-c", "level": LEVEL_READ}),
     "fork": ("post", "/fork", {}),
     "delete": ("delete", "", None),
 }
 
 
-async def _admin_call(client: httpx.AsyncClient, session_id: str, route_class: str):
+# Without a runner the host routes answer 502/503 for the owner: past authorization.
+_OWNER_STATUS: dict[str, set[int]] = {
+    "absolute_file_read": {502},
+    "shell_command": {502},
+    "terminal_attach": {502},
+    "post_event": {503},
+    "fork": {201},
+    "delete": {200},
+}
+
+
+async def _admin_call(
+    client: httpx.AsyncClient,
+    session_id: str,
+    route_class: str,
+    headers: dict[str, str] = _ADMIN,
+):
     method, suffix, body = _SESSION_ROUTE_CLASSES[route_class]
     return await client.request(
-        method.upper(), f"/v1/sessions/{session_id}{suffix}", headers=_ADMIN, json=body
+        method.upper(), f"/v1/sessions/{session_id}{suffix}", headers=headers, json=body
     )
+
+
+async def _owner_status(
+    client: httpx.AsyncClient, session_id: str, route_class: str, headers: dict[str, str]
+) -> int:
+    """Status of the route class; the open-ended stream is closed to end its response."""
+    if route_class != "read_stream":
+        return (await _admin_call(client, session_id, route_class, headers)).status_code
+    task = asyncio.create_task(_admin_call(client, session_id, route_class, headers))
+    return (await _end_stream_via_close(session_id, task)).status_code
 
 
 @pytest.mark.parametrize("route_class", sorted(_SESSION_ROUTE_CLASSES))
@@ -4010,6 +4036,13 @@ async def test_grant_mode_admin_is_denied_on_other_users_session(
     assert owner_view.status_code == 200, (
         "a denied admin call must not delete or alter the session"
     )
+
+    # Positive control: the owner's identical request is not refused, so the admin
+    # denial is not an artifact of a broken route or fixture.
+    owner_status = await asyncio.wait_for(
+        _owner_status(auth_client, session["id"], route_class, {"X-Forwarded-Email": "user-a"}), 10
+    )
+    assert owner_status in _OWNER_STATUS.get(route_class, {200}), (route_class, owner_status)
 
 
 @pytest.mark.parametrize("route_class", ["read_session", "read_items", "read_comments"])
@@ -4068,3 +4101,41 @@ async def test_grant_mode_admin_keeps_server_settings(
 
     assert (await auth_client.get("/v1/sharing", headers=_ADMIN)).status_code == 200
     assert (await auth_client.get("/v1/info")).json()["admin_view"] is False
+
+
+async def test_grant_mode_ignores_admin_view_off_cookie(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under ``grant`` an ``omnigent_admin_view=off`` cookie costs the admin nothing outside sessions."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grant")
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    SqlAlchemyPermissionStore(db_uri).ensure_user("admin-user", is_admin=True)
+    auth_client.cookies.set("omnigent_admin_view", "off")
+
+    assert (await auth_client.get("/v1/sharing", headers=_ADMIN)).status_code == 200
+    url = f"/v1/sessions/{session['id']}"
+    assert (await auth_client.get(url, headers=_ADMIN)).status_code in (403, 404)
+
+
+async def test_invalid_admin_session_access_fails_app_startup(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo in the setting stops the server instead of leaving admins with full access."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_SESSION_ACCESS", "grnat")
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    with pytest.raises(ValueError, match="OMNIGENT_ADMIN_SESSION_ACCESS"):
+        create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+            comment_store=SqlAlchemyCommentStore(db_uri),
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+        )
