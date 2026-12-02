@@ -166,3 +166,59 @@ export async function saveCircuitBreakerSettings(
     }),
   );
 }
+
+/** One complete server-wide breaker setting, as the admin API shows it. */
+export interface AdminBreakerConfig {
+  mode: "off" | BreakerMode;
+  window_seconds: number;
+  /** Users may only tighten limits, never loosen or switch them off. */
+  enforce_ceiling: boolean;
+  session: ThresholdMap;
+  user: ThresholdMap;
+}
+
+/** `GET /v1/admin/circuit-breaker`: what runs now, what the server config sets, and which applies. */
+export interface AdminCircuitBreaker {
+  /** What the running breaker uses. */
+  effective: AdminBreakerConfig;
+  /** The server config (YAML) values that Reset returns to. */
+  defaults: AdminBreakerConfig;
+  /** An admin's saved override is on the server config. */
+  overridden: boolean;
+  min_window_seconds: number;
+  max_window_seconds: number;
+}
+
+/** The body of a save: a limit is a positive number, or `null` to switch the signal off. */
+export interface AdminCircuitBreakerUpdate {
+  mode: "off" | BreakerMode;
+  window_seconds: number | null;
+  enforce_ceiling: boolean | null;
+  session: Record<string, number | null>;
+  user: Record<string, number | null>;
+}
+
+const ADMIN_PATH = "/v1/admin/circuit-breaker";
+
+/** The server-wide setting. Admin only. */
+export async function getAdminCircuitBreaker(): Promise<AdminCircuitBreaker> {
+  return readJson(await authenticatedFetch(ADMIN_PATH));
+}
+
+/** Save the server-wide setting over the server config; it applies to the running breaker at once. */
+export async function saveAdminCircuitBreaker(
+  body: AdminCircuitBreakerUpdate,
+): Promise<AdminCircuitBreaker> {
+  return readJson(
+    await authenticatedFetch(ADMIN_PATH, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+/** Delete the saved override: the server config's setting applies again, at once. */
+export async function resetAdminCircuitBreaker(): Promise<AdminCircuitBreaker> {
+  return readJson(await authenticatedFetch(ADMIN_PATH, { method: "DELETE" }));
+}

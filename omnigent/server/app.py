@@ -123,10 +123,17 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
+from omnigent.server.burn_rate_config import BurnRateSetting, burn_rate_setting
 from omnigent.server.circuit_breaker import (
+    CircuitBreaker,
     get_circuit_breaker,
     install_circuit_breaker,
     set_circuit_breaker,
+)
+from omnigent.server.circuit_breaker_admin import (
+    AdminOverride,
+    CircuitBreakerAdmin,
+    apply_override,
 )
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
@@ -161,6 +168,7 @@ from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.circuit_breaker import create_circuit_breaker_router
+from omnigent.server.routes.circuit_breaker_admin import create_circuit_breaker_admin_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.debug_profile import create_debug_profile_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -2982,15 +2990,41 @@ def create_app(
     app.state.default_permission_modes = default_permission_modes
     app.state.autocompact_tokens = autocompact_tokens
     app.state.feature_flags = resolved_feature_flags
-    app.state.circuit_breaker = install_circuit_breaker(
-        resolved_server_config,
-        resolved_feature_flags,
-        conversation_store=conversation_store,
-        runner_router=runner_router,
-        host_registry=host_registry,
-        agent_store=agent_store,
-        user_settings=user_settings_store,
-        inbox_store=inbox_item_store,
+    # The admin's saved override (Settings > Admin) is layered on the config's setting, at start
+    # and on every change, so an admin edits the breaker without a restart.
+    _breaker_yaml_setting = burn_rate_setting(resolved_server_config)
+    _breaker_override = None
+    if user_settings_store is not None:
+        try:
+            _breaker_override = AdminOverride.from_json(
+                user_settings_store.get_circuit_breaker_admin_override()
+            )
+        except Exception:
+            _logger.warning("could not read the circuit-breaker admin override", exc_info=True)
+
+    def _install_breaker(setting: BurnRateSetting) -> CircuitBreaker | None:
+        return install_circuit_breaker(
+            resolved_server_config,
+            resolved_feature_flags,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            host_registry=host_registry,
+            agent_store=agent_store,
+            user_settings=user_settings_store,
+            inbox_store=inbox_item_store,
+            multi_user=auth_provider is not None,
+            setting=setting,
+        )
+
+    app.state.circuit_breaker = _install_breaker(
+        apply_override(_breaker_yaml_setting, _breaker_override)
+    )
+    app.state.circuit_breaker_admin = CircuitBreakerAdmin(
+        app=app,
+        yaml_setting=_breaker_yaml_setting,
+        override=_breaker_override,
+        install=_install_breaker,
+        feature_enabled=resolved_feature_flags.enabled(Feature.BURN_RATE_CIRCUIT_BREAKER),
         multi_user=auth_provider is not None,
     )
     app.state.harness_install = app_harness_install
@@ -5128,6 +5162,16 @@ def create_app(
             prefix="/v1",
             tags=["settings"],
         )
+
+    app.include_router(
+        create_circuit_breaker_admin_router(
+            user_settings_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["circuit_breaker"],
+    )
 
     # Mounted whether or not the breaker is on, so the API spec documents the routes; each
     # answers 404 while `app.state.circuit_breaker` is None.

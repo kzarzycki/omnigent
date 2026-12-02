@@ -96,7 +96,8 @@ export type FeatureKey =
   | "gadgets"
   | "pull_requests_v2"
   | "shared_session_updates_socket"
-  | "approval_broker";
+  | "approval_broker"
+  | "burn_rate_circuit_breaker";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -786,11 +787,28 @@ export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   );
 }
 
-/** Whether the Admin > General page has a setting to show: nested agents or Omni Advisor. */
+/**
+ * Whether an admin can set up the burn-rate circuit breaker here: the release feature is on, or
+ * the server already runs the breaker. The breaker is off until an admin picks a mode, so the
+ * feature alone is what offers the setting.
+ */
+export function circuitBreakerAdminAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "burn_rate_circuit_breaker") ||
+    (info !== "loading" && info.circuit_breaker_available === true)
+  );
+}
+
+/**
+ * Whether the Admin > General page has a setting to show: nested agents, Omni Advisor or the
+ * circuit breaker.
+ */
 export function adminGeneralSettingsAvailable(info: ServerInfo | "loading"): boolean {
   return (
     info !== "loading" &&
-    (info.sibling_sessions === true || info.proactive_agent_available === true)
+    (info.sibling_sessions === true ||
+      info.proactive_agent_available === true ||
+      circuitBreakerAdminAvailable(info))
   );
 }
 

@@ -293,6 +293,17 @@ class CircuitBreaker:
         """Whether users may only tighten the server's limits."""
         return self._ceiling
 
+    def reconfigure(self, setting: BurnRateSetting, *, ceiling: bool) -> None:
+        """
+        Apply a changed server setting to the running breaker, without a restart.
+
+        Fences, snoozes and what the breaker has seen are kept; the next evaluation, and the
+        settings and status routes, use the new setting.
+        """
+        with self._lock:
+            self.setting = setting
+            self._ceiling = ceiling
+
     # -- wiring ---------------------------------------------------------
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -1371,6 +1382,7 @@ def install_circuit_breaker(
     user_settings: UserSettingsStore | None = None,
     inbox_store: InboxItemStore | None = None,
     multi_user: bool = False,
+    setting: BurnRateSetting | None = None,
 ) -> CircuitBreaker | None:
     """
     Build the process's breaker from the server config and install it, or turn it off.
@@ -1392,9 +1404,11 @@ def install_circuit_breaker(
         breaker posts none.
     :param multi_user: Whether the server authenticates several users; with it the
         users may only tighten the server's limits unless §§enforce_ceiling§§ says otherwise.
+    :param setting: The effective setting, when an admin's saved override is layered on the config;
+        §§None§§ parses the config alone.
     :returns: The installed breaker, or §§None§§ when it is off.
     """
-    setting = burn_rate_setting(config)
+    setting = burn_rate_setting(config) if setting is None else setting
     if setting.active and not features.enabled(Feature.BURN_RATE_CIRCUIT_BREAKER):
         logger.warning(
             "%s.mode is %s but the %s feature is off; the breaker stays off",

@@ -15,10 +15,15 @@ const mocks = vi.hoisted(() => ({
   nestedAgents: true,
   advisorAvailable: false,
   advisor: undefined as { can_manage_workspace: boolean } | undefined,
+  circuitBreaker: false,
 }));
 vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => mocks.isAdmin }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ single_user: mocks.singleUser, sibling_sessions: mocks.nestedAgents }),
+  useServerInfo: () => ({
+    single_user: mocks.singleUser,
+    sibling_sessions: mocks.nestedAgents,
+    features: { burn_rate_circuit_breaker: mocks.circuitBreaker },
+  }),
 }));
 vi.mock("@/hooks/useSharing", () => ({ useSharing: vi.fn(), useSetSharing: vi.fn() }));
 vi.mock("@/hooks/useProactiveAgentSettings", () => ({
@@ -34,6 +39,9 @@ vi.mock("@/components/ProactiveAgentSettingControl", () => ({
   ProactiveAgentSettingControl: ({ scope, children }: { scope: string; children?: ReactNode }) => (
     <div data-testid={`advisor-control-${scope}`}>{children}</div>
   ),
+}));
+vi.mock("@/components/CircuitBreakerAdminControls", () => ({
+  CircuitBreakerAdminControls: () => <div data-testid="circuit-breaker-admin-controls" />,
 }));
 const mutate = vi.fn();
 
@@ -54,6 +62,7 @@ beforeEach(() => {
   mocks.nestedAgents = true;
   mocks.advisorAvailable = false;
   mocks.advisor = undefined;
+  mocks.circuitBreaker = false;
   vi.mocked(useSharing).mockReturnValue({
     data: {
       sibling_session_destinations: "any_host",
@@ -77,6 +86,36 @@ describe("AdminGeneralPage", () => {
     expect(screen.getByTestId("advisor-control-workspace")).toBeInTheDocument();
     expect(screen.getByTestId("advisor-admin-controls")).toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Nested agent destinations" })).toBeNull();
+  });
+
+  it("shows the Circuit Breaker group when the server offers the breaker", () => {
+    mocks.nestedAgents = false;
+    mocks.circuitBreaker = true;
+    renderPage();
+    expect(screen.getByRole("heading", { name: "Circuit Breaker" })).toBeInTheDocument();
+    expect(screen.getByTestId("circuit-breaker-admin-controls")).toBeInTheDocument();
+  });
+
+  it("leaves out the Circuit Breaker group where the breaker is not offered", () => {
+    renderPage();
+    expect(screen.queryByTestId("settings-group-admin-circuit-breaker")).toBeNull();
+  });
+
+  it("keeps the Circuit Breaker group from callers who cannot manage server settings", () => {
+    mocks.circuitBreaker = true;
+    mocks.isAdmin = false;
+    renderPage();
+    expect(screen.queryByTestId("circuit-breaker-admin-controls")).toBeNull();
+    expect(screen.getByText(/don't have permission/)).toBeInTheDocument();
+  });
+
+  it("permits the local single-user administrator to manage the Circuit Breaker", () => {
+    mocks.nestedAgents = false;
+    mocks.circuitBreaker = true;
+    mocks.isAdmin = false;
+    mocks.singleUser = true;
+    renderPage();
+    expect(screen.getByTestId("circuit-breaker-admin-controls")).toBeInTheDocument();
   });
 
   it("hides the Omni Advisor switch from callers who cannot manage it", () => {

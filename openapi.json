@@ -58,6 +58,112 @@
         "title": "AddCommentRequest",
         "type": "object"
       },
+      "AdminBreakerConfig": {
+        "description": "One complete server-wide breaker setting.",
+        "properties": {
+          "enforce_ceiling": {
+            "description": "Whether users may only tighten the limits.",
+            "title": "Enforce Ceiling",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "`off`, `audit` or `enforce`.",
+            "enum": [
+              "off",
+              "audit",
+              "enforce"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "session": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "Per session signal, a limit, or `null` when the signal is off.",
+            "title": "Session",
+            "type": "object"
+          },
+          "user": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "The same for the user signals.",
+            "title": "User",
+            "type": "object"
+          },
+          "window_seconds": {
+            "description": "The rolling window the limits are measured over.",
+            "format": "double",
+            "title": "Window Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode",
+          "window_seconds",
+          "enforce_ceiling",
+          "session",
+          "user"
+        ],
+        "title": "AdminBreakerConfig",
+        "type": "object"
+      },
+      "AdminCircuitBreaker": {
+        "description": "The server-wide breaker setting an admin sees.",
+        "properties": {
+          "defaults": {
+            "$ref": "#/components/schemas/AdminBreakerConfig",
+            "description": "What the server config (YAML) sets, which Reset returns to."
+          },
+          "effective": {
+            "$ref": "#/components/schemas/AdminBreakerConfig",
+            "description": "What the running breaker uses now."
+          },
+          "max_window_seconds": {
+            "description": "The longest window accepted.",
+            "format": "double",
+            "title": "Max Window Seconds",
+            "type": "number"
+          },
+          "min_window_seconds": {
+            "description": "The shortest window accepted.",
+            "format": "double",
+            "title": "Min Window Seconds",
+            "type": "number"
+          },
+          "overridden": {
+            "description": "Whether an admin's saved override is on the config.",
+            "title": "Overridden",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "effective",
+          "defaults",
+          "overridden",
+          "min_window_seconds",
+          "max_window_seconds"
+        ],
+        "title": "AdminCircuitBreaker",
+        "type": "object"
+      },
       "AgentConfigObject": {
         "description": "Owner-only configuration read and PATCH result.",
         "properties": {
@@ -16720,6 +16826,88 @@
         "title": "SessionUsageEvent",
         "type": "object"
       },
+      "SetAdminCircuitBreaker": {
+        "additionalProperties": false,
+        "description": "Body of a change; it replaces the admin's saved override.",
+        "properties": {
+          "enforce_ceiling": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Users may only tighten limits; `null` follows the config.",
+            "title": "Enforce Ceiling"
+          },
+          "mode": {
+            "description": "The server-wide mode.",
+            "enum": [
+              "off",
+              "audit",
+              "enforce"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "session": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0.0,
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "Per signal (`usd`, `weighted_tokens`, `raw_tokens`), a positive limit or `null` for off. A signal left out follows the config.",
+            "title": "Session",
+            "type": "object"
+          },
+          "user": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0.0,
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "The same, plus `quota_velocity_percent`.",
+            "title": "User",
+            "type": "object"
+          },
+          "window_seconds": {
+            "anyOf": [
+              {
+                "format": "double",
+                "maximum": 3600.0,
+                "minimum": 60.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The rolling window in seconds; `null` follows the config.",
+            "title": "Window Seconds"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "SetAdminCircuitBreaker",
+        "type": "object"
+      },
       "SetCodexGoalRequest": {
         "additionalProperties": false,
         "description": "Request body for `PUT /v1/sessions/{id}/codex_goal`.",
@@ -20291,6 +20479,88 @@
         "summary": "Health",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/admin/circuit-breaker": {
+      "delete": {
+        "description": "Delete the saved override: the config's setting applies again, at once.",
+        "operationId": "reset_circuit_breaker_setting_v1_admin_circuit_breaker_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminCircuitBreaker"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Reset Circuit Breaker Setting",
+        "tags": [
+          "circuit_breaker"
+        ]
+      },
+      "get": {
+        "description": "The effective server-wide setting, the config's defaults, and whether overridden.",
+        "operationId": "read_circuit_breaker_v1_admin_circuit_breaker_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminCircuitBreaker"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Circuit Breaker",
+        "tags": [
+          "circuit_breaker"
+        ]
+      },
+      "put": {
+        "description": "Save the server-wide setting over the config and apply it to the running breaker.",
+        "operationId": "set_circuit_breaker_setting_v1_admin_circuit_breaker_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAdminCircuitBreaker"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminCircuitBreaker"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Circuit Breaker Setting",
+        "tags": [
+          "circuit_breaker"
         ]
       }
     },

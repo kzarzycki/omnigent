@@ -196,6 +196,8 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** The server offers the burn-rate circuit breaker, which an admin sets up in Admin. */
+  circuitBreakerAdmin: boolean;
   thinkingSummaries: boolean;
   /** The server stores each user's sidebar Inbox badge choice. */
   inboxBadge: boolean;
