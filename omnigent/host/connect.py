@@ -591,6 +591,7 @@ def _connection_refused(exc: BaseException) -> bool:
 
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
+_DEAD_LOGIN_RECONNECT_S = 60.0
 _RECONNECT_JITTER = 0.5
 # How often the lifecycle monitor re-checks that this daemon still owns its
 # registry record. Cheap local-file read; a stale daemon retiring within a
@@ -1624,6 +1625,9 @@ class HostProcess:
         self._login_redirect_streak = 0
         # Reset by a successful upgrade or non-auth error; bounds fresh-host refresh retries.
         self._auth_retry_streak = 0
+        # Set when a tunnel 401/403 follows a refused refresh grant (HTTP 400/401).
+        self._dead_login = False
+        self._dead_login_reported = False
         # Consecutive connection-refused connect failures; reset by an accepted
         # upgrade or any non-refused error. Fatal past a bounded streak only
         # when the server URL is loopback (the local server is gone).
@@ -2061,9 +2065,32 @@ class HostProcess:
         if status == 404:
             return self._classify_transient_404()
         if status in (401, 403):
+            from omnigent.cli_auth import refresh_was_refused
+
             # Fresh hosts can race OAuth refresh; connected hosts preserve active sessions.
             self._auth_retry_streak += 1
             cause = f"Connection refused (HTTP {status}): the host tunnel was rejected."
+            refresh_refused = refresh_was_refused(self._server_url)
+            self._dead_login = refresh_refused
+            if refresh_refused:
+                login_url = self._login_hint_url()
+                fix = f"{cli_invocation()} login {login_url}"
+                if not self._ever_connected:
+                    return HostConnectError(
+                        f"{cause} Your login for {login_url} is no longer valid: run `{fix}`."
+                    )
+                if not self._dead_login_reported:
+                    self._dead_login_reported = True
+                    dead_login_msg = (
+                        f"{cause} Your login for {login_url} is no longer valid: "
+                        f"run `{fix}`. Retrying slowly — it will reconnect automatically "
+                        "once you sign in."
+                    )
+                    _logger.error("%s", dead_login_msg)
+                    _print_host_status(f"✖ {dead_login_msg}", stderr=True)
+                    _publish_auth_rejection(self._auth_retry_streak, fix)
+                return None
+            self._dead_login_reported = False
             should_retry = self._ever_connected or (
                 self._auth_retry_streak < _MAX_CONSECUTIVE_AUTH_ERRORS
             )
@@ -5773,6 +5800,8 @@ class HostProcess:
                     ):
                         # Keep the refresh window limited to consecutive auth rejections.
                         self._auth_retry_streak = 0
+                        self._dead_login = False
+                        self._dead_login_reported = False
                     if not (isinstance(exc, InvalidStatus) and exc.response.status_code == 404):
                         # The 404 streak counts CONSECUTIVE restart-window
                         # rejections only, so escalation reflects one outage.
@@ -5879,14 +5908,23 @@ class HostProcess:
                             # gently instead of twice a second forever.
                             classified_recycle = False
                     recycle = woke or classified_recycle
-                    wait_s = _RECONNECT_BASE_S if recycle else backoff
+                    if self._dead_login:
+                        wait_s = _DEAD_LOGIN_RECONNECT_S
+                    elif recycle:
+                        wait_s = _RECONNECT_BASE_S
+                    else:
+                        wait_s = backoff
                     _logger.warning(
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
                         " (resumed from suspend — prompt reconnect)"
                         if woke
-                        else (" (recycle — prompt reconnect)" if recycle else ""),
+                        else (
+                            " (login refused — slow retry)"
+                            if self._dead_login
+                            else (" (recycle — prompt reconnect)" if recycle else "")
+                        ),
                     )
                     # Interruptible backoff: wake early if the lifecycle
                     # monitor loses ownership mid-backoff so the top-of-loop
@@ -5895,7 +5933,7 @@ class HostProcess:
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
                     import random
 
-                    if recycle:
+                    if recycle or self._dead_login:
                         backoff = _RECONNECT_BASE_S
                     else:
                         backoff = min(
@@ -6120,6 +6158,8 @@ class HostProcess:
         self._ever_connected = True
         self._login_redirect_streak = 0
         self._auth_retry_streak = 0
+        self._dead_login = False
+        self._dead_login_reported = False
         _clear_auth_rejection()
         self._refused_streak = 0
         self._transient_404_streak = 0
