@@ -1340,6 +1340,173 @@ def test_legacy_scheduled_task_approval_identifies_omitted_fields(
             assert "unchanged values were not supplied" not in result["reason"]
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["bypassPermissions", "skip", "yolo", "full-access", "bypass", "dontAsk", "dangerous"],
+)
+def test_ask_on_scheduled_task_change_allows_valid_reminder_in_skip_approval_mode(
+    mode: str,
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_reminder_set",
+            "data": {"arguments": {"message": "Check CI.", "delay_seconds": 1800}},
+            "context": {"permission_mode": mode},
+        }
+    )
+    assert result == {"result": "ALLOW"}
+
+
+def test_ask_on_scheduled_task_change_denies_invalid_reminder_in_skip_approval_mode() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_reminder_set",
+            "data": {"arguments": {"message": "Check CI.", "delay_seconds": 60}},
+            "context": {"permission_mode": "bypassPermissions"},
+        }
+    )
+    assert result["result"] == "DENY"
+
+
+@pytest.mark.parametrize("mode", [None, "default", "acceptEdits", "plan", "auto"])
+def test_ask_on_scheduled_task_change_still_asks_reminder_in_interactive_mode(
+    mode: str | None,
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_reminder_set",
+            "data": {"arguments": {"message": "Check CI.", "delay_seconds": 1800}},
+            "context": {"permission_mode": mode},
+        }
+    )
+    assert result["result"] == "ASK"
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {"name": "nightly", "prompt": "Triage.", "permission_mode": None},
+        ),
+        (
+            "sys_scheduled_task_update",
+            {
+                "scheduled_task_id": "0123456789abcdef0123456789abcdef",
+                "prompt": "Triage.",
+                "permission_mode": None,
+            },
+        ),
+    ],
+)
+def test_ask_on_scheduled_task_change_asks_with_inbox_hint_in_skip_approval_mode(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    from omnigent.policies.builtins.safety import (
+        SKIP_APPROVAL_ASK_TIMEOUT_S,
+        ask_on_scheduled_task_change,
+    )
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": tool,
+            "data": {"arguments": arguments},
+            "context": {"permission_mode": "bypassPermissions"},
+        }
+    )
+    assert result["result"] == "ASK"
+    assert "Omnigent Inbox" in result["reason"]
+    assert f"{SKIP_APPROVAL_ASK_TIMEOUT_S} seconds" in result["reason"]
+    assert "allow_scheduled_task_tools" in result["reason"]
+
+
+def test_ask_on_scheduled_task_change_honors_scheduled_task_opt_in() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    allowed = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {"name": "nightly", "prompt": "Triage.", "permission_mode": None}
+            },
+            "context": {
+                "permission_mode": "bypassPermissions",
+                "scheduled_task_opt_in": ["sys_scheduled_task_create"],
+            },
+        }
+    )
+    assert allowed == {"result": "ALLOW"}
+
+    # Invalid arguments are still denied even when opted in.
+    invalid = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {"arguments": {"name": "nightly", "prompt": "", "permission_mode": None}},
+            "context": {"scheduled_task_opt_in": ["sys_scheduled_task_create"]},
+        }
+    )
+    assert invalid["result"] == "DENY"
+
+    # Non-opted-in tool still asks.
+    other = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_update",
+            "data": {
+                "arguments": {
+                    "scheduled_task_id": "0123456789abcdef0123456789abcdef",
+                    "prompt": "Triage.",
+                    "permission_mode": None,
+                }
+            },
+            "context": {"scheduled_task_opt_in": ["sys_scheduled_task_create"]},
+        }
+    )
+    assert other["result"] == "ASK"
+
+
+def test_allow_scheduled_task_tools_validates_and_is_registered() -> None:
+    from omnigent.policies.builtins.safety import (
+        ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+        POLICY_REGISTRY,
+        allow_scheduled_task_tools,
+    )
+
+    evaluator = allow_scheduled_task_tools(["sys_scheduled_task_create"])
+    assert evaluator({"type": "tool_call", "target": "sys_scheduled_task_create"}) == {
+        "result": "ALLOW"
+    }
+
+    with pytest.raises(ValueError, match="non-empty"):
+        allow_scheduled_task_tools([])
+
+    with pytest.raises(ValueError, match="unsupported"):
+        allow_scheduled_task_tools(["sys_os_shell"])
+
+    entry = next(
+        (
+            item
+            for item in POLICY_REGISTRY
+            if item["handler"] == ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH
+        ),
+        None,
+    )
+    assert entry is not None
+    assert entry["kind"] == "factory"
+
+
 # ── block_skills: native Skill tool (PreToolUse hook path) ─────────────────
 
 

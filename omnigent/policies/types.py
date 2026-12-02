@@ -181,6 +181,15 @@ class EvaluationContext:
         model). Surfaced as ``event["context"]["model"]`` to the
         callable. ``None`` when the engine could not determine a
         model (no override and no spec ``llm``).
+    :param permission_mode: The permission mode the session runs in, in its
+        harness's vocabulary, e.g. ``"bypassPermissions"``. Resolved by the
+        server from the session's launch settings, never taken from the event,
+        so a caller cannot claim a looser mode. Surfaced as
+        ``event["context"]["permission_mode"]``. ``None`` when it cannot be told.
+    :param scheduled_task_opt_in: Scheduled-task tools an
+        ``allow_scheduled_task_tools`` policy has opted in, e.g.
+        ``("sys_scheduled_task_create",)``. Surfaced as
+        ``event["context"]["scheduled_task_opt_in"]``.
     :param harness: The harness running the session, e.g.
         ``"codex-native"``, stamped by a native tool hook so policies can
         tailor messages to how that harness lets the user switch model
@@ -233,6 +242,8 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    permission_mode: str | None = None
+    scheduled_task_opt_in: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

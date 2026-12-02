@@ -32,7 +32,11 @@ from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
-from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import (
+    ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+    SCHEDULED_TASK_APPROVAL_TOOLS,
+    SCHEDULED_TASK_GUARD_POLICY_NAME,
+)
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
@@ -46,6 +50,7 @@ from omnigent.spec.tool_restrictions import policy_denied_tools
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     AgentSpec,
+    ExecutorSpec,
     FunctionPolicySpec,
     FunctionRef,
     LabelDef,
@@ -114,13 +119,63 @@ def _spec_tool_restriction_specs(spec: AgentSpec) -> list[PolicySpec]:
 # an agent cannot create or update unattended work without user approval.
 # Listing and deleting tasks stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
-    name="__ask_on_scheduled_task_change",
+    name=SCHEDULED_TASK_GUARD_POLICY_NAME,
     on=None,
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
         arguments=None,
     ),
 )
+
+
+def _extract_scheduled_task_opt_in(specs: list[PolicySpec]) -> tuple[str, ...]:
+    """Collect scheduled-task tools opted in by ``allow_scheduled_task_tools`` specs."""
+    opted_in: set[str] = set()
+    for policy_spec in specs:
+        if (
+            not isinstance(policy_spec, FunctionPolicySpec)
+            or policy_spec.function is None
+            or policy_spec.function.path != ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH
+        ):
+            continue
+        raw_tools = (policy_spec.function.arguments or {}).get("tools")
+        if isinstance(raw_tools, list):
+            for tool in raw_tools:
+                if isinstance(tool, str) and tool in SCHEDULED_TASK_APPROVAL_TOOLS:
+                    opted_in.add(tool)
+    return tuple(sorted(opted_in))
+
+
+def _resolve_session_permission_mode(
+    conv: Conversation | None,
+    *,
+    harness: str | None,
+    executor: ExecutorSpec,
+) -> str | None:
+    """Resolve the session's permission mode from server-owned launch or spec settings."""
+    from omnigent.acp_permission_mode import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        acp_permission_mode_from_config,
+    )
+    from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+    from omnigent.server.scheduled.harness_settings import session_permission_mode
+
+    canonical = canonicalize_harness(harness) or harness
+    if conv is not None and canonical:
+        mode = session_permission_mode(conv, canonical)
+        if mode is not None:
+            return mode
+        if canonical == "acp":
+            label_mode = conv.labels.get(ACP_PERMISSION_MODE_LABEL_KEY)
+            if label_mode:
+                return label_mode
+    if canonical == "acp":
+        return acp_permission_mode_from_config(executor.config)
+    if canonical and not is_native_harness(canonical):
+        configured = executor.config.get("permission_mode")
+        return None if configured is None else str(configured)
+    return None
+
 
 # Appended to every engine after the session, agent, and admin policies.
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
@@ -874,6 +929,14 @@ def build_policy_engine(
         else (spec.llm.model if spec.llm else None)
     )
     initial_model = conv.model_override if conv is not None and conv.model_override else spec_model
+    # Match the harness running this session; an override wins over the
+    # agent's configured executor harness. A sub-agent session runs the
+    # CHILD spec's executor.
+    _executor = child_spec.executor if child_spec is not None else spec.executor
+    spec_harness = _executor.harness_kind
+    harness = conv.harness_override if conv is not None and conv.harness_override else spec_harness
+    permission_mode = _resolve_session_permission_mode(conv, harness=harness, executor=_executor)
+    scheduled_task_opt_in = _extract_scheduled_task_opt_in(all_policy_specs)
     # Pass the full ModelPricing so the engine can price cache-read and
     # cache-write tokens at their own rates via compute_llm_cost(). Check
     # provider config first for custom pricing (self-hosted models), then
@@ -885,23 +948,11 @@ def build_policy_engine(
         from omnigent.onboarding.provider_config import load_config
 
         provider_config = load_config()
-        # Match the harness running this session; an override wins over the
-        # agent's configured executor harness. A sub-agent session runs the
-        # CHILD spec's executor.
-        spec_harness = (
-            child_spec.executor.harness_kind
-            if child_spec is not None
-            else spec.executor.harness_kind
-        )
-        harness = (
-            conv.harness_override if conv is not None and conv.harness_override else spec_harness
-        )
         # Price sessions on non-default providers at their configured rate,
         # not the harness default's. A sub-agent session runs the CHILD
         # spec's executor, so its auth decides the provider identity.
         from omnigent.spec.types import ProviderAuth
 
-        _executor = child_spec.executor if child_spec is not None else spec.executor
         _provider_entry = None
         if (
             isinstance(_executor.auth, ProviderAuth)
@@ -973,6 +1024,8 @@ def build_policy_engine(
         conversation_store=conversation_store,
         root_conversation_id=root_conversation_id,
         llm_client=llm_client,
+        permission_mode=permission_mode,
+        scheduled_task_opt_in=scheduled_task_opt_in,
     )
 
 

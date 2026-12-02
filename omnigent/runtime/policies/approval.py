@@ -43,6 +43,11 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from omnigent.errors import ElicitationDeclinedError
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.policies.builtins.safety import (
+    SCHEDULED_TASK_GUARD_POLICY_NAME,
+    SKIP_APPROVAL_ASK_TIMEOUT_S,
+)
 from omnigent.policies.types import ElicitationRequest, PolicyResult
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.spec.types import Phase
@@ -293,8 +298,18 @@ def resolve_ask_timeout(
     """
     deciding_spec = engine.spec_for(result.deciding_policy)
     if deciding_spec is not None and deciding_spec.ask_timeout is not None:
-        return deciding_spec.ask_timeout
-    return engine.ask_timeout
+        timeout = deciding_spec.ask_timeout
+    else:
+        timeout = engine.ask_timeout
+    if (
+        result.deciding_policy == SCHEDULED_TASK_GUARD_POLICY_NAME
+        and engine.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+    ):
+        # A skip-approval harness has no approval prompt of its own and gives
+        # an MCP call a few minutes at most, so a day-long park would outlive the
+        # call and strand the card. Fail inside that window with a clear refusal.
+        return min(timeout, SKIP_APPROVAL_ASK_TIMEOUT_S)
+    return timeout
 
 
 def _is_explicit_decline(raw: str | None) -> bool:

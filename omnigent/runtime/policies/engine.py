@@ -127,7 +127,11 @@ class PolicyEngine:
         conversation_store: ConversationStore,
         root_conversation_id: str | None = None,
         llm_client: Any = None,
+        permission_mode: str | None = None,
+        scheduled_task_opt_in: tuple[str, ...] = (),
     ) -> None:
+        self.permission_mode = permission_mode
+        self.scheduled_task_opt_in = scheduled_task_opt_in
         self.policies = policies
         self.label_defs = label_defs
         self.ask_timeout = ask_timeout
@@ -382,6 +386,11 @@ class PolicyEngine:
         ctx = self._inject_llm_client(ctx)
         ctx = self._inject_conversation_id(ctx)
         ctx = self._inject_conversation_title(ctx)
+        ctx = replace(
+            ctx,
+            permission_mode=self.permission_mode,
+            scheduled_task_opt_in=self.scheduled_task_opt_in,
+        )
 
         for policy in self.policies:
             if not self._should_fire(policy.spec, ctx):
