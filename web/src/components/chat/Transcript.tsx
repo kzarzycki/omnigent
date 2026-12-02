@@ -482,6 +482,9 @@ function TranscriptImpl({
         <HostUpdateBanner
           outdated={outdatedHost}
           onDismiss={() => hostUpdate.dismissToday(outdatedHost)}
+          onUpdate={() => hostUpdate.startUpdate(outdatedHost)}
+          updateError={hostUpdate.updateError}
+          updatePending={hostUpdate.updatePending}
           hasPinnedAbove={display.hasTasks}
         />
       )}

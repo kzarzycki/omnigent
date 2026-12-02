@@ -223,6 +223,8 @@ class TestBannerNotice:
             "current": "0.19.0 (unknown commit)",
             "target": "c25ddceb8",
             "command": None,
+            "can_update": False,
+            "progress": None,
         }
 
 

@@ -4012,12 +4012,17 @@ def _build_host_daemon_env(
         # A reusable daemon must use host config, independent of session overlays.
         forwarded_names.update(provider_credential_env_vars(_load_config()))
 
+    from omnigent.host.self_update import HOST_UPDATER_ENV_VAR
+
+    # The updater the owner configured must outlive this shell: the launch agent
+    # records this environment, and the host reads the updater from it.
     identity_env_vars = frozenset(
         {
             HOST_ID_ENV_VAR,
             HOST_NAME_ENV_VAR,
             HOST_TOKEN_ENV_VAR,
             HOST_TOKEN_FILE_ENV_VAR,
+            HOST_UPDATER_ENV_VAR,
         }
     )
 
