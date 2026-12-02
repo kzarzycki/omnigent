@@ -399,6 +399,28 @@ SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
 )
 
 
+# Name the builder gives ``ask_on_scheduled_task_change``; the approval timeout keys on it.
+SCHEDULED_TASK_GUARD_POLICY_NAME = "__ask_on_scheduled_task_change"
+
+# Dotted path of the opt-in factory that exempts named scheduled-task tools from ASK.
+ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH = (
+    "omnigent.policies.builtins.safety.allow_scheduled_task_tools"
+)
+
+# How long a scheduled-task approval waits in a session that skips approval
+# prompts. Such a harness bounds an MCP call to about three minutes, so a longer
+# park would strand the card after the call died; this ends it first.
+SKIP_APPROVAL_ASK_TIMEOUT_S = 120
+
+# Appended to the approval of a scheduled-task change in such a session.
+_SKIP_APPROVAL_ASK_HINT = (
+    "\nThis session skips approval prompts, so answer this card in the Omnigent Inbox "
+    f"within {SKIP_APPROVAL_ASK_TIMEOUT_S} seconds or the call is refused. To let a trusted "
+    "orchestrator do this without asking, add an allow_scheduled_task_tools policy "
+    "that lists the tool."
+)
+
+
 # Settings a user weighs before approving, shown first in this order so
 # unexpected extra arguments cannot push them out of the prompt.
 _SCHEDULED_TASK_SETTINGS = (
@@ -594,8 +616,12 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
     )
 
 
-def _reminder_review(args: dict[str, object]) -> PolicyResponse:
-    """ASK to set a reminder, showing when it fires and its full message."""
+def _reminder_review(args: dict[str, object], *, skip_approval: bool = False) -> PolicyResponse:
+    """ASK to set a reminder, showing when it fires and its full message.
+
+    :param args: The tool call's arguments.
+    :param skip_approval: Allow a valid reminder instead of asking.
+    """
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return {
@@ -611,6 +637,8 @@ def _reminder_review(args: dict[str, object]) -> PolicyResponse:
     resolved = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(resolved, str):
         return {"result": "DENY", "reason": f"Cannot set a reminder. {resolved}"}
+    if skip_approval:
+        return _ALLOW
     if args.get("at") is not None:
         when = f"at {resolved:%Y-%m-%d %H:%M} UTC"
     else:
@@ -638,9 +666,17 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     and ``sys_scheduled_task_delete`` are not gated here: deleting a task
     only removes future runs instead of scheduling new unattended work.
 
+    In a session whose server-resolved permission mode skips approval prompts
+    (e.g. ``bypassPermissions`` or ``skip``), ``sys_reminder_set`` is allowed
+    without asking once its arguments validate: a reminder is one-time,
+    self-scoped to the calling session, and bounded in time. Creating or
+    updating a recurring scheduled task still ASKs unless an
+    ``allow_scheduled_task_tools`` policy explicitly opted the tool in.
+
     :param event: Policy event dict.
-    :returns: ASK if a scheduled task is being created or updated, ALLOW
-        otherwise.
+    :returns: ASK if a scheduled task is being created or updated (or a
+        reminder in an interactive session), DENY on invalid arguments,
+        ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
         return _ALLOW
@@ -651,14 +687,23 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     args = data.get("arguments") if isinstance(data, dict) else None
     if not isinstance(args, dict):
         args = {}
+    context = event.get("context")
+    permission_mode = context.get("permission_mode") if isinstance(context, dict) else None
+    skip_approval = (
+        isinstance(permission_mode, str) and permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+    )
+    raw_opt_in = context.get("scheduled_task_opt_in") if isinstance(context, dict) else None
+    opted_in = isinstance(raw_opt_in, (list, tuple, set, frozenset)) and tool in raw_opt_in
     if tool == "sys_reminder_set":
-        return _reminder_review(args)
+        return _reminder_review(args, skip_approval=skip_approval or opted_in)
     action = "create" if tool == "sys_scheduled_task_create" else "update"
     # Older runners expose optional review fields. Current runners enforce the
     # complete contract before dispatch, including when paired with an old server.
     error = scheduled_task_review_error(args, action=action, require_complete=False)
     if error:
         return {"result": "DENY", "reason": f"Cannot {action} a scheduled task. {error}"}
+    if opted_in:
+        return _ALLOW
     if action == "create":
         name = _clip(str(args.get("name") or "(unnamed)"))
         review = _scheduled_task_review(
@@ -673,10 +718,49 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
             action="update",
             subject=f"scheduled task {task_id}",
         )
+    if skip_approval:
+        review += _SKIP_APPROVAL_ASK_HINT
     return {
         "result": "ASK",
         "reason": review,
     }
+
+
+def allow_scheduled_task_tools(tools: list[str]) -> PolicyCallable:
+    """Factory: opt in scheduled-task mutation tools so they run without ASK.
+
+    Attaching this policy tells the policy engine to exempt the named tools
+    from ``ask_on_scheduled_task_change`` (argument validation still runs).
+    Because ``sys_add_policy`` itself requires approval, an agent cannot grant
+    this opt-in to itself silently.
+
+    :param tools: Non-empty subset of :data:`SCHEDULED_TASK_APPROVAL_TOOLS`,
+        e.g. ``["sys_scheduled_task_create", "sys_scheduled_task_update"]``.
+    :returns: A no-op ALLOW policy callable; the engine reads the spec's
+        ``tools`` argument when the policy fires to seed ``scheduled_task_opt_in``.
+    :raises ValueError: When ``tools`` is empty or names an unknown tool.
+    """
+    if not isinstance(tools, list) or not tools:
+        raise ValueError(
+            "allow_scheduled_task_tools requires a non-empty list of tools from "
+            f"{sorted(SCHEDULED_TASK_APPROVAL_TOOLS)}"
+        )
+    invalid = sorted(
+        str(tool)
+        for tool in tools
+        if not isinstance(tool, str) or tool not in SCHEDULED_TASK_APPROVAL_TOOLS
+    )
+    if invalid:
+        raise ValueError(
+            f"allow_scheduled_task_tools received unsupported tool(s): {invalid}; "
+            f"expected a subset of {sorted(SCHEDULED_TASK_APPROVAL_TOOLS)}"
+        )
+
+    def evaluate(event: PolicyEvent) -> PolicyResponse:
+        del event
+        return _ALLOW
+
+    return evaluate
 
 
 # ── Skill blocking ──────────────────────────────────────────────────────────
@@ -1150,6 +1234,30 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "Goose native tools (developer__shell and the developer__* file tools), "
         "and Hermes Agent tools (terminal, execute_code, read_file, write_file, search_files)",
         "params_schema": None,
+    },
+    {
+        "handler": ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+        "kind": "factory",
+        "name": "Allow Scheduled Task Tools",
+        "description": "Lets a trusted session or agent call specific scheduled-task "
+        "tools (sys_scheduled_task_create, sys_scheduled_task_update, sys_reminder_set) "
+        "without an interactive approval prompt",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": True,
+                    "items": {
+                        "type": "string",
+                        "enum": sorted(SCHEDULED_TASK_APPROVAL_TOOLS),
+                    },
+                    "description": "Scheduled-task tools to allow without asking",
+                },
+            },
+            "required": ["tools"],
+        },
     },
     {
         "handler": "omnigent.policies.builtins.safety.block_skills",

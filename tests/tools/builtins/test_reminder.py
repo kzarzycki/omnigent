@@ -152,6 +152,7 @@ def test_prompt_and_name() -> None:
 def test_schema_requires_only_the_message() -> None:
     schema = SysReminderSetTool().get_schema()["function"]
     assert schema["name"] == "sys_reminder_set"
+    assert "bypassPermissions" in schema["description"]
     params = schema["parameters"]
     assert params["required"] == ["message"]
     assert set(params["properties"]) == {"message", "at", "delay_seconds"}

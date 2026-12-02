@@ -13183,6 +13183,7 @@ def _mcp_input_required_response(
     message: str,
     request_state: str,
     session_id: str | None = None,
+    ask_timeout: int | None = None,
 ) -> Response:
     """
     Return an MCP ``InputRequiredResult`` asking the runner to collect
@@ -13225,20 +13226,24 @@ def _mcp_input_required_response(
     else:
         params["mode"] = "form"
 
+    result_payload: dict[str, Any] = {
+        "resultType": "input_required",
+        "inputRequests": {
+            elicitation_id: {
+                "method": "elicitation/create",
+                "params": params,
+            }
+        },
+        "requestState": request_state,
+    }
+    if ask_timeout is not None:
+        result_payload["ask_timeout"] = ask_timeout
+
     body = json.dumps(
         {
             "jsonrpc": "2.0",
             "id": rpc_id,
-            "result": {
-                "resultType": "input_required",
-                "inputRequests": {
-                    elicitation_id: {
-                        "method": "elicitation/create",
-                        "params": params,
-                    }
-                },
-                "requestState": request_state,
-            },
+            "result": result_payload,
         }
     )
     return Response(content=body, media_type="application/json")

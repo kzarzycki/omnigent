@@ -251,6 +251,10 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
             # turn. None on other phases and on callers
             # that don't distinguish segments.
             "turn_final": ctx.turn_final,
+            # The session's permission mode, resolved by the server (not the
+            # caller); lets a policy tell an unattended skip-approval session.
+            "permission_mode": ctx.permission_mode,
+            "scheduled_task_opt_in": list(ctx.scheduled_task_opt_in),
         },
         # Mutable per-conversation state readable by the callable.
         # Empty dict when no policy has written state yet; the engine
