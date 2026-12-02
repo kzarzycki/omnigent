@@ -41,6 +41,7 @@ import queue
 import re
 import runpy
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -113,6 +114,9 @@ REFRESH_CMD = [
     "",
 ]
 _last_refresh = -float(REFRESH_EVERY_S)
+# Wait before the one retry of a refresh that did not move `expiresAt`: another process
+# (or the CLI's own write) may land the new token a moment late.
+REFRESH_RETRY_WAIT_S = float(os.environ.get("CLAUDE_CLOUD_REFRESH_RETRY_WAIT_S", "2"))
 PROTOCOL_VERSION = 1
 SESSION_ID_RE = re.compile(r"\b((?:session|cse)_[A-Za-z0-9]{10,})")
 MARKER = "cloud session: https://claude.ai/code/"
@@ -192,12 +196,52 @@ def access_token() -> str:
         global _last_refresh
         if time.monotonic() - _last_refresh > REFRESH_EVERY_S:
             _last_refresh = time.monotonic()
-            log("access token near expiry; asking the CLI to refresh it")
-            old_expiry = oauth.get("expiresAt", 0)
+            oauth = _refresh_login(oauth)
+        if oauth.get("expiresAt", 0) / 1000 < time.time():
+            raise RuntimeError(
+                "the Claude Code login has expired; run `claude` once to refresh it"
+            )
+    return oauth["accessToken"]
+
+
+def _resolve_cli(cli: str) -> str:
+    """``cli`` as a runnable path: a bare name missing from PATH falls back to ~/.local/bin.
+
+    A daemon's non-login PATH often lacks ``~/.local/bin``, where the CLI installs.
+    """
+    if os.sep in cli or shutil.which(cli):
+        return cli
+    local = Path.home() / ".local" / "bin" / cli
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else cli
+
+
+def _refresh_cmd() -> list[str]:
+    return [_resolve_cli(REFRESH_CMD[0]), *REFRESH_CMD[1:]]
+
+
+def _refresh_login(oauth: dict) -> dict:
+    """Refresh a login near expiry, one bridge process at a time; return the login to use.
+
+    The refresh token rotates on use, so ``claude -p`` run by several bridges at once
+    races on the credential file and fails them all. An exclusive file lock serialises
+    them; whoever gets it re-reads the login first, since the holder before may have
+    refreshed it already. A refresh that moves nothing is retried once after a short wait.
+    """
+    lock_path = STATE_FILE.with_name("refresh.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes
+        oauth = _read_login()
+        if oauth.get("expiresAt", 0) / 1000 - time.time() >= REFRESH_WINDOW_S:
+            log("access token already refreshed by another process")
+            return oauth
+        log("access token near expiry; asking the CLI to refresh it")
+        old_expiry = oauth.get("expiresAt", 0)
+        for attempt in (1, 2):
             try:
                 # DEVNULL: the bridge's stdin is the ACP pipe, and the CLI waits on it.
                 done = subprocess.run(
-                    REFRESH_CMD,
+                    _refresh_cmd(),
                     capture_output=True,
                     stdin=subprocess.DEVNULL,
                     timeout=CLI_TIMEOUT_S,
@@ -212,16 +256,18 @@ def access_token() -> str:
             new_expiry = oauth.get("expiresAt", 0)
             if new_expiry > old_expiry:
                 log(f"token refreshed: expiresAt {old_expiry} -> {new_expiry}")
-            else:
-                log(
-                    f"token refresh did not move expiresAt {old_expiry}; CLI exit {code}, "
-                    f"stderr: {err!r}, stdout: {out!r}"
-                )
-        if oauth.get("expiresAt", 0) / 1000 < time.time():
-            raise RuntimeError(
-                "the Claude Code login has expired; run `claude` once to refresh it"
+                return oauth
+            log(
+                f"token refresh did not move expiresAt {old_expiry}; CLI exit {code}, "
+                f"stderr: {err!r}, stdout: {out!r}"
             )
-    return oauth["accessToken"]
+            if attempt == 1:
+                time.sleep(REFRESH_RETRY_WAIT_S)
+                oauth = _read_login()
+                if oauth.get("expiresAt", 0) > old_expiry:
+                    log(f"token refreshed late: expiresAt {old_expiry} -> {oauth['expiresAt']}")
+                    return oauth
+        return oauth
 
 
 def _read_login() -> dict:
@@ -460,7 +506,7 @@ def create_cloud_session(
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
     proc = subprocess.Popen(
-        [CLAUDE_CLI, "--cloud", text, "--settings", launch_settings()]
+        [_resolve_cli(CLAUDE_CLI), "--cloud", text, "--settings", launch_settings()]
         + (["--model", model] if model else [])
         + (["--effort", effort or EFFORT] if effort or EFFORT else []),
         cwd=cwd,
@@ -2631,7 +2677,7 @@ def self_check() -> None:
     globals()["_read_login"] = lambda: logins[0] if not runs else logins[1]
     real_run, subprocess.run = subprocess.run, lambda cmd, **_: runs.append(cmd) or ok(cmd)
     try:
-        assert access_token() == "new" and runs == [REFRESH_CMD], runs
+        assert access_token() == "new" and runs == [_refresh_cmd()], runs
         assert access_token() == "new" and len(runs) == 1  # fresh token: no second refresh
         # Right after boot monotonic() is near zero; a fresh module must still refresh at once.
         fresh = runpy.run_path(__file__, run_name="fresh_bridge")
@@ -2645,7 +2691,7 @@ def self_check() -> None:
         subprocess.run = lambda cmd, **_: boot_runs.append(cmd) or ok(cmd)
         real_monotonic, time.monotonic = time.monotonic, lambda: 5.0
         try:
-            assert fresh["access_token"]() == "new" and boot_runs == [fresh["REFRESH_CMD"]], (
+            assert fresh["access_token"]() == "new" and boot_runs == [fresh["_refresh_cmd"]()], (
                 boot_runs
             )
         finally:
@@ -2656,7 +2702,8 @@ def self_check() -> None:
     # (the refresh works), one does not (the bridge logs the CLI's exit code and stderr).
     real_home, real_read = os.environ.get("HOME"), globals()["_read_login"]
     real_cmd, real_log = globals()["REFRESH_CMD"], globals()["log"]
-    real_last = globals()["_last_refresh"]
+    real_last, real_wait = globals()["_last_refresh"], globals()["REFRESH_RETRY_WAIT_S"]
+    globals()["REFRESH_RETRY_WAIT_S"] = 0.0
     with tempfile.TemporaryDirectory() as home:
         creds = Path(home, ".claude", ".credentials.json")
         creds.parent.mkdir()
@@ -2698,6 +2745,7 @@ def self_check() -> None:
                     ), lines
         finally:
             globals()["REFRESH_CMD"], globals()["_last_refresh"] = real_cmd, real_last
+            globals()["REFRESH_RETRY_WAIT_S"] = real_wait
             globals()["_read_login"], globals()["log"] = real_read, real_log
             if real_home is None:
                 os.environ.pop("HOME", None)
