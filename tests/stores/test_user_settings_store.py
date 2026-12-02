@@ -11,6 +11,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
 from omnigent.stores.user_settings_store import (
+    INBOX_BADGE_PREFERENCE_KEY,
     SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
     THINKING_SUMMARIES_PREFERENCE_KEY,
     UserSettingsStore,
@@ -274,3 +275,64 @@ def test_breaker_cache_is_workspace_scoped(store: UserSettingsStore) -> None:
         prefs = store.get_circuit_breaker_preferences(user_id=ALICE)
         assert prefs.overrides == {}
         assert prefs.snoozes == {}
+
+
+def test_inbox_badge_defaults_to_none_and_round_trips(store: UserSettingsStore) -> None:
+    assert store.get_inbox_badge(user_id=ALICE) is None
+
+    assert store.save_inbox_badge("approvals_only", user_id=ALICE) == "approvals_only"
+    assert store.get_inbox_badge(user_id=ALICE) == "approvals_only"
+    store.save_inbox_badge("all", user_id=ALICE)
+    assert store.get_inbox_badge(user_id=ALICE) == "all"
+
+
+def test_inbox_badge_none_deletes_the_row(store: UserSettingsStore, db_uri: str) -> None:
+    store.save_inbox_badge("approvals_only", user_id=ALICE)
+    store.save_inbox_badge(None, user_id=ALICE)
+
+    assert store.get_inbox_badge(user_id=ALICE) is None
+    with get_or_create_engine(db_uri).connect() as connection:
+        rows = connection.execute(
+            table("preferences", column("key"))
+            .select()
+            .where(column("key") == INBOX_BADGE_PREFERENCE_KEY)
+        ).all()
+    assert rows == []
+
+
+def test_inbox_badge_is_isolated_per_user_and_workspace(store: UserSettingsStore) -> None:
+    store.save_inbox_badge("approvals_only", user_id=ALICE)
+
+    assert store.get_inbox_badge(user_id=BOB) is None
+    assert store.get_inbox_badge(user_id=None) is None
+    store.save_inbox_badge("all", user_id=None)
+    assert store.get_inbox_badge(user_id=None) == "all"
+    assert store.get_inbox_badge(user_id=ALICE) == "approvals_only"
+    with workspace_scope(101):
+        assert store.get_inbox_badge(user_id=ALICE) is None
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(b"questions", id="unknown-mode"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b"\x00\x07unknown codec", id="unknown-codec"),
+    ],
+)
+def test_unknown_inbox_badge_value_reads_as_none(
+    store: UserSettingsStore, db_uri: str, stored: bytes
+) -> None:
+    _write_raw_value(db_uri, ALICE, stored, key=INBOX_BADGE_PREFERENCE_KEY)
+
+    assert store.get_inbox_badge(user_id=ALICE) is None
+
+
+def test_inbox_badge_does_not_touch_other_settings(store: UserSettingsStore) -> None:
+    store.save_session_title_instructions("Alice rule.", user_id=ALICE)
+    store.save_thinking_summaries(True, user_id=ALICE)
+    store.save_inbox_badge("approvals_only", user_id=ALICE)
+    store.save_inbox_badge(None, user_id=ALICE)
+
+    assert store.get_session_title_instructions(user_id=ALICE) == "Alice rule."
+    assert store.get_thinking_summaries(user_id=ALICE) is True

@@ -6808,6 +6808,22 @@ class ThinkingSummariesSetting(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class InboxBadgeSetting(BaseModel):
+    """The caller's own sidebar Inbox badge choice; ``null`` follows the server default."""
+
+    mode: Literal["all", "approvals_only"] | None = Field(...)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class InboxBadgeResponse(BaseModel):
+    """The caller's Inbox badge choice beside the server default and what applies."""
+
+    mode: Literal["all", "approvals_only"] | None
+    default: Literal["all", "approvals_only"]
+    effective: Literal["all", "approvals_only"]
+
+
 # ── Projects ──────────────────────────────────────────────────────
 
 

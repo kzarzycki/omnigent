@@ -7,6 +7,7 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  inboxBadgeCount,
   inboxTimeGroup,
   sumPendingApprovals,
 } from "./inbox";
@@ -364,5 +365,17 @@ describe("groupInboxEntries", () => {
       ["Earlier today", ["noon", "morning"]],
       ["Yesterday", ["yesterday"]],
     ]);
+  });
+});
+
+describe("inboxBadgeCount", () => {
+  it("is the whole unread total in all mode", () => {
+    expect(inboxBadgeCount("all", 2, 9)).toBe(9);
+  });
+
+  it("is exactly the pending questions and approvals in approvals_only mode", () => {
+    // Whatever else is unread (comments, automation runs, suggestions, sessions) is left out.
+    expect(inboxBadgeCount("approvals_only", 2, 9)).toBe(2);
+    expect(inboxBadgeCount("approvals_only", 0, 9)).toBe(0);
   });
 });

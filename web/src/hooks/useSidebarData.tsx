@@ -41,7 +41,7 @@ import {
 } from "@/lib/sidebarConfig";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
-import { sumPendingApprovals } from "@/lib/inbox";
+import { inboxBadgeCount, sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
@@ -54,6 +54,7 @@ import {
   type useConversations,
 } from "./useConversations";
 import { useScopeCache } from "./useScopeCache";
+import { useInboxBadgeMode } from "./useInboxBadgeMode";
 
 export type SidebarListQuery = Pick<
   ReturnType<typeof useConversations>,
@@ -244,11 +245,13 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   // Pending approvals: session prompts plus approval-broker cards. The Inbox
   // header shows this; the sidebar badge adds the unread read-only items.
   const pendingApprovalCount = sumPendingApprovals(inboxRows) + hardApprovals.data.length;
-  const inboxCount =
+  const inboxBadgeMode = useInboxBadgeMode();
+  const allInboxCount =
     pendingApprovalCount +
     comments.items.length +
     automationInbox.items.length +
     proactiveInbox.unreadCount;
+  const inboxCount = inboxBadgeCount(inboxBadgeMode, pendingApprovalCount, allInboxCount);
   // The server stops counting unread suggestions at its limit.
   const inboxCountCapped = proactiveInbox.unreadCountCapped;
   const watchedIds = useMemo(() => loadedRows.map((row) => row.id), [loadedRows]);
@@ -356,6 +359,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxRows,
     serverInboxRows,
     inboxCount,
+    inboxBadgeMode,
     pendingApprovalCount,
     inboxCountIncomplete: automationInbox.hasNextPage,
     inboxCountCapped,

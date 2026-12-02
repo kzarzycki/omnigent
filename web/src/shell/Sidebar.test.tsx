@@ -1320,6 +1320,62 @@ describe("Sidebar session list", () => {
     ).toHaveTextContent("1");
   });
 
+  describe("when the Inbox badge counts only questions and approvals", () => {
+    const APPROVALS_ONLY_INFO: ServerInfo = {
+      ...FALLBACK_SERVER_INFO,
+      inbox_badge_default: "approvals_only",
+    };
+
+    it("leaves unread sessions out of the badge", () => {
+      seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
+      mockConversations([conv("conv_unread", "Codex", { status: "idle", updated_at: 200 })]);
+      renderSidebar(true, "/", undefined, APPROVALS_ONLY_INFO);
+
+      const row = screen.getByRole("link", { name: /conv_unread/ }).closest("li")!;
+      expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("inbox-button")).queryByLabelText(/inbox items? waiting/),
+      ).toBeNull();
+    });
+
+    it("counts pending questions but shows no + for unchecked automations", () => {
+      const automationInbox = vi.spyOn(automationInboxHook, "useAutomationInbox");
+      automationInbox.mockReturnValue({
+        items: [],
+        hasNextPage: true,
+      } as unknown as ReturnType<typeof automationInboxHook.useAutomationInbox>);
+      try {
+        seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
+        mockConversations([
+          conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 2 }),
+          conv("conv_unread", "Codex", { status: "idle", updated_at: 200 }),
+        ]);
+        renderSidebar(true, "/", undefined, APPROVALS_ONLY_INFO);
+
+        const badge = within(screen.getByTestId("inbox-button")).getByLabelText(
+          "2 inbox items waiting",
+        );
+        expect(badge).toHaveTextContent("2");
+        expect(badge).not.toHaveTextContent("+");
+      } finally {
+        automationInbox.mockRestore();
+      }
+    });
+
+    it("counts the same data in all mode, which is the default", () => {
+      seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
+      mockConversations([
+        conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 2 }),
+        conv("conv_unread", "Codex", { status: "idle", updated_at: 200 }),
+      ]);
+      renderSidebar(true, "/", undefined, FALLBACK_SERVER_INFO);
+
+      expect(
+        within(screen.getByTestId("inbox-button")).getByLabelText("3 inbox items waiting"),
+      ).toHaveTextContent("3");
+    });
+  });
+
   it("lets the active Inbox row show through the count badge", () => {
     // On /inbox the row itself paints the translucent --sidebar-active wash.
     // The badge keeps the shared active foreground but stays transparent so
