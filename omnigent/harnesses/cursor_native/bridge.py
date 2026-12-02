@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import click
 
 from omnigent._platform import stable_user_id
+from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -63,6 +64,10 @@ CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
         "Resolves another session's approval prompt; requires explicit approval."
     ),
     "sys_session_share": "Changes session access permissions; requires explicit approval.",
+    **dict.fromkeys(
+        sorted(GADGET_TOOL_NAMES),
+        "Gadget tools create, edit and publish gadgets; prompt before use.",
+    ),
 }
 _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_SEND_TIMEOUT_S = 10.0

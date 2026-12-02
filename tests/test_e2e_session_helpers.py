@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -515,20 +514,6 @@ def test_native_create_failure_keeps_bounded_redacted_response(
     assert all(tail not in note for tail in credential_tails)
     assert "outside-diagnostic-limit" not in note
     assert len(note) < 2200
-
-
-@pytest.fixture
-def default_recursion_limit():
-    """Pin the default recursion limit so a 1100-deep body is still omitted.
-
-    celpy raises the process limit and leaves it raised for later tests.
-    """
-    previous_limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(1000)
-    try:
-        yield
-    finally:
-        sys.setrecursionlimit(previous_limit)
 
 
 def _sized_json_response_body(size_bytes: int, character: str) -> str:
