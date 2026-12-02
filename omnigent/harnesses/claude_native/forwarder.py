@@ -3415,6 +3415,80 @@ def _resume_adjusted_status_cost(
     return baseline.cost_usd + status_cost
 
 
+_COST_SEGMENTS_FILE = "cost_segments.json"
+# Float noise tolerance when deciding the statusLine total went backwards.
+_COST_RESET_EPSILON_USD = 1e-6
+
+
+def _segment_aware_cost(
+    bridge_dir: Path, raw_cost: float | None, *, epoch: str | None = None
+) -> float | None:
+    """
+    Bank a restarted cost counter, so the session total keeps rising across restarts.
+
+    Claude Code's ``cost.total_cost_usd`` is the spend of the *running Claude
+    process*. When the pane restarts mid-session (a Claude Code upgrade
+    between turns, a crash relaunch) the counter can restart near zero
+    (#495). The server clamps cumulative reports monotonic (``max(old,
+    new)``), so the restarted counter's first dollars were silently dropped.
+
+    A drop in the raw total is read as a restart: the previous peak is
+    banked into ``base`` and the total is ``base + raw``. State lives in the
+    bridge dir, which ``fork``/``clear``/``resume`` keep, so it survives a
+    forwarder restart too.
+
+    A cold resume restarts the counter by design and its seed (see
+    :func:`_resume_adjusted_status_cost`) already carries everything spent
+    before it. *epoch* names that resume (the resumed Claude session id): a
+    new epoch discards the banked state, so the previous process's peak is
+    not banked on top of the seed. The seed is added to this function's
+    result, so it is counted once across any number of later restarts.
+
+    :param bridge_dir: Native Claude bridge directory (stable across resume).
+    :param raw_cost: Current statusLine ``total_cost_usd``, or ``None``.
+    :param epoch: Cold-resume id this total counts from, or ``None`` to keep
+        the stored one.
+    :returns: Banked total in USD (``base + raw``), or ``None`` when
+        ``raw_cost`` is ``None``.
+    """
+    if raw_cost is None:
+        return None
+    path = bridge_dir / _COST_SEGMENTS_FILE
+    base = 0.0
+    last = 0.0
+    stored_epoch: str | None = None
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        stored = None
+    if isinstance(stored, dict):
+        raw_base, raw_last = stored.get("base"), stored.get("last")
+        if (
+            isinstance(raw_base, (int, float))
+            and isinstance(raw_last, (int, float))
+            and not isinstance(raw_base, bool)
+            and not isinstance(raw_last, bool)
+            and raw_base >= 0
+            and raw_last >= 0
+        ):
+            base, last = float(raw_base), float(raw_last)
+        if isinstance(stored.get("epoch"), str):
+            stored_epoch = stored["epoch"]
+    new_epoch = stored_epoch if epoch is None else epoch
+    if new_epoch != stored_epoch:
+        base, last = 0.0, 0.0
+    new_base = base + last if raw_cost < last - _COST_RESET_EPSILON_USD else base
+    # ``last`` tracks the current segment's raw value; within a segment it only rises.
+    new_last = raw_cost if new_base != base else max(last, raw_cost)
+    if (new_base, new_last, new_epoch) != (base, last, stored_epoch) or new_epoch != stored_epoch:
+        state: dict[str, object] = {"base": new_base, "last": new_last}
+        if new_epoch is not None:
+            state["epoch"] = new_epoch
+        with contextlib.suppress(OSError):
+            _write_json_atomic(path, state)
+    return new_base + new_last
+
+
 def _transcript_usage_size_cached(
     transcript_path: Path,
     *,
@@ -3656,15 +3730,30 @@ async def _forward_session_cost(
 
     def read_status_cost() -> tuple[dict[str, object] | None, float | None]:
         state = read_claude_context_state(bridge_dir)
-        cost = _resume_adjusted_status_cost(
-            bridge_dir=bridge_dir,
-            transcript_path=parent_transcript_path,
-            status_cost=_cumulative_cost_from_status_state(state),
-            api_duration_ms=_api_duration_from_status_state(state),
-            dedupe=dedupe,
-            session_id=session_id,
+
+        def resume_adjusted(cost: float | None) -> float | None:
+            return _resume_adjusted_status_cost(
+                bridge_dir=bridge_dir,
+                transcript_path=parent_transcript_path,
+                status_cost=cost,
+                api_duration_ms=_api_duration_from_status_state(state),
+                dedupe=dedupe,
+                session_id=session_id,
+            )
+
+        resume_adjusted(None)  # loads the cold-resume baseline, if any
+        baseline = dedupe.resume_cost_baseline
+        epoch = (
+            baseline.claude_session_id
+            if baseline is not None and parent_transcript_path.stem == baseline.claude_session_id
+            else None
         )
-        return state, cost
+        # Bank restarts of Claude's own counter first; the cold-resume seed then
+        # sits on top of the banked total, so it is counted once.
+        banked = _segment_aware_cost(
+            bridge_dir, _cumulative_cost_from_status_state(state), epoch=epoch
+        )
+        return state, resume_adjusted(banked)
 
     status_state, status_cost = await asyncio.to_thread(read_status_cost)
     active_subagents = [
