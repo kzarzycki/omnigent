@@ -23,9 +23,10 @@ every other ``user_id`` / ``created_by`` column in the schema plus
 SQLAlchemy models (:func:`user_id_columns`), so a table that gains such a
 column is covered without editing this module. User ids also sit in
 ``conversation_labels``: the per-user label keys (pin, mute, family pin) and the
-``omnigent.turn_actor`` value, which :func:`_remap_labels` rewrites. Only the leading
-``workspace_id`` scopes the rewrite; none of these columns has a foreign key
-to ``users``, so nothing else would catch a missed one.
+``omnigent.turn_actor`` and ``sandbox_profile:user_id`` values, which
+:func:`_remap_labels` rewrites. Only the leading ``workspace_id`` scopes the
+rewrite; none of these columns has a foreign key to ``users``, so nothing
+else would catch a missed one.
 
 A row whose new key already exists (PK, unique constraint or unique index
 containing the column) is dropped in favour of the existing row, the way
@@ -84,6 +85,7 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
 )
 from omnigent.stores.gadget_store import GadgetStore, NotFound
+from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 
 # Columns that hold a user id, by name. ``session_permissions`` has its own
 # merge rule and ``users`` is the principal row, so both are handled apart.
@@ -95,6 +97,8 @@ _MEMORY_ACTOR_ID_COLUMN = cast(Column, SqlMemory.__table__.c.actor_id)
 # (built by these helpers, so a hashed long id maps as the server maps it) and in
 # the value of ``TURN_ACTOR_LABEL_KEY``.
 _USER_SCOPED_LABEL_KEYS = (pinned_label_key, muted_label_key, family_pinned_label_key)
+# Label keys whose value is a user id: the turn actor and a sandbox profile's owner.
+_USER_ID_VALUE_LABEL_KEYS = (TURN_ACTOR_LABEL_KEY, PROFILE_LABEL_PREFIX + "user_id")
 _LABEL_DELETE_CHUNK = 500
 
 
@@ -221,7 +225,7 @@ def _remap_labels(session: Session, old_id: str, new_id: str) -> int:
         CursorResult[tuple[object]],
         session.execute(
             update(labels)
-            .where(in_workspace, labels.key == TURN_ACTOR_LABEL_KEY, labels.value == old_id)
+            .where(in_workspace, labels.key.in_(_USER_ID_VALUE_LABEL_KEYS), labels.value == old_id)
             .values(value=new_id)
         ),
     ).rowcount
