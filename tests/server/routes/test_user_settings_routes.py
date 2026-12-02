@@ -21,6 +21,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 
 ROUTE = "/v1/settings/session-title-instructions"
 THINKING_ROUTE = "/v1/settings/thinking-summaries"
+BADGE_ROUTE = "/v1/settings/inbox-badge"
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 
@@ -150,3 +151,124 @@ async def test_thinking_summaries_require_authenticated_user(
 ) -> None:
     assert (await multi_user_client.get(THINKING_ROUTE)).status_code == 401
     assert (await multi_user_client.put(THINKING_ROUTE, json={"enabled": True})).status_code == 401
+
+
+def _multi_user_app(
+    db_uri: str, tmp_path: Path, server_config: dict[str, object] | None = None
+) -> FastAPI:
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+        server_config=server_config,
+    )
+
+
+@pytest_asyncio.fixture()
+async def badge_default_client(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[httpx.AsyncClient]:
+    """A multi-user server whose setup default is ``approvals_only``."""
+    monkeypatch.delenv("OMNIGENT_INBOX_BADGE", raising=False)
+    app = _multi_user_app(db_uri, tmp_path, {"inbox_badge": "approvals_only"})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        yield client
+
+
+async def test_inbox_badge_round_trip(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_INBOX_BADGE", raising=False)
+    # No stored choice: the setup default (upstream's ``all``) applies.
+    assert (await client.get(BADGE_ROUTE)).json() == {
+        "mode": None,
+        "default": "all",
+        "effective": "all",
+    }
+
+    saved = await client.put(BADGE_ROUTE, json={"mode": "approvals_only"})
+    assert saved.status_code == 200
+    assert saved.json() == {
+        "mode": "approvals_only",
+        "default": "all",
+        "effective": "approvals_only",
+    }
+    assert (await client.get(BADGE_ROUTE)).json()["effective"] == "approvals_only"
+
+    cleared = await client.put(BADGE_ROUTE, json={"mode": None})
+    assert cleared.json() == {"mode": None, "default": "all", "effective": "all"}
+    assert (await client.get(BADGE_ROUTE)).json()["mode"] is None
+
+
+@pytest.mark.parametrize(
+    "body", [{}, {"mode": "questions"}, {"mode": True}, {"mode": "all", "extra": 1}]
+)
+async def test_inbox_badge_rejects_malformed_body(
+    client: httpx.AsyncClient, body: dict[str, object]
+) -> None:
+    assert (await client.put(BADGE_ROUTE, json=body)).status_code == 422
+
+
+async def test_inbox_badge_setup_default_applies_until_the_user_chooses(
+    badge_default_client: httpx.AsyncClient,
+) -> None:
+    alice = _as_user(ALICE)
+    assert (await badge_default_client.get(BADGE_ROUTE, headers=alice)).json() == {
+        "mode": None,
+        "default": "approvals_only",
+        "effective": "approvals_only",
+    }
+
+    # The user's own choice overrides the setup default.
+    saved = await badge_default_client.put(BADGE_ROUTE, json={"mode": "all"}, headers=alice)
+    assert saved.json() == {"mode": "all", "default": "approvals_only", "effective": "all"}
+
+    # Clearing the choice follows the setup default again.
+    cleared = await badge_default_client.put(BADGE_ROUTE, json={"mode": None}, headers=alice)
+    assert cleared.json()["effective"] == "approvals_only"
+
+
+async def test_inbox_badge_is_private_to_each_user(
+    badge_default_client: httpx.AsyncClient,
+) -> None:
+    await badge_default_client.put(BADGE_ROUTE, json={"mode": "all"}, headers=_as_user(ALICE))
+
+    alice = await badge_default_client.get(BADGE_ROUTE, headers=_as_user(ALICE))
+    bob = await badge_default_client.get(BADGE_ROUTE, headers=_as_user(BOB))
+
+    assert alice.json()["effective"] == "all"
+    assert bob.json()["mode"] is None
+    assert bob.json()["effective"] == "approvals_only"
+
+
+async def test_inbox_badge_requires_authenticated_user(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    assert (await multi_user_client.get(BADGE_ROUTE)).status_code == 401
+    assert (await multi_user_client.put(BADGE_ROUTE, json={"mode": "all"})).status_code == 401
+
+
+async def test_info_reports_the_inbox_badge_default_all_when_unset(
+    multi_user_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_INBOX_BADGE", raising=False)
+    info = (await multi_user_client.get("/v1/info")).json()
+
+    assert info["inbox_badge_default"] == "all"
+    assert info["inbox_badge_setting"] is True
+
+
+async def test_info_reports_the_configured_inbox_badge_default(
+    badge_default_client: httpx.AsyncClient,
+) -> None:
+    info = (await badge_default_client.get("/v1/info")).json()
+
+    assert info["inbox_badge_default"] == "approvals_only"
+    assert info["inbox_badge_setting"] is True

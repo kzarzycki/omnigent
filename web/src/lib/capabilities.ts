@@ -110,6 +110,9 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 }
 
 /** Shape of the response from ``GET /v1/info``. */
+/** What the sidebar Inbox badge counts: everything unread, or only what waits on a decision. */
+export type InboxBadgeMode = "all" | "approvals_only";
+
 export interface ServerInfo {
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
@@ -420,6 +423,17 @@ export interface ServerInfo {
    * (``/v1/settings/thinking-summaries``); absent on older servers (off).
    */
   thinking_summaries?: boolean;
+  /**
+   * True when the server stores each user's sidebar Inbox badge choice
+   * (``/v1/settings/inbox-badge``); absent on older servers (off).
+   */
+  inbox_badge_setting?: boolean;
+  /**
+   * Server default for the sidebar Inbox badge when a user has not chosen: ``all``
+   * (upstream's count of everything unread) or ``approvals_only``. Absent or unknown
+   * values are ``all``.
+   */
+  inbox_badge_default?: InboxBadgeMode;
   /**
    * Which uploads Claude Code and Codex sessions receive as files. Null on
    * older servers, whose policy is the default extension list.
@@ -950,6 +964,9 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           gadget_templates: data.gadget_templates === true,
           session_title_instructions: data.session_title_instructions === true,
           thinking_summaries: data.thinking_summaries === true,
+          inbox_badge_setting: data.inbox_badge_setting === true,
+          inbox_badge_default:
+            data.inbox_badge_default === "approvals_only" ? "approvals_only" : "all",
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,
           filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),

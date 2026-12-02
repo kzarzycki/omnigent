@@ -581,6 +581,25 @@ describe("custom agents settings capability", () => {
   );
 
   it.each([undefined, false, "true", true])(
+    "parses inbox_badge_setting strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ inbox_badge_setting: stored });
+      expect(parsed.inbox_badge_setting).toBe(stored === true);
+    },
+  );
+
+  it.each([
+    [undefined, "all"],
+    ["all", "all"],
+    ["approvals_only", "approvals_only"],
+    ["questions", "all"],
+    [7, "all"],
+  ])("parses inbox_badge_default %s as %s", async (stored, expected) => {
+    const parsed = await probe({ inbox_badge_default: stored });
+    expect(parsed.inbox_badge_default).toBe(expected);
+  });
+
+  it.each([undefined, false, "true", true])(
     "parses circuit_breaker_available strictly: %s",
     async (stored) => {
       const parsed = await probe({ circuit_breaker_available: stored });

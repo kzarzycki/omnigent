@@ -1020,9 +1020,11 @@ function SidebarImpl({
           (id !== activeConversationId || isExplicitlyUnread(id)),
       ).length,
   );
-  const inboxCount = sidebarData.inboxCount + unreadInboxCount;
-  const inboxCountIncomplete = sidebarData.inboxCountIncomplete;
-  const inboxCountCapped = sidebarData.inboxCountCapped;
+  // `approvals_only` is an exact count of what waits on a decision: no unread sessions, no "+".
+  const badgeCountsUnread = sidebarData.inboxBadgeMode !== "approvals_only";
+  const inboxCount = sidebarData.inboxCount + (badgeCountsUnread ? unreadInboxCount : 0);
+  const inboxCountIncomplete = badgeCountsUnread && sidebarData.inboxCountIncomplete;
+  const inboxCountCapped = badgeCountsUnread && sidebarData.inboxCountCapped;
 
   // The scrollable list container — used as the IntersectionObserver root for
   // infinite scroll (auto-loading the next page as the sentinel nears view).
