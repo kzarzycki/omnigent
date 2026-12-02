@@ -736,8 +736,8 @@ def allow_scheduled_task_tools(tools: list[str]) -> PolicyCallable:
 
     :param tools: Non-empty subset of :data:`SCHEDULED_TASK_APPROVAL_TOOLS`,
         e.g. ``["sys_scheduled_task_create", "sys_scheduled_task_update"]``.
-    :returns: A no-op ALLOW policy callable; the builder reads the spec's
-        ``tools`` argument to seed ``scheduled_task_opt_in``.
+    :returns: A no-op ALLOW policy callable; the engine reads the spec's
+        ``tools`` argument when the policy fires to seed ``scheduled_task_opt_in``.
     :raises ValueError: When ``tools`` is empty or names an unknown tool.
     """
     if not isinstance(tools, list) or not tools:

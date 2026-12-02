@@ -33,7 +33,6 @@ from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
 from omnigent.policies.builtins.safety import (
-    ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
     SCHEDULED_TASK_APPROVAL_TOOLS,
     SCHEDULED_TASK_GUARD_POLICY_NAME,
 )
@@ -126,24 +125,6 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
         arguments=None,
     ),
 )
-
-
-def _extract_scheduled_task_opt_in(specs: list[PolicySpec]) -> tuple[str, ...]:
-    """Collect scheduled-task tools opted in by ``allow_scheduled_task_tools`` specs."""
-    opted_in: set[str] = set()
-    for policy_spec in specs:
-        if (
-            not isinstance(policy_spec, FunctionPolicySpec)
-            or policy_spec.function is None
-            or policy_spec.function.path != ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH
-        ):
-            continue
-        raw_tools = (policy_spec.function.arguments or {}).get("tools")
-        if isinstance(raw_tools, list):
-            for tool in raw_tools:
-                if isinstance(tool, str) and tool in SCHEDULED_TASK_APPROVAL_TOOLS:
-                    opted_in.add(tool)
-    return tuple(sorted(opted_in))
 
 
 def _resolve_session_permission_mode(
@@ -936,7 +917,6 @@ def build_policy_engine(
     spec_harness = _executor.harness_kind
     harness = conv.harness_override if conv is not None and conv.harness_override else spec_harness
     permission_mode = _resolve_session_permission_mode(conv, harness=harness, executor=_executor)
-    scheduled_task_opt_in = _extract_scheduled_task_opt_in(all_policy_specs)
     # Pass the full ModelPricing so the engine can price cache-read and
     # cache-write tokens at their own rates via compute_llm_cost(). Check
     # provider config first for custom pricing (self-hosted models), then
@@ -1025,7 +1005,6 @@ def build_policy_engine(
         root_conversation_id=root_conversation_id,
         llm_client=llm_client,
         permission_mode=permission_mode,
-        scheduled_task_opt_in=scheduled_task_opt_in,
     )
 
 

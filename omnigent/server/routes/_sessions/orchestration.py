@@ -15954,6 +15954,7 @@ async def _handle_mcp_tools_call(
             )
 
         if call_result.action == PolicyAction.ASK:
+            ask_timeout = resolve_ask_timeout(engine, call_result)
             if broker_governs_ask:
                 approver_user = credential_user or (actor or {}).get("run_as")
                 if not approver_user:
@@ -15976,6 +15977,7 @@ async def _handle_mcp_tools_call(
                     harness=spec.executor.harness_kind,
                     reason=call_result.reason or "Approval required to run this tool",
                     arguments_preview=json.dumps(arguments, sort_keys=True)[:1024],
+                    timeout_seconds=float(ask_timeout),
                 )
                 if not decision.approved:
                     return _mcp_error_response(
@@ -16028,6 +16030,7 @@ async def _handle_mcp_tools_call(
                     message=call_result.reason or "Approval required to run this tool",
                     request_state=request_state,
                     session_id=session_id,
+                    ask_timeout=ask_timeout,
                 )
         else:
             # ALLOW — apply labels now that we know the action is not ASK.

@@ -302,7 +302,8 @@ def resolve_ask_timeout(
     else:
         timeout = engine.ask_timeout
     if (
-        result.deciding_policy == SCHEDULED_TASK_GUARD_POLICY_NAME
+        result.deciding_policies
+        and SCHEDULED_TASK_GUARD_POLICY_NAME in result.deciding_policies
         and engine.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
     ):
         # A skip-approval harness has no approval prompt of its own and gives

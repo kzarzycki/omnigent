@@ -24,6 +24,7 @@ from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runtime.policies.session_fence import FENCE_POLICY_NAME, session_fence_reason
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
+    FunctionPolicySpec,
     LabelDef,
     Phase,
     PolicyAction,
@@ -389,7 +390,7 @@ class PolicyEngine:
         ctx = replace(
             ctx,
             permission_mode=self.permission_mode,
-            scheduled_task_opt_in=self.scheduled_task_opt_in,
+            scheduled_task_opt_in=self._scheduled_task_opt_in_for(ctx),
         )
 
         for policy in self.policies:
@@ -504,6 +505,31 @@ class PolicyEngine:
             deciding_policies=[deciding_policy],
             deciding_policy_workspace_id=deciding_policy_workspace_id,
         )
+
+    def _scheduled_task_opt_in_for(self, ctx: EvaluationContext) -> tuple[str, ...]:
+        """Collect scheduled-task tools opted in by firing ``allow_scheduled_task_tools`` specs."""
+        from omnigent.policies.builtins.safety import (
+            ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+            SCHEDULED_TASK_APPROVAL_TOOLS,
+        )
+
+        opted_in: set[str] = set(self.scheduled_task_opt_in)
+        for policy in self.policies:
+            spec = policy.spec
+            if (
+                not isinstance(spec, FunctionPolicySpec)
+                or spec.function is None
+                or spec.function.path != ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH
+            ):
+                continue
+            if not self._should_fire(spec, ctx):
+                continue
+            raw_tools = (spec.function.arguments or {}).get("tools")
+            if isinstance(raw_tools, list):
+                for tool in raw_tools:
+                    if isinstance(tool, str) and tool in SCHEDULED_TASK_APPROVAL_TOOLS:
+                        opted_in.add(tool)
+        return tuple(sorted(opted_in))
 
     def _should_fire(
         self,

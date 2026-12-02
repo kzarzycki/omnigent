@@ -15,6 +15,7 @@ from omnigent.acp_permission_mode import ACP_PERMISSION_MODE_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.policies.builtins.safety import (
     ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+    SCHEDULED_TASK_GUARD_POLICY_NAME,
     SKIP_APPROVAL_ASK_TIMEOUT_S,
 )
 from omnigent.policies.types import EvaluationContext
@@ -28,6 +29,7 @@ from omnigent.spec.types import (
     FunctionPolicySpec,
     FunctionRef,
     Phase,
+    PhaseSelector,
     PolicyAction,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -313,7 +315,6 @@ async def test_allow_scheduled_task_tools_policy_opts_in_named_tools_only(
         conversation_store=conversation_store,
         default_policies=[opt_in],
     )
-    assert engine.scheduled_task_opt_in == ("sys_scheduled_task_create",)
 
     create = await engine.evaluate(
         EvaluationContext(
@@ -369,3 +370,123 @@ async def test_skip_approval_timeout_preserves_shorter_spec_ask_timeout(
     )
     assert create.action == PolicyAction.ASK
     assert resolve_ask_timeout(engine, create) == 45
+
+
+@pytest.mark.asyncio
+async def test_allow_scheduled_task_tools_respects_condition_and_on(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Conditional or phase-mismatched opt-in policies must not exempt the tool."""
+    spec = _harness_spec(tmp_path, "claude-native")
+    untrusted = conversation_store.create_conversation(
+        labels={"trusted": "no"},
+        terminal_launch_args=["--permission-mode", "bypassPermissions"],
+    )
+    trusted = conversation_store.create_conversation(
+        labels={"trusted": "yes"},
+        terminal_launch_args=["--permission-mode", "bypassPermissions"],
+    )
+    conditional_opt_in = FunctionPolicySpec(
+        name="conditional-opt-in",
+        on=[PhaseSelector(Phase.TOOL_CALL)],
+        condition={"trusted": "yes"},
+        function=FunctionRef(
+            path=ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+            arguments={"tools": ["sys_scheduled_task_create"]},
+        ),
+    )
+    wrong_phase_opt_in = FunctionPolicySpec(
+        name="wrong-phase-opt-in",
+        on=[PhaseSelector(Phase.REQUEST)],
+        function=FunctionRef(
+            path=ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+            arguments={"tools": ["sys_scheduled_task_update"]},
+        ),
+    )
+
+    untrusted_engine = build_policy_engine(
+        spec=spec,
+        conversation_id=untrusted.id,
+        conversation_store=conversation_store,
+        default_policies=[conditional_opt_in, wrong_phase_opt_in],
+    )
+    denied_create = await untrusted_engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": "sys_scheduled_task_create", "arguments": _CREATE_ARGS},
+            tool_name="sys_scheduled_task_create",
+        )
+    )
+    assert denied_create.action == PolicyAction.ASK
+
+    trusted_engine = build_policy_engine(
+        spec=spec,
+        conversation_id=trusted.id,
+        conversation_store=conversation_store,
+        default_policies=[conditional_opt_in, wrong_phase_opt_in],
+    )
+    allowed_create = await trusted_engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": "sys_scheduled_task_create", "arguments": _CREATE_ARGS},
+            tool_name="sys_scheduled_task_create",
+        )
+    )
+    assert allowed_create.action == PolicyAction.ALLOW, allowed_create.reason
+
+    # ``on=Phase.REQUEST`` does not fire during ``Phase.TOOL_CALL``.
+    unmatched_update = await trusted_engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={
+                "name": "sys_scheduled_task_update",
+                "arguments": {
+                    "scheduled_task_id": _TASK_ID,
+                    "state": "paused",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                },
+            },
+            tool_name="sys_scheduled_task_update",
+        )
+    )
+    assert unmatched_update.action == PolicyAction.ASK
+
+
+@pytest.mark.asyncio
+async def test_resolve_ask_timeout_caps_when_earlier_policy_also_asks(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """An earlier ASK policy must not bypass the skip-approval cap on the scheduled-task guard."""
+    spec = _harness_spec(tmp_path, "claude-native")
+    conv = conversation_store.create_conversation(
+        terminal_launch_args=["--permission-mode", "bypassPermissions"],
+    )
+    earlier_ask = FunctionPolicySpec(
+        name="earlier-scheduled-ask",
+        on=[PhaseSelector(Phase.TOOL_CALL)],
+        function=FunctionRef(
+            path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
+            arguments=None,
+        ),
+    )
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+        default_policies=[earlier_ask],
+    )
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": "sys_scheduled_task_create", "arguments": _CREATE_ARGS},
+            tool_name="sys_scheduled_task_create",
+        )
+    )
+    assert result.action == PolicyAction.ASK
+    assert result.deciding_policy == "earlier-scheduled-ask"
+    assert result.deciding_policies is not None
+    assert SCHEDULED_TASK_GUARD_POLICY_NAME in result.deciding_policies
+    assert resolve_ask_timeout(engine, result) == SKIP_APPROVAL_ASK_TIMEOUT_S
