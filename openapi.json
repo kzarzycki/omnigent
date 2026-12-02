@@ -5568,6 +5568,75 @@
         "title": "InProgressEvent",
         "type": "object"
       },
+      "InboxBadgeResponse": {
+        "description": "The caller's Inbox badge choice beside the server default and what applies.",
+        "properties": {
+          "default": {
+            "enum": [
+              "all",
+              "approvals_only"
+            ],
+            "title": "Default",
+            "type": "string"
+          },
+          "effective": {
+            "enum": [
+              "all",
+              "approvals_only"
+            ],
+            "title": "Effective",
+            "type": "string"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "all",
+                  "approvals_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          }
+        },
+        "required": [
+          "mode",
+          "default",
+          "effective"
+        ],
+        "title": "InboxBadgeResponse",
+        "type": "object"
+      },
+      "InboxBadgeSetting": {
+        "additionalProperties": false,
+        "description": "The caller's own sidebar Inbox badge choice; `null` follows the server default.",
+        "properties": {
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "all",
+                  "approvals_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "InboxBadgeSetting",
+        "type": "object"
+      },
       "InboxChartV1": {
         "additionalProperties": false,
         "description": "Version 1 of the chart an Inbox item can carry.",
@@ -6859,6 +6928,19 @@
             ],
             "description": "Cumulative output (completion) tokens, e.g. `3400`. `None` when not recorded.",
             "title": "Output Tokens"
+          },
+          "reasoning_output_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of `output_tokens`, the reasoning tokens, e.g. `900`. A subset, not additional. `None` when the harness reports none.",
+            "title": "Reasoning Output Tokens"
           },
           "total_cost_usd": {
             "anyOf": [
@@ -9424,6 +9506,20 @@
           },
           "harness_install_enabled": {
             "title": "Harness Install Enabled",
+            "type": "boolean"
+          },
+          "inbox_badge_default": {
+            "default": "all",
+            "enum": [
+              "all",
+              "approvals_only"
+            ],
+            "title": "Inbox Badge Default",
+            "type": "string"
+          },
+          "inbox_badge_setting": {
+            "default": false,
+            "title": "Inbox Badge Setting",
             "type": "boolean"
           },
           "inbox_items_available": {
@@ -34964,6 +35060,68 @@
         "summary": "Put Settings",
         "tags": [
           "circuit_breaker"
+        ]
+      }
+    },
+    "/v1/settings/inbox-badge": {
+      "get": {
+        "description": "Read the caller's Inbox badge choice and the server default.",
+        "operationId": "get_inbox_badge_v1_settings_inbox_badge_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxBadgeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Inbox Badge",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Save the caller's Inbox badge choice; `null` clears it.",
+        "operationId": "save_inbox_badge_v1_settings_inbox_badge_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxBadgeSetting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxBadgeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Inbox Badge",
+        "tags": [
+          "settings"
         ]
       }
     },

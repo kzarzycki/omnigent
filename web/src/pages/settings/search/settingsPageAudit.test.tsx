@@ -402,11 +402,12 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
   url: "/v1/proactive-agent/prompt",
   body: { prompt: "Be useful.", default_prompt: "Be useful.", overridden: false },
 };
+const INBOX_BADGE_OFF = "The server doesn't store an Inbox badge choice.";
 const THINKING_SUMMARIES_OFF = "The server doesn't offer thinking summaries.";
 const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
 const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
-const GENERAL_WEB_HIDES_WITH_SUMMARIES = {
+const GENERAL_WEB_HIDES_CORE = {
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
   "floating-composer-shortcut": DESKTOP_ONLY,
@@ -416,6 +417,14 @@ const GENERAL_WEB_HIDES_WITH_SUMMARIES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+};
+const GENERAL_WEB_HIDES_WITH_SUMMARIES = {
+  ...GENERAL_WEB_HIDES_CORE,
+  "inbox-badge": INBOX_BADGE_OFF,
+};
+const GENERAL_WEB_HIDES_WITH_BADGE = {
+  ...GENERAL_WEB_HIDES_CORE,
+  "thinking-summaries": THINKING_SUMMARIES_OFF,
 };
 const GENERAL_WEB_HIDES = {
   ...GENERAL_WEB_HIDES_WITH_SUMMARIES,
@@ -747,6 +756,29 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     routes: [
       { url: "/v1/settings/thinking-summaries", body: { detail: "Unavailable" }, status: 503 },
     ],
+  },
+  {
+    section: "general",
+    scenario: "web › inbox badge offered",
+    info: { inbox_badge_setting: true },
+    ready: [{ row: "inbox-badge" }],
+    hides: GENERAL_WEB_HIDES_WITH_BADGE,
+    states: { "session-title-instructions": ["loaded"] },
+    routes: [
+      {
+        url: "/v1/settings/inbox-badge",
+        body: { mode: null, default: "all", effective: "all" },
+      },
+    ],
+  },
+  {
+    section: "general",
+    scenario: "web › inbox badge failed to load",
+    info: { inbox_badge_setting: true },
+    ready: ["Couldn't load your Inbox badge setting."],
+    hides: GENERAL_WEB_HIDES_WITH_BADGE,
+    states: { "session-title-instructions": ["loaded"], "inbox-badge": ["load failed"] },
+    routes: [{ url: "/v1/settings/inbox-badge", body: { detail: "Unavailable" }, status: 503 }],
   },
   {
     section: "git",

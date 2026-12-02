@@ -77,6 +77,28 @@ export const THINKING_SUMMARIES_ENTRY = settingsEntry({
   presence: { retry: { states: ["load failed"] } },
 });
 
+export const INBOX_BADGE_ENTRY = settingsEntry({
+  id: "inbox-badge",
+  section: "general",
+  available: (availability) => availability.inboxBadge,
+  label: "Inbox badge counts",
+  description:
+    "What the number on the sidebar's Inbox counts: only the questions and approvals waiting on you, or everything unread. The Inbox page itself always lists everything.",
+  keywords: [
+    "inbox",
+    "badge",
+    "count",
+    "sidebar",
+    "notifications",
+    "unread",
+    "approvals",
+    "questions",
+  ],
+  choices: ["Questions & approvals", "All unread"],
+  parts: { retry: "Retry loading Inbox badge setting" },
+  presence: { retry: { states: ["load failed"] } },
+});
+
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   id: "open-subagents-in-panel",
   section: "general",
@@ -259,6 +281,7 @@ export const GENERAL_SETTINGS = [
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   KEEP_THINKING_EXPANDED_ENTRY,
   THINKING_SUMMARIES_ENTRY,
+  INBOX_BADGE_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,

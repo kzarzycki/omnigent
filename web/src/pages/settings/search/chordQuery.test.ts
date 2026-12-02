@@ -353,6 +353,7 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   thinkingSummaries: true,
+  inboxBadge: true,
 };
 
 describe("chord results in Settings search", () => {

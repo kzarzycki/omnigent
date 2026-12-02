@@ -1,4 +1,4 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { ArrowUpCircleIcon, Loader2Icon } from "lucide-react";
 import {
   useHosts,
@@ -114,26 +114,32 @@ function requiredFromLabel(isoDate: string): string {
     : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
-function bannerCopy(host: Host, update: HostUpdate): { title: string; body: string } {
-  const how = update.command
+// A host that updates itself says what the restart does on its own line under the buttons.
+function bannerCopy(
+  host: Host,
+  update: HostUpdate,
+  selfUpdates: boolean,
+): { title: string; body: string } {
+  const command = selfUpdates ? null : update.command;
+  const how = command
     ? `Run this on ${host.name} to update it.`
     : `Update ${host.name} to continue.`;
   if (update.required) {
     return {
       title: `${host.name} must update to start new sessions.`,
-      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how} Running sessions are not affected.`,
+      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions are not affected."}`,
     };
   }
   if (update.minimum && update.required_from) {
     return {
       title: `${host.name} must update by ${requiredFromLabel(update.required_from)}.`,
-      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how} Running sessions will keep running.`,
+      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions will keep running."}`,
     };
   }
   return {
     title: `Omnigent ${update.target} is available for ${host.name}.`,
     body: `It runs ${update.current}. ${
-      update.command
+      command
         ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
         : `Update ${host.name} to get the latest fixes.`
     }`,
@@ -197,10 +203,17 @@ export function HostUpdateBanner({
   updatePending?: boolean;
   hasPinnedAbove?: boolean;
 }) {
-  const { title, body } = bannerCopy(host, update);
   const progress = update.progress ?? null;
   const updating = progress?.state === "updating";
   const canUpdate = Boolean(update.can_update && onUpdate);
+  // A host that updates itself shows the command only behind "Or run it by hand".
+  const inlineCommand = canUpdate ? null : update.command;
+  const { title, body } = bannerCopy(host, update, canUpdate);
+  // The host whose by-hand command is revealed: another host's banner starts hidden.
+  const [manualCommandHost, setManualCommandHost] = useState<string | null>(null);
+  const showManualCommand = manualCommandHost === host.host_id;
+  const didNotUpdate = progress?.state === "failed" || progress?.state === "finished";
+  const shownCommand = inlineCommand ?? (didNotUpdate && showManualCommand ? update.command : null);
   return (
     <div
       role="status"
@@ -243,9 +256,9 @@ export function HostUpdateBanner({
               {updateError}
             </p>
           )}
-          {!updating && update.command && (
+          {!updating && shownCommand && (
             <div className="mt-1.5 flex flex-wrap gap-2">
-              <CommandCopyButton command={update.command} />
+              <CommandCopyButton command={shownCommand} />
             </div>
           )}
           <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
@@ -254,7 +267,10 @@ export function HostUpdateBanner({
                 type="button"
                 className="font-medium underline underline-offset-2 hover:no-underline"
                 disabled={updatePending}
-                onClick={onUpdate}
+                onClick={() => {
+                  setManualCommandHost(null);
+                  onUpdate?.();
+                }}
               >
                 {progress ? "Try again" : "Update now"}
               </button>
@@ -268,7 +284,23 @@ export function HostUpdateBanner({
                 Not now
               </button>
             )}
+            {canUpdate && didNotUpdate && update.command && !showManualCommand && (
+              <button
+                type="button"
+                className="underline underline-offset-2 hover:no-underline"
+                onClick={() => setManualCommandHost(host.host_id)}
+              >
+                Or run it by hand
+              </button>
+            )}
           </div>
+          {canUpdate && !updating && (
+            <p className="mt-1.5 text-muted-foreground" data-testid="host-update-keeps-runners">
+              {update.keeps_runners
+                ? "Running sessions keep going through the restart."
+                : "Restarting stops running sessions mid-turn; they resume on your next message."}
+            </p>
+          )}
         </div>
       </div>
     </div>

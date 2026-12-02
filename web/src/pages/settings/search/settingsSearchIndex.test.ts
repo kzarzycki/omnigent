@@ -65,6 +65,7 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   thinkingSummaries: true,
+  inboxBadge: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -82,6 +83,7 @@ const HIDDEN: SettingsAvailability = {
   floatingPanes: false,
   proactiveAgent: false,
   thinkingSummaries: false,
+  inboxBadge: false,
 };
 
 const targets = settingsSearchTargets(

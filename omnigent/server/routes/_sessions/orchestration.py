@@ -2204,6 +2204,11 @@ def _record_usage_metrics(
         names["harness"] = _resolve_harness(conv)
         names["role"] = (conv.labels or {}).get("omni.role")
         names["pr"] = (conv.labels or {}).get("omni.pr")
+        # The ``omni.repo`` label, else the first workspace repo the sandbox was built
+        # from: both ride on the row already read, so this adds no query.
+        names["repo"] = (conv.labels or {}).get("omni.repo") or usage_metrics.repo_from_workspace(
+            next(iter(read_managed_repo_workspaces(conv.labels or {})), None)
+        )
         if conv.host_id and _globals._host_store is not None:
             host = _globals._host_store.get_host(conv.host_id)
             names["host_name"] = host.name if host else None
@@ -2669,6 +2674,10 @@ def _persist_native_cumulative_usage(
       so :func:`compute_llm_cost` prices it at the cache-read rate rather
       than the full input rate. Absent for harnesses that don't report it;
       a token report that omits it keeps the persisted cached count.
+    - ``cumulative_reasoning_output_tokens`` — the reasoning part of
+      ``cumulative_output_tokens`` (e.g. codex-native's
+      ``tokenUsage.total.reasoningOutputTokens``). A subset: output, totals and
+      pricing are unchanged. Absent for harnesses that report none.
     - ``model`` — LLM model id to price with (e.g. ``"databricks-gpt-5-5"``);
       falls back to the agent spec's model when absent.
     - ``subagent_costs_usd`` — display-only per-child estimates, e.g.
@@ -2702,6 +2711,9 @@ def _persist_native_cumulative_usage(
     ccache = _coerce_cumulative_field(data, "cumulative_cache_read_input_tokens", numeric=False)
     ccreate = _coerce_cumulative_field(
         data, "cumulative_cache_creation_input_tokens", numeric=False
+    )
+    creasoning = _coerce_cumulative_field(
+        data, "cumulative_reasoning_output_tokens", numeric=False
     )
     rate_limits = _coerce_rate_limits(data)
     subagent_costs = _subagent_costs_from_report(data)
@@ -2779,6 +2791,9 @@ def _persist_native_cumulative_usage(
         current["input_tokens"] = int(cin) - cached - created
     if cout is not None:
         current["output_tokens"] = cout
+    if creasoning is not None and "output_tokens" in current:
+        # Reasoning is part of output, never more; it changes no total or price.
+        current["reasoning_output_tokens"] = min(int(creasoning), int(current["output_tokens"]))
     if cin is not None or cout is not None:
         # ``total_tokens`` reflects the full input (non-cached + cached) plus
         # output, so the split above doesn't shrink the displayed total.

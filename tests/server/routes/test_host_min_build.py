@@ -224,6 +224,7 @@ class TestBannerNotice:
             "target": "c25ddceb8",
             "command": None,
             "can_update": False,
+            "keeps_runners": False,
             "progress": None,
         }
 

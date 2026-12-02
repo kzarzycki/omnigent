@@ -197,6 +197,8 @@ export interface SettingsAvailability {
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
   thinkingSummaries: boolean;
+  /** The server stores each user's sidebar Inbox badge choice. */
+  inboxBadge: boolean;
 }
 
 export interface SettingsEntry {

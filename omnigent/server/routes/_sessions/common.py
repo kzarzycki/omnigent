@@ -1013,6 +1013,8 @@ _MODEL_TOKEN_KEYS = (
     "total_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
+    # A subset of output_tokens (Codex), tracked per model like the rest.
+    "reasoning_output_tokens",
 )
 
 

@@ -3,11 +3,17 @@
 The counters take each write's growth, so a metrics backend can chart tokens
 and USD over time without reading the database. Labels stay low-cardinality:
 model, token type, rate-limit window, the session's harness, host, agent and
-project names and its owner, never a session id.
+project names, its repo and its owner, never a session id.
+
+The ``reasoning`` token type is "of which": reasoning tokens are a subset of
+``output`` (which stays as the harness reported it), so summing every
+``token.type`` double-counts them. Harnesses that report no reasoning emit no
+``reasoning`` series.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
@@ -31,7 +37,32 @@ _TOKEN_TYPES = {
     "cache_read_input_tokens": "cache_read",
     "cache_creation_input_tokens": "cache_creation",
     "output_tokens": "output",
+    # A subset of "output", not additional to it.
+    "reasoning_output_tokens": "reasoning",
 }
+
+_REPO_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+_REPO_FROM_WORKSPACE = re.compile(
+    rf"^(?:[a-z][a-z0-9+.-]*://(?:[^/@]+@)?[^/]+/|[^/@\s]+@[^:/\s]+:)"
+    rf"(?P<repo>{_REPO_NAME}/{_REPO_NAME})/?(?:#.*)?$"
+)
+
+
+def repo_from_workspace(workspace: str | None) -> str:
+    """
+    Reduce a repository workspace to its low-cardinality ``owner/name``.
+
+    :param workspace: A managed session's raw workspace, ``<url>[#<branch>]``,
+        e.g. ``"https://github.com/o/r.git#main"`` or
+        ``"git@github.com:o/r.git"``.
+    :returns: ``"o/r"``, or ``""`` when it is not a repository reference (never a
+        guess, e.g. a local path).
+    """
+    match = _REPO_FROM_WORKSPACE.match((workspace or "").strip())
+    if match is None:
+        return ""
+    repo = match.group("repo")
+    return repo.removesuffix(".git")
 
 
 @lru_cache(maxsize=1)
@@ -68,6 +99,7 @@ def record_usage_growth(
     role: str | None = None,
     pr: str | None = None,
     user: str | None = None,
+    repo: str | None = None,
 ) -> None:
     """
     Add one ``session_usage`` write's growth to the token and cost counters.
@@ -86,6 +118,8 @@ def record_usage_growth(
         none.
     :param user: The session owner's user id, e.g. ``"alice"``; ``unknown``
         when it has none.
+    :param repo: The session's repository as ``owner/name``, e.g. ``"o/r"``; empty
+        when it has none.
     """
     tokens, cost, _, _ = _instruments()
     labels = {
@@ -97,6 +131,7 @@ def record_usage_growth(
         "omnigent.role": role or "other",
         "omnigent.pr": pr or "",
         "omnigent.user": user or "unknown",
+        "omnigent.repo": repo or "",
     }
     for key, token_type in _TOKEN_TYPES.items():
         amount = growth.get(key)
