@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   CheckCircle2Icon,
   ChevronDownIcon,
@@ -263,10 +264,21 @@ export const SettingsHarnessesSection = () => {
                     agents={availableAgents}
                     pending={updateHostDefaultAgent.isPending}
                     onSelect={(defaultAgent) =>
-                      updateHostDefaultAgent.mutate({
-                        hostId: selectedHost.host_id,
-                        defaultAgent,
-                      })
+                      updateHostDefaultAgent.mutate(
+                        {
+                          hostId: selectedHost.host_id,
+                          defaultAgent,
+                        },
+                        {
+                          onError: (error) => {
+                            toast.error(
+                              error instanceof Error
+                                ? error.message
+                                : "Could not update default agent.",
+                            );
+                          },
+                        },
+                      )
                     }
                   />
                 )}

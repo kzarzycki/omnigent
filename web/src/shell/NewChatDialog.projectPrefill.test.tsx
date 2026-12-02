@@ -1878,4 +1878,34 @@ describe("host default agent priority", () => {
     );
     expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Codex/);
   });
+
+  it("overrides the host default when the user explicitly picks the browser's last-used agent", async () => {
+    searchParams = new URLSearchParams("");
+    writeLastAgentId("ag_claude");
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify({ host_bridge: [REPO] }));
+    setHostDefaultFixtures({
+      host_id: "host_bridge",
+      name: "bridge-1",
+      owner: "alice",
+      status: "online",
+      default_agent: "claude-cloud",
+      configured_harnesses: { "claude-native": true, "codex-native": true },
+    });
+    renderLanding();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Claude Cloud"),
+    );
+
+    selectAgent("ag_claude");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        /Claude Code/,
+      ),
+    );
+
+    const body = await submitAndReadBody();
+    expect(body.agent_id).toBe("ag_claude");
+  });
 });

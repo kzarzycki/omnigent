@@ -2893,7 +2893,7 @@ function NewChatLandingContent({
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
     () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
   );
-  const agentExplicitlySelectedRef = useRef(false);
+  const [agentExplicitlySelected, setAgentExplicitlySelected] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
     () => restoredDraft?.selectedHostId ?? siblingSource?.hostId ?? null,
   );
@@ -3377,7 +3377,7 @@ function NewChatLandingContent({
     setSandboxProfile(null);
     setSelectedHostId(null);
     setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
-    agentExplicitlySelectedRef.current = false;
+    setAgentExplicitlySelected(false);
     setWorkspace("");
     setBranchName("");
     setAutoSeededBranch("");
@@ -3678,10 +3678,7 @@ function NewChatLandingContent({
         agentList.some((a) => a.id === prefillConfig.launchAgentId)) ||
       (prefillConfig.agentId != null && prefillConfig.agentId.trim() !== ""));
   const hostDefaultApplies =
-    !sandboxSelected &&
-    !agentExplicitlySelectedRef.current &&
-    !hasProjectSavedAgent &&
-    selectedHost != null;
+    !sandboxSelected && !agentExplicitlySelected && !hasProjectSavedAgent && selectedHost != null;
   const hostDefaultResolution = useMemo(
     () =>
       hostDefaultApplies
@@ -3695,7 +3692,7 @@ function NewChatLandingContent({
     hostDefaultResolution.status !== "ready" &&
     projectParam === "" &&
     !sandboxSelected &&
-    !agentExplicitlySelectedRef.current &&
+    !agentExplicitlySelected &&
     rememberedNativeAgent != null &&
     rememberedHarnessResolution.source === "fallback"
       ? rememberedHarnessResolution
@@ -6183,7 +6180,7 @@ function NewChatLandingContent({
   // so a return visit starts on Smart Routing again. A restored sentinel with no
   // row behind it degrades to the default pick (see the guard above).
   const handleSelectSmartRoutingHarness = () => {
-    agentExplicitlySelectedRef.current = true;
+    setAgentExplicitlySelected(true);
     setSmartRoutingDropped(null);
     const placeholder = smartRoutingWrappers.claude;
     if (placeholder == null) return;
@@ -6201,7 +6198,7 @@ function NewChatLandingContent({
   // returning user lands on the harness they used last); explicit picks
   // persist via localStorage.
   const handleSelectAgent = (agent: AvailableAgent) => {
-    agentExplicitlySelectedRef.current = true;
+    setAgentExplicitlySelected(true);
     setSmartRoutingDropped(null);
     if (agent.id !== effectiveAgentId) {
       const remembered = readLastHarness(agent.id);
@@ -6233,7 +6230,7 @@ function NewChatLandingContent({
     }
   };
   const handleSelectPending = () => {
-    agentExplicitlySelectedRef.current = true;
+    setAgentExplicitlySelected(true);
     setPickerEdits(null);
     agentFromConfigRef.current = false;
     setPickedAgentId(PENDING_AGENT_ID);
