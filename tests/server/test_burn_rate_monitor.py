@@ -193,6 +193,9 @@ class _NoActions:
     async def interrupt(self, session_id: str) -> bool:
         raise AssertionError("nothing should trip")
 
+    async def warn(self, session_id: str, message: str) -> bool:
+        raise AssertionError("nothing should warn")
+
     async def hard_stop(self, session_id: str) -> bool:
         raise AssertionError("nothing should trip")
 

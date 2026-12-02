@@ -179,7 +179,10 @@ _STAGE_RANK = {"warn": 0, "interrupt": 1, "escalate_stop": 2}
 
 
 class BreakerActions(Protocol):
-    """The server's interrupt and hard-stop primitives, injectable for tests."""
+    """The server's warn, interrupt and hard-stop primitives, injectable for tests."""
+
+    async def warn(self, session_id: str, message: str) -> bool:
+        """Inject an in-band warning into an active turn; ``False`` when idle."""
 
     async def interrupt(self, session_id: str) -> bool:
         """Interrupt the session's active turn; ``True`` when a runner took it."""
@@ -701,6 +704,14 @@ class CircuitBreaker:
                 action="warn", signal=trip.signal, scope=trip.scope, mode=mode_name
             )
             logger.warning("burn-rate warning: %s", _describe(trip))
+            if (
+                mode is BreakerMode.ENFORCE
+                and self.fence_in_memory(trip.root_conversation_id) is None
+            ):
+                targets = self._select_warn_targets(trip)
+                if self._spawn(self._warn(trip, targets)):
+                    self._post_card("warn", trip, trip.root_conversation_id, mode_name)
+                    return
             self._emit(trip.root_conversation_id, "warn", trip, mode_name, targets=[])
             self._post_card("warn", trip, trip.root_conversation_id, mode_name)
             return
@@ -740,6 +751,39 @@ class CircuitBreaker:
         logger.error("burn-rate circuit breaker tripped: %s", _describe(trip))
         self._spawn(self._cut(trip, fences, sessions))
         return True
+
+    def _select_warn_targets(self, trip: _Trip) -> list[str]:
+        """Active or offending sessions under the triggering root to warn in-band."""
+        setting = self.setting
+        snap = self.backend.snapshot_session(
+            trip.root_conversation_id, setting.window_seconds, setting.retry.window_seconds
+        )
+        targets: list[str] = []
+        if trip.offender_session_id:
+            targets.append(trip.offender_session_id)
+        if snap is not None:
+            for sid in snap.active_session_ids:
+                if sid not in targets:
+                    targets.append(sid)
+        if not targets:
+            targets.append(trip.root_conversation_id)
+        return targets
+
+    async def _warn(self, trip: _Trip, targets: list[str]) -> None:
+        """Inject a warning into active session(s) and emit the warn event."""
+        warn_action: Callable[[str, str], Awaitable[bool]] | None = getattr(
+            self._actions, "warn", None
+        )
+        delivered: list[str] = []
+        if callable(warn_action) and targets:
+            message = _warn_message(trip)
+
+            async def deliver(session_id: str) -> bool:
+                return bool(await warn_action(session_id, message))
+
+            results = await asyncio.gather(*(self._safely(deliver, sid) for sid in targets))
+            delivered = [sid for sid, ok in zip(targets, results, strict=True) if ok]
+        self._emit(trip.root_conversation_id, "warn", trip, "enforce", targets=delivered)
 
     def _select_targets(self, trip: _Trip) -> tuple[list[str], dict[str, list[str]]]:
         """Roots to fence and the sessions to interrupt under each."""
@@ -1001,7 +1045,7 @@ class CircuitBreaker:
         if self._notifier is not None and incident is not None:
             await asyncio.to_thread(self._notifier.resolve, root, incident.id, owner)
 
-    def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> None:
+    def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> bool:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -1009,16 +1053,17 @@ class CircuitBreaker:
             if loop is None or not loop.is_running():
                 coroutine.close()
                 logger.error("circuit breaker has no event loop to run a task on; skipping it")
-                return
+                return False
             future = asyncio.run_coroutine_threadsafe(coroutine, loop)
             with self._lock:
                 self._tasks.add(future)
             future.add_done_callback(self._task_done)
-            return
+            return True
         task = asyncio.ensure_future(coroutine)
         with self._lock:
             self._tasks.add(task)
         task.add_done_callback(self._task_done)
+        return True
 
     def _task_done(self, task: Any) -> None:
         with self._lock:
@@ -1261,6 +1306,16 @@ def _describe(trip: _Trip) -> str:
     )
 
 
+def _warn_message(trip: _Trip) -> str:
+    """Actionable warning injected into an active turn before the breaker fences it."""
+    return (
+        f"[Burn-rate circuit breaker warning] {_describe(trip)}. "
+        "If burn reaches the limit, this session will be interrupted and fenced. "
+        "Change strategy now: stop repeating failing calls, narrow or avoid large "
+        "redundant reads, batch remaining work, or summarize progress and pause cleanly."
+    )
+
+
 def _describe_signal(
     scope: str, signal: str, value: float, threshold: float, window_seconds: float
 ) -> str:
@@ -1303,6 +1358,54 @@ class ServerBreakerActions:
         self._runner_router = runner_router
         self._host_registry = host_registry
         self._agent_store = agent_store
+
+    async def warn(self, session_id: str, message: str) -> bool:
+        """Inject an in-band warning into an active turn without waking an idle session."""
+        from omnigent.server.routes.sessions import _get_runner_client, _session_status_cache
+
+        cached_status = _session_status_cache.get(session_id)
+        if cached_status is not None and cached_status != "running":
+            logger.debug(
+                "breaker warn skipped for %s: session status is %s",
+                session_id,
+                cached_status,
+                extra={"session_id": session_id},
+            )
+            return False
+        client = await _get_runner_client(session_id, self._runner_router, for_control=True)
+        if client is None:
+            logger.debug(
+                "breaker warn skipped for %s: no connected runner",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return False
+        try:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "steer_active_turn",
+                    "content": [{"type": "input_text", "text": message}],
+                },
+                timeout=5.0,
+            )
+        except Exception:
+            logger.debug(
+                "breaker warn failed for %s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return False
+        if 200 <= response.status_code < 300:
+            return True
+        logger.debug(
+            "breaker warn not delivered for %s: runner returned %d",
+            session_id,
+            response.status_code,
+            extra={"session_id": session_id},
+        )
+        return False
 
     async def interrupt(self, session_id: str) -> bool:
         """Cancel the session's active turn the way the interrupt event does."""
