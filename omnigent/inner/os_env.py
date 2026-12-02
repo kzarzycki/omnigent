@@ -471,7 +471,9 @@ class _HelperProcessClient:
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
         relaunch_when_stale: bool = False,
+        egress_session_id: str | None = None,
     ) -> None:
+        self._egress_session_id = egress_session_id
         self._copy_on_write_environment = copy_on_write_environment
         self._relaunch_when_stale = relaunch_when_stale
         self.cwd = cwd
@@ -1202,6 +1204,7 @@ class _HelperProcessClient:
             tmpdir=self._tmpdir,
             allow_private_destinations=self._egress_allow_private_destinations,
             require_auth=True,
+            session_id=self._egress_session_id,
             credential_rewrites=credential_rewrites,
             model_access=self._model_access,
             request_body_transform=gateway_body_transform(self._model_access.base_url)
@@ -1279,6 +1282,9 @@ class CallerProcessOSEnvironment(OSEnvironment):
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None
     _owns_copy_on_write: bool = False
     _relaunch_when_stale: bool = False
+    # The session this environment serves; its egress proxy asks that session's owner about
+    # requests no rule allows (see :mod:`omnigent.inner.egress.ask_owner`).
+    _egress_session_id: str | None = None
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
         self.sandbox = self._helper.isolate_model_credentials(access)
@@ -1316,6 +1322,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
             egress_allow_private_destinations=self._egress_allow_private_destinations,
             copy_on_write_environment=self._copy_on_write_environment,
             relaunch_when_stale=self._relaunch_when_stale,
+            egress_session_id=self._egress_session_id,
         )
 
     async def read(
@@ -1501,8 +1508,12 @@ def create_os_environment(
     additional_read_roots: Sequence[Path] = (),
     relaunch_when_stale: bool = False,
     model_access: ClaudeModelAccess | None = None,
+    egress_session_id: str | None = None,
 ) -> OSEnvironment | None:
     """Instantiate the configured OS environment.
+
+    :param egress_session_id: The session served, so an egress-filtered helper can ask its
+        owner about unlisted requests when the ``egress_ask_owner`` feature is on.
 
     :param relaunch_when_stale: Relaunch the helper before a request once a
         fresh launch would have different mounts or inherited environment
@@ -1553,6 +1564,7 @@ def create_os_environment(
         _egress_rules=egress_rules,
         _egress_allow_private_destinations=egress_allow_private,
         _relaunch_when_stale=relaunch_when_stale,
+        _egress_session_id=egress_session_id,
     )
     if model_access is not None:
         environment.isolate_model_credentials(model_access)
