@@ -13,8 +13,10 @@ import {
   startHarnessLogin,
   useDetectedCredentials,
   useHostModelOptions,
+  updateHost,
   useHosts,
   useRefreshHarnessAccounts,
+  useUpdateHost,
   useInstallHarness,
   useInstallingHarnesses,
   useStoreCredential,
@@ -1110,6 +1112,82 @@ describe("useStoreCredential", () => {
     ]);
     expect(hosts?.[0].configured_harnesses?.["codex-native"]).toBe(true);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["detected-credentials", "host_1"] });
+  });
+});
+
+describe("updateHost", () => {
+  it("POSTs to the encoded host's update route", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({}, 202));
+    await updateHost("host/1 a");
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/hosts/host%2F1%20a/update");
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
+  });
+
+  it("throws the server's refusal on a non-OK response", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ detail: "an update is already running" }, 409));
+    await expect(updateHost("host_1")).rejects.toBeInstanceOf(ApiError);
+  });
+});
+
+describe("useUpdateHost", () => {
+  it("invalidates the hosts list once the request settles", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function sharedWrapper({ children }: { children: ReactNode }) {
+      return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    }
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    fetchMock.mockResolvedValueOnce(mockResponse({}, 202));
+    const { result } = renderHook(() => useUpdateHost("host_1"), { wrapper: sharedWrapper });
+    result.current.mutate();
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["hosts"] });
+  });
+
+  it("invalidates the hosts list on failure too", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function sharedWrapper({ children }: { children: ReactNode }) {
+      return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    }
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    fetchMock.mockResolvedValueOnce(mockResponse({ detail: "no" }, 409));
+    const { result } = renderHook(() => useUpdateHost("host_1"), { wrapper: sharedWrapper });
+    result.current.mutate();
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["hosts"] });
+  });
+});
+
+describe("useHosts fastPoll", () => {
+  it("refetches every 3 seconds when fastPoll is set", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fetchMock.mockImplementation(async () => mockResponse({ data: [] }));
+      const { unmount } = renderHook(() => useHosts({ fastPoll: true }), { wrapper });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2));
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refetch within 3 seconds without fastPoll", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fetchMock.mockImplementation(async () => mockResponse({ data: [] }));
+      const { unmount } = renderHook(() => useHosts(), { wrapper });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

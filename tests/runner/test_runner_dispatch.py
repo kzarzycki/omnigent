@@ -8795,6 +8795,57 @@ async def test_session_close_patches_tombstoned_title() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_close_surfaces_remote_session_failure_detail() -> None:
+    """``sys_session_close`` includes the server's error detail naming the remote session."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    remote_id = "session_01CloseFailDetail"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "title": "worker:fix",
+                    "root_conversation_id": "conv_root",
+                    "parent_session_id": "conv_caller",
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(
+                200,
+                json={"id": "conv_caller", "root_conversation_id": "conv_root"},
+            )
+        if request.method == "PATCH" and request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "code": "runner_unavailable",
+                        "message": (
+                            f"Could not stop claude.ai cloud session {remote_id}: runner offline"
+                        ),
+                    }
+                },
+            )
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_close",
+                json.dumps({"conversation_id": "conv_target"}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+    assert "closed" not in out
+    assert "503" in out["error"]
+    assert remote_id in out["error"]
+
+
+@pytest.mark.asyncio
 async def test_session_close_closes_child_made_by_session_create() -> None:
     """
     ``sys_session_close`` closes a child ``sys_session_create`` made.

@@ -561,6 +561,15 @@ snapshot and take seconds). Override the ref with
 full provider guide (credentials, the free-tier egress relay, and
 security considerations).
 
+## Host update banner: "What's new"
+
+When `OMNIGENT_DEPLOY_COMMIT` is set, a chat on an outdated host shows an update
+banner. Point `OMNIGENT_DEPLOY_CHANGELOG` at a JSON file and the banner also lists
+the features and fixes between the host's build and the target. The image has no
+git, so bake the file where git is: `deploy/docker/make-changelog.sh > changelog.json`
+(squashed-PR titles; only `feat`/`fix` are listed). A host whose commit isn't in the
+file, or no file, leaves the banner as it was.
+
 ## Related design docs
 
 - `designs/OIDC_AUTH.md` — full native OIDC design

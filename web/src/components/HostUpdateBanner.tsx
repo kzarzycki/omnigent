@@ -1,6 +1,13 @@
-import { useReducer } from "react";
-import { ArrowUpCircleIcon } from "lucide-react";
-import { useHosts, type Host, type HostUpdate } from "@/hooks/useHosts";
+import { useEffect, useReducer } from "react";
+import { ArrowUpCircleIcon, Loader2Icon } from "lucide-react";
+import {
+  useHosts,
+  useUpdateHost,
+  type Host,
+  type HostUpdate,
+  type HostUpdateChanges,
+  type HostUpdateProgress,
+} from "@/hooks/useHosts";
 import { cn } from "@/lib/utils";
 import { CommandCopyButton } from "./ArcaShutdownBanner";
 
@@ -36,14 +43,56 @@ export interface OutdatedHost {
   update: HostUpdate;
 }
 
+// An updater that restarts the host drops it for a while: the server then lists no
+// update for it. A click remembered here keeps the banner on "Updating" meanwhile.
+const AWAITING_RECONNECT_MS = 15 * 60_000;
+const awaitingReconnect = new Map<string, { update: HostUpdate; at: number }>();
+
+const UPDATING: HostUpdateProgress = { state: "updating", message: "", exit_code: null };
+
 /** The session's host and the update it needs, while it runs a build the server doesn't want. */
 export function useOutdatedHost(hostId: string | null | undefined) {
-  const { data: hosts } = useHosts({ enabled: Boolean(hostId) });
+  const { data: hosts, refetch } = useHosts({ enabled: Boolean(hostId) });
   const [, refresh] = useReducer((value: number) => value + 1, 0);
+  const updateMutation = useUpdateHost(hostId ?? "");
   const host = hosts?.find((candidate) => candidate.host_id === hostId);
-  const update = host?.status === "online" ? host.update : null;
+  const waiting = host ? awaitingReconnect.get(host.host_id) : undefined;
+  const online = host?.status === "online";
+  const update = online
+    ? (host.update ?? null)
+    : waiting && Date.now() - waiting.at < AWAITING_RECONNECT_MS
+      ? { ...waiting.update, progress: UPDATING }
+      : null;
+  const settled = online && (!host.update || host.update.progress?.state !== "updating");
+  const updating = update?.progress?.state === "updating";
+  // Watch closely only while an update runs; the page-wide list refreshes each minute.
+  useHosts({ enabled: Boolean(hostId) && updating, fastPoll: true });
+  useEffect(() => {
+    if (host && settled) awaitingReconnect.delete(host.host_id);
+  }, [host, settled]);
+  // A refusal belongs to the host that was clicked: forget it when the session moves.
+  const resetUpdate = updateMutation.reset;
+  useEffect(() => {
+    resetUpdate?.();
+  }, [hostId, resetUpdate]);
   return {
-    outdated: host && update && !isDismissed(host, update) ? { host, update } : null,
+    outdated:
+      host && update && (update.progress?.state === "updating" || !isDismissed(host, update))
+        ? { host, update }
+        : null,
+    updating,
+    updatePending: Boolean(updateMutation.isPending),
+    // Once the click is accepted the progress line takes over from a stale refusal.
+    updateError:
+      !updating && updateMutation.error instanceof Error ? updateMutation.error.message : null,
+    startUpdate({ host: target, update: targetUpdate }: OutdatedHost) {
+      updateMutation.mutate(undefined, {
+        onSuccess: () => {
+          awaitingReconnect.set(target.host_id, { update: targetUpdate, at: Date.now() });
+          void refetch();
+        },
+      });
+    },
     dismissToday({ host: target, update: targetUpdate }: OutdatedHost) {
       const key = dismissalKey(target);
       const value = dismissalValue(targetUpdate, new Date());
@@ -57,15 +106,101 @@ export function useOutdatedHost(hostId: string | null | undefined) {
   };
 }
 
+/** The day the update becomes mandatory, in the viewer's locale, e.g. "Dec 15, 2026". */
+function requiredFromLabel(isoDate: string): string {
+  const date = new Date(isoDate);
+  return Number.isNaN(date.getTime())
+    ? isoDate
+    : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function bannerCopy(host: Host, update: HostUpdate): { title: string; body: string } {
+  const how = update.command
+    ? `Run this on ${host.name} to update it.`
+    : `Update ${host.name} to continue.`;
+  if (update.required) {
+    return {
+      title: `${host.name} must update to start new sessions.`,
+      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how} Running sessions are not affected.`,
+    };
+  }
+  if (update.minimum && update.required_from) {
+    return {
+      title: `${host.name} must update by ${requiredFromLabel(update.required_from)}.`,
+      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how} Running sessions will keep running.`,
+    };
+  }
+  return {
+    title: `Omnigent ${update.target} is available for ${host.name}.`,
+    body: `It runs ${update.current}. ${
+      update.command
+        ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
+        : `Update ${host.name} to get the latest fixes.`
+    }`,
+  };
+}
+
+function plural(count: number, singular: string, pluralForm: string): string {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
+}
+
+function WhatsNew({ changes }: { changes: HostUpdateChanges }) {
+  const groups: [string, string[]][] = [
+    ["Features", changes.features],
+    ["Fixes", changes.fixes],
+  ];
+  const summary = [
+    changes.features.length > 0 && plural(changes.features.length, "feature", "features"),
+    changes.fixes.length > 0 && plural(changes.fixes.length, "fix", "fixes"),
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return (
+    <details className="mt-1.5" data-testid="host-update-whats-new">
+      <summary className="cursor-pointer font-medium">
+        What&apos;s new <span className="font-normal text-muted-foreground">({summary})</span>
+      </summary>
+      {groups.map(
+        ([label, lines]) =>
+          lines.length > 0 && (
+            <div key={label} className="mt-1">
+              <p className="text-muted-foreground">
+                {label} ({lines.length})
+              </p>
+              <ul className="list-disc pl-5">
+                {lines.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          ),
+      )}
+    </details>
+  );
+}
+
 export function HostUpdateBanner({
   outdated: { host, update },
   onDismiss,
+  onUpdate,
+  updateError = null,
+  updatePending = false,
   hasPinnedAbove = false,
 }: {
   outdated: OutdatedHost;
   onDismiss: () => void;
+  /** Starts the host's own updater; offered only when the host reports one. */
+  onUpdate?: () => void;
+  /** Why the last click was refused or failed to reach the host. */
+  updateError?: string | null;
+  /** True while the click's request is in flight: a second click must not send another. */
+  updatePending?: boolean;
   hasPinnedAbove?: boolean;
 }) {
+  const { title, body } = bannerCopy(host, update);
+  const progress = update.progress ?? null;
+  const updating = progress?.state === "updating";
+  const canUpdate = Boolean(update.can_update && onUpdate);
   return (
     <div
       role="status"
@@ -77,28 +212,62 @@ export function HostUpdateBanner({
       <div className="mx-auto flex max-w-3xl items-start gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-foreground">
         <ArrowUpCircleIcon className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
         <div className="min-w-0 flex-1 text-ui">
-          <p className="font-medium">
-            Omnigent {update.target} is available for {host.name}.
-          </p>
-          <p className="mt-0.5 text-muted-foreground">
-            It runs {update.current}.{" "}
-            {update.command
-              ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
-              : `Update ${host.name} to get the latest fixes.`}
-          </p>
-          {update.command && (
+          <p className="font-medium">{title}</p>
+          <p className="mt-0.5 text-muted-foreground">{body}</p>
+          {update.changes &&
+            (update.changes.features.length > 0 || update.changes.fixes.length > 0) && (
+              <WhatsNew changes={update.changes} />
+            )}
+          {updating && (
+            <p className="mt-1.5 flex items-center gap-1.5 font-medium" data-testid="host-updating">
+              <Loader2Icon className="size-3.5 animate-spin" aria-hidden="true" />
+              Updating {host.name}…
+            </p>
+          )}
+          {progress?.state === "finished" && (
+            <p className="mt-1.5 font-medium">{host.name} did not update.</p>
+          )}
+          {progress?.state === "failed" && (
+            <p className="mt-1.5 font-medium text-destructive">
+              Updating {host.name} failed
+              {progress.exit_code !== null ? ` (exit status ${progress.exit_code})` : ""}.
+            </p>
+          )}
+          {progress && !updating && progress.message && (
+            <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-background/60 px-2 py-1 font-mono text-xs">
+              {progress.message}
+            </pre>
+          )}
+          {updateError && (
+            <p role="alert" className="mt-1.5 text-destructive">
+              {updateError}
+            </p>
+          )}
+          {!updating && update.command && (
             <div className="mt-1.5 flex flex-wrap gap-2">
               <CommandCopyButton command={update.command} />
             </div>
           )}
           <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
-            <button
-              type="button"
-              className="underline underline-offset-2 hover:no-underline"
-              onClick={onDismiss}
-            >
-              Not now
-            </button>
+            {canUpdate && !updating && (
+              <button
+                type="button"
+                className="font-medium underline underline-offset-2 hover:no-underline"
+                disabled={updatePending}
+                onClick={onUpdate}
+              >
+                {progress ? "Try again" : "Update now"}
+              </button>
+            )}
+            {!updating && (
+              <button
+                type="button"
+                className="underline underline-offset-2 hover:no-underline"
+                onClick={onDismiss}
+              >
+                Not now
+              </button>
+            )}
           </div>
         </div>
       </div>

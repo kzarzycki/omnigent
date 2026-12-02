@@ -1562,11 +1562,17 @@ class ExecutorAdapter(HarnessApp):
 
         return super()._build_error_detail(exception)
 
-    async def on_session_ended(self) -> None:
+    async def on_session_ended(self, *, remote_session_id: str | None = None) -> None:
         """Let the executor end state it holds outside the runner."""
         # A worker started only to hear this has built no executor yet; one that left idle
         # noted what it held, which a new executor reads.
         executor = self._ensure_executor()
+        if remote_session_id is not None:
+            from omnigent.inner.acp_executor import AcpExecutor
+
+            if isinstance(executor, AcpExecutor):
+                await executor.end_session(self._session_key, remote_session_id=remote_session_id)
+                return
         await executor.end_session(self._session_key)
 
     async def on_shutdown(self) -> None:

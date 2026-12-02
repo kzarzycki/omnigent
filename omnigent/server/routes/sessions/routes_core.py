@@ -4864,6 +4864,41 @@ def register_core_routes(
                 body.nest_source_id,
                 user_id=user_id,
             )
+        # Archiving or closing a claude-cloud session must stop its remote claude.ai session
+        # before committing the archive/close so a failed stop (offline runner, API error) is
+        # reported to the caller naming the remote session instead of succeeding silently.
+        remote_session_ended = False
+        lifecycle_id = normalize_uuid(session_id) or session_id
+        self_archive = (
+            normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER)) == lifecycle_id
+        )
+        if body.archived is True and not self_archive:
+            archive_conv = conv
+            if archive_conv is None:
+                archive_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id
+                )
+            if archive_conv is not None and not archive_conv.archived:
+                from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+                from omnigent.server.session_ended import stop_remote_session_or_raise
+
+                try:
+                    archive_harness = _resolve_harness(archive_conv, agent_store=agent_store)
+                except Exception:
+                    # An unreadable spec bundle must not block archiving the session.
+                    _logger.warning(
+                        "Could not resolve harness of %s on archive; skipping remote stop",
+                        session_id,
+                        exc_info=True,
+                    )
+                    archive_harness = None
+                if archive_harness == CLOUD_SESSION_HARNESS:
+                    remote_session_ended = await stop_remote_session_or_raise(
+                        archive_conv,
+                        runner_router=runner_router,
+                        agent_store=agent_store,
+                        conversation_store=conversation_store,
+                    )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -5185,8 +5220,8 @@ def register_core_routes(
                 host_store=getattr(request.app.state, "host_store", None),
                 sandbox_config=getattr(request.app.state, "sandbox_config", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
-                == lifecycle_id,
+                after_turn=self_archive,
+                skip_session_ended=remote_session_ended,
             )
         elif body.archived is False:
             # Cancel local teardown immediately; the deferred flag check handles

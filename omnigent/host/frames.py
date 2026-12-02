@@ -111,6 +111,9 @@ CAP_TEXT_FILE_RANGES = "text_file_ranges"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# Added to the hello only on a host whose owner configured an updater
+# (`OMNIGENT_HOST_UPDATER`): the host can run it when asked to update.
+CAP_SELF_UPDATE = "self_update"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -294,6 +297,8 @@ class HostFrameKind(str, Enum):
     STORE_SECRET_RESULT = "host.store_secret_result"
     DETECT_CREDENTIALS = "host.detect_credentials"
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
+    UPDATE = "host.update"
+    UPDATE_RESULT = "host.update_result"
     FS_REQUEST = "host.fs_request"
     FS_RESULT = "host.fs_result"
     WORKSPACE_CALL = "host.workspace_call"
@@ -1356,6 +1361,47 @@ class HostDetectCredentialsResultFrame:
 
 
 @dataclass
+class HostUpdateFrame:
+    """Server → host: run the updater the host's owner configured.
+
+    Carries only the build to aim for, never a command: the host runs the
+    program its owner set in `OMNIGENT_HOST_UPDATER` and passes it this target.
+
+    :param request_id: Correlates the result, e.g. ``"req_update_1"``.
+    :param target: Commit (or version) the host should update to, e.g.
+        ``"c25ddceb1"``.
+    """
+
+    request_id: str
+    target: str
+
+
+@dataclass
+class HostUpdateResultFrame:
+    """Host → server: how the updater ended.
+
+    Only a host that survives its updater sends this: an updater that restarts
+    the host drops the tunnel first, and the new connection's build is the answer.
+
+    :param request_id: Correlates to the :class:`HostUpdateFrame`.
+    :param status: ``"finished"`` when the updater exited 0 (it may have
+        declined to update, e.g. while a session is busy — its message says so),
+        ``"failed"`` for a non-zero exit, a timeout, or a failure to start it.
+    :param exit_code: The updater's exit status; ``None`` when it did not run to
+        an exit.
+    :param output_tail: The updater's last lines of output (stdout and stderr),
+        e.g. ``"deferred: a session is mid-turn"``.
+    :param error: Reason the updater could not run or finish, ``None`` otherwise.
+    """
+
+    request_id: str
+    status: str
+    exit_code: int | None = None
+    output_tail: str = ""
+    error: str | None = None
+
+
+@dataclass
 class HostFsRequestFrame:
     """Server → host: read-only workspace filesystem request.
 
@@ -1857,6 +1903,8 @@ HostFrame = (
     | HostStoreSecretResultFrame
     | HostDetectCredentialsFrame
     | HostDetectCredentialsResultFrame
+    | HostUpdateFrame
+    | HostUpdateResultFrame
     | HostFsRequestFrame
     | HostFsResultFrame
     | HostWorkspaceCallFrame
@@ -2433,6 +2481,25 @@ def encode_host_frame(frame: HostFrame) -> str:
             {
                 "kind": HostFrameKind.DETECT_CREDENTIALS.value,
                 "request_id": frame.request_id,
+            }
+        )
+    if isinstance(frame, HostUpdateFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.UPDATE.value,
+                "request_id": frame.request_id,
+                "target": frame.target,
+            }
+        )
+    if isinstance(frame, HostUpdateResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.UPDATE_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "exit_code": frame.exit_code,
+                "output_tail": frame.output_tail,
+                "error": frame.error,
             }
         )
     if isinstance(frame, HostDetectCredentialsResultFrame):
@@ -3105,6 +3172,13 @@ def _decode_known_host_frame(
             return HostDetectCredentialsFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.DETECT_CREDENTIALS_RESULT:
             return _decode_detect_credentials_result(msg)
+        case HostFrameKind.UPDATE:
+            return HostUpdateFrame(
+                request_id=_required_str(msg, "request_id"),
+                target=_required_str(msg, "target"),
+            )
+        case HostFrameKind.UPDATE_RESULT:
+            return _decode_update_result(msg)
         case HostFrameKind.FS_REQUEST:
             return _decode_fs_request(msg)
         case HostFrameKind.FS_RESULT:
@@ -3801,6 +3875,28 @@ def _decode_detect_credentials_result(msg: _JsonObject) -> HostDetectCredentials
     return HostDetectCredentialsResultFrame(
         request_id=_required_str(msg, "request_id"),
         credentials=creds,
+    )
+
+
+def _decode_update_result(msg: _JsonObject) -> HostUpdateResultFrame:
+    """Decode a host.update_result frame.
+
+    A non-integer ``exit_code`` or non-string ``output_tail`` decodes to its
+    empty value, so a garbled payload cannot inject a field the UI would show.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.update_result frame.
+    """
+    exit_code = msg.get("exit_code")
+    output_tail = msg.get("output_tail")
+    return HostUpdateResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        exit_code=exit_code
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+        else None,
+        output_tail=output_tail if isinstance(output_tail, str) else "",
+        error=_optional_nullable_str(msg, "error"),
     )
 
 
