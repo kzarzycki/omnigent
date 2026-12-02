@@ -5,9 +5,11 @@ The agent runs on Anthropic's infrastructure (claude.ai/code), not on this
 machine. The bridge is a stdio Agent Client Protocol server, so Omnigent runs
 it as a plain ``acp:<slug>`` agent:
 
-* the first ``session/prompt`` creates the cloud session with
-  ``claude --cloud "<prompt>"`` on a pseudo-terminal from the session's cwd
-  (the cloud VM clones that checkout's GitHub remote and branch);
+* the first ``session/prompt`` creates the cloud session with ``POST /v1/code/sessions``
+  (or ``/v1/sessions``), naming the repo's remote, a ref and an environment: from
+  ``session/new`` ``_meta``, from ``CLAUDE_CLOUD_*``, or from the session cwd's git
+  checkout (its ``origin``, branch and ``.claude/settings.local.json``). The cloud VM
+  clones the remote itself, so a start that names its remote needs no local checkout;
 * later prompts are posted to ``POST /v1/code/sessions/{id}/events`` and
   ``session/cancel`` posts an ``interrupt`` control request there, the protocol
   the CLI's own interactive client speaks, so any process can re-attach;
@@ -35,19 +37,15 @@ import io
 import itertools
 import json
 import os
-import pty
 import pwd
 import queue
 import re
 import runpy
-import select
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 import urllib.error
@@ -134,7 +132,6 @@ REPLAY_HEAD = "Conversation so far:\nuser: "
 REPLAY_TAIL = (
     "Respond to the latest user message, using the conversation above as context.\n\nuser: "
 )
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 _write_lock = threading.Lock()
 _last_sent = 0.0
@@ -295,13 +292,37 @@ def _read_login() -> dict:
     return json.loads(raw)["claudeAiOauth"]
 
 
+def organization_uuid() -> str:
+    """The claude.ai organization of the CLI's login, or "" when none is recorded.
+
+    `CLAUDE_CLOUD_ORG_UUID`, else `oauthAccount.organizationUuid` of `~/.claude.json` (where
+    the CLI keeps it), else `claudeAiOauth.organizationUuid` of `~/.claude/.credentials.json`.
+    """
+    if org := os.environ.get("CLAUDE_CLOUD_ORG_UUID", "").strip():
+        return org
+    for path, keys in (
+        (Path.home() / ".claude.json", ("oauthAccount", "organizationUuid")),
+        (Path.home() / ".claude" / ".credentials.json", ("claudeAiOauth", "organizationUuid")),
+    ):
+        try:
+            found = json.loads(path.read_text())[keys[0]][keys[1]]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if found:
+            return str(found)
+    return ""
+
+
 def _headers() -> dict[str, str]:
-    return {
+    headers = {
         "Authorization": f"Bearer {access_token()}",
         "anthropic-version": "2023-06-01",
         "anthropic-beta": "ccr-byoc-2025-07-29",
         "Content-Type": "application/json",
     }
+    if org := organization_uuid():  # `POST /v1/code/sessions` needs it
+        headers["x-organization-uuid"] = org
+    return headers
 
 
 def call_api(path: str, body: dict | None = None, method: str | None = None) -> dict:
@@ -473,77 +494,191 @@ NO_ATTRIBUTION_SETTINGS = json.dumps(
 )
 
 
-def launch_settings() -> str:
-    """The ``--settings`` JSON: attribution off, and the session's cloud environment if set.
+# Where a session's repo, ref and environment come from, in order: the `session/new`
+# `_meta` (see `source_from_meta`), these variables, then `cwd`'s git checkout.
+SOURCE_ENV = {
+    "remote_url": "CLAUDE_CLOUD_REMOTE_URL",
+    "ref": "CLAUDE_CLOUD_REF",
+    "environment_id": "CLAUDE_CLOUD_ENVIRONMENT_ID",
+    "permission_mode": "CLAUDE_CLOUD_PERMISSION_MODE",
+}
+SOURCE_KEYS = (*SOURCE_ENV, "push_branch", "push_existing_branch")
+# Permission modes a cloud session is told at creation (the CLI sends them as a first event).
+PERMISSION_MODES = ("bypassPermissions", "auto")
+# The statuses on which the CLI (2.1.334) retries a create on `POST /v1/sessions`.
+FALLBACK_STATUSES = (400, 404, 405, 422)
 
-    ``CLAUDE_CLOUD_ENVIRONMENT_ID`` is the Omnigent session's ``cloud_environment_id``.
+
+def source_from_meta(params: dict) -> dict[str, str]:
+    """The repo, ref and environment a `session/new` names in its `_meta` (or at top level).
+
+    Keys: `remote_url`, `ref`, `environment_id`, `permission_mode`, `push_branch` (push to
+    a new branch of that name) and `push_existing_branch` (push to that existing branch).
+    Anything unset falls back to the environment, then to the git checkout at the cwd.
     """
-    settings = json.loads(NO_ATTRIBUTION_SETTINGS)
-    if environment_id := os.environ.get("CLAUDE_CLOUD_ENVIRONMENT_ID", "").strip():
-        settings["remote"] = {"defaultEnvironmentId": environment_id}
-    return json.dumps(settings)
+    meta = params.get("_meta") or {}
+    meta = meta.get("claudeCloud") or meta
+    found = {k: str(meta.get(k) or params.get(k) or "").strip() for k in SOURCE_KEYS}
+    return {k: v for k, v in found.items() if v}
+
+
+def normalize_remote(url: str) -> str:
+    """`git@github.com:o/r.git`, `ssh://git@host/o/r` or an https URL as `https://host/o/r`."""
+    url = url.strip()
+    if match := re.fullmatch(r"(?:ssh://)?[\w.-]+@([\w.-]+)[:/](?:\d+/)?(.+)", url):
+        url = f"https://{match.group(1)}/{match.group(2)}"
+    elif url.startswith(("http://", "https://")):
+        url = re.sub(r"^(https?://)[^/@]+@", r"\1", url)
+    return re.sub(r"(\.git)?/*$", "", url)
+
+
+def _git(cwd: str, *args: str) -> str:
+    try:
+        done = subprocess.run(
+            ["git", "-C", cwd, *args], capture_output=True, text=True, check=False
+        )
+    except OSError:  # no git, or no such cwd
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def pinned_environment(cwd: str) -> str:
+    """`remote.defaultEnvironmentId` from the checkout's `.claude/settings.local.json`."""
+    root = _git(cwd, "rev-parse", "--show-toplevel") or cwd
+    try:
+        settings = json.loads((Path(root) / ".claude" / "settings.local.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    remote = settings.get("remote") if isinstance(settings, dict) else None
+    return str(remote.get("defaultEnvironmentId") or "") if isinstance(remote, dict) else ""
+
+
+def resolve_source(cwd: str, source: dict[str, str] | None = None) -> dict[str, str]:
+    """Fill in the session's repo URL, ref and environment id; raise when no repo is known.
+
+    Explicit values win, then `CLAUDE_CLOUD_*`, then the git checkout at *cwd* (its
+    `origin`, current branch and pinned environment): a caller that launches from a
+    checkout works unchanged, and one with no checkout at all names the repo instead.
+    """
+    got = dict(source or {})
+    for key, var in SOURCE_ENV.items():
+        if not got.get(key) and (value := os.environ.get(var, "").strip()):
+            got[key] = value
+    if not got.get("remote_url") and (origin := _git(cwd, "remote", "get-url", "origin")):
+        got["remote_url"] = origin
+    if not got.get("remote_url"):
+        raise RuntimeError(
+            f"no repository for the cloud session: {cwd} has no git `origin` remote and the "
+            "start named none. Give a remote_url (session/new _meta or CLAUDE_CLOUD_REMOTE_URL)."
+        )
+    got["remote_url"] = normalize_remote(got["remote_url"])
+    if not got.get("ref"):
+        if branch := _git(cwd, "symbolic-ref", "--short", "-q", "HEAD"):  # detached: no ref
+            got["ref"] = branch
+    if not got.get("environment_id") and (env := pinned_environment(cwd)):
+        got["environment_id"] = env
+    return got
+
+
+def github_repo(remote_url: str) -> str | None:
+    """`owner/name` of a github.com URL, else None."""
+    match = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)", remote_url)
+    return match.group(1) if match else None
+
+
+def control_event(request: dict) -> dict:
+    return {
+        "payload": {
+            "type": "control_request",
+            "request_id": f"{request['subtype']}-{uuid.uuid4()}",
+            "request": request,
+        }
+    }
+
+
+def creation_body(
+    text: str,
+    src: dict[str, str],
+    model: str | None,
+    effort: str | None,
+    *,
+    legacy: bool = False,
+) -> dict:
+    """The create body: `/v1/code/sessions` (`config`), or `/v1/sessions` (`session_context`)."""
+    git_source: dict = {"type": "git_repository", "url": src["remote_url"]}
+    if src.get("ref"):
+        git_source["revision"] = src["ref"]
+    context: dict = {"sources": [git_source]}
+    if model:
+        context["model"] = model
+    if effort or EFFORT:
+        context["effort_level"] = effort or EFFORT
+    branch = src.get("push_existing_branch") or src.get("push_branch")
+    if branch and (repo := github_repo(src["remote_url"])):
+        context["outcomes"] = [
+            {
+                "type": "git_repository",
+                "git_info": {"type": "github", "repo": repo, "branches": [branch]},
+            }
+        ]
+        if src.get("push_existing_branch"):
+            context["reuse_outcome_branches"] = True
+            git_source["allow_unrestricted_git_push"] = True
+    # Mode and attribution are not config fields: the CLI sends them as first events.
+    events = []
+    if src.get("permission_mode") in PERMISSION_MODES:
+        events.append(
+            control_event({"subtype": "set_permission_mode", "mode": src["permission_mode"]})
+        )
+    events.append(
+        control_event(
+            {"subtype": "apply_flag_settings", "settings": json.loads(NO_ATTRIBUTION_SETTINGS)}
+        )
+    )
+    events.append(
+        {
+            "payload": {
+                "uuid": str(uuid.uuid4()),
+                "session_id": "",
+                "type": "user",
+                "parent_tool_use_id": None,
+                "message": {"role": "user", "content": text},
+            }
+        }
+    )
+    body: dict = {"events": events}
+    if src.get("environment_id"):
+        body["environment_id"] = src["environment_id"]
+    body["session_context" if legacy else "config"] = context
+    return body
 
 
 def create_cloud_session(
-    text: str, cwd: str, model: str | None = None, effort: str | None = None
+    text: str,
+    cwd: str,
+    model: str | None = None,
+    effort: str | None = None,
+    source: dict[str, str] | None = None,
 ) -> str:
-    """Start ``claude --cloud "<text>"`` with attribution off; return the new session id.
+    """Create a cloud session whose first message is *text*; return its id.
 
-    Extra flags: ``--settings <no-attribution> [--model m] [--effort e]``.
-
-    Creating a cloud session is interactive-only in the CLI (``--cloud`` refuses
-    ``--print``), so run it on a pseudo-terminal, read the id it prints, and
-    close the local view; the cloud session keeps running without it.
+    Posts straight to `POST /v1/code/sessions`, as the CLI does, with the repo as a git
+    source the cloud VM clones itself: no local checkout, folder trust or terminal. On
+    400, 404, 405 or 422 it retries on `POST /v1/sessions`. *source* names the repo (see
+    `resolve_source`); what it leaves out comes from *cwd*'s checkout.
     """
-    # The CLI uploads the repo as a git bundle; outside one it fails with a garbled TUI error.
-    if subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--git-dir"], capture_output=True
-    ).returncode:
-        raise RuntimeError(
-            f"{cwd} is not a git repository, and Claude cloud sessions upload the repo. "
-            "Start the session from the repository folder."
-        )
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-    proc = subprocess.Popen(
-        [_resolve_cli(CLAUDE_CLI), "--cloud", text, "--settings", launch_settings()]
-        + (["--model", model] if model else [])
-        + (["--effort", effort or EFFORT] if effort or EFFORT else []),
-        cwd=cwd,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        start_new_session=True,
-        env={**os.environ, "TERM": "xterm-256color"},
-    )
-    os.close(slave)
-    screen = ""
+    src = resolve_source(cwd, source)
     try:
-        deadline = time.monotonic() + CLI_TIMEOUT_S
-        while time.monotonic() < deadline and proc.poll() is None:
-            if select.select([master], [], [], 1)[0]:
-                try:
-                    screen += os.read(master, 65536).decode(errors="ignore")
-                except OSError:
-                    break
-                clean = ANSI_RE.sub("", screen)
-                if match := SESSION_ID_RE.search(clean):
-                    return match.group(1)
-                # The trust dialog is the user's call; don't answer it for them.
-                if "trustthisfolder" in re.sub(r"\s", "", clean):
-                    raise RuntimeError(
-                        f"Claude Code has not trusted {cwd} yet. Run `claude` there once, "
-                        "accept the folder-trust prompt, then retry."
-                    )
-        tail = ANSI_RE.sub("", screen).strip()[-800:]
-        raise RuntimeError(f"`claude --cloud` printed no session id: {tail}")
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        os.close(master)
+        reply = call_api("/v1/code/sessions", creation_body(text, src, model, effort))
+    except urllib.error.HTTPError as exc:
+        if exc.code not in FALLBACK_STATUSES:
+            raise
+        log(f"POST /v1/code/sessions answered {exc.code}; trying /v1/sessions")
+        reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
+    session_id = str(reply.get("id") or (reply.get("session") or {}).get("id") or "")
+    if not SESSION_ID_RE.fullmatch(session_id):
+        raise RuntimeError(f"the sessions API created no session id: {json.dumps(reply)[:300]}")
+    return session_id
 
 
 # Omnigent's host tools act on this machine, not the VM, which has its own shell and files.
@@ -1199,6 +1334,8 @@ class Session:
     def __init__(self, cwd: str, acp_id: str = "") -> None:
         self.cwd = cwd
         self.acp_id = acp_id
+        # Repo, ref and environment the start named (see `source_from_meta`); {} = from cwd.
+        self.source: dict[str, str] = {}
         self.cloud_id: str | None = None
         self.archived = False  # Omnigent ended the session and its cloud session was archived
         # Picked through ``session/set_model``; it applies when the cloud session is created.
@@ -1586,7 +1723,8 @@ def announce(acp_id: str, s: Session) -> None:
 
 def _create(acp_id: str, s: Session, cli_prompt: str, first: str) -> None:
     """Start the cloud session, recorded under the Omnigent session's *first* prompt."""
-    s.cloud_id = create_cloud_session(cli_prompt, s.cwd, s.model, s.effort)
+    extra = {"source": s.source} if s.source else {}
+    s.cloud_id = create_cloud_session(cli_prompt, s.cwd, s.model, s.effort, **extra)
     s.started_model = s.model or ""
     s.started_effort = s.effort or ""
     s.created_here, s.first_key = True, first_prompt_key(s.cwd, first)
@@ -2100,6 +2238,7 @@ def read_requests() -> None:
         elif method == "session/new":
             acp_id = f"ccloud-{uuid.uuid4().hex}"
             SESSIONS[acp_id] = Session(params.get("cwd") or os.getcwd(), acp_id)
+            SESSIONS[acp_id].source = source_from_meta(params)
             # ponytail: stdio servers only, which is what Omnigent's relay is.
             SESSIONS[acp_id].mcp = {
                 spec["name"]: McpProxy(spec)
@@ -2363,6 +2502,158 @@ def check_sigterm() -> None:
                 os.kill(pid, signal.SIGKILL)
 
 
+def check_direct_creation(work: Path) -> None:
+    """Session creation: direct API, /v1/sessions fallback, cwd fallback, named repo, headers."""
+    calls: list[tuple[str, dict, dict]] = []
+    fail: dict[str, int] = {}
+
+    def fake_api(path, body=None, _method=None):
+        calls.append((path, body, _headers()))
+        if code := fail.get(path):
+            raise urllib.error.HTTPError(path, code, "no", {}, None)
+        return {"id": "cse_01DirectDirectDirect"}
+
+    real_api, real_home, real_effort = call_api, os.environ.get("HOME"), EFFORT
+    env_keys = [*SOURCE_ENV.values(), "CLAUDE_CLOUD_ORG_UUID", "CLAUDE_CLOUD_TOKEN"]
+    saved = {k: os.environ.pop(k, None) for k in env_keys}
+    home = Path(tempfile.mkdtemp())
+    os.environ["HOME"], os.environ["CLAUDE_CLOUD_TOKEN"] = str(home), "tok"
+    globals()["call_api"] = fake_api
+    try:
+        # x-organization-uuid: from ~/.claude.json, else the credentials file, else absent.
+        assert "x-organization-uuid" not in _headers()
+        (home / ".claude").mkdir()
+        (home / ".claude" / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"organizationUuid": "org-cred"}})
+        )
+        assert _headers()["x-organization-uuid"] == "org-cred"
+        (home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"organizationUuid": "org-json"}})
+        )
+        assert _headers()["x-organization-uuid"] == "org-json"
+        # No git repo and no named remote: a plain refusal, no API call.
+        try:
+            create_cloud_session("hi", str(work))
+            raise AssertionError("a session started with no repository")
+        except RuntimeError as exc:
+            assert "no repository" in str(exc), exc
+        assert not calls
+        # Launch-dir-free: the start names remote, ref and environment; the cwd is no repo.
+        named = {
+            "remote_url": "git@github.com:acme/app.git",
+            "ref": "feature",
+            "environment_id": "env_01Named",
+            "permission_mode": "bypassPermissions",
+            "push_existing_branch": "feature",
+        }
+        assert create_cloud_session("do it", str(work), "haiku", "low", named) == (
+            "cse_01DirectDirectDirect"
+        )
+        path, body, headers = calls[-1]
+        assert path == "/v1/code/sessions" and headers["x-organization-uuid"] == "org-json"
+        assert body["environment_id"] == "env_01Named"
+        cfg = body["config"]
+        assert cfg["model"] == "haiku" and cfg["effort_level"] == "low"
+        assert cfg["sources"] == [
+            {
+                "type": "git_repository",
+                "url": "https://github.com/acme/app",
+                "revision": "feature",
+                "allow_unrestricted_git_push": True,
+            }
+        ]
+        assert cfg["outcomes"] == [
+            {
+                "type": "git_repository",
+                "git_info": {"type": "github", "repo": "acme/app", "branches": ["feature"]},
+            }
+        ]
+        assert cfg["reuse_outcome_branches"] is True
+        mode, attribution, user = (e["payload"] for e in body["events"])
+        assert mode["type"] == "control_request" and mode["request_id"].startswith("set_perm")
+        assert mode["request"] == {"subtype": "set_permission_mode", "mode": "bypassPermissions"}
+        assert attribution["request"] == {
+            "subtype": "apply_flag_settings",
+            "settings": json.loads(NO_ATTRIBUTION_SETTINGS),
+        }
+        assert user["type"] == "user" and user["message"] == {"role": "user", "content": "do it"}
+        # A new branch push does not reuse; an unknown mode sends no mode event.
+        body = creation_body(
+            "x",
+            {
+                "remote_url": "https://github.com/a/b",
+                "push_branch": "n",
+                "permission_mode": "plan",
+            },
+            None,
+            None,
+        )
+        assert "reuse_outcome_branches" not in body["config"] and len(body["events"]) == 2
+        assert body["config"]["outcomes"][0]["git_info"]["branches"] == ["n"]
+        # cwd fallback: origin, branch and the pinned environment come from the checkout.
+        repo = work / "repo"
+        subprocess.run(["git", "init", "-q", "-b", "topic", str(repo)], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:o/r.git"],
+            check=True,
+        )
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "settings.local.json").write_text(
+            json.dumps({"remote": {"defaultEnvironmentId": "env_01Pinned"}})
+        )
+        globals()["EFFORT"] = "high"
+        create_cloud_session("hi", str(repo))
+        body = calls[-1][1]
+        assert body["environment_id"] == "env_01Pinned"
+        assert body["config"]["sources"] == [
+            {"type": "git_repository", "url": "https://github.com/o/r", "revision": "topic"}
+        ], body["config"]["sources"]
+        assert body["config"]["effort_level"] == "high" and "model" not in body["config"]
+        assert len(body["events"]) == 2  # no mode asked: attribution, then the prompt
+        # The environment variable names the environment when nothing else does.
+        os.environ["CLAUDE_CLOUD_ENVIRONMENT_ID"] = "env_01FromEnv"
+        create_cloud_session("hi", str(repo))
+        assert calls[-1][1]["environment_id"] == "env_01FromEnv"
+        del os.environ["CLAUDE_CLOUD_ENVIRONMENT_ID"]
+        # 400, 404, 405 and 422 retry on /v1/sessions with session_context; 500 does not.
+        for code in FALLBACK_STATUSES:
+            fail["/v1/code/sessions"] = code
+            before = len(calls)
+            assert create_cloud_session("hi", str(repo), "sonnet")
+            assert [c[0] for c in calls[before:]] == ["/v1/code/sessions", "/v1/sessions"]
+            legacy = calls[-1][1]
+            assert "config" not in legacy and legacy["session_context"]["model"] == "sonnet"
+            assert legacy["session_context"]["sources"][0]["url"] == "https://github.com/o/r"
+        fail["/v1/code/sessions"] = 500
+        try:
+            create_cloud_session("hi", str(repo))
+            raise AssertionError("a 500 fell back")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 500
+        # A reply with no session id is an error naming the reply.
+        fail.clear()
+        globals()["call_api"] = lambda *_a, **_k: {"oops": 1}
+        try:
+            create_cloud_session("hi", str(repo))
+            raise AssertionError("a reply with no id was accepted")
+        except RuntimeError as exc:
+            assert "oops" in str(exc), exc
+        assert normalize_remote("https://tok@github.com/o/r.git/") == "https://github.com/o/r"
+        assert normalize_remote("ssh://git@host.io:22/o/r") == "https://host.io/o/r"
+        assert source_from_meta({"_meta": {"claudeCloud": {"ref": "x"}}, "cwd": "/"}) == {
+            "ref": "x"
+        }
+        assert source_from_meta({"_meta": {"remote_url": "u"}}) == {"remote_url": "u"}
+    finally:
+        globals()["call_api"], globals()["EFFORT"] = real_api, real_effort
+        os.environ["HOME"] = real_home or ""
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+
+
 def self_check() -> None:
     global LEAVE_BOUND_S
     LEAVE_BOUND_S = (
@@ -2371,45 +2662,10 @@ def self_check() -> None:
     globals()["STATE_FILE"] = Path(tempfile.mkdtemp()) / "sessions.json"
     real_stream_events = stream_events
     os.environ.pop("CLAUDE_CLOUD_TOKEN", None)  # the token cases read the stubbed login
-    # Outside a git repo the session fails plainly, before any `claude` runs.
-    not_repo = Path(tempfile.mkdtemp())
-    stub = not_repo / "claude"
-    stub.write_text(f"#!/bin/sh\ntouch {not_repo}/ran\n")
-    stub.chmod(0o755)
-    real_cli, globals()["CLAUDE_CLI"] = CLAUDE_CLI, str(stub)
+    # Creating a session posts to the API: no repo, terminal or folder trust needed.
+    real_cli = CLAUDE_CLI
     real_fns = {n: globals()[n] for n in ("create_cloud_session", "remember", "announce", "_send")}
-    try:
-        create_cloud_session("hi", str(not_repo))
-        raise AssertionError("a session started outside a git repo")
-    except RuntimeError as exc:
-        assert "is not a git repository" in str(exc), exc
-    assert not (not_repo / "ran").exists()
-    # Every launch carries the attribution-off settings; the picked model and effort add flags.
-    assert json.loads(NO_ATTRIBUTION_SETTINGS)["attribution"]["sessionUrl"] is False
-    no_attribution = f"--cloud hi --settings {NO_ATTRIBUTION_SETTINGS}"
-    subprocess.run(["git", "init", "-q", str(not_repo)], check=True)
-    stub.write_text(
-        f'#!/bin/sh\necho "$@" > {not_repo}/args\necho session_01ArgsArgsArgs; sleep 2\n'
-    )
-    for model, effort, flags in ((None, "", ""), ("haiku", "low", " --model haiku --effort low")):
-        globals()["EFFORT"] = effort
-        assert create_cloud_session("hi", str(not_repo), model) == "session_01ArgsArgsArgs"
-        assert (not_repo / "args").read_text().strip() == no_attribution + flags
-    globals()["EFFORT"] = ""
-    # The session's cloud environment reaches the launch settings; unset it adds nothing.
-    assert "remote" not in json.loads(launch_settings())
-    os.environ["CLAUDE_CLOUD_ENVIRONMENT_ID"] = "env_01SelfCheckSelfCheck"
-    try:
-        assert json.loads(launch_settings())["remote"] == {
-            "defaultEnvironmentId": "env_01SelfCheckSelfCheck"
-        }
-        assert create_cloud_session("hi", str(not_repo))
-        assert "defaultEnvironmentId" in (not_repo / "args").read_text()
-    finally:
-        del os.environ["CLAUDE_CLOUD_ENVIRONMENT_ID"]
-    # A per-session pick wins over the bridge-wide default.
-    assert create_cloud_session("hi", str(not_repo), None, "max")
-    assert (not_repo / "args").read_text().strip() == f"{no_attribution} --effort max"
+    check_direct_creation(not_repo := Path(tempfile.mkdtemp()))
     init_upd, _ = to_updates({"type": "system", "subtype": "init", "model": "test-model-1"})
     assert "model: test-model-1" in init_upd[0]["content"]["text"], init_upd
     globals()["CLAUDE_CLI"] = real_cli
@@ -2511,7 +2767,7 @@ def self_check() -> None:
         reply = call(
             4, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}
         )
-        assert "is not a git repository" in reply["error"]["message"], reply
+        assert "no repository for the cloud session" in reply["error"]["message"], reply
     finally:
         server.kill()
     for name in ("create_cloud_session", "remember", "announce", "_send"):
@@ -2631,8 +2887,6 @@ def self_check() -> None:
     adopt = f"{MARKER}session_01AbCdEfGhIjKl\ncontinue the migration"
     assert split_replay(adopt, "/") == ("session_01AbCdEfGhIjKl", "continue the migration")
     assert to_updates({"type": "user", "message": {"content": "plain prompt echo"}}) == ([], False)
-    screen = "\x1b[32m✓\x1b[0m Created cloud session \x1b]8;;x\x07https://claude.ai/code/session_01DiUkqY2kzbUb"
-    assert SESSION_ID_RE.search(ANSI_RE.sub("", screen)).group(1) == "session_01DiUkqY2kzbUb"
     proxy = McpProxy({"name": "echo", "command": sys.executable, "args": ["-c", ECHO_MCP]})
     init = proxy.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
     assert init["id"] == 0 and init["result"]["serverInfo"]["name"] == "echo", init
