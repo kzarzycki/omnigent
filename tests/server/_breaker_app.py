@@ -37,11 +37,16 @@ PASSWORD = "correct-horse-battery-staple"
 
 
 class FakeActions:
-    """Records the cuts the breaker asks for instead of reaching a runner."""
+    """Records the warnings and cuts the breaker asks for instead of reaching a runner."""
 
     def __init__(self) -> None:
+        self.warned: list[tuple[str, str]] = []
         self.interrupted: list[str] = []
         self.stopped: list[str] = []
+
+    async def warn(self, session_id: str, message: str) -> bool:
+        self.warned.append((session_id, message))
+        return True
 
     async def interrupt(self, session_id: str) -> bool:
         self.interrupted.append(session_id)

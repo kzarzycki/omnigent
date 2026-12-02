@@ -1082,6 +1082,33 @@ def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
     return event_body
 
 
+def _extract_steer_content(body: Any) -> tuple[list[dict[str, Any]], str] | None:
+    """Normalize an active-turn steering payload to ``(content_blocks, plain_text)``."""
+    if not isinstance(body, dict):
+        return None
+    raw = body.get("content")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            return ([{"type": "input_text", "text": text}], text)
+    elif isinstance(raw, list):
+        blocks = [block for block in raw if isinstance(block, dict)]
+        parts = [
+            block["text"]
+            for block in blocks
+            if isinstance(block.get("text"), str) and block["text"].strip()
+        ]
+        text = "\n".join(parts).strip()
+        if text:
+            return (blocks, text)
+    message = body.get("message")
+    if isinstance(message, str):
+        text = message.strip()
+        if text:
+            return ([{"type": "input_text", "text": text}], text)
+    return None
+
+
 class _ContextWindowOverflow(Exception):
     """
     Raised and caught inside ``proxy_stream`` when the harness reports a
@@ -9086,6 +9113,270 @@ def create_runner_app(
                 async with _cond:
                     _ingest_now_serving[conversation_id] = _seq + 1
                     _cond.notify_all()
+
+        if body_type == "steer_active_turn":
+            parsed = _extract_steer_content(body)
+            if parsed is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_request",
+                        "detail": "steer_active_turn requires non-empty text content",
+                    },
+                )
+            steer_blocks, steer_text = parsed
+            if (
+                pending_approvals.has_pending(conversation_id)
+                or conversation_id in _native_dialog_waits
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "no_active_turn",
+                        "detail": "Session is awaiting user interaction.",
+                    },
+                )
+            if not _is_native_harness(conversation_id):
+                if not (_has_live_turn(conversation_id) and conversation_id in _live_response_id):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "No active turn to steer.",
+                        },
+                    )
+                try:
+                    _steer_hc = await process_manager.get_client(conversation_id, "any")
+                except (NoLiveHarnessError, RuntimeError):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "No live harness for active turn.",
+                        },
+                    )
+                _steer_body: dict[str, Any] = {
+                    "type": "message",
+                    "role": "user",
+                    "content": steer_blocks,
+                    "model": _session_agent_ids.get(conversation_id) or "agent",
+                    "conversation_id": conversation_id,
+                    "previous_response_id": _live_response_id.get(conversation_id),
+                    "injection_id": f"inj_{uuid.uuid4().hex[:16]}",
+                }
+                try:
+                    _steer_resp = await _steer_hc.post(
+                        f"/v1/sessions/{conversation_id}/events",
+                        json=_steer_body,
+                        timeout=5.0,
+                    )
+                except (TimeoutError, httpx.HTTPError, RuntimeError):
+                    _logger.debug(
+                        "steer_active_turn forward failed for %s",
+                        conversation_id,
+                        exc_info=True,
+                        extra={"session_id": conversation_id},
+                    )
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "Harness refused active-turn steer.",
+                        },
+                    )
+                if 200 <= _steer_resp.status_code < 300:
+                    return Response(status_code=204)
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "no_active_turn",
+                        "detail": "Harness refused active-turn steer.",
+                    },
+                )
+
+            if _native_pane_status.get(conversation_id) != "running":
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "no_active_turn",
+                        "detail": "No active native turn to steer.",
+                    },
+                )
+            _steer_harness = _session_harness_name(conversation_id)
+            if _steer_harness == "codex-native":
+                from websockets.exceptions import WebSocketException
+
+                from omnigent.harnesses.codex_native.app_server import (
+                    CodexAppServerResponseError,
+                    client_for_transport,
+                )
+
+                _codex_state = await _codex_native_bridge_state_for_session(
+                    conversation_id,
+                    action="steer active turn",
+                    missing_state_log_level=logging.DEBUG,
+                )
+                if _codex_state is None or _codex_state.active_turn_id is None:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "No active Codex turn to steer.",
+                        },
+                    )
+                _codex_client = client_for_transport(
+                    _codex_state.socket_path,
+                    client_name="omnigent-codex-native-runner",
+                )
+                try:
+                    async with asyncio.timeout(5.0):
+                        await _codex_client.connect()
+                        await _codex_client.request(
+                            "turn/steer",
+                            {
+                                "threadId": _codex_state.thread_id,
+                                "expectedTurnId": _codex_state.active_turn_id,
+                                "input": [{"type": "text", "text": steer_text}],
+                            },
+                        )
+                except (
+                    CodexAppServerResponseError,
+                    ConnectionError,
+                    OSError,
+                    TimeoutError,
+                    WebSocketException,
+                ):
+                    _logger.debug(
+                        "steer_active_turn codex turn/steer refused for %s",
+                        conversation_id,
+                        exc_info=True,
+                        extra={"session_id": conversation_id},
+                    )
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "Codex refused active-turn steer.",
+                        },
+                    )
+                finally:
+                    await _codex_client.close()
+                return Response(status_code=204)
+
+            if _steer_harness == "claude-native":
+                from omnigent.harnesses.claude_native.bridge import (
+                    has_pending_user_prompt,
+                    inject_user_message,
+                    terminal_dialog_pending,
+                )
+
+                try:
+                    _claude_bdir = await _claude_prompt_bridge_dir(conversation_id)
+                except (OSError, httpx.HTTPError):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "Claude bridge unavailable for active-turn steer.",
+                        },
+                    )
+                if (
+                    _native_pane_status.get(conversation_id) != "running"
+                    or conversation_id in _native_dialog_waits
+                    or await asyncio.to_thread(has_pending_user_prompt, _claude_bdir)
+                    or await asyncio.to_thread(terminal_dialog_pending, _claude_bdir)
+                ):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "No active Claude turn to steer.",
+                        },
+                    )
+                try:
+                    await asyncio.to_thread(
+                        inject_user_message,
+                        _claude_bdir,
+                        content=steer_text,
+                        timeout_s=5.0,
+                    )
+                except (RuntimeError, OSError):
+                    _logger.debug(
+                        "steer_active_turn claude injection failed for %s",
+                        conversation_id,
+                        exc_info=True,
+                        extra={"session_id": conversation_id},
+                    )
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "Claude active-turn steer failed.",
+                        },
+                    )
+                return Response(status_code=204)
+
+            if _steer_harness == "antigravity-native":
+                from omnigent.harnesses.antigravity_native.bridge import (
+                    ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+                    inject_user_message_via_tui,
+                )
+                from omnigent.harnesses.antigravity_native.bridge import (
+                    bridge_dir_for_bridge_id as antigravity_bridge_dir_for_id,
+                )
+                from omnigent.harnesses.antigravity_native.bridge import (
+                    read_bridge_state as read_antigravity_bridge_state,
+                )
+
+                _agy_labels = await _session_labels_for_runner_spawn(
+                    server_client=server_client,
+                    session_id=conversation_id,
+                )
+                _agy_bid = _agy_labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+                _agy_bdir = antigravity_bridge_dir_for_id(_agy_bid or conversation_id)
+                _agy_state = await asyncio.to_thread(read_antigravity_bridge_state, _agy_bdir)
+                if (
+                    _agy_state is None
+                    or _native_pane_status.get(conversation_id) != "running"
+                    or conversation_id in _native_dialog_waits
+                ):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "No active Antigravity turn to steer.",
+                        },
+                    )
+                try:
+                    await asyncio.to_thread(
+                        inject_user_message_via_tui,
+                        _agy_bdir,
+                        content=steer_text,
+                        timeout_s=5.0,
+                    )
+                except (RuntimeError, OSError):
+                    _logger.debug(
+                        "steer_active_turn antigravity injection failed for %s",
+                        conversation_id,
+                        exc_info=True,
+                        extra={"session_id": conversation_id},
+                    )
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "no_active_turn",
+                            "detail": "Antigravity active-turn steer failed.",
+                        },
+                    )
+                return Response(status_code=204)
+
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "no_active_turn",
+                    "detail": "Active-turn steering is not supported for this harness.",
+                },
+            )
 
         if body_type == "interrupt":
             # Stop fences even recovery initialization that has not arrived yet.

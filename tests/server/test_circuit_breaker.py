@@ -48,11 +48,19 @@ class FakeClock:
 
 
 class FakeActions:
-    """Records the cuts the breaker asks for."""
+    """Records the warnings and cuts the breaker asks for."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, active_sessions: set[str] | None = None) -> None:
+        self.warned: list[tuple[str, str]] = []
         self.interrupted: list[str] = []
         self.stopped: list[str] = []
+        self.active_sessions = active_sessions
+
+    async def warn(self, session_id: str, message: str) -> bool:
+        if self.active_sessions is not None and session_id not in self.active_sessions:
+            return False
+        self.warned.append((session_id, message))
+        return True
 
     async def interrupt(self, session_id: str) -> bool:
         self.interrupted.append(session_id)
@@ -677,3 +685,180 @@ def test_session_info_cache_is_safe_across_threads(
         thread.join()
     assert errors == []
     assert len(harness.breaker._infos) <= 4
+
+
+@pytest.mark.asyncio
+async def test_warn_injects_model_warning_in_enforce_mode_only(db_uri: str) -> None:
+    # Enforce mode injects an actionable warning into active sessions of the triggering root.
+    enforce = Harness(db_uri, mode="enforce")
+    root = enforce.session()
+    child = enforce.session(parent=root)
+    enforce.burn(root, 2.0)
+    enforce.burn(child, 1.6)  # $3.60 >= 70% of $5.00
+    await enforce.breaker.drain()
+
+    assert sorted(sid for sid, _ in enforce.actions.warned) == sorted([root.id, child.id])
+    msg = enforce.actions.warned[0][1]
+    assert "[Burn-rate circuit breaker warning]" in msg
+    assert "3.6 USD" in msg and "limit 5" in msg
+    assert "interrupted and fenced" in msg
+    assert "Change strategy now" in msg
+    [warn_event] = enforce.actions_of("warn")
+    assert sorted(warn_event["target_session_ids"]) == sorted([root.id, child.id])
+    assert enforce.actions.interrupted == []
+
+    # Rate-limiting: another sample in the same window does not re-warn.
+    enforce.burn(child, 0.2)
+    await enforce.breaker.drain()
+    assert len(enforce.actions.warned) == 2
+
+    # Snooze prevents warnings on the snoozed root.
+    snoozed = enforce.session()
+    await enforce.breaker.resume(snoozed.id, snooze_seconds=300)
+    enforce.burn(snoozed, 3.6)
+    await enforce.breaker.drain()
+    assert not any(sid == snoozed.id for sid, _ in enforce.actions.warned)
+
+    # Idle sessions (warn returns False) are skipped and omitted from target_session_ids.
+    idle_harness = Harness(db_uri, mode="enforce")
+    idle_harness.actions.active_sessions = set()
+    idle_root = idle_harness.session()
+    idle_harness.burn(idle_root, 3.6)
+    await idle_harness.breaker.drain()
+    assert idle_harness.actions.warned == []
+    [idle_warn] = idle_harness.actions_of("warn")
+    assert "target_session_ids" not in idle_warn
+
+    # Retry-loop warn targets the offending child session directly.
+    retry_root = enforce.session()
+    retry_child = enforce.session(parent=retry_root)
+    for idx in range(6):  # ceil(8 * 0.7) == 6 triggers retry_loop warn
+        enforce.breaker.observe_tool_call(retry_child.id, "read_file", {"path": "x"}, f"rc{idx}")
+    await enforce.breaker.drain()
+    retry_warns = [(sid, m) for sid, m in enforce.actions.warned if sid == retry_child.id]
+    assert len(retry_warns) == 1
+    assert "repeated or failing tool calls" in retry_warns[0][1]
+
+    # User-scope warn (quota_velocity) warns active sessions of the triggering root.
+    quota_root = enforce.session(owner="carol")
+    for used in (10.0, 26.0):
+        enforce.breaker.observe_rate_limits(
+            quota_root, {"limit_id": "codex", "primary": {"used_percent": used, "resets_at": 99}}
+        )
+        enforce.clock.advance(30)
+    await enforce.breaker.drain()
+    quota_warns = [(sid, m) for sid, m in enforce.actions.warned if sid == quota_root.id]
+    assert len(quota_warns) == 1
+    assert "% of subscription quota" in quota_warns[0][1]
+
+    # Audit mode stays completely non-invasive: no model warning injected.
+    audit = Harness(db_uri, mode="audit")
+    audit_root = audit.session()
+    audit.burn(audit_root, 3.6)
+    await audit.breaker.drain()
+    assert audit.actions.warned == []
+    [audit_warn] = audit.actions_of("warn")
+    assert audit_warn["mode"] == "audit"
+    assert "target_session_ids" not in audit_warn
+
+    # Backwards compatibility: a legacy BreakerActions double without warn() still works cleanly.
+    class _LegacyActions:
+        async def interrupt(self, session_id: str) -> bool:
+            return True
+
+        async def hard_stop(self, session_id: str) -> bool:
+            return True
+
+    legacy_events: list[dict[str, Any]] = []
+    legacy_store = SqlAlchemyConversationStore(db_uri)
+    legacy_root = legacy_store.create_conversation()
+    legacy_breaker = CircuitBreaker(
+        burn_rate_setting({"burn_rate_circuit_breaker": {"mode": "enforce"}}),
+        conversation_store=legacy_store,
+        actions=_LegacyActions(),  # type: ignore[arg-type]
+        publish=lambda sid, payload: legacy_events.append({"to": sid, **payload}),
+        min_eval_interval_seconds=0,
+        harness_resolver=lambda _conv: "claude-native",
+        owner_resolver=lambda _conv: "alice",
+    )
+    legacy_breaker.observe_usage(
+        legacy_root,
+        usd=3.6,
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        model="m",
+    )
+    await legacy_breaker.drain()
+    assert [e["action"] for e in legacy_events] == ["warn"]
+    assert "target_session_ids" not in legacy_events[0]
+
+
+@pytest.mark.asyncio
+async def test_server_breaker_actions_warn_active_turn_only(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.circuit_breaker import ServerBreakerActions
+    from omnigent.server.routes import sessions as sessions_facade
+
+    store = SqlAlchemyConversationStore(db_uri)
+    actions = ServerBreakerActions(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+    )
+    session_id = "0123456789abcdef0123456789abcde1"
+    posted: list[tuple[str, dict[str, Any]]] = []
+    next_status = 204
+    raise_on_post = False
+
+    class _FakeRunnerClient:
+        async def post(self, path: str, *, json: dict[str, Any], timeout: float = 5.0) -> Any:
+            del timeout
+            if raise_on_post:
+                raise httpx.ConnectError("runner gone")
+            posted.append((path, json))
+            return httpx.Response(next_status)
+
+    runner_client: Any = _FakeRunnerClient()
+
+    async def _fake_get_runner_client(*_args: Any, **_kwargs: Any) -> Any:
+        return runner_client
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", _fake_get_runner_client)
+    try:
+        # Idle, waiting, or failed cached status short-circuits without contacting the runner.
+        for status in ("idle", "waiting", "failed"):
+            sessions_facade._session_status_cache[session_id] = status
+            assert await actions.warn(session_id, "slow down") is False
+            assert posted == []
+
+        # Running status delivers steer_active_turn to the runner and returns True on 204.
+        sessions_facade._session_status_cache[session_id] = "running"
+        assert await actions.warn(session_id, "slow down") is True
+        assert posted == [
+            (
+                f"/v1/sessions/{session_id}/events",
+                {
+                    "type": "steer_active_turn",
+                    "content": [{"type": "input_text", "text": "slow down"}],
+                },
+            )
+        ]
+
+        # Runner refusal (409 no active turn, 422 older runner) degrades cleanly to False.
+        for code in (409, 422):
+            next_status = code
+            assert await actions.warn(session_id, "slow down") is False
+
+        # Transport error degrades cleanly to False.
+        raise_on_post = True
+        assert await actions.warn(session_id, "slow down") is False
+        raise_on_post = False
+
+        # No connected runner returns False without waking anything.
+        runner_client = None
+        assert await actions.warn(session_id, "slow down") is False
+    finally:
+        sessions_facade._session_status_cache.pop(session_id, None)
