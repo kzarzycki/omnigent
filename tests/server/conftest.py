@@ -39,7 +39,12 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import _elicitation_registry, presence, session_subscriptions
+from omnigent.server import (
+    _elicitation_registry,
+    managed_host_keepalive,
+    presence,
+    session_subscriptions,
+)
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -469,6 +474,9 @@ def _reset_elicitation_state() -> Iterator[None]:
     # A relay seeds its turn id from this cache, so a turn a test left open
     # would claim a later test's items on the same session id.
     sessions_routes._session_active_response_cache.clear()
+    # create_app configures managed_host_keepalive globally; leaving it enabled
+    # makes _ping_loop emit an immediate PingFrame in later route-only tests.
+    managed_host_keepalive.reset_for_tests()
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.
