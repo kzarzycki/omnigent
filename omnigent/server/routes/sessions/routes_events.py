@@ -4802,6 +4802,37 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if not conv.archived:
+            from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+            from omnigent.server.session_ended import (
+                notify_session_ended,
+                stop_remote_session_or_raise,
+            )
+
+            try:
+                delete_harness = _resolve_harness(conv, agent_store=agent_store)
+            except Exception:
+                # An unreadable spec bundle must not block deleting the session.
+                _logger.warning(
+                    "Could not resolve harness of %s on delete; skipping remote stop",
+                    session_id,
+                    exc_info=True,
+                )
+                delete_harness = None
+            if delete_harness == CLOUD_SESSION_HARNESS:
+                await stop_remote_session_or_raise(
+                    conv,
+                    runner_router=runner_router,
+                    agent_store=agent_store,
+                    conversation_store=conversation_store,
+                )
+            else:
+                await notify_session_ended(
+                    conv,
+                    runner_router=runner_router,
+                    agent_store=agent_store,
+                    conversation_store=conversation_store,
+                )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
         # Runner-side resource cleanup is best-effort: if the bound

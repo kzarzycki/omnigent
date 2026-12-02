@@ -50,10 +50,10 @@ def _app(client: _HarnessClient | None):
     )
 
 
-async def _send(app, event_type: str):
+async def _send(app, event_type: str, **extra: Any):
     async with _runner_client(app) as client:
         return await client.post(
-            f"/v1/sessions/{CONVERSATION_ID}/events", json={"type": event_type}
+            f"/v1/sessions/{CONVERSATION_ID}/events", json={"type": event_type, **extra}
         )
 
 
@@ -80,6 +80,22 @@ async def test_a_refusing_harness_is_logged_not_failed(caplog) -> None:
     response = await _send(_app(harness), "session_ended")
     assert response.status_code == 204
     assert "refused session_ended" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_required_stop_failure_is_502_even_without_a_remote_id() -> None:
+    """A claude-cloud end (require_stop) whose cloud id is unknown still fails loud."""
+    harness = _HarnessClient(status_code=500)
+    response = await _send(_app(harness), "session_ended", require_stop=True)
+    assert response.status_code == 502
+    assert "claude.ai cloud session" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_required_stop_without_a_live_harness_is_502() -> None:
+    response = await _send(_app(None), "session_ended", require_stop=True)
+    assert response.status_code == 502
+    assert "claude.ai cloud session" in response.json()["detail"]
 
 
 class _IdleExitedProcessManager(_ProcessManager):
