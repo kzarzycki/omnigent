@@ -742,7 +742,6 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
         "runner_id": None,
         "runner_online": None,
         "host_id": None,
-        "created_at": None,
         "updated_at": None,
         "parent_session_id": None,
         "created_by_session_id": "conv_caller",
