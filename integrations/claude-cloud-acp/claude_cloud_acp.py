@@ -1918,36 +1918,67 @@ def end_children() -> None:
 SESSION_ENDED_METHOD = "_omnigent/session_ended"
 
 
-def archive_ended_sessions() -> None:
+def archive_ended_sessions(extra_cloud_ids: list[str] | None = None) -> list[str]:
     """Omnigent says its session ended: archive each cloud session this bridge holds, once.
 
-    A failed call is logged and never stops the bridge; a cloud session that is already
-    archived counts as done (:func:`archive`).
+    Returns error descriptions naming each cloud session whose archive failed; a cloud
+    session that is already archived counts as done (:func:`archive`).
     """
+    failures: list[str] = []
+    seen_cloud_ids: set[str] = set()
+    targets: list[tuple[Session | None, str]] = []
     for session in list(SESSIONS.values()):
-        if session.cloud_id is None or session.archived:
+        if session.cloud_id is None:
             continue
+        seen_cloud_ids.add(session.cloud_id)
+        if not session.archived:
+            targets.append((session, session.cloud_id))
+    for cloud_id in extra_cloud_ids or []:
+        if cloud_id and cloud_id not in seen_cloud_ids:
+            seen_cloud_ids.add(cloud_id)
+            targets.append((None, cloud_id))
+    for session, cloud_id in targets:
+        if session is not None and session.running:
+            with contextlib.suppress(Exception):
+                interrupt(cloud_id)
         try:
-            archive(session.cloud_id)
-        except Exception as exc:  # noqa: BLE001 — a failed archive never stops the bridge
-            log(f"archive of {session.cloud_id} failed: {exc}")
+            archive(cloud_id)
+        except Exception as exc:  # noqa: BLE001 — report every failed archive to the caller
+            message = describe_api_error(
+                exc, f"archiving cloud session {cloud_id} (https://claude.ai/code/{cloud_id})"
+            )
+            log(message)
+            failures.append(message)
         else:
-            session.archived = True
-            log(f"archived {session.cloud_id}")
+            if session is not None:
+                session.archived = True
+            log(f"archived {cloud_id}")
+    return failures
 
 
 def answer_session_ended(mid: object, params: dict | None = None) -> None:
     """Archive what this bridge holds. A bridge started just for this, after an idle exit,
     finds the cloud session of the Omnigent session named in *params* from what it recorded."""
     acp_id = (params or {}).get("sessionId")
+    cloud_id = (params or {}).get("cloudSessionId")
     if isinstance(acp_id, str) and acp_id not in SESSIONS:
         try:
             session_for(acp_id)
         except RuntimeError:
             log(f"no cloud session recorded for {acp_id}; nothing to archive")
-    archive_ended_sessions()
+    extra = [cloud_id] if isinstance(cloud_id, str) and cloud_id else None
+    failures = archive_ended_sessions(extra_cloud_ids=extra)
     if mid is not None:
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        if failures:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32000, "message": "; ".join(failures)},
+                }
+            )
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
 
 
 def leave() -> None:
@@ -3274,12 +3305,14 @@ def check_session_ended() -> None:
             stop()  # SIGTERM and stdin EOF end the bridge and leave the cloud sessions alone
         assert archived == [], archived
         answer_session_ended(7)
-        assert archived == ["session_a"], archived  # the failed one is logged, not raised
-        assert sent == [{"jsonrpc": "2.0", "id": 7, "result": {}}], sent
+        assert archived == ["session_a"], archived
+        assert len(sent) == 1 and sent[0]["id"] == 7 and "error" in sent[0], sent
+        assert "session_flaky" in sent[0]["error"]["message"], sent
         answer_session_ended(None)  # a retry archives only what is left
         assert archived == ["session_a", "session_flaky"], archived
         answer_session_ended(8)
         assert archived == ["session_a", "session_flaky"], archived
+        assert sent[-1] == {"jsonrpc": "2.0", "id": 8, "result": {}}, sent
         # A bridge started after an idle exit holds no session: it finds the cloud session
         # recorded for the one it is told about, and answers without archiving when it has none.
         SESSIONS.clear()
@@ -3290,6 +3323,10 @@ def check_session_ended() -> None:
         assert archived == ["session_a", "session_flaky"] and sent[-1]["id"] == 9, archived
         answer_session_ended(10, {"sessionId": "acp-recalled"})
         assert archived[-1] == "session_recalled" and sent[-1]["id"] == 10, archived
+        answer_session_ended(
+            11, {"sessionId": "acp-missing", "cloudSessionId": "session_explicit"}
+        )
+        assert archived[-1] == "session_explicit" and sent[-1]["id"] == 11, archived
     finally:
         globals()["archive"], globals()["send"] = real_archive, real_send
         globals()["STATE_FILE"] = real_state
