@@ -1937,8 +1937,12 @@ def _load_agent_spec_bundle(
     """Extract and load a fresh bundle while the runner's worker lock is held."""
     from omnigent.acp_cloud_environment import (
         CLOUD_ENVIRONMENT_HEADER,
+        CLOUD_REF_HEADER,
+        CLOUD_REMOTE_URL_HEADER,
         validate_cloud_environment_id,
-        with_cloud_environment_id,
+        validate_cloud_ref,
+        validate_cloud_remote_url,
+        with_cloud_source,
     )
     from omnigent.acp_permission_mode import (
         ACP_PERMISSION_MODE_HEADER,
@@ -2006,13 +2010,33 @@ def _load_agent_spec_bundle(
         if session_mode in ACP_PERMISSION_MODES:
             spec = with_acp_permission_mode(spec, session_mode)
         cloud_environment = resp.headers.get(CLOUD_ENVIRONMENT_HEADER)
+        cloud_remote_url = resp.headers.get(CLOUD_REMOTE_URL_HEADER)
+        cloud_ref = resp.headers.get(CLOUD_REF_HEADER)
+        validated_env: str | None = None
+        validated_remote: str | None = None
+        validated_ref: str | None = None
         if cloud_environment:
             try:
-                spec = with_cloud_environment_id(
-                    spec, validate_cloud_environment_id(cloud_environment)
-                )
+                validated_env = validate_cloud_environment_id(cloud_environment)
             except ValueError:
                 _logger.warning("ignoring a malformed cloud environment id")
+        if cloud_remote_url:
+            try:
+                validated_remote = validate_cloud_remote_url(cloud_remote_url)
+            except ValueError:
+                _logger.warning("ignoring a malformed cloud remote URL")
+        if cloud_ref:
+            try:
+                validated_ref = validate_cloud_ref(cloud_ref)
+            except ValueError:
+                _logger.warning("ignoring a malformed cloud ref")
+        if validated_env or validated_remote or validated_ref:
+            spec = with_cloud_source(
+                spec,
+                environment_id=validated_env,
+                remote_url=validated_remote,
+                cloud_ref=validated_ref,
+            )
         _apply_host_interactive_shells(spec)
         # After the shells hook so replaced native-wrapper terminals get the grants too.
         _apply_host_sandbox_grants(spec)

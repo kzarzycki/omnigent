@@ -56,10 +56,12 @@ Env vars read at startup:
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -88,6 +90,7 @@ _ENV_CWD = "HARNESS_ACP_CWD"
 _ENV_OS_ENV = "HARNESS_ACP_OS_ENV"
 _ENV_ENV_PASSTHROUGH = "HARNESS_ACP_ENV_PASSTHROUGH"
 _ENV_PERMISSION_MODE = "HARNESS_ACP_PERMISSION_MODE"
+_ENV_SESSION_NEW_META = "HARNESS_ACP_SESSION_NEW_META"
 _DEFAULT_PERMISSION_MODE = "auto"
 
 
@@ -122,6 +125,17 @@ def _csv_names(env_name: str) -> tuple[str, ...]:
 def _resolve_os_env() -> OSEnvSpec:
     """Decode the supplied policy without downgrading malformed configuration."""
     return resolve_harness_os_env(_ENV_OS_ENV)
+
+
+def _parse_session_new_meta() -> dict[str, Any] | None:
+    """Parse optional JSON ``_meta`` payload for ``session/new``."""
+    raw = os.environ.get(_ENV_SESSION_NEW_META, "").strip()
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"{_ENV_SESSION_NEW_META} must be a JSON object")
+    return parsed or None
 
 
 def _build_acp_executor(extension: AcpExtension | None = None) -> Executor:
@@ -159,6 +173,7 @@ def _build_acp_executor(extension: AcpExtension | None = None) -> Executor:
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
         cancel_on_abandon=_env_enabled(_ENV_CANCEL_ON_ABANDON, default=True),
+        session_new_meta=_parse_session_new_meta(),
     )
     return AcpExecutor(
         config=config,

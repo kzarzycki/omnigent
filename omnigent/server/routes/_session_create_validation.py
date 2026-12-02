@@ -12,6 +12,7 @@ import asyncio
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, TypeGuard
 
 from pydantic import ValidationError
@@ -40,6 +41,7 @@ class ProjectCreateResolution:
 
     body: Any
     project_id: str | None = None
+    project_config: dict[str, Any] = dataclass_field(default_factory=dict)
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -153,7 +155,11 @@ async def resolve_project_session_create(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    return ProjectCreateResolution(body=resolved, project_id=project_id)
+    return ProjectCreateResolution(
+        body=resolved,
+        project_id=project_id,
+        project_config=dict(config),
+    )
 
 
 def _pinned(value: object) -> TypeGuard[str]:

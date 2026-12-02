@@ -1781,7 +1781,16 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     :param cloud_environment_id: Optional Claude cloud environment id for an
         ACP cloud agent (``acp:claude-cloud``), e.g. ``"env_01AbCdEfGhIjKlMn"``. The
         cloud session starts in that environment; a malformed id or another harness
-        is a 400.
+        is a 400. Overrides the project's ``config.cloud_environment_id`` default.
+    :param remote_url: Optional git remote URL for an ACP cloud agent
+        (``acp:claude-cloud``), e.g. ``"https://github.com/org/repo"`` or
+        ``"git@github.com:org/repo.git"``. Forwarded via ``session/new`` ``_meta``
+        so the cloud session clones the repository directly without a local checkout.
+        Overrides the project's ``config.remote_url`` (or ``config.repository.url``) default.
+    :param cloud_ref: Optional git branch, tag, ref, or commit SHA for an ACP
+        cloud agent (``acp:claude-cloud``), e.g. ``"main"`` or ``"refs/heads/feature"``.
+        Forwarded via ``session/new`` ``_meta``. Overrides the project's
+        ``config.cloud_ref`` (or ``config.repository.branch``) default.
     :param needs: Optional capability tags the target host must have, e.g.
         ``["os:macos", "tool:xcode"]``. Needs a ``host_id``; a host missing one is
         refused with the missing tags named. ``None`` or empty places as before.
@@ -1868,6 +1877,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
     created_by_session_id: str | None = Field(default=None, min_length=1, max_length=128)
     cloud_environment_id: str | None = Field(default=None, min_length=1, max_length=128)
+    remote_url: str | None = Field(default=None, min_length=1, max_length=512)
+    cloud_ref: str | None = Field(default=None, min_length=1, max_length=256)
     needs: list[str] | None = Field(default=None, max_length=64)
     model_override: str | None = None
     reasoning_effort: str | None = None
@@ -6860,15 +6871,18 @@ class ProjectObject(BaseModel):
     :param created_at: Unix epoch seconds at creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None``.
     :param config: Default session settings as an opaque JSON object (host,
-        workspace, harness, model, reasoning effort, git base-branch, …). Empty
+        workspace, harness, model, reasoning effort, git base-branch,
+        ``cloud_environment_id``, ``remote_url``, ``cloud_ref``, …). Empty
         when the project stores no defaults. The key vocabulary is owned by the
         client; the server persists and returns it whole. Values are hints the
         new-chat dialog pre-fills, not enforced requirements. The server reads
         a few: a create naming the project fills the ``agent_id``, ``host_id``,
-        ``workspace``, ``git`` and ``model`` it leaves out (the model only for
-        the project's own agent), and a new top-level session with no project
-        whose workspace lies under the project's ``host_id`` + ``workspace``,
-        or under an entry of ``workspace_roots`` (``[{"workspace": ...,
+        ``workspace``, ``git``, ``model`` (only for the project's own agent),
+        and for ACP agents ``cloud_environment_id``, ``remote_url`` (falling
+        back to ``repository.url``) and ``cloud_ref`` (falling back to
+        ``repository.branch``) that it leaves out; and a new top-level session
+        with no project whose workspace lies under the project's ``host_id`` +
+        ``workspace``, or under an entry of ``workspace_roots`` (``[{"workspace": ...,
         "host_id": ...}]``, ``host_id`` defaulting to the project's), is filed
         into the project with the longest such root.
     """

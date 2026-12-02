@@ -1206,8 +1206,28 @@ class SysSessionCreateTool(Tool):
                             "description": (
                                 "Optional Claude cloud environment id (form 'env_01...', "
                                 "agent_id only) for an acp:claude-cloud agent: the cloud "
-                                "session starts in that environment. Omit to use the "
-                                "bridge's default. A malformed id is refused."
+                                "session starts in that environment, overriding the "
+                                "project's default. Omit to use the project or bridge "
+                                "default. A malformed id is refused."
+                            ),
+                        },
+                        "remote_url": {
+                            "type": "string",
+                            "description": (
+                                "Optional git remote URL (agent_id only) for an "
+                                "acp:claude-cloud agent, e.g. 'https://github.com/org/repo'. "
+                                "Forwarded via session/new _meta so the cloud session clones "
+                                "the repo directly without a local checkout, overriding the "
+                                "project's default."
+                            ),
+                        },
+                        "cloud_ref": {
+                            "type": "string",
+                            "description": (
+                                "Optional git branch, tag, ref, or commit SHA (agent_id only) "
+                                "for an acp:claude-cloud agent, e.g. 'main' or "
+                                "'refs/heads/feature'. Forwarded via session/new _meta, "
+                                "overriding the project's default."
                             ),
                         },
                         "permission_mode": {

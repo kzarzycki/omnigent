@@ -8075,6 +8075,20 @@
             "default": null,
             "title": "Cloud Environment Id"
           },
+          "cloud_ref": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cloud Ref"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -8280,6 +8294,20 @@
             ],
             "default": null,
             "title": "Reasoning Effort"
+          },
+          "remote_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remote Url"
           },
           "sandbox_profile_id": {
             "anyOf": [
@@ -11245,6 +11273,20 @@
             "default": null,
             "title": "Cloud Environment Id"
           },
+          "cloud_ref": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cloud Ref"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -11450,6 +11492,20 @@
             ],
             "default": null,
             "title": "Reasoning Effort"
+          },
+          "remote_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remote Url"
           },
           "sandbox_profile_id": {
             "anyOf": [

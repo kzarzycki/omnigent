@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -759,9 +760,9 @@ async def test_a_launcher_keeps_its_acp_permission_mode_choice(client: httpx.Asy
 async def test_session_cloud_environment_id_reaches_that_sessions_runner_env_only(
     client: httpx.AsyncClient, tmp_path: Path
 ) -> None:
-    """``cloud_environment_id`` on create reaches only that session's runner env.
+    """``cloud_environment_id``, ``remote_url``, and ``cloud_ref`` reach only that session's env.
 
-    A malformed id and a raw label are refused with a message naming the argument.
+    Malformed values and raw labels are refused with a message naming the argument.
     """
     from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
 
@@ -784,11 +785,35 @@ async def test_session_cloud_environment_id_reaches_that_sessions_runner_env_onl
     env = await launch_env(cloud_environment_id="env_01ExampleExample")
     assert env["CLAUDE_CLOUD_ENVIRONMENT_ID"] == "env_01ExampleExample"
     assert "CLAUDE_CLOUD_ENVIRONMENT_ID" in env["HARNESS_ACP_ENV_PASSTHROUGH"].split(",")
-    assert "CLAUDE_CLOUD_ENVIRONMENT_ID" not in await launch_env()
+    assert json.loads(env["HARNESS_ACP_SESSION_NEW_META"]) == {
+        "claudeCloud": {"environment_id": "env_01ExampleExample"}
+    }
+    plain_env = await launch_env()
+    assert "CLAUDE_CLOUD_ENVIRONMENT_ID" not in plain_env
+    assert "HARNESS_ACP_SESSION_NEW_META" not in plain_env
+
+    full_env = await launch_env(
+        cloud_environment_id="env_01ExampleExample",
+        remote_url="https://github.com/example/repo",
+        cloud_ref="feat/cloud-launch",
+    )
+    assert json.loads(full_env["HARNESS_ACP_SESSION_NEW_META"]) == {
+        "claudeCloud": {
+            "environment_id": "env_01ExampleExample",
+            "remote_url": "https://github.com/example/repo",
+            "ref": "feat/cloud-launch",
+        }
+    }
+    assert full_env["CLAUDE_CLOUD_REMOTE_URL"] == "https://github.com/example/repo"
+    assert full_env["CLAUDE_CLOUD_REF"] == "feat/cloud-launch"
 
     for rejected in (
         {"cloud_environment_id": "not-an-environment"},
+        {"remote_url": "not a url"},
+        {"cloud_ref": "bad..ref"},
         {"labels": {"omnigent.acp.cloud_environment_id": "env_01ExampleExample"}},
+        {"labels": {"omnigent.acp.cloud_remote_url": "https://github.com/example/repo"}},
+        {"labels": {"omnigent.acp.cloud_ref": "main"}},
     ):
         response = await client.post(
             "/v1/sessions", json={"agent_id": agent["id"], "initial_items": [], **rejected}
@@ -799,3 +824,125 @@ async def test_session_cloud_environment_id_reaches_that_sessions_runner_env_onl
         json={"agent_id": agent["id"], "initial_items": [], "cloud_environment_id": "oops"},
     )
     assert "cloud_environment_id" in bad.json()["error"]["message"]
+
+
+async def test_project_cloud_source_defaults_apply_and_are_overridable(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """Project config cloud defaults apply to ACP sessions, can be overridden, and skip non-ACP."""
+    from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    project_app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+
+    transport = httpx.ASGITransport(app=project_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as proj_client:
+        agent = await create_test_agent(proj_client, executor=_executor(), include_llm=False)
+
+        async def launch_env(**create_fields: Any) -> dict[str, str]:
+            created = await proj_client.post(
+                "/v1/sessions",
+                json={"agent_id": agent["id"], "initial_items": [], **create_fields},
+            )
+            assert created.status_code == 201, created.text
+            resolved = await _resolve_agent_spec_from_server(
+                proj_client,
+                _AgentSpecCache(tmp_path),
+                agent["id"],
+                session_id=created.json()["id"],
+            )
+            assert resolved is not None
+            env = _build_spawn_env_from_spec(resolved.spec, "acp:synthetic")
+            assert env is not None
+            return env
+
+        project_resp = await proj_client.post(
+            "/v1/projects",
+            json={
+                "name": "cloud-defaults-project",
+                "config": {
+                    "cloud_environment_id": "env_01ProjectDefault",
+                    "remote_url": "https://github.com/example/project-repo",
+                    "cloud_ref": "mine",
+                },
+            },
+        )
+        assert project_resp.status_code == 200, project_resp.text
+        project_id = project_resp.json()["id"]
+
+        inherited_env = await launch_env(project_id=project_id)
+        assert json.loads(inherited_env["HARNESS_ACP_SESSION_NEW_META"]) == {
+            "claudeCloud": {
+                "environment_id": "env_01ProjectDefault",
+                "remote_url": "https://github.com/example/project-repo",
+                "ref": "mine",
+            }
+        }
+
+        overridden_env = await launch_env(
+            project_id=project_id,
+            cloud_environment_id="env_01OverrideEnv1",
+            cloud_ref="refs/heads/override",
+        )
+        assert json.loads(overridden_env["HARNESS_ACP_SESSION_NEW_META"]) == {
+            "claudeCloud": {
+                "environment_id": "env_01OverrideEnv1",
+                "remote_url": "https://github.com/example/project-repo",
+                "ref": "refs/heads/override",
+            }
+        }
+
+        # Explicit null suppresses project default inheritance.
+        nulled_env = await launch_env(
+            project_id=project_id,
+            cloud_environment_id=None,
+            remote_url=None,
+            cloud_ref=None,
+        )
+        assert "HARNESS_ACP_SESSION_NEW_META" not in nulled_env
+
+        # Non-ACP sessions in the same project ignore cloud defaults cleanly.
+        non_acp_agent = await create_test_agent(proj_client, name="non-acp-in-cloud-project")
+        non_acp_session = await proj_client.post(
+            "/v1/sessions",
+            json={"agent_id": non_acp_agent["id"], "project_id": project_id, "initial_items": []},
+        )
+        assert non_acp_session.status_code == 201, non_acp_session.text
+
+        # repository.url / repository.branch also act as remote_url / cloud_ref defaults.
+        repo_project = await proj_client.post(
+            "/v1/projects",
+            json={
+                "name": "repo-fallback-project",
+                "config": {
+                    "cloud_environment_id": "env_01RepoFallback",
+                    "repository": {
+                        "url": "https://github.com/example/fallback-repo.git",
+                        "branch": "main",
+                    },
+                },
+            },
+        )
+        assert repo_project.status_code == 200, repo_project.text
+        fallback_env = await launch_env(project_id=repo_project.json()["id"])
+        assert json.loads(fallback_env["HARNESS_ACP_SESSION_NEW_META"]) == {
+            "claudeCloud": {
+                "environment_id": "env_01RepoFallback",
+                "remote_url": "https://github.com/example/fallback-repo.git",
+                "ref": "main",
+            }
+        }
