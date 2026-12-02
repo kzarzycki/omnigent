@@ -112,6 +112,7 @@ import {
   ALWAYS_STEER_ENTRY,
   KEEP_THINKING_EXPANDED_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  NOTIFICATIONS_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
@@ -165,6 +166,7 @@ import { IconSegmentedControl } from "@/components/theme/IconSegmentedControl";
 import { PaletteChip, PaletteSwatchPreview } from "@/components/theme/AppearancePreviews";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
@@ -353,6 +355,11 @@ import {
   readSubmitWithModEnter,
   writeSubmitWithModEnter,
 } from "@/lib/composerSendShortcutPreferences";
+import {
+  useNotificationMode,
+  writeNotificationMode,
+  type NotificationMode,
+} from "@/lib/notificationPreferences";
 import { readAlwaysUseWorktree, writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import {
   readDeleteWorktreesOnArchive,
@@ -2306,6 +2313,65 @@ function ProactiveAgentGroup() {
   );
 }
 
+const NOTIFICATION_MODE_CHOICES: readonly {
+  value: NotificationMode;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "all",
+    label: "All activity",
+    description: "Turn completions, Inbox questions, and all unread sessions on the app badge.",
+  },
+  {
+    value: "questions",
+    label: "Questions only",
+    description:
+      "Only Inbox question & approval cards, and badge counts for sessions awaiting your reply.",
+  },
+  {
+    value: "off",
+    label: "Off",
+    description:
+      "Suppress browser and OS notifications and keep the app badge at 0 on this device.",
+  },
+];
+
+function NotificationsControl() {
+  const mode = useNotificationMode();
+  return (
+    <SettingsItem
+      entry={NOTIFICATIONS_ENTRY}
+      className="flex flex-col gap-3"
+      data-testid="notifications-control"
+    >
+      <SettingsEntryLabel entry={NOTIFICATIONS_ENTRY} />
+      <RadioGroup
+        {...settingsControlProps(NOTIFICATIONS_ENTRY)}
+        value={mode}
+        onValueChange={(next) => writeNotificationMode(next as NotificationMode)}
+        data-testid="notifications-choices"
+        className="gap-3"
+      >
+        {NOTIFICATION_MODE_CHOICES.map((choice) => (
+          <label key={choice.value} className="flex cursor-pointer items-start gap-2.5 text-sm">
+            <RadioGroupItem
+              value={choice.value}
+              aria-label={choice.label}
+              data-testid={`notifications-${choice.value}`}
+              className="mt-0.5"
+            />
+            <span className="flex flex-col">
+              <span className="font-medium leading-5 text-foreground">{choice.label}</span>
+              <span className="text-xs text-muted-foreground">{choice.description}</span>
+            </span>
+          </label>
+        ))}
+      </RadioGroup>
+    </SettingsItem>
+  );
+}
+
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
@@ -2346,6 +2412,9 @@ function GeneralSection() {
               <ThinkingSummariesControl />
             </div>
           )}
+        </SettingsGroup>
+        <SettingsGroup title="Notifications" testId="settings-group-notifications">
+          <NotificationsControl />
         </SettingsGroup>
         {inboxBadge && (
           <SettingsGroup title="Inbox" testId="settings-group-inbox">

@@ -56,6 +56,11 @@ import {
   readTerminalClipboardPreference,
   writeTerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
+import {
+  NOTIFICATION_MODE_STORAGE_KEY,
+  readNotificationMode,
+  writeNotificationMode,
+} from "@/lib/notificationPreferences";
 import type { ElectronUpdateBridge, UpdateConfig, UpdateStatus } from "@/lib/nativeBridge";
 
 const mocks = vi.hoisted(() => ({
@@ -882,6 +887,29 @@ describe("SettingsPage", () => {
       writeTerminalClipboardPreference("ask");
     });
     expect(select).toHaveValue("ask");
+  });
+
+  it("defaults Notifications to All activity and persists filter changes in General", () => {
+    localStorage.removeItem(NOTIFICATION_MODE_STORAGE_KEY);
+    renderPage("/settings/general");
+    expect(screen.getByTestId("settings-group-notifications")).toBeInTheDocument();
+    expect(screen.getByTestId("notifications-all")).toBeChecked();
+    expect(screen.getByTestId("notifications-questions")).not.toBeChecked();
+    expect(screen.getByTestId("notifications-off")).not.toBeChecked();
+
+    fireEvent.click(screen.getByTestId("notifications-questions"));
+    expect(screen.getByTestId("notifications-questions")).toBeChecked();
+    expect(readNotificationMode()).toBe("questions");
+
+    fireEvent.click(screen.getByTestId("notifications-off"));
+    expect(screen.getByTestId("notifications-off")).toBeChecked();
+    expect(readNotificationMode()).toBe("off");
+
+    act(() => {
+      writeNotificationMode("all");
+    });
+    expect(screen.getByTestId("notifications-all")).toBeChecked();
+    expect(readNotificationMode()).toBe("all");
   });
 
   it("updates the terminal clipboard control when another tab changes its decision", () => {

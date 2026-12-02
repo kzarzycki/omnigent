@@ -11,6 +11,7 @@
 // unarchiving diffs against real prior state, not a phantom transition.
 
 import type { Conversation } from "@/hooks/useConversations";
+import type { NotificationMode } from "@/lib/notificationPreferences";
 import { isConversationMuted } from "@/lib/sessionMute";
 
 // Statuses that mean "the agent stopped working and is waiting on the
@@ -106,6 +107,8 @@ export function detectNewElicitations(
  * :param isUnseen: Predicate matching \`isConversationUnseen\`'s signature —
  *   whether a session has unseen activity, given its id, \`updated_at\`, and
  *   status.
+ * :param mode: Device notification filter mode (`"all"`, `"questions"`, or
+ *   `"off"`). Defaults to `"all"`.
  * :returns: The unread-session id set; its size is the badge number.
  */
 export function computeUnreadBadgeIds(
@@ -113,13 +116,17 @@ export function computeUnreadBadgeIds(
   activeId: string | undefined,
   windowFocused: boolean,
   isUnseen: (id: string, updatedAt: number, status: string | undefined) => boolean,
+  mode: NotificationMode = "all",
 ): Set<string> {
   const unread = new Set<string>();
+  if (mode === "off") return unread;
   for (const conversation of conversations) {
     if (conversation.archived || isConversationMuted(conversation)) continue;
     if (windowFocused && conversation.id === activeId) continue;
     const awaiting = (conversation.pending_elicitations_count ?? 0) > 0;
-    if (awaiting || isUnseen(conversation.id, conversation.updated_at, conversation.status)) {
+    const includeUnseen =
+      mode === "all" && isUnseen(conversation.id, conversation.updated_at, conversation.status);
+    if (awaiting || includeUnseen) {
       unread.add(conversation.id);
     }
   }

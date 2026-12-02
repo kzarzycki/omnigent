@@ -77,6 +77,28 @@ export const THINKING_SUMMARIES_ENTRY = settingsEntry({
   presence: { retry: { states: ["load failed"] } },
 });
 
+export const NOTIFICATIONS_ENTRY = settingsEntry({
+  id: "notifications",
+  section: "general",
+  label: "Notifications",
+  description:
+    "Choose which agent activity sends browser or OS notifications and counts toward the app badge on this device.",
+  keywords: [
+    "notifications",
+    "alerts",
+    "badge",
+    "questions",
+    "approvals",
+    "inbox",
+    "turn",
+    "idle",
+    "mute",
+    "off",
+    "android",
+  ],
+  choices: ["All activity", "Questions only", "Off"],
+});
+
 export const INBOX_BADGE_ENTRY = settingsEntry({
   id: "inbox-badge",
   section: "general",
@@ -281,6 +303,7 @@ export const GENERAL_SETTINGS = [
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   KEEP_THINKING_EXPANDED_ENTRY,
   THINKING_SUMMARIES_ENTRY,
+  NOTIFICATIONS_ENTRY,
   INBOX_BADGE_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
