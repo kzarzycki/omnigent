@@ -32,8 +32,8 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
-    session_admin,
     local_single_user_enabled,
+    session_admin,
 )
 from omnigent.server.permissions import (
     check_session_access,

@@ -139,8 +139,8 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
-    session_admin,
     env_var_is_truthy,
+    session_admin,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
 from omnigent.server.circuit_breaker import FENCE_LABEL_KEY

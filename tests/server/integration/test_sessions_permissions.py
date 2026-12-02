@@ -3960,7 +3960,10 @@ _SESSION_ROUTE_CLASSES = {
     "post_event": (
         "post",
         "/events",
-        {"type": "message", "data": {"role": "user", "content": [{"type": "input_text", "text": "x"}]}},
+        {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "x"}]},
+        },
     ),
     "terminal_attach": ("get", "/resources/terminals", None),
     "absolute_file_read": (
@@ -4004,7 +4007,9 @@ async def test_grant_mode_admin_is_denied_on_other_users_session(
     owner_view = await auth_client.get(
         f"/v1/sessions/{session['id']}", headers={"X-Forwarded-Email": "user-a"}
     )
-    assert owner_view.status_code == 200, "a denied admin call must not delete or alter the session"
+    assert owner_view.status_code == 200, (
+        "a denied admin call must not delete or alter the session"
+    )
 
 
 @pytest.mark.parametrize("route_class", ["read_session", "read_items", "read_comments"])
@@ -4044,7 +4049,9 @@ async def test_grant_mode_admin_gets_exactly_the_shared_level(
     assert snapshot.json()["permission_level"] == LEVEL_READ
     assert (await auth_client.patch(url, headers=_ADMIN, json={"title": "x"})).status_code == 403
     assert (await auth_client.delete(url, headers=_ADMIN)).status_code in (403, 404)
-    assert (await _list_permissions(auth_client, session["id"], user="admin-user")).status_code in (
+    assert (
+        await _list_permissions(auth_client, session["id"], user="admin-user")
+    ).status_code in (
         403,
         404,
     )

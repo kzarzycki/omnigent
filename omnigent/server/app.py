@@ -219,8 +219,8 @@ from omnigent.server.seeded_agents import (
 )
 from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
-    admin_session_access,
     PickerCuration,
+    admin_session_access,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
 from omnigent.server.step_up import oidc_step_up_available
