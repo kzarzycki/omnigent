@@ -584,6 +584,20 @@ def _forget_gadget_grants() -> Generator[None, None, None]:
 
 
 @pytest.fixture
+def default_recursion_limit() -> Generator[None, None, None]:
+    """Pin the default recursion limit for tests that depend on deep JSON being rejected.
+
+    celpy raises the process limit and leaves it raised for later tests.
+    """
+    previous_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(previous_limit)
+
+
+@pytest.fixture
 def frozen_recurrence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a slow runner from tripping the RRULE search's CPU-time limit.
 
