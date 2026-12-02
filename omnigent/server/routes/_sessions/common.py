@@ -67,6 +67,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
+    TURN_ACTOR_LABEL_KEY,
 )
 
 # Pinned to the historical module path so log records keep landing on the
@@ -921,7 +922,7 @@ _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] =
 )
 
 
-_TURN_ACTOR_LABEL = "omnigent.turn_actor"
+_TURN_ACTOR_LABEL = TURN_ACTOR_LABEL_KEY
 
 
 # Sessions whose in-flight turn's assistant output a PHASE_LLM_RESPONSE
