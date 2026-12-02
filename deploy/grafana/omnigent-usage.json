@@ -74,7 +74,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "sum by (omnigent_harness, omnigent_role, omnigent_repo, model) (increase(omnigent_usage_tokens_total{token_type=~\"input|output|cache_creation\"}[$__range]))",
-          "legendFormat": "{{omnigent_harness}} {{omnigent_role}} {{omnigent_repo}} {{model}}"
+          "legendFormat": "{{omnigent_harness}} {{omnigent_role}} {{omnigent_repo}} {{model}}",
+          "instant": true,
+          "range": false,
+          "format": "table"
         }
       ]
     },
@@ -106,7 +109,10 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "sum by (omnigent_harness, omnigent_role, omnigent_repo, model) (increase(omnigent_usage_cost_USD_total[$__range]))",
-          "legendFormat": "{{omnigent_harness}} {{omnigent_role}} {{omnigent_repo}} {{model}}"
+          "legendFormat": "{{omnigent_harness}} {{omnigent_role}} {{omnigent_repo}} {{model}}",
+          "instant": true,
+          "range": false,
+          "format": "table"
         }
       ]
     },
@@ -202,7 +208,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "sum by (omnigent_harness) (increase(omnigent_usage_tokens_total{token_type=\"input\"}[$__range])) / sum by (omnigent_harness) (increase(omnigent_usage_tokens_total{token_type=~\"input|cache_read|cache_creation\"}[$__range]))",
-          "legendFormat": "{{omnigent_harness}}"
+          "legendFormat": "{{omnigent_harness}}",
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -234,7 +242,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "sum by (omnigent_harness) (increase(omnigent_usage_tokens_total{token_type=\"reasoning\"}[$__range])) / sum by (omnigent_harness) (increase(omnigent_usage_tokens_total{token_type=\"output\"}[$__range]))",
-          "legendFormat": "{{omnigent_harness}}"
+          "legendFormat": "{{omnigent_harness}}",
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -266,7 +276,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "1e6 * sum by (omnigent_harness) (increase(omnigent_usage_cost_USD_total[$__range])) / sum by (omnigent_harness) (increase(omnigent_usage_tokens_total{token_type=\"output\"}[$__range]))",
-          "legendFormat": "{{omnigent_harness}}"
+          "legendFormat": "{{omnigent_harness}}",
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -298,7 +310,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "sum by (omnigent_role) (increase(omnigent_usage_cost_USD_total{omnigent_harness=~\"$harness\"}[$__range]))",
-          "legendFormat": "{{omnigent_role}}"
+          "legendFormat": "{{omnigent_role}}",
+          "instant": true,
+          "range": false
         }
       ]
     }

@@ -57,8 +57,8 @@ attributes equals the counters. Claude-native tokens sit on the existing
 | `session.id` | string | Session the growth belongs to |
 | `omnigent.harness`, `omnigent.role`, `omnigent.repo`, `omnigent.pr` | string | Same as the metric labels |
 | `gen_ai.request.model` | string | Model |
-| `gen_ai.usage.input_tokens` / `output_tokens` | int | Uncached input and output of this update |
-| `gen_ai.usage.cache_read_input_tokens` / `cache_creation_input_tokens` | int | Cache split |
+| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | int | Uncached input and output of this update |
+| `gen_ai.usage.cache_read_input_tokens` / `gen_ai.usage.cache_creation_input_tokens` | int | Cache split |
 | `omnigent.usage.reasoning_tokens` | int | Reasoning, a subset of output |
 | `omnigent.usage.cost_usd` | double | Priced USD of this update |
 | `omnigent.usage.tool_output_bytes` | int | Tool-result bytes pulled in since the previous update |

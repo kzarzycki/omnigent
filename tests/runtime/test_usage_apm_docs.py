@@ -21,6 +21,10 @@ _SPAN_ATTRS = [
     "omnigent.repo",
     "omnigent.pr",
     "gen_ai.request.model",
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.output_tokens",
+    "gen_ai.usage.cache_read_input_tokens",
+    "gen_ai.usage.cache_creation_input_tokens",
     "omnigent.usage.reasoning_tokens",
     "omnigent.usage.cost_usd",
     "omnigent.usage.tool_output_bytes",
@@ -28,6 +32,9 @@ _SPAN_ATTRS = [
     "omnigent.usage.compaction",
     "omnigent.usage.compaction_tokens_saved",
 ]
+
+
+_LABELS = {"omnigent_harness", "omnigent_role", "omnigent_repo", "omnigent_pr", "model"}
 
 
 def _prom(otel_name: str, *, counter_unit: str = "") -> str:
@@ -68,15 +75,15 @@ def test_dashboard_queries_use_real_metric_and_label_names() -> None:
         assert names <= {tokens, cost}, names
         for token_type in re.findall(r'token_type(?:=|=~)"([^"]+)"', expr):
             assert set(token_type.split("|")) <= set(usage_metrics._TOKEN_TYPES.values())
+        for selector in re.findall(r"\{([^}]*)\}", expr):
+            for name in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:=~|!=|=)", selector):
+                assert name in _LABELS | {"token_type"}, name
         for label in re.findall(r"by \(([^)]*)\)", expr):
             for name in (n.strip() for n in label.split(",")):
-                assert name in {
-                    "omnigent_harness",
-                    "omnigent_role",
-                    "omnigent_repo",
-                    "omnigent_pr",
-                    "model",
-                }, name
+                assert name in _LABELS, name
+    variables = _DASHBOARD["templating"]["list"]
+    for var in variables:
+        assert set(re.findall(r"omnigent_[a-z_]+", var["query"]["query"])) <= {tokens, *_LABELS}
     # The doc quotes the same Prometheus names.
     assert tokens in _DOC
     assert cost in _DOC
