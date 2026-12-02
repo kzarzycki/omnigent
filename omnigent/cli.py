@@ -12460,11 +12460,14 @@ def _osudo_sudo_install_args(
     as_json: bool,
     token_file: str,
     delete_token_file: bool,
+    allow_all: bool = False,
 ) -> list[str]:
     """Arguments after the executable for the root-side ``host osudo install`` run."""
     args = ["host", "osudo", "install", "--server", server, "--host-id", host_id, "--user", user]
     for cmd in allowed_commands:
         args += ["--allow", cmd]
+    if allow_all:
+        args.append("--allow-all")
     if allow_unattributed:
         args.append("--allow-unattributed")
     if python_executable:
@@ -12492,10 +12495,20 @@ def _osudo_sudo_install_args(
     "--allow",
     "allowed_commands",
     multiple=True,
-    required=True,
     help=(
         "Allowed command prefix for /etc/sudoers.d/omnigent "
-        "(repeatable, e.g. '/usr/bin/systemctl *')."
+        "(repeatable, e.g. '/usr/bin/systemctl *'). Required unless --allow-all."
+    ),
+)
+@click.option(
+    "--allow-all",
+    "allow_all",
+    is_flag=True,
+    default=False,
+    help=(
+        "Opt-in broad mode: sudoers permits any command through omnigent-sudo-gate, so "
+        "every osudo call relies on its passkey approval in the Inbox. "
+        "Mutually exclusive with --allow."
     ),
 )
 @click.option(
@@ -12545,6 +12558,7 @@ def host_osudo_install(
     host_id: str | None,
     username: str | None,
     allowed_commands: tuple[str, ...],
+    allow_all: bool,
     allow_unattributed: bool,
     token_file: Path | None,
     ca_bundle: str | None,
@@ -12566,6 +12580,11 @@ def host_osudo_install(
     import tempfile
 
     import httpx as _httpx
+
+    if allow_all and allowed_commands:
+        raise click.UsageError("--allow-all cannot be combined with --allow")
+    if not allow_all and not allowed_commands:
+        raise click.UsageError("Provide at least one --allow rule, or --allow-all")
 
     from omnigent.chat import _remote_headers
     from omnigent.util.tls import client_ssl_context
@@ -12623,6 +12642,7 @@ def host_osudo_install(
                 host_id=target_host_id,
                 user=resolved_user,
                 allowed_commands=allowed_commands,
+                allow_all=allow_all,
                 allow_unattributed=allow_unattributed,
                 python_executable=python_executable,
                 ca_bundle=ca_bundle,
@@ -12676,6 +12696,7 @@ def host_osudo_install(
         target_host_id=target_host_id,
         resolved_user=resolved_user,
         allowed_commands=allowed_commands,
+        allow_all=allow_all,
         allow_unattributed=allow_unattributed,
         ca_bundle=ca_bundle,
         python_executable=python_executable,
@@ -12690,6 +12711,7 @@ def _host_osudo_install_as_root(
     target_host_id: str,
     resolved_user: str,
     allowed_commands: tuple[str, ...],
+    allow_all: bool = False,
     allow_unattributed: bool,
     ca_bundle: str | None,
     python_executable: str | None,
@@ -12723,6 +12745,7 @@ def _host_osudo_install_as_root(
         result = install_osudo(
             username=resolved_user,
             allowed_commands=list(allowed_commands),
+            allow_all=allow_all,
             server_url=base_url,
             host_id=target_host_id,
             token=token_value,
