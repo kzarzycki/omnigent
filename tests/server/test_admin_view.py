@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import MutableMapping
+from typing import Any
 
 import pytest
 
@@ -26,10 +28,18 @@ async def test_admin_view_is_scoped_to_each_connection(transport: str, db_uri: s
         assert await asyncio.to_thread(effective_admin, True) is enabled
         assert not effective_admin(False)
 
+    async def receive() -> dict[str, Any]:
+        return {}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        return None
+
     middleware = AdminViewMiddleware(connection)
     await asyncio.gather(
         *(
-            middleware({"type": transport, "headers": headers, "expected": enabled}, None, None)
+            middleware(
+                {"type": transport, "headers": headers, "expected": enabled}, receive, send
+            )
             for headers, enabled in [
                 ([], True),
                 ([(b"cookie", b"omnigent_admin_view=off")], False),
