@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+from omnigent.errors import OmnigentError
 from omnigent.server.approval_broker import (
     ApprovalBroker,
     ApprovalConflictError,
@@ -20,13 +21,23 @@ from omnigent.server.approval_broker import (
     ApprovalInvalidInputError,
     ApprovalNotFoundError,
 )
+from omnigent.server.approval_matching import (
+    EGRESS_ACTION_KIND,
+    EGRESS_EXACT_ONLY_KEY,
+    canonical_egress_target,
+)
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import (
     is_session_owner,
     require_human_caller,
     require_user,
 )
-from omnigent.server.step_up import bind_browser, browser_secret_from, oidc_step_up_login_url
+from omnigent.server.step_up import (
+    bind_browser,
+    browser_secret_from,
+    oidc_step_up_login_url,
+    step_up_cookies_secure,
+)
 from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores import ConversationStore
 from omnigent.stores.approval_store import (
@@ -75,6 +86,20 @@ class ApprovalSubmitRequest(BaseModel):
     request_nonce: str | None = Field(default=None, min_length=16, max_length=128)
     argv0_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     risk_warnings: list[ApprovalRiskWarning] = Field(default_factory=list, max_length=32)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
+
+
+class EgressApprovalSubmitRequest(BaseModel):
+    """Body for ``POST /v1/approvals/egress-requests``, sent by a session's egress proxy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: str = Field(min_length=1, max_length=16)
+    host: str = Field(min_length=1, max_length=253)
+    path: str = Field(default="/", max_length=2048)
+    session_id: str = Field(min_length=1, max_length=128)
+    host_id: str | None = Field(default=None, max_length=128)
+    harness: str | None = Field(default=None, max_length=64)
     timeout_seconds: float | None = Field(default=None, gt=0, le=600)
 
 
@@ -181,8 +206,13 @@ def create_approvals_router(
     host_store: HostStore | None = None,
     conversation_store: ConversationStore | None = None,
     permission_store: PermissionStore | None = None,
+    egress_enabled: Callable[[], bool] | None = None,
 ) -> APIRouter:
-    """Build the ``/v1/approvals`` router, gated by *enabled* (404 when off)."""
+    """Build the ``/v1/approvals`` router, gated by *enabled* (404 when off).
+
+    :param egress_enabled: Whether sandboxed egress may ask the owner (the ``egress_ask_owner``
+        feature). Off or absent: the egress submit route answers 404, as if it did not exist.
+    """
 
     def _owner(request: Request) -> str:
         user_id = require_user(request, auth_provider)
@@ -406,6 +436,99 @@ def create_approvals_router(
             },
         )
 
+    @router.post("/approvals/egress-requests")
+    async def submit_egress_approval_request(
+        request: Request,
+        body: EgressApprovalSubmitRequest,
+    ) -> JSONResponse:
+        """Ask the owner whether a sandboxed session may make one egress request.
+
+        Sent by the session's egress proxy with the owner's runner credentials. The session must
+        exist, belong to the caller and, when bound to a host, be bound to the host named here:
+        the broker treats the session id as verified for every non-``sudo`` kind, so this route
+        checks it. A live matching grant answers at once; otherwise a card is raised. Submitting
+        never creates a grant: only a step-up approval does.
+        """
+        if egress_enabled is None or not egress_enabled():
+            raise HTTPException(status_code=404, detail="not found")
+        owner = _owner(request)
+        if conversation_store is None:
+            raise HTTPException(status_code=403, detail="Session not found for caller")
+        try:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, body.session_id)
+        except OmnigentError:
+            conv = None  # a missing and a foreign session answer alike
+        if conv is None or not await asyncio.to_thread(
+            is_session_owner,
+            owner,
+            conv,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            raise HTTPException(status_code=403, detail="Session not found for caller")
+
+        def _hex(host_id: str) -> str:
+            try:
+                return uuid_to_bytes(host_id).hex()
+            except InvalidUuidError:
+                return host_id
+
+        resolved_host_id: str | None = None
+        if conv.host_id is not None:
+            if not body.host_id or _hex(body.host_id) != _hex(conv.host_id):
+                raise HTTPException(status_code=403, detail="Session is bound to a different host")
+            resolved_host_id = _hex(conv.host_id)
+            if host_store is not None:
+                existing_host = await asyncio.to_thread(host_store.get_host, resolved_host_id)
+                if existing_host is not None and existing_host.user_id != owner:
+                    raise HTTPException(status_code=403, detail="Host does not belong to caller")
+        elif body.host_id:
+            raise HTTPException(status_code=403, detail="Session is not bound to a host")
+
+        try:
+            egress = canonical_egress_target(body.method, body.host, body.path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            pending, immediate = await broker.submit_request(
+                user_id=owner,
+                action_kind=EGRESS_ACTION_KIND,
+                target=egress.target,
+                session_id=body.session_id,
+                session_attribution_verified=True,
+                host_id=resolved_host_id,
+                harness=body.harness,
+                reason="Network request outside the session's egress rules",
+                arguments_preview=egress.target,
+                exec_constraints={EGRESS_EXACT_ONLY_KEY: egress.exact_only},
+                timeout_seconds=body.timeout_seconds,
+            )
+        except ApprovalConflictError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        if immediate is not None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "request_id": None,
+                    "status": immediate.status,
+                    "approved": immediate.approved,
+                    "reason": immediate.reason,
+                    "target": egress.target,
+                },
+            )
+        assert pending is not None
+        return JSONResponse(
+            status_code=202,
+            content={
+                "request_id": pending.id,
+                "status": "pending",
+                "approved": False,
+                "expires_at": pending.expires_at,
+                "target": egress.target,
+            },
+        )
+
     @router.get("/approvals/requests/{request_id}/wait")
     async def wait_for_approval_request(
         request: Request,
@@ -514,7 +637,9 @@ def create_approvals_router(
     ) -> dict[str, Any]:
         """Start a fresh OIDC re-authentication bound to the card, its options and this browser."""
         owner = _human_owner(request, "Approving a privileged request")
-        browser_secret = bind_browser(request, response)
+        browser_secret = bind_browser(
+            request, response, secure=step_up_cookies_secure(auth_provider)
+        )
         try:
             ticket = await asyncio.to_thread(
                 broker.begin_oidc_step_up,
@@ -562,7 +687,9 @@ def create_approvals_router(
                 credential=body.credential,
                 password=body.password,
                 step_up_id=body.step_up_id,
-                browser_secret=browser_secret_from(request),
+                browser_secret=browser_secret_from(
+                    request, secure=step_up_cookies_secure(auth_provider)
+                ),
             )
         except ApprovalNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

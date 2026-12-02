@@ -106,18 +106,21 @@ class SysSessionUpdateTool(Tool):
             "actions; pass only the fields to change. project files the session into a "
             'project by name; a project that does not exist yet is created, and "" '
             "removes the session from its project. title renames it. pinned pins or "
-            "unpins it for the user. labels sets non-empty user label values and "
-            'deletes keys set to "" (reserved keys, omnigent.pinned, and '
+            "unpins it for the user. labels sets user label values "
+            "(reserved keys, omnigent.pinned, and "
             "omnigent.project are refused). archived: true archives it, which stops its "
             "runner (except direct sub-agent children, whose parent runner stays up) "
             "and unpins it, so a running session's turn ends; archived: false restores "
-            "it. Filing, renaming, labeling and pinning only change metadata: a "
-            "running session, including this one, keeps working. This session can "
-            "archive itself (its runner stops once the current turn ends) or its direct "
-            "sub-agent children, but cannot archive a side chat or a session it runs "
-            "under. Sub-agent sessions follow their parent's project, and a family "
-            "shares the project of the session its members list as moves_with. Call "
-            "once per session."
+            "it. Filing, renaming and pinning only change how the session is listed: a "
+            "running session, including this one, keeps working. This session can archive "
+            "itself, for example when its task is done: its runner stops once the current "
+            "turn ends. It cannot archive a session it runs under. Sub-agent sessions "
+            "follow their parent, so archived: true is the only change for one: it "
+            "archives any of the user's sub-agent sessions, including ones this session "
+            "started, and closes it so its parent can start a new one with the same name. "
+            "A sub-agent session cannot archive itself. "
+            "A family shares the project of the session its members list as moves_with. "
+            "Call once per session."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -161,7 +164,7 @@ class SysSessionUpdateTool(Tool):
                             "additionalProperties": {"type": "string"},
                             "description": (
                                 "Optional user label updates mapping key to value. "
-                                'Non-empty string sets the label; "" deletes the key. '
+                                "Sets each label to the given string. "
                                 "Refuses omnigent.pinned, omnigent.project, and "
                                 "server-reserved/cost-control/bypass keys."
                             ),
@@ -232,7 +235,8 @@ class SysSessionLinkPrTool(Tool):
     def description(cls) -> str:
         return (
             "Link or unlink a GitHub pull request in a session's PR panel. "
-            "Defaults to the current session; another session requires edit access. "
+            "Defaults to the current session; another session must be one you own, "
+            "since the link runs as its host's GitHub account. "
             "Its host or runner must be online and able to read the PR. "
             "Requires scripted sessions enabled on the server and a private or "
             "read-only-shared calling session. This updates the association only."

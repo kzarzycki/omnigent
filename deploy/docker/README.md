@@ -467,6 +467,7 @@ trusts whatever value reaches it.
 | `OMNIGENT_OIDC_*` | unset | OIDC config — required in oidc mode (issuer set, or `AUTH_PROVIDER=oidc`). See `.env.example`. |
 | `OMNIGENT_BUILTIN_AGENT_DIRS` | unset | Colon-separated paths (in-container) to extra always-available built-in agents, seeded once at startup. See [Extra built-in agents](#extra-built-in-agents). |
 | `OMNIGENT_SEEDED_AGENTS` | unset (keep all) | Comma-separated allowlist of packaged built-in agent names to keep. Empty value keeps none. Never filters `OMNIGENT_BUILTIN_AGENT_DIRS` agents. See [Trimming the packaged built-in agents](#trimming-the-packaged-built-in-agents). |
+| `OMNIGENT_HIDE_COST` | unset (show cost) | `1` reports sessions as unpriced in the session view (agent-info popover, per-model breakdown): token counts stay, USD cost is hidden. For deployments where neither the model catalog nor the harness cost is authoritative. Cost-budget policies still enforce against the recorded cost, and the `omnigent usage` / `/v1/usage` spend report is unchanged. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Build-time PyPI index — override only behind a corporate proxy. |
 
 `DATABASE_URL` and `ARTIFACT_DIR` are computed by compose and
@@ -559,6 +560,15 @@ snapshot and take seconds). Override the ref with
 [`deploy/daytona/README.md`](../daytona/README.md) for the
 full provider guide (credentials, the free-tier egress relay, and
 security considerations).
+
+## Host update banner: "What's new"
+
+When `OMNIGENT_DEPLOY_COMMIT` is set, a chat on an outdated host shows an update
+banner. Point `OMNIGENT_DEPLOY_CHANGELOG` at a JSON file and the banner also lists
+the features and fixes between the host's build and the target. The image has no
+git, so bake the file where git is: `deploy/docker/make-changelog.sh > changelog.json`
+(squashed-PR titles; only `feat`/`fix` are listed). A host whose commit isn't in the
+file, or no file, leaves the banner as it was.
 
 ## Related design docs
 

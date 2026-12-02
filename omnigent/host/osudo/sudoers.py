@@ -62,26 +62,40 @@ def validate_allowed_command(rule: str) -> str:
     return " ".join(parts)
 
 
+ALLOW_ALL_RULE = "*"
+"""Sudoers command spec emitted after ``gate --`` by the opt-in ``--allow-all`` mode."""
+
+
 def render_sudoers_content(
     username: str,
     allowed_commands: Sequence[str],
     *,
     gate_path: Path = DEFAULT_GATE_PATH,
+    allow_all: bool = False,
 ) -> str:
-    """Render a minimal default-deny ``/etc/sudoers.d/omnigent`` file."""
+    """Render a minimal default-deny ``/etc/sudoers.d/omnigent`` file.
+
+    With ``allow_all=True`` (explicit opt-in) the single rule
+    ``<user> ALL=(root) NOPASSWD: <gate> -- *`` is emitted instead of per-binary
+    rules; every command then relies on the gate's passkey step-up approval.
+    ``allow_all`` cannot be combined with ``allowed_commands``; a literal ``*`` in
+    ``allowed_commands`` is still rejected by :func:`validate_allowed_command`.
+    """
     valid_user = validate_username(username)
     gate_str = str(gate_path)
     if not gate_str.startswith("/") or any(ch in gate_str for ch in _FORBIDDEN_RULE_CHARS):
         raise SudoersValidationError(f"Invalid gate executable path: {gate_str!r}")
-    if not allowed_commands:
+    if allow_all and allowed_commands:
+        raise SudoersValidationError("--allow-all cannot be combined with --allow rules")
+    if not allow_all and not allowed_commands:
         raise SudoersValidationError(
-            "At least one --allow command rule is required (default-deny)"
+            "At least one --allow command rule (or --allow-all) is required (default-deny)"
         )
 
     deduped_rules: list[str] = []
     seen: set[str] = set()
-    for raw in allowed_commands:
-        normalized = validate_allowed_command(raw)
+    for raw in [ALLOW_ALL_RULE] if allow_all else allowed_commands:
+        normalized = ALLOW_ALL_RULE if allow_all else validate_allowed_command(raw)
         if normalized not in seen:
             seen.add(normalized)
             deduped_rules.append(normalized)

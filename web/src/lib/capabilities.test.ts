@@ -291,13 +291,20 @@ describe.each([
   "scheduled_task_harness_settings",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
+  "scheduled_task_subhour_new_sandbox",
   "scheduled_task_trigger_headers",
   "scheduled_task_sandbox_workspaces",
   "scheduled_task_inbox",
   "scheduled_task_sharing",
   "scheduled_task_shared_with_me",
+  "scheduled_task_run_pull_requests",
   "proactive_agent_available",
   "session_create_workflow_id",
+  "scheduled_task_workflow_id",
+  "workflow_sharing",
+  "gadget_sharing",
+  "gadget_copy",
+  "gadget_templates",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -572,6 +579,25 @@ describe("custom agents settings capability", () => {
       expect(parsed.thinking_summaries).toBe(stored === true);
     },
   );
+
+  it.each([undefined, false, "true", true])(
+    "parses inbox_badge_setting strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ inbox_badge_setting: stored });
+      expect(parsed.inbox_badge_setting).toBe(stored === true);
+    },
+  );
+
+  it.each([
+    [undefined, "all"],
+    ["all", "all"],
+    ["approvals_only", "approvals_only"],
+    ["questions", "all"],
+    [7, "all"],
+  ])("parses inbox_badge_default %s as %s", async (stored, expected) => {
+    const parsed = await probe({ inbox_badge_default: stored });
+    expect(parsed.inbox_badge_default).toBe(expected);
+  });
 
   it.each([undefined, false, "true", true])(
     "parses circuit_breaker_available strictly: %s",

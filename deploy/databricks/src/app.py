@@ -333,6 +333,7 @@ try:
     harness_credential_store = build_harness_credential_store_from_env(DB_URI)
 
     app = create_app(
+        host_session_recovery=True,
         agent_store=agent_store,
         file_store=file_store,
         conversation_store=conversation_store,

@@ -542,8 +542,9 @@ class SysSessionListTool(Tool):
             "parent/siblings) — use their conversation_id to read "
             "history, get info, or close. 'sessions': a global list of "
             "the sessions you own (visibility 'mine', the default), each "
-            "with status, runner connectivity and "
-            "created_by_session_id (creation origin for independent workers). "
+            "with status, runner connectivity, created_at and last_activity_at "
+            "(Unix seconds), and created_by_session_id (creation origin for "
+            "independent workers). "
             "Match that field to your session ID to find workers you created, or "
             "pass created_by_this_session true to list only those. "
             "Pass visibility 'shared' for sessions other users shared with you, "
@@ -723,14 +724,15 @@ class SysSessionGetInfoTool(Tool):
     A **global read**: resolves against any session the caller is
     permitted to access (bounded by the server's per-user permission
     model), not just the caller's spawn subtree. Reports lifecycle
-    status, title, agent binding (id + name), runner binding and live
+    status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
-    effective model, parent
+    effective model, current permission mode, parent
     linkage, workspace / git branch, project, persisted last-activity time, and
     the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
-    is advancing from one whose persisted output has stalled. For the
-    conversation transcript, use
+    is advancing from one whose persisted output has stalled. With
+    ``include_usage`` it also reports cost and token usage so far, the same
+    totals the session's cost badge shows. For the conversation transcript, use
     ``sys_session_get_history`` instead.
 
     ``session_id`` is optional — when omitted, the caller's own
@@ -752,16 +754,26 @@ class SysSessionGetInfoTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Return a session's metadata: lifecycle status, archived flag, "
-            "title, agent binding (id/name), harness, labels, runner binding + "
-            "connectivity, host + configured harness readiness, reasoning "
-            "effort, model, parent and root conversation IDs, workspace, "
-            "project_id, project_name, creation and last-activity timestamps, "
-            "last task error, pending input count, outstanding approval "
-            "prompts, and opt-in usage/cost totals (include_usage=true). "
-            "Global read — any session you can access. Pass session_id to "
-            "target another session; omit it to describe your own. Metadata "
-            "only — use sys_session_get_history for the conversation transcript."
+            "Return a session's metadata: lifecycle status, whether it is "
+            "archived, title, "
+            "agent binding (id/name), runner binding + connectivity, "
+            "host + configured harness readiness, reasoning effort, model, "
+            "permission_mode (the mode it is in now, named as "
+            "sys_session_create's permission_mode names it; a mode that skips "
+            "approval shows only if the session launched in it; null when its "
+            "harness has no permission modes or the mode is unknown), "
+            "parent and root session ids, harness, labels, workspace, "
+            "project_id, project_name, creation and persisted last-activity "
+            "times, last task error, pending input count, and outstanding "
+            "approval prompts. Pass include_usage: true to add a usage object with "
+            "cost so far (total_cost_usd) and token totals, overall and per "
+            "model. Usage counts the session and the sub-agents it started; "
+            "total_cost_usd is null when the session is unpriced or the "
+            "server hides cost, and for some harnesses it is an estimate. "
+            "Global read — any "
+            "session you can access. Pass session_id to target another "
+            "session; omit it to describe your own. Metadata only — "
+            "use sys_session_get_history for the conversation transcript."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -769,7 +781,8 @@ class SysSessionGetInfoTool(Tool):
         Return the OpenAI-format tool schema.
 
         :returns: Dict with ``"type": "function"`` and a
-            ``"function"`` sub-dict; ``session_id`` and ``include_usage`` are optional.
+            ``"function"`` sub-dict; ``session_id`` and ``include_usage``
+            are optional.
         """
         return {
             "type": "function",
@@ -792,9 +805,9 @@ class SysSessionGetInfoTool(Tool):
                         "include_usage": {
                             "type": "boolean",
                             "description": (
-                                "When true, also return usage_by_model, "
-                                "total_cost_usd, and usage_included from "
-                                "the session snapshot. Defaults to false."
+                                "Also return the session's cost and token "
+                                "usage so far. Off by default because it sums "
+                                "usage over the session's sub-agents."
                             ),
                         },
                     },
@@ -1205,7 +1218,13 @@ class SysSessionCreateTool(Tool):
                                 "'approve-for-me' (agent_id only). Modes that skip "
                                 "approval, such as 'bypassPermissions' or 'full-access', "
                                 "are refused unless the agent's own default is as loose. "
-                                "Omit to use the agent's default."
+                                "Omit it and a child of a Claude Code "
+                                "session starts in the closest match to that session's "
+                                "current mode, if the agent sets none; another session "
+                                "starts in your current mode when both run Claude Code or "
+                                "Codex and its agent sets none (a mode that skips approval "
+                                "only on your own host), else in "
+                                "the agent's default."
                             ),
                         },
                         "workflow_id": {

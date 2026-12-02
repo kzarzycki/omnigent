@@ -30,7 +30,7 @@ Step-up and passkey enrolment are for the person, never the agent: every
 route that starts, completes or redeems one (`…/challenge`, `…/step-up/oidc`,
 `…/approve`, `/v1/passkeys/enrol/*`, passkey removal) refuses an agent's runner
 credentials. An OIDC step-up is also bound to the browser that started it, by
-an HttpOnly cookie (`omnigent_step_up_browser`): `/auth/login` and
+an HttpOnly cookie (`omnigent_step_up_browser`, or `__Host-omnigent_step_up_browser` with `Secure` when the configured OIDC/accounts origin is HTTPS): `/auth/login` and
 `/auth/callback` only proceed for it in that browser, and only that browser can
 redeem it, so neither a ticket an agent starts nor one the owner verified can be
 used across clients. `auth_time` checks allow 5 seconds of IdP clock skew.
@@ -99,3 +99,37 @@ least-privilege per-host `osudo` token (`POST/DELETE /v1/hosts/{host_id}/osudo-t
 See [`docs/OSUDO.md`](OSUDO.md) for the two-layer trust model, installation,
 and verification details.
 
+## Stage 3: network egress asks the owner (`egress_ask_owner`)
+
+A sandboxed session's egress proxy (`omnigent/inner/egress/proxy.py`) answers `403` to a request
+no `egress_rules` entry allows. With `egress_ask_owner` on, that request instead becomes an Inbox
+card (action kind `egress`, target `METHOD host/path`) and the proxy holds the client's connection
+for up to 90 s while the owner decides.
+
+### Enabling it
+
+One feature flag, off by default, needs `approval_broker`:
+
+```bash
+OMNIGENT_FEATURES=approval_broker,egress_ask_owner
+```
+
+Set it on the **server** (it gates `POST /v1/approvals/egress-requests`, 404 without both flags)
+and on every **runner** or host that runs sandboxed sessions (it gates whether the proxy asks).
+A runner with the flag and a server without it fails closed: `403`, as today.
+
+### Behaviour
+
+- Order of checks: a static egress rule allows it; a live grant covers it (matched on the server
+  per request, so a revoked grant stops at the next request); otherwise ask.
+- The destination guard runs first: private, loopback and metadata hosts, credential-bound hosts and
+  HTTP/2 passthrough stay hard `403`s and never raise a card.
+- The card preselects **1 hour, this session**, and offers this exact request or the whole host for
+  the **same HTTP method** (`GET api.github.com/*`), never a wider method. A path with an encoded
+  `/`, `.` or `*` can be asked exactly but never matches a wildcard grant.
+- Identical pending requests share one card; a deny is remembered for 60 s; at most 10 pending
+  egress cards per session.
+- Deny, hold timeout, broker timeout or an unreachable broker all answer `403` with the reason.
+- The proxies of terminal panes and of the runner-owned `sys_os_*` environments ask. The
+  Claude/Codex SDK workers run in the harness process, start their proxies without a session id
+  and keep answering `403`.

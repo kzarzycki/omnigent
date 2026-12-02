@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from PIL import Image, ImageSequence, UnidentifiedImageError
@@ -60,6 +60,10 @@ DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
 SESSION_RECAPS_KEY = "session_recaps"
 AUTOCOMPACT_TOKENS_KEY = "autocompact_tokens"
+INBOX_BADGE_KEY = "inbox_badge"
+INBOX_BADGE_ENV_VAR = "OMNIGENT_INBOX_BADGE"
+INBOX_BADGE_MODES = ("all", "approvals_only")
+InboxBadgeMode = Literal["all", "approvals_only"]
 ROLES_KEY = "roles"
 
 
@@ -245,6 +249,51 @@ def load_picker_curation(config: Mapping[str, Any]) -> PickerCuration:
 def session_recaps_enabled(config: Mapping[str, Any]) -> bool:
     """Whether turn ends write a recap ``status.line``; on unless ``session_recaps: false``."""
     return config.get(SESSION_RECAPS_KEY) is not False
+
+
+def parse_inbox_badge_mode(value: object) -> InboxBadgeMode | None:
+    """Return the badge mode ``value`` names, or ``None`` when it names none.
+
+    Case and surrounding whitespace are ignored.
+    """
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized == "all":
+        return "all"
+    if normalized == "approvals_only":
+        return "approvals_only"
+    return None
+
+
+def load_inbox_badge(
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> InboxBadgeMode:
+    """Resolve the setup default for the sidebar Inbox badge count.
+
+    ``OMNIGENT_INBOX_BADGE`` takes precedence over the ``inbox_badge`` server-config key
+    when non-empty. ``all`` (everything unread, upstream's behavior) is the result when
+    neither is set; an unknown value logs a warning and also resolves to ``all``.
+    """
+    env = os.environ if environ is None else environ
+    raw_env = env.get(INBOX_BADGE_ENV_VAR)
+    if raw_env is not None and raw_env.strip():
+        raw: object = raw_env
+        source = INBOX_BADGE_ENV_VAR
+    else:
+        loaded = load_server_config() if config is None else config
+        raw = loaded.get(INBOX_BADGE_KEY)
+        source = f"server config {INBOX_BADGE_KEY}"
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "all"
+    mode = parse_inbox_badge_mode(raw)
+    if mode is None:
+        logger.warning(
+            "Ignoring %s=%r: expected one of %s; using 'all'", source, raw, INBOX_BADGE_MODES
+        )
+        return "all"
+    return mode
 
 
 def load_autocompact_tokens(
@@ -994,3 +1043,28 @@ def branding_logo_asset(variant: str = "main") -> BrandingAsset | None:
 def branding_config() -> dict[str, Any]:
     """Branding block surfaced by ``GET /v1/info`` for the web UI."""
     return load_branding_snapshot().config()
+
+
+def read_only_code_hosts(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Host patterns whose pull requests this server serves read-only.
+
+    :param config: Loaded server config with the optional ``read_only_code_hosts`` key, a
+        list of host names where ``*`` matches any run of characters, such as
+        ``["*.code.example.com"]``. Their pull requests can be read, but they offer no write
+        capabilities and the server refuses their writes. A URL or a path isn't a host name
+        and is ignored.
+    """
+    from omnigent.server.read_only_code_hosts import is_host_pattern, parse_patterns
+
+    raw = config.get("read_only_code_hosts")
+    if "read_only_code_hosts" in config and not isinstance(raw, list):
+        logger.warning("server config read_only_code_hosts=%r is not a list, ignoring", raw)
+        return ()
+    for entry in raw or ():
+        if not is_host_pattern(entry):
+            logger.warning(
+                "server config read_only_code_hosts entry %r is not a host name, such as "
+                "code.example.com, ignoring",
+                entry,
+            )
+    return parse_patterns(raw)

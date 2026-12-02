@@ -10759,6 +10759,51 @@ def test_session_usage_data_extracts_cumulative_tokens() -> None:
     assert "cumulative_cache_read_input_tokens" not in data
 
 
+def test_session_usage_data_forwards_reasoning_output_tokens_as_a_subset() -> None:
+    """Reasoning rides as ``cumulative_reasoning_output_tokens``, capped at output, absent at 0."""
+
+    def data(reasoning: int | None) -> dict:
+        total = {"inputTokens": 10, "outputTokens": 250}
+        if reasoning is not None:
+            total["reasoningOutputTokens"] = reasoning
+        out = codex_native_forwarder._session_usage_data_from_params(
+            {"tokenUsage": {"total": total}}
+        )
+        assert out is not None
+        return out
+
+    assert data(90)["cumulative_reasoning_output_tokens"] == 90
+    assert data(90)["cumulative_output_tokens"] == 250
+    assert data(999)["cumulative_reasoning_output_tokens"] == 250
+    assert "cumulative_reasoning_output_tokens" not in data(0)
+    assert "cumulative_reasoning_output_tokens" not in data(None)
+
+
+def test_usage_coalescer_drops_reasoning_when_a_child_inherited_usage() -> None:
+    """A forked child's inherited reasoning share is unknown, so none is reported."""
+    params = {
+        "tokenUsage": {
+            "total": {"inputTokens": 100, "outputTokens": 50, "reasoningOutputTokens": 20}
+        }
+    }
+    inherited = codex_native_forwarder._SessionUsageCoalescer(
+        None,  # type: ignore[arg-type]
+        "conv_x",
+        baseline=(40, 10, 30),
+    )
+    inherited.record(params)
+    assert inherited._pending["cumulative_output_tokens"] == 20
+    assert "cumulative_reasoning_output_tokens" not in inherited._pending
+
+    fresh = codex_native_forwarder._SessionUsageCoalescer(
+        None,  # type: ignore[arg-type]
+        "conv_x",
+        baseline=(0, 0, 0),
+    )
+    fresh.record(params)
+    assert fresh._pending["cumulative_reasoning_output_tokens"] == 20
+
+
 def test_session_usage_data_forwards_cached_input_tokens() -> None:
     """
     ``cachedInputTokens`` is forwarded as ``cumulative_cache_read_input_tokens``

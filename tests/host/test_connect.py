@@ -112,6 +112,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostUpdateFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -1219,6 +1220,18 @@ async def test_handle_launch_recreates_missing_workspace(
     assert str(workspace) in caplog.text, "the host should log which directory it recreated"
 
     _cleanup_host(host)
+
+
+async def test_recovery_launch_requires_restored_workspace(tmp_path: Path) -> None:
+    host = _make_host_process()
+    workspace = tmp_path / "missing"
+    frame = HostLaunchRunnerFrame(
+        request_id="recover", binding_token="token", workspace=str(workspace), recovery=True
+    )
+    result = await host._handle_launch(frame)
+    assert result.status == "failed"
+    assert result.error_code == "workspace_missing"
+    assert not workspace.exists()
 
 
 async def test_handle_launch_refuses_when_workspace_parent_missing(
@@ -2332,6 +2345,115 @@ async def test_hello_readiness_follows_upgrade_capability_header(
             _cleanup_host(host)
 
     assert hello["configured_harnesses"] == {"devin-native": expected_native, "claude-sdk": True}
+
+
+@pytest.mark.parametrize(
+    "keeps_runners", [None, False, True], ids=["default", "stops-runners", "keeps-runners"]
+)
+@pytest.mark.parametrize("configured", [False, True], ids=["no-updater", "updater"])
+async def test_hello_advertises_update_capabilities_from_the_host_setup(
+    monkeypatch: pytest.MonkeyPatch, configured: bool, keeps_runners: bool | None
+) -> None:
+    """
+    The banner offers "Update now" only for a host whose owner set up an updater,
+    and says running sessions survive only for a host set to keep its runners.
+    """
+    from websockets.asyncio.server import serve
+
+    if configured:
+        monkeypatch.setenv("OMNIGENT_HOST_UPDATER", "/usr/local/bin/update-host.sh")
+    else:
+        monkeypatch.delenv("OMNIGENT_HOST_UPDATER", raising=False)
+    received: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def _handler(ws: object) -> None:
+        received.set_result(await ws.recv())  # type: ignore[attr-defined]
+        await ws.wait_closed()  # type: ignore[attr-defined]
+
+    async with serve(_handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        host = HostProcess(
+            identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+            server_url=f"http://127.0.0.1:{port}",
+            **({} if keeps_runners is None else {"keep_runners_on_restart": keeps_runners}),
+        )
+        monkeypatch.setattr(host, "_build_connect_headers", dict)
+        monkeypatch.setattr(host, "_initialize_capabilities", AsyncMock())
+        monkeypatch.setattr(host, "_ensure_owner_user_id", AsyncMock())
+        connect_task = asyncio.create_task(host._connect_and_serve())
+        try:
+            hello = json.loads(await asyncio.wait_for(received, timeout=5.0))
+        finally:
+            connect_task.cancel()
+            with contextlib.suppress(BaseException):
+                await connect_task
+            _cleanup_host(host)
+
+    assert ("self_update" in hello["capabilities"]) is configured
+    assert ("keeps_runners_on_restart" in hello["capabilities"]) is bool(keeps_runners)
+
+
+async def test_update_frame_runs_the_updater_and_replies_on_the_tunnel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A host.update request runs the owner's updater with the target and answers."""
+    script = tmp_path / "update-host.sh"
+    script.write_text('#!/bin/sh\necho "deferred: busy ($1)"\n', encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_HOST_UPDATER", str(script))
+    host = _make_host_process()
+    ws = _RecordingWS()
+
+    await host._dispatch_host_frame(ws, HostUpdateFrame(request_id="u1", target="c25ddceb8"))  # type: ignore[arg-type]
+
+    reply = json.loads(ws.sent[0])
+    assert reply["kind"] == "host.update_result"
+    assert reply["request_id"] == "u1"
+    assert reply["status"] == "finished"
+    assert reply["exit_code"] == 0
+    assert reply["output_tail"] == "deferred: busy (c25ddceb8)"
+    _cleanup_host(host)
+
+
+async def test_update_frame_keeps_the_orphan_reaper_off_the_updater(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The reaper sweeping mid-update must not steal the updater's exit status.
+
+    Without ``_host_subprocess_op`` around the updater, a sweep that lands after
+    the updater exits but before asyncio collects it reaps it, and the result
+    comes back as exit 255 instead of the true status.
+    """
+    script = tmp_path / "update-host.sh"
+    script.write_text("#!/bin/sh\nsleep 0.3\nexit 3\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_HOST_UPDATER", str(script))
+    host = _make_host_process()
+    ws = _RecordingWS()
+    sweeping = True
+    swept_during_op = 0
+
+    async def sweep() -> None:
+        nonlocal swept_during_op
+        while sweeping:
+            if host._owned_subprocess_ops > 0:
+                swept_during_op += 1
+            host._reap_orphans_once()
+            await asyncio.sleep(0.005)
+
+    sweeper = asyncio.create_task(sweep())
+    try:
+        await host._dispatch_host_frame(ws, HostUpdateFrame(request_id="u1", target="c25ddceb8"))  # type: ignore[arg-type]
+    finally:
+        sweeping = False
+        await sweeper
+
+    reply = json.loads(ws.sent[0])
+    assert swept_during_op > 0, "the reaper never ran while the updater was in flight"
+    assert reply["status"] == "failed"
+    assert reply["exit_code"] == 3
+    assert host._owned_subprocess_ops == 0
+    _cleanup_host(host)
 
 
 async def test_live_host_refreshes_harness_readiness_without_reconnect(
@@ -13970,3 +14092,39 @@ async def test_mcp_activation_launch_frame_to_runner_environment(activation):
     assert (RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR in env) is (
         activation is not None
     )
+
+
+async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.frames import HostRecoverSessionsFrame
+
+    host = _make_host_process()
+    sent = []
+    first, second = asyncio.Event(), asyncio.Event()
+    inventory = ["surviving"]
+
+    async def send(ws: object, payload: str) -> None:
+        sent.append(decode_host_frame(payload))
+        (first if len(sent) == 1 else second).set()
+
+    monkeypatch.setattr(host, "_send_text", send)
+    monkeypatch.setattr(host, "_alive_runner_ids", lambda: list(inventory))
+    monkeypatch.setattr("omnigent.session_recovery.RECOVERY_RETRY_S", 0)
+    host._recover_interrupted_sessions = False
+    await host._session_recovery_loop(None)
+    assert sent == []
+    host._recover_interrupted_sessions = True
+    task = asyncio.create_task(host._session_recovery_loop(None))
+    try:
+        await asyncio.wait_for(first.wait(), timeout=2)
+        inventory.clear()
+        await asyncio.wait_for(second.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _cleanup_host(host)
+    assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
+    assert sent[0].runners == ["surviving"]
+    assert sent[-1].runners == []

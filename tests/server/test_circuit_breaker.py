@@ -297,7 +297,7 @@ async def test_fence_blocks_followups_and_persists(
     set_circuit_breaker(harness.breaker)
     dispatch = _make_reuse_dispatch(SimpleNamespace())
     with pytest.raises(RuntimeError, match="circuit breaker fenced"):
-        await dispatch(child, SimpleNamespace(execution_target="connected_host"))  # type: ignore[arg-type]
+        await dispatch(child, SimpleNamespace(kind="session", execution_target="connected_host"))  # type: ignore[arg-type]
 
     # The fence survives a server restart: a new process reads it from the root's label.
     restarted = harness.build()

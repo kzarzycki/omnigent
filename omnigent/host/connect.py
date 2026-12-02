@@ -72,6 +72,8 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    CAP_KEEPS_RUNNERS_ON_RESTART,
+    CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     HOST_RESOURCES_INTERVAL_S,
@@ -126,6 +128,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
@@ -147,6 +150,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostUpdateFrame,
     HostWorkspaceCallFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
@@ -186,6 +190,7 @@ from omnigent.host.runner_registry import (
     session_leaders,
 )
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.self_update import configured_updater_argv, run_updater
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.host.session_slice import (
     SESSION_SLICE_ENV_VAR,
@@ -1556,6 +1561,13 @@ class HostProcess:
         self._pending_replacements: dict[str, asyncio.Future[HostReplaceRunnerResultFrame]] = {}
         self._replacement_task: asyncio.Task[None] | None = None
         self._replacement_settings_error: str | None = None
+        from omnigent.onboarding.provider_config import load_config
+
+        host_config = load_config().get("host", {})
+        self._recover_interrupted_sessions = (
+            isinstance(host_config, dict)
+            and host_config.get("recover_interrupted_sessions") is True
+        )
         from omnigent.host.skills import HostSkillDiscovery
 
         self._skill_discovery = HostSkillDiscovery(self._fetch_skill_bundle)
@@ -2384,6 +2396,12 @@ class HostProcess:
 
         workspace = Path(frame.workspace).expanduser()
         workspace_recreated = False
+        if frame.recovery and not workspace.is_dir():
+            return self._launch_failed(
+                frame,
+                workspace_missing_message(workspace),
+                error_code=WORKSPACE_MISSING_ERROR_CODE,
+            )
         if not workspace.is_dir():
             # Recreate a vanished leaf (pruned worktree, an agent's rm -rf) so the
             # session keeps working; a missing *parent* signals a stale path or an
@@ -4643,10 +4661,19 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
+        )
+
         path = quote(frame.session_id or "", safe="")
         return httpx.get(
             f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
+            # This host parses every tool group, so it reads the bundle as written.
+            headers={
+                **self._build_connect_headers(),
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
             timeout=10.0,
             # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
             # deleted bundle; verify like the host tunnel does instead.
@@ -5012,6 +5039,8 @@ class HostProcess:
                 session_id,
                 cast("str | None", params.get("pr_url")),
                 background=params.get("background"),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_threads":
             return r.github_review_threads(
@@ -5020,6 +5049,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -5027,6 +5058,7 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
             return r.github_changes(
@@ -6390,12 +6422,17 @@ class HostProcess:
             host_capabilities=await asyncio.to_thread(self._host_capability_tags),
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
-            capabilities=list(HOST_CAPABILITIES),
+            capabilities=[
+                *HOST_CAPABILITIES,
+                *([CAP_SELF_UPDATE] if configured_updater_argv() else []),
+                *([CAP_KEEPS_RUNNERS_ON_RESTART] if self._keep_runners_on_restart else []),
+            ],
             connection_id=connection_id,
             commit=await asyncio.to_thread(source_install_commit),
             stale_adopted_runners=self._stale_adopted_runner_count(),
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
+            recover_interrupted_sessions=self._recover_interrupted_sessions,
             home_dir=str(Path.home()),
         )
         try:
@@ -6411,6 +6448,7 @@ class HostProcess:
         self._ws = ws
         readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
         resources_task = asyncio.create_task(self._resources_loop(ws))
+        recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
         credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
             # Reports raised while disconnected must wait until registration;
@@ -6454,11 +6492,28 @@ class HostProcess:
         finally:
             if (diagnostics := self._diagnostics_for(ws)) is not None:
                 diagnostics.freeze()
-            for task in (readiness_task, resources_task, credential_probe_task):
+            for task in (readiness_task, resources_task, credential_probe_task, recovery_task):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
             await self._cancel_all_harness_logins()
+
+    async def _session_recovery_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
+        """Only opted-in hosts request recovery after their local state is ready."""
+        from omnigent.session_recovery import RECOVERY_RETRY_S
+
+        if not self._recover_interrupted_sessions:
+            return
+        while True:
+            await self._send_text(
+                ws,
+                encode_host_frame(
+                    HostRecoverSessionsFrame(
+                        runners=self._alive_runner_ids(),
+                    )
+                ),
+            )
+            await asyncio.sleep(RECOVERY_RETRY_S)
 
     async def _harness_readiness_loop(
         self,
@@ -6928,6 +6983,15 @@ class HostProcess:
             # off the event loop.
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, self._encode_frame(credentials_result))
+        elif isinstance(frame, HostUpdateFrame):
+            # The updater can run for minutes, and may restart this very host
+            # (the tunnel then drops and no result is sent: the reconnect on the
+            # new build is the answer).
+            # The updater is an unregistered child: keep the orphan reaper from
+            # stealing its exit status while it runs.
+            with self._host_subprocess_op():
+                updater_result = await run_updater(frame)
+            await self._send_text(ws, self._encode_frame(updater_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))

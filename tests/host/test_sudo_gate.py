@@ -1355,3 +1355,67 @@ def test_real_registry_roots_and_inspector_attribute_a_late_bound_runner(
         for proc in (runner, server):
             proc.kill()
             proc.wait()
+
+
+def test_allow_all_sudoers_rule_render_parse_and_status(tmp_path: Path) -> None:
+    rendered = render_sudoers_content("alice", [], allow_all=True)
+    assert "alice ALL=(root) NOPASSWD: /usr/local/libexec/omnigent-sudo-gate -- *\n" in rendered
+    assert parse_sudoers_allowed_commands(rendered) == ["*"]
+    if find_visudo():
+        ok, diag = validate_sudoers_content(rendered)
+        assert ok, diag
+
+    # Explicit opt-in only: a literal '*' rule and mixing with --allow stay rejected.
+    for cmds in (["*"], ["/*"]):
+        with pytest.raises(SudoersValidationError):
+            render_sudoers_content("alice", cmds)
+    with pytest.raises(SudoersValidationError, match="cannot be combined"):
+        render_sudoers_content("alice", ["/usr/bin/systemctl *"], allow_all=True)
+    with pytest.raises(SudoersValidationError):
+        render_sudoers_content("root", [], allow_all=True)
+    with pytest.raises(SudoersValidationError):
+        render_sudoers_content("alice; ALL", [], allow_all=True)
+
+    signer = GrantSigner()
+    paths = OsudoPaths(
+        sudoers_path=tmp_path / "etc" / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "etc" / "omnigent" / "sudo-gate.yaml",
+        gate_path=tmp_path / "usr" / "local" / "libexec" / "omnigent-sudo-gate",
+        runtime_dir=tmp_path / "usr" / "local" / "lib" / "omnigent-sudo-gate",
+        wrapper_path=tmp_path / "usr" / "local" / "bin" / "osudo",
+        audit_log_path=tmp_path / "var" / "log" / "omnigent-sudo-gate" / "audit.jsonl",
+        consumed_db_path=tmp_path / "var" / "lib" / "omnigent-sudo-gate" / "consumed.db",
+    )
+    installed = install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=[],
+        allow_all=True,
+        server_url="https://omnigent.example.com",
+        host_id="a" * 32,
+        token="osudo-tok",
+        pinned_public_key=signer.public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=bool(find_visudo()),
+    )
+    assert installed["allow_all"] is True and installed["allowed_commands"] == ["*"]
+    st = status_osudo(paths=paths)
+    assert st["allow_all"] is True and st["allowed_commands"] == ["*"]
+    # Layer 2 is untouched: attribution stays required by default.
+    assert st["config"]["require_session_attribution"] is True
+
+    # Neither --allow nor --allow-all: still default-deny.
+    with pytest.raises(OsudoInstallError):
+        install_osudo(
+            username="alice",
+            allowed_uid=1000,
+            allowed_commands=[],
+            server_url="https://omnigent.example.com",
+            host_id="a" * 32,
+            token="osudo-tok",
+            pinned_public_key=signer.public_jwk(),
+            paths=paths,
+            require_root=False,
+            validate_sudoers=False,
+        )

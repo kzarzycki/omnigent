@@ -29,7 +29,9 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.circuit_breaker_preferences import BreakerPreferences
 from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
+    InboxBadgeMode,
     normalize_session_title_instructions,
+    parse_inbox_badge_mode,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +42,7 @@ _logger = logging.getLogger(__name__)
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 THINKING_SUMMARIES_PREFERENCE_KEY = "thinking_summaries"
 CIRCUIT_BREAKER_PREFERENCE_KEY = "circuit_breaker"
+INBOX_BADGE_PREFERENCE_KEY = "inbox_badge"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The only stored value; turning the setting off deletes the row.
@@ -167,6 +170,35 @@ class UserSettingsStore:
             operation="save_thinking_summaries",
         )
         return enabled
+
+    def get_inbox_badge(self, *, user_id: str | None) -> InboxBadgeMode | None:
+        """Return the user's own sidebar-badge choice, or ``None`` to follow the server default.
+
+        An unreadable or unknown stored value also reads as ``None``.
+        """
+        value = self._read_value(
+            INBOX_BADGE_PREFERENCE_KEY, user_id=user_id, operation="read_inbox_badge"
+        )
+        mode = parse_inbox_badge_mode(value)
+        if value is not None and mode is None:
+            _logger.warning(
+                "stored %s setting is not a known mode — ignoring it", INBOX_BADGE_PREFERENCE_KEY
+            )
+        return mode
+
+    def save_inbox_badge(
+        self, mode: InboxBadgeMode | None, *, user_id: str | None
+    ) -> InboxBadgeMode | None:
+        """Save the user's sidebar-badge choice; ``None`` deletes the row (follow the default).
+
+        :param mode: ``"all"``, ``"approvals_only"``, or ``None`` to clear the choice.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved choice.
+        """
+        self._write_value(
+            INBOX_BADGE_PREFERENCE_KEY, mode, user_id=user_id, operation="save_inbox_badge"
+        )
+        return mode
 
     def get_circuit_breaker_preferences(self, *, user_id: str | None) -> BreakerPreferences:
         """Return the user's burn-rate breaker preferences; unset or unreadable is empty.

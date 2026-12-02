@@ -30,7 +30,6 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, Field
 
 from omnigent.db.utils import now_epoch
@@ -47,8 +46,10 @@ from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
+    CAP_SELF_UPDATE,
     CAP_TEXT_FILE_RANGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_RESOURCES_INTERVAL_S,
@@ -65,6 +66,7 @@ from omnigent.host.frames import (
     HostListDirFrame,
     HostRefreshHarnessesFrame,
     HostStoreSecretFrame,
+    HostUpdateFrame,
     classify_launch_refusal,
     encode_host_frame,
     optional_str_bool_map,
@@ -91,6 +93,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
 )
 from omnigent.server.harness_telemetry import harness_telemetry_launch
+from omnigent.server.host_changelog import changes_for_host, same_commit
 from omnigent.server.host_registry import (
     HarnessLoginState,
     HostConnection,
@@ -113,6 +116,7 @@ from omnigent.server.routes._host_launch import (
     resolve_host_launch,
     resolve_launch_timeout_s,
 )
+from omnigent.server.routes._host_min_build import min_build_notice, release_tuple
 from omnigent.server.routes._machine_start import (
     machine_access_for,
     require_machine_agent_allowed,
@@ -199,44 +203,75 @@ _host_absent_error = host_absent_error
 _HARNESS_SETUP_MIN_HOST_VERSION = (0, 7, 0)
 
 
-def _release_tuple(version: str) -> tuple[int, int, int] | None:
-    """Parse the release component of a reported version, PEP 440 style.
-
-    Handles every shape omnigent has shipped — ``"0.6.0"``, ``"0.6.0rc1"``,
-    ``"0.13.0.dev0"`` — so a prerelease of an old daemon is still judged
-    against the floor rather than falling through as unparseable.
-
-    :param version: Hello-reported version.
-    :returns: The release tuple padded to ``(major, minor, patch)``, or
-        ``None`` when the version isn't PEP 440 at all.
-    """
-    try:
-        release = Version(version).release
-    except InvalidVersion:
-        return None
-    padded = (*release, 0, 0, 0)[:3]
-    return (padded[0], padded[1], padded[2])
-
-
 # Deploy settings for the host update banner: the commit hosts should run (the
 # server image has no git, so only the deploy knows it) and the command that
 # updates a host. A fork's builds all share one version, so only the commit says
 # a host is behind, and only the deploy knows its team's updater.
 _DEPLOY_COMMIT_ENV = "OMNIGENT_DEPLOY_COMMIT"
 _DEPLOY_UPDATE_COMMAND_ENV = "OMNIGENT_DEPLOY_UPDATE_COMMAND"
-# Shortest commit prefix trusted to name one commit (git's own default abbreviation).
-_MIN_COMMIT_PREFIX = 7
 
 
-def _same_commit(left: str, right: str) -> bool:
-    """Whether two commit ids, either possibly abbreviated, name the same commit."""
-    left, right = left.lower(), right.lower()
-    if min(len(left), len(right)) < _MIN_COMMIT_PREFIX:
-        return False
-    return left.startswith(right) or right.startswith(left)
+# An "Update now" that has not reported back after this long is dropped: the
+# updater restarted the host and the restart did not land on the target.
+_UPDATE_PROGRESS_TTL_S = 900.0
 
 
-def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
+def _public_update_progress(
+    progress: dict[str, Any] | None, target: str, now: float
+) -> dict[str, Any] | None:
+    """The part of a host's "Update now" progress the banner may show.
+
+    :param progress: The registry's record, ``None`` when never clicked.
+    :param target: The commit the host should run now; progress for another
+        target is from an earlier round and is dropped.
+    :param now: Epoch seconds.
+    :returns: ``{"state", "message", "exit_code"}``, or ``None``.
+    """
+    if progress is None or progress.get("target") != target:
+        return None
+    if progress.get("state") == "updating" and now - float(progress.get("at", 0)) > (
+        _UPDATE_PROGRESS_TTL_S
+    ):
+        return None
+    return {
+        "state": progress.get("state"),
+        "message": progress.get("message") or "",
+        "exit_code": progress.get("exit_code"),
+    }
+
+
+def _settle_update_progress(
+    host_registry: HostRegistry, host_id: str, conn: HostConnection | None
+) -> None:
+    """Close out an "Update now" the host's reconnect has answered.
+
+    A host on the target build needs no record. A host that reconnected after the
+    click and still runs another build was restarted by an updater that did not
+    land on the target: the banner says so instead of showing "Updating" forever.
+    """
+    progress = host_registry.update_progress(host_id)
+    if progress is None or conn is None:
+        return
+    update = _host_update(conn.hello)
+    if update is None:
+        host_registry.clear_update_progress(host_id)
+    elif progress.get("state") == "updating" and conn.connected_at > float(progress.get("at", 0)):
+        host_registry.record_update_progress(
+            host_id,
+            {
+                **progress,
+                "state": "failed",
+                "message": f"The host restarted but still runs {update['current']}.",
+                "at": time.time(),
+            },
+        )
+
+
+def _host_update(
+    hello: HostHelloFrame | None,
+    progress: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
     """Describe the update a connected host needs, or ``None`` when it needs none.
 
     A host on another commit than ``OMNIGENT_DEPLOY_COMMIT`` is outdated, and so
@@ -244,18 +279,51 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
     ``None`` for a host not connected here, or when the deploy sets no commit.
 
     :param hello: The host's connect hello, ``None`` when not connected here.
-    :returns: ``{"current": ..., "target": ..., "command": ...}`` — the short
-        commit the host runs and should run, and the deploy's update command
-        (``None`` when it sets none) — or ``None``.
+    :param progress: The registry's "Update now" record for this host, if any.
+    :param now: Epoch seconds; defaults to the clock.
+    :returns: ``{"current": ..., "target": ..., "command": ..., "can_update": ...,
+        "keeps_runners": ..., "progress": ...}`` — the short commit the host runs and
+        should run, the deploy's update command (``None`` when it sets none), whether
+        the host's owner configured an updater the banner may trigger, whether its
+        runners survive a restart, and how the last click
+        went (``None`` before one), plus ``changes`` (features and fixes between
+        the two builds) when the deploy bakes a changelog — or ``None``.
     """
-    target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
-    if hello is None or not target_commit:
+    if hello is None:
         return None
-    if hello.commit and _same_commit(hello.commit, target_commit):
-        return None
-    current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
     command = (os.environ.get(_DEPLOY_UPDATE_COMMAND_ENV) or "").strip() or None
-    return {"current": current, "target": target_commit[:9], "command": command}
+    # A host below the minimum build gets the banner whatever its commit: the
+    # minimum says when the update stops being optional.
+    minimum = min_build_notice(hello)
+    target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
+    can_update = CAP_SELF_UPDATE in hello.capabilities
+    if target_commit and not (hello.commit and same_commit(hello.commit, target_commit)):
+        current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
+        update: dict[str, Any] = {
+            "current": current,
+            "target": target_commit[:9],
+            "command": command,
+        }
+        target_version = str(minimum["minimum"]) if minimum is not None else None
+        changes = changes_for_host(hello.commit, hello.version, target_commit, target_version)
+        if changes:
+            update["changes"] = changes
+    elif minimum is not None:
+        target_commit = str(minimum["minimum"])
+        update = {"current": hello.version, "target": target_commit, "command": command}
+        changes = changes_for_host(None, hello.version, None, target_commit)
+        if changes:
+            update["changes"] = changes
+    else:
+        return None
+    update["can_update"] = can_update
+    update["keeps_runners"] = CAP_KEEPS_RUNNERS_ON_RESTART in hello.capabilities
+    update["progress"] = _public_update_progress(
+        progress, str(update["target"]), time.time() if now is None else now
+    )
+    if minimum is not None:
+        update.update(minimum)
+    return update
 
 
 def _host_policy_summary(
@@ -317,7 +385,7 @@ def _require_harness_setup_support(host_conn: HostConnection, action: str) -> No
     :raises HTTPException: 409 with an update-the-host hint when too old.
     """
     hello = host_conn.hello
-    release = _release_tuple(hello.version)
+    release = release_tuple(hello.version)
     if release is None or release >= _HARNESS_SETUP_MIN_HOST_VERSION:
         return
     raise HTTPException(
@@ -1103,12 +1171,13 @@ def create_hosts_router(
         """
         conn = host_registry.get(host_id)
         hello = conn.hello if conn is not None else None
+        _settle_update_progress(host_registry, host_id, conn)
         return {
             "home_dir": hello.home_dir if hello else None,
             "version": hello.version if hello else None,
             "commit": hello.commit if hello else None,
             "stale_adopted_runners": hello.stale_adopted_runners if hello else None,
-            "update": _host_update(hello),
+            "update": _host_update(hello, host_registry.update_progress(host_id)),
             "resources": _host_resources(conn, time.time()),
         }
 
@@ -2346,6 +2415,67 @@ def create_hosts_router(
             "object": "repository",
             "path": result.get("path"),
         }
+
+    @router.post("/hosts/{host_id}/update", status_code=202)
+    async def update_host(request: Request, host_id: str) -> dict[str, Any]:
+        """Ask a host to run the updater its owner configured, aimed at the target build.
+
+        Only the host's owner may ask. The server sends the host only the target
+        commit (never a command); the host runs its own configured updater and the
+        outcome shows in ``GET /v1/hosts`` under ``update.progress``.
+        """
+        host, conn = await _connected_owned_host(
+            request=request,
+            host_id=host_id,
+            auth_provider=auth_provider,
+            host_registry=host_registry,
+            host_store=host_store,
+        )
+        # A reconnect on a build that missed the target closes out the previous click.
+        _settle_update_progress(host_registry, host.host_id, conn)
+        update = _host_update(conn.hello, host_registry.update_progress(host.host_id))
+        if update is None:
+            raise HTTPException(status_code=409, detail="host already runs the target build")
+        if not update["can_update"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"host '{conn.hello.name}' has no updater configured; "
+                    "run the update command on it"
+                ),
+            )
+        if update["progress"] is not None and update["progress"]["state"] == "updating":
+            raise HTTPException(
+                status_code=409, detail="an update is already running on this host"
+            )
+        target = str(update["target"])  # display / progress matching
+        deploy_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
+        # The full commit when the target is the deploy's; else the minimum version.
+        frame_target = deploy_commit if deploy_commit and target == deploy_commit[:9] else target
+        request_id = secrets.token_hex(8)
+        host_registry.record_update_progress(
+            host.host_id,
+            {
+                "state": "updating",
+                "target": target,
+                "request_id": request_id,
+                "message": "",
+                "exit_code": None,
+                "error": None,
+                "at": time.time(),
+            },
+        )
+        try:
+            host_registry.send_text(
+                conn,
+                encode_host_frame(HostUpdateFrame(request_id=request_id, target=frame_target)),
+            )
+        except ConnectionError as exc:
+            host_registry.clear_update_progress(host.host_id)
+            raise HTTPException(
+                status_code=502, detail=f"host '{host.host_id}' connection lost"
+            ) from exc
+        return {"object": "host_update", "state": "updating", "target": target}
 
     @router.post("/hosts/{host_id}/harnesses/refresh")
     async def refresh_host_harnesses(

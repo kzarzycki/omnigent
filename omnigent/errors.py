@@ -16,7 +16,7 @@ import functools
 import inspect
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, ParamSpec, TypeVar, cast
+from typing import Any, Literal, LiteralString, ParamSpec, TypeVar, cast
 
 from omnigent.util.uuid import normalize_uuid
 
@@ -184,9 +184,6 @@ class ErrorCode:
     :cvar HOST_OFFLINE: A native message found its session's user-run
         host offline, and the client said it keeps the message and sends it
         once the host reconnects (HTTP 503). Nothing was recorded.
-    :cvar SESSION_ARCHIVED: A peer session message targeted an archived
-        session without ``unarchive=true`` (HTTP 409). Nothing was unarchived
-        or delivered.
     :cvar WRONG_REPLICA: The session's bound runner exists but its
         tunnel is not registered on the replica that served this request
         (HTTP 400). When replicas are sharded by host, a request keyed for
@@ -264,7 +261,6 @@ class ErrorCode:
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
     HOST_OFFLINE = "host_offline"
-    SESSION_ARCHIVED = "session_archived"
     WRONG_REPLICA = "wrong_replica"
     RUNNER_CAPABILITY_MISMATCH = "runner_capability_mismatch"
     # Keep the string equal to frames.HARNESS_NOT_CONFIGURED_ERROR_CODE —
@@ -309,8 +305,6 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.RUNNER_UNAVAILABLE: 503,
     # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
     ErrorCode.HOST_OFFLINE: 503,
-    # 409 Conflict: caller must explicitly pass unarchive=true to wake an archived target.
-    ErrorCode.SESSION_ARCHIVED: 409,
     # 400, not 503: the request reached a replica that can't serve it, but the
     # request is valid — the fix is to re-address it (reissue without the key),
     # not to wait and retry. A 4xx also keeps this expected routing event out of
@@ -371,7 +365,6 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
-    ErrorCode.SESSION_ARCHIVED: ErrorCategory.USER,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
@@ -436,7 +429,6 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
-    ErrorCode.SESSION_ARCHIVED: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
@@ -467,7 +459,6 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
-    ErrorCode.SESSION_ARCHIVED: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
@@ -573,6 +564,69 @@ class OmnigentError(Exception):
         """Lifecycle phase: the constructor override if given, else the code's
         mapping."""
         return self._phase_override or phase_for_code(self.code)
+
+
+class HarnessConfigurationError(OmnigentError):
+    """Keep a framework-authored repair separate from private configuration details."""
+
+    def __init__(
+        self,
+        client_message: LiteralString,
+        *,
+        diagnostic: str | None = None,
+    ) -> None:
+        self.client_message = client_message
+        super().__init__(diagnostic or self.client_message, code=ErrorCode.INVALID_INPUT)
+
+
+class CodexSignerConfigurationError(OmnigentError):
+    """Fixed public guidance for recognized signer-backed Codex setup failures."""
+
+    def __init__(
+        self, reason: Literal["auth_command", "worker_egress", "profile", "state", "binding"]
+    ) -> None:
+        self.client_message = {
+            "auth_command": (
+                "signer-backed Codex conflicts with HARNESS_CODEX_GATEWAY_AUTH_COMMAND; "
+                "remove that environment override and retry."
+            ),
+            "worker_egress": (
+                "signer-backed Codex does not support os_env.sandbox.egress_rules or tcp_egress; "
+                "brokered sessions are model-only. Remove those worker egress declarations "
+                "and use model_egress for model routes."
+            ),
+            "profile": (
+                "signer-backed Codex requires an explicit Databricks profile. "
+                "Set the Databricks provider's 'profile' and retry."
+            ),
+            "state": (
+                "signer-backed Codex requires configured provider state. "
+                "Run the provider's Codex setup and retry."
+            ),
+            "binding": (
+                "signer-backed Codex requires a supported trusted model endpoint; "
+                "run the provider's Codex setup and retry."
+            ),
+        }[reason]
+        super().__init__(self.client_message, code=ErrorCode.INVALID_INPUT)
+
+
+class KimiAuthConfigurationError(OmnigentError):
+    """Fixed public guidance for Kimi's unsupported per-invocation auth."""
+
+    client_message = (
+        "The 'kimi' harness does not support per-invocation provider / "
+        "auth injection: upstream kimi has no per-spawn config override "
+        "(no ``--config-file`` / ``--mcp-config-file``). Remove "
+        "``executor.auth`` from the spec and configure the provider once "
+        "via `kimi provider add` in $KIMI_CODE_HOME/config.toml (default "
+        "~/.kimi-code/config.toml), then pin the "
+        "resulting model id in the agent spec. Omnigent-side provider "
+        "injection is a deferred follow-up."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.client_message, code=ErrorCode.INVALID_INPUT)
 
 
 class StaleCursorError(OmnigentError):

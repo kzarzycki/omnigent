@@ -79,7 +79,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanEdit, useIsSessionOwner } from "@/hooks/usePermissions";
 import {
   RunnerOfflineError,
   useWorkspaceAsleep,
@@ -103,6 +103,7 @@ import {
   usePullRequestChangedFiles,
   usePullRequestDiff,
   usePullRequestInfo,
+  usePullRequestReadPriority,
   useSetPullRequestPreference,
   useUpdateSessionPr,
   type NormalizedPullRequestInfo,
@@ -115,6 +116,7 @@ import {
 } from "@/hooks/usePullRequests";
 import {
   PULL_REQUEST_MARKDOWN_COMPONENTS,
+  PULL_REQUEST_MARKDOWN_REMARK_PLUGINS,
   PullRequestDescription,
   PullRequestTitle,
 } from "./PullRequestDetails";
@@ -495,7 +497,11 @@ function PullRequestCommentCard({
         )}
       </div>
       <div className="text-ui break-words">
-        <MessageResponse allowGitHubAttachmentImages components={PULL_REQUEST_MARKDOWN_COMPONENTS}>
+        <MessageResponse
+          allowGitHubAttachmentImages
+          components={PULL_REQUEST_MARKDOWN_COMPONENTS}
+          remarkPlugins={PULL_REQUEST_MARKDOWN_REMARK_PLUGINS}
+        >
           {comment.body}
         </MessageResponse>
       </div>
@@ -772,9 +778,14 @@ function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string |
 
 type Associations = Pick<
   PullRequestInfo,
-  "prs" | "tracking_available" | "selected_pr_url" | "provider" | "provider_display"
+  | "prs"
+  | "tracking_available"
+  | "selected_pr_url"
+  | "provider"
+  | "provider_display"
+  | "owner_only_changes"
 >;
-type PullRequestSubtab = "summary" | "comments" | "changes";
+export type PullRequestSubtab = "summary" | "comments" | "changes";
 
 function PullRequestListRow({
   conversationId,
@@ -966,6 +977,24 @@ function PullRequestListRow({
   );
 }
 
+/** Read every pull request query of a session again, as the panel's Refresh does. */
+export function refreshSessionPullRequests(
+  queryClient: QueryClient,
+  conversationId: string,
+): Promise<unknown> {
+  return Promise.all(
+    [
+      "github-info",
+      "github-review-threads",
+      "github-changed-files",
+      "github-pr-diff",
+      "github-pr-commits",
+      "github-pr-commit-diff",
+      "session-pull-requests",
+    ].map((key) => queryClient.invalidateQueries({ queryKey: [key, conversationId] })),
+  );
+}
+
 interface PullRequestPanelView {
   selected?: string;
   showingDetails: boolean;
@@ -989,10 +1018,16 @@ export function selectPullRequestInPanel(
 export function PullRequestPanel({
   conversationId,
   active = true,
+  onOpenPullRequest,
 }: {
   conversationId: string;
   /** False while the panel is mounted but hidden (collapsed rail); pauses the poll. */
   active?: boolean;
+  /**
+   * Shows a chosen pull request somewhere of its own, such as a sidebar tab. The panel then
+   * stays a list, even of one, and hands over each pull request it would have opened.
+   */
+  onOpenPullRequest?: (url: string, section?: PullRequestSubtab) => void;
 }) {
   const mobileHeaderTarget = useMobilePanelHeaderTarget();
   const inMobileDrawer = mobileHeaderTarget !== undefined;
@@ -1013,7 +1048,7 @@ export function PullRequestPanel({
   }
   const view = cacheChanged ? cachedView : localView.view;
   const selected = view.selected;
-  const showingDetails = view.showingDetails;
+  const showingDetails = view.showingDetails && !onOpenPullRequest;
   const activeTab = view.subtab;
   const updateView = useCallback(
     (update: Partial<typeof view>) => {
@@ -1036,9 +1071,13 @@ export function PullRequestPanel({
   );
   const setActiveTab = (value: PullRequestSubtab) => updateView({ subtab: value });
   const localReviewTarget = useLocalReviewNavigation(conversationId);
+  const openElsewhere = useRef(onOpenPullRequest);
+  openElsewhere.current = onOpenPullRequest;
   useEffect(() => {
     const prUrl = localReviewTarget?.anchor_metadata?.pr_url;
-    if (prUrl) updateView({ selected: prUrl, showingDetails: true, subtab: "changes" });
+    if (!prUrl) return;
+    if (openElsewhere.current) openElsewhere.current(prUrl, "changes");
+    else updateView({ selected: prUrl, showingDetails: true, subtab: "changes" });
   }, [localReviewTarget, updateView]);
   const [linking, setLinking] = useState(false);
   const [url, setUrl] = useState("");
@@ -1046,6 +1085,7 @@ export function PullRequestPanel({
     poll: active ? (selected && !showingDetails ? "list" : true) : false,
     prUrl: selected,
   });
+  usePullRequestReadPriority(conversationId, active && showingDetails ? selected : undefined);
   const showPullRequestList = () => {
     updateView({ showingDetails: false, subtab: "summary" });
   };
@@ -1061,17 +1101,7 @@ export function PullRequestPanel({
   const refresh = async () => {
     setRefreshing(true);
     try {
-      await Promise.all(
-        [
-          "github-info",
-          "github-review-threads",
-          "github-changed-files",
-          "github-pr-diff",
-          "github-pr-commits",
-          "github-pr-commit-diff",
-          "session-pull-requests",
-        ].map((key) => queryClient.invalidateQueries({ queryKey: [key, conversationId] })),
-      );
+      await refreshSessionPullRequests(queryClient, conversationId);
     } finally {
       setRefreshing(false);
     }
@@ -1090,6 +1120,7 @@ export function PullRequestPanel({
   // then only supplies the selected PR's details.
   const storesPrs = storesSessionPullRequests(useServerInfo());
   const stored = useSessionPullRequests(conversationId, info.data);
+  const sessionOwner = useIsSessionOwner(conversationId);
   const hostOffline = useHostOffline(conversationId, info);
   const sandboxAsleep = useWorkspaceAsleep(conversationId);
   const sandboxStarting = useSandboxStarting(conversationId);
@@ -1101,10 +1132,24 @@ export function PullRequestPanel({
   }>();
   useEffect(() => {
     if (info.data) {
-      const { prs, tracking_available, selected_pr_url, provider, provider_display } = info.data;
+      const {
+        prs,
+        tracking_available,
+        selected_pr_url,
+        provider,
+        provider_display,
+        owner_only_changes,
+      } = info.data;
       setKnownAssociations({
         sessionId: conversationId,
-        data: { prs, tracking_available, selected_pr_url, provider, provider_display },
+        data: {
+          prs,
+          tracking_available,
+          selected_pr_url,
+          provider,
+          provider_display,
+          owner_only_changes,
+        },
       });
     }
   }, [conversationId, info.data]);
@@ -1158,6 +1203,23 @@ export function PullRequestPanel({
       : info;
   const linkInEmptyState =
     prs.length === 0 && derivePullRequestPanelState(detailsInfo).kind === "no-pr";
+  // A host that lists no linked PRs, being older or not yet synced, may still send the branch's.
+  const branchPr = onOpenPullRequest && prs.length === 0 ? detailsInfo.data?.pr : undefined;
+  const listedPrs: PullRequestAssociation[] =
+    branchPr && detailsInfo.data
+      ? [
+          {
+            url: branchPr.url,
+            host: parseHttpUrl(branchPr.url)?.host ?? "",
+            repository: detailsInfo.data.repo?.name_with_owner ?? "",
+            number: branchPr.number,
+            title: branchPr.title,
+            relationship: "inferred",
+            state: branchPr.state,
+            is_draft: branchPr.is_draft,
+          },
+        ]
+      : prs;
   const unlinkPr = (prUrl: string) =>
     unlink.mutate(prUrl, {
       onSuccess: (remaining) => {
@@ -1248,12 +1310,21 @@ export function PullRequestPanel({
       </div>
     ) : undefined;
   const showTrackingControls = !!associations?.tracking_available && !linkInEmptyState;
+  // Only the session's owner links, unlinks or changes its PRs; the server refuses anyone else.
+  // Without live info (host offline, a selection loading), the session says who owns it.
+  const ownerOnlyChanges =
+    live?.owner_only_changes === true || (live === undefined && sessionOwner === false);
+  const canChangeTracking = showTrackingControls && !ownerOnlyChanges;
+  const showsList =
+    (listedPrs.length > 1 || (!!onOpenPullRequest && listedPrs.length > 0)) && !showingDetails;
+  // A host's list, without tracking controls, still needs the panel's title and Refresh.
+  const handsOffList = !!onOpenPullRequest && showsList;
   const headerActions = (
     <TooltipProvider delayDuration={0}>
       <IconButton label="Refresh" disabled={refreshing} onClick={refresh}>
         {refreshIcon}
       </IconButton>
-      {showTrackingControls && (
+      {canChangeTracking && (
         <IconButton
           label={linkNeedsHost ? "Link a PR (needs the host online)" : "Link a PR"}
           disabled={linkNeedsHost}
@@ -1262,7 +1333,7 @@ export function PullRequestPanel({
           <PlusIcon className="size-3.5" aria-hidden="true" />
         </IconButton>
       )}
-      {showTrackingControls && selectedPr && showingDetails && (
+      {canChangeTracking && selectedPr && showingDetails && (
         <IconButton
           label="Unlink PR"
           disabled={unlink.isPending}
@@ -1309,13 +1380,13 @@ export function PullRequestPanel({
             </div>
           </div>
         )
-      ) : !inMobileDrawer && panelState.kind !== "ready" ? (
+      ) : !inMobileDrawer && (panelState.kind !== "ready" || handsOffList) ? (
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-2">
           <PanelTitle showTitle />
           {refreshButton}
         </div>
       ) : null}
-      {showTrackingControls && (linking || update.isError) && (
+      {canChangeTracking && (linking || update.isError) && (
         <div className="shrink-0 border-b border-border p-2 [&>:first-child]:mt-0">
           {linkControls}
         </div>
@@ -1323,6 +1394,15 @@ export function PullRequestPanel({
       {unlink.isError && (
         <p role="alert" className="shrink-0 border-b border-border p-2 text-ui text-destructive">
           Couldn’t unlink: {unlink.error.message}
+        </p>
+      )}
+      {ownerOnlyChanges && (
+        <p
+          role="status"
+          className="shrink-0 border-b border-border p-2 text-ui text-muted-foreground"
+        >
+          Only the session’s owner can change its {copy.requestName}s here. Open the{" "}
+          {copy.requestName} on {copy.id ? copy.label : "its site"} to make changes.
         </p>
       )}
       {info.data?.warnings?.length || info.data?.discovery_warnings?.length ? (
@@ -1334,9 +1414,9 @@ export function PullRequestPanel({
         </p>
       ) : null}
       <div className="min-h-0 flex-1">
-        {prs.length > 1 && !showingDetails ? (
+        {showsList ? (
           <ul aria-label="Pull requests" className="h-full overflow-y-auto">
-            {prs.map((pr) => (
+            {listedPrs.map((pr) => (
               <PullRequestListRow
                 key={pr.url}
                 conversationId={conversationId}
@@ -1350,9 +1430,14 @@ export function PullRequestPanel({
                 hostOffline={hostOffline}
                 sandboxAsleep={sandboxAsleep}
                 unlinkPending={unlink.isPending}
-                onUnlink={associations?.tracking_available ? () => unlinkPr(pr.url) : undefined}
+                onUnlink={
+                  associations?.tracking_available && !branchPr && !ownerOnlyChanges
+                    ? () => unlinkPr(pr.url)
+                    : undefined
+                }
                 onSelect={() => {
-                  updateView({ selected: pr.url, showingDetails: true, subtab: "summary" });
+                  if (onOpenPullRequest) onOpenPullRequest(pr.url);
+                  else updateView({ selected: pr.url, showingDetails: true, subtab: "summary" });
                 }}
               />
             ))}
@@ -1370,7 +1455,7 @@ export function PullRequestPanel({
             showHeading={!inMobileDrawer && !showTrackingControls}
             refreshButton={!inMobileDrawer && !showTrackingControls ? refreshButton : undefined}
             emptyStateAction={
-              associations?.tracking_available && linkInEmptyState ? (
+              associations?.tracking_available && linkInEmptyState && !ownerOnlyChanges ? (
                 <div className="mt-2 w-full max-w-sm">
                   {linkNeedsHost ? (
                     <p role="status" className="text-ui text-muted-foreground">
@@ -1403,7 +1488,7 @@ export function PullRequestPanel({
  * to the server's stored PRs. Live info cached before they went away counts as
  * offline too, since its failed refetch would otherwise replace the PR.
  */
-function useHostOffline(
+export function useHostOffline(
   conversationId: string,
   info: Pick<ReturnType<typeof usePullRequestInfo>, "error">,
 ): boolean {
@@ -1498,7 +1583,8 @@ function StoredPullRequestDetails({
   );
 }
 
-function PullRequestPanelDetails({
+/** One pull request's details: its heading, tabs and their contents, from `info`. */
+export function PullRequestPanelDetails({
   active,
   conversationId,
   info,

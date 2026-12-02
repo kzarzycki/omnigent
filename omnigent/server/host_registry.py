@@ -552,6 +552,7 @@ class HostConnection:
     # until the host reports (older hosts never do).
     resources: HostResourcesFrame | None = None
     resources_at: float | None = None
+    recovery_task: asyncio.Task[None] | None = None
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
     )
@@ -691,6 +692,10 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        # Where each host's "Update now" stands, kept across the reconnect an
+        # updater causes (that reconnect is how a successful update shows) and
+        # lost with the process.
+        self._update_progress: dict[str, dict[str, Any]] = {}
         self._host_capabilities: dict[str, list[str]] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
@@ -734,6 +739,51 @@ class HostRegistry:
             )
             return None
         return True if enabled else None
+
+    def live_newer_duplicate(
+        self,
+        host_id: str,
+        hello: HostHelloFrame,
+        owner: str | None,
+        *,
+        max_silence_s: float,
+        workspace_id: int | None = None,
+    ) -> HostConnection | None:
+        """Return the live connection an older duplicate host must not replace.
+
+        ``register`` lets the newest connection win so a reconnecting host can
+        retire its own stale socket. A second, older host process sharing the
+        id (a forgotten daemon from an earlier install) would win each
+        reconnect too, so launches would flap onto a build that cannot run
+        current sessions.
+
+        :param host_id: Host identifier from the tunnel path, in any accepted
+            spelling (see :func:`_canonical_host_id`).
+        :param hello: The connecting host's hello frame.
+        :param owner: Authenticated owner of the connecting tunnel.
+        :param max_silence_s: How recently the registered connection must have
+            sent a frame to count as live, e.g. ``90.0``.
+        :param workspace_id: Tenant partition; defaults to
+            :func:`current_workspace_id`.
+        :returns: The registered connection when it belongs to the same owner,
+            sent a frame within ``max_silence_s``, and reports a strictly newer
+            PEP 440 version than ``hello``; otherwise ``None``, including when
+            either version does not parse.
+        """
+        from packaging.version import InvalidVersion, Version
+
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        with self._lock:
+            current = self._hosts.get((ws_id, _canonical_host_id(host_id)))
+            if current is None or current.owner != owner:
+                return None
+            if time.monotonic() - current.last_frame_monotonic > max_silence_s:
+                return None
+            try:
+                is_newer = Version(current.hello.version) > Version(hello.version)
+            except InvalidVersion:
+                return None
+            return current if is_newer else None
 
     def register(
         self,
@@ -1018,6 +1068,27 @@ class HostRegistry:
         with self._lock:
             reported = self._gateway_inference.get(_canonical_host_id(host_id))
         return dict(reported) if reported is not None else None
+
+    def record_update_progress(self, host_id: str, progress: dict[str, Any]) -> None:
+        """Remember how a host's "Update now" is going.
+
+        :param host_id: Host identifier, in any accepted spelling.
+        :param progress: ``{"state": "updating" | "finished" | "failed", "target": ...,
+            "request_id": ..., "message": ..., "exit_code": ..., "at": <epoch s>}``.
+        """
+        with self._lock:
+            self._update_progress[_canonical_host_id(host_id)] = dict(progress)
+
+    def update_progress(self, host_id: str) -> dict[str, Any] | None:
+        """Return a copy of the host's last "Update now" progress, if any."""
+        with self._lock:
+            progress = self._update_progress.get(_canonical_host_id(host_id))
+        return dict(progress) if progress is not None else None
+
+    def clear_update_progress(self, host_id: str) -> None:
+        """Forget the host's "Update now" progress (it runs the target build)."""
+        with self._lock:
+            self._update_progress.pop(_canonical_host_id(host_id), None)
 
     def host_capabilities(self, host_id: str) -> list[str] | None:
         """Return the capability tags last reported by *host_id*.
