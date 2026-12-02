@@ -19,6 +19,10 @@ from fastapi.responses import Response
 from omnigent.acp_cloud_environment import (
     CLOUD_ENVIRONMENT_HEADER,
     CLOUD_ENVIRONMENT_LABEL_KEY,
+    CLOUD_REF_HEADER,
+    CLOUD_REF_LABEL_KEY,
+    CLOUD_REMOTE_URL_HEADER,
+    CLOUD_REMOTE_URL_LABEL_KEY,
 )
 from omnigent.acp_permission_mode import (
     ACP_PERMISSION_MODE_HEADER,
@@ -344,6 +348,12 @@ def register_agent_routes(
         session_cloud_environment = conv.labels.get(CLOUD_ENVIRONMENT_LABEL_KEY)
         if session_cloud_environment:
             selection_headers[CLOUD_ENVIRONMENT_HEADER] = session_cloud_environment
+        session_cloud_remote_url = conv.labels.get(CLOUD_REMOTE_URL_LABEL_KEY)
+        if session_cloud_remote_url:
+            selection_headers[CLOUD_REMOTE_URL_HEADER] = session_cloud_remote_url
+        session_cloud_ref = conv.labels.get(CLOUD_REF_LABEL_KEY)
+        if session_cloud_ref:
+            selection_headers[CLOUD_REF_HEADER] = session_cloud_ref
         session_permission_mode = conv.labels.get(ACP_PERMISSION_MODE_LABEL_KEY)
         if session_permission_mode:
             selection_headers[ACP_PERMISSION_MODE_HEADER] = session_permission_mode

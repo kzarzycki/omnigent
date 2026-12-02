@@ -141,6 +141,43 @@ def _grok_like_initialize_result() -> dict:
 
 
 @pytest.mark.asyncio
+async def test_session_new_forwards_meta_only_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``session_new_meta`` is sent as ``session/new`` ``_meta``; omitted when unset."""
+    from omnigent.inner import acp_harness
+
+    sent_params: list[dict] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        if method == "session/new":
+            sent_params.append(dict(params))
+            return {"result": {"sessionId": "sid-meta"}}
+        raise AssertionError(f"unexpected {method}")
+
+    plain = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    plain._rpc = fake_rpc  # type: ignore[assignment]
+    await plain._ensure_session()
+    assert "_meta" not in sent_params[-1]
+
+    meta_payload = {
+        "claudeCloud": {
+            "remote_url": "https://github.com/example/repo",
+            "ref": "main",
+            "environment_id": "env_01ExampleExample",
+        }
+    }
+    monkeypatch.setenv("HARNESS_ACP_COMMAND", "echo")
+    monkeypatch.setenv("HARNESS_ACP_OMNIGENT_MCP", "0")
+    monkeypatch.setenv("HARNESS_ACP_SESSION_NEW_META", json.dumps(meta_payload))
+    executor = acp_harness._build_acp_executor()
+    assert isinstance(executor, AcpExecutor)
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    await executor._ensure_session()
+    assert sent_params[-1]["_meta"] == meta_payload
+
+
+@pytest.mark.asyncio
 async def test_session_new_authenticates_after_auth_required_and_retries() -> None:
     """Auth-required ``session/new`` triggers ``authenticate`` + one retry."""
     ex = AcpExecutor(AcpAgentConfig(command="x", session_id_mode="server"))

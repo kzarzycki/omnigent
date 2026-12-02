@@ -3736,6 +3736,8 @@ _SESSION_CREATE_FIELDS = (
     ("reasoning_effort", "reasoning_effort"),
     ("permission_mode", "permission_mode"),
     ("cloud_environment_id", "cloud_environment_id"),
+    ("remote_url", "remote_url"),
+    ("cloud_ref", "cloud_ref"),
 )
 
 
@@ -3794,6 +3796,8 @@ def _build_session_create_body(
     reasoning_effort: object = None,
     permission_mode: object = None,
     cloud_environment_id: object = None,
+    remote_url: object = None,
+    cloud_ref: object = None,
     mcp_registry_services: list[str] | None = None,
     labels: object = None,
 ) -> _JsonObject:
@@ -3839,6 +3843,8 @@ def _build_session_create_body(
                 "reasoning_effort": reasoning_effort,
                 "permission_mode": permission_mode,
                 "cloud_environment_id": cloud_environment_id,
+                "remote_url": remote_url,
+                "cloud_ref": cloud_ref,
                 "labels": labels,
             }
         ),
@@ -4201,6 +4207,26 @@ async def _execute_session_create(
             validate_cloud_environment_id(str(cloud_environment_id))
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
+    remote_url = args.get("remote_url")
+    if remote_url is not None:
+        from omnigent.acp_cloud_environment import validate_cloud_remote_url
+
+        if has_config_path:
+            return json.dumps({"error": "remote_url requires agent_id"})
+        try:
+            remote_url = validate_cloud_remote_url(str(remote_url))
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+    cloud_ref = args.get("cloud_ref")
+    if cloud_ref is not None:
+        from omnigent.acp_cloud_environment import validate_cloud_ref
+
+        if has_config_path:
+            return json.dumps({"error": "cloud_ref requires agent_id"})
+        try:
+            cloud_ref = validate_cloud_ref(str(cloud_ref))
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
     try:
         mcp_registry_services = _validate_mcp_registry_services(args.get("mcp_registry_services"))
     except ValueError as exc:
@@ -4237,6 +4263,8 @@ async def _execute_session_create(
         reasoning_effort=args.get("reasoning_effort"),
         permission_mode=permission_mode,
         cloud_environment_id=cloud_environment_id,
+        remote_url=remote_url,
+        cloud_ref=cloud_ref,
         mcp_registry_services=mcp_registry_services,
         labels=labels,
     )

@@ -57,7 +57,7 @@ import shlex
 import tempfile
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
@@ -287,6 +287,10 @@ class AcpAgentConfig:
     :param default_model: Model to restore when a per-turn override is cleared.
         ``None`` preserves the launch-model fallback; an empty string uses the
         model originally reported by the ACP session.
+    :param session_new_meta: Optional ``_meta`` object to include in
+        ``session/new`` params (e.g. ``{"claudeCloud": {"remote_url": ...,
+        "ref": ..., "environment_id": ...}}``). ``None`` or empty omits
+        ``_meta`` completely.
     """
 
     command: str
@@ -302,6 +306,7 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    session_new_meta: Mapping[str, Any] | None = None
 
 
 class _AcpEffortError(Exception):
@@ -1084,6 +1089,8 @@ class AcpExecutor(Executor):
             params["sessionId"] = client_id
         if self._config.send_model_in_session_new and self._config.model:
             params["model"] = self._config.model
+        if self._config.session_new_meta:
+            params["_meta"] = dict(self._config.session_new_meta)
 
         resp = await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):

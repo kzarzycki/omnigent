@@ -9171,8 +9171,18 @@ async def test_session_tools_report_awaiting_approval(
 
 
 @pytest.mark.asyncio
-async def test_session_create_refuses_a_malformed_cloud_environment_id() -> None:
-    """``sys_session_create`` names ``cloud_environment_id`` in its error, before any request."""
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cloud_environment_id", "oops"),
+        ("remote_url", "not a url"),
+        ("cloud_ref", "bad..ref"),
+    ],
+)
+async def test_session_create_refuses_a_malformed_cloud_source_field(
+    field: str, value: str
+) -> None:
+    """``sys_session_create`` names the invalid cloud field in its error, before any request."""
     from omnigent.runner.tool_dispatch import execute_tool
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -9182,25 +9192,33 @@ async def test_session_create_refuses_a_malformed_cloud_environment_id() -> None
         out = json.loads(
             await execute_tool(
                 tool_name="sys_session_create",
-                arguments=json.dumps({"agent_id": "ag_x", "cloud_environment_id": "oops"}),
+                arguments=json.dumps({"agent_id": "ag_x", field: value}),
                 server_client=client,
                 conversation_id="conv_caller",
             )
         )
-    assert "cloud_environment_id" in out["error"]
+    assert field in out["error"]
 
 
-def test_session_create_body_carries_the_cloud_environment_id() -> None:
-    """A valid ``cloud_environment_id`` is part of the create request; an omitted one is not."""
+def test_session_create_body_carries_the_cloud_source_fields() -> None:
+    """Valid cloud source fields are part of the create request; omitted ones are not."""
     from omnigent.runner.tool_dispatch import _build_session_create_body
 
-    with_environment = _build_session_create_body(
-        "ag_worker", "conv_caller", "t", cloud_environment_id="env_01ExampleExample"
+    with_cloud = _build_session_create_body(
+        "ag_worker",
+        "conv_caller",
+        "t",
+        cloud_environment_id="env_01ExampleExample",
+        remote_url="https://github.com/example/repo",
+        cloud_ref="main",
     )
-    assert with_environment["cloud_environment_id"] == "env_01ExampleExample"
-    assert "cloud_environment_id" not in _build_session_create_body(
-        "ag_worker", "conv_caller", "t"
-    )
+    assert with_cloud["cloud_environment_id"] == "env_01ExampleExample"
+    assert with_cloud["remote_url"] == "https://github.com/example/repo"
+    assert with_cloud["cloud_ref"] == "main"
+    without_cloud = _build_session_create_body("ag_worker", "conv_caller", "t")
+    assert "cloud_environment_id" not in without_cloud
+    assert "remote_url" not in without_cloud
+    assert "cloud_ref" not in without_cloud
 
 
 @pytest.mark.asyncio

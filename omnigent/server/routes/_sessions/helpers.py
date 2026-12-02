@@ -12161,11 +12161,25 @@ def _reject_server_reserved_label_seed(
             "The ACP permission mode is set with permission_mode at session creation",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.acp_cloud_environment import CLOUD_ENVIRONMENT_LABEL_KEY
+    from omnigent.acp_cloud_environment import (
+        CLOUD_ENVIRONMENT_LABEL_KEY,
+        CLOUD_REF_LABEL_KEY,
+        CLOUD_REMOTE_URL_LABEL_KEY,
+    )
 
     if CLOUD_ENVIRONMENT_LABEL_KEY in labels:
         raise OmnigentError(
             "The cloud environment is set with cloud_environment_id at session creation",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if CLOUD_REMOTE_URL_LABEL_KEY in labels:
+        raise OmnigentError(
+            "The cloud remote URL is set with remote_url at session creation",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if CLOUD_REF_LABEL_KEY in labels:
+        raise OmnigentError(
+            "The cloud ref is set with cloud_ref at session creation",
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.session_recovery import reject_recovery_labels

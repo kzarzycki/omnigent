@@ -31,7 +31,11 @@ from pydantic import ValidationError
 
 from omnigent.acp_cloud_environment import (
     CLOUD_ENVIRONMENT_LABEL_KEY,
+    CLOUD_REF_LABEL_KEY,
+    CLOUD_REMOTE_URL_LABEL_KEY,
     validate_cloud_environment_id,
+    validate_cloud_ref,
+    validate_cloud_remote_url,
 )
 from omnigent.acp_permission_mode import (
     ACP_PERMISSION_MODE_LABEL_KEY,
@@ -14124,26 +14128,116 @@ async def _inherited_mcp_labels(
     return inherited
 
 
-def _checked_cloud_environment_id(
-    body: SessionCreateInput, selected_harness: str | None
-) -> str | None:
-    """Return the request's Claude cloud environment id after checking it.
+def _checked_cloud_source(
+    body: SessionCreateInput,
+    selected_harness: str | None,
+    *,
+    project_config: Mapping[str, Any] | None = None,
+    caller_fields_set: frozenset[str] = frozenset(),
+) -> tuple[str | None, str | None, str | None]:
+    """Return validated ``(cloud_environment_id, remote_url, cloud_ref)`` for an ACP session.
 
-    :raises OmnigentError: 400 when the id is malformed or the agent is not a cloud agent.
+    Explicit request fields are validated first (and rejected for non-ACP agents).
+    For ACP agents, omitted fields inherit defaults from *project_config*
+    (``cloud_environment_id``, ``remote_url`` or ``repository.url``, ``cloud_ref``
+    or ``repository.branch``). An explicit JSON ``null`` in *caller_fields_set*
+    suppresses inheritance.
+
+    :raises OmnigentError: 400 when a field is malformed or set on a non-ACP agent.
     """
-    if body.cloud_environment_id is None:
-        return None
     from omnigent.harness_aliases import canonicalize_harness
 
-    if selected_harness is None or canonicalize_harness(selected_harness) != "acp":
-        raise OmnigentError(
-            "cloud_environment_id applies only to ACP agents such as acp:claude-cloud",
-            code=ErrorCode.INVALID_INPUT,
+    is_acp = selected_harness is not None and canonicalize_harness(selected_harness) == "acp"
+
+    def _validate_field(
+        field_name: str,
+        value: object,
+        validator: Callable[[str], str],
+    ) -> str:
+        if not isinstance(value, str):
+            raise OmnigentError(
+                f"Invalid project config field {field_name!r}: Input should be a valid string",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        try:
+            return validator(value)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+    env_id: str | None = None
+    if body.cloud_environment_id is not None:
+        if not is_acp:
+            raise OmnigentError(
+                "cloud_environment_id applies only to ACP agents such as acp:claude-cloud",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        env_id = _validate_field(
+            "cloud_environment_id", body.cloud_environment_id, validate_cloud_environment_id
         )
-    try:
-        return validate_cloud_environment_id(body.cloud_environment_id)
-    except ValueError as exc:
-        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+    remote_url: str | None = None
+    if body.remote_url is not None:
+        if not is_acp:
+            raise OmnigentError(
+                "remote_url applies only to ACP agents such as acp:claude-cloud",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        remote_url = _validate_field("remote_url", body.remote_url, validate_cloud_remote_url)
+
+    cloud_ref: str | None = None
+    if body.cloud_ref is not None:
+        if not is_acp:
+            raise OmnigentError(
+                "cloud_ref applies only to ACP agents such as acp:claude-cloud",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        cloud_ref = _validate_field("cloud_ref", body.cloud_ref, validate_cloud_ref)
+
+    if not is_acp or not project_config:
+        return env_id, remote_url, cloud_ref
+
+    if (
+        env_id is None
+        and "cloud_environment_id" not in caller_fields_set
+        and project_config.get("cloud_environment_id") is not None
+    ):
+        env_id = _validate_field(
+            "cloud_environment_id",
+            project_config["cloud_environment_id"],
+            validate_cloud_environment_id,
+        )
+
+    parsed_repo = None
+    if "repository" in project_config:
+        from omnigent.server.managed_hosts import parse_project_repository
+
+        try:
+            parsed_repo = parse_project_repository(project_config["repository"])
+        except ValueError:
+            parsed_repo = None
+
+    if remote_url is None and "remote_url" not in caller_fields_set:
+        if project_config.get("remote_url") is not None:
+            remote_url = _validate_field(
+                "remote_url", project_config["remote_url"], validate_cloud_remote_url
+            )
+        elif parsed_repo is not None:
+            remote_url = _validate_field("remote_url", parsed_repo.url, validate_cloud_remote_url)
+
+    if cloud_ref is None and "cloud_ref" not in caller_fields_set:
+        if project_config.get("cloud_ref") is not None:
+            cloud_ref = _validate_field(
+                "cloud_ref", project_config["cloud_ref"], validate_cloud_ref
+            )
+        elif (
+            parsed_repo is not None
+            and parsed_repo.branch
+            and "remote_url" not in caller_fields_set
+            and project_config.get("remote_url") is None
+        ):
+            cloud_ref = _validate_field("cloud_ref", parsed_repo.branch, validate_cloud_ref)
+
+    return env_id, remote_url, cloud_ref
 
 
 def _created_session_title(body: SessionCreateInput, workflow: Workflow | None) -> str | None:
@@ -14296,6 +14390,7 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
+    caller_fields_set = frozenset(body.model_fields_set)
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
@@ -14791,7 +14886,12 @@ async def _create_session_from_existing_agent(
     # Checked before a worktree exists, so a refused mode leaves nothing behind.
     from omnigent.harness_aliases import canonicalize_harness
 
-    cloud_environment_id = _checked_cloud_environment_id(body, selected_harness)
+    cloud_environment_id, cloud_remote_url, cloud_ref = _checked_cloud_source(
+        body,
+        selected_harness,
+        project_config=project_resolution.project_config,
+        caller_fields_set=caller_fields_set,
+    )
 
     permission_launch_args: list[str] | None = None
     # An ACP session carries its mode as a label its ACP builder reads; every other
@@ -15137,6 +15237,10 @@ async def _create_session_from_existing_agent(
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if cloud_environment_id is not None:
         initial_labels[CLOUD_ENVIRONMENT_LABEL_KEY] = cloud_environment_id
+    if cloud_remote_url is not None:
+        initial_labels[CLOUD_REMOTE_URL_LABEL_KEY] = cloud_remote_url
+    if cloud_ref is not None:
+        initial_labels[CLOUD_REF_LABEL_KEY] = cloud_ref
     client_surface = resolve_session_surface(
         request.headers,
         parent_labels=_parent_for_routing.labels if _parent_for_routing is not None else None,
