@@ -334,6 +334,23 @@ def test_build_host_daemon_env_local_preserves_server_credentials(
     assert empty_string_env["OPENAI_API_KEY"] == "test-key"
 
 
+@pytest.mark.parametrize("server_url", [None, "https://omnigent.example.com"])
+def test_build_host_daemon_env_keeps_the_hosts_updater(
+    monkeypatch: pytest.MonkeyPatch, server_url: str | None
+) -> None:
+    """The updater the owner configured survives into the launch agent's environment.
+
+    `omnigent host enable` records this environment, and the host reads its updater
+    from it; a variable dropped here means "Update now" vanishes after a restart.
+    """
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setenv("OMNIGENT_HOST_UPDATER", "/Users/me/bin/update-host.sh")
+
+    env = _build_host_daemon_env(server_url=server_url)
+
+    assert env["OMNIGENT_HOST_UPDATER"] == "/Users/me/bin/update-host.sh"
+
+
 def test_build_host_daemon_env_local_forwards_bedrock_skip_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
