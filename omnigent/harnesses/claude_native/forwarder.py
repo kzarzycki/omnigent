@@ -3100,6 +3100,63 @@ async def _forward_available_subagents(
     return checkpoint.state
 
 
+_COST_SEGMENTS_FILE = "cost_segments.json"
+# Float noise tolerance when deciding the statusLine total went backwards.
+_COST_RESET_EPSILON_USD = 1e-6
+
+
+def _segment_aware_cost(bridge_dir: Path, raw_cost: float | None) -> float | None:
+    """
+    Turn Claude Code's per-process statusLine total into a session-lifetime total.
+
+    Claude Code's ``cost.total_cost_usd`` is the spend of the *running Claude
+    process*. When the pane restarts — a cold ``--resume``, a Claude Code
+    upgrade between turns, a crash relaunch — the counter can restart near
+    zero (#495). The server clamps cumulative reports monotonic
+    (``max(old, new)``), so the restarted counter's first dollars were
+    silently dropped: every restart hid up to the previous total, and long
+    sessions resumed across versions under-counted badly (Opus most, being
+    the priciest per token).
+
+    A drop in the raw total is therefore read as a restart: the previous peak
+    is banked into ``base`` and the lifetime total is ``base + raw``. State
+    lives in the bridge dir, which ``fork``/``clear``/``resume`` keep, so
+    it survives a forwarder restart too.
+
+    :param bridge_dir: Native Claude bridge directory (stable across resume).
+    :param raw_cost: Current statusLine ``total_cost_usd``, or ``None``.
+    :returns: Lifetime cost in USD (``base + raw``), or ``None`` when
+        ``raw_cost`` is ``None``.
+    """
+    if raw_cost is None:
+        return None
+    path = bridge_dir / _COST_SEGMENTS_FILE
+    base = 0.0
+    last = 0.0
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        stored = None
+    if isinstance(stored, dict):
+        raw_base, raw_last = stored.get("base"), stored.get("last")
+        if (
+            isinstance(raw_base, (int, float))
+            and isinstance(raw_last, (int, float))
+            and not isinstance(raw_base, bool)
+            and not isinstance(raw_last, bool)
+            and raw_base >= 0
+            and raw_last >= 0
+        ):
+            base, last = float(raw_base), float(raw_last)
+    new_base = base + last if raw_cost < last - _COST_RESET_EPSILON_USD else base
+    # ``last`` tracks the current segment's raw value; within a segment it only rises.
+    new_last = raw_cost if new_base != base else max(last, raw_cost)
+    if (new_base, new_last) != (base, last):
+        with contextlib.suppress(OSError):
+            _write_json_atomic(path, {"base": new_base, "last": new_last})
+    return new_base + new_last
+
+
 def _cumulative_cost_from_status_state(state: dict[str, object] | None) -> float | None:
     """
     Extract Claude Code's cumulative session cost from a statusLine snapshot.
@@ -3358,7 +3415,9 @@ async def _forward_session_cost(
     if time.monotonic() < dedupe.cost_retry_not_before:
         return
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    status_cost = _cumulative_cost_from_status_state(status_state)
+    status_cost = await asyncio.to_thread(
+        _segment_aware_cost, bridge_dir, _cumulative_cost_from_status_state(status_state)
+    )
     active_subagents = [
         entry for entry in subagent_state.subagents.values() if entry.child_conversation_id
     ]

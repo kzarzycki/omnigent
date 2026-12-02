@@ -911,3 +911,88 @@ async def test_forward_session_cost_tags_display_advance_with_model(
         estimate_box["value"] = 0.90
         await run()
         assert posted[-1] == {"policy_cost_usd": pytest.approx(0.90)}
+
+
+def test_segment_aware_cost_banks_previous_peak_when_counter_restarts(tmp_path: Path) -> None:
+    """
+    A restarted Claude process (S drops) must add to, not replace, prior spend (#495).
+
+    Failure means a resumed session under-counts: the server's monotonic clamp
+    swallowed everything the restarted counter spent below the old total.
+    """
+    cost = forwarder._segment_aware_cost
+    assert cost(tmp_path, None) is None
+    assert cost(tmp_path, 3.0) == pytest.approx(3.0)
+    assert cost(tmp_path, 10.0) == pytest.approx(10.0)
+    # Resume: Claude Code's counter restarts near zero.
+    assert cost(tmp_path, 0.0) == pytest.approx(10.0)
+    assert cost(tmp_path, 4.0) == pytest.approx(14.0)
+    # Second restart, e.g. a Claude Code upgrade between turns.
+    assert cost(tmp_path, 1.0) == pytest.approx(15.0)
+    assert cost(tmp_path, 1.0) == pytest.approx(15.0)
+
+
+def test_segment_aware_cost_survives_forwarder_restart_and_ignores_noise(
+    tmp_path: Path,
+) -> None:
+    """
+    Banked state persists in the bridge dir; a steady or restored counter adds nothing.
+
+    A resume that restores Claude's own total (S continues upward) must not be
+    double counted, and float jitter must not look like a restart.
+    """
+    cost = forwarder._segment_aware_cost
+    assert cost(tmp_path, 5.0) == pytest.approx(5.0)
+    assert cost(tmp_path, 5.0 - 1e-9) == pytest.approx(5.0)
+    assert cost(tmp_path, 7.5) == pytest.approx(7.5)  # restored-and-continuing counter
+    assert cost(tmp_path, 0.5) == pytest.approx(8.0)  # restart
+    (tmp_path / "cost_segments.json").write_text("not json", encoding="utf-8")
+    assert cost(tmp_path, 0.7) == pytest.approx(0.7)  # corrupt state falls back to raw
+
+
+@pytest.mark.asyncio
+async def test_forward_session_cost_posts_lifetime_total_across_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """
+    End to end: the posted display and policy cost keep rising across a counter restart.
+    """
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    parent = tmp_path / "sess.jsonl"
+    parent.write_text("parent", encoding="utf-8")
+    state: dict[str, Any] = {"total_cost_usd": 10.0}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: dict(state))
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "external_session_usage":
+            posted.append(body["data"])
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        for raw in (10.0, 2.0, 6.0):
+            state["total_cost_usd"] = raw
+            await forwarder._forward_session_cost(
+                client=client,
+                session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                parent_transcript_path=parent,
+                subagent_state=forwarder.SubagentForwardState(subagents={}),
+                dedupe=dedupe,
+                cost_cache={},
+            )
+    assert [p["cumulative_cost_usd"] for p in posted] == [
+        pytest.approx(10.0),
+        pytest.approx(12.0),
+        pytest.approx(16.0),
+    ]
+    assert [p["policy_cost_usd"] for p in posted] == [
+        pytest.approx(10.0),
+        pytest.approx(12.0),
+        pytest.approx(16.0),
+    ]
