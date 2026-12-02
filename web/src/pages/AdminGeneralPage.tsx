@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { CircuitBreakerAdminControls } from "@/components/CircuitBreakerAdminControls";
 import { PageScroll } from "@/components/PageScroll";
 import { ProactiveAgentAdminControls } from "@/components/ProactiveAgentAdminControls";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
@@ -14,7 +15,11 @@ import { useIsAdmin } from "@/hooks/useIsAdmin";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import { useSharing, useSetSharing } from "@/hooks/useSharing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isSingleUserMode, type SiblingSessionDestinations } from "@/lib/capabilities";
+import {
+  circuitBreakerAdminAvailable,
+  isSingleUserMode,
+  type SiblingSessionDestinations,
+} from "@/lib/capabilities";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import {
   NESTED_AGENT_DESTINATIONS_ENTRY,
@@ -52,6 +57,7 @@ export function AdminGeneralPage() {
   const isAdmin = useIsAdmin();
   const canManage = isSingleUserMode(info) || isAdmin;
   const nestedAgentsEnabled = info !== "loading" && info.sibling_sessions === true;
+  const circuitBreakerOffered = circuitBreakerAdminAvailable(info);
   const { available: advisorAvailable, settings: advisorSettings } = useProactiveAgentSettings();
   const {
     data: sharing,
@@ -77,7 +83,7 @@ export function AdminGeneralPage() {
     );
   }
 
-  if (!nestedAgentsEnabled && !advisorAvailable) return null;
+  if (!nestedAgentsEnabled && !advisorAvailable && !circuitBreakerOffered) return null;
   return (
     <PageScroll maxWidthClassName="max-w-4xl" contentClassName="px-4 md:px-8" extraBottom="2.5rem">
       <h1 className="text-2xl font-medium">Admin settings</h1>
@@ -102,6 +108,11 @@ export function AdminGeneralPage() {
                   <ProactiveAgentAdminControls />
                 </div>
               </ProactiveAgentSettingControl>
+            </SettingsGroup>
+          )}
+          {circuitBreakerOffered && (
+            <SettingsGroup title="Circuit Breaker" testId="settings-group-admin-circuit-breaker">
+              <CircuitBreakerAdminControls />
             </SettingsGroup>
           )}
           {nestedAgentsEnabled && sharing && (

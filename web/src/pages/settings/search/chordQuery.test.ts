@@ -352,6 +352,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  circuitBreakerAdmin: true,
   thinkingSummaries: true,
   inboxBadge: true,
 };

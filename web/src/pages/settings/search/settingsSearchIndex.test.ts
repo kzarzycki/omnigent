@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { SETTINGS_ENTRIES } from "./catalog";
+import { CIRCUIT_BREAKER_ADMIN_ENTRY } from "./catalog/admin";
 import type { SettingsAvailability, SettingsEntry } from "./catalog/types";
 import {
   searchSettings,
@@ -64,6 +65,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  circuitBreakerAdmin: true,
   thinkingSummaries: true,
   inboxBadge: true,
 };
@@ -82,6 +84,7 @@ const HIDDEN: SettingsAvailability = {
   sessionTitleInstructions: false,
   floatingPanes: false,
   proactiveAgent: false,
+  circuitBreakerAdmin: false,
   thinkingSummaries: false,
   inboxBadge: false,
 };
@@ -280,6 +283,16 @@ describe("availability", () => {
     expect(offered(SHOWN)).toContain(id);
     expect(offered({ ...SHOWN, [gate]: false })).not.toContain(id);
     expect(offered({ ...HIDDEN, [gate]: true })).toContain(id);
+  });
+});
+
+describe("the Admin circuit breaker row", () => {
+  it("is offered only where the server offers the circuit breaker", () => {
+    const offered = (availability: SettingsAvailability) =>
+      CIRCUIT_BREAKER_ADMIN_ENTRY.available?.(availability) === true;
+    expect(offered(SHOWN)).toBe(true);
+    expect(offered({ ...SHOWN, circuitBreakerAdmin: false })).toBe(false);
+    expect(offered({ ...HIDDEN, circuitBreakerAdmin: true })).toBe(true);
   });
 });
 

@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { desktopAppHandoffSupported } from "@/lib/desktopAppHandoff";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { circuitBreakerAdminAvailable, isFeatureEnabled } from "@/lib/capabilities";
 import {
   getDesktopFeatures,
   supportsBrowser,
@@ -49,6 +49,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
+  const circuitBreakerAdmin = circuitBreakerAdminAvailable(info);
   const thinkingSummaries = loaded?.thinking_summaries === true;
   const inboxBadge = loaded?.inbox_badge_setting === true;
   const floatingPanes = usePaneCorners().available;
@@ -67,6 +68,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
+      circuitBreakerAdmin,
       thinkingSummaries,
       inboxBadge,
       floatingPanes,
@@ -86,6 +88,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
+      circuitBreakerAdmin,
       thinkingSummaries,
       inboxBadge,
       floatingPanes,

@@ -389,6 +389,34 @@ const PROJECT_KANBAN_OFF =
 const PROACTIVE_AGENT_OFF =
   "Shows only where the server offers the proactive agent, which no scenario sets up yet.";
 const OMNI_ADVISOR_OFF = "The server doesn't offer Omni Advisor.";
+const CIRCUIT_BREAKER_OFF = "The server doesn't offer the circuit breaker.";
+const CIRCUIT_BREAKER_ADMIN: SettingsRoute = {
+  url: "/v1/admin/circuit-breaker",
+  body: {
+    effective: {
+      mode: "audit",
+      window_seconds: 600,
+      enforce_ceiling: true,
+      session: { usd: 5, weighted_tokens: 250000, raw_tokens: 2000000 },
+      user: { usd: 12, weighted_tokens: 600000, raw_tokens: 5000000, quota_velocity_percent: 25 },
+    },
+    defaults: {
+      mode: "audit",
+      window_seconds: 600,
+      enforce_ceiling: true,
+      session: { usd: 5, weighted_tokens: 250000, raw_tokens: 2000000 },
+      user: { usd: 12, weighted_tokens: 600000, raw_tokens: 5000000, quota_velocity_percent: 25 },
+    },
+    overridden: false,
+    min_window_seconds: 60,
+    max_window_seconds: 3600,
+  },
+};
+const CIRCUIT_BREAKER_ADMIN_FAIL: SettingsRoute = {
+  url: "/v1/admin/circuit-breaker",
+  status: 500,
+  body: { detail: "Try again." },
+};
 const OMNI_ADVISOR_SETTINGS: SettingsRoute = {
   url: "/v1/proactive-agent/settings",
   body: { workspace_enabled: true, user_enabled: true, enabled: true, can_manage_workspace: true },
@@ -928,7 +956,28 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "admin",
     scenario: "web",
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "proactive-agent-workspace": OMNI_ADVISOR_OFF,
+      "circuit-breaker-admin": CIRCUIT_BREAKER_OFF,
+    },
+  },
+  {
+    section: "admin",
+    scenario: "web › Circuit Breaker offered",
+    info: { circuit_breaker_available: true },
+    routes: [CIRCUIT_BREAKER_ADMIN],
+    ready: [{ row: "nested-agent-destinations" }, { row: "circuit-breaker-admin" }],
     hides: { "proactive-agent-workspace": OMNI_ADVISOR_OFF },
+    states: { "circuit-breaker-admin": ["settings loaded"] },
+  },
+  {
+    section: "admin",
+    scenario: "web › Circuit Breaker failed to load",
+    info: { circuit_breaker_available: true },
+    routes: [CIRCUIT_BREAKER_ADMIN_FAIL],
+    ready: [{ row: "nested-agent-destinations" }, { row: "circuit-breaker-admin" }],
+    hides: { "proactive-agent-workspace": OMNI_ADVISOR_OFF },
+    states: { "circuit-breaker-admin": ["load failed"] },
   },
   {
     section: "admin",
@@ -936,6 +985,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     info: { proactive_agent_available: true },
     routes: [OMNI_ADVISOR_SETTINGS, OMNI_ADVISOR_PROMPT],
     ready: [{ row: "nested-agent-destinations" }],
+    hides: { "circuit-breaker-admin": CIRCUIT_BREAKER_OFF },
     states: { "proactive-agent-workspace": ["prompt loaded", "settings loaded"] },
   },
   {
@@ -944,6 +994,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     info: { proactive_agent_available: true },
     routes: [OMNI_ADVISOR_SETTINGS_FAIL, OMNI_ADVISOR_PROMPT],
     ready: [{ row: "nested-agent-destinations" }],
+    hides: { "circuit-breaker-admin": CIRCUIT_BREAKER_OFF },
     states: { "proactive-agent-workspace": ["load failed", "prompt loaded"] },
   },
   {

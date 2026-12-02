@@ -16,7 +16,7 @@ import zstandard
 from sqlalchemy import LargeBinary, delete, select, type_coerce
 from sqlalchemy.orm import Session
 
-from omnigent.db.account_authority import require_active_account
+from omnigent.db.account_authority import lock_account, require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.preference_rows import upsert_preference_row
@@ -25,6 +25,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.circuit_breaker_preferences import BreakerPreferences
 from omnigent.server.server_config import (
@@ -43,6 +44,10 @@ SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 THINKING_SUMMARIES_PREFERENCE_KEY = "thinking_summaries"
 CIRCUIT_BREAKER_PREFERENCE_KEY = "circuit_breaker"
 INBOX_BADGE_PREFERENCE_KEY = "inbox_badge"
+# The admin's workspace-wide breaker override, under the reserved workspace owner.
+CIRCUIT_BREAKER_ADMIN_KEY = "circuit_breaker.v1.admin_override"
+# Same reserved owner as :mod:`omnigent.stores.proactive_agent_settings_store`.
+WORKSPACE_SETTINGS_USER = "__workspace_settings__"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The only stored value; turning the setting off deletes the row.
@@ -199,6 +204,58 @@ class UserSettingsStore:
             INBOX_BADGE_PREFERENCE_KEY, mode, user_id=user_id, operation="save_inbox_badge"
         )
         return mode
+
+    def get_circuit_breaker_admin_override(self) -> str | None:
+        """Return the admin's saved workspace-wide breaker override as JSON, or ``None``."""
+        return self._read_value(
+            CIRCUIT_BREAKER_ADMIN_KEY,
+            user_id=WORKSPACE_SETTINGS_USER,
+            operation="read_circuit_breaker_admin_override",
+        )
+
+    def save_circuit_breaker_admin_override(
+        self, value: str | None, *, actor: str | None, require_admin: bool = False
+    ) -> None:
+        """Save, or with ``None`` clear, the workspace-wide breaker override on *actor*'s behalf.
+
+        The route checked the actor before calling; the actor's account is checked again under
+        its lock in the write's transaction, so a request in flight when the actor was deleted
+        or demoted cannot land.
+
+        :param value: The override as JSON; ``None`` deletes it.
+        :param actor: The admin making the change; ``None`` is single-user mode.
+        :param require_admin: Re-check that an account actor is still an admin.
+        :raises OmnigentError: When the actor's account was revoked or is no longer an admin.
+        """
+
+        def write(session: Session) -> None:
+            require_active_account(session, actor)
+            if require_admin and actor is not None:
+                row = lock_account(session, actor)
+                if row is not None and not row.is_admin:
+                    raise OmnigentError(
+                        "Admin privileges required to change the circuit breaker",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+            if value is not None:
+                upsert_preference_row(
+                    session,
+                    user_id=WORKSPACE_SETTINGS_USER,
+                    key=CIRCUIT_BREAKER_ADMIN_KEY,
+                    value=value,
+                )
+                return
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                    SqlPreference.key == CIRCUIT_BREAKER_ADMIN_KEY,
+                )
+            )
+
+        run_write_transaction(
+            self._session_immediate, "save_circuit_breaker_admin_override", write
+        )
 
     def get_circuit_breaker_preferences(self, *, user_id: str | None) -> BreakerPreferences:
         """Return the user's burn-rate breaker preferences; unset or unreadable is empty.
