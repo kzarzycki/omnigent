@@ -33,6 +33,7 @@ from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 
 from .credential_proxy import CredentialRewriteRule
 from .datamodel import CredentialSourceSpec
+from .egress.ask_owner import EgressAskOwner
 from .egress.proxy import EgressProxy, RequestBodyTransform
 from .egress.rules import EgressRule, is_dns_safe_host, parse_rules
 from .model_auth import (
@@ -615,6 +616,7 @@ class ClaudeModelAccess:
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
+        ask_owner: EgressAskOwner | None = None,
     ) -> EgressProxy:
         if upstream_ca_bundle is None:
             raise ValueError("Claude model relay requires an upstream CA bundle")
@@ -628,6 +630,7 @@ class ClaudeModelAccess:
             auth_token=auth_token,
             credential_rewrites=credential_rewrites,
             request_body_transform=request_body_transform,
+            ask_owner=ask_owner,
         )
 
 
@@ -696,6 +699,7 @@ class _ClaudeRelay(_SignerRelay):
         auth_token: str | None,
         credential_rewrites: list[CredentialRewriteRule] | None,
         request_body_transform: RequestBodyTransform | None,
+        ask_owner: EgressAskOwner | None = None,
     ) -> None:
         super().__init__(
             route=FrozenModelRoute("POST", access.host, access.paths[0]),
@@ -728,6 +732,7 @@ class _ClaudeRelay(_SignerRelay):
             else None
         )
         self._request_body_transform = request_body_transform
+        self._ask_owner = ask_owner
         for rule in credential_rewrites or []:
             if rule.host.lower() == access.host:
                 raise ValueError("generic credential rules cannot overlap the Claude model host")
@@ -737,6 +742,18 @@ class _ClaudeRelay(_SignerRelay):
 
     def _allows_http2_passthrough(self, host: str) -> bool:
         return host.lower() != self._access.host and super()._allows_http2_passthrough(host)
+
+    def _may_ask_owner_about(self, host: str) -> bool:
+        if host.lower() == self._access.host:
+            return False
+        return super()._may_ask_owner_about(host)
+
+    async def _ask_owner_or_denial(
+        self, method: str, host: str, path: str, *, port: int = 443, scheme: str = "https"
+    ) -> str | None:
+        if host.lower() == self._access.host:
+            return f"{method} {scheme}://{host}{path} denied by policy"
+        return await super()._ask_owner_or_denial(method, host, path, port=port, scheme=scheme)
 
     async def _relay_response_observing_status(
         self,

@@ -7,9 +7,11 @@ import os
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from .credential_proxy import CODEX_GATEWAY_TOKEN_ENV, prepare_credential_proxy_runtime
 from .datamodel import CredentialProxySpec, OSEnvSpec
+from .egress.ask_owner import EgressAskOwner
 from .egress.controller import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .egress.rules import parse_rules
 from .model_signer import SignerReadiness
@@ -131,6 +133,7 @@ def prepare_codex_worker(
     spawn_env_names: Sequence[str],
     signer_readiness: SignerReadiness | None = None,
     worker_env: MutableMapping[str, str] | None = None,
+    egress_ask_owner: EgressAskOwner | None = None,
 ) -> CodexWorkerLaunch:
     """Prepare a contained worker or propagate the containment failure."""
     brokered_gateway = worker_env is not None and worker_env.get(BROKERED_CODEX_ENV) == "1"
@@ -285,6 +288,9 @@ def prepare_codex_worker(
                     raise ValueError("brokered Codex gateway token placeholder is unavailable")
                 staged_env.update(credential_runtime.helper_env_updates)
             with harness_sandbox_preparation():
+                ask_kwargs: dict[str, Any] = (
+                    {"ask_owner": egress_ask_owner} if egress_ask_owner is not None else {}
+                )
                 egress_handle = start_egress_proxy(
                     rules=egress_rules,
                     tmpdir=egress_tmpdir,
@@ -293,6 +299,7 @@ def prepare_codex_worker(
                     credential_rewrites=(
                         credential_runtime.rewrites if credential_runtime is not None else None
                     ),
+                    **ask_kwargs,
                 )
                 apply_egress_env(
                     staged_env,

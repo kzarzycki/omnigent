@@ -114,6 +114,7 @@ from omnigent.runner.background_titles import (
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.egress_ask_relay import relay_egress_ask_owner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
@@ -8429,6 +8430,32 @@ def create_runner_app(
                                             )
                                         )
                                     )
+                                    continue
+
+                                if _evt_type == "egress_ask_owner.requested":
+                                    _egress_req_id = event.get("request_id", "")
+                                    _egress_method = event.get("method", "")
+                                    _egress_host = event.get("host", "")
+                                    _egress_path = event.get("path", "")
+                                    if (
+                                        isinstance(_egress_req_id, str)
+                                        and _egress_req_id
+                                        and isinstance(_egress_method, str)
+                                        and isinstance(_egress_host, str)
+                                        and isinstance(_egress_path, str)
+                                    ):
+                                        _dispatch_tasks.append(
+                                            _asyncio.create_task(
+                                                relay_egress_ask_owner(
+                                                    harness_client=client,
+                                                    conversation_id=conv_id,
+                                                    request_id=_egress_req_id,
+                                                    method=_egress_method,
+                                                    host=_egress_host,
+                                                    path=_egress_path,
+                                                )
+                                            )
+                                        )
                                     continue
 
                                 if _evt_type == "subagent.started":

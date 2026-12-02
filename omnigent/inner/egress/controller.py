@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.inner.credential_proxy import CredentialRewriteRule
-from omnigent.inner.egress.ask_owner import egress_ask_owner_for
+from omnigent.inner.egress.ask_owner import EgressAskOwner, egress_ask_owner_for
 from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
 from omnigent.inner.egress.rules import parse_rules
@@ -142,6 +142,7 @@ def start_egress_proxy(
     request_body_transform: RequestBodyTransform | None = None,
     model_access: ClaudeModelAccess | None = None,
     session_id: str | None = None,
+    ask_owner: EgressAskOwner | None = None,
 ) -> EgressProxyHandle:
     """Start the parent-side MITM egress proxy.
 
@@ -213,11 +214,14 @@ def start_egress_proxy(
         auth_token = secrets.token_urlsafe(32)
 
     proxy_factory = EgressProxy if model_access is None else model_access.create_proxy
-    # The model-access proxy has its own policy; only the plain egress proxy may ask the owner.
     ask_kwargs: dict[str, Any] = {}
-    ask_owner = egress_ask_owner_for(session_id) if model_access is None else None
-    if ask_owner is not None:
-        ask_kwargs["ask_owner"] = ask_owner
+    resolved_ask_owner = (
+        ask_owner
+        if ask_owner is not None
+        else (egress_ask_owner_for(session_id) if model_access is None else None)
+    )
+    if resolved_ask_owner is not None:
+        ask_kwargs["ask_owner"] = resolved_ask_owner
     proxy = proxy_factory(
         parsed_rules,
         ca_cert_path,

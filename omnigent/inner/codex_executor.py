@@ -106,6 +106,7 @@ from .databricks_executor import (
     _databricks_gateway_host,
 )
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
+from .egress.ask_owner import EgressAskOwner
 from .executor import (
     Executor,
     ExecutorConfig,
@@ -3109,6 +3110,7 @@ class _CodexAppServerSession:
         signer_factory: Callable[[], ModelSignerSession] | None = None,
         provider_auth_authority: tuple[str, str] | None = None,
         thread_model_provider: str | None = None,
+        egress_ask_owner: EgressAskOwner | None = None,
     ) -> None:
         self._codex_path = codex_path
         self._cwd = cwd
@@ -3127,6 +3129,7 @@ class _CodexAppServerSession:
         self._signer_factory = signer_factory
         self._provider_auth_authority = provider_auth_authority
         self._thread_model_provider = thread_model_provider
+        self._egress_ask_owner = egress_ask_owner
         self._signer: ModelSignerSession | None = None
         self._signer_readiness: SignerReadiness | None = None
         self._signer_watch_task: asyncio.Task[None] | None = None
@@ -3390,6 +3393,7 @@ class _CodexAppServerSession:
                     spawn_env_names=list(proc_env),
                     signer_readiness=self._signer_readiness,
                     worker_env=proc_env,
+                    egress_ask_owner=self._egress_ask_owner,
                 )
             )
             self._worker_prepare_task = prepare_task
@@ -5015,6 +5019,7 @@ def _default_app_session_factory(
     os_env: OSEnvSpec | None,
     signer_launch_config: SignerLaunchConfig | None = None,
     active_harnesses: Collection[str] | None = None,
+    egress_ask_owner: EgressAskOwner | None = None,
 ) -> _CodexAppServerSession:
     thread_provider = None
     if signer_launch_config is not None:
@@ -5045,6 +5050,7 @@ def _default_app_session_factory(
             else None
         ),
         thread_model_provider=thread_provider,
+        egress_ask_owner=egress_ask_owner,
     )
 
 
@@ -5074,6 +5080,7 @@ class CodexExecutor(Executor):
         skills_dir: Path | None = None,
         signer_launch_config: SignerLaunchConfig | None = None,
         active_harnesses: Collection[str] | None = None,
+        egress_ask_owner: EgressAskOwner | None = None,
     ) -> None:
         """Create a CodexExecutor.
 
@@ -5352,6 +5359,7 @@ class CodexExecutor(Executor):
                     _default_app_session_factory,
                     active_harnesses=active_harnesses,
                     signer_launch_config=signer_launch_config,
+                    egress_ask_owner=egress_ask_owner,
                 ),
             )
 

@@ -98,6 +98,7 @@ from fastapi import FastAPI
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.codex_executor import CodexExecutor
 from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.inner.egress.ask_owner import EgressAskOwner
 from omnigent.inner.executor import Executor
 from omnigent.inner.model_egress import UCODE_SIGNER_BINDING_ID, registered_model_provider_binding
 from omnigent.inner.model_signer import SignerLaunchConfig
@@ -329,7 +330,7 @@ def _resolve_signer_launch_config() -> SignerLaunchConfig | None:
     )
 
 
-def _build_codex_executor() -> Executor:
+def _build_codex_executor(*, egress_ask_owner: EgressAskOwner | None = None) -> Executor:
     """
     Construct a :class:`CodexExecutor` from env-var config.
 
@@ -393,6 +394,7 @@ def _build_codex_executor() -> Executor:
         if (raw_skills_dir := os.environ.get(_ENV_SKILLS_DIR))
         else None,
         signer_launch_config=signer_launch_config,
+        egress_ask_owner=egress_ask_owner,
     )
 
 
@@ -411,5 +413,13 @@ def create_app() -> FastAPI:
         :class:`CodexExecutor` is constructed lazily on the
         first turn.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_codex_executor)
+
+    def _factory() -> Executor:
+        from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+        if resolve_feature_flags().enabled(Feature.EGRESS_ASK_OWNER):
+            return _build_codex_executor(egress_ask_owner=adapter.egress_ask_owner_bridge())
+        return _build_codex_executor()
+
+    adapter = ExecutorAdapter(executor_factory=_factory)
     return adapter.build()
