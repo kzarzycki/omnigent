@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import plistlib
@@ -12,10 +13,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no flock.
+    fcntl = None  # type: ignore[assignment]
 
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.process_logging import data_dir
@@ -27,13 +33,44 @@ _LAUNCHD_UNLOAD_TIMEOUT = 10.0
 _LAUNCHD_UNLOAD_POLL_INTERVAL = 0.2
 # A booted-out job still stops after the timeout: a detached helper waits this long for that,
 # then loads the unchanged definition again, so a slow shutdown never leaves no host loaded.
-# It reloads only while its marker file ($5) is there: any later stop, start, enable or disable
-# removes the marker first, so the helper never undoes a newer lifecycle step.
+# The helper holds the launchd lifecycle lock from its marker check through launchctl bootstrap;
+# any later stop, start, enable or disable takes the same lock before removing the marker.
 _LAUNCHD_RELOAD_AFTER_SECONDS = 300
 _LAUNCHD_RELOAD_SCRIPT = (
-    'i=0; while launchctl print "$1" >/dev/null 2>&1; do'
-    ' [ "$i" -ge "$4" ] && { rm -f "$5"; exit 0; }; i=$((i + 1)); sleep 1; done;'
-    ' [ -e "$5" ] || exit 0; rm -f "$5"; exec launchctl bootstrap "$2" "$3"'
+    "import fcntl, os, subprocess, sys, time\n"
+    "target, domain, plist, timeout, marker, lock_path = sys.argv[1:7]\n"
+    "deadline = time.monotonic() + float(timeout)\n"
+    "while subprocess.run("
+    '["launchctl", "print", target], '
+    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL"
+    ").returncode == 0:\n"
+    "    if time.monotonic() >= deadline:\n"
+    '        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)\n'
+    "        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)\n"
+    "        try:\n"
+    "            fcntl.flock(fd, fcntl.LOCK_EX)\n"
+    "            try:\n"
+    "                os.unlink(marker)\n"
+    "            except FileNotFoundError:\n"
+    "                pass\n"
+    "        finally:\n"
+    "            os.close(fd)\n"
+    "        sys.exit(0)\n"
+    "    time.sleep(1)\n"
+    'os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)\n'
+    "fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)\n"
+    "try:\n"
+    "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+    "    if not os.path.exists(marker):\n"
+    "        sys.exit(0)\n"
+    "    try:\n"
+    "        os.unlink(marker)\n"
+    "    except FileNotFoundError:\n"
+    "        pass\n"
+    '    result = subprocess.run(["launchctl", "bootstrap", domain, plist], check=False)\n'
+    "    sys.exit(result.returncode)\n"
+    "finally:\n"
+    "    os.close(fd)\n"
 )
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -278,6 +315,53 @@ def _launchd_reload_marker(label: str) -> Path:
     return data_dir() / "host" / f"{label}.reload-pending"
 
 
+def _launchd_lifecycle_lock_path(label: str) -> Path:
+    return data_dir() / "host" / f"{label}.lifecycle.lock"
+
+
+@contextlib.contextmanager
+def _launchd_lifecycle_lock(label: str) -> Iterator[None]:
+    """Serialize launchd lifecycle steps with the detached reload helper."""
+    if fcntl is None:  # pragma: no cover - Windows has no flock.
+        yield
+        return
+    lock_path = _launchd_lifecycle_lock_path(label)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _launchd_reload_command(
+    *,
+    service_target: str,
+    domain: str,
+    plist_path: Path,
+    timeout: int | float,
+    marker: Path,
+    lock_path: Path,
+) -> list[str]:
+    """Build the detached helper command that reloads an unchanged launchd plist."""
+    return [
+        sys.executable,
+        "-P",
+        "-c",
+        _LAUNCHD_RELOAD_SCRIPT,
+        service_target,
+        domain,
+        str(plist_path),
+        str(timeout),
+        str(marker),
+        str(lock_path),
+    ]
+
+
 def _cancel_launchd_reload(label: str) -> None:
     """Stop a pending reload helper from acting: the caller's step is newer."""
     _launchd_reload_marker(label).unlink(missing_ok=True)
@@ -285,49 +369,47 @@ def _cancel_launchd_reload(label: str) -> None:
 
 def _enable_launchd(service: HostService, content: bytes) -> None:
     assert service.log_path is not None
-    _cancel_launchd_reload(service.label)
-    service.log_path.parent.mkdir(parents=True, exist_ok=True)
-    previous = service.path.read_bytes() if service.path.exists() else None
-    domain = f"gui/{os.getuid()}"
-    service_target = f"{domain}/{service.label}"
-    _run_best_effort(["launchctl", "bootout", service_target])
-    # bootstrap fails with EIO while the booted-out job is still unloading, which
-    # would leave no job loaded.
-    if not _wait_for_launchd_unload(service_target):
-        # The definition is unchanged, so once the job stops it is loaded again as it was.
-        marker = _launchd_reload_marker(service.label)
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-        subprocess.Popen(
-            [
-                "/bin/sh",
-                "-c",
-                _LAUNCHD_RELOAD_SCRIPT,
-                "omnigent-host-reload",
-                service_target,
-                domain,
-                str(service.path),
-                str(_LAUNCHD_RELOAD_AFTER_SECONDS),
-                str(marker),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        raise HostServiceError(
-            f"launchd service {service.label!r} did not stop within "
-            f"{_LAUNCHD_UNLOAD_TIMEOUT:g}s; it is loaded again unchanged once it stops. "
-            "Run `omnigent host enable` again after that."
-        )
-    _atomic_write(service.path, content)
-    try:
-        _run_checked(["launchctl", "bootstrap", domain, str(service.path)])
-    except HostServiceError:
-        _restore_file(service.path, previous)
-        if previous is not None:
-            _run_best_effort(["launchctl", "bootstrap", domain, str(service.path)])
-        raise
+    with _launchd_lifecycle_lock(service.label):
+        _cancel_launchd_reload(service.label)
+        service.log_path.parent.mkdir(parents=True, exist_ok=True)
+        previous = service.path.read_bytes() if service.path.exists() else None
+        domain = f"gui/{os.getuid()}"
+        service_target = f"{domain}/{service.label}"
+        _run_best_effort(["launchctl", "bootout", service_target])
+        # bootstrap fails with EIO while the booted-out job is still unloading, which
+        # would leave no job loaded.
+        if not _wait_for_launchd_unload(service_target):
+            # The definition is unchanged, so once the job stops it is loaded again as it was.
+            marker = _launchd_reload_marker(service.label)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+            subprocess.Popen(
+                _launchd_reload_command(
+                    service_target=service_target,
+                    domain=domain,
+                    plist_path=service.path,
+                    timeout=_LAUNCHD_RELOAD_AFTER_SECONDS,
+                    marker=marker,
+                    lock_path=_launchd_lifecycle_lock_path(service.label),
+                ),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            raise HostServiceError(
+                f"launchd service {service.label!r} did not stop within "
+                f"{_LAUNCHD_UNLOAD_TIMEOUT:g}s; it is loaded again unchanged once it stops. "
+                "Run `omnigent host enable` again after that."
+            )
+        _atomic_write(service.path, content)
+        try:
+            _run_checked(["launchctl", "bootstrap", domain, str(service.path)])
+        except HostServiceError:
+            _restore_file(service.path, previous)
+            if previous is not None:
+                _run_best_effort(["launchctl", "bootstrap", domain, str(service.path)])
+            raise
 
 
 def _enable_systemd(service: HostService, content: bytes) -> None:
@@ -467,11 +549,12 @@ def _recorded_server_url(service: HostService) -> str | None:
 def stop_user_host_service(service: HostService) -> None:
     """Stop the service process but keep its definition so it returns at login."""
     if service.kind == "launchd":
-        _cancel_launchd_reload(service.label)
-        service_target = f"gui/{os.getuid()}/{service.label}"
-        _run_best_effort(["launchctl", "bootout", service_target])
-        if not _wait_for_launchd_unload(service_target):
-            raise HostServiceError(f"launchd service {service.label!r} did not stop.")
+        with _launchd_lifecycle_lock(service.label):
+            _cancel_launchd_reload(service.label)
+            service_target = f"gui/{os.getuid()}/{service.label}"
+            _run_best_effort(["launchctl", "bootout", service_target])
+            if not _wait_for_launchd_unload(service_target):
+                raise HostServiceError(f"launchd service {service.label!r} did not stop.")
     else:
         _run_checked(["systemctl", "--user", "stop", service.label])
 
@@ -479,8 +562,9 @@ def stop_user_host_service(service: HostService) -> None:
 def start_user_host_service(service: HostService) -> None:
     """Start the installed service definition as-is."""
     if service.kind == "launchd":
-        _cancel_launchd_reload(service.label)
-        _run_checked(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(service.path)])
+        with _launchd_lifecycle_lock(service.label):
+            _cancel_launchd_reload(service.label)
+            _run_checked(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(service.path)])
     else:
         _run_checked(["systemctl", "--user", "start", service.label])
 
@@ -490,14 +574,15 @@ def disable_user_host_service() -> HostService:
     service = _service_for_current_platform()
     still_running = False
     if service.kind == "launchd":
-        _cancel_launchd_reload(service.label)
-        domain = f"gui/{os.getuid()}"
-        service_target = f"{domain}/{service.label}"
-        _run_best_effort(["launchctl", "bootout", service_target])
-        still_running = not _wait_for_launchd_unload(service_target)
-        # Unlink even when the job lingers: a retained RunAtLoad plist would
-        # silently restore the service at the next login.
-        service.path.unlink(missing_ok=True)
+        with _launchd_lifecycle_lock(service.label):
+            _cancel_launchd_reload(service.label)
+            domain = f"gui/{os.getuid()}"
+            service_target = f"{domain}/{service.label}"
+            _run_best_effort(["launchctl", "bootout", service_target])
+            still_running = not _wait_for_launchd_unload(service_target)
+            # Unlink even when the job lingers: a retained RunAtLoad plist would
+            # silently restore the service at the next login.
+            service.path.unlink(missing_ok=True)
     else:
         disable_args = ["systemctl", "--user", "disable", "--now", service.label]
         if service.path.exists():
