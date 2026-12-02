@@ -2275,6 +2275,8 @@ _CUMULATIVE_TOKEN_KEYS = (
     "cumulative_input_tokens",
     "cumulative_cache_read_input_tokens",
     "cumulative_output_tokens",
+    # Of the output tokens above; carried alongside, outside the inherited baseline.
+    "cumulative_reasoning_output_tokens",
 )
 
 
@@ -2344,9 +2346,12 @@ class _SessionUsageCoalescer:
         if data is None:
             return
         if self._baseline is not None:
-            for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
+            for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=False):
                 if key in data:
                     data[key] = max(0, data[key] - inherited)
+            if any(self._baseline):
+                # The inherited reasoning share is unknown, so report none, not an overcount.
+                data.pop("cumulative_reasoning_output_tokens", None)
         self._pending.update(data)
 
     def record_rate_limits(self, data: dict[str, object]) -> None:
@@ -10481,6 +10486,10 @@ def _session_usage_data_from_params(params: _JsonObject) -> dict[str, int] | Non
         data["context_tokens"] = cumulative_input_tokens
     if isinstance(output_tokens, int) and output_tokens >= 0:
         data["cumulative_output_tokens"] = output_tokens
+        # Reasoning is part of Codex's output count; the server reports it as "of which".
+        reasoning_tokens = total.get("reasoningOutputTokens")
+        if isinstance(reasoning_tokens, int) and reasoning_tokens > 0:
+            data["cumulative_reasoning_output_tokens"] = min(reasoning_tokens, output_tokens)
     if isinstance(context_window, int) and context_window > 0:
         data["context_window"] = context_window
     if not data:

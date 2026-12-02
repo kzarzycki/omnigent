@@ -10759,6 +10759,26 @@ def test_session_usage_data_extracts_cumulative_tokens() -> None:
     assert "cumulative_cache_read_input_tokens" not in data
 
 
+def test_session_usage_data_forwards_reasoning_output_tokens_as_a_subset() -> None:
+    """Reasoning rides as ``cumulative_reasoning_output_tokens``, capped at output, absent at 0."""
+
+    def data(reasoning: int | None) -> dict:
+        total = {"inputTokens": 10, "outputTokens": 250}
+        if reasoning is not None:
+            total["reasoningOutputTokens"] = reasoning
+        out = codex_native_forwarder._session_usage_data_from_params(
+            {"tokenUsage": {"total": total}}
+        )
+        assert out is not None
+        return out
+
+    assert data(90)["cumulative_reasoning_output_tokens"] == 90
+    assert data(90)["cumulative_output_tokens"] == 250
+    assert data(999)["cumulative_reasoning_output_tokens"] == 250
+    assert "cumulative_reasoning_output_tokens" not in data(0)
+    assert "cumulative_reasoning_output_tokens" not in data(None)
+
+
 def test_session_usage_data_forwards_cached_input_tokens() -> None:
     """
     ``cachedInputTokens`` is forwarded as ``cumulative_cache_read_input_tokens``

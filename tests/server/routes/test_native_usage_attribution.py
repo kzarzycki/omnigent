@@ -1043,6 +1043,7 @@ def test_usage_metrics_carry_harness_host_agent_project_role_pr_and_user(
             "omnigent.role": "verifier",
             "omnigent.pr": "123",
             "omnigent.user": "alice",
+            "omnigent.repo": "",
         }
     ]
     assert child.root_conversation_id == conv.id
@@ -1068,6 +1069,91 @@ def test_usage_metrics_for_session_without_host_or_project(
     assert cost[0]["omnigent.role"] == "other"
     assert cost[0]["omnigent.pr"] == ""
     assert cost[0]["omnigent.user"] == "unknown"
+    assert cost[0]["omnigent.repo"] == ""
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        ({"omni.repo": "o/r", "omnigent.sandbox.repo.0": "https://github.com/x/y.git"}, "o/r"),
+        ({"omnigent.sandbox.repo.0": "https://github.com/x/y.git#main"}, "x/y"),
+        ({"omnigent.sandbox.repo.0": "git@github.com:x/y.git"}, "x/y"),
+        ({"omnigent.sandbox.repo": "https://github.com/x/y https://github.com/p/q"}, "x/y"),
+        ({"omnigent.sandbox.repo.0": "/work/local"}, ""),
+        ({"omnigent.sandbox.repo.0": "work/local"}, ""),
+        ({}, ""),
+    ],
+)
+def test_usage_metrics_repo_from_label_else_workspace(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, labels: dict, expected: str
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="codex-native")
+    if labels:
+        store.set_labels(conv.id, labels)
+    for name in ("_host_store", "_agent_store", "_project_store", "_conversation_store"):
+        monkeypatch.setattr(_globals, name, None)
+
+    cost = _usage_series(monkeypatch, store, conv.id)[usage_metrics.COST_METRIC_NAME]
+
+    assert cost[0]["omnigent.repo"] == expected
+
+
+def test_codex_reasoning_tokens_are_a_subset_of_output_with_repo_and_harness(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda *a, **kw: ModelPricing(input_per_token=1e-6, output_per_token=2e-6),
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="codex-native")
+    store.set_labels(conv.id, {"omni.repo": "o/r"})
+    for name in ("_host_store", "_agent_store", "_project_store", "_conversation_store"):
+        monkeypatch.setattr(_globals, name, None)
+    reader = InMemoryMetricReader()
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(
+        usage_metrics.otel_metrics, "get_meter", MeterProvider(metric_readers=[reader]).get_meter
+    )
+    usage_metrics._instruments.cache_clear()
+    try:
+        report = {
+            "cumulative_input_tokens": 1000,
+            "cumulative_output_tokens": 250,
+            "cumulative_reasoning_output_tokens": 90,
+            "model": "gpt-5.5",
+        }
+        _persist_native_cumulative_usage(conv.id, report, store)
+        # A cumulative repeat adds nothing; growth adds only the difference.
+        _persist_native_cumulative_usage(conv.id, report, store)
+        _persist_native_cumulative_usage(
+            conv.id,
+            {**report, "cumulative_output_tokens": 300, "cumulative_reasoning_output_tokens": 100},
+            store,
+        )
+        data = reader.get_metrics_data()
+    finally:
+        usage_metrics._instruments.cache_clear()
+
+    assert data is not None
+    points = {
+        p.attributes["token.type"]: (dict(p.attributes), p.value)
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == usage_metrics.TOKENS_METRIC_NAME
+        for p in metric.data.data_points
+    }
+    attrs, reasoning = points["reasoning"]
+    assert reasoning == 100
+    assert attrs["omnigent.repo"] == "o/r"
+    assert attrs["omnigent.harness"] == "codex-native"
+    assert points["output"][1] == 300  # output stays as reported, reasoning included
+    usage = _usage(store, conv.id)
+    assert usage["reasoning_output_tokens"] == 100
+    assert usage["by_model"]["gpt-5.5"]["reasoning_output_tokens"] == 100
+    assert usage["total_tokens"] == 1300  # totals unchanged by reasoning
 
 
 def test_usage_metrics_record_no_point_for_a_session_the_harness_telemetry_setting_excludes(

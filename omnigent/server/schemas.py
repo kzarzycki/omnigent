@@ -2363,6 +2363,8 @@ class ModelUsage(BaseModel):
         cache, e.g. ``8000``. ``None`` when not recorded.
     :param cache_creation_input_tokens: Cumulative tokens written to the
         prompt cache, e.g. ``2000``. ``None`` when not recorded.
+    :param reasoning_output_tokens: Of ``output_tokens``, the reasoning tokens,
+        e.g. ``900``. A subset, not additional. ``None`` when the harness reports none.
     :param total_cost_usd: Cumulative USD spend attributed to this model,
         e.g. ``0.42``. Present **only when this model's turns were priced**
         (same "priced ⟺ key present" contract as the session total); ``None``
@@ -2375,6 +2377,7 @@ class ModelUsage(BaseModel):
     total_tokens: int | None = None
     cache_read_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
     total_cost_usd: float | None = None
 
 
