@@ -1939,3 +1939,9 @@ it.each([
   fireEvent.click(screen.getByRole("switch", { name: "Enable MCP server: docs for claude" }));
   await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
 });
+
+it("displays the selected host's default_agent on the harnesses page", () => {
+  hosts = [{ ...ONLINE, default_agent: "claude-cloud" }];
+  renderHarnesses();
+  expect(screen.getByTestId("harness-host-default-agent-select")).toHaveTextContent("claude-cloud");
+});

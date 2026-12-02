@@ -8286,7 +8286,9 @@ def session_create(
     text = message_file.read() if message_file is not None else message
     if text is not None and not text.strip():
         raise click.UsageError("The first message is empty.")
-    resolved_agent_id = resolve_agent_id(agent=agent, agent_id=agent_id, project_id=project_id)
+    resolved_agent_id = resolve_agent_id(
+        agent=agent, agent_id=agent_id, project_id=project_id, host_id=host_id
+    )
     if host_id is not None and workspace is None:
         raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
     if host_id is not None and workspace is not None and not workspace.startswith("/"):
@@ -11619,12 +11621,19 @@ def _echo_daemon_payloads(payloads: list[_HostPayload]) -> None:
     default=False,
     help="Replace a running host now, even mid-turn.",
 )
+@click.option(
+    "--default-agent",
+    default=None,
+    help="Default agent for sessions started on this host (e.g. claude-cloud). "
+    "Pass an empty string to clear.",
+)
 @click.pass_context
 def host_enable(
     ctx: click.Context,
     server: str | None,
     non_interactive: bool,
     force: bool,
+    default_agent: str | None,
 ) -> None:
     """Install and start the host as a per-user system service.
 
@@ -11644,12 +11653,19 @@ def host_enable(
             non_interactive=non_interactive or not _stdin_is_tty(),
         )
 
-    from omnigent.host.identity import host_config_path, load_keep_runners_on_restart
+    from omnigent.host.identity import (
+        host_config_path,
+        load_keep_runners_on_restart,
+        save_default_agent,
+    )
     from omnigent.host.service import (
         HostServiceError,
         enable_user_host_service,
         validate_user_host_service,
     )
+
+    if default_agent is not None:
+        save_default_agent(default_agent, host_config_path())
 
     environment = _build_host_daemon_env(server_url=resolved_server)
     try:

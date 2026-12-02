@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   CheckCircle2Icon,
   ChevronDownIcon,
@@ -28,9 +29,12 @@ import {
   useHarnessStartup,
   useHosts,
   useRefreshHarnessAccounts,
+  useUpdateHostDefaultAgent,
   type HarnessAccount,
   type Host,
 } from "@/hooks/useHosts";
+import { useAgentCatalog, type AvailableAgent } from "@/hooks/useAvailableAgents";
+import { findHostDefaultAgent } from "@/lib/hostDefaultAgent";
 import { ApiError } from "@/lib/sessionsApi";
 import { useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import {
@@ -158,6 +162,8 @@ export const SettingsHarnessesSection = () => {
   );
   const selectedHost =
     onlineHosts.find((h) => h.host_id === selectedHostId) ?? onlineHosts[0] ?? null;
+  const { data: availableAgents = [] } = useAgentCatalog(selectedHost !== null);
+  const updateHostDefaultAgent = useUpdateHostDefaultAgent();
   useRefreshHarnessAccounts(
     selectedHost?.host_id ?? null,
     canSetup && selectedHost?.harness_accounts_supported === true,
@@ -246,11 +252,37 @@ export const SettingsHarnessesSection = () => {
           <SettingsItem entry={HARNESSES_GRID_ENTRY}>
             <div className="flex flex-wrap items-center justify-between gap-4 pb-6">
               <h1 className="text-2xl font-medium">Harnesses</h1>
-              <HostSelect
-                hosts={sortedHosts}
-                selected={selectedHost}
-                onSelect={setSelectedHostId}
-              />
+              <div className="flex flex-wrap items-center gap-3">
+                <HostSelect
+                  hosts={sortedHosts}
+                  selected={selectedHost}
+                  onSelect={setSelectedHostId}
+                />
+                {selectedHost && (
+                  <HostDefaultAgentSelect
+                    host={selectedHost}
+                    agents={availableAgents}
+                    pending={updateHostDefaultAgent.isPending}
+                    onSelect={(defaultAgent) =>
+                      updateHostDefaultAgent.mutate(
+                        {
+                          hostId: selectedHost.host_id,
+                          defaultAgent,
+                        },
+                        {
+                          onError: (error) => {
+                            toast.error(
+                              error instanceof Error
+                                ? error.message
+                                : "Could not update default agent.",
+                            );
+                          },
+                        },
+                      )
+                    }
+                  />
+                )}
+              </div>
             </div>
             <div className="mb-6 flex items-center gap-2">
               <div className="flex h-8 flex-1 items-center gap-2 rounded-lg border border-border px-2.5">
@@ -447,6 +479,92 @@ function HostSelect({
                 </DropdownMenuRadioItem>
               );
             })}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+}
+
+function HostDefaultAgentSelect({
+  host,
+  agents,
+  pending,
+  onSelect,
+}: {
+  host: Host;
+  agents: AvailableAgent[];
+  pending: boolean;
+  onSelect: (defaultAgent: string | null) => void;
+}) {
+  const configured = host.default_agent?.trim() ?? "";
+  const matched = configured ? findHostDefaultAgent(configured, agents) : null;
+  const currentLabel = matched?.display_name ?? (configured || "None");
+  const options = useMemo(() => {
+    const items = agents.map((agent) => {
+      const native = NATIVE_CODING_AGENTS.find(
+        (spec) => spec.agentName === agent.name || spec.harness === agent.harness,
+      );
+      return {
+        value: native?.key ?? agent.name,
+        label: agent.display_name,
+        agentId: agent.id,
+      };
+    });
+    if (configured && !matched) {
+      items.unshift({ value: configured, label: configured, agentId: configured });
+    }
+    return items;
+  }, [agents, configured, matched]);
+  const selectedValue = matched
+    ? (options.find((opt) => opt.agentId === matched.id)?.value ?? configured)
+    : configured;
+
+  return (
+    <div className="flex items-center gap-2">
+      <span className="text-ui text-muted-foreground">Default agent</span>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={pending}
+            className="h-8 shrink-0 gap-1.5"
+            data-testid="harness-host-default-agent-select"
+            componentId="settings.harnesses.default_agent"
+            {...settingsControlProps(HARNESSES_GRID_ENTRY, "defaultAgent", {
+              runtime: currentLabel,
+            })}
+          >
+            <span className="max-w-40 truncate">{currentLabel}</span>
+            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          className="min-w-52"
+          {...settingsOverlayProps(HARNESSES_GRID_ENTRY, "defaultAgent")}
+        >
+          <DropdownMenuRadioGroup value={selectedValue}>
+            <DropdownMenuRadioItem
+              value=""
+              onSelect={() => onSelect(null)}
+              data-testid="harness-host-default-agent-none"
+              {...settingsRuntimeChoiceProps(HARNESSES_GRID_ENTRY, "defaultAgent")}
+            >
+              <span className="min-w-0 flex-1 truncate">None (browser default)</span>
+            </DropdownMenuRadioItem>
+            {options.map((opt) => (
+              <DropdownMenuRadioItem
+                key={opt.value}
+                value={opt.value}
+                onSelect={() => onSelect(opt.value)}
+                data-testid={`harness-host-default-agent-${opt.value}`}
+                {...settingsRuntimeChoiceProps(HARNESSES_GRID_ENTRY, "defaultAgent")}
+              >
+                <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+              </DropdownMenuRadioItem>
+            ))}
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>

@@ -1665,6 +1665,26 @@ def register_core_routes(
                 if form is not None
                 else await request.json()
             )
+            # When a host is targeted without an explicit agent or project, fill
+            # agent_id from the host's configured default_agent (when available).
+            if (
+                isinstance(payload, dict)
+                and payload.get("project_id") is None
+                and payload.get("agent_id") is None
+                and isinstance(payload.get("host_id"), str)
+                and payload["host_id"].strip()
+            ):
+                from omnigent.server.host_default_agent import resolve_host_default_agent_id
+
+                host_default_agent_id = await resolve_host_default_agent_id(
+                    host_store=getattr(request.app.state, "host_store", None),
+                    host_id=payload["host_id"].strip(),
+                    user_id=user_id,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+                if host_default_agent_id is not None:
+                    payload = {**payload, "agent_id": host_default_agent_id}
             # Dispatch on the VALUE, not key presence: a null project_id is
             # "no project", so it must keep the legacy request shape (and its
             # 422 contract) byte-identical to an absent key.

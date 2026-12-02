@@ -14396,6 +14396,9 @@ async def _create_session_from_existing_agent(
         user_id=user_id,
         project_store=project_store,
         launchable_sandbox_providers=server_sandbox_providers(request),
+        host_store=getattr(request.app.state, "host_store", None),
+        agent_store=agent_store,
+        agent_cache=agent_cache,
     )
     body = project_resolution.body
     project_id = project_resolution.project_id

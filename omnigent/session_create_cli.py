@@ -64,7 +64,11 @@ class ScriptedSession:
 
 
 def resolve_agent_id(
-    *, agent: str | None, agent_id: str | None, project_id: str | None
+    *,
+    agent: str | None,
+    agent_id: str | None,
+    project_id: str | None,
+    host_id: str | None = None,
 ) -> str | None:
     """
     Turn ``--agent`` / ``--agent-id`` into the agent id to bind.
@@ -74,16 +78,18 @@ def resolve_agent_id(
         ``"claude-native"`` also works.
     :param agent_id: A registered agent's id.
     :param project_id: The project to file in; it may supply a saved agent.
-    :returns: The agent id, or ``None`` when the project's saved agent applies.
-    :raises click.UsageError: When both or neither are given without a project,
-        or *agent* names no native agent.
+    :param host_id: Explicit target host id; when set, the host's configured
+        ``default_agent`` may supply the agent on the server.
+    :returns: The agent id, or ``None`` when the project's or host's default applies.
+    :raises click.UsageError: When both or neither are given without a project
+        or target host, or *agent* names no native agent.
     """
     if agent is not None and agent_id is not None:
         raise click.UsageError("Pass --agent or --agent-id, not both.")
     if agent_id is not None:
         return agent_id
     if agent is None:
-        if project_id is None:
+        if project_id is None and host_id is None:
             raise click.UsageError("Pass --agent (e.g. claude) or --agent-id.")
         return None
     by_key = {native.key: native for native in NATIVE_CODING_AGENTS}

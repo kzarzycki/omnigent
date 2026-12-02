@@ -1494,6 +1494,9 @@ class SqlHost(OmnigentBase):
         host has never reported it (older host build) — unknown, not
         "nothing configured". Surfaced via ``GET /v1/hosts`` so the web
         agent picker can warn about unconfigured harnesses.
+    :param default_agent: Optional per-host default agent name or id
+        (e.g. ``"claude-cloud"``). Configured via ``host.default_agent`` on
+        the host or updated by the host's owner via ``PATCH /v1/hosts/{host_id}``.
     """
 
     __tablename__ = "hosts"
@@ -1527,6 +1530,7 @@ class SqlHost(OmnigentBase):
     deleted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Opaque; never SQL-filtered — stored compressed (CompressedText).
     configured_harnesses: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    default_agent: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     __table_args__ = (
         CheckConstraint(

@@ -61,6 +61,9 @@ async def resolve_project_session_create(
     project_store: ProjectStore | None,
     default_host: bool = True,
     launchable_sandbox_providers: Collection[str] = (),
+    host_store: Any = None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -143,6 +146,21 @@ async def resolve_project_session_create(
             code=ErrorCode.INVALID_INPUT,
         ) from exc
 
+    if getattr(resolved, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+        resolved_host_id = getattr(resolved, "host_id", None)
+        if host_store is not None and agent_store is not None and resolved_host_id:
+            from omnigent.server.host_default_agent import resolve_host_default_agent_id
+
+            host_default_id = await resolve_host_default_agent_id(
+                host_store=host_store,
+                host_id=resolved_host_id,
+                user_id=user_id,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            if host_default_id is not None:
+                resolved = resolved.model_copy(update={"agent_id": host_default_id})
+                updates["agent_id"] = host_default_id
     if getattr(resolved, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
         raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
     if "agent_id" in updates:

@@ -980,6 +980,16 @@ class StoreHarnessCredentialRequest(BaseModel):
     env_var: str | None = None
 
 
+class HostPatchRequest(BaseModel):
+    """Request body for ``PATCH /v1/hosts/{host_id}``.
+
+    :param default_agent: Optional per-host default agent name or id
+        (e.g. ``"claude-cloud"``), or ``None`` / empty string to clear.
+    """
+
+    default_agent: str | None = Field(default=None, max_length=128)
+
+
 class HostModelOptionsResponse(BaseModel):
     """Pre-launch model choices resolved by a host harness.
 
@@ -1296,6 +1306,7 @@ def create_hosts_router(
                 # user-connectable machines.
                 "sandbox_provider": host.sandbox_provider,
                 "configured_harnesses": host.configured_harnesses,
+                "default_agent": host.default_agent,
                 # Held in memory from the host's connect handshake, not the
                 # hosts row. ``None`` means this replica has no report yet —
                 # emitted as-is so a client can tell "unknown" from "not
@@ -1372,6 +1383,7 @@ def create_hosts_router(
             # server-managed sandbox host (e.g. "modal").
             "sandbox_provider": host.sandbox_provider,
             "configured_harnesses": host.configured_harnesses,
+            "default_agent": host.default_agent,
             # Same semantics as list_hosts: reported on connect and held in
             # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
@@ -1416,6 +1428,43 @@ def create_hosts_router(
                 result["sandbox_profile"] = None
                 result["sandbox_profile_error"] = exc.detail
         return result
+
+    @router.patch("/hosts/{host_id}")
+    async def patch_host(
+        request: Request,
+        host_id: str,
+        body: HostPatchRequest,
+    ) -> dict[str, Any]:
+        """Update owner-configurable settings on a host (currently ``default_agent``).
+
+        Only the host's owner may update it.
+        """
+        user_id = require_user(request, auth_provider)
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail="host not found")
+        if user_id is not None and host.user_id != user_id:
+            raise HTTPException(status_code=403, detail="not your host")
+
+        updated = host
+        if "default_agent" in body.model_fields_set:
+            normalized = (
+                body.default_agent.strip()
+                if isinstance(body.default_agent, str) and body.default_agent.strip()
+                else None
+            )
+            saved = await asyncio.to_thread(host_store.set_default_agent, host.host_id, normalized)
+            if saved is None:
+                raise HTTPException(status_code=404, detail="host not found")
+            updated = saved
+
+        return {
+            "host_id": updated.host_id,
+            "name": updated.name,
+            "owner": updated.user_id,
+            "status": "online" if host_is_live(updated) else "offline",
+            "default_agent": updated.default_agent,
+        }
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(

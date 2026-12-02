@@ -1512,6 +1512,7 @@ class HostProcess:
         keep_runners_on_restart: bool = False,
         session_slice: SessionSliceLaunch | None = None,
         config_path: Path | None = None,
+        default_agent: str | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1742,6 +1743,7 @@ class HostProcess:
         # serve and tears down cleanly instead of lingering as a stale daemon.
         self._lifecycle_lock = lifecycle_lock
         self._keep_runners_on_restart = keep_runners_on_restart
+        self._default_agent = default_agent
         # Runners on disk, so the next daemon for this target can adopt them.
         self._runner_registry = (
             RunnerRegistry(runner_registry_path(lifecycle_lock.target))
@@ -6474,6 +6476,7 @@ class HostProcess:
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
             home_dir=str(Path.home()),
+            default_agent=self._default_agent,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7318,6 +7321,7 @@ def _serve_host_until_exit(
     from omnigent.host.identity import (
         export_configured_slice_key,
         host_config_path,
+        load_default_agent,
         load_keep_runners_on_restart,
     )
 
@@ -7326,6 +7330,7 @@ def _serve_host_until_exit(
     try:
         identity = load_or_create_host_identity(path)
         keep_runners_on_restart = load_keep_runners_on_restart(path)
+        default_agent = load_default_agent(path)
         session_slice = load_session_slice_config(path)
     except ValueError as exc:
         crash_reporting.report_host_exit(
@@ -7419,6 +7424,7 @@ def _serve_host_until_exit(
         keep_runners_on_restart=keep_runners_on_restart,
         session_slice=activate_session_slice(session_slice),
         config_path=path,
+        default_agent=default_agent,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:
