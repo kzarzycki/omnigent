@@ -921,6 +921,58 @@ def test_refresh_stored_token_refused_leaves_entry(token_dir, monkeypatch) -> No
     assert entry["refresh_token"] == "refresh-1"
 
 
+@pytest.mark.parametrize("refuse_status", [400, 401])
+def test_refresh_was_refused_tracks_400_401_and_clears_on_new_login(
+    token_dir, monkeypatch, refuse_status: int
+) -> None:
+    """HTTP 400/401 from /oauth/token marks the stored login as refused until replaced."""
+    import json
+
+    import httpx
+
+    from omnigent.cli_auth import refresh_stored_token, refresh_was_refused, store_token
+
+    url = "https://omnigent.example.com"
+    store_token(
+        url,
+        token="stale",
+        user_id="alice@example.com",
+        expires_at=time.time() - 10,
+        refresh_token="refresh-1",
+    )
+    assert refresh_was_refused(url) is False
+
+    status_to_return = refuse_status
+
+    def _fake_post(req_url, *, data=None, headers=None, timeout=None):
+        return httpx.Response(status_to_return, request=httpx.Request("POST", req_url))
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    assert refresh_stored_token(url) is None
+    assert refresh_was_refused(url) is True
+
+    # Non-refusal server errors (e.g. 500) clear the refused state.
+    status_to_return = 500
+    assert refresh_stored_token(url) is None
+    assert refresh_was_refused(url) is False
+
+    # Refused again, then replaced on disk as if `omnigent login` ran in another process.
+    status_to_return = refuse_status
+    assert refresh_stored_token(url) is None
+    assert refresh_was_refused(url) is True
+
+    token_file = token_dir / "auth_tokens.json"
+    data = json.loads(token_file.read_text())
+    data[url] = {
+        "token": "fresh-from-login",
+        "user_id": "alice@example.com",
+        "expires_at": time.time() + 3600,
+        "refresh_token": "refresh-2",
+    }
+    token_file.write_text(json.dumps(data))
+    assert refresh_was_refused(url) is False
+
+
 def test_refresh_404_on_loopback_is_quiet(token_dir, monkeypatch, caplog) -> None:
     """A loopback server without /oauth/token is expected and must stay quiet.
 

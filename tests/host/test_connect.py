@@ -12046,6 +12046,231 @@ def test_post_connect_auth_rejection_escalates_without_going_fatal(
     assert host._auth_retry_streak == _AUTH_REJECT_ESCALATE_ATTEMPTS
 
 
+def test_dead_login_reports_on_first_attempt_without_vpn_wording(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When token refresh was refused (400/401), a tunnel 403 reports a dead login
+    on the first attempt — not a VPN/network issue, and without asking for a restart.
+    """
+    import httpx
+
+    from omnigent.cli_auth import refresh_stored_token, store_token
+    from omnigent.host.connect import _auth_rejected_state_path
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    server_url = "http://localhost:8000"
+    store_token(
+        server_url,
+        token="expired-tok",
+        user_id="alice@example.com",
+        expires_at=time.time() - 60,
+        refresh_token="revoked-rt",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **_kw: httpx.Response(400, request=httpx.Request("POST", url)),
+    )
+    assert refresh_stored_token(server_url) is None
+
+    # Established host: logs one dead-login error on attempt 1, never blames VPN/network.
+    host = _make_host_process()
+    host._ever_connected = True
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        assert host._classify_http_status(403) is None
+    assert host._dead_login is True
+    first_err = capsys.readouterr().err
+    assert f"omnigent login {server_url}" in first_err
+    assert "no longer valid" in first_err
+    assert "restart" not in first_err.lower()
+    assert "vpn" not in first_err.lower()
+    assert "network" not in first_err.lower()
+    assert not any("check your VPN/network" in r.message for r in caplog.records)
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    state = json.loads(_auth_rejected_state_path().read_text())
+    assert state["streak"] == 1
+    assert f"omnigent login {server_url}" in state["fix"]
+
+    # Second attempt stays quiet (no duplicate error, no VPN wording).
+    caplog.clear()
+    assert host._classify_http_status(403) is None
+    assert capsys.readouterr().err == ""
+    assert not caplog.records
+
+    # Never-connected host fails immediately with the dead-login message (no restart).
+    fresh_host = _make_host_process()
+    fatal = fresh_host._classify_http_status(403)
+    assert isinstance(fatal, HostConnectError)
+    assert f"omnigent login {server_url}" in str(fatal)
+    assert "no longer valid" in str(fatal)
+    assert "restart" not in str(fatal).lower()
+
+
+async def test_dead_login_slow_retry_and_recovery_after_new_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """In dead-login state the host drops to ~60s retries, keeps runners alive,
+    and reconnects automatically once a new login lands without a restart.
+    """
+    import httpx
+    import websockets.asyncio.client as ws_client
+
+    from omnigent.cli_auth import store_token
+    from omnigent.host.connect import _DEAD_LOGIN_RECONNECT_S, _auth_rejected_state_path
+    from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    server_url = "https://omnigent.example.com"
+    store_token(
+        server_url,
+        token="expired-tok",
+        user_id="alice@example.com",
+        expires_at=time.time() - 60,
+        refresh_token="revoked-rt",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **_kw: httpx.Response(400, request=httpx.Request("POST", url)),
+    )
+    monkeypatch.setattr(_ReusedDatabricksTokenSource, "current_token", lambda self: None)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
+
+    host = _host(server_url)
+    host._ever_connected = True
+    runner_proc = Mock()
+    runner_proc.pid = 999999
+    runner_proc.poll.return_value = None
+    host._runners["runner_alive"] = _RunnerHandle(
+        proc=runner_proc, log_path=tmp_path / "runner.log"
+    )
+
+    observed_waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(coro, timeout=None):
+        if timeout == _DEAD_LOGIN_RECONNECT_S:
+            observed_waits.append(timeout)
+            if len(observed_waits) == 2:
+                # Simulate `omnigent login` landing before the next retry.
+                store_token(
+                    server_url,
+                    token="fresh-login-tok",
+                    user_id="alice@example.com",
+                    expires_at=time.time() + 3600,
+                    refresh_token="fresh-rt",
+                )
+            coro.close()
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", _fast_wait_for)
+
+    recovered_runner_alive = False
+    spy = _ConnectSpy([_invalid_status(403), _invalid_status(403), None, asyncio.CancelledError()])
+    monkeypatch.setattr(ws_client, "connect", spy)
+
+    async def _cancel_on_recovered_recv(self):
+        nonlocal recovered_runner_alive
+        recovered_runner_alive = (
+            "runner_alive" in host._runners and runner_proc.terminate.call_count == 0
+        )
+        raise asyncio.CancelledError
+
+    with (
+        caplog.at_level(logging.WARNING, logger="omnigent.host.connect"),
+        patch.object(_DroppedTunnel, "recv", _cancel_on_recovered_recv),
+    ):
+        await host.run()
+
+    assert observed_waits == [_DEAD_LOGIN_RECONNECT_S, _DEAD_LOGIN_RECONNECT_S]
+    assert spy.call_count == 3
+    # Attempt 3 carried the newly stored token and cleared the dead-login state.
+    third_headers = spy.calls[2]["additional_headers"]
+    assert isinstance(third_headers, dict)
+    assert third_headers.get("Authorization") == "Bearer fresh-login-tok"
+    assert host._dead_login is False
+    assert not _auth_rejected_state_path().exists()
+    assert recovered_runner_alive is True
+    assert not any("check your VPN/network" in r.message for r in caplog.records)
+
+
+async def test_403_with_working_refresh_keeps_network_wording_and_normal_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 403 while refresh succeeds keeps VPN/network wording and the 3-second cap."""
+    import httpx
+    import websockets.asyncio.client as ws_client
+
+    from omnigent.cli_auth import store_token
+    from omnigent.host.connect import _RECONNECT_CAP_S
+    from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    server_url = "https://omnigent.example.com"
+    store_token(
+        server_url,
+        token="expired-tok",
+        user_id="alice@example.com",
+        expires_at=time.time() - 60,
+        refresh_token="valid-rt",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **_kw: httpx.Response(
+            200,
+            json={"access_token": "renewed-tok", "expires_in": 3600},
+            request=httpx.Request("POST", url),
+        ),
+    )
+    monkeypatch.setattr(_ReusedDatabricksTokenSource, "current_token", lambda self: None)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
+
+    host = _host(server_url)
+    host._ever_connected = True
+
+    observed_waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(coro, timeout=None):
+        if getattr(coro, "__qualname__", "") == "Event.wait" and timeout is not None:
+            observed_waits.append(timeout)
+            coro.close()
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", _fast_wait_for)
+
+    spy = _ConnectSpy(
+        [
+            _invalid_status(403),
+            _invalid_status(403),
+            _invalid_status(403),
+            asyncio.CancelledError(),
+        ]
+    )
+    monkeypatch.setattr(ws_client, "connect", spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await host.run()
+
+    assert len(observed_waits) == 3
+    assert all(w <= _RECONNECT_CAP_S for w in observed_waits)
+    assert host._dead_login is False
+    assert any("Retrying — check your VPN/network." in r.message for r in caplog.records)
+
+
 async def test_launch_harness_probe_runs_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

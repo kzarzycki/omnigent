@@ -224,6 +224,7 @@ def store_token(
     if existing_org_id is not None:
         entry["org_id"] = existing_org_id
     _store_entry(server_url, entry)
+    _refused_refresh_entries.pop(_normalize_server_url(server_url), None)
 
 
 def store_databricks_auth(
@@ -264,6 +265,7 @@ def store_databricks_auth(
         if existing_org_id is not None:
             entry["org_id"] = existing_org_id
     _store_entry(server_url, entry)
+    _refused_refresh_entries.pop(_normalize_server_url(server_url), None)
 
 
 def store_databricks_org_id(server_url: str, org_id: str) -> None:
@@ -355,6 +357,36 @@ def load_token(server_url: str, *, min_remaining_seconds: float = 0.0) -> str | 
 # Servers already warned about an expired stored token, so a poll/retry
 # loop doesn't repeat the warning every few seconds.
 _warned_expired_servers: set[str] = set()
+# Servers whose last refresh exchange was refused (HTTP 400/401), mapped to the
+# refused (token, refresh_token) pair so a new login in any process clears it.
+_refused_refresh_entries: dict[str, tuple[str | None, str]] = {}
+
+
+def refresh_was_refused(server_url: str) -> bool:
+    """Whether the last token refresh for *server_url* was refused (HTTP 400/401).
+
+    Returns ``False`` once a refresh succeeds, fails for a non-refusal reason, or
+    the stored token entry is replaced or cleared (e.g. by ``omnigent login`` in
+    another process).
+
+    :param server_url: The server URL, e.g. ``"http://localhost:6767"``.
+    :returns: ``True`` when the current stored credential's last refresh was
+        refused with HTTP 400 or 401.
+    """
+    normalized = _normalize_server_url(server_url)
+    refused = _refused_refresh_entries.get(normalized)
+    if refused is None:
+        return False
+    entry = _load_entry(server_url)
+    if entry is None:
+        _refused_refresh_entries.pop(normalized, None)
+        return False
+    current_token = entry.get("token")
+    current_refresh = entry.get("refresh_token")
+    if (current_token if isinstance(current_token, str) else None, current_refresh) != refused:
+        _refused_refresh_entries.pop(normalized, None)
+        return False
+    return True
 
 
 def _warn_expired_once(server_url: str, expires_at: float, *, has_refresh: bool) -> None:
@@ -517,6 +549,7 @@ def _refresh_locked(
         and isinstance(expires_at, (int, float))
         and expires_at - time.time() > REFRESH_MIN_REMAINING_SECONDS
     ):
+        _refused_refresh_entries.pop(normalized, None)
         return token
     refresh_token = entry.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token:
@@ -534,11 +567,13 @@ def _refresh_locked(
             timeout=timeout,
         )
     except httpx.HTTPError as exc:
+        _refused_refresh_entries.pop(normalized, None)
         _logger.warning("Token refresh against %s failed: %s", safe, exc)
         report["reason"] = "network_error"
         return None
     report["reason"] = f"refused_http_{resp.status_code}"
     if resp.status_code == 404:
+        _refused_refresh_entries.pop(normalized, None)
         # No ``/oauth/token`` route: a local/header-mode dev server or an
         # older build that never issues refreshable sessions. Re-login
         # cannot add the route, so the "run `omnigent login`" advice below
@@ -561,6 +596,13 @@ def _refresh_locked(
             )
         return None
     if resp.status_code != 200:
+        if resp.status_code in (400, 401):
+            _refused_refresh_entries[normalized] = (
+                token if isinstance(token, str) else None,
+                refresh_token,
+            )
+        else:
+            _refused_refresh_entries.pop(normalized, None)
         _logger.warning(
             "Token refresh against %s refused (HTTP %d) — run `omnigent login %s` "
             "to re-authenticate.",
@@ -1120,6 +1162,7 @@ def clear_token(server_url: str) -> None:
         return
 
     key = _normalize_server_url(server_url)
+    _refused_refresh_entries.pop(key, None)
     if key in data:
         del data[key]
         _write_tokens_file(path, data)
