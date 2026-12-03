@@ -235,3 +235,155 @@ async def test_an_unreadable_acp_default_is_refused_as_unknown(
             model_override=None,
             reasoning_effort=None,
         )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "model", "blocked"),
+    [
+        ("claude-*-4-*", "claude-opus-4-1", True),
+        ("claude-*-4-*", "Claude-Sonnet-4-5[1m]", True),
+        ("claude-*-4-*", "claude-opus-5-0", False),
+        ("gpt-5*", "GPT-5.2", True),
+        ("gpt-5*", "gpt-4o", False),
+        ("gemini-3*", "gemini-3-pro", True),
+        ("claude-*-5-[0-4]*", "claude-opus-5-3", True),
+        ("claude-*-5-[0-4]*", "claude-opus-5-5", False),
+        ("claude-opus-4-?", "claude-opus-4-8[1m]", True),
+        ("claude-opus-4-?", "claude-opus-4-10", False),
+    ],
+)
+def test_glob_entries_block_matching_models(pattern: str, model: str, blocked: bool) -> None:
+    block_list = parse_model_block_list({"blocked_models": [pattern]})
+
+    assert block_list.model_blocked(model) is blocked
+    assert block_list.filter_model_ids([model]) == ([] if blocked else [model])
+    if blocked:
+        with pytest.raises(OmnigentError, match="is blocked by the server setting"):
+            block_list.refuse_blocked(model=model)
+    else:
+        block_list.refuse_blocked(model=model)
+
+
+def test_glob_entry_keeps_its_character_class_and_exact_ids_still_lose_suffixes() -> None:
+    block_list = parse_model_block_list({"blocked_models": ["Claude-*-5-[0-4]", "exact[1m]"]})
+
+    assert block_list.models == {"claude-*-5-[0-4]", "exact"}
+    assert block_list.model_blocked("exact[200k]")
+    assert block_list.model_blocked("claude-opus-5-3")
+
+
+def test_glob_entries_filter_picker_rows() -> None:
+    block_list = parse_model_block_list({"blocked_models": ["fixture-model-*"]})
+
+    assert block_list.filter_model_options(CATALOG) == []
+
+
+def test_allowed_models_restrict_to_matching_models() -> None:
+    block_list = parse_model_block_list({"allowed_models": ["Claude-*-5-*", "gpt-6"]})
+
+    assert block_list
+    assert block_list.allowed_models == {"claude-*-5-*", "gpt-6"}
+    assert block_list.model_refused("claude-opus-4-1")
+    assert not block_list.model_refused("claude-opus-5-1[1m]")
+    assert not block_list.model_refused("GPT-6")
+    assert block_list.filter_model_ids(["claude-opus-4-1", "claude-opus-5-1", "gpt-6[1m]"]) == [
+        "claude-opus-5-1",
+        "gpt-6[1m]",
+    ]
+    block_list.refuse_blocked(model="claude-opus-5-1")
+    with pytest.raises(
+        OmnigentError, match="matches no entry of the server setting 'allowed_models'"
+    ):
+        block_list.refuse_blocked(model="claude-opus-4-1")
+
+
+def test_unset_allowed_models_allow_everything() -> None:
+    block_list = parse_model_block_list({"allowed_models": [], "blocked_models": ["gpt-5*"]})
+
+    assert not block_list.model_not_allowed("anything")
+    assert block_list.model_blocked("gpt-5.2")
+
+
+def test_blocked_models_win_over_allowed_models() -> None:
+    block_list = parse_model_block_list(
+        {"allowed_models": ["claude-*"], "blocked_models": ["claude-*-4-*"]}
+    )
+
+    assert not block_list.model_refused("claude-opus-5-1")
+    assert block_list.model_refused("claude-opus-4-1")  # blocked although allowed
+    assert block_list.model_refused("gpt-5")  # not allowed
+    with pytest.raises(OmnigentError, match="is blocked by the server setting 'blocked_models'"):
+        block_list.refuse_blocked(model="claude-opus-4-1")
+
+
+def test_allowed_models_filter_picker_rows_by_the_model_that_runs() -> None:
+    block_list = parse_model_block_list({"allowed_models": ["fixture-model-mini"]})
+
+    kept = block_list.filter_model_options(CATALOG)
+
+    assert [row["id"] for row in kept] == ["fixture-model-mini"]
+
+
+async def test_allowed_models_refuse_a_start_whose_default_is_outside_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _host_options(**_kwargs: Any) -> dict[str, Any]:
+        return {"status": "ok", "models": CATALOG}
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_model_options.request_host_model_options", _host_options
+    )
+    monkeypatch.setattr(
+        model_block_list,
+        "_current",
+        parse_model_block_list({"allowed_models": ["fixture-model-mini"]}),
+    )
+    start = {
+        "host_registry": _Registry(),
+        "host_id": "host_fixture",
+        "harness": "claude-native",
+        "spec": None,
+        "inference_snapshot": None,
+        "reasoning_effort": None,
+    }
+
+    with pytest.raises(OmnigentError, match="matches no entry"):
+        await model_block_list.refuse_blocked_start_defaults(**start, model_override=None)
+    await model_block_list.refuse_blocked_start_defaults(
+        **start, model_override="fixture-model-mini"
+    )
+
+
+def test_a_blocked_model_outside_the_allowlist_is_reported_as_blocked() -> None:
+    """A model both blocked and unallowed is refused naming the blocking setting."""
+    block_list = parse_model_block_list(
+        {"allowed_models": ["claude-*"], "blocked_models": ["gpt-5*"]}
+    )
+
+    with pytest.raises(OmnigentError, match="is blocked by the server setting 'blocked_models'"):
+        block_list.refuse_blocked(model="gpt-5")
+
+
+@pytest.mark.parametrize(
+    ("config", "setting"),
+    [
+        ({"allowed_models": ["claude-*"]}, "allowed_models"),
+        ({"blocked_models": ["gpt-*"]}, "blocked_models"),
+    ],
+)
+async def test_an_unknown_default_names_the_setting_that_is_set(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, Any], setting: str
+) -> None:
+    start = {
+        "host_registry": None,
+        "host_id": None,
+        "harness": "claude-native",
+        "spec": None,
+        "inference_snapshot": None,
+        "model_override": None,
+        "reasoning_effort": None,
+    }
+    monkeypatch.setattr(model_block_list, "_current", parse_model_block_list(config))
+
+    with pytest.raises(OmnigentError, match=f"setting '{setting}'"):
+        await model_block_list.refuse_blocked_start_defaults(**start)

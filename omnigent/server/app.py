@@ -533,6 +533,8 @@ class ServerInfoResponse(BaseModel):
     blocked_efforts: list[str] = []
     # Model ids ``blocked_models`` hides from the web's built-in model lists.
     blocked_models: list[str] = []
+    # Model ids / globs the allowed_models setting limits sessions to; empty allows all.
+    allowed_models: list[str] = []
     # Per-harness and per-model default permission modes from server config.
     default_permission_modes: dict[str, dict[str, str]] | None = None
     # Central auto-compaction token cap across harnesses; None = harness default.
@@ -4663,6 +4665,7 @@ def create_app(
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "blocked_efforts": sorted(current_model_block_list().efforts),
                 "blocked_models": sorted(current_model_block_list().models),
+                "allowed_models": sorted(current_model_block_list().allowed_models),
                 "branding": branding_snapshot.config(),
                 "picker": picker_curation.config(),
                 "default_permission_modes": default_permission_modes.config(),

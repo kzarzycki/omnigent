@@ -637,7 +637,10 @@ blocked_efforts: [xhigh, max, ultra]
 
 Both lists are empty by default. Entries are exact ids, compared without
 regard to case; a model entry also blocks its context-window variants
-(`claude-opus-4-1[1m]`). Block each spelling a harness accepts, such as a
+(`claude-opus-4-1[1m]`). A model entry with `*` or `?` is a glob matched
+against the lowercased id (`claude-*-4-*`, `gpt-5*`, `claude-*-5-[0-4]*`).
+The optional `allowed_models` takes the same entries as an allowlist: when it
+is set, a model must match one of them and no `blocked_models` entry. Block each spelling a harness accepts, such as a
 picker alias (`opus`) and the full model id.
 
 Blocked entries are left out of the web UI's model and effort pickers. A

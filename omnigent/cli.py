@@ -4984,7 +4984,11 @@ def server(
 
     from omnigent.server.app import _ensure_default_agents, create_app
     from omnigent.server.auth import create_auth_provider
-    from omnigent.server.model_block_list import BLOCKED_EFFORTS_KEY, BLOCKED_MODELS_KEY
+    from omnigent.server.model_block_list import (
+        ALLOWED_MODELS_KEY,
+        BLOCKED_EFFORTS_KEY,
+        BLOCKED_MODELS_KEY,
+    )
     from omnigent.server.server_config import (
         SESSION_TITLE_INSTRUCTIONS_KEY,
         config_str_list,
@@ -5022,7 +5026,12 @@ def server(
         # instructions and model/effort block lists that it leaves unset.
         resolved_server_config = dict(load_server_config())
         global_cfg = _load_global_config()
-        for key in (SESSION_TITLE_INSTRUCTIONS_KEY, BLOCKED_MODELS_KEY, BLOCKED_EFFORTS_KEY):
+        for key in (
+            SESSION_TITLE_INSTRUCTIONS_KEY,
+            BLOCKED_MODELS_KEY,
+            ALLOWED_MODELS_KEY,
+            BLOCKED_EFFORTS_KEY,
+        ):
             if global_cfg.get(key) is not None:
                 resolved_server_config.setdefault(key, global_cfg[key])
         # Pass the dict even when empty so create_app doesn't re-read the file.
