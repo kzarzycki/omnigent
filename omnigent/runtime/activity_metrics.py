@@ -326,6 +326,34 @@ def _emit_tool_call_span(
         span.end(end_time=end_ns)
 
 
+def _emit_untimed_tool_call_span(
+    session_id: str,
+    *,
+    tool_name: str,
+    call_id: str | None,
+    activity: str,
+    subactivity: str,
+    start_ns: int,
+    labels: Mapping[str, str],
+    span_attrs: Mapping[str, str] | None,
+) -> None:
+    """Emit one zero-duration untimed ``omnigent.activity.tool_call`` span."""
+    _emit_tool_call_span(
+        session_id,
+        tool_name=tool_name,
+        call_id=call_id,
+        activity=activity,
+        subactivity=subactivity,
+        start_ns=start_ns,
+        end_ns=start_ns,
+        duration_s=0.0,
+        timed=False,
+        is_error=False,
+        labels=labels,
+        span_attrs=span_attrs,
+    )
+
+
 def _get_or_create_session(session_id: str) -> _SessionState:
     state = _sessions.get(session_id)
     if state is not None:
@@ -338,17 +366,13 @@ def _get_or_create_session(session_id: str) -> _SessionState:
         # Fail closed: only emit untimed spans for sessions with verified non-excluded context.
         if evicted_state.labels is not None and not evicted_state.excluded:
             for evicted_call_id, entry in evicted_state.inflight.items():
-                _emit_tool_call_span(
+                _emit_untimed_tool_call_span(
                     evicted_sid,
                     tool_name=entry.tool_name,
                     call_id=evicted_call_id,
                     activity=entry.activity,
                     subactivity=entry.subactivity,
                     start_ns=entry.start_ns,
-                    end_ns=entry.start_ns,
-                    duration_s=0.0,
-                    timed=False,
-                    is_error=False,
                     labels=evicted_state.labels,
                     span_attrs=evicted_state.span_attrs,
                 )
@@ -1172,32 +1196,24 @@ def observe_tool_call(
         state.inflight.move_to_end(call_id)
         while len(state.inflight) > _MAX_INFLIGHT_PER_SESSION:
             evicted_call_id, evicted = state.inflight.popitem(last=False)
-            _emit_tool_call_span(
+            _emit_untimed_tool_call_span(
                 session_id,
                 tool_name=evicted.tool_name,
                 call_id=evicted_call_id,
                 activity=evicted.activity,
                 subactivity=evicted.subactivity,
                 start_ns=evicted.start_ns,
-                end_ns=evicted.start_ns,
-                duration_s=0.0,
-                timed=False,
-                is_error=False,
                 labels=base,
                 span_attrs=state.span_attrs,
             )
     else:
-        _emit_tool_call_span(
+        _emit_untimed_tool_call_span(
             session_id,
             tool_name=tool_name,
             call_id=None,
             activity=act,
             subactivity=sub,
             start_ns=start_ns,
-            end_ns=start_ns,
-            duration_s=0.0,
-            timed=False,
-            is_error=False,
             labels=base,
             span_attrs=state.span_attrs,
         )
@@ -1249,7 +1265,7 @@ def observe_tool_result(
         state.pending_weights[(started.activity, started.subactivity)] = (
             state.pending_weights.get((started.activity, started.subactivity), 0.0) + elapsed
         )
-    end_ns = started.start_ns + round(elapsed * 1_000_000_000)
+    end_ns = started.start_ns + int(elapsed * 1e9)
     _emit_tool_call_span(
         session_id,
         tool_name=started.tool_name,

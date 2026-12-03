@@ -55,6 +55,7 @@ def span_exporter(
     del metric_reader
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
+    provider.add_span_processor(telemetry._make_session_id_processor())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: provider.get_tracer("t"))
     return exporter
@@ -275,13 +276,10 @@ def test_excluded_session_and_telemetry_off_emit_nothing(
 
 @pytest.mark.asyncio
 async def test_orchestration_wires_tool_calls_usage_cost_and_usage_span(
-    metric_reader: InMemoryMetricReader, monkeypatch: pytest.MonkeyPatch
+    metric_reader: InMemoryMetricReader,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    span_exporter = InMemorySpanExporter()
-    tp = TracerProvider()
-    tp.add_span_processor(telemetry._make_session_id_processor())
-    tp.add_span_processor(SimpleSpanProcessor(span_exporter))
-    monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: tp.get_tracer("t"))
     usage_metrics._instruments.cache_clear()
     usage_spans._tool_output_bytes.clear()
     monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
@@ -787,16 +785,36 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
     )
     activity_metrics.observe_tool_result("conv_span_1", "c_err", is_error=True, now=201.5)
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 2
+    # Fractional monotonic interval uses exact start_ns + int(duration_s * 1e9) truncation.
+    frac_start = 300.0
+    frac_end = 300.3
+    frac_elapsed = frac_end - frac_start
+    frac_start_ns = start_ns + 20_000_000_000
+    activity_metrics.observe_tool_call(
+        "conv_span_1",
+        "Read",
+        {"file_path": "/repo/app.py"},
+        "c_frac",
+        now=frac_start,
+        now_ns=frac_start_ns,
+    )
+    activity_metrics.observe_tool_result("conv_span_1", "c_frac", is_error=False, now=frac_end)
 
-    ok_span, err_span = spans
+    # Attribute turn cost with span metadata present to verify cost counter cardinality too.
+    dominant = activity_metrics.record_usage_cost("conv_span_1", 0.75)
+    assert dominant == ("testing", "unit")
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    ok_span, err_span, frac_span = spans
     assert ok_span.name == activity_metrics.TOOL_CALL_SPAN_NAME
     assert ok_span.start_time == start_ns
     assert ok_span.end_time == start_ns + 4_250_000_000
     assert ok_span.status.status_code == StatusCode.OK
     ok_attrs = dict(ok_span.attributes or {})
     assert ok_attrs == {
+        "session.id": "conv_span_1",
         "omnigent.session.id": "conv_span_1",
         "omnigent.root_session.id": "conv_root_1",
         "omnigent.pr": "2920",
@@ -824,7 +842,11 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
     assert err_attrs["omnigent.activity"] == "linting"
     assert err_attrs["omnigent.subactivity"] == "lint"
 
-    # Counters still carry strictly the 7 low-cardinality labels.
+    assert frac_span.start_time == frac_start_ns
+    assert frac_span.end_time == frac_start_ns + int(frac_elapsed * 1e9)
+    assert dict(frac_span.attributes or {})["omnigent.tool.duration_s"] == frac_elapsed
+
+    # All three counters still carry strictly the 7 low-cardinality labels.
     pts = _points(metric_reader)
     allowed_counter_keys = {
         "activity",
@@ -835,7 +857,12 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         "omnigent.project",
         "omnigent.user",
     }
-    for metric_name in (activity_metrics.CALLS_METRIC_NAME, activity_metrics.SECONDS_METRIC_NAME):
+    for metric_name in (
+        activity_metrics.CALLS_METRIC_NAME,
+        activity_metrics.SECONDS_METRIC_NAME,
+        activity_metrics.COST_METRIC_NAME,
+    ):
+        assert pts.get(metric_name), f"expected metric points for {metric_name}"
         for attrs, _ in pts[metric_name]:
             assert set(attrs) == allowed_counter_keys
 
@@ -905,6 +932,22 @@ def test_tool_call_span_untimed_no_call_id_and_eviction_fail_closed(
     before_count = len(spans)
     activity_metrics.set_session_context("s_4", labels=labels, excluded=False)
     assert len(span_exporter.get_finished_spans()) == before_count
+
+    # Invalidation clears cached span_attrs so stale PR/root metadata cannot leak.
+    activity_metrics.set_session_context(
+        "s_meta",
+        labels=labels,
+        span_attrs={"omnigent.root_session.id": "stale_root", "omnigent.pr": "9999"},
+        excluded=False,
+    )
+    activity_metrics.invalidate_session_context("s_meta")
+    assert activity_metrics._sessions["s_meta"].span_attrs is None
+    activity_metrics.observe_tool_call(
+        "s_meta", "Read", {}, None, labels=labels, excluded=False, now=6.0, now_ns=t0 + 5
+    )
+    meta_attrs = dict(span_exporter.get_finished_spans()[-1].attributes or {})
+    assert "omnigent.pr" not in meta_attrs
+    assert "omnigent.root_session.id" not in meta_attrs
 
 
 @pytest.mark.asyncio
