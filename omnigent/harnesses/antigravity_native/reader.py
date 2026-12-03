@@ -3169,6 +3169,12 @@ async def _maybe_emit_session_usage(
         payload["cumulative_cache_read_input_tokens"] = state.cumulative_cache_read_input_tokens
     if display_name is not None:
         payload["model"] = display_name
+    # This planner call's prompt size is the live context fill (agy bills each
+    # call for the whole history), unlike the running totals above. The server
+    # sizes the window from the model, so the Web UI shows the context ring.
+    call_input = per_call.get("cumulative_input_tokens")
+    if isinstance(call_input, int) and call_input > 0:
+        payload["context_tokens"] = call_input
     if not payload:
         return
     step_idx = _step_index(step) or 0

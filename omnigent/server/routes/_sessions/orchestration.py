@@ -42,6 +42,7 @@ from omnigent.acp_permission_mode import (
     validate_acp_permission_mode,
 )
 from omnigent.cli_invocation import cli_invocation
+from omnigent.context_fill import fallback_context_window
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
@@ -489,6 +490,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
+from omnigent.server.server_config import resolve_compaction_window
 from omnigent.server.session_defaults import (
     read_session_defaults,
     require_default_harness,
@@ -1972,6 +1974,7 @@ def _build_session_response(
         subagent_routing_override=conv.subagent_routing_override,
         share_workspace_files=conv.share_workspace_files,
         context_window=context_window,
+        compaction_window=resolve_compaction_window(context_window),
         last_total_tokens=last_total_tokens,
         # The session's own counters, not the subtree total shown below.
         input_tokens=_recorded_token_count(conv.session_usage or {}, "input_tokens"),
@@ -2675,6 +2678,7 @@ async def _publish_relay_session_usage(
     ctx_window_label = context_labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
     if ctx_window_label is not None:
         usage_payload["context_window"] = int(ctx_window_label)
+        usage_payload["compaction_window"] = resolve_compaction_window(int(ctx_window_label))
     if subtree_cost is not None:
         usage_payload["total_cost_usd"] = subtree_cost
     if usage_by_model is not None:
@@ -3152,6 +3156,15 @@ async def _persist_external_session_usage(
                 model=_n_model,
             )
         )
+    # A harness that reports fill but no window (agy/Gemini) would otherwise get
+    # no ring: size the window from the reported model when none is known yet.
+    if raw_tokens is not None and raw_window is None:
+        known = conv or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        stored_window = (known.labels or {}).get(_LAST_CONTEXT_WINDOW_LABEL_KEY) if known else None
+        if not (isinstance(stored_window, str) and stored_window.isdigit()):
+            raw_window = fallback_context_window(
+                body.data.get("model") or (known.reported_model if known else None)
+            )
     label_updates: dict[str, str] = {}
     if raw_tokens is not None:
         label_updates[_LAST_CONTEXT_TOKENS_LABEL_KEY] = str(raw_tokens)
@@ -3191,6 +3204,7 @@ async def _persist_external_session_usage(
         event_payload["context_tokens"] = raw_tokens
     if raw_window is not None:
         event_payload["context_window"] = raw_window
+        event_payload["compaction_window"] = resolve_compaction_window(raw_window)
     if subtree_cost is not None:
         event_payload["total_cost_usd"] = subtree_cost
     if cost_display_hidden():

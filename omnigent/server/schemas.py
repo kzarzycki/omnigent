@@ -2745,6 +2745,7 @@ class SessionResponse(BaseModel):
     subagent_routing_override: str | None = None
     share_workspace_files: bool = False
     context_window: int | None = None
+    compaction_window: int | None = None
     last_total_tokens: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -4864,6 +4865,9 @@ class SessionUsageEvent(_SSEEventBase):
     :param context_window: Resolved window in tokens (e.g. 200_000
         normally, 1_000_000 with ``opus[1m]`` / ``sonnet[1m]``).
         ``None`` on a tokens-only broadcast.
+    :param compaction_window: Token count at which the session auto-compacts
+        (see :mod:`omnigent.context_fill`), e.g. ``800_000`` for a 1M window at
+        the default 0.8 ratio. ``None`` when the window is unknown.
     :param total_cost_usd: Cumulative session spend in USD after this
         update, e.g. ``0.42`` — the server-computed total the
         cost-budget policy gates on. Present **only when the session
@@ -4890,6 +4894,7 @@ class SessionUsageEvent(_SSEEventBase):
     conversation_id: str
     context_tokens: int | None = None
     context_window: int | None = None
+    compaction_window: int | None = None
     total_cost_usd: float | None = None
     cost_hidden: bool | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
