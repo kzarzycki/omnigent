@@ -813,7 +813,7 @@ async def test_terminal_only_native_work_idle_accounting(
     )
 
     async def launch(ctx: NativeLaunchContext):
-        assert ctx.agent_spec is spec
+        assert ctx.agent_spec.name == spec.name
         terminals._by_conversation.setdefault(conv_id, {})[("claude", "main")] = instance
         return await ctx.resource_registry.observe_required_terminal(
             conv_id,

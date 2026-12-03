@@ -149,6 +149,8 @@ class _FixedPolicyEngine:
     """
 
     result: PolicyResult
+    ask_timeout: int = 300
+    permission_mode: str | None = None
 
     async def evaluate(self, ctx: EvaluationContext) -> PolicyResult:
         """
@@ -158,6 +160,15 @@ class _FixedPolicyEngine:
         :returns: ``self.result``.
         """
         return self.result
+
+    def spec_for(self, policy_name: str | None) -> None:
+        """
+        Return no spec, so approvals fall back to the default ask timeout.
+
+        :param policy_name: Ignored.
+        :returns: Always ``None``.
+        """
+        return
 
     def apply_label_writes(self, set_labels: dict[str, str]) -> None:
         """No-op — labels are not under test here.

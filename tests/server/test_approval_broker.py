@@ -155,10 +155,14 @@ def _build_gateway_app(
     return app, broker, backend, owner_headers, runner_headers
 
 
-def _install_ask_policy(monkeypatch) -> None:
+def _install_ask_policy(monkeypatch, broker: ApprovalBroker | None = None) -> None:
+    """Make every TOOL_CALL ask; when *broker* is given its timeout drives the ask timeout."""
     engine = _FixedPolicyEngine(PolicyResult(action=PolicyAction.ALLOW))
 
     async def evaluate(session_id, spec, store, conv, ctx):
+        if broker is not None:
+            # The gateway passes the engine's ask timeout to the broker explicitly.
+            engine.ask_timeout = broker.default_timeout_seconds
         if ctx.phase == Phase.TOOL_CALL:
             return engine, PolicyResult(action=PolicyAction.ASK, reason="Sensitive MCP call")
         return engine, PolicyResult(action=PolicyAction.ALLOW)
@@ -282,7 +286,7 @@ async def test_deny_and_timeout_refuse(tmp_path, monkeypatch) -> None:
     app, broker, backend, owner_headers, runner_headers = _build_gateway_app(
         tmp_path, timeout_seconds=5.0
     )
-    _install_ask_policy(monkeypatch)
+    _install_ask_policy(monkeypatch, broker)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url=_ORIGIN, headers=owner_headers
@@ -489,7 +493,7 @@ async def test_timeout_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch
     app, broker, backend, owner_headers, runner_headers = _build_gateway_app(
         tmp_path, timeout_seconds=0.15
     )
-    _install_ask_policy(monkeypatch)
+    _install_ask_policy(monkeypatch, broker)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url=_ORIGIN, headers=owner_headers
@@ -556,7 +560,7 @@ async def test_deny_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch) -
     app, broker, backend, owner_headers, runner_headers = _build_gateway_app(
         tmp_path, timeout_seconds=5.0
     )
-    _install_ask_policy(monkeypatch)
+    _install_ask_policy(monkeypatch, broker)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url=_ORIGIN, headers=owner_headers
