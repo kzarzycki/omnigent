@@ -1,18 +1,20 @@
-"""Deterministic server-side activity classification and low-cardinality OTel metrics.
+"""Deterministic server-side activity classification, OTel metrics, and tool-call spans.
 
 Observes persisted ``function_call`` / ``function_call_output`` items and usage
 growth in memory (zero DB migrations, zero extra hot-path queries once a
-session's labels are cached) and emits three low-cardinality OpenTelemetry
-counters:
+session's labels are cached) and emits:
 
-- ``omnigent.activity.calls`` (``{call}``)
-- ``omnigent.activity.seconds`` (``s``)
-- ``omnigent.activity.cost`` (``USD``)
-
-Labels stay strictly low-cardinality: ``activity``, ``subactivity``,
-``omnigent.role``, ``omnigent.harness``, ``omnigent.repo``,
-``omnigent.project``, ``omnigent.user`` (never ``session_id``, ``pr``, or raw
-command strings).
+- Three low-cardinality OpenTelemetry counters:
+  - ``omnigent.activity.calls`` (``{call}``)
+  - ``omnigent.activity.seconds`` (``s``)
+  - ``omnigent.activity.cost`` (``USD``)
+  whose labels stay strictly low-cardinality: ``activity``, ``subactivity``,
+  ``omnigent.role``, ``omnigent.harness``, ``omnigent.repo``,
+  ``omnigent.project``, ``omnigent.user`` (never ``session_id``, ``pr``, or raw
+  command strings).
+- One ``omnigent.activity.tool_call`` OpenTelemetry span per tool call carrying
+  session/PR/tool/activity/duration/error attributes for trace-table analytics
+  (still never raw command strings, arguments, or tool outputs).
 """
 
 from __future__ import annotations
@@ -26,17 +28,23 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from opentelemetry import metrics as otel_metrics
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace import Status, StatusCode
 
 from omnigent.runtime import telemetry
 from omnigent.runtime.telemetry import telemetry_guarded
 
 _OTEL_METER_NAME = "omnigent.activity"
+_OTEL_TRACER_NAME = "omnigent.activity"
 CALLS_METRIC_NAME = "omnigent.activity.calls"
 SECONDS_METRIC_NAME = "omnigent.activity.seconds"
 COST_METRIC_NAME = "omnigent.activity.cost"
+TOOL_CALL_SPAN_NAME = "omnigent.activity.tool_call"
+
+_SPAN_ATTR_KEYS = ("omnigent.root_session.id", "omnigent.pr")
 
 # Bounded session and in-flight call caches; oldest entries are evicted past the cap.
 _MAX_TRACKED_SESSIONS = 2048
@@ -225,11 +233,20 @@ _TEST_LOG_RE = re.compile(
 )
 
 
+class _InflightCall(NamedTuple):
+    tool_name: str
+    activity: str
+    subactivity: str
+    start_mono: float
+    start_ns: int
+
+
 @dataclass
 class _SessionState:
     labels: dict[str, str] | None = None
+    span_attrs: dict[str, str] | None = None
     excluded: bool = False
-    inflight: OrderedDict[str, tuple[str, str, float]] = field(default_factory=OrderedDict)
+    inflight: OrderedDict[str, _InflightCall] = field(default_factory=OrderedDict)
     pending_weights: dict[tuple[str, str], float] = field(default_factory=dict)
 
 
@@ -252,6 +269,91 @@ def _normalize_labels(labels: Mapping[str, str] | None) -> dict[str, str]:
     }
 
 
+def _normalize_span_attrs(span_attrs: Mapping[str, str] | None) -> dict[str, str]:
+    if not span_attrs:
+        return {}
+    out: dict[str, str] = {}
+    for key in _SPAN_ATTR_KEYS:
+        val = span_attrs.get(key)
+        if val:
+            out[key] = str(val)
+    return out
+
+
+def _emit_tool_call_span(
+    session_id: str,
+    *,
+    tool_name: str,
+    call_id: str | None,
+    activity: str,
+    subactivity: str,
+    start_ns: int,
+    end_ns: int,
+    duration_s: float,
+    timed: bool,
+    is_error: bool,
+    labels: Mapping[str, str],
+    span_attrs: Mapping[str, str] | None,
+) -> None:
+    """Emit one ``omnigent.activity.tool_call`` OTel span with bounded tool metadata."""
+    if not telemetry.telemetry_enabled():
+        return
+    attrs: dict[str, Any] = {
+        **labels,
+        "omnigent.session.id": session_id,
+        "omnigent.tool.name": tool_name,
+        "omnigent.activity": activity,
+        "omnigent.subactivity": subactivity,
+        "omnigent.tool.duration_s": float(duration_s),
+        "omnigent.tool.timed": bool(timed),
+        "omnigent.tool.is_error": bool(is_error),
+    }
+    if span_attrs:
+        for key in _SPAN_ATTR_KEYS:
+            val = span_attrs.get(key)
+            if val:
+                attrs[key] = val
+    if call_id:
+        attrs["omnigent.tool.call_id"] = call_id
+    tracer = otel_trace.get_tracer(_OTEL_TRACER_NAME)
+    with telemetry.session_scope(session_id):
+        span = tracer.start_span(
+            TOOL_CALL_SPAN_NAME,
+            start_time=start_ns,
+            attributes=attrs,
+        )
+        span.set_status(Status(StatusCode.ERROR if is_error else StatusCode.OK))
+        span.end(end_time=end_ns)
+
+
+def _emit_untimed_tool_call_span(
+    session_id: str,
+    *,
+    tool_name: str,
+    call_id: str | None,
+    activity: str,
+    subactivity: str,
+    start_ns: int,
+    labels: Mapping[str, str],
+    span_attrs: Mapping[str, str] | None,
+) -> None:
+    """Emit one zero-duration untimed ``omnigent.activity.tool_call`` span."""
+    _emit_tool_call_span(
+        session_id,
+        tool_name=tool_name,
+        call_id=call_id,
+        activity=activity,
+        subactivity=subactivity,
+        start_ns=start_ns,
+        end_ns=start_ns,
+        duration_s=0.0,
+        timed=False,
+        is_error=False,
+        labels=labels,
+        span_attrs=span_attrs,
+    )
+
+
 def _get_or_create_session(session_id: str) -> _SessionState:
     state = _sessions.get(session_id)
     if state is not None:
@@ -260,7 +362,20 @@ def _get_or_create_session(session_id: str) -> _SessionState:
     state = _SessionState()
     _sessions[session_id] = state
     while len(_sessions) > _MAX_TRACKED_SESSIONS:
-        _sessions.popitem(last=False)
+        evicted_sid, evicted_state = _sessions.popitem(last=False)
+        # Fail closed: only emit untimed spans for sessions with verified non-excluded context.
+        if evicted_state.labels is not None and not evicted_state.excluded:
+            for evicted_call_id, entry in evicted_state.inflight.items():
+                _emit_untimed_tool_call_span(
+                    evicted_sid,
+                    tool_name=entry.tool_name,
+                    call_id=evicted_call_id,
+                    activity=entry.activity,
+                    subactivity=entry.subactivity,
+                    start_ns=entry.start_ns,
+                    labels=evicted_state.labels,
+                    span_attrs=evicted_state.span_attrs,
+                )
     return state
 
 
@@ -274,13 +389,15 @@ def set_session_context(
     session_id: str,
     *,
     labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
     excluded: bool = False,
 ) -> None:
-    """Cache low-cardinality labels and exclusion status for *session_id*."""
+    """Cache low-cardinality labels, span metadata, and exclusion status for *session_id*."""
     if not telemetry.telemetry_enabled():
         return
     state = _get_or_create_session(session_id)
     state.labels = _normalize_labels(labels)
+    state.span_attrs = _normalize_span_attrs(span_attrs)
     state.excluded = excluded
     if excluded:
         state.inflight.clear()
@@ -293,6 +410,7 @@ def invalidate_session_context(session_id: str, *, excluded: bool | None = None)
     if state is None:
         return
     state.labels = None
+    state.span_attrs = None
     if excluded is not None:
         state.excluded = excluded
         if excluded:
@@ -1041,8 +1159,10 @@ def observe_tool_call(
     call_id: str | None = None,
     *,
     labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
     excluded: bool | None = None,
     now: float | None = None,
+    now_ns: int | None = None,
 ) -> tuple[str, str] | None:
     """Classify one ``function_call``, emit ``omnigent.activity.calls``, and record start time."""
     if not telemetry.telemetry_enabled():
@@ -1050,22 +1170,53 @@ def observe_tool_call(
     state = _get_or_create_session(session_id)
     if labels is not None:
         state.labels = _normalize_labels(labels)
+    if span_attrs is not None:
+        state.span_attrs = _normalize_span_attrs(span_attrs)
     if excluded is not None:
         state.excluded = excluded
     if state.excluded:
         return None
 
     base = state.labels if state.labels is not None else _normalize_labels(None)
-    act, sub = classify_tool_call(name, arguments, role=base["omnigent.role"])
+    tool_name = str(name or "")
+    act, sub = classify_tool_call(tool_name, arguments, role=base["omnigent.role"])
     calls, _, _ = _instruments()
     calls.add(1, {**base, "activity": act, "subactivity": sub})
 
     ts = time.monotonic() if now is None else now
+    start_ns = time.time_ns() if now_ns is None else now_ns
     if call_id:
-        state.inflight[call_id] = (act, sub, ts)
+        state.inflight[call_id] = _InflightCall(
+            tool_name=tool_name,
+            activity=act,
+            subactivity=sub,
+            start_mono=ts,
+            start_ns=start_ns,
+        )
         state.inflight.move_to_end(call_id)
         while len(state.inflight) > _MAX_INFLIGHT_PER_SESSION:
-            state.inflight.popitem(last=False)
+            evicted_call_id, evicted = state.inflight.popitem(last=False)
+            _emit_untimed_tool_call_span(
+                session_id,
+                tool_name=evicted.tool_name,
+                call_id=evicted_call_id,
+                activity=evicted.activity,
+                subactivity=evicted.subactivity,
+                start_ns=evicted.start_ns,
+                labels=base,
+                span_attrs=state.span_attrs,
+            )
+    else:
+        _emit_untimed_tool_call_span(
+            session_id,
+            tool_name=tool_name,
+            call_id=None,
+            activity=act,
+            subactivity=sub,
+            start_ns=start_ns,
+            labels=base,
+            span_attrs=state.span_attrs,
+        )
 
     # Small floor ensures completion-only harnesses still attribute turn cost and spans.
     floor = 0.1 if act == "waiting" else 1.0
@@ -1079,10 +1230,12 @@ def observe_tool_result(
     call_id: str | None,
     *,
     labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
     excluded: bool | None = None,
+    is_error: bool = False,
     now: float | None = None,
 ) -> float | None:
-    """Match a ``function_call_output`` to its start time and emit activity seconds."""
+    """Match a ``function_call_output`` to its start time and emit activity seconds and a span."""
     if not telemetry.telemetry_enabled() or not call_id:
         return None
     state = _sessions.get(session_id)
@@ -1091,6 +1244,8 @@ def observe_tool_result(
     _sessions.move_to_end(session_id)
     if labels is not None:
         state.labels = _normalize_labels(labels)
+    if span_attrs is not None:
+        state.span_attrs = _normalize_span_attrs(span_attrs)
     if excluded is not None:
         state.excluded = excluded
     if state.excluded:
@@ -1099,14 +1254,32 @@ def observe_tool_result(
     started = state.inflight.pop(call_id, None)
     if started is None:
         return None
-    act, sub, start_ts = started
     ts = time.monotonic() if now is None else now
-    elapsed = max(0.0, ts - start_ts)
+    elapsed = max(0.0, ts - started.start_mono)
+    base = state.labels if state.labels is not None else _normalize_labels(None)
     if elapsed > 0:
-        base = state.labels if state.labels is not None else _normalize_labels(None)
         _, seconds, _ = _instruments()
-        seconds.add(elapsed, {**base, "activity": act, "subactivity": sub})
-        state.pending_weights[(act, sub)] = state.pending_weights.get((act, sub), 0.0) + elapsed
+        seconds.add(
+            elapsed, {**base, "activity": started.activity, "subactivity": started.subactivity}
+        )
+        state.pending_weights[(started.activity, started.subactivity)] = (
+            state.pending_weights.get((started.activity, started.subactivity), 0.0) + elapsed
+        )
+    end_ns = started.start_ns + int(elapsed * 1e9)
+    _emit_tool_call_span(
+        session_id,
+        tool_name=started.tool_name,
+        call_id=call_id,
+        activity=started.activity,
+        subactivity=started.subactivity,
+        start_ns=started.start_ns,
+        end_ns=end_ns,
+        duration_s=elapsed,
+        timed=True,
+        is_error=is_error,
+        labels=base,
+        span_attrs=state.span_attrs,
+    )
     return elapsed
 
 
@@ -1116,6 +1289,7 @@ def record_usage_cost(
     cost_usd: float | int | None,
     *,
     labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
     excluded: bool | None = None,
 ) -> tuple[str, str] | None:
     """Attribute usage-growth cost across pending session activities and return the leader."""
@@ -1132,6 +1306,8 @@ def record_usage_cost(
     if state is not None:
         if labels is not None:
             state.labels = _normalize_labels(labels)
+        if span_attrs is not None:
+            state.span_attrs = _normalize_span_attrs(span_attrs)
         if excluded is not None:
             state.excluded = excluded
         if state.excluded:
