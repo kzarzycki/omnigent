@@ -9659,6 +9659,14 @@
             "title": "Agent Install",
             "type": "boolean"
           },
+          "allowed_models": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Models",
+            "type": "array"
+          },
           "approval_broker_available": {
             "default": false,
             "title": "Approval Broker Available",

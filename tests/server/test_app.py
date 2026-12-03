@@ -650,10 +650,18 @@ async def test_info_reports_the_filesystem_attachment_policy(
 @pytest.mark.parametrize(
     ("server_config", "expected"),
     [
-        ({}, {"blocked_efforts": [], "blocked_models": []}),
+        ({}, {"blocked_efforts": [], "blocked_models": [], "allowed_models": []}),
         (
-            {"blocked_efforts": ["MAX", "xhigh"], "blocked_models": ["Opus"]},
-            {"blocked_efforts": ["max", "xhigh"], "blocked_models": ["opus"]},
+            {
+                "blocked_efforts": ["MAX", "xhigh"],
+                "blocked_models": ["Opus", "GPT-5*"],
+                "allowed_models": ["Claude-*"],
+            },
+            {
+                "blocked_efforts": ["max", "xhigh"],
+                "blocked_models": ["gpt-5*", "opus"],
+                "allowed_models": ["claude-*"],
+            },
         ),
     ],
 )

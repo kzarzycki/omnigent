@@ -164,3 +164,32 @@ async def test_a_running_session_keeps_an_entry_blocked_later(
     assert renamed.status_code == 200, renamed.text
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert (snapshot["model_override"], snapshot["reasoning_effort"]) == (BLOCKED_MODEL, "max")
+
+
+async def test_create_refuses_glob_blocked_and_unallowed_models(
+    client: httpx.AsyncClient,
+    block: Callable[..., None],
+) -> None:
+    """A glob in blocked_models and an allowed_models allowlist both gate session create."""
+    agent = await create_test_agent(client)
+    block(blocked_models=["fixture-model-bl*"], allowed_models=["fixture-model-*"])
+
+    _assert_refused(
+        await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "model_override": BLOCKED_MODEL + "[1m]"},
+        ),
+        BLOCKED_MODEL + "[1m]",
+        "blocked_models",
+    )
+    _assert_refused(
+        await client.post(
+            "/v1/sessions", json={"agent_id": agent["id"], "model_override": "other-vendor-1"}
+        ),
+        "other-vendor-1",
+        "allowed_models",
+    )
+    resp = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "model_override": ALLOWED_MODEL}
+    )
+    assert resp.status_code == 201, resp.text
