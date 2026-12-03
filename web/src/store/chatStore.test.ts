@@ -147,6 +147,7 @@ import {
   type PendingUserMessage,
   bindConversationForTest,
   releaseConversation,
+  recoveredPendingAck,
   withoutFailedInputs,
 } from "./chatStore";
 import { sentXhrs } from "@/test/fetchBackedXhr";
@@ -18432,6 +18433,28 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     },
   );
 
+  it("acks the optimistic bubble when a window rehydrate recovers its message (#2935)", async () => {
+    const id = "conv_rehydrate_ack";
+    const pump = await startMissedEventPump(id, "idle");
+    const sent = userMessage(`${id}_sent`, "restore the old format");
+    const tools = Array.from({ length: 89 }, (_, i) => gapUser("tool", i));
+    seedSessionItems(id, [
+      pump.before,
+      sent,
+      ...tools.slice(1),
+      assistantMessage("resp_live", "done"),
+    ]);
+    const newestSink = () => pump.sinks.at(-1)!;
+
+    await advanceWithHeartbeats(newestSink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+    await advanceWithHeartbeats(newestSink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(pump.bound.get().pendingUserMessages).toEqual([]);
+    await pump.stop();
+  });
+
   it("reconnects after a drop that follows an unanswered reconnect history read", async () => {
     let itemsHang = true;
     const pump = await startMissedEventPump("conv_unanswered_backfill", "idle", {
@@ -26372,5 +26395,52 @@ describe("coalesced queued inputs", () => {
     consumed("msg_one", "first msg", "pending_1");
 
     expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+});
+
+describe("recoveredPendingAck (#2935)", () => {
+  const user = (itemId: string, content: unknown[]) =>
+    ({
+      type: "user_message",
+      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId },
+      content,
+    }) as never;
+  const bubble = (tempId: string, content: unknown[]) => ({ tempId, content }) as never;
+  const image = { type: "input_image", image_url: "data:image/png;base64,AA" };
+  const text = (t: string) => ({ type: "input_text", text: t });
+
+  it("pops the image-attachment bubble whose message committed during the gap", () => {
+    const pending = [bubble("t1", [image, text("look")])];
+    const fresh = [user("m1", [image, text("[Attached: a.png]\nlook")])];
+    expect(recoveredPendingAck({ blocks: [] }, pending, fresh)).toEqual({
+      pendingUserMessages: [],
+    });
+  });
+
+  it("keeps queued follow-ups beyond the recovered count", () => {
+    const pending = [bubble("t1", [text("first")]), bubble("t2", [text("queued")])];
+    const fresh = [user("m1", [text("first")])];
+    const out = recoveredPendingAck({ blocks: [] }, pending, fresh) as {
+      pendingUserMessages: { tempId: string }[];
+    };
+    expect(out.pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("keeps an unsent initialDraft and skips system markers", () => {
+    const pending = [
+      { tempId: "d", content: [text("draft")], initialDraft: {} },
+      bubble("t1", [text("sent")]),
+    ] as never;
+    const fresh = [user("s1", [text("[Request interrupted by user]")]), user("m1", [text("sent")])];
+    const out = recoveredPendingAck({ blocks: [] }, pending, fresh) as {
+      pendingUserMessages: { tempId: string }[];
+    };
+    expect(out.pendingUserMessages.map((p) => p.tempId)).toEqual(["d"]);
+  });
+
+  it("ignores messages already shown (live consumed already acked them)", () => {
+    const pending = [bubble("t2", [text("queued")])];
+    const held = [user("m1", [text("first")])];
+    expect(recoveredPendingAck({ blocks: held }, pending, held)).toEqual({});
   });
 });

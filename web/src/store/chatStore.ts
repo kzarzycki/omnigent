@@ -6891,6 +6891,7 @@ async function rehydrateWindowOnReconnect(
     freshBlocks.filter((b) => b.ctx.itemId && !preGapIds.has(b.ctx.itemId)),
   );
   set((s) => {
+    const shellSettlement = recoverShellInputs(s, freshBlocks);
     const rid = s.activeResponse?.state === "streaming" ? s.activeResponse.responseId : null;
     const currentBlocks = withoutDeliveredSendFailureCards(
       withoutNativePreviews(s.blocks, snapshotNativeMessageIds),
@@ -6927,7 +6928,12 @@ async function rehydrateWindowOnReconnect(
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session),
-      ...recoverShellInputs(s, freshBlocks),
+      ...shellSettlement,
+      // `session.input.consumed` is not replayed: a user message committed in the gap
+      // arrives only inside the rehydrated window, so it must ack its optimistic bubble
+      // here too. Native sessions skip the idle-clear, so a missed ack otherwise strands
+      // the bubble at the tail, below the turn's tool calls.
+      ...recoveredPendingAck(s, shellSettlement.pendingUserMessages, freshBlocks),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
       hasMoreHistory: fresh.hasMore,
@@ -6940,6 +6946,45 @@ async function rehydrateWindowOnReconnect(
   if (session.usageIncluded === false) void hydrateSessionUsage(id);
   queueAnsweredElicitationRechecks(id, snapshotPending, get().blocks);
   return "applied";
+}
+
+/**
+ * Acknowledge optimistic bubbles whose message committed while the stream was down.
+ * Counts the human user blocks in `freshBlocks` that `state.blocks` does not hold yet
+ * and pops that many bubbles FIFO, so queued follow-ups still waiting stay put.
+ *
+ * @param state - Store state before the rehydrate.
+ * @param pending - Pending bubbles after shell settlement.
+ * @param freshBlocks - Blocks of the rehydrated window.
+ */
+export function recoveredPendingAck(
+  state: Pick<ChatState, "blocks">,
+  pending: PendingUserMessage[],
+  freshBlocks: AnyBlock[],
+): Pick<ChatState, "pendingUserMessages"> | Record<string, never> {
+  const held = new Set(state.blocks.map((b) => b.ctx.itemId).filter(Boolean));
+  const recovered = freshBlocks.filter(
+    (b) =>
+      b.type === "user_message" &&
+      b.ctx.itemId &&
+      !held.has(b.ctx.itemId) &&
+      !isSystemUserContent(b.content),
+  ).length;
+  if (recovered === 0 || pending.length === 0) return {};
+  return { pendingUserMessages: withoutAckedBubbles(pending, recovered) };
+}
+
+/**
+ * Drop the first `count` sent bubbles, FIFO. An unsent draft was never POSTed,
+ * so no committed item can acknowledge it: it is kept and not counted.
+ */
+function withoutAckedBubbles(pending: PendingUserMessage[], count: number): PendingUserMessage[] {
+  let left = count;
+  return pending.filter((p) => {
+    if (left === 0 || p.initialDraft) return true;
+    left -= 1;
+    return false;
+  });
 }
 
 /** A tool call or result's identity within its turn, e.g. ``resp_1/result/call_9``. */
@@ -7153,7 +7198,10 @@ async function reconcileOnReconnect(
       (b) => b.type === "user_message" && !isSystemUserContent(b.content),
     ).length;
     if (recoveredUserInputs > 0) {
-      patch.pendingUserMessages = shellSettlement.pendingUserMessages.slice(recoveredUserInputs);
+      patch.pendingUserMessages = withoutAckedBubbles(
+        shellSettlement.pendingUserMessages,
+        recoveredUserInputs,
+      );
     }
     let nextBlocks = reconciledBlocks;
     if (unseen.length > 0) {
