@@ -13,6 +13,7 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from omnigent.runtime import _globals, activity_metrics, telemetry, usage_metrics, usage_spans
 from omnigent.server.routes._sessions import orchestration
@@ -45,6 +46,18 @@ def metric_reader(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricRea
     yield reader
     activity_metrics._instruments.cache_clear()
     activity_metrics.reset_state()
+
+
+@pytest.fixture
+def span_exporter(
+    metric_reader: InMemoryMetricReader, monkeypatch: pytest.MonkeyPatch
+) -> InMemorySpanExporter:
+    del metric_reader
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: provider.get_tracer("t"))
+    return exporter
 
 
 @pytest.mark.parametrize(
@@ -317,10 +330,15 @@ async def test_orchestration_wires_tool_calls_usage_cost_and_usage_span(
     pts = _points(metric_reader)
     assert pts[activity_metrics.CALLS_METRIC_NAME][0][1] == 1
     assert pts[activity_metrics.COST_METRIC_NAME][0][1] == pytest.approx(0.42)
-    (span,) = span_exporter.get_finished_spans()
-    attrs = dict(span.attributes or {})
+    spans_by_name = {s.name: dict(s.attributes or {}) for s in span_exporter.get_finished_spans()}
+    assert set(spans_by_name) == {activity_metrics.TOOL_CALL_SPAN_NAME, usage_spans.SPAN_NAME}
+    attrs = spans_by_name[usage_spans.SPAN_NAME]
     assert attrs["omnigent.activity"] == "testing"
     assert attrs["omnigent.subactivity"] == "unit"
+    tool_attrs = spans_by_name[activity_metrics.TOOL_CALL_SPAN_NAME]
+    assert tool_attrs["omnigent.activity"] == "testing"
+    assert tool_attrs["omnigent.subactivity"] == "unit"
+    assert tool_attrs["omnigent.pr"] == "42"
     usage_metrics._instruments.cache_clear()
 
 
@@ -715,3 +733,265 @@ async def test_scheduled_run_and_alternate_label_writes_invalidate_cached_exclus
         conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s8"}
     )
     assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 4
+
+
+def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
+    metric_reader: InMemoryMetricReader,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    """Matched tool calls emit omnigent.activity.tool_call spans while counters stay 7-label."""
+    labels = {
+        "omnigent.role": "worker",
+        "omnigent.harness": "codex-native",
+        "omnigent.repo": "org/repo",
+        "omnigent.project": "tokenops",
+        "omnigent.user": "alice",
+    }
+    activity_metrics.set_session_context(
+        "conv_span_1",
+        labels=labels,
+        span_attrs={"omnigent.root_session.id": "conv_root_1", "omnigent.pr": "2920"},
+        excluded=False,
+    )
+    start_ns = 1_700_000_000_000_000_000
+    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"
+    activity_metrics.observe_tool_call(
+        "conv_span_1",
+        "Bash",
+        json.dumps({"command": secret_cmd}),
+        "c_ok",
+        now=100.0,
+        now_ns=start_ns,
+    )
+    # Not emitted until output arrives when call_id is present.
+    assert not span_exporter.get_finished_spans()
+
+    elapsed = activity_metrics.observe_tool_result(
+        "conv_span_1", "c_ok", is_error=False, now=104.25
+    )
+    assert elapsed == pytest.approx(4.25)
+    # Duplicate output does not emit a duplicate span.
+    assert (
+        activity_metrics.observe_tool_result("conv_span_1", "c_ok", is_error=False, now=109.0)
+        is None
+    )
+
+    # Matched error call emits StatusCode.ERROR and is_error=True.
+    activity_metrics.observe_tool_call(
+        "conv_span_1",
+        "Bash",
+        json.dumps({"command": "ruff check ."}),
+        "c_err",
+        now=200.0,
+        now_ns=start_ns + 10_000_000_000,
+    )
+    activity_metrics.observe_tool_result("conv_span_1", "c_err", is_error=True, now=201.5)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+
+    ok_span, err_span = spans
+    assert ok_span.name == activity_metrics.TOOL_CALL_SPAN_NAME
+    assert ok_span.start_time == start_ns
+    assert ok_span.end_time == start_ns + 4_250_000_000
+    assert ok_span.status.status_code == StatusCode.OK
+    ok_attrs = dict(ok_span.attributes or {})
+    assert ok_attrs == {
+        "omnigent.session.id": "conv_span_1",
+        "omnigent.root_session.id": "conv_root_1",
+        "omnigent.pr": "2920",
+        "omnigent.repo": "org/repo",
+        "omnigent.project": "tokenops",
+        "omnigent.user": "alice",
+        "omnigent.role": "worker",
+        "omnigent.harness": "codex-native",
+        "omnigent.tool.name": "Bash",
+        "omnigent.tool.call_id": "c_ok",
+        "omnigent.activity": "testing",
+        "omnigent.subactivity": "unit",
+        "omnigent.tool.duration_s": 4.25,
+        "omnigent.tool.timed": True,
+        "omnigent.tool.is_error": False,
+    }
+    assert "super_secret_value" not in json.dumps(ok_attrs)
+
+    assert err_span.name == activity_metrics.TOOL_CALL_SPAN_NAME
+    assert err_span.end_time == (start_ns + 10_000_000_000) + 1_500_000_000
+    assert err_span.status.status_code == StatusCode.ERROR
+    err_attrs = dict(err_span.attributes or {})
+    assert err_attrs["omnigent.tool.is_error"] is True
+    assert err_attrs["omnigent.tool.timed"] is True
+    assert err_attrs["omnigent.activity"] == "linting"
+    assert err_attrs["omnigent.subactivity"] == "lint"
+
+    # Counters still carry strictly the 7 low-cardinality labels.
+    pts = _points(metric_reader)
+    allowed_counter_keys = {
+        "activity",
+        "subactivity",
+        "omnigent.role",
+        "omnigent.harness",
+        "omnigent.repo",
+        "omnigent.project",
+        "omnigent.user",
+    }
+    for metric_name in (activity_metrics.CALLS_METRIC_NAME, activity_metrics.SECONDS_METRIC_NAME):
+        for attrs, _ in pts[metric_name]:
+            assert set(attrs) == allowed_counter_keys
+
+
+def test_tool_call_span_untimed_no_call_id_and_eviction_fail_closed(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No-call-id and verified evictions emit untimed spans; invalidated ones fail closed."""
+    monkeypatch.setattr(activity_metrics, "_MAX_INFLIGHT_PER_SESSION", 2)
+    monkeypatch.setattr(activity_metrics, "_MAX_TRACKED_SESSIONS", 2)
+
+    labels = {
+        "omnigent.role": "lead",
+        "omnigent.harness": "claude-native",
+        "omnigent.repo": "org/repo",
+        "omnigent.project": "proj",
+        "omnigent.user": "bob",
+    }
+    activity_metrics.set_session_context(
+        "s_verified",
+        labels=labels,
+        span_attrs={"omnigent.root_session.id": "s_verified"},
+        excluded=False,
+    )
+    t0 = 1_700_000_100_000_000_000
+
+    # No call_id emits immediately as untimed zero-duration span.
+    activity_metrics.observe_tool_call(
+        "s_verified", "Read", {"file_path": "/a.py"}, None, now=1.0, now_ns=t0
+    )
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].start_time == t0
+    assert spans[0].end_time == t0
+    attrs0 = dict(spans[0].attributes or {})
+    assert attrs0["omnigent.tool.timed"] is False
+    assert attrs0["omnigent.tool.duration_s"] == 0.0
+    assert "omnigent.tool.call_id" not in attrs0
+    assert "omnigent.pr" not in attrs0
+
+    # Exceeding _MAX_INFLIGHT_PER_SESSION evicts oldest call as untimed span.
+    activity_metrics.observe_tool_call("s_verified", "Read", {}, "i1", now=2.0, now_ns=t0 + 1)
+    activity_metrics.observe_tool_call("s_verified", "Grep", {}, "i2", now=3.0, now_ns=t0 + 2)
+    activity_metrics.observe_tool_call(
+        "s_verified", "Edit", {"file_path": "a.py"}, "i3", now=4.0, now_ns=t0 + 3
+    )
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert dict(spans[1].attributes or {})["omnigent.tool.call_id"] == "i1"
+    assert dict(spans[1].attributes or {})["omnigent.tool.timed"] is False
+
+    # A second session invalidated before eviction must fail closed (0 spans).
+    activity_metrics.set_session_context("s_invalidated", labels=labels, excluded=False)
+    activity_metrics.observe_tool_call("s_invalidated", "Read", {}, "inv1", now=5.0, now_ns=t0 + 4)
+    activity_metrics.invalidate_session_context("s_invalidated")
+
+    # Adding s_3 evicts s_verified (emits its 2 verified inflight calls i2, i3).
+    activity_metrics.set_session_context("s_3", labels=labels, excluded=False)
+    spans = span_exporter.get_finished_spans()
+    assert [dict(s.attributes or {}).get("omnigent.tool.call_id") for s in spans[2:]] == [
+        "i2",
+        "i3",
+    ]
+
+    # Adding s_4 evicts s_invalidated -> fail closed, ZERO spans emitted for inv1!
+    before_count = len(spans)
+    activity_metrics.set_session_context("s_4", labels=labels, excluded=False)
+    assert len(span_exporter.get_finished_spans()) == before_count
+
+
+@pytest.mark.asyncio
+async def test_tool_call_span_orchestration_e2e_and_exclusion_parity(
+    metric_reader: InMemoryMetricReader,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Orchestration wires tool-call spans (root/PR/is_error) and suppresses on exclusion/off."""
+    from omnigent.server.harness_telemetry import HarnessTelemetrySetting
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'span_e2e.db'}")
+    conv = store.create_conversation(
+        labels={"omni.role": "verifier", "omni.repo": "org/repo", "omni.pr": "77"}
+    )
+    setting = HarnessTelemetrySetting(
+        endpoint="http://otel.invalid",
+        headers={},
+        users=frozenset(),
+        repos=(),
+        labels=frozenset({("env", "confidential")}),
+        projects=frozenset(),
+        threads=frozenset(),
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: setting)
+    monkeypatch.setattr(_globals, "_conversation_store", store)
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", None)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+
+    # 1. Allowed error tool call through real orchestration path.
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call",
+        {"name": "Bash", "arguments": '{"command":"pytest -q"}', "call_id": "e1"},
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call_output",
+        {"call_id": "e1", "output": "FAILED test_x.py", "is_error": True},
+    )
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].name == activity_metrics.TOOL_CALL_SPAN_NAME
+    assert spans[0].status.status_code == StatusCode.ERROR
+    attrs = dict(spans[0].attributes or {})
+    assert attrs["omnigent.session.id"] == conv.id
+    assert attrs["omnigent.root_session.id"] == conv.root_conversation_id
+    assert attrs["omnigent.pr"] == "77"
+    assert attrs["omnigent.tool.name"] == "Bash"
+    assert attrs["omnigent.tool.call_id"] == "e1"
+    assert attrs["omnigent.activity"] == "testing"
+    assert attrs["omnigent.subactivity"] == "unit"
+    assert attrs["omnigent.tool.timed"] is True
+    assert attrs["omnigent.tool.is_error"] is True
+    assert "pytest -q" not in json.dumps(attrs)
+
+    # 2. Mid-flight exclusion before output suppresses the span completely.
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call",
+        {"name": "Read", "arguments": '{"file_path":"/secret.env"}', "call_id": "e2"},
+    )
+    store.set_labels(conv.id, {"env": "confidential"})
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call_output",
+        {"call_id": "e2", "output": "ok"},
+    )
+    assert len(span_exporter.get_finished_spans()) == 1
+
+    # 3. Telemetry off suppresses spans completely.
+    store.delete_label(conv.id, "env")
+    monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: False)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call",
+        {"name": "Read", "arguments": "{}", "call_id": "e3"},
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call_output",
+        {"call_id": "e3", "output": "ok"},
+    )
+    assert len(span_exporter.get_finished_spans()) == 1
