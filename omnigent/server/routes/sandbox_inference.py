@@ -186,7 +186,7 @@ def create_sandbox_inference_router(
             return catalog
         catalog = dict(catalog)
         catalog["models"] = block_list.filter_model_options(catalog["models"])
-        if block_list.model_blocked(catalog.get("default_model")):
+        if block_list.model_refused(catalog.get("default_model")):
             catalog["default_model"] = None
         return catalog
 

@@ -483,6 +483,8 @@ export interface ServerInfo {
   blocked_efforts?: string[];
   /** Model ids the server's ``blocked_models`` setting hides; absent on older servers. */
   blocked_models?: string[];
+  /** Model ids or globs ``allowed_models`` limits sessions to; empty or absent allows all. */
+  allowed_models?: string[];
   /** Operator branding, or null when the built-in identity should be used. */
   branding?: Branding | null;
   /**
@@ -1007,6 +1009,9 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           blocked_models: Array.isArray(data.blocked_models)
             ? data.blocked_models.filter((m): m is string => typeof m === "string")
             : [],
+          allowed_models: Array.isArray(data.allowed_models)
+            ? data.allowed_models.filter((m): m is string => typeof m === "string")
+            : [],
           branding: parseBranding(data.branding),
           picker: parsePicker(data.picker),
           default_permission_modes: parseDefaultPermissionModes(data.default_permission_modes),
@@ -1049,6 +1054,44 @@ export function setCachedServerInfoForTests(info: ServerInfo | null): void {
  *     ``blocked_efforts``, which the app resolves before its first render.
  * :returns: *levels* without the blocked entries, or *levels* itself when none are.
  */
+/** An entry with `*` or `?` is a glob; the server matches it with `fnmatchcase`. */
+function isGlob(entry: string): boolean {
+  return entry.includes("*") || entry.includes("?");
+}
+
+/** A server entry as stored: a glob keeps its trailing `[...]`, an exact id loses a variant suffix. */
+function blockEntry(entry: string): string {
+  return isGlob(entry.trim()) ? entry.trim().toLowerCase() : blockKey(entry);
+}
+
+function globToRegExp(glob: string): RegExp {
+  let source = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*") source += ".*";
+    else if (ch === "?") source += ".";
+    else if (ch === "[") {
+      const end = glob.indexOf("]", i + 2);
+      if (end === -1) {
+        source += "\\[";
+      } else {
+        let body = glob.slice(i + 1, end);
+        const negate = body.startsWith("!");
+        if (negate) body = body.slice(1);
+        source += `[${negate ? "^" : ""}${body.replace(/[\\\]^]/g, "\\$&")}]`;
+        i = end;
+      }
+    } else source += ch.replace(/[.+^$(){}|\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`, "s");
+}
+
+function entryMatches(entry: string, base: string, full: string): boolean {
+  if (!isGlob(entry)) return entry === base || entry === full;
+  const re = globToRegExp(entry);
+  return re.test(base) || re.test(full);
+}
+
 /** A model id compared as the server does: no case, no ``[1m]``-style variant suffix. */
 function blockKey(model: string): string {
   return model
@@ -1068,10 +1111,19 @@ function blockKey(model: string): string {
 export function withoutBlockedModels<T extends { id: string }>(
   models: readonly T[],
   blocked: readonly string[] = cachedServerInfo?.blocked_models ?? [],
+  allowed: readonly string[] = cachedServerInfo?.allowed_models ?? [],
 ): readonly T[] {
-  if (blocked.length === 0) return models;
-  const hidden = new Set(blocked.map(blockKey));
-  return models.filter((model) => !hidden.has(blockKey(model.id)));
+  if (blocked.length === 0 && allowed.length === 0) return models;
+  const blockedKeys = blocked.map(blockEntry);
+  const allowedKeys = allowed.map(blockEntry);
+  return models.filter((model) => {
+    const key = blockKey(model.id);
+    const full = model.id.trim().toLowerCase();
+    const matches = (entries: readonly string[]) =>
+      entries.some((entry) => entryMatches(entry, key, full));
+    if (matches(blockedKeys)) return false;
+    return allowedKeys.length === 0 || matches(allowedKeys);
+  });
 }
 
 export function withoutBlockedEfforts<T extends string | { value: string }>(
