@@ -133,6 +133,21 @@ def harness(db_uri: str) -> Iterator[Harness]:
     set_session_fence_check(None)
 
 
+# The limits the breaker shipped with before they were calibrated upward. Tests of the
+# tripping mechanics use these small limits so a few thousand tokens or a handful of dollars trip.
+SMALL_LIMITS: dict[str, Any] = {
+    "session": {"usd": 5, "weighted_tokens": 250_000, "raw_tokens": 2_000_000},
+    "user": {"usd": 12, "weighted_tokens": 600_000, "raw_tokens": 5_000_000},
+}
+
+
+@pytest.fixture
+def small_harness(db_uri: str) -> Iterator[Harness]:
+    yield Harness(db_uri, **SMALL_LIMITS)
+    set_circuit_breaker(None)
+    set_session_fence_check(None)
+
+
 @pytest.mark.asyncio
 async def test_spawn_tree_rollup_and_interrupt(harness: Harness) -> None:
     root = harness.session()
@@ -174,93 +189,95 @@ async def test_spawn_tree_rollup_and_interrupt(harness: Harness) -> None:
 
 
 @pytest.mark.asyncio
-async def test_each_signal_trips_and_a_retry_loop_trips_first(harness: Harness) -> None:
-    by_tokens = harness.session()
-    harness.burn(by_tokens, 0.0, tokens=260_000)
-    by_retry = harness.session()
+async def test_each_signal_trips_and_a_retry_loop_trips_first(small_harness: Harness) -> None:
+    by_tokens = small_harness.session()
+    small_harness.burn(by_tokens, 0.0, tokens=260_000)
+    by_retry = small_harness.session()
     for index in range(8):
-        harness.breaker.observe_tool_call(by_retry.id, "read_file", {"path": "a"}, f"c{index}")
-    by_errors = harness.session()
+        small_harness.breaker.observe_tool_call(
+            by_retry.id, "read_file", {"path": "a"}, f"c{index}"
+        )
+    by_errors = small_harness.session()
     for index in range(10):
-        harness.breaker.observe_tool_call(by_errors.id, "bash", {"cmd": index}, f"e{index}")
-        harness.breaker.observe_tool_result(by_errors.id, f"e{index}", True)
-    await harness.breaker.drain()
+        small_harness.breaker.observe_tool_call(by_errors.id, "bash", {"cmd": index}, f"e{index}")
+        small_harness.breaker.observe_tool_result(by_errors.id, f"e{index}", True)
+    await small_harness.breaker.drain()
 
-    signals = {event["to"]: event["signal"] for event in harness.actions_of("interrupt")}
+    signals = {event["to"]: event["signal"] for event in small_harness.actions_of("interrupt")}
     assert signals == {
         by_tokens.id: "weighted_tokens",
         by_retry.id: "retry_loop",
         by_errors.id: "retry_loop",
     }
     # The loop was cut long before any usage threshold was near.
-    assert harness.breaker.backend.snapshot_session(by_retry.id, 600, 120).usd == 0  # type: ignore[union-attr]
-    assert harness.actions.interrupted.count(by_retry.id) == 1
+    assert small_harness.breaker.backend.snapshot_session(by_retry.id, 600, 120).usd == 0  # type: ignore[union-attr]
+    assert small_harness.actions.interrupted.count(by_retry.id) == 1
 
 
 @pytest.mark.asyncio
-async def test_raw_tokens_and_quota_velocity_trip(harness: Harness) -> None:
-    by_raw = harness.session()
-    harness.breaker.observe_usage(
+async def test_raw_tokens_and_quota_velocity_trip(small_harness: Harness) -> None:
+    by_raw = small_harness.session()
+    small_harness.breaker.observe_usage(
         by_raw, usd=0, input_tokens=0, output_tokens=0, cache_read_tokens=2_100_000,
         cache_write_tokens=0, model="m",
     )  # fmt: skip
-    quota_user = harness.session(owner="bob")
-    harness.burn(quota_user, 0.5)
+    quota_user = small_harness.session(owner="bob")
+    small_harness.burn(quota_user, 0.5)
     for used in (10.0, 20.0, 30.0, 37.0):
-        harness.breaker.observe_rate_limits(
+        small_harness.breaker.observe_rate_limits(
             quota_user, {"limit_id": "codex", "primary": {"used_percent": used, "resets_at": 99}}
         )
-        harness.clock.advance(30)
-    await harness.breaker.drain()
+        small_harness.clock.advance(30)
+    await small_harness.breaker.drain()
 
-    interrupts = {event["to"]: event for event in harness.actions_of("interrupt")}
+    interrupts = {event["to"]: event for event in small_harness.actions_of("interrupt")}
     assert interrupts[by_raw.id]["signal"] == "raw_tokens"
     assert interrupts[quota_user.id]["scope"] == "user"
     assert interrupts[quota_user.id]["signal"] == "quota_velocity"
     # 15% is the user-scope warning level, reported on the way up.
     assert any(
         event["action"] == "warn" and event["signal"] == "quota_velocity"
-        for event in harness.events
+        for event in small_harness.events
     )
 
 
 @pytest.mark.asyncio
-async def test_user_fleet_targets_top_burner(harness: Harness) -> None:
-    top = harness.session()
-    middle = harness.session()
-    small = harness.session()
-    top_child = harness.session(parent=top)
-    idle = harness.session()
-    other_user = harness.session(owner="bob")
+async def test_user_fleet_targets_top_burner(small_harness: Harness) -> None:
+    top = small_harness.session()
+    middle = small_harness.session()
+    small = small_harness.session()
+    top_child = small_harness.session(parent=top)
+    idle = small_harness.session()
+    other_user = small_harness.session(owner="bob")
 
-    harness.burn(idle, 4.0)  # burned long ago: idle by the time the fleet trips
-    harness.clock.advance(620)
-    harness.burn(other_user, 4.9)
-    harness.burn(top, 2.0)
-    harness.burn(top_child, 2.9)  # the top root's tree totals 4.9
-    harness.burn(middle, 4.5)
-    harness.burn(small, 2.5)
-    await harness.breaker.drain()
-    assert harness.actions.interrupted == []  # 9.9 + ... still below $12
+    small_harness.burn(idle, 4.0)  # burned long ago: idle by the time the fleet trips
+    small_harness.clock.advance(620)
+    small_harness.burn(other_user, 4.9)
+    small_harness.burn(top, 2.0)
+    small_harness.burn(top_child, 2.9)  # the top root's tree totals 4.9
+    small_harness.burn(middle, 4.5)
+    small_harness.burn(small, 2.5)
+    await small_harness.breaker.drain()
+    assert small_harness.actions.interrupted == []  # 9.9 + ... still below $12
 
-    harness.burn(small, 0.9)  # alice's fleet reaches 12.8 USD in the window
-    await harness.breaker.drain()
+    small_harness.burn(small, 0.9)  # alice's fleet reaches 12.8 USD in the window
+    await small_harness.breaker.drain()
 
     # Only the highest burner is cut: removing it brings the fleet under the warn level.
-    assert sorted(harness.actions.interrupted) == sorted([top.id, top_child.id])
-    [interrupt] = harness.actions_of("interrupt")
+    assert sorted(small_harness.actions.interrupted) == sorted([top.id, top_child.id])
+    [interrupt] = small_harness.actions_of("interrupt")
     assert interrupt["scope"] == "user" and interrupt["to"] == top.id
-    assert harness.breaker.fence_in_memory(top.id) is not None
+    assert small_harness.breaker.fence_in_memory(top.id) is not None
     for untouched in (middle, small, idle, other_user):
-        assert harness.breaker.fence_in_memory(untouched.id) is None
-        assert FENCE_LABEL_KEY not in harness.store.get_conversation(untouched.id).labels
+        assert small_harness.breaker.fence_in_memory(untouched.id) is None
+        assert FENCE_LABEL_KEY not in small_harness.store.get_conversation(untouched.id).labels
 
     # The fleet is still over its warn level only if more than one root had to go.
-    harness.burn(middle, 6.0)
-    await harness.breaker.drain()
+    small_harness.burn(middle, 6.0)
+    await small_harness.breaker.drain()
     assert (
-        harness.breaker.fence_in_memory(middle.id) is None
-        or middle.id in harness.actions.interrupted
+        small_harness.breaker.fence_in_memory(middle.id) is None
+        or middle.id in small_harness.actions.interrupted
     )
 
 
@@ -610,10 +627,10 @@ async def test_usage_chokepoints_feed_the_breaker(harness: Harness) -> None:
 
 
 @pytest.mark.asyncio
-async def test_user_fleet_cuts_by_the_tripped_signal_not_usd(harness: Harness) -> None:
-    innocent = harness.session()
-    runaways = [harness.session() for _ in range(3)]
-    harness.breaker.observe_usage(
+async def test_user_fleet_cuts_by_the_tripped_signal_not_usd(small_harness: Harness) -> None:
+    innocent = small_harness.session()
+    runaways = [small_harness.session() for _ in range(3)]
+    small_harness.breaker.observe_usage(
         innocent,
         usd=0.5,
         input_tokens=10_000,
@@ -623,7 +640,7 @@ async def test_user_fleet_cuts_by_the_tripped_signal_not_usd(harness: Harness) -
         model="m",
     )
     for runaway in runaways:  # unpriced: 0 USD, 1.8M raw tokens but only 180k weighted
-        harness.breaker.observe_usage(
+        small_harness.breaker.observe_usage(
             runaway,
             usd=0.0,
             input_tokens=0,
@@ -632,30 +649,32 @@ async def test_user_fleet_cuts_by_the_tripped_signal_not_usd(harness: Harness) -
             cache_write_tokens=0,
             model="m",
         )
-    await harness.breaker.drain()
+    await small_harness.breaker.drain()
 
-    [interrupt] = harness.actions_of("interrupt")[:1]
+    [interrupt] = small_harness.actions_of("interrupt")[:1]
     assert interrupt["signal"] == "raw_tokens" and interrupt["scope"] == "user"
-    assert innocent.id not in harness.actions.interrupted
-    assert harness.actions.interrupted
-    assert set(harness.actions.interrupted) <= {r.id for r in runaways}
+    assert innocent.id not in small_harness.actions.interrupted
+    assert small_harness.actions.interrupted
+    assert set(small_harness.actions.interrupted) <= {r.id for r in runaways}
 
 
 @pytest.mark.asyncio
-async def test_user_trip_from_a_snoozed_session_still_cuts_the_others(harness: Harness) -> None:
-    snoozed = harness.session()
-    first = harness.session()
-    second = harness.session()
-    harness.burn(first, 4.9)
-    harness.burn(second, 4.9)
-    await harness.breaker.resume(snoozed.id, snooze_seconds=300)
+async def test_user_trip_from_a_snoozed_session_still_cuts_the_others(
+    small_harness: Harness,
+) -> None:
+    snoozed = small_harness.session()
+    first = small_harness.session()
+    second = small_harness.session()
+    small_harness.burn(first, 4.9)
+    small_harness.burn(second, 4.9)
+    await small_harness.breaker.resume(snoozed.id, snooze_seconds=300)
 
-    harness.burn(snoozed, 4.0)  # the snoozed session's sample pushes the fleet to 13.8 USD
-    await harness.breaker.drain()
+    small_harness.burn(snoozed, 4.0)  # the snoozed session's sample pushes the fleet to 13.8 USD
+    await small_harness.breaker.drain()
 
-    assert harness.actions.interrupted
-    assert snoozed.id not in harness.actions.interrupted
-    assert set(harness.actions.interrupted) <= {first.id, second.id}
+    assert small_harness.actions.interrupted
+    assert snoozed.id not in small_harness.actions.interrupted
+    assert set(small_harness.actions.interrupted) <= {first.id, second.id}
 
 
 def test_session_info_cache_is_safe_across_threads(
@@ -702,7 +721,8 @@ async def test_warn_injects_model_warning_in_enforce_mode_only(db_uri: str) -> N
     assert "[Burn-rate circuit breaker warning]" in msg
     assert "3.6 USD" in msg and "limit 5" in msg
     assert "interrupted and fenced" in msg
-    assert "Change strategy now" in msg
+    assert "token efficiency" in msg
+    assert "Change strategy now" not in msg
     [warn_event] = enforce.actions_of("warn")
     assert sorted(warn_event["target_session_ids"]) == sorted([root.id, child.id])
     assert enforce.actions.interrupted == []

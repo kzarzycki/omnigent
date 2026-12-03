@@ -108,6 +108,18 @@
             "title": "User",
             "type": "object"
           },
+          "warn_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Custom warning guidance, or `null` for the built-in default.",
+            "title": "Warn Prompt"
+          },
           "window_seconds": {
             "description": "The rolling window the limits are measured over.",
             "format": "double",
@@ -128,6 +140,12 @@
       "AdminCircuitBreaker": {
         "description": "The server-wide breaker setting an admin sees.",
         "properties": {
+          "default_warn_prompt": {
+            "default": "Focus on token efficiency from here: keep file reads targeted (read the lines you need, not whole files), avoid redundant or repeated tool calls, keep command output concise, and batch related commands together.",
+            "description": "The built-in token-efficiency guidance, used when none is set.",
+            "title": "Default Warn Prompt",
+            "type": "string"
+          },
           "defaults": {
             "$ref": "#/components/schemas/AdminBreakerConfig",
             "description": "What the server config (YAML) sets, which Reset returns to."
@@ -2451,6 +2469,12 @@
             "title": "Ceiling",
             "type": "boolean"
           },
+          "default_warn_prompt": {
+            "default": "Focus on token efficiency from here: keep file reads targeted (read the lines you need, not whole files), avoid redundant or repeated tool calls, keep command output concise, and batch related commands together.",
+            "description": "The built-in token-efficiency guidance.",
+            "title": "Default Warn Prompt",
+            "type": "string"
+          },
           "effective": {
             "$ref": "#/components/schemas/ThresholdsView",
             "description": "The limits and mode that apply to the caller's sessions."
@@ -2461,6 +2485,12 @@
               "enforce"
             ],
             "title": "Effective Mode",
+            "type": "string"
+          },
+          "effective_warn_prompt": {
+            "default": "Focus on token efficiency from here: keep file reads targeted (read the lines you need, not whole files), avoid redundant or repeated tool calls, keep command output concise, and batch related commands together.",
+            "description": "The guidance the caller's warnings use (caller's, else the server's, else the built-in default).",
+            "title": "Effective Warn Prompt",
             "type": "string"
           },
           "mode": {
@@ -2510,6 +2540,30 @@
             ],
             "title": "Server Mode",
             "type": "string"
+          },
+          "server_warn_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The server's warning guidance, or `None` for the built-in one.",
+            "title": "Server Warn Prompt"
+          },
+          "warn_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's own warning guidance, or `None` to follow the server.",
+            "title": "Warn Prompt"
           },
           "window_seconds": {
             "description": "The burn-rate rolling window, in seconds, that every limit is measured over.",
@@ -2577,6 +2631,18 @@
             "description": "Per scope (`session`, `user`), per signal, a positive limit or `\"off\"`, e.g. `{\"session\": {\"usd\": 3, \"raw_tokens\": \"off\"}}`. A signal left out follows the server.",
             "title": "Overrides",
             "type": "object"
+          },
+          "warn_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replaces the built-in token-efficiency guidance in the caller's in-band warnings (at most 1000 characters); `null` or blank follows the server.",
+            "title": "Warn Prompt"
           }
         },
         "title": "CircuitBreakerSettingsRequest",
@@ -16968,6 +17034,18 @@
             "description": "The same, plus `quota_velocity_percent`.",
             "title": "User",
             "type": "object"
+          },
+          "warn_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replaces the built-in token-efficiency warning guidance (at most 1000 characters); `null` or blank follows the config.",
+            "title": "Warn Prompt"
           },
           "window_seconds": {
             "anyOf": [

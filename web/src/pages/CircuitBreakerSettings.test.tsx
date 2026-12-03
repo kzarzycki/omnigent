@@ -147,6 +147,54 @@ describe("CircuitBreakerSettings", () => {
     expect(screen.queryByTestId("circuit-breaker-ceiling-hint")).toBeNull();
   });
 
+  it("shows the default warning prompt as a placeholder and saves a custom one", async () => {
+    vi.mocked(getCircuitBreakerSettings).mockResolvedValue(
+      settings({ default_warn_prompt: "Focus on token efficiency." }),
+    );
+    await renderSettings();
+
+    const prompt = screen.getByTestId("circuit-breaker-warn-prompt-input");
+    expect(prompt).toHaveValue("");
+    expect(prompt).toHaveAttribute("placeholder", "Focus on token efficiency.");
+
+    await userEvent.type(prompt, "  Prefer grep over full reads.  ");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(saveCircuitBreakerSettings).toHaveBeenCalledWith({
+        mode: null,
+        overrides: {},
+        warn_prompt: "Prefer grep over full reads.",
+      }),
+    );
+  });
+
+  it("shows a saved warning prompt, previews the server's, and clears back to the default", async () => {
+    vi.mocked(getCircuitBreakerSettings).mockResolvedValue(
+      settings({
+        warn_prompt: "Mine.",
+        server_warn_prompt: "Admin's.",
+        default_warn_prompt: "Built in.",
+      }),
+    );
+    await renderSettings();
+
+    const prompt = screen.getByTestId("circuit-breaker-warn-prompt-input");
+    expect(prompt).toHaveValue("Mine.");
+    expect(prompt).toHaveAttribute("placeholder", "Admin's.");
+
+    await userEvent.clear(prompt);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(saveCircuitBreakerSettings).toHaveBeenCalledWith({
+        mode: null,
+        overrides: {},
+        warn_prompt: null,
+      }),
+    );
+  });
+
   it("saves only the limits that were set", async () => {
     await renderSettings();
 
@@ -157,6 +205,7 @@ describe("CircuitBreakerSettings", () => {
       expect(saveCircuitBreakerSettings).toHaveBeenCalledWith({
         mode: null,
         overrides: { session: { usd: 3 } },
+        warn_prompt: null,
       }),
     );
     expect(await screen.findByRole("status")).toHaveTextContent("Saved");
@@ -174,6 +223,7 @@ describe("CircuitBreakerSettings", () => {
       expect(saveCircuitBreakerSettings).toHaveBeenCalledWith({
         mode: "enforce",
         overrides: { user: { usd: 12.5, quota_velocity_percent: "off" } },
+        warn_prompt: null,
       }),
     );
   });
@@ -193,7 +243,11 @@ describe("CircuitBreakerSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
-      expect(saveCircuitBreakerSettings).toHaveBeenCalledWith({ mode: null, overrides: {} }),
+      expect(saveCircuitBreakerSettings).toHaveBeenCalledWith({
+        mode: null,
+        overrides: {},
+        warn_prompt: null,
+      }),
     );
   });
 

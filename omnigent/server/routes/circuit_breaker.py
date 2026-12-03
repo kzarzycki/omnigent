@@ -19,8 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.burn_rate_config import BreakerMode
-from omnigent.server.circuit_breaker import CircuitBreaker, Fence
+from omnigent.server.burn_rate_config import BreakerMode, clean_warn_prompt
+from omnigent.server.circuit_breaker import DEFAULT_WARN_GUIDANCE, CircuitBreaker, Fence
 from omnigent.server.circuit_breaker_preferences import (
     SNOOZE_DURATIONS,
     BreakerPreferences,
@@ -115,6 +115,11 @@ class CircuitBreakerSettings(BaseModel):
     :param effective: The limits and mode that apply to the caller's sessions.
     :param window_seconds: The burn-rate rolling window, in seconds, that every limit is
         measured over.
+    :param warn_prompt: The caller's own warning guidance, or ``None`` to follow the server.
+    :param server_warn_prompt: The server's warning guidance, or ``None`` for the built-in one.
+    :param effective_warn_prompt: The guidance the caller's warnings use (caller's, else the
+        server's, else the built-in default).
+    :param default_warn_prompt: The built-in token-efficiency guidance.
     """
 
     window_seconds: int
@@ -125,6 +130,10 @@ class CircuitBreakerSettings(BaseModel):
     overrides: dict[str, dict[str, float | None]]
     effective: ThresholdsView
     effective_mode: Literal["audit", "enforce"]
+    warn_prompt: str | None = None
+    server_warn_prompt: str | None = None
+    effective_warn_prompt: str = DEFAULT_WARN_GUIDANCE
+    default_warn_prompt: str = DEFAULT_WARN_GUIDANCE
 
 
 class CircuitBreakerSettingsRequest(BaseModel):
@@ -135,12 +144,15 @@ class CircuitBreakerSettingsRequest(BaseModel):
     :param overrides: Per scope (``session``, ``user``), per signal, a positive limit or ``"off"``,
         e.g. ``{"session": {"usd": 3, "raw_tokens": "off"}}``. A signal left out follows the
         server.
+    :param warn_prompt: Replaces the built-in token-efficiency guidance in the caller's in-band
+        warnings (at most 1000 characters); ``null`` or blank follows the server.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["audit", "enforce"] | None = None
     overrides: dict[str, dict[str, _OverrideValue]] = Field(default_factory=dict)
+    warn_prompt: str | None = None
 
 
 def _mode(mode: BreakerMode) -> Literal["audit", "enforce"]:
@@ -249,6 +261,9 @@ def create_circuit_breaker_router(
                 user=thresholds_json(effective.user, "user"),
             ),
             effective_mode=_mode(effective.mode),
+            warn_prompt=prefs.warn_prompt,
+            server_warn_prompt=setting.warn_prompt,
+            effective_warn_prompt=effective.warn_prompt or DEFAULT_WARN_GUIDANCE,
         )
 
     @router.get("/circuit-breaker/status", response_model=CircuitBreakerStatus)
@@ -321,10 +336,17 @@ def create_circuit_breaker_router(
         try:
             overrides = parse_overrides(body.overrides)
             mode = BreakerMode(body.mode) if body.mode else None
+            try:
+                warn_prompt = clean_warn_prompt(body.warn_prompt)
+            except ValueError as exc:
+                raise PreferenceError(str(exc)) from exc
 
             def change(current: BreakerPreferences) -> BreakerPreferences:
                 updated = BreakerPreferences(
-                    mode=mode, overrides=overrides, snoozes=current.snoozes
+                    mode=mode,
+                    overrides=overrides,
+                    snoozes=current.snoozes,
+                    warn_prompt=warn_prompt,
                 )
                 return validate_preferences(breaker.setting, updated, ceiling=breaker.ceiling)
 

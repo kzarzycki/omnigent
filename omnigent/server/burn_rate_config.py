@@ -16,10 +16,11 @@ calibrated in ``audit`` mode on a live deployment.
       settle_seconds: 5
       fence_ttl_seconds: 3600   # a fence lifts itself after this long
       weights: {cache_read: 0.1, cache_write: 1.25}
-      session: {usd: 5, weighted_tokens: 250000, raw_tokens: 2000000,
+      session: {usd: 5, weighted_tokens: 1500000, raw_tokens: 15000000,
                 retry_loop: {identical_calls: 8, consecutive_errors: 10, window: 2m}}
-      user: {usd: 12, weighted_tokens: 600000, raw_tokens: 5000000,
+      user: {usd: 25, weighted_tokens: 5000000, raw_tokens: 50000000,
              quota_velocity_percent: 25, quota_velocity_warn_percent: 15}
+      warn_prompt: null         # optional: replaces the built-in token-efficiency guidance
       exclude: {users: [], projects: [], labels: ["omni.role=verifier"]}
       enforce_ceiling: true     # users may only tighten these limits (default: multi-user only)
 """
@@ -40,6 +41,8 @@ logger = logging.getLogger(__name__)
 BURN_RATE_KEY = "burn_rate_circuit_breaker"
 # Retention of the in-memory ring buffer is never longer than this, however a window is set.
 MAX_WINDOW_SECONDS = 60 * 60
+# Longest custom warning prompt accepted, so one cannot flood a session's context.
+MAX_WARN_PROMPT_CHARS = 1000
 
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*$")
 _DURATION_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600}
@@ -94,14 +97,14 @@ class BurnRateSetting:
     weights: TokenWeights = field(default_factory=TokenWeights)
     session: ScopeThresholds = field(
         default_factory=lambda: ScopeThresholds(
-            usd=5.0, weighted_tokens=250_000.0, raw_tokens=2_000_000.0
+            usd=5.0, weighted_tokens=1_500_000.0, raw_tokens=15_000_000.0
         )
     )
     user: ScopeThresholds = field(
         default_factory=lambda: ScopeThresholds(
-            usd=12.0,
-            weighted_tokens=600_000.0,
-            raw_tokens=5_000_000.0,
+            usd=25.0,
+            weighted_tokens=5_000_000.0,
+            raw_tokens=50_000_000.0,
             quota_velocity_percent=25.0,
             quota_velocity_warn_percent=15.0,
         )
@@ -112,6 +115,8 @@ class BurnRateSetting:
     exclude_labels: frozenset[tuple[str, str]] = frozenset()
     # ``None`` lets the server decide: on for a multi-user deployment, off for a personal one.
     enforce_ceiling: bool | None = None
+    # Replaces the built-in token-efficiency guidance in the in-band warning; ``None`` keeps it.
+    warn_prompt: str | None = None
 
     @property
     def active(self) -> bool:
@@ -178,6 +183,33 @@ def _optional_bool(value: Any, *, name: str) -> bool | None:
         return value
     logger.warning("%s.%s must be true or false; deciding per deployment", BURN_RATE_KEY, name)
     return None
+
+
+def clean_warn_prompt(value: Any) -> str | None:
+    """
+    Normalize a custom warning prompt: stripped text, or ``None`` for the built-in default.
+
+    :param value: A string, or ``None``.
+    :returns: The stripped prompt; ``None`` when absent or blank.
+    :raises ValueError: When *value* is not text or is longer than :data:`MAX_WARN_PROMPT_CHARS`.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("warn_prompt must be text")
+    text = value.strip()
+    if len(text) > MAX_WARN_PROMPT_CHARS:
+        raise ValueError(f"warn_prompt must be at most {MAX_WARN_PROMPT_CHARS} characters")
+    return text or None
+
+
+def _yaml_warn_prompt(value: Any) -> str | None:
+    """The config's ``warn_prompt``; an invalid one logs a warning and keeps the default."""
+    try:
+        return clean_warn_prompt(value)
+    except ValueError as exc:
+        logger.warning("%s.%s; using the built-in prompt", BURN_RATE_KEY, exc)
+        return None
 
 
 def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -310,4 +342,5 @@ def burn_rate_setting(config: Mapping[str, Any] | None = None) -> BurnRateSettin
         exclude_projects=frozenset(config_str_list(exclude.get("projects"))),
         exclude_labels=frozenset(labels),
         enforce_ceiling=_optional_bool(raw.get("enforce_ceiling"), name="enforce_ceiling"),
+        warn_prompt=_yaml_warn_prompt(raw.get("warn_prompt")),
     )

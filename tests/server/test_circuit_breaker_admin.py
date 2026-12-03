@@ -108,10 +108,17 @@ async def test_get_reports_effective_defaults_and_override_flag(tmp_path: Path) 
     assert body["effective"]["window_seconds"] == 600.0
     assert body["effective"]["session"] == {
         "usd": 5.0,
-        "weighted_tokens": 250000.0,
-        "raw_tokens": 2000000.0,
+        "weighted_tokens": 1_500_000.0,
+        "raw_tokens": 15_000_000.0,
     }
-    assert body["effective"]["user"]["quota_velocity_percent"] == 25.0
+    assert body["effective"]["user"] == {
+        "usd": 25.0,
+        "weighted_tokens": 5_000_000.0,
+        "raw_tokens": 50_000_000.0,
+        "quota_velocity_percent": 25.0,
+    }
+    assert body["effective"]["warn_prompt"] is None
+    assert "token efficiency" in body["default_warn_prompt"]
     assert (body["min_window_seconds"], body["max_window_seconds"]) == (60.0, 3600.0)
 
 
@@ -143,7 +150,7 @@ async def test_put_applies_live_persists_and_delete_resets(tmp_path: Path) -> No
             assert settings["server_mode"] == "audit"
             assert settings["server"]["session"] == {
                 "usd": 2.0,
-                "weighted_tokens": 250000.0,
+                "weighted_tokens": 1_500_000.0,
                 "raw_tokens": None,
             }
             assert settings["ceiling"] is False

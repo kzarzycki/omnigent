@@ -20,7 +20,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from omnigent.server.burn_rate_config import BreakerMode, BurnRateSetting, ScopeThresholds
+from omnigent.server.burn_rate_config import (
+    BreakerMode,
+    BurnRateSetting,
+    ScopeThresholds,
+    clean_warn_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,16 +59,23 @@ class BreakerPreferences:
     :param overrides: Per scope (``session``, ``user``), per signal, the user's limit; ``None``
         turns the signal off. A signal that is absent follows the server.
     :param snoozes: Root session id to the epoch second its snooze ends.
+    :param warn_prompt: The user's own warning guidance; ``None`` follows the server's.
     """
 
     mode: BreakerMode | None = None
     overrides: Mapping[str, Mapping[str, float | None]] = field(default_factory=dict)
     snoozes: Mapping[str, float] = field(default_factory=dict)
+    warn_prompt: str | None = None
 
     @property
     def empty(self) -> bool:
         """Whether nothing is saved (the stored row is then deleted)."""
-        return self.mode is None and not self.overrides and not self.snoozes
+        return (
+            self.mode is None
+            and not self.overrides
+            and not self.snoozes
+            and self.warn_prompt is None
+        )
 
     def active_snoozes(self, now: float) -> dict[str, float]:
         """The snoozes that have not ended yet."""
@@ -93,6 +105,8 @@ class BreakerPreferences:
                 for scope, v in self.overrides.items()
                 if v
             }
+        if self.warn_prompt is not None:
+            data["warn_prompt"] = self.warn_prompt
         if self.snoozes:
             data["snoozes"] = {root: round(until, 1) for root, until in self.snoozes.items()}
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
@@ -108,6 +122,7 @@ class BreakerPreferences:
                 raise ValueError("not a mapping")
             mode = BreakerMode(data["mode"]) if data.get("mode") else None
             overrides = parse_overrides(data.get("overrides") or {})
+            warn_prompt = clean_warn_prompt(data.get("warn_prompt"))
             snoozes = {
                 str(root): float(until)
                 for root, until in (data.get("snoozes") or {}).items()
@@ -116,7 +131,7 @@ class BreakerPreferences:
         except (ValueError, TypeError, KeyError, PreferenceError):
             logger.warning("Ignoring unreadable circuit-breaker preferences")
             return cls()
-        return cls(mode=mode, overrides=overrides, snoozes=snoozes)
+        return cls(mode=mode, overrides=overrides, snoozes=snoozes, warn_prompt=warn_prompt)
 
 
 def parse_overrides(raw: Mapping[str, Any]) -> dict[str, dict[str, float | None]]:
@@ -222,6 +237,7 @@ class EffectiveBreaker:
     session: ScopeThresholds
     user: ScopeThresholds
     ceiling: bool
+    warn_prompt: str | None = None
 
 
 def resolve_effective(
@@ -245,6 +261,7 @@ def resolve_effective(
         session=_merge(setting.session, prefs.overrides.get("session", {}), ceiling, setting),
         user=_merge(setting.user, prefs.overrides.get("user", {}), ceiling, setting),
         ceiling=ceiling,
+        warn_prompt=prefs.warn_prompt or setting.warn_prompt,
     )
 
 

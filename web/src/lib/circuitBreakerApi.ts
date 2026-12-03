@@ -99,6 +99,14 @@ export interface CircuitBreakerSettings {
   overrides: CircuitBreakerOverrides;
   effective: { session: ThresholdMap; user: ThresholdMap };
   effective_mode: BreakerMode;
+  /** The user's own warning guidance; `null` follows the server. Absent on an older server. */
+  warn_prompt?: string | null;
+  /** The server's warning guidance; `null` means the built-in default. */
+  server_warn_prompt?: string | null;
+  /** The guidance the user's warnings use now: theirs, else the server's, else the default. */
+  effective_warn_prompt?: string;
+  /** The built-in token-efficiency guidance, shown as the placeholder. */
+  default_warn_prompt?: string;
 }
 
 /** A limit to save, or `"off"` to disable the signal; a signal left out follows the server. */
@@ -106,6 +114,8 @@ export type CircuitBreakerOverrideInput = number | "off";
 
 export interface CircuitBreakerSettingsUpdate {
   mode: BreakerMode | null;
+  /** Replaces the built-in warning guidance; `null` (or blank) follows the server. */
+  warn_prompt?: string | null;
   overrides: {
     session?: Record<string, CircuitBreakerOverrideInput>;
     user?: Record<string, CircuitBreakerOverrideInput>;
@@ -177,6 +187,8 @@ export interface AdminBreakerConfig {
   enforce_ceiling: boolean;
   session: ThresholdMap;
   user: ThresholdMap;
+  /** Custom warning guidance; `null` means the built-in token-efficiency default. */
+  warn_prompt?: string | null;
 }
 
 /** `GET /v1/admin/circuit-breaker`: what runs now, what the server config sets, and which applies. */
@@ -189,6 +201,8 @@ export interface AdminCircuitBreaker {
   overridden: boolean;
   min_window_seconds: number;
   max_window_seconds: number;
+  /** The built-in token-efficiency guidance, shown as the placeholder. */
+  default_warn_prompt?: string;
 }
 
 /** The body of a save: a limit is a positive number, or `null` to switch the signal off. */
@@ -198,6 +212,8 @@ export interface AdminCircuitBreakerUpdate {
   enforce_ceiling: boolean | null;
   session: Record<string, number | null>;
   user: Record<string, number | null>;
+  /** Replaces the built-in warning guidance; `null` (or blank) uses the config / default. */
+  warn_prompt?: string | null;
 }
 
 const ADMIN_PATH = "/v1/admin/circuit-breaker";

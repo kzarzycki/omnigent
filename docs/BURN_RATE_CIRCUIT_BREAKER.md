@@ -21,13 +21,13 @@ burn_rate_circuit_breaker:
   weights: {cache_read: 0.1, cache_write: 1.25}
   session:                    # one root session and its sub-agents
     usd: 5
-    weighted_tokens: 250000
-    raw_tokens: 2000000
+    weighted_tokens: 1500000
+    raw_tokens: 15000000
     retry_loop: {identical_calls: 8, consecutive_errors: 10, window: 2m}
   user:                       # all of one user's sessions together
-    usd: 12
-    weighted_tokens: 600000
-    raw_tokens: 5000000
+    usd: 25
+    weighted_tokens: 5000000
+    raw_tokens: 50000000
     quota_velocity_percent: 25
     quota_velocity_warn_percent: 15
   exclude:
@@ -35,6 +35,7 @@ burn_rate_circuit_breaker:
     projects: []
     labels: ["omni.role=verifier"]
   enforce_ceiling: true       # users may only tighten the limits above (default: multi-user only)
+  warn_prompt: null           # optional text replacing the built-in warning guidance (max 1000 chars)
 ```
 
 The values above are the defaults; each is a starting point to calibrate.
@@ -52,7 +53,13 @@ The values above are the defaults; each is a starting point to calibrate.
 ## What a trip does
 
 * **warn** (default 70% of the trip): an OTel counter, a log line and a
-  ``session.circuit_breaker`` stream event. Nothing is cut.
+  ``session.circuit_breaker`` stream event. Nothing is cut. In ``enforce`` mode the active
+  sessions also get an in-band message: the ``[Burn-rate circuit breaker warning]`` header, the
+  metric summary, a notice that the session will be fenced at the limit, and guidance on token
+  efficiency (targeted file reads, no redundant tool calls, concise output, batched commands).
+  An admin (``warn_prompt`` in the config, or Admin > Circuit Breaker) and each user (Settings >
+  Circuit Breaker) may replace that last guidance sentence with their own text. The user's wins,
+  then the admin's, then the built-in default; blank means unset. Header, metrics and notice stay.
 * **trip** in ``enforce`` mode: a fence on the root session (a server-internal label, so it
   survives a restart) refuses new messages, session messages, scheduled prompts and the
   ``request`` and ``tool_call`` policy phases; the session and its active sub-agents are

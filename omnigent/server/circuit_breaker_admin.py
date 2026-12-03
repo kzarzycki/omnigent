@@ -27,6 +27,7 @@ from omnigent.server.burn_rate_config import (
     BreakerMode,
     BurnRateSetting,
     ScopeThresholds,
+    clean_warn_prompt,
 )
 from omnigent.server.circuit_breaker_preferences import (
     SIGNALS_BY_SCOPE,
@@ -61,6 +62,8 @@ class AdminOverride:
     :param session: Per session signal, a limit, or ``None`` to switch the signal off. A signal
         that is absent follows the YAML.
     :param user: The same for the user signals.
+    :param warn_prompt: Replaces the built-in token-efficiency warning guidance; ``None`` follows
+        the YAML (and then the built-in default).
     """
 
     mode: BreakerMode
@@ -68,6 +71,7 @@ class AdminOverride:
     enforce_ceiling: bool | None = None
     session: Mapping[str, float | None] = field(default_factory=dict)
     user: Mapping[str, float | None] = field(default_factory=dict)
+    warn_prompt: str | None = None
 
     def to_json(self) -> str:
         """The stored form."""
@@ -78,6 +82,7 @@ class AdminOverride:
                 "enforce_ceiling": self.enforce_ceiling,
                 "session": dict(self.session),
                 "user": dict(self.user),
+                "warn_prompt": self.warn_prompt,
             },
             sort_keys=True,
         )
@@ -129,7 +134,7 @@ def parse_override(raw: Mapping[str, Any]) -> AdminOverride:
     :raises AdminOverrideError: On an unknown mode, signal or key, a window outside
         ``MIN_WINDOW_SECONDS <= window <= MAX_WINDOW_SECONDS``, or a limit that is not positive.
     """
-    unknown = set(raw) - {"mode", "window_seconds", "enforce_ceiling", *_SCOPES}
+    unknown = set(raw) - {"mode", "window_seconds", "enforce_ceiling", "warn_prompt", *_SCOPES}
     if unknown:
         raise AdminOverrideError(f"unknown setting {sorted(unknown)[0]!r}")
     try:
@@ -151,8 +156,13 @@ def parse_override(raw: Mapping[str, Any]) -> AdminOverride:
     ceiling = raw.get("enforce_ceiling")
     if ceiling is not None and not isinstance(ceiling, bool):
         raise AdminOverrideError("enforce_ceiling must be true, false or null")
+    try:
+        warn_prompt = clean_warn_prompt(raw.get("warn_prompt"))
+    except ValueError as exc:
+        raise AdminOverrideError(str(exc)) from exc
     return AdminOverride(
         mode=mode,
+        warn_prompt=warn_prompt,
         window_seconds=window,
         enforce_ceiling=ceiling,
         session=_limits(raw.get("session"), "session"),
@@ -191,6 +201,7 @@ def apply_override(base: BurnRateSetting, override: AdminOverride | None) -> Bur
         ),
         session=_layer(base.session, override.session),
         user=_layer(base.user, override.user),
+        warn_prompt=override.warn_prompt or base.warn_prompt,
     )
 
 
@@ -202,6 +213,7 @@ def config_json(setting: BurnRateSetting, *, multi_user: bool) -> dict[str, Any]
         "enforce_ceiling": ceiling_enforced(setting, multi_user=multi_user),
         "session": thresholds_json(setting.session, "session"),
         "user": thresholds_json(setting.user, "user"),
+        "warn_prompt": setting.warn_prompt,
     }
 
 
