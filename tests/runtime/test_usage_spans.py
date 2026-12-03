@@ -125,3 +125,15 @@ def test_telemetry_off_emits_nothing(
     _update({"input_tokens": 100})
     assert _attrs(spans) == []
     assert usage_spans._tool_output_bytes == {}
+
+
+def test_usage_span_attaches_activity_attributes_when_present(
+    spans: InMemorySpanExporter,
+) -> None:
+    _update({"input_tokens": 50}, activity="testing", subactivity="unit")
+    _update({"input_tokens": 50})
+    with_act, without_act = _attrs(spans)
+    assert with_act["omnigent.activity"] == "testing"
+    assert with_act["omnigent.subactivity"] == "unit"
+    assert "omnigent.activity" not in without_act
+    assert "omnigent.subactivity" not in without_act
