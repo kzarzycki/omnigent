@@ -450,6 +450,72 @@ def test_find_catalog_models_family_match_does_not_mix_in_openrouter_fallback(
     assert pricing.cache_write_per_token == pytest.approx(1.5e-6)
 
 
+def test_find_catalog_models_later_exact_match_beats_earlier_family_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exact match on a later target still wins over an earlier family match."""
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "gemini",
+        {"schema_version": "1.0", "models": {"gemini-4-hydrogen-lite": {"mode": "chat"}}},
+    )
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "openrouter",
+        {
+            "schema_version": "1.0",
+            "models": {"google/gemini-4-hydrogen-med": {"mode": "chat"}},
+        },
+    )
+
+    matches = find_catalog_models("gemini-4-hydrogen-med")
+
+    assert [(match.provider, match.name) for match in matches] == [
+        ("openrouter", "google/gemini-4-hydrogen-med")
+    ]
+
+
+def test_find_catalog_models_ambiguous_primary_siblings_all_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Differently priced siblings in the primary catalog stay ambiguous (no pricing)."""
+    from omnigent.llms.context_window import fetch_model_pricing
+
+    def _priced(output_price: float) -> dict[str, Any]:
+        return {
+            "mode": "chat",
+            "pricing": {
+                "input_per_million_tokens": 1.0,
+                "output_per_million_tokens": output_price,
+            },
+        }
+
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "gemini",
+        {
+            "schema_version": "1.0",
+            "models": {
+                "gemini-4-hydrogen-lite": _priced(2.0),
+                "gemini-4-hydrogen-pro": _priced(4.0),
+            },
+        },
+    )
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "openrouter",
+        {"schema_version": "1.0", "models": {"google/gemini-4-hydrogen-max": _priced(2.0)}},
+    )
+
+    matches = find_catalog_models("gemini-4-hydrogen-med")
+
+    assert [(match.provider, match.name) for match in matches] == [
+        ("gemini", "gemini-4-hydrogen-lite"),
+        ("gemini", "gemini-4-hydrogen-pro"),
+    ]
+    assert fetch_model_pricing("gemini-4-hydrogen-med") is None
+
+
 def test_find_catalog_models_family_match_falls_back_to_openrouter_when_primary_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -798,8 +798,10 @@ def find_catalog_models(model: str) -> list[ModelInfo]:
 
     :param model: Provider-local, provider-qualified, or vendor-namespaced id.
     :returns: One exact match, the family-prefix matches of the first lookup
-        target that has any, or an empty list.
+        target that has any (an exact match on a later target still wins), or
+        an empty list.
     """
+    family_matches: list[ModelInfo] = []
     for provider, lookup_id in _catalog_lookup_targets(model):
         models = get_models(provider)
         lookup_lower = lookup_id.lower()
@@ -809,7 +811,9 @@ def find_catalog_models(model: str) -> list[ModelInfo]:
                 names.add(candidate.name.rsplit("/", 1)[-1].lower())
             if lookup_lower in names:
                 return [candidate]
-        if "-" not in lookup_id:
+        # Once an earlier target has family matches, later targets are only
+        # searched for an exact match, never mixed into the family set.
+        if family_matches or "-" not in lookup_id:
             continue
         lookup_segments = lookup_lower.split("-")
         if _is_version_segment_at(lookup_segments, len(lookup_segments) - 1):
@@ -829,12 +833,7 @@ def find_catalog_models(model: str) -> list[ModelInfo]:
                 )
             )
         ]
-        # Like an exact match, a family match from an earlier target wins: never
-        # mix it with a later fallback target (e.g. OpenRouter) that may price
-        # the same family differently.
-        if family_matches:
-            return family_matches
-    return []
+    return family_matches
 
 
 def get_chat_models(provider: str) -> list[ModelInfo]:
