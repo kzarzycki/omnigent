@@ -2850,6 +2850,7 @@ function ComposerImpl(
   );
   const hasQueuedComposerMessages = composerQueuedMessages.length > 0;
   const composerContextWindow = useChatStore((s) => s.contextWindow);
+  const composerCompactionWindow = useChatStore((s) => s.compactionWindow);
   const composerTokensUsed = useChatStore((s) => s.tokensUsed);
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
@@ -4696,6 +4697,7 @@ function ComposerImpl(
               </div>
               <ComposerContextRing
                 contextWindow={composerContextWindow}
+                compactionWindow={composerCompactionWindow}
                 tokensUsed={composerTokensUsed}
               />
             </div>

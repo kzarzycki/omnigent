@@ -436,6 +436,8 @@ export interface Session {
   shareWorkspaceFiles?: boolean;
   /** Model context window size in tokens as looked up server-side. */
   contextWindow?: number | null;
+  /** Token count at which the session auto-compacts; `null` when unknown. */
+  compactionWindow?: number | null;
   /**
    * Input token count from the most recently completed task's usage.
    * ``null`` when no task has completed yet. Lets the context-ring

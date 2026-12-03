@@ -1134,6 +1134,11 @@ export interface ConversationState {
    */
   contextWindow: number | null;
   /**
+   * Token count at which the session auto-compacts (the context ring's default
+   * denominator). `null` when the server did not report one.
+   */
+  compactionWindow: number | null;
+  /**
    * Provider-reported input token count from the most recent
    * ``response.completed`` SSE event's ``usage.input_tokens``.
    * Authoritative (not an estimate). ``null`` until the first
@@ -2546,6 +2551,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sideChatComposers: {},
   subAgentName: null,
   contextWindow: null,
+  compactionWindow: null,
   tokensUsed: null,
   sessionCostUsd: null,
   sessionUsageByModel: null,
@@ -5506,6 +5512,7 @@ function sessionBindingPatch(
   | "claudePermissionMode"
   | "codexApprovalMode"
   | "contextWindow"
+  | "compactionWindow"
   | "gitBranch"
   | "codexModelOptions"
   | "terminalPending"
@@ -5544,6 +5551,7 @@ function sessionBindingPatch(
       ? (codexApprovalModeFromSession(session) ?? "")
       : "",
     contextWindow: session.contextWindow ?? null,
+    compactionWindow: session.compactionWindow ?? null,
     gitBranch: session.gitBranch ?? null,
     codexModelOptions: session.codexModelOptions ?? [],
     terminalPending: session.terminalPending ?? false,
@@ -6363,6 +6371,7 @@ function reconnectStatusPatch(
   patch.backgroundTasks = session.backgroundTasks ?? [];
   patch.backgroundAgents = snapshotBackgroundAgents(session);
   if (session.contextWindow != null) patch.contextWindow = session.contextWindow;
+  if (session.compactionWindow != null) patch.compactionWindow = session.compactionWindow;
   if (session.lastTotalTokens != null) patch.tokensUsed = session.lastTotalTokens;
   if (session.costHidden) {
     if (queryClient !== null) invalidateAgentCosts(queryClient, true);
@@ -6571,6 +6580,7 @@ async function reconcileActiveSessionStatus(
     current.backgroundTasks !== stateBeforeFetch.backgroundTasks ||
     current.mcpStartup !== stateBeforeFetch.mcpStartup ||
     current.contextWindow !== stateBeforeFetch.contextWindow ||
+    current.compactionWindow !== stateBeforeFetch.compactionWindow ||
     current.tokensUsed !== stateBeforeFetch.tokensUsed ||
     current.sessionCostUsd !== stateBeforeFetch.sessionCostUsd ||
     current.sessionUsageByModel !== stateBeforeFetch.sessionUsageByModel
@@ -9693,6 +9703,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       const patch: {
         tokensUsed?: number;
         contextWindow?: number;
+        compactionWindow?: number;
         sessionCostUsd?: number | null;
         sessionUsageByModel?: Record<string, ModelUsage>;
       } = {};
@@ -9701,6 +9712,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       if (event.contextWindow !== undefined) {
         patch.contextWindow = event.contextWindow;
+      }
+      if (event.compactionWindow !== undefined) {
+        patch.compactionWindow = event.compactionWindow;
       }
       if (event.costHidden) {
         patch.sessionCostUsd = null;

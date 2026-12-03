@@ -628,6 +628,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       }
       contextWindow = rawWindow;
     }
+    const rawCompaction = raw.compaction_window;
+    let compactionWindow: number | undefined;
+    if (rawCompaction !== undefined && rawCompaction !== null) {
+      if (
+        typeof rawCompaction !== "number" ||
+        !Number.isFinite(rawCompaction) ||
+        rawCompaction <= 0
+      ) {
+        return null;
+      }
+      compactionWindow = rawCompaction;
+    }
     // Cumulative session cost (USD). Present only on a priced session;
     // absent fields fall through so the store keeps the cached value.
     const rawCost = raw.total_cost_usd;
@@ -650,6 +662,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (
       contextTokens === undefined &&
       contextWindow === undefined &&
+      compactionWindow === undefined &&
       totalCostUsd === undefined &&
       !costHidden &&
       usageByModel === undefined
@@ -661,6 +674,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       conversationId,
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(compactionWindow !== undefined ? { compactionWindow } : {}),
       ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
       ...(costHidden ? { costHidden } : {}),
       ...(usageByModel !== undefined ? { usageByModel } : {}),
