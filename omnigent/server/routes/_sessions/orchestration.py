@@ -2188,8 +2188,19 @@ def _activity_labels_from_names(names: dict[str, str | None]) -> dict[str, str]:
     }
 
 
+def _activity_span_attrs(conv: Conversation, names: dict[str, str | None]) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    root_id = getattr(conv, "root_conversation_id", None)
+    if root_id:
+        attrs["omnigent.root_session.id"] = root_id
+    pr = names.get("pr") or (conv.labels or {}).get("omni.pr")
+    if pr:
+        attrs["omnigent.pr"] = pr
+    return attrs
+
+
 def _resolve_activity_session_context(session_id: str) -> None:
-    """Resolve and cache low-cardinality activity labels and exclusion once per session."""
+    """Resolve and cache low-cardinality activity labels, span metadata, and exclusion once."""
     from omnigent.runtime import _globals
 
     conv = (
@@ -2202,6 +2213,7 @@ def _resolve_activity_session_context(session_id: str) -> None:
     names: dict[str, str | None] = {
         "harness": _resolve_harness(conv),
         "role": (conv.labels or {}).get("omni.role"),
+        "pr": (conv.labels or {}).get("omni.pr"),
         "repo": (conv.labels or {}).get("omni.repo")
         or usage_metrics.repo_from_workspace(
             next(iter(read_managed_repo_workspaces(conv.labels or {})), None)
@@ -2222,6 +2234,7 @@ def _resolve_activity_session_context(session_id: str) -> None:
     activity_metrics.set_session_context(
         session_id,
         labels=_activity_labels_from_names(names),
+        span_attrs=_activity_span_attrs(conv, names),
         excluded=excluded,
     )
 
@@ -2280,6 +2293,7 @@ def _record_usage_metrics(
             activity_metrics.set_session_context(
                 conv.id,
                 labels=_activity_labels_from_names(names),
+                span_attrs=_activity_span_attrs(conv, names),
                 excluded=True,
             )
             return
@@ -2290,6 +2304,7 @@ def _record_usage_metrics(
             conv.id,
             growth.get("total_cost_usd"),
             labels=_activity_labels_from_names(names),
+            span_attrs=_activity_span_attrs(conv, names),
             excluded=False,
         )
     if emit_span and conv is not None:
@@ -2373,7 +2388,11 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                     fields.get("call_id"),
                 )
             else:
-                activity_metrics.observe_tool_result(session_id, fields.get("call_id"))
+                activity_metrics.observe_tool_result(
+                    session_id,
+                    fields.get("call_id"),
+                    is_error=tool_output_is_error(fields),
+                )
         except Exception:  # noqa: BLE001 - activity telemetry must never fail an item write
             _logger.warning("activity telemetry observation failed", exc_info=True)
     breaker = get_circuit_breaker()
