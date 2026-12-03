@@ -4952,6 +4952,9 @@ async def _forward_available_status_events(
             if record.event_name == "UserPromptSubmit" and not _is_subagent_hook_record(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
+                await _dismiss_stranded_precompact_at_turn_boundary(
+                    client, session_id=session_id, bridge_dir=bridge_dir, record=record
+                )
                 dedupe.prompt_submit_cursor = record.event_cursor
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
@@ -5228,6 +5231,14 @@ async def _forward_available_status_events(
             durable = next_durable
             await _write_hook_state_async(bridge_dir, durable)
             continue
+        if status in {"idle", "failed"} and not _is_subagent_hook_record(
+            record, parent_claude_session_ids=parent_claude_session_ids
+        ):
+            # The turn ended with a PreCompact still pending: Claude declined
+            # to compact, so no completion signal will ever arrive.
+            await _dismiss_stranded_precompact_at_turn_boundary(
+                client, session_id=session_id, bridge_dir=bridge_dir, record=record
+            )
         if retry_tracker.retry_delay_s(retry_key) is not None:
             return durable
         failure_context: FailureContext | None = None
@@ -8544,6 +8555,68 @@ async def _maybe_dismiss_stranded_compaction_spinner(
             exc_info=True,
             extra={"session_id": session_id},
         )
+
+
+async def _dismiss_stranded_precompact_at_turn_boundary(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    record: ClaudeHookRecord,
+) -> None:
+    """
+    Clear a ``PreCompact`` token that a finished turn proves will never complete.
+
+    Claude fires ``PreCompact`` (e.g. ``trigger: "auto"``) and may then
+    decline to compact and finish the turn normally: no ``isCompactSummary``,
+    no ``SessionStart source=compact``, no refusal stdout. A ``Stop``,
+    ``StopFailure`` or later ``UserPromptSubmit`` recorded after the
+    ``PreCompact`` fired is then the last word, so drop the token and post
+    ``failed`` to clear the spinner without a "Conversation compacted" marker.
+
+    Safe for genuine compactions: the transcript phase runs before the hook
+    phase and hooks are processed in order, so a summary or compact
+    ``SessionStart`` that completed the token has already consumed it. A
+    boundary record older than the ``PreCompact`` (``recorded_at <= seen_at``)
+    or an undated token is left alone.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Omnigent session/conversation id.
+    :param bridge_dir: Native Claude bridge directory.
+    :param record: The main-session turn-boundary hook record.
+    :returns: None.
+    """
+
+    def _stranded_seq() -> int | None:
+        state = _read_compaction_state(bridge_dir)
+        pending = state.pending
+        if pending is None or pending.seq in state.persisted_seqs:
+            return None
+        if pending.seen_at is None or record.recorded_at is None:
+            return None
+        if record.recorded_at <= pending.seen_at:
+            return None
+        if not _compaction_identifiers_match(
+            pending,
+            claude_session_id=record.claude_session_id,
+            transcript_path=None,
+        ):
+            return None
+        return pending.seq
+
+    seq = await asyncio.to_thread(_stranded_seq)
+    if seq is None:
+        return
+    _logger.info(
+        "Claude turn ended with PreCompact never completing; dismissing spinner; "
+        "session=%s seq=%s hook=%s",
+        session_id,
+        seq,
+        record.event_name,
+    )
+    await _maybe_dismiss_stranded_compaction_spinner(
+        client, session_id=session_id, bridge_dir=bridge_dir, seq=seq
+    )
 
 
 async def _claim_standalone_completion(bridge_dir: Path) -> int | None:
