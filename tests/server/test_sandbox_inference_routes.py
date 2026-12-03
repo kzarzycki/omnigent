@@ -520,6 +520,25 @@ async def test_sandbox_preview_hides_a_blocked_model(env: _Env, monkeypatch: pyt
     assert [row["id"] for row in response.json()["models"]] == ["gpt-5.5"]
 
 
+async def test_sandbox_preview_applies_allowed_models(env: _Env, monkeypatch: pytest.MonkeyPatch):
+    """An allowlist hides unallowed models and never leaves one as the default."""
+    from omnigent.server import model_block_list
+
+    monkeypatch.setattr(
+        model_block_list,
+        "_current",
+        model_block_list.parse_model_block_list({"allowed_models": ["gpt-5.5"]}),
+    )
+    _discoverable_gateway(env, monkeypatch, [])
+    response = await env.client.get(
+        "/v1/sandbox-providers/agent_sandbox/harnesses/codex-native/model-options"
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [row["id"] for row in body["models"]] == ["gpt-5.5"]
+    assert body.get("default_model") in (None, "gpt-5.5")
+
+
 async def test_malformed_providers_leave_the_unbound_preview_unconfigured(
     env: _Env, monkeypatch: pytest.MonkeyPatch
 ):

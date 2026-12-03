@@ -352,3 +352,38 @@ async def test_allowed_models_refuse_a_start_whose_default_is_outside_them(
     await model_block_list.refuse_blocked_start_defaults(
         **start, model_override="fixture-model-mini"
     )
+
+
+def test_a_blocked_model_outside_the_allowlist_is_reported_as_blocked() -> None:
+    """A model both blocked and unallowed is refused naming the blocking setting."""
+    block_list = parse_model_block_list(
+        {"allowed_models": ["claude-*"], "blocked_models": ["gpt-5*"]}
+    )
+
+    with pytest.raises(OmnigentError, match="is blocked by the server setting 'blocked_models'"):
+        block_list.refuse_blocked(model="gpt-5")
+
+
+@pytest.mark.parametrize(
+    ("config", "setting"),
+    [
+        ({"allowed_models": ["claude-*"]}, "allowed_models"),
+        ({"blocked_models": ["gpt-*"]}, "blocked_models"),
+    ],
+)
+async def test_an_unknown_default_names_the_setting_that_is_set(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, Any], setting: str
+) -> None:
+    start = {
+        "host_registry": None,
+        "host_id": None,
+        "harness": "claude-native",
+        "spec": None,
+        "inference_snapshot": None,
+        "model_override": None,
+        "reasoning_effort": None,
+    }
+    monkeypatch.setattr(model_block_list, "_current", parse_model_block_list(config))
+
+    with pytest.raises(OmnigentError, match=f"setting '{setting}'"):
+        await model_block_list.refuse_blocked_start_defaults(**start)

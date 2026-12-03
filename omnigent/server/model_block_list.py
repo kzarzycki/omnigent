@@ -313,9 +313,10 @@ async def refuse_blocked_start_defaults(
         default_model = await _host_default_model(host_registry, host_id, host_harness)
     if default_model is None:
         # An unknown default might be a blocked one, so the start names its model.
+        setting = BLOCKED_MODELS_KEY if block_list.models else ALLOWED_MODELS_KEY
         raise OmnigentError(
             f"Cannot tell whether the default model of harness {harness or 'auto'!r} is "
-            f"blocked by the server setting {BLOCKED_MODELS_KEY!r}; choose a model",
+            f"blocked by the server setting {setting!r}; choose a model",
             code=ErrorCode.INVALID_INPUT,
         )
     block_list.refuse_blocked(model=default_model)

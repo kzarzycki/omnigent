@@ -710,6 +710,28 @@ describe("blocked models", () => {
     expect(withoutBlockedModels(rows, [])).toBe(rows);
   });
 
+  it("matches globs and honors allowed_models as the server does", async () => {
+    const { withoutBlockedModels } = await import("./capabilities");
+    const rows = [
+      { id: "claude-opus-4-1" },
+      { id: "Claude-Opus-5-1[1m]" },
+      { id: "claude-opus-5-7" },
+      { id: "gpt-5.2" },
+    ];
+    expect(withoutBlockedModels(rows, ["claude-*-4-*", "GPT-5*"], [])).toEqual([
+      { id: "Claude-Opus-5-1[1m]" },
+      { id: "claude-opus-5-7" },
+    ]);
+    expect(withoutBlockedModels(rows, [], ["claude-*-5-[0-4]*"])).toEqual([
+      { id: "Claude-Opus-5-1[1m]" },
+    ]);
+    // Blocked wins over allowed.
+    expect(withoutBlockedModels(rows, ["claude-opus-5-1"], ["claude-*"])).toEqual([
+      { id: "claude-opus-4-1" },
+      { id: "claude-opus-5-7" },
+    ]);
+  });
+
   it("parses blocked_models from the probe", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ blocked_models: ["opus", 1] }));
     const { resolveServerInfo, withoutBlockedModels } = await import("./capabilities");
