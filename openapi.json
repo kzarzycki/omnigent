@@ -14982,6 +14982,18 @@
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
           },
+          "compaction_window": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compaction Window"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -16872,6 +16884,20 @@
       "SessionUsageEvent": {
         "description": "Token-usage update from a terminal-backed integration.\n\nEmitted after an `external_session_usage` POST from an\nout-of-AP runtime (e.g. the `omnigent claude` transcript\nforwarder). Either field may be absent; clients should leave\ncached values untouched for missing fields.",
         "properties": {
+          "compaction_window": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Token count at which the session auto-compacts (see `omnigent.context_fill`), e.g. `800_000` for a 1M window at the default 0.8 ratio. `None` when the window is unknown.",
+            "title": "Compaction Window"
+          },
           "context_tokens": {
             "anyOf": [
               {

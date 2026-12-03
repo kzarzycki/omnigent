@@ -320,6 +320,62 @@ def load_autocompact_tokens(
     )
 
 
+def _load_compaction_settings(
+    config: Mapping[str, Any] | None, environ: Mapping[str, str] | None
+) -> tuple[int | None, float | None]:
+    """Read the (absolute cap, ratio) pair that sizes the compaction window."""
+    from omnigent.context_fill import (
+        COMPACTION_WINDOW_RATIO_ENV_VAR,
+        COMPACTION_WINDOW_RATIO_KEY,
+        parse_compaction_window_ratio,
+    )
+
+    env = os.environ if environ is None else environ
+    loaded = load_server_config() if config is None else config
+    ratio = parse_compaction_window_ratio(
+        env.get(COMPACTION_WINDOW_RATIO_ENV_VAR), source=COMPACTION_WINDOW_RATIO_ENV_VAR
+    )
+    if ratio is None:
+        ratio = parse_compaction_window_ratio(
+            loaded.get(COMPACTION_WINDOW_RATIO_KEY),
+            source=f"server config {COMPACTION_WINDOW_RATIO_KEY}",
+        )
+    return load_autocompact_tokens(loaded, env), ratio
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_compaction_settings() -> tuple[int | None, float | None]:
+    """Process-wide settings, read once: this runs per session snapshot (hot path)."""
+    return _load_compaction_settings(None, None)
+
+
+def resolve_compaction_window(
+    context_window: int | None,
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int | None:
+    """Return the autocompaction window the web context ring uses as its denominator.
+
+    Uses the central ``autocompact_tokens`` cap when set, else
+    ``OMNIGENT_COMPACTION_WINDOW_RATIO`` / the ``compaction_window_ratio`` key, else
+    the default ratio (see :mod:`omnigent.context_fill`). With no explicit
+    ``config``/``environ`` the settings are read once per process; tests clear
+    ``_cached_compaction_settings``.
+
+    :param context_window: The model's full window in tokens, or ``None`` when unknown.
+    :returns: Compaction window in tokens, or ``None`` when the window is unknown.
+    """
+    from omnigent.context_fill import compute_compaction_window
+
+    if context_window is None or context_window <= 0:
+        return None
+    if config is None and environ is None:
+        cap, ratio = _cached_compaction_settings()
+    else:
+        cap, ratio = _load_compaction_settings(config, environ)
+    return compute_compaction_window(context_window, autocompact_tokens=cap, ratio=ratio)
+
+
 def load_role_autocompact_tokens(
     role: str | None,
     config: Mapping[str, Any] | None = None,

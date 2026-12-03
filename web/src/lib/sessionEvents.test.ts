@@ -1110,6 +1110,38 @@ describe("session.usage (FLAT envelope)", () => {
     expect(ev.contextWindow).toBe(1000000);
   });
 
+  it("lifts compaction_window alongside the model window", () => {
+    const out = parse("session.usage", {
+      type: "session.usage",
+      conversation_id: "conv_abc",
+      context_tokens: 100,
+      context_window: 1000000,
+      compaction_window: 800000,
+    });
+    const ev = out[0] as SessionUsageEvent;
+    expect(ev.compactionWindow).toBe(800000);
+    expect(ev.contextWindow).toBe(1000000);
+  });
+
+  it("accepts a compaction-window-only broadcast and rejects a malformed one", () => {
+    const only = parse("session.usage", {
+      type: "session.usage",
+      conversation_id: "conv_abc",
+      compaction_window: 800000,
+    });
+    expect((only[0] as SessionUsageEvent).compactionWindow).toBe(800000);
+    for (const bad of [0, -1, "800000"]) {
+      expect(
+        parse("session.usage", {
+          type: "session.usage",
+          conversation_id: "conv_abc",
+          context_tokens: 1,
+          compaction_window: bad,
+        }),
+      ).toHaveLength(0);
+    }
+  });
+
   it("accepts window-only broadcasts (no context_tokens)", () => {
     // The forwarder may send just context_window when the user
     // switches models without producing a new message.usage block.
