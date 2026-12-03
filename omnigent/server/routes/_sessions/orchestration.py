@@ -142,11 +142,13 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import (
+    activity_metrics,
     disconnect_outcome,
     get_policy_store,
     inflight_text,
     pending_elicitations,
     pending_inputs,
+    telemetry,
     usage_metrics,
     usage_spans,
 )
@@ -2176,6 +2178,54 @@ def _sane_relay_token_count(value: object) -> int:
     return int(value)
 
 
+def _activity_labels_from_names(names: dict[str, str | None]) -> dict[str, str]:
+    return {
+        "omnigent.role": names.get("role") or "other",
+        "omnigent.harness": names.get("harness") or "unknown",
+        "omnigent.repo": names.get("repo") or "",
+        "omnigent.project": names.get("project_name") or "",
+        "omnigent.user": names.get("user") or "unknown",
+    }
+
+
+def _resolve_activity_session_context(session_id: str) -> None:
+    """Resolve and cache low-cardinality activity labels and exclusion once per session."""
+    from omnigent.runtime import _globals
+
+    conv = (
+        _globals._conversation_store.get_conversation(session_id)
+        if _globals._conversation_store is not None
+        else None
+    )
+    if conv is None:
+        return
+    names: dict[str, str | None] = {
+        "harness": _resolve_harness(conv),
+        "role": (conv.labels or {}).get("omni.role"),
+        "repo": (conv.labels or {}).get("omni.repo")
+        or usage_metrics.repo_from_workspace(
+            next(iter(read_managed_repo_workspaces(conv.labels or {})), None)
+        ),
+        "project_name": (
+            _globals._project_store.get_name(conv.project_id)
+            if conv.project_id and _globals._project_store is not None
+            else None
+        ),
+        "user": (
+            session_owner(conv, _globals._conversation_store)
+            if _globals._conversation_store is not None
+            else None
+        ),
+    }
+    setting = harness_telemetry_setting()
+    excluded = setting is not None and usage_metrics_excluded(setting, conv, names.get("user"))
+    activity_metrics.set_session_context(
+        session_id,
+        labels=_activity_labels_from_names(names),
+        excluded=excluded,
+    )
+
+
 @telemetry_guarded
 def _record_usage_metrics(
     growth: dict[str, Any],
@@ -2227,8 +2277,21 @@ def _record_usage_metrics(
         # A session the harness telemetry setting excludes reports nothing here either.
         setting = harness_telemetry_setting()
         if setting is not None and usage_metrics_excluded(setting, conv, names.get("user")):
+            activity_metrics.set_session_context(
+                conv.id,
+                labels=_activity_labels_from_names(names),
+                excluded=True,
+            )
             return
     usage_metrics.record_usage_growth(growth, model=model, **names)
+    dominant_activity: tuple[str, str] | None = None
+    if conv is not None:
+        dominant_activity = activity_metrics.record_usage_cost(
+            conv.id,
+            growth.get("total_cost_usd"),
+            labels=_activity_labels_from_names(names),
+            excluded=False,
+        )
     if emit_span and conv is not None:
         usage_spans.record_usage_update(
             growth,
@@ -2240,6 +2303,8 @@ def _record_usage_metrics(
             role=names.get("role"),
             repo=names.get("repo"),
             pr=names.get("pr"),
+            activity=dominant_activity[0] if dominant_activity else None,
+            subactivity=dominant_activity[1] if dominant_activity else None,
         )
 
 
@@ -2295,10 +2360,25 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
     """
     if item_type == "function_call_output":
         usage_spans.note_tool_output(session_id, data)
+    fields = data if isinstance(data, dict) else getattr(data, "__dict__", {})
+    if item_type in _TOOL_ITEM_TYPES and telemetry.telemetry_enabled():
+        try:
+            if not activity_metrics.knows_session(session_id):
+                await asyncio.to_thread(_resolve_activity_session_context, session_id)
+            if item_type == "function_call":
+                activity_metrics.observe_tool_call(
+                    session_id,
+                    str(fields.get("name") or ""),
+                    fields.get("arguments"),
+                    fields.get("call_id"),
+                )
+            else:
+                activity_metrics.observe_tool_result(session_id, fields.get("call_id"))
+        except Exception:  # noqa: BLE001 - activity telemetry must never fail an item write
+            _logger.warning("activity telemetry observation failed", exc_info=True)
     breaker = get_circuit_breaker()
     if breaker is None or item_type not in _TOOL_ITEM_TYPES:
         return
-    fields = data if isinstance(data, dict) else getattr(data, "__dict__", {})
     try:
         if item_type == "function_call":
             observe: Callable[[], None] = functools.partial(

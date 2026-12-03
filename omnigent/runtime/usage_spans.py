@@ -76,6 +76,8 @@ def record_usage_update(
     role: str | None = None,
     repo: str | None = None,
     pr: str | None = None,
+    activity: str | None = None,
+    subactivity: str | None = None,
 ) -> None:
     """
     Emit one ``omnigent.usage.update`` span for a usage write that grew.
@@ -113,6 +115,10 @@ def record_usage_update(
         }
         if model:
             attributes["gen_ai.request.model"] = model
+        if activity:
+            attributes["omnigent.activity"] = activity
+        if subactivity:
+            attributes["omnigent.subactivity"] = subactivity
         ctx = _int(context_tokens)
         prev = _int(previous_context_tokens)
         if ctx is not None:

@@ -78,6 +78,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runtime import (
+    activity_metrics,
     pending_elicitations,
     user_session_stream,
 )
@@ -1311,6 +1312,7 @@ def register_core_routes(
                             )
                     if labels:
                         await asyncio.to_thread(conversation_store.set_labels, session_id, labels)
+                    activity_metrics.invalidate_session_context(session_id)
             except Exception:  # Must not replace the refusal being raised.
                 _logger.warning(
                     "Could not restore session %s's host binding after a refused sandbox move",
@@ -5216,6 +5218,7 @@ def register_core_routes(
             )
             if not filed:
                 raise _session_not_found()
+            activity_metrics.invalidate_session_context(session_id)
         if body.archived is not None:
             await asyncio.to_thread(
                 conversation_store.update_conversation, session_id, archived=body.archived
@@ -5254,12 +5257,17 @@ def register_core_routes(
         # so without this an empty string would linger as a stored value.
         # The pinned key was rewritten to the caller's per-user key above, so
         # clear that one (not the canonical bare key) on an empty value.
+        labels_mutated = False
         for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id), muted_label_key(user_id)):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
+                labels_mutated = True
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+            labels_mutated = True
+        if labels_mutated:
+            activity_metrics.invalidate_session_context(session_id)
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
         if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
@@ -6353,6 +6361,8 @@ def register_core_routes(
             }
             for key in stale_labels:
                 await _settled_write(session_id, conversation_store.delete_label, session_id, key)
+            if stale_labels:
+                activity_metrics.invalidate_session_context(session_id)
             await _schedule_managed_launch(
                 request,
                 session_id=session_id,
