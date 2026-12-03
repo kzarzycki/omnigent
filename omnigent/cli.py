@@ -12708,10 +12708,14 @@ def host_osudo_install(
                     # failed root-side install would exit 0.
                     raise SystemExit(completed.returncode)
             else:
-                shown = (
-                    cli_invocation() if wrapped else " ".join(shlex.quote(part) for part in exe)
-                )
-                sudo_cmd = f"sudo {shown} " + " ".join(shlex.quote(a) for a in install_args)
+                if wrapped:
+                    # `env`: sudo resets the environment (#2914: no root-owned __pycache__).
+                    sudo_cmd = (
+                        f"sudo env PYTHONDONTWRITEBYTECODE=1 {cli_invocation()} "
+                        + " ".join(shlex.quote(a) for a in install_args)
+                    )
+                else:
+                    sudo_cmd = shlex.join(_osudo_sudo_argv(exe, install_args))
                 click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
                 click.echo(
                     "Run as root to complete installation "

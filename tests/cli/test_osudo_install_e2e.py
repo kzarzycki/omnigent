@@ -193,7 +193,10 @@ def test_print_sudo_leaves_cleanup_to_the_root_side(
     code, out = _run(_install_argv(url, "--print-sudo"), _env(home), interactive=False)
     assert code == 0, out
     printed = next(line for line in out.splitlines() if line.strip().startswith("sudo "))
-    assert f"sudo {home / '.local' / 'bin' / 'omnigent'} host osudo install" in printed
+    assert (
+        f"sudo env PYTHONDONTWRITEBYTECODE=1 {home / '.local' / 'bin' / 'omnigent'} host osudo install"
+        in printed
+    )
     assert "--delete-token-file" in printed
     (leftover,) = _leftover_tokens(home)  # kept for the root side to consume and delete
     path = home / "tmp" / leftover

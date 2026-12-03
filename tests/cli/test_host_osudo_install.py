@@ -211,7 +211,10 @@ def test_print_sudo_prints_absolute_command_and_keeps_file_for_root(
     result = _invoke("--print-sudo")
     assert result.exception is None, result.output
     assert not ran
-    assert f"sudo {fake_omnigent.resolve()} host osudo install" in result.output
+    assert (
+        f"sudo env PYTHONDONTWRITEBYTECODE=1 {fake_omnigent.resolve()} host osudo install"
+        in result.output
+    )
     assert "--delete-token-file" in result.output
     assert f"--token-file {non_root[0]}" in result.output
     assert Path(non_root[0]).exists()  # the root side deletes it
@@ -225,7 +228,22 @@ def test_non_interactive_falls_back_to_printing(
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
     result = _invoke()
     assert result.exception is None, result.output
-    assert not ran and "sudo /" in result.output and "--delete-token-file" in result.output
+    assert not ran and "sudo env PYTHONDONTWRITEBYTECODE=1 /" in result.output
+    assert "--delete-token-file" in result.output
+
+
+def test_print_sudo_python_module_fallback_passes_dash_b(
+    non_root: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli_mod, "_osudo_executable_argv", lambda: ["/v/bin/python", "-m", "omnigent"]
+    )
+    result = _invoke("--print-sudo")
+    assert result.exception is None, result.output
+    assert (
+        "sudo env PYTHONDONTWRITEBYTECODE=1 /v/bin/python -B -m omnigent host osudo"
+        in result.output
+    )
 
 
 def test_no_sudo_alias_and_wrapper_command_prints(
@@ -238,7 +256,7 @@ def test_no_sudo_alias_and_wrapper_command_prints(
     monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "mytool omni")
     result = _invoke()
     assert result.exception is None and not ran
-    assert "sudo mytool omni host osudo install" in result.output
+    assert "sudo env PYTHONDONTWRITEBYTECODE=1 mytool omni host osudo install" in result.output
 
 
 def test_root_side_delete_token_file_runs_even_when_install_fails(
