@@ -206,6 +206,7 @@ interface SessionResponseWire {
   /** Owner opt-in: view-level collaborators may browse workspace files. */
   share_workspace_files?: boolean;
   context_window?: number | null;
+  compaction_window?: number | null;
   last_total_tokens?: number | null;
   usage_included?: boolean;
   total_cost_usd?: number | null;
@@ -411,6 +412,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     subagentRoutingOverride: wire.subagent_routing_override,
     shareWorkspaceFiles: wire.share_workspace_files ?? false,
     contextWindow: wire.context_window,
+    compactionWindow: wire.compaction_window,
     lastTotalTokens: wire.last_total_tokens,
     usageIncluded: wire.usage_included ?? true,
     totalCostUsd: wire.total_cost_usd,

@@ -2718,6 +2718,39 @@ async def test_planner_done_emits_session_usage(
 
 
 @pytest.mark.asyncio
+async def test_planner_done_reports_context_fill_for_the_web_ring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """Each planner call posts its own prompt size as ``context_tokens``, not the total."""
+    frames = [
+        _frame(
+            [
+                _planner_with_model_usage(
+                    input_tokens="1000",
+                    output_tokens="10",
+                    cache_read_tokens="0",
+                    model_enum="MODEL_PLACEHOLDER_M20",
+                )
+            ]
+        )
+    ]
+    sink = _PostSink()
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    (data,) = [d for et, d in sink.posts if et == "external_session_usage"]
+    assert data["context_tokens"] == 1000
+    assert data["cumulative_input_tokens"] == 1000
+
+
+@pytest.mark.asyncio
 async def test_usage_replay_does_not_re_emit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

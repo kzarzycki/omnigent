@@ -3,7 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ComposerContextRing } from "./ComposerContextRing";
+import { writeContextFillBasis } from "@/lib/contextFillBasisPreference";
+import { ComposerContextRing, computeContextFill } from "./ComposerContextRing";
 
 function renderRing(contextWindow: number | null, tokensUsed: number | null) {
   return render(
@@ -13,7 +14,26 @@ function renderRing(contextWindow: number | null, tokensUsed: number | null) {
   );
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
+
+function renderCompactionRing(
+  contextWindow: number | null,
+  compactionWindow: number | null,
+  tokensUsed: number | null,
+) {
+  return render(
+    <TooltipProvider>
+      <ComposerContextRing
+        contextWindow={contextWindow}
+        compactionWindow={compactionWindow}
+        tokensUsed={tokensUsed}
+      />
+    </TooltipProvider>,
+  );
+}
 
 describe("ComposerContextRing", () => {
   it("renders nothing when the context window is unknown or zero", () => {
@@ -66,5 +86,91 @@ describe("ComposerContextRing", () => {
     const ring = screen.getByTestId("composer-context-ring");
     expect(ring).toHaveClass("text-muted-foreground");
     expect(ring.className).not.toMatch(/text-(warning|destructive)/);
+  });
+
+  describe("autocompaction window", () => {
+    it("measures against the compaction window by default, for any harness", () => {
+      // Claude 1M window compacting at 800K: 400K used is 50% of the way, 40% of the model.
+      renderCompactionRing(1_000_000, 800_000, 400_000);
+      expect(screen.getByLabelText("50% of the way to autocompact")).toBeInTheDocument();
+      expect(screen.getByTestId("composer-context-ring")).toHaveAttribute(
+        "data-basis",
+        "compaction",
+      );
+    });
+
+    it("shows both denominators in the tooltip", async () => {
+      const user = userEvent.setup();
+      renderCompactionRing(1_000_000, 800_000, 400_000);
+      await user.tab();
+      expect(await screen.findByText("50% to autocompact")).toBeInTheDocument();
+      expect(screen.getByText("400K / 800K tokens to autocompact")).toBeInTheDocument();
+      expect(screen.getByTestId("composer-context-ring-model-window")).toHaveTextContent(
+        "Model window: 1M tokens (40% used)",
+      );
+    });
+
+    it("falls back to the model window when no compaction window is reported", () => {
+      renderCompactionRing(1000, null, 500);
+      expect(screen.getByLabelText("50% of context used")).toBeInTheDocument();
+      expect(screen.getByTestId("composer-context-ring")).toHaveAttribute("data-basis", "model");
+    });
+
+    it("renders from the compaction window alone when the model window is unknown", () => {
+      renderCompactionRing(null, 800, 400);
+      expect(screen.getByLabelText("50% of the way to autocompact")).toBeInTheDocument();
+    });
+
+    it("honours a persisted switch to the model window", () => {
+      writeContextFillBasis("model");
+      renderCompactionRing(1_000_000, 800_000, 400_000);
+      expect(screen.getByLabelText("40% of context used")).toBeInTheDocument();
+    });
+
+    it("switches basis when the ring is clicked", async () => {
+      const user = userEvent.setup();
+      renderCompactionRing(1_000_000, 800_000, 400_000);
+      await user.click(screen.getByTestId("composer-context-ring"));
+      expect(screen.getByLabelText("40% of context used")).toBeInTheDocument();
+      await user.click(screen.getByTestId("composer-context-ring"));
+      expect(screen.getByLabelText("50% of the way to autocompact")).toBeInTheDocument();
+    });
+
+    it("clamps usage past the compaction window to 100% while the model window stays honest", async () => {
+      const user = userEvent.setup();
+      renderCompactionRing(1_000_000, 800_000, 900_000);
+      expect(screen.getByLabelText("100% of the way to autocompact")).toBeInTheDocument();
+      await user.tab();
+      expect(screen.getByTestId("composer-context-ring-model-window")).toHaveTextContent(
+        "(90% used)",
+      );
+    });
+  });
+});
+
+describe("computeContextFill", () => {
+  it.each([
+    ["claude", 1_000_000, 800_000, 200_000, 25, 20],
+    ["codex", 400_000, 320_000, 160_000, 50, 40],
+    ["gemini", 1_000_000, 800_000, 80_000, 10, 8],
+  ])("%s: percent of compaction window vs model window", (_n, win, comp, used, pct, modelPct) => {
+    const fill = computeContextFill(used, win, comp, "compaction");
+    expect(fill).toMatchObject({ denominator: comp, percent: pct, modelPercent: modelPct });
+    expect(computeContextFill(used, win, comp, "model")).toMatchObject({
+      denominator: win,
+      percent: modelPct,
+      basis: "model",
+    });
+  });
+
+  it("returns null with no tokens or no usable window", () => {
+    expect(computeContextFill(null, 1000, 800, "compaction")).toBeNull();
+    expect(computeContextFill(10, null, null, "compaction")).toBeNull();
+    expect(computeContextFill(10, 0, 0, "compaction")).toBeNull();
+  });
+
+  it("never goes negative or past 100%", () => {
+    expect(computeContextFill(-5, 1000, 800, "compaction")?.fraction).toBe(0);
+    expect(computeContextFill(5000, 1000, 800, "compaction")?.fraction).toBe(1);
   });
 });

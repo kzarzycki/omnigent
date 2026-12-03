@@ -602,6 +602,8 @@ export interface SessionUsageEvent {
   conversationId: string;
   contextTokens?: number;
   contextWindow?: number;
+  /** Token count at which the session auto-compacts; absent when unknown. */
+  compactionWindow?: number;
   totalCostUsd?: number;
   costHidden?: true;
   usageByModel?: Record<string, ModelUsage>;
