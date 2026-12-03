@@ -91,7 +91,11 @@ def test_span_tokens_match_counters_for_a_native_session(
                 if metric.name == usage_metrics.TOKENS_METRIC_NAME:
                     for point in metric.data.data_points:
                         counters[str((point.attributes or {})["token.type"])] += int(point.value)
-    spans = [dict(s.attributes or {}) for s in exporter.get_finished_spans()]
+    spans = [
+        dict(s.attributes or {})
+        for s in exporter.get_finished_spans()
+        if s.name == usage_spans.SPAN_NAME
+    ]
 
     assert len(spans) == 3  # the repeated cumulative post grew nothing
     assert {s["session.id"] for s in spans} == {conv.id}

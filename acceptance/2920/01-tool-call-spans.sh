@@ -8,6 +8,7 @@ uv run --no-sync pytest -q -p no:cacheprovider \
   tests/runtime/test_usage_spans.py \
   tests/runtime/test_usage_metrics.py \
   tests/server/routes/test_usage_metrics_contract.py \
+  tests/server/routes/test_usage_update_spans.py \
   tests/server/test_harness_telemetry.py
 
 OMNIGENT_TELEMETRY_ENABLED=true uv run --no-sync python - <<'PY'
