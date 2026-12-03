@@ -2728,11 +2728,19 @@ async def test_planner_done_reports_context_fill_for_the_web_ring(
         _frame(
             [
                 _planner_with_model_usage(
+                    step_index=2,
                     input_tokens="1000",
                     output_tokens="10",
                     cache_read_tokens="0",
                     model_enum="MODEL_PLACEHOLDER_M20",
-                )
+                ),
+                _planner_with_model_usage(
+                    step_index=3,
+                    input_tokens="2500",
+                    output_tokens="10",
+                    cache_read_tokens="0",
+                    model_enum="MODEL_PLACEHOLDER_M20",
+                ),
             ]
         )
     ]
@@ -2745,9 +2753,9 @@ async def test_planner_done_reports_context_fill_for_the_web_ring(
         monkeypatch=monkeypatch,
         iterations=1,
     )
-    (data,) = [d for et, d in sink.posts if et == "external_session_usage"]
-    assert data["context_tokens"] == 1000
-    assert data["cumulative_input_tokens"] == 1000
+    posts = [d for et, d in sink.posts if et == "external_session_usage"]
+    assert [d["context_tokens"] for d in posts] == [1000, 2500]
+    assert [d["cumulative_input_tokens"] for d in posts] == [1000, 3500]
 
 
 @pytest.mark.asyncio

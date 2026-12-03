@@ -98,3 +98,47 @@ async def test_configured_ratio_and_cap_reach_the_event(
     server_config._cached_compaction_settings.cache_clear()
     await _post(store, conv.id, {"context_tokens": 2, "context_window": 400_000})
     assert published[-1]["compaction_window"] == 120_000
+
+
+@pytest.mark.asyncio
+async def test_relay_session_usage_publishes_compaction_window(
+    db_uri: str, published: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-process harness turn (claude-sdk, openai-agents, pi) ships both windows."""
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.get_model_context_window", lambda _m: 200_000
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="relay", agent_id=_AGENT_ID)
+    await orchestration._publish_relay_session_usage(
+        conv.id,
+        store,
+        resp_usage={"context_tokens": 5_000, "model": "m1"},
+        update_context_labels=True,
+    )
+    (event,) = [e for e in published if e.get("type") == "session.usage"]
+    assert event["context_tokens"] == 5_000
+    assert event["context_window"] == 200_000
+    assert event["compaction_window"] == 160_000
+
+
+def test_session_snapshot_carries_compaction_window(published: list[dict[str, Any]]) -> None:
+    """A reconnecting client seeds the ring from the snapshot, so it carries both windows."""
+    from omnigent.stores.conversation_store import Conversation
+
+    conv = Conversation(
+        id="s",
+        root_conversation_id="s",
+        parent_conversation_id=None,
+        agent_id="a",
+        created_at=0,
+        updated_at=0,
+    )
+    with_window = orchestration._build_session_response(
+        conv, [], "idle", context_window=1_000_000, last_total_tokens=1
+    )
+    assert with_window.context_window == 1_000_000
+    assert with_window.compaction_window == 800_000
+    unknown = orchestration._build_session_response(conv, [], "idle")
+    assert unknown.context_window is None
+    assert unknown.compaction_window is None

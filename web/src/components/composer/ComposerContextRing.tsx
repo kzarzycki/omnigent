@@ -19,8 +19,14 @@ export interface ContextFill {
   fraction: number;
   /** `fraction` as a whole percentage. */
   percent: number;
-  /** Used fraction of the model's full window, clamped to [0, 1]; `null` when it is unknown. */
+  /** Whole percentage of the model's full window, clamped to [0, 100]; `null` when unknown. */
   modelPercent: number | null;
+  /** Whole percentage of the compaction window, clamped to [0, 100]; `null` when unknown. */
+  compactionPercent: number | null;
+}
+
+function toPercent(used: number, window: number): number {
+  return Math.round(Math.min(Math.max(used / window, 0), 1) * 100);
 }
 
 /**
@@ -46,8 +52,8 @@ export function computeContextFill(
     basis: useCompaction || modelWindow === null ? "compaction" : "model",
     fraction,
     percent: Math.round(fraction * 100),
-    modelPercent:
-      modelWindow === null ? null : Math.round(Math.min(tokensUsed / modelWindow, 1) * 100),
+    modelPercent: modelWindow === null ? null : toPercent(tokensUsed, modelWindow),
+    compactionPercent: compaction === null ? null : toPercent(tokensUsed, compaction),
   };
 }
 
@@ -87,7 +93,8 @@ export function ComposerContextRing({
   // Arc, %, label, and tooltip all encode context USED: a fresh session
   // shows an empty ring at 0% and the ring fills as context is consumed.
   const usedArc = fill.fraction * RING_CIRCUMFERENCE;
-  const canToggle = contextWindow != null && contextWindow > 0 && compactionWindow != null;
+  const canToggle =
+    contextWindow != null && contextWindow > 0 && compactionWindow != null && compactionWindow > 0;
   const label = toCompaction
     ? `${fill.percent}% of the way to autocompact`
     : `${fill.percent}% of context used`;
@@ -138,13 +145,22 @@ export function ComposerContextRing({
           {formatTokenCount(tokensUsed)} / {formatTokenCount(fill.denominator)} tokens
           {toCompaction ? " to autocompact" : ""}
         </p>
-        {contextWindow != null && contextWindow > 0 && (
+        {/* The other window, so both denominators are always visible. */}
+        {toCompaction && contextWindow != null && contextWindow > 0 && (
           <p
-            data-testid="composer-context-ring-model-window"
+            data-testid="composer-context-ring-secondary-window"
             className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground"
           >
-            Model window: {formatTokenCount(contextWindow)} tokens
-            {fill.modelPercent !== null ? ` (${fill.modelPercent}% used)` : ""}
+            Model window: {formatTokenCount(contextWindow)} tokens ({fill.modelPercent}% used)
+          </p>
+        )}
+        {!toCompaction && compactionWindow != null && compactionWindow > 0 && (
+          <p
+            data-testid="composer-context-ring-secondary-window"
+            className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground"
+          >
+            Autocompact window: {formatTokenCount(compactionWindow)} tokens (
+            {fill.compactionPercent}% to autocompact)
           </p>
         )}
         {canToggle && (

@@ -105,9 +105,29 @@ describe("ComposerContextRing", () => {
       await user.tab();
       expect(await screen.findByText("50% to autocompact")).toBeInTheDocument();
       expect(screen.getByText("400K / 800K tokens to autocompact")).toBeInTheDocument();
-      expect(screen.getByTestId("composer-context-ring-model-window")).toHaveTextContent(
+      expect(screen.getByTestId("composer-context-ring-secondary-window")).toHaveTextContent(
         "Model window: 1M tokens (40% used)",
       );
+    });
+
+    it("names the compaction window in the tooltip once toggled to the model window", async () => {
+      const user = userEvent.setup();
+      writeContextFillBasis("model");
+      renderCompactionRing(1_000_000, 800_000, 400_000);
+      await user.tab();
+      expect(await screen.findByText("40% context used")).toBeInTheDocument();
+      expect(screen.getByText("400K / 1M tokens")).toBeInTheDocument();
+      expect(screen.getByTestId("composer-context-ring-secondary-window")).toHaveTextContent(
+        "Autocompact window: 800K tokens (50% to autocompact)",
+      );
+    });
+
+    it("does not offer a toggle for a zero compaction window", async () => {
+      const user = userEvent.setup();
+      renderCompactionRing(1000, 0, 500);
+      await user.tab();
+      expect(await screen.findByText("50% context used")).toBeInTheDocument();
+      expect(screen.queryByText(/Click to measure/)).not.toBeInTheDocument();
     });
 
     it("falls back to the model window when no compaction window is reported", () => {
@@ -141,7 +161,7 @@ describe("ComposerContextRing", () => {
       renderCompactionRing(1_000_000, 800_000, 900_000);
       expect(screen.getByLabelText("100% of the way to autocompact")).toBeInTheDocument();
       await user.tab();
-      expect(screen.getByTestId("composer-context-ring-model-window")).toHaveTextContent(
+      expect(screen.getByTestId("composer-context-ring-secondary-window")).toHaveTextContent(
         "(90% used)",
       );
     });
@@ -170,7 +190,12 @@ describe("computeContextFill", () => {
   });
 
   it("never goes negative or past 100%", () => {
-    expect(computeContextFill(-5, 1000, 800, "compaction")?.fraction).toBe(0);
+    expect(computeContextFill(-5, 1000, 800, "compaction")).toMatchObject({
+      fraction: 0,
+      percent: 0,
+      modelPercent: 0,
+      compactionPercent: 0,
+    });
     expect(computeContextFill(5000, 1000, 800, "compaction")?.fraction).toBe(1);
   });
 });
