@@ -410,6 +410,67 @@ def test_find_catalog_models_family_fallback_handles_dates_and_dotted_versions(
     assert [match.name for match in find_catalog_models(model_id)] == expected_names
 
 
+def test_find_catalog_models_family_match_does_not_mix_in_openrouter_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A primary-vendor family match is returned alone, like an exact match."""
+    from omnigent.llms.context_window import fetch_model_pricing
+
+    def _priced(cache_write: float) -> dict[str, Any]:
+        return {
+            "mode": "chat",
+            "pricing": {
+                "input_per_million_tokens": 1.0,
+                "output_per_million_tokens": 2.0,
+                "cache_write_per_million_tokens": cache_write,
+            },
+        }
+
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "gemini",
+        {"schema_version": "1.0", "models": {"gemini-4-hydrogen-lite": _priced(1.5)}},
+    )
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "openrouter",
+        {
+            "schema_version": "1.0",
+            "models": {"google/gemini-4-hydrogen-pro": _priced(3.0)},
+        },
+    )
+
+    matches = find_catalog_models("gemini-4-hydrogen-med")
+
+    assert [(match.provider, match.name) for match in matches] == [
+        ("gemini", "gemini-4-hydrogen-lite")
+    ]
+    pricing = fetch_model_pricing("gemini-4-hydrogen-med")
+    assert pricing is not None
+    assert pricing.cache_write_per_token == pytest.approx(1.5e-6)
+
+
+def test_find_catalog_models_family_match_falls_back_to_openrouter_when_primary_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenRouter still serves family matches when the primary vendor has none."""
+    monkeypatch.setitem(_FAKE_CATALOG, "gemini", {"schema_version": "1.0", "models": {}})
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "openrouter",
+        {
+            "schema_version": "1.0",
+            "models": {"google/gemini-4-hydrogen-pro": {"mode": "chat"}},
+        },
+    )
+
+    matches = find_catalog_models("gemini-4-hydrogen-med")
+
+    assert [(match.provider, match.name) for match in matches] == [
+        ("openrouter", "google/gemini-4-hydrogen-pro")
+    ]
+
+
 def test_fetch_model_pricing_prices_1m_marker_as_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

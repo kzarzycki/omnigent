@@ -797,9 +797,9 @@ def find_catalog_models(model: str) -> list[ModelInfo]:
     Claude ``[1m]`` marker is ignored.
 
     :param model: Provider-local, provider-qualified, or vendor-namespaced id.
-    :returns: One exact match, compatible family-prefix matches, or an empty list.
+    :returns: One exact match, the family-prefix matches of the first lookup
+        target that has any, or an empty list.
     """
-    family_matches: list[ModelInfo] = []
     for provider, lookup_id in _catalog_lookup_targets(model):
         models = get_models(provider)
         lookup_lower = lookup_id.lower()
@@ -817,7 +817,7 @@ def find_catalog_models(model: str) -> list[ModelInfo]:
         prefixes = {lookup_lower.rsplit("-", 1)[0]}
         if provider == "openrouter":
             prefixes.add(lookup_lower.rsplit("/", 1)[-1].rsplit("-", 1)[0])
-        family_matches.extend(
+        family_matches = [
             candidate
             for candidate in models
             if any(
@@ -828,8 +828,13 @@ def find_catalog_models(model: str) -> list[ModelInfo]:
                     candidate.name.rsplit("/", 1)[-1].lower(),
                 )
             )
-        )
-    return family_matches
+        ]
+        # Like an exact match, a family match from an earlier target wins: never
+        # mix it with a later fallback target (e.g. OpenRouter) that may price
+        # the same family differently.
+        if family_matches:
+            return family_matches
+    return []
 
 
 def get_chat_models(provider: str) -> list[ModelInfo]:
