@@ -6881,6 +6881,7 @@ async function rehydrateWindowOnReconnect(
     freshBlocks.filter((b) => b.ctx.itemId && !preGapIds.has(b.ctx.itemId)),
   );
   set((s) => {
+    const shellSettlement = recoverShellInputs(s, freshBlocks);
     const rid = s.activeResponse?.state === "streaming" ? s.activeResponse.responseId : null;
     const currentBlocks = withoutDeliveredSendFailureCards(
       withoutNativePreviews(s.blocks, snapshotNativeMessageIds),
@@ -6917,16 +6918,12 @@ async function rehydrateWindowOnReconnect(
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session),
-      ...recoverShellInputs(s, freshBlocks),
+      ...shellSettlement,
       // `session.input.consumed` is not replayed: a user message committed in the gap
       // arrives only inside the rehydrated window, so it must ack its optimistic bubble
       // here too. Native sessions skip the idle-clear, so a missed ack otherwise strands
       // the bubble at the tail, below the turn's tool calls.
-      ...recoveredPendingAck(
-        s,
-        recoverShellInputs(s, freshBlocks).pendingUserMessages,
-        freshBlocks,
-      ),
+      ...recoveredPendingAck(s, shellSettlement.pendingUserMessages, freshBlocks),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
       hasMoreHistory: fresh.hasMore,
@@ -6964,7 +6961,14 @@ export function recoveredPendingAck(
       !isSystemUserContent(b.content),
   ).length;
   if (recovered === 0 || pending.length === 0) return {};
-  return { pendingUserMessages: pending.slice(recovered) };
+  // An unsent draft was never POSTed, so no committed item can acknowledge it.
+  let left = recovered;
+  const kept = pending.filter((p) => {
+    if (left === 0 || p.initialDraft) return true;
+    left -= 1;
+    return false;
+  });
+  return { pendingUserMessages: kept };
 }
 
 /** A tool call or result's identity within its turn, e.g. ``resp_1/result/call_9``. */

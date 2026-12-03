@@ -18433,6 +18433,28 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     },
   );
 
+  it("acks the optimistic bubble when a window rehydrate recovers its message (#2935)", async () => {
+    const id = "conv_rehydrate_ack";
+    const pump = await startMissedEventPump(id, "idle");
+    const sent = userMessage(`${id}_sent`, "restore the old format");
+    const tools = Array.from({ length: 89 }, (_, i) => gapUser("tool", i));
+    seedSessionItems(id, [
+      pump.before,
+      sent,
+      ...tools.slice(1),
+      assistantMessage("resp_live", "done"),
+    ]);
+    const newestSink = () => pump.sinks.at(-1)!;
+
+    await advanceWithHeartbeats(newestSink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+    await advanceWithHeartbeats(newestSink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(pump.bound.get().pendingUserMessages).toEqual([]);
+    await pump.stop();
+  });
+
   it("reconnects after a drop that follows an unanswered reconnect history read", async () => {
     let itemsHang = true;
     const pump = await startMissedEventPump("conv_unanswered_backfill", "idle", {
@@ -26402,6 +26424,18 @@ describe("recoveredPendingAck (#2935)", () => {
       pendingUserMessages: { tempId: string }[];
     };
     expect(out.pendingUserMessages.map((p) => p.tempId)).toEqual(["t2"]);
+  });
+
+  it("keeps an unsent initialDraft and skips system markers", () => {
+    const pending = [
+      { tempId: "d", content: [text("draft")], initialDraft: {} },
+      bubble("t1", [text("sent")]),
+    ] as never;
+    const fresh = [user("s1", [text("[Request interrupted by user]")]), user("m1", [text("sent")])];
+    const out = recoveredPendingAck({ blocks: [] }, pending, fresh) as {
+      pendingUserMessages: { tempId: string }[];
+    };
+    expect(out.pendingUserMessages.map((p) => p.tempId)).toEqual(["d"]);
   });
 
   it("ignores messages already shown (live consumed already acked them)", () => {
