@@ -22,6 +22,7 @@ from click.testing import CliRunner
 import omnigent.cli as cli_mod
 from omnigent.cli import (
     _osudo_executable_argv,
+    _osudo_sudo_argv,
     _osudo_sudo_install_args,
     host_osudo_install,
 )
@@ -167,8 +168,9 @@ def test_interactive_runs_sudo_with_absolute_path_and_deletes_token(
     assert result.exception is None, result.output
     assert len(calls) == 1
     cmd = calls[0]
-    assert cmd[0] == "sudo" and cmd[1] == str(fake_omnigent.resolve())
-    assert cmd[2:5] == ["host", "osudo", "install"]
+    assert cmd[:3] == ["sudo", "env", "PYTHONDONTWRITEBYTECODE=1"]
+    assert cmd[3] == str(fake_omnigent.resolve())
+    assert cmd[4:7] == ["host", "osudo", "install"]
     assert seen == {"mode": 0o600, "body": "tok_secret\n"}
     assert len(non_root) == 1 and not Path(non_root[0]).exists()
 
@@ -209,7 +211,10 @@ def test_print_sudo_prints_absolute_command_and_keeps_file_for_root(
     result = _invoke("--print-sudo")
     assert result.exception is None, result.output
     assert not ran
-    assert f"sudo {fake_omnigent.resolve()} host osudo install" in result.output
+    assert (
+        f"sudo env PYTHONDONTWRITEBYTECODE=1 {fake_omnigent.resolve()} host osudo install"
+        in result.output
+    )
     assert "--delete-token-file" in result.output
     assert f"--token-file {non_root[0]}" in result.output
     assert Path(non_root[0]).exists()  # the root side deletes it
@@ -223,7 +228,22 @@ def test_non_interactive_falls_back_to_printing(
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
     result = _invoke()
     assert result.exception is None, result.output
-    assert not ran and "sudo /" in result.output and "--delete-token-file" in result.output
+    assert not ran and "sudo env PYTHONDONTWRITEBYTECODE=1 /" in result.output
+    assert "--delete-token-file" in result.output
+
+
+def test_print_sudo_python_module_fallback_passes_dash_b(
+    non_root: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli_mod, "_osudo_executable_argv", lambda: ["/v/bin/python", "-m", "omnigent"]
+    )
+    result = _invoke("--print-sudo")
+    assert result.exception is None, result.output
+    assert (
+        "sudo env PYTHONDONTWRITEBYTECODE=1 /v/bin/python -B -m omnigent host osudo"
+        in result.output
+    )
 
 
 def test_no_sudo_alias_and_wrapper_command_prints(
@@ -236,7 +256,7 @@ def test_no_sudo_alias_and_wrapper_command_prints(
     monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "mytool omni")
     result = _invoke()
     assert result.exception is None and not ran
-    assert "sudo mytool omni host osudo install" in result.output
+    assert "sudo env PYTHONDONTWRITEBYTECODE=1 mytool omni host osudo install" in result.output
 
 
 def test_root_side_delete_token_file_runs_even_when_install_fails(
@@ -392,3 +412,23 @@ def test_root_side_forwards_allow_all_to_install_osudo(
     )
     assert result.exit_code == 0, result.output
     assert captured["allow_all"] is True and captured["allowed_commands"] == []
+
+
+def test_osudo_sudo_argv_disables_bytecode_for_console_script() -> None:
+    argv = _osudo_sudo_argv(["/home/u/.local/bin/omnigent"], ["host", "osudo", "install"])
+    assert argv[:3] == ["sudo", "env", "PYTHONDONTWRITEBYTECODE=1"]
+    assert argv[3:] == ["/home/u/.local/bin/omnigent", "host", "osudo", "install"]
+
+
+def test_osudo_sudo_argv_passes_dash_b_for_python_module_fallback() -> None:
+    argv = _osudo_sudo_argv(["/venv/bin/python", "-m", "omnigent"], ["x"])
+    assert argv == [
+        "sudo",
+        "env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "/venv/bin/python",
+        "-B",
+        "-m",
+        "omnigent",
+        "x",
+    ]
