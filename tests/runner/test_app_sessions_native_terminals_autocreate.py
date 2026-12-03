@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import errno
 import json
 import logging
@@ -5852,7 +5853,12 @@ async def test_create_session_antigravity_auto_create_guard_skips_rotation_targe
         :returns: None.
         """
         del resource_registry, publish_event
-        assert _kwargs.get("agent_spec") == native_spec
+        # Native-harness sessions get a default caller_process os_env on top of
+        # the resolved spec; everything else must pass through unchanged.
+        launched_spec = _kwargs.get("agent_spec")
+        assert launched_spec.os_env is not None
+        assert launched_spec.os_env.type == "caller_process"
+        assert dataclasses.replace(launched_spec, os_env=None) == native_spec
         created.append(session_id)
 
     monkeypatch.setattr(
