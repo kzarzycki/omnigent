@@ -111,6 +111,24 @@ def metric_reader(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricRea
         ),
         (
             "Bash",
+            {"command": "cat test.py | pytest -q"},
+            "worker",
+            ("testing", "unit"),
+        ),
+        (
+            "Bash",
+            {"command": 'ssh runner "cat test.py | pytest -q"'},
+            "worker",
+            ("testing", "unit"),
+        ),
+        (
+            "Bash",
+            {"command": "pytest -q && pytest -q && playwright test"},
+            "worker",
+            ("e2e", "browser"),
+        ),
+        (
+            "Bash",
             {
                 "command": (
                     "cd /repo && git status && cat README.md && env CI=1 ssh runner 'pytest -q'"
@@ -304,3 +322,120 @@ async def test_orchestration_wires_tool_calls_usage_cost_and_usage_span(
     assert attrs["omnigent.activity"] == "testing"
     assert attrs["omnigent.subactivity"] == "unit"
     usage_metrics._instruments.cache_clear()
+
+
+def test_long_tool_duration_not_truncated_and_no_stale_cost_across_usage_updates(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    labels = {
+        "omnigent.role": "worker",
+        "omnigent.harness": "claude-native",
+        "omnigent.repo": "o/r",
+        "omnigent.project": "core",
+        "omnigent.user": "alice",
+    }
+    activity_metrics.set_session_context("s_long", labels=labels, excluded=False)
+    activity_metrics.observe_tool_call("s_long", "Bash", {"command": "pytest -q"}, "c1", now=10.0)
+    elapsed = activity_metrics.observe_tool_result("s_long", "c1", now=1811.0)
+    assert elapsed == pytest.approx(1801.0)
+
+    # First usage update attributes cost to testing.unit; subsequent tool-free updates must not.
+    assert activity_metrics.record_usage_cost("s_long", 0.50) == ("testing", "unit")
+    assert activity_metrics.record_usage_cost("s_long", 0.50) is None
+    assert activity_metrics.record_usage_cost("s_long", 0.50) is None
+
+    pts = _points(metric_reader)
+    assert pts[activity_metrics.SECONDS_METRIC_NAME][0][1] == pytest.approx(1801.0)
+    assert pts[activity_metrics.COST_METRIC_NAME][0][1] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+async def test_host_telemetry_toggle_invalidates_cached_exclusion_without_per_call_db(
+    metric_reader: InMemoryMetricReader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.harness_telemetry import (
+        HARNESS_TELEMETRY_LABEL_KEY,
+        HarnessTelemetrySetting,
+        record_host_harness_telemetry,
+    )
+
+    setting = HarnessTelemetrySetting(
+        endpoint="http://otel.invalid",
+        headers={},
+        users=frozenset(),
+        repos=("secret/repo",),
+        labels=frozenset(),
+        projects=frozenset(),
+        threads=frozenset(),
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: setting)
+
+    conv = SimpleNamespace(
+        id="conv_toggle",
+        root_conversation_id="conv_toggle",
+        labels={HARNESS_TELEMETRY_LABEL_KEY: "on", "omni.role": "worker"},
+        host_id=None,
+        agent_id=None,
+        project_id=None,
+        harness_override="codex-native",
+    )
+    lookups = 0
+
+    class _Store:
+        def get_conversation(self, sid: str) -> Any:
+            nonlocal lookups
+            lookups += 1
+            return conv if sid == "conv_toggle" else None
+
+        def set_labels(self, sid: str, updates: dict[str, str]) -> None:
+            if sid == "conv_toggle":
+                conv.labels.update(updates)
+
+    store = _Store()
+    monkeypatch.setattr(_globals, "_conversation_store", store)
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", None)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+
+    # Two calls while host telemetry is on perform only ONE store lookup.
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_toggle", "function_call", {"name": "Read", "arguments": "{}", "call_id": "a"}
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_toggle", "function_call", {"name": "Read", "arguments": "{}", "call_id": "b"}
+    )
+    assert lookups == 1
+
+    # Host turns telemetry off -> invalidates cached context -> next call is excluded.
+    class _Resp:
+        def __init__(self, enabled: bool) -> None:
+            self._enabled = enabled
+
+        def json(self) -> dict[str, bool]:
+            return {"harness_telemetry_enabled": self._enabled}
+
+    record_host_harness_telemetry(conv, _Resp(False), store)  # type: ignore[arg-type]
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_toggle",
+        "function_call",
+        {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "c"},
+    )
+    assert lookups == 2
+    pts = _points(metric_reader)
+    assert sum(v for _, v in pts[activity_metrics.CALLS_METRIC_NAME]) == 2
+
+    # Host turns telemetry back on -> invalidates cached context -> next call resumes tracking.
+    record_host_harness_telemetry(conv, _Resp(True), store)  # type: ignore[arg-type]
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_toggle",
+        "function_call",
+        {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "d"},
+    )
+    assert lookups == 3
+    pts2 = _points(metric_reader)
+    assert sum(v for _, v in pts2[activity_metrics.CALLS_METRIC_NAME]) == 3

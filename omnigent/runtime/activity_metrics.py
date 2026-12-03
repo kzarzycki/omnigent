@@ -41,7 +41,6 @@ COST_METRIC_NAME = "omnigent.activity.cost"
 # Bounded session and in-flight call caches; oldest entries are evicted past the cap.
 _MAX_TRACKED_SESSIONS = 2048
 _MAX_INFLIGHT_PER_SESSION = 256
-MAX_TOOL_SECONDS = 1800.0
 
 ACTIVITIES = frozenset(
     {
@@ -232,7 +231,6 @@ class _SessionState:
     excluded: bool = False
     inflight: OrderedDict[str, tuple[str, str, float]] = field(default_factory=OrderedDict)
     pending_weights: dict[tuple[str, str], float] = field(default_factory=dict)
-    last_active: tuple[str, str] | None = None
 
 
 _sessions: OrderedDict[str, _SessionState] = OrderedDict()
@@ -287,7 +285,19 @@ def set_session_context(
     if excluded:
         state.inflight.clear()
         state.pending_weights.clear()
-        state.last_active = None
+
+
+def invalidate_session_context(session_id: str, *, excluded: bool | None = None) -> None:
+    """Invalidate cached session labels/exclusion so the next observation refreshes them."""
+    state = _sessions.get(session_id)
+    if state is None:
+        return
+    state.labels = None
+    if excluded is not None:
+        state.excluded = excluded
+        if excluded:
+            state.inflight.clear()
+            state.pending_weights.clear()
 
 
 @lru_cache(maxsize=1)
@@ -313,23 +323,47 @@ def _instruments() -> tuple[Any, Any, Any]:
     )
 
 
-def _first_pipeline_stage(cmd_line: str) -> str:
+def _split_pipeline_stages(cmd_line: str) -> list[str]:
+    """Split a shell statement on unquoted single ``|`` pipe operators."""
+    stages: list[str] = []
+    buf: list[str] = []
     sq = dq = False
     i = 0
     n = len(cmd_line)
     while i < n:
         ch = cmd_line[i]
         if ch == "\\" and not sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd_line[i + 1])
             i += 2
             continue
         if ch == "'" and not dq:
             sq = not sq
-        elif ch == '"' and not sq:
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not sq:
             dq = not dq
-        elif ch == "|" and not sq and not dq:
-            return cmd_line[:i].strip()
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "|" and not sq and not dq:
+            if i + 1 < n and cmd_line[i + 1] == "|":
+                buf.append("||")
+                i += 2
+                continue
+            stage = "".join(buf).strip()
+            if stage:
+                stages.append(stage)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
         i += 1
-    return cmd_line.strip()
+    tail = "".join(buf).strip()
+    if tail:
+        stages.append(tail)
+    return stages
 
 
 def _split_shell_statements(cmd: str) -> list[str]:
@@ -518,7 +552,17 @@ def _classify_shell_stmt_items(
     stmt: str, role: str, *, _depth: int = 0
 ) -> list[tuple[str, str, bool]]:
     """Return ``[(activity, subactivity, is_test_probe), ...]`` for one shell statement."""
-    s = stmt.strip()
+    items: list[tuple[str, str, bool]] = []
+    for stage in _split_pipeline_stages(stmt):
+        items.extend(_classify_pipeline_stage_items(stage, role, _depth=_depth))
+    return items
+
+
+def _classify_pipeline_stage_items(
+    stage: str, role: str, *, _depth: int = 0
+) -> list[tuple[str, str, bool]]:
+    """Classify one unpiped shell command stage."""
+    s = stage.strip()
     if not s:
         return []
     s = re.sub(r"^(?:then|else|do|!|\()\s+", "", s)
@@ -534,11 +578,10 @@ def _classify_shell_stmt_items(
     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", s):
         return []
 
-    first_pipe = _first_pipeline_stage(s)
     try:
-        tokens = shlex.split(first_pipe)
+        tokens = shlex.split(s)
     except ValueError:
-        tokens = first_pipe.split()
+        tokens = s.split()
     if not tokens:
         return []
 
@@ -844,16 +887,22 @@ def _collect_shell_items(
         items = _classify_shell_stmt_items(st, role, _depth=_depth)
         if items:
             entries.append(items)
+
+    def _is_probe_entry(entry: list[tuple[str, str, bool]]) -> bool:
+        return any(it[2] for it in entry) and all(
+            it[2] or it[0] in ("research", "other") for it in entry
+        )
+
     out: list[tuple[str, str, bool]] = []
     i = 0
     n = len(entries)
     while i < n:
         items = entries[i]
         is_sleep = len(items) == 1 and items[0][0] == "waiting" and items[0][1] == "sync_poll"
-        if is_sleep and i + 1 < n and all(it[2] for it in entries[i + 1]):
+        if is_sleep and i + 1 < n and _is_probe_entry(entries[i + 1]):
             out.append(("testing", "detached_poll", False))
             j = i + 1
-            while j < n and all(it[2] for it in entries[j]):
+            while j < n and _is_probe_entry(entries[j]):
                 j += 1
             i = j
             continue
@@ -865,14 +914,13 @@ def _collect_shell_items(
 def _pick_dominant(items: list[tuple[str, str]]) -> tuple[str, str]:
     if not items:
         return ("research", "read")
-    scores: dict[tuple[str, str], float] = {}
-    for act, sub in items:
-        scores[(act, sub)] = scores.get((act, sub), 0.0) + _DOMINANCE_WEIGHTS.get(act, 1.0)
-    if len(scores) > 1 and ("other", "unknown") in scores:
-        other_w = scores[("other", "unknown")]
-        if sum(v for k, v in scores.items() if k != ("other", "unknown")) >= other_w:
-            del scores[("other", "unknown")]
-    return max(scores.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    counts: dict[tuple[str, str], int] = {}
+    for pair in items:
+        counts[pair] = counts.get(pair, 0) + 1
+    return max(
+        counts.items(),
+        key=lambda kv: (_DOMINANCE_WEIGHTS.get(kv[0][0], 0.0), kv[1], kv[0]),
+    )[0]
 
 
 def _parse_arguments(arguments: Any) -> tuple[dict[str, Any], str]:
@@ -1022,8 +1070,6 @@ def observe_tool_call(
     # Small floor ensures completion-only harnesses still attribute turn cost and spans.
     floor = 0.1 if act == "waiting" else 1.0
     state.pending_weights[(act, sub)] = state.pending_weights.get((act, sub), 0.0) + floor
-    if act != "waiting" or state.last_active is None:
-        state.last_active = (act, sub)
     return (act, sub)
 
 
@@ -1055,7 +1101,7 @@ def observe_tool_result(
         return None
     act, sub, start_ts = started
     ts = time.monotonic() if now is None else now
-    elapsed = min(max(0.0, ts - start_ts), MAX_TOOL_SECONDS)
+    elapsed = max(0.0, ts - start_ts)
     if elapsed > 0:
         base = state.labels if state.labels is not None else _normalize_labels(None)
         _, seconds, _ = _instruments()
@@ -1096,8 +1142,6 @@ def record_usage_cost(
     # Prefer active categories over blocking waits when attributing LLM cost and spans.
     active_pending = {k: v for k, v in pending.items() if k[0] != "waiting" and v > 0}
     weights = active_pending or {k: v for k, v in pending.items() if v > 0}
-    if not weights and state is not None and state.last_active is not None:
-        weights = {state.last_active: 1.0}
     if not weights:
         return None
 
