@@ -6961,14 +6961,20 @@ export function recoveredPendingAck(
       !isSystemUserContent(b.content),
   ).length;
   if (recovered === 0 || pending.length === 0) return {};
-  // An unsent draft was never POSTed, so no committed item can acknowledge it.
-  let left = recovered;
-  const kept = pending.filter((p) => {
+  return { pendingUserMessages: withoutAckedBubbles(pending, recovered) };
+}
+
+/**
+ * Drop the first `count` sent bubbles, FIFO. An unsent draft was never POSTed,
+ * so no committed item can acknowledge it: it is kept and not counted.
+ */
+function withoutAckedBubbles(pending: PendingUserMessage[], count: number): PendingUserMessage[] {
+  let left = count;
+  return pending.filter((p) => {
     if (left === 0 || p.initialDraft) return true;
     left -= 1;
     return false;
   });
-  return { pendingUserMessages: kept };
 }
 
 /** A tool call or result's identity within its turn, e.g. ``resp_1/result/call_9``. */
@@ -7182,7 +7188,10 @@ async function reconcileOnReconnect(
       (b) => b.type === "user_message" && !isSystemUserContent(b.content),
     ).length;
     if (recoveredUserInputs > 0) {
-      patch.pendingUserMessages = shellSettlement.pendingUserMessages.slice(recoveredUserInputs);
+      patch.pendingUserMessages = withoutAckedBubbles(
+        shellSettlement.pendingUserMessages,
+        recoveredUserInputs,
+      );
     }
     let nextBlocks = reconciledBlocks;
     if (unseen.length > 0) {
