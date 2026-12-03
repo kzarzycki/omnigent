@@ -2133,9 +2133,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_labels(session, conversation_id, stable_updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "set_labels", write)
-        from omnigent.runtime import activity_metrics
-
-        activity_metrics.invalidate_session_context(conversation_id)
 
     def set_session_state(
         self,
