@@ -1440,3 +1440,52 @@ def test_rejoined_server_tool_pair_keeps_its_response_message_id() -> None:
         "content": [call, result],
         "id": "msg_pair",
     }
+
+
+@pytest.mark.asyncio
+async def test_genuine_compaction_then_stop_same_poll_completes_and_never_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A genuine compact SessionStart followed by Stop in one poll persists the boundary.
+
+    The Stop is recorded after the dated PreCompact token, so only the in-order
+    hook processing (completion consumes the token first) keeps the turn-boundary
+    dismissal from posting ``failed``.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
+    entries = _transcript()
+    bridge, transcript = _write_transcript(tmp_path, monkeypatch, entries)
+    forwarder._write_compaction_state(
+        bridge,
+        forwarder.CompactionForwardState(
+            pending=forwarder._PendingCompaction(seq=1, seen_at=time.time() - 60),
+            last_seq=1,
+        ),
+    )
+    for event in (
+        {"hook_event_name": "SessionStart", "source": "compact"},
+        {"hook_event_name": "Stop"},
+    ):
+        record_hook_event(
+            bridge,
+            {**event, "session_id": _EXTERNAL_SESSION_ID, "transcript_path": str(transcript)},
+        )
+    posted: list[dict[str, Any]] = []
+    tracker = _PostRetryTracker(base_delay_s=0, max_delay_s=0)
+
+    await _poll_completion_hooks(
+        bridge, posted, forwarder.HookForwardState(event_cursor=0, byte_offset=0), tracker
+    )
+
+    compaction_statuses = [
+        e["data"]["status"] for e in posted if e["type"] == "external_compaction_status"
+    ]
+    assert any(e["type"] == "compaction" for e in posted), posted
+    assert compaction_statuses == ["completed"], posted
+    # The Stop edge itself was processed, so the absence of ``failed`` is meaningful.
+    assert any(
+        e["type"] == "external_session_status" and e["data"]["status"] == "idle" for e in posted
+    ), posted
+    assert forwarder._read_compaction_state(bridge).pending is None

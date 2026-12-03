@@ -1031,6 +1031,13 @@ class _ForwardDedupeState:
     # whose ``PreCompact`` was missed from later hijacking an unrelated
     # genuine compaction's token.
     pending_compaction_dismiss_seq: int | None = None
+    # PreCompact token seq whose boundary persist is still being retried (a
+    # transcript or hook completion signal was seen but its POST has not
+    # succeeded). A turn boundary must not dismiss it as "never compacted".
+    compaction_held_seq: int | None = None
+    # True for a poll that forwards hooks without reading the transcript, so a
+    # genuine compaction summary may be unread: no turn-boundary dismissal.
+    transcript_unreadable_poll: bool = False
     # /btw side-chat relay. The overlay is never persisted (transcript,
     # deltas and hooks are all empty for it), so it is scraped read-only from
     # the shared pane capture. ``posted_btw_keys`` rings the (question, answer)
@@ -1667,6 +1674,7 @@ async def forward_claude_transcript_to_session(
                         # Reads of an unusable transcript would raise and restart this
                         # loop, so the poll forwards hook records only; the saved
                         # transcript cursor is left untouched for when the file is usable.
+                        dedupe.transcript_unreadable_poll = True
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -1683,6 +1691,7 @@ async def forward_claude_transcript_to_session(
                             hooks_cutoff_byte_offset=None,
                         )
                     elif transcript_path is not None:
+                        dedupe.transcript_unreadable_poll = False
                         state = await _ensure_state_for_transcript(
                             bridge_dir=bridge_dir,
                             state=state,
@@ -4952,6 +4961,13 @@ async def _forward_available_status_events(
             if record.event_name == "UserPromptSubmit" and not _is_subagent_hook_record(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
+                await _dismiss_stranded_precompact_at_turn_boundary(
+                    client,
+                    session_id=session_id,
+                    bridge_dir=bridge_dir,
+                    record=record,
+                    dedupe=dedupe,
+                )
                 dedupe.prompt_submit_cursor = record.event_cursor
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
@@ -5130,7 +5146,10 @@ async def _forward_available_status_events(
                                         _http_status_for_log(http_exc),
                                         extra={"session_id": session_id},
                                     )
-                                    # Fall through to advance the cursor.
+                                    # Fall through to advance the cursor; the transcript
+                                    # path may still complete this token, so keep a
+                                    # turn boundary from dismissing it.
+                                    dedupe.compaction_held_seq = seq
                                 else:
                                     _logger.warning(
                                         "Failed to persist compaction boundary (hook path); "
@@ -5228,6 +5247,18 @@ async def _forward_available_status_events(
             durable = next_durable
             await _write_hook_state_async(bridge_dir, durable)
             continue
+        if status in {"idle", "failed"} and not _is_subagent_hook_record(
+            record, parent_claude_session_ids=parent_claude_session_ids
+        ):
+            # The turn ended with a PreCompact still pending: Claude declined
+            # to compact, so no completion signal will ever arrive.
+            await _dismiss_stranded_precompact_at_turn_boundary(
+                client,
+                session_id=session_id,
+                bridge_dir=bridge_dir,
+                record=record,
+                dedupe=dedupe,
+            )
         if retry_tracker.retry_delay_s(retry_key) is not None:
             return durable
         failure_context: FailureContext | None = None
@@ -5896,6 +5927,9 @@ async def _forward_available_items(
             if not handled:
                 # Hard persist failure or active backoff — stop the batch
                 # here with the cursor before this item so it is retried.
+                # Remember the token so a same-poll Stop does not dismiss it.
+                held = _read_compaction_state(bridge_dir).pending
+                dedupe.compaction_held_seq = held.seq if held is not None else None
                 return updated
             # Post-compaction output continues the SAME turn (the
             # compaction card is the boundary) — drop any settle so the
@@ -8544,6 +8578,78 @@ async def _maybe_dismiss_stranded_compaction_spinner(
             exc_info=True,
             extra={"session_id": session_id},
         )
+
+
+async def _dismiss_stranded_precompact_at_turn_boundary(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    record: ClaudeHookRecord,
+    dedupe: _ForwardDedupeState | None = None,
+) -> None:
+    """
+    Clear a ``PreCompact`` token that a finished turn proves will never complete.
+
+    Claude fires ``PreCompact`` (e.g. ``trigger: "auto"``) and may then
+    decline to compact and finish the turn normally: no ``isCompactSummary``,
+    no ``SessionStart source=compact``, no refusal stdout. A ``Stop``,
+    ``StopFailure`` or later ``UserPromptSubmit`` recorded after the
+    ``PreCompact`` fired is then the last word, so drop the token and post
+    ``failed`` to clear the spinner without a "Conversation compacted" marker.
+
+    Safe for genuine compactions: the transcript phase runs before the hook
+    phase and hooks are processed in order, so a summary or compact
+    ``SessionStart`` that completed the token has already consumed it. A
+    boundary record older than the ``PreCompact`` (``recorded_at <= seen_at``)
+    or an undated token is left alone.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Omnigent session/conversation id.
+    :param bridge_dir: Native Claude bridge directory.
+    :param record: The main-session turn-boundary hook record.
+    :param dedupe: Forwarder dedupe state; a token whose boundary persist is
+        still retrying, or any token on a poll that could not read the
+        transcript, is left for the completion path.
+    :returns: None.
+    """
+    if dedupe is not None and dedupe.transcript_unreadable_poll:
+        return
+
+    def _stranded_seq() -> int | None:
+        state = _read_compaction_state(bridge_dir)
+        pending = state.pending
+        if pending is None or pending.seq in state.persisted_seqs:
+            return None
+        if pending.seen_at is None or record.recorded_at is None:
+            return None
+        if record.recorded_at <= pending.seen_at:
+            return None
+        if dedupe is not None and dedupe.compaction_held_seq == pending.seq:
+            return None
+        if not _compaction_identifiers_match(
+            pending,
+            claude_session_id=record.claude_session_id,
+            transcript_path=(
+                str(record.transcript_path) if record.transcript_path is not None else None
+            ),
+        ):
+            return None
+        return pending.seq
+
+    seq = await asyncio.to_thread(_stranded_seq)
+    if seq is None:
+        return
+    _logger.info(
+        "Claude turn ended with PreCompact never completing; dismissing spinner; "
+        "session=%s seq=%s hook=%s",
+        session_id,
+        seq,
+        record.event_name,
+    )
+    await _maybe_dismiss_stranded_compaction_spinner(
+        client, session_id=session_id, bridge_dir=bridge_dir, seq=seq
+    )
 
 
 async def _claim_standalone_completion(bridge_dir: Path) -> int | None:
