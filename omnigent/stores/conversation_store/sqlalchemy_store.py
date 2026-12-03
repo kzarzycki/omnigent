@@ -2133,6 +2133,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_labels(session, conversation_id, stable_updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "set_labels", write)
+        from omnigent.runtime import activity_metrics
+
+        activity_metrics.invalidate_session_context(conversation_id)
 
     def set_session_state(
         self,
@@ -2704,7 +2707,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                 return True
 
-            return run_write_transaction(self._session_immediate, "move_session", move_standalone)
+            moved = run_write_transaction(self._session_immediate, "move_session", move_standalone)
+            if moved:
+                from omnigent.runtime import activity_metrics
+
+                activity_metrics.invalidate_session_context(conversation_id)
+            return moved
         family_id = source.family_id
 
         def family_members(session: Session) -> list[str]:
@@ -2723,6 +2731,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel.key == PROJECT_LABEL_KEY,
                 )
             )
+
+        moved_ids: list[str] = []
 
         def write(session: Session) -> bool:
             self._lock_session_family(session, family_id)
@@ -2744,9 +2754,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(project_id=project_id)
             )
-            return cast(_RowCountResult, result).rowcount > 0
+            updated = cast(_RowCountResult, result).rowcount > 0
+            if updated:
+                moved_ids.clear()
+                moved_ids.extend(ids)
+            return updated
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
+        if changed:
+            from omnigent.runtime import activity_metrics
+
+            for moved_id in moved_ids or [conversation_id]:
+                activity_metrics.invalidate_session_context(moved_id)
         if changed and self._conv_engine is not self._engine:
             # Commit filing before deleting the only legacy copy in another database.
             def clear_labels(session: Session) -> None:
@@ -4527,6 +4546,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._conv_session_immediate, "delete_label", write)
+        from omnigent.runtime import activity_metrics
+
+        activity_metrics.invalidate_session_context(conversation_id)
 
     def replace_label_if(
         self,
@@ -4565,6 +4587,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             except IntegrityError:
                 # Another writer set the label first.
                 return False
+            from omnigent.runtime import activity_metrics
+
+            activity_metrics.invalidate_session_context(conversation_id)
             return True
         match = (
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -4584,7 +4609,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             result = cast("CursorResult[Any]", session.execute(statement))
             return result.rowcount > 0
 
-        return run_write_transaction(self._conv_session_immediate, "replace_label_if", write)
+        replaced = run_write_transaction(self._conv_session_immediate, "replace_label_if", write)
+        if replaced:
+            from omnigent.runtime import activity_metrics
+
+            activity_metrics.invalidate_session_context(conversation_id)
+        return replaced
 
     def clear_scheduled_run_label(
         self, conversation_id: str, run_id: str, *, pending_run_finished: bool = False
@@ -5699,6 +5729,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         else:
             meta = self._get_meta(conversation_id)
+        if label_updates or harness_override is not None or _unset_harness_override:
+            from omnigent.runtime import activity_metrics
+
+            activity_metrics.invalidate_session_context(conversation_id)
         return ConversationUpdateResult(
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,

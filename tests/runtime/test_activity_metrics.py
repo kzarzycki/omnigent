@@ -290,7 +290,7 @@ async def test_orchestration_wires_tool_calls_usage_cost_and_usage_span(
     monkeypatch.setattr(_globals, "_host_store", None)
     monkeypatch.setattr(_globals, "_agent_store", None)
     monkeypatch.setattr(_globals, "_project_store", None)
-    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c: "codex-native")
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
     monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
 
     await orchestration._observe_burn_rate_tool_call(
@@ -399,7 +399,7 @@ async def test_host_telemetry_toggle_invalidates_cached_exclusion_without_per_ca
     monkeypatch.setattr(_globals, "_host_store", None)
     monkeypatch.setattr(_globals, "_agent_store", None)
     monkeypatch.setattr(_globals, "_project_store", None)
-    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c: "codex-native")
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
     monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
 
     # Two calls while host telemetry is on perform only ONE store lookup.
@@ -439,3 +439,180 @@ async def test_host_telemetry_toggle_invalidates_cached_exclusion_without_per_ca
     assert lookups == 3
     pts2 = _points(metric_reader)
     assert sum(v for _, v in pts2[activity_metrics.CALLS_METRIC_NAME]) == 3
+
+
+@pytest.mark.asyncio
+async def test_store_label_and_project_mutations_invalidate_cached_exclusion(
+    metric_reader: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from omnigent.server.harness_telemetry import HarnessTelemetrySetting
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'activity_excl.db'}")
+    conv = store.create_conversation(labels={"omni.role": "worker"})
+    excluded_project_id = "11111111111111111111111111111111"
+    setting = HarnessTelemetrySetting(
+        endpoint="http://otel.invalid",
+        headers={},
+        users=frozenset(),
+        repos=(),
+        labels=frozenset({("env", "confidential")}),
+        projects=frozenset({excluded_project_id}),
+        threads=frozenset(),
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: setting)
+    monkeypatch.setattr(_globals, "_conversation_store", store)
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", None)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+
+    # Initial allowed call is recorded and caches the session context.
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "c1"}
+    )
+    assert activity_metrics.knows_session(conv.id)
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 1
+
+    # Server-side admin exclusion label written via set_labels invalidates cache immediately.
+    store.set_labels(conv.id, {"env": "confidential"})
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call",
+        {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "c2"},
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 1
+
+    # Removing the exclusion label via delete_label resumes tracking.
+    store.delete_label(conv.id, "env")
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call",
+        {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "c3"},
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 2
+
+    # Filing into an excluded project via set_conversation_project invalidates cache.
+    assert store.set_conversation_project(conv.id, excluded_project_id) is True
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "c4"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 2
+
+    # Unfiling from the excluded project resumes tracking.
+    assert store.set_conversation_project(conv.id, None) is True
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "c5"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 3
+
+    # In-flight call started before exclusion emits zero seconds once excluded before result.
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id,
+        "function_call",
+        {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "c6"},
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 4
+    store.set_labels(conv.id, {"env": "confidential"})
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call_output", {"call_id": "c6", "output": "ok"}
+    )
+    assert activity_metrics.SECONDS_METRIC_NAME not in _points(metric_reader)
+
+
+@pytest.mark.asyncio
+async def test_patch_session_labels_invalidates_activity_exclusion(
+    metric_reader: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Real HTTP PATCH /v1/sessions/{id} label updates invalidate cached activity exclusion."""
+    import httpx
+
+    from omnigent.server.app import create_app
+    from omnigent.server.harness_telemetry import HarnessTelemetrySetting
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    db_uri = f"sqlite:///{tmp_path / 'patch_activity_excl.db'}"
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+
+    class _NoopAgentCache:
+        def load(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("not called")
+
+    agent_id = "1" * 32
+    agent_store.create(agent_id, "agent-1", f"{agent_id}/{'c' * 64}")
+    app = create_app(
+        agent_store=agent_store,
+        file_store=file_store,
+        conversation_store=conv_store,
+        artifact_store=artifact_store,
+        agent_cache=_NoopAgentCache(),  # type: ignore[arg-type]
+    )
+    conv = conv_store.create_conversation(agent_id=agent_id, labels={"omni.role": "worker"})
+    setting = HarnessTelemetrySetting(
+        endpoint="http://otel.invalid",
+        headers={},
+        users=frozenset(),
+        repos=(),
+        labels=frozenset({("env", "confidential")}),
+        projects=frozenset(),
+        threads=frozenset(),
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: setting)
+    monkeypatch.setattr(_globals, "_conversation_store", conv_store)
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", None)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "p1"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 1
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.patch(
+            f"/v1/sessions/{conv.id}",
+            json={"labels": {"env": "confidential"}},
+        )
+        assert resp.status_code == 200, resp.text
+        assert not activity_metrics.knows_session(conv.id)
+
+        await orchestration._observe_burn_rate_tool_call(
+            conv.id,
+            "function_call",
+            {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "p2"},
+        )
+        assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 1
+
+        resp2 = await client.patch(
+            f"/v1/sessions/{conv.id}",
+            json={"labels": {"env": "public"}},
+        )
+        assert resp2.status_code == 200, resp2.text
+        assert not activity_metrics.knows_session(conv.id)
+
+        await orchestration._observe_burn_rate_tool_call(
+            conv.id,
+            "function_call",
+            {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "p3"},
+        )
+        assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 2
