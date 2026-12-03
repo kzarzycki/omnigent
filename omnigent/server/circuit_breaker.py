@@ -776,7 +776,7 @@ class CircuitBreaker:
         )
         delivered: list[str] = []
         if callable(warn_action) and targets:
-            message = _warn_message(trip)
+            message = _warn_message(trip, self.effective_for(trip.user_id).warn_prompt)
 
             async def deliver(session_id: str) -> bool:
                 return bool(await warn_action(session_id, message))
@@ -1306,13 +1306,28 @@ def _describe(trip: _Trip) -> str:
     )
 
 
-def _warn_message(trip: _Trip) -> str:
-    """Actionable warning injected into an active turn before the breaker fences it."""
+DEFAULT_WARN_GUIDANCE = (
+    "Focus on token efficiency from here: keep file reads targeted (read the lines you need, "
+    "not whole files), avoid redundant or repeated tool calls, keep command output concise, "
+    "and batch related commands together."
+)
+
+
+def _warn_message(trip: _Trip, guidance: str | None = None) -> str:
+    """
+    Actionable warning injected into an active turn before the breaker fences it.
+
+    The ``[Burn-rate circuit breaker warning]`` header, the metric summary and the fence notice
+    are always present; only the closing guidance sentence is configurable.
+
+    :param trip: The signal over its warn level.
+    :param guidance: A custom prompt that replaces :data:`DEFAULT_WARN_GUIDANCE`; ``None`` or
+        blank keeps the built-in token-efficiency guidance.
+    """
     return (
         f"[Burn-rate circuit breaker warning] {_describe(trip)}. "
         "If burn reaches the limit, this session will be interrupted and fenced. "
-        "Change strategy now: stop repeating failing calls, narrow or avoid large "
-        "redundant reads, batch remaining work, or summarize progress and pause cleanly."
+        f"{(guidance or '').strip() or DEFAULT_WARN_GUIDANCE}"
     )
 
 

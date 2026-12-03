@@ -57,7 +57,7 @@ async def test_user_overrides_and_admin_ceiling(tmp_path: Path) -> None:
             assert saved.status_code == 200, saved.text
             assert saved.json()["overrides"] == {"session": {"usd": 3.0}}
             assert saved.json()["effective"]["session"]["usd"] == 3.0
-            assert saved.json()["effective"]["session"]["raw_tokens"] == 2_000_000.0
+            assert saved.json()["effective"]["session"]["raw_tokens"] == 15_000_000.0
 
             # A looser limit, switching a limit off, or an audit downgrade is rejected...
             for body in (
@@ -174,7 +174,7 @@ def test_resolve_effective_clamps_a_looser_saved_value_to_the_ceiling() -> None:
     effective = resolve_effective(setting, saved, ceiling=True)
     assert effective.mode is BreakerMode.ENFORCE
     assert effective.session.usd == 5.0
-    assert effective.session.raw_tokens == 2_000_000.0
+    assert effective.session.raw_tokens == 15_000_000.0
     assert effective.session.weighted_tokens == 1000.0  # tighter: kept
     free = resolve_effective(setting, saved, ceiling=False)
     assert (free.mode, free.session.usd, free.session.raw_tokens) == (

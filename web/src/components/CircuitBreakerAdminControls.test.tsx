@@ -23,6 +23,7 @@ const CONFIG: AdminBreakerConfig = {
   enforce_ceiling: true,
   session: { usd: 5, weighted_tokens: 250000, raw_tokens: 2000000 },
   user: { usd: 12, weighted_tokens: 600000, raw_tokens: 5000000, quota_velocity_percent: 25 },
+  warn_prompt: null,
 };
 const LIVE: AdminCircuitBreaker = {
   effective: CONFIG,
@@ -30,6 +31,7 @@ const LIVE: AdminCircuitBreaker = {
   overridden: false,
   min_window_seconds: 60,
   max_window_seconds: 3600,
+  default_warn_prompt: "Focus on token efficiency.",
 };
 
 function renderControls() {
@@ -95,10 +97,51 @@ describe("CircuitBreakerAdminControls", () => {
       enforce_ceiling: false,
       session: { usd: 2.5, weighted_tokens: 250000, raw_tokens: null },
       user: { usd: 12, weighted_tokens: 600000, raw_tokens: 5000000, quota_velocity_percent: 25 },
+      warn_prompt: null,
     });
     expect(await screen.findByText("Saved. The new setting applies now.")).toBeInTheDocument();
     expect(screen.getByText(/instead of the server config/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reset to server config" })).toBeEnabled();
+  });
+
+  it("shows the default warning prompt as a placeholder and saves a custom one", async () => {
+    api.save.mockResolvedValue({
+      ...LIVE,
+      overridden: true,
+      effective: { ...CONFIG, warn_prompt: "Read less." },
+    });
+    renderControls();
+    await screen.findByRole("spinbutton", { name: "Rolling window (minutes)" });
+    const prompt = screen.getByRole("textbox", { name: "Warning prompt" });
+    expect(prompt).toHaveValue("");
+    expect(prompt).toHaveAttribute("placeholder", "Focus on token efficiency.");
+
+    fireEvent.change(prompt, { target: { value: "  Read less.  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(api.save).toHaveBeenCalledOnce());
+    expect(api.save.mock.calls[0][0]).toMatchObject({ warn_prompt: "Read less." });
+    await screen.findByText("Saved. The new setting applies now.");
+    expect(prompt).toHaveValue("Read less.");
+  });
+
+  it("clears a saved warning prompt by blanking it", async () => {
+    api.get.mockResolvedValue({
+      ...LIVE,
+      overridden: true,
+      effective: { ...CONFIG, warn_prompt: "Read less." },
+    });
+    api.save.mockResolvedValue(LIVE);
+    renderControls();
+    await screen.findByRole("spinbutton", { name: "Rolling window (minutes)" });
+    const prompt = screen.getByRole("textbox", { name: "Warning prompt" });
+    expect(prompt).toHaveValue("Read less.");
+
+    fireEvent.change(prompt, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(api.save).toHaveBeenCalledOnce());
+    expect(api.save.mock.calls[0][0]).toMatchObject({ warn_prompt: null });
   });
 
   it("refuses an invalid value without calling the server", async () => {
@@ -158,6 +201,7 @@ describe("updateOf", () => {
     mode: "audit" as const,
     windowMinutes: "10",
     ceiling: true,
+    warnPrompt: "",
     limits: {
       "session.usd": "5",
       "session.weighted_tokens": "",
@@ -176,7 +220,17 @@ describe("updateOf", () => {
       update: expect.objectContaining({
         window_seconds: 600,
         session: { usd: 5, weighted_tokens: null, raw_tokens: 2000000 },
+        warn_prompt: null,
       }),
+    });
+  });
+
+  it("trims the warning prompt and sends blank as null", () => {
+    expect(updateOf({ ...form, warnPrompt: "  Be terse. " }, bounds)).toEqual({
+      update: expect.objectContaining({ warn_prompt: "Be terse." }),
+    });
+    expect(updateOf({ ...form, warnPrompt: " \n" }, bounds)).toEqual({
+      update: expect.objectContaining({ warn_prompt: null }),
     });
   });
 

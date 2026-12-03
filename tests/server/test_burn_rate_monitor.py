@@ -256,14 +256,14 @@ def test_setting_defaults_and_validation() -> None:
     assert setting.mode is BreakerMode.AUDIT
     assert (setting.window_seconds, setting.warn_ratio) == (600.0, 0.7)
     assert (setting.escalation_grace_seconds, setting.settle_seconds) == (30.0, 5.0)
-    assert (setting.session.usd, setting.session.weighted_tokens) == (5.0, 250_000.0)
-    assert setting.session.raw_tokens == 2_000_000.0
+    assert (setting.session.usd, setting.session.weighted_tokens) == (5.0, 1_500_000.0)
+    assert setting.session.raw_tokens == 15_000_000.0
     assert (setting.retry.identical_calls, setting.retry.consecutive_errors) == (8, 10)
     assert setting.retry.window_seconds == 120.0
     assert (setting.user.usd, setting.user.weighted_tokens, setting.user.raw_tokens) == (
-        12.0,
-        600_000.0,
+        25.0,
         5_000_000.0,
+        50_000_000.0,
     )
     assert (setting.user.quota_velocity_percent, setting.user.quota_velocity_warn_percent) == (
         25.0,

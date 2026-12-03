@@ -24,6 +24,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason:
       "Circuit-breaker settings page: no catalog entry yet, so search can't reveal its controls.",
   },
+  "src/pages/CircuitBreakerSettings.tsx › CircuitBreakerSettings › Textarea": {
+    count: 1,
+    reason:
+      "Circuit-breaker settings page: no catalog entry yet, so search can't reveal its controls.",
+  },
   "src/pages/CircuitBreakerSettings.tsx › CircuitBreakerSettings › select": {
     count: 1,
     reason:

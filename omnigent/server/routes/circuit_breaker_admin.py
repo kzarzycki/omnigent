@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, local_single_user_enabled
 from omnigent.server.burn_rate_config import MAX_WINDOW_SECONDS
+from omnigent.server.circuit_breaker import DEFAULT_WARN_GUIDANCE
 from omnigent.server.circuit_breaker_admin import (
     MIN_WINDOW_SECONDS,
     AdminOverrideError,
@@ -40,6 +41,7 @@ class AdminBreakerConfig(BaseModel):
     :param enforce_ceiling: Whether users may only tighten the limits.
     :param session: Per session signal, a limit, or ``null`` when the signal is off.
     :param user: The same for the user signals.
+    :param warn_prompt: Custom warning guidance, or ``null`` for the built-in default.
     """
 
     mode: Literal["off", "audit", "enforce"]
@@ -47,6 +49,7 @@ class AdminBreakerConfig(BaseModel):
     enforce_ceiling: bool
     session: dict[str, float | None]
     user: dict[str, float | None]
+    warn_prompt: str | None = None
 
 
 class AdminCircuitBreaker(BaseModel):
@@ -57,6 +60,7 @@ class AdminCircuitBreaker(BaseModel):
     :param overridden: Whether an admin's saved override is on the config.
     :param min_window_seconds: The shortest window accepted.
     :param max_window_seconds: The longest window accepted.
+    :param default_warn_prompt: The built-in token-efficiency guidance, used when none is set.
     """
 
     effective: AdminBreakerConfig
@@ -64,6 +68,7 @@ class AdminCircuitBreaker(BaseModel):
     overridden: bool
     min_window_seconds: float
     max_window_seconds: float
+    default_warn_prompt: str = DEFAULT_WARN_GUIDANCE
 
 
 class SetAdminCircuitBreaker(BaseModel):
@@ -75,6 +80,8 @@ class SetAdminCircuitBreaker(BaseModel):
     :param session: Per signal (``usd``, ``weighted_tokens``, ``raw_tokens``), a positive limit
         or ``null`` for off. A signal left out follows the config.
     :param user: The same, plus ``quota_velocity_percent``.
+    :param warn_prompt: Replaces the built-in token-efficiency warning guidance (at most 1000
+        characters); ``null`` or blank follows the config.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -86,6 +93,7 @@ class SetAdminCircuitBreaker(BaseModel):
     enforce_ceiling: bool | None = None
     session: dict[str, _Limit] = Field(default_factory=dict)
     user: dict[str, _Limit] = Field(default_factory=dict)
+    warn_prompt: str | None = None
 
 
 def create_circuit_breaker_admin_router(

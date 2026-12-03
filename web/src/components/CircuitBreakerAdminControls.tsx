@@ -10,6 +10,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { useCircuitBreakerAdmin } from "@/hooks/useCircuitBreakerAdmin";
 import type {
   AdminBreakerConfig,
@@ -24,7 +25,7 @@ import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/Settin
 type Mode = AdminBreakerConfig["mode"];
 type Part = Exclude<
   keyof typeof CIRCUIT_BREAKER_ADMIN_ENTRY.parts,
-  "window" | "ceiling" | "save" | "reset" | "retry"
+  "window" | "ceiling" | "warn-prompt" | "save" | "reset" | "retry"
 >;
 
 const MODES: { id: Mode; label: string; description: string }[] = [
@@ -103,7 +104,12 @@ interface Form {
   windowMinutes: string;
   ceiling: boolean;
   limits: Record<string, string>;
+  /** The custom warning guidance; blank uses the built-in default. */
+  warnPrompt: string;
 }
+
+/** The most characters the server accepts in a warning prompt. */
+const WARN_PROMPT_MAX_CHARS = 1000;
 
 const limitKey = (scope: string, signal: string) => `${scope}.${signal}`;
 
@@ -118,6 +124,7 @@ function formOf(config: AdminBreakerConfig): Form {
     windowMinutes: String(config.window_seconds / 60),
     ceiling: config.enforce_ceiling,
     limits,
+    warnPrompt: config.warn_prompt ?? "",
   };
 }
 
@@ -126,6 +133,7 @@ function sameForm(a: Form, b: Form): boolean {
     a.mode === b.mode &&
     a.windowMinutes.trim() === b.windowMinutes.trim() &&
     a.ceiling === b.ceiling &&
+    a.warnPrompt.trim() === b.warnPrompt.trim() &&
     LIMITS.every(({ scope, signal }) => {
       const key = limitKey(scope, signal);
       return a.limits[key].trim() === b.limits[key].trim();
@@ -174,6 +182,7 @@ export function updateOf(
       enforce_ceiling: form.ceiling,
       session,
       user,
+      warn_prompt: form.warnPrompt.trim() === "" ? null : form.warnPrompt.trim(),
     },
   };
 }
@@ -379,6 +388,22 @@ export function CircuitBreakerAdminControls() {
               )}
             </div>
           ))}
+          <div className="flex flex-col gap-2 border-t border-border pt-4">
+            <SettingsLabel
+              label="Warning prompt"
+              description="What a session is told when it nears a limit, after the metric summary. Leave blank for the built-in token-efficiency guidance. Users can set their own."
+            />
+            <Textarea
+              {...settingsControlProps(CIRCUIT_BREAKER_ADMIN_ENTRY, "warn-prompt")}
+              rows={3}
+              maxLength={WARN_PROMPT_MAX_CHARS}
+              placeholder={data.default_warn_prompt ?? ""}
+              value={form.warnPrompt}
+              disabled={pending}
+              onChange={(event) => edit({ warnPrompt: event.target.value })}
+              componentId="settings.admin.circuit_breaker.warn_prompt"
+            />
+          </div>
           <div className="flex flex-col gap-2 border-t border-border pt-4">
             <div className="flex flex-wrap items-center gap-2">
               <Button

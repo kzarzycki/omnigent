@@ -3,6 +3,7 @@ import { CircuitBreakerControls } from "@/components/blocks/CircuitBreakerContro
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import {
   clearSnooze,
   getCircuitBreakerSettings,
@@ -51,6 +52,9 @@ const MODE_DESCRIPTION =
 
 const DEFAULT_WINDOW_SECONDS = 600;
 
+/** The most characters the server accepts in a warning prompt. */
+const WARN_PROMPT_MAX_CHARS = 1000;
+
 /** The window as words ("10 minutes") and as a short unit ("10m"). */
 function describeWindow(seconds: number): { long: string; short: string } {
   const units: [number, string, string][] = [
@@ -77,6 +81,8 @@ interface FormState {
   mode: ModeChoice;
   limits: Record<BreakerScope, Record<string, string>>;
   off: Record<BreakerScope, Record<string, boolean>>;
+  /** The user's own warning guidance; blank follows the server. */
+  warnPrompt: string;
 }
 
 function labelOf(signal: string): string {
@@ -96,6 +102,7 @@ function formFromSettings(settings: Settings): FormState {
     mode: settings.mode ?? "follow",
     limits: { session: {}, user: {} },
     off: { session: {}, user: {} },
+    warnPrompt: settings.warn_prompt ?? "",
   };
   for (const scope of SCOPES) {
     for (const signal of SCOPE_SIGNALS[scope]) {
@@ -135,7 +142,14 @@ function updateFromForm(form: FormState): { update: Update } | { invalid: string
     if (Object.keys(entries).length > 0) overrides[scope] = entries;
   }
   if (invalid.length > 0) return { invalid };
-  return { update: { mode: form.mode === "follow" ? null : form.mode, overrides } };
+  const warnPrompt = form.warnPrompt.trim();
+  return {
+    update: {
+      mode: form.mode === "follow" ? null : form.mode,
+      overrides,
+      warn_prompt: warnPrompt === "" ? null : warnPrompt,
+    },
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -249,6 +263,7 @@ export function CircuitBreakerSettings() {
   const [listError, setListError] = useState<string | null>(null);
   const [clearing, setClearing] = useState<string | null>(null);
   const modeId = useId();
+  const warnPromptId = useId();
   const mountedRef = useRef(false);
 
   useEffect(() => {
@@ -432,6 +447,28 @@ export function CircuitBreakerSettings() {
           </option>
           <option value="enforce">Enforce</option>
         </select>
+      </div>
+
+      <div className="flex flex-col gap-2" data-testid="circuit-breaker-warn-prompt">
+        <label htmlFor={warnPromptId} className="text-ui">
+          Warning prompt
+        </label>
+        <div className="text-sm text-muted-foreground">
+          What your sessions are told when they near a limit, after the metric summary. Leave blank
+          to{" "}
+          {settings.server_warn_prompt ? "follow the server's prompt" : "use the built-in default"}.
+        </div>
+        <Textarea
+          id={warnPromptId}
+          rows={3}
+          maxLength={WARN_PROMPT_MAX_CHARS}
+          placeholder={settings.server_warn_prompt ?? settings.default_warn_prompt ?? ""}
+          value={form.warnPrompt}
+          disabled={saving}
+          data-testid="circuit-breaker-warn-prompt-input"
+          onChange={(event) => editForm((draft) => ({ ...draft, warnPrompt: event.target.value }))}
+          componentId="settings.circuit_breaker.warn_prompt"
+        />
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
