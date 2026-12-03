@@ -22,6 +22,7 @@ from click.testing import CliRunner
 import omnigent.cli as cli_mod
 from omnigent.cli import (
     _osudo_executable_argv,
+    _osudo_sudo_argv,
     _osudo_sudo_install_args,
     host_osudo_install,
 )
@@ -167,8 +168,9 @@ def test_interactive_runs_sudo_with_absolute_path_and_deletes_token(
     assert result.exception is None, result.output
     assert len(calls) == 1
     cmd = calls[0]
-    assert cmd[0] == "sudo" and cmd[1] == str(fake_omnigent.resolve())
-    assert cmd[2:5] == ["host", "osudo", "install"]
+    assert cmd[:3] == ["sudo", "env", "PYTHONDONTWRITEBYTECODE=1"]
+    assert cmd[3] == str(fake_omnigent.resolve())
+    assert cmd[4:7] == ["host", "osudo", "install"]
     assert seen == {"mode": 0o600, "body": "tok_secret\n"}
     assert len(non_root) == 1 and not Path(non_root[0]).exists()
 
@@ -392,3 +394,23 @@ def test_root_side_forwards_allow_all_to_install_osudo(
     )
     assert result.exit_code == 0, result.output
     assert captured["allow_all"] is True and captured["allowed_commands"] == []
+
+
+def test_osudo_sudo_argv_disables_bytecode_for_console_script() -> None:
+    argv = _osudo_sudo_argv(["/home/u/.local/bin/omnigent"], ["host", "osudo", "install"])
+    assert argv[:3] == ["sudo", "env", "PYTHONDONTWRITEBYTECODE=1"]
+    assert argv[3:] == ["/home/u/.local/bin/omnigent", "host", "osudo", "install"]
+
+
+def test_osudo_sudo_argv_passes_dash_b_for_python_module_fallback() -> None:
+    argv = _osudo_sudo_argv(["/venv/bin/python", "-m", "omnigent"], ["x"])
+    assert argv == [
+        "sudo",
+        "env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "/venv/bin/python",
+        "-B",
+        "-m",
+        "omnigent",
+        "x",
+    ]

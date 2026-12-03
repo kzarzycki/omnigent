@@ -12473,6 +12473,21 @@ def _osudo_executable_argv() -> list[str]:
     return [os.path.abspath(sys.executable), "-m", "omnigent"]
 
 
+def _osudo_sudo_argv(exe: list[str], install_args: list[str]) -> list[str]:
+    """Build the ``sudo`` argv that runs the install as root without writing bytecode.
+
+    Root importing the user's uv-tool venv would otherwise leave root-owned
+    ``__pycache__`` dirs there, which break a later non-root ``uv tool install
+    --reinstall`` (kzarzycki/omnigent#2914). ``sudo`` resets the environment, so the
+    variable is set through ``env`` (works for the console script, whose shebang
+    can't take ``-B``); a ``python -m`` prefix also gets ``-B``.
+    """
+    prefix = list(exe)
+    if len(prefix) >= 2 and prefix[1] == "-m":
+        prefix.insert(1, "-B")
+    return ["sudo", "env", "PYTHONDONTWRITEBYTECODE=1", *prefix, *install_args]
+
+
 def _osudo_sudo_install_args(
     *,
     server: str,
@@ -12681,7 +12696,7 @@ def host_osudo_install(
                     f"Minted osudo token to {tmp_name} (mode 0600); running sudo ...", err=True
                 )
                 try:
-                    completed = subprocess.run(["sudo", *exe, *install_args], check=False)
+                    completed = subprocess.run(_osudo_sudo_argv(exe, install_args), check=False)
                 except FileNotFoundError as exc:
                     raise click.ClickException(
                         "sudo not found; rerun with --print-sudo and run the printed command "

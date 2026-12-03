@@ -153,8 +153,10 @@ def test_single_command_install_hands_sudo_an_absolute_path_and_cleans_up(
     assert code == 0, out
     args = (home / "sudo.log").read_text(encoding="utf-8").split()
     # secure_path hides ~/.local/bin: sudo must be given the absolute path, never bare "omnigent".
-    assert args[0] == str(home / ".local" / "bin" / "omnigent")
-    assert args[1:4] == ["host", "osudo", "install"]
+    # `env PYTHONDONTWRITEBYTECODE=1` keeps root from writing root-owned __pycache__ (#2914).
+    assert args[:2] == ["env", "PYTHONDONTWRITEBYTECODE=1"]
+    assert args[2] == str(home / ".local" / "bin" / "omnigent")
+    assert args[3:6] == ["host", "osudo", "install"]
     assert "--token-file" in args
     assert "--delete-token-file" not in args  # the CLI itself removes the file when it ran sudo
     listing = (home / "sudo.log.tokens").read_text(encoding="utf-8")
