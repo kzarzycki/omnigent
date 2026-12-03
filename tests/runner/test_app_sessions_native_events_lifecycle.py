@@ -1946,7 +1946,13 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
         launch_resolver.assert_not_called()
     else:
         assert launch_resolver.call_count == 2
-        launch_resolver.assert_called_with(model=None, spec=spec)
+        # Native-harness sessions get a default caller_process os_env on top of the
+        # resolved spec; everything else must pass through unchanged.
+        launch_spec = launch_resolver.call_args.kwargs["spec"]
+        assert launch_resolver.call_args.kwargs["model"] is None
+        assert launch_spec.os_env is not None
+        assert launch_spec.os_env.type == "caller_process"
+        assert replace(launch_spec, os_env=None) == spec
 
 
 @pytest.mark.asyncio
@@ -2073,7 +2079,12 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     assert second.json() == expected
     # Auto-create and both UI reads shared one launch-time live query, and
     # the store's fingerprint cache kept the probe to a single boot.
-    assert resolved_specs == [claude_spec]
+    # Native-harness sessions get a default caller_process os_env on top of the
+    # resolved spec; everything else must pass through unchanged.
+    assert len(resolved_specs) == 1
+    assert resolved_specs[0].os_env is not None
+    assert resolved_specs[0].os_env.type == "caller_process"
+    assert replace(resolved_specs[0], os_env=None) == claude_spec
     assert probe_calls == [1]
 
 
