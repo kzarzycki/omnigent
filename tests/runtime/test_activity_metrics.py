@@ -616,3 +616,102 @@ async def test_patch_session_labels_invalidates_activity_exclusion(
             {"name": "Bash", "arguments": '{"command":"pytest"}', "call_id": "p3"},
         )
         assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 2
+
+
+@pytest.mark.asyncio
+async def test_scheduled_run_and_alternate_label_writes_invalidate_cached_exclusion(
+    metric_reader: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Scheduled-run, CAS, and update_conversation label mutations invalidate cached exclusion."""
+    from omnigent.server.harness_telemetry import HarnessTelemetrySetting
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'sched_activity_excl.db'}")
+    conv = store.create_conversation(labels={"omni.role": "worker"})
+    setting = HarnessTelemetrySetting(
+        endpoint="http://otel.invalid",
+        headers={},
+        users=frozenset(),
+        repos=(),
+        labels=frozenset(
+            {
+                (SCHEDULED_TASK_RUN_LABEL_KEY, "run_excl"),
+                ("tier", "secret"),
+            }
+        ),
+        projects=frozenset(),
+        threads=frozenset(),
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: setting)
+    monkeypatch.setattr(_globals, "_conversation_store", store)
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", None)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+
+    # Initial allowed call caches session context.
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s1"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 1
+
+    # Scheduled run begin sets an excluded run label -> immediately suppresses tracking.
+    store.update_scheduled_run_label(conv.id, "run_excl", action="begin")
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s2"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 1
+
+    # Rollback restores previous (non-excluded) label -> resumes tracking.
+    store.update_scheduled_run_label(conv.id, "run_excl", action="rollback")
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s3"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 2
+
+    # Begin + commit + clear_scheduled_run_label suppresses then resumes tracking.
+    store.update_scheduled_run_label(conv.id, "run_excl", action="begin")
+    store.update_scheduled_run_label(conv.id, "run_excl", action="commit")
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s4"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 2
+    assert store.clear_scheduled_run_label(conv.id, "run_excl") is True
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s5"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 3
+
+    # replace_label_if (CAS insert + CAS delete) invalidates cache.
+    assert store.replace_label_if(conv.id, "tier", expected=None, value="secret") is True
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s6"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 3
+    assert store.replace_label_if(conv.id, "tier", expected="secret", value=None) is True
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s7"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 4
+
+    # update_conversation_with_changes(label_updates=...) invalidates cache.
+    assert (
+        store.update_conversation_with_changes(conv.id, label_updates={"tier": "secret"})
+        is not None
+    )
+    assert not activity_metrics.knows_session(conv.id)
+    await orchestration._observe_burn_rate_tool_call(
+        conv.id, "function_call", {"name": "Read", "arguments": "{}", "call_id": "s8"}
+    )
+    assert sum(v for _, v in _points(metric_reader)[activity_metrics.CALLS_METRIC_NAME]) == 4

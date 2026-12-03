@@ -779,6 +779,16 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
 
 
+def _invalidate_activity_context(*conversation_ids: str) -> None:
+    """Drop cached activity telemetry context after a label or project commit."""
+    if not conversation_ids:
+        return
+    from omnigent.runtime import activity_metrics
+
+    for conversation_id in dict.fromkeys(conversation_ids):
+        activity_metrics.invalidate_session_context(conversation_id)
+
+
 def _upsert_labels(
     session: Session,
     conversation_id: str,
@@ -2133,9 +2143,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_labels(session, conversation_id, stable_updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "set_labels", write)
-        from omnigent.runtime import activity_metrics
-
-        activity_metrics.invalidate_session_context(conversation_id)
+        _invalidate_activity_context(conversation_id)
 
     def set_session_state(
         self,
@@ -2479,6 +2487,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             target_meta.family_id = family_id
 
         run_write_transaction(self._session_immediate, "create_sibling_membership", write)
+        affected_ids: set[str] = {source_id, session_id}
         if self._conv_engine is not self._engine:
             # Commit membership before moving pins in a separate database.
             def finish_labels(session: Session) -> None:
@@ -2502,10 +2511,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                         promote_pin=initialize_labels,
                         project_id=source_meta.project_id,
                     )
+                affected_ids.update(members)
                 # Clear only after the separate label transaction commits.
                 family_lock.value = "{}"
 
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
+        _invalidate_activity_context(*affected_ids)
 
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None
@@ -2549,6 +2560,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
         run_write_transaction(self._session_immediate, "move_session_nest", write)
+        _invalidate_activity_context(session_id)
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         value = _prepare_label_updates({PINNED_LABEL_KEY: value})[PINNED_LABEL_KEY]
@@ -2557,6 +2569,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
         family_id = source.family_id
         key = family_pinned_label_key(user_id)
+
+        pinned_ids: list[str] = []
 
         def write(session: Session) -> None:
             self._lock_session_family(session, family_id)
@@ -2576,8 +2590,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.key == key,
                         )
                     )
+            pinned_ids.clear()
+            pinned_ids.extend(ids)
 
         run_write_transaction(self._session_immediate, "pin_session_family", write)
+        _invalidate_activity_context(*(pinned_ids or [session_id]))
 
     def _require_family_representative(
         self, session: Session, ids: list[str], source_id: str, family_id: str
@@ -2709,9 +2726,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             moved = run_write_transaction(self._session_immediate, "move_session", move_standalone)
             if moved:
-                from omnigent.runtime import activity_metrics
-
-                activity_metrics.invalidate_session_context(conversation_id)
+                _invalidate_activity_context(conversation_id)
             return moved
         family_id = source.family_id
 
@@ -2762,10 +2777,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed:
-            from omnigent.runtime import activity_metrics
-
-            for moved_id in moved_ids or [conversation_id]:
-                activity_metrics.invalidate_session_context(moved_id)
+            _invalidate_activity_context(*(moved_ids or [conversation_id]))
         if changed and self._conv_engine is not self._engine:
             # Commit filing before deleting the only legacy copy in another database.
             def clear_labels(session: Session) -> None:
@@ -3452,9 +3464,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             _write_session_recovery(session, conversation_id, recovery)
             return True
 
-        return run_write_transaction(
+        replaced = run_write_transaction(
             self._conv_session_immediate, "replace_session_recovery", write
         )
+        if replaced:
+            _invalidate_activity_context(conversation_id)
+        return replaced
 
     def admit_session_recovery(self, conversation_id: str, expected: SessionRecovery) -> bool:
         """Order turn admission against binding changes and accepted input."""
@@ -4062,11 +4077,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
-        def write(session: Session) -> list[ConversationItem]:
+        def write(session: Session) -> tuple[list[ConversationItem], bool]:
             # Built fresh on every attempt: a CockroachDB 40001 replay must
             # re-run the dedup probe against a fresh snapshot and rebuild the
             # result list rather than appending to a previous attempt's.
             persisted: list[ConversationItem] = []
+            labels_mutated = False
             # Lock the conversation row to serialize position writes.
             # On PostgreSQL this is a row-level FOR UPDATE lock; on
             # SQLite the database-level lock already serializes.
@@ -4117,11 +4133,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # retry must not make an old conversation look active.
                     # Membership (not a length compare) so a batch repeating
                     # one persisted stable id still counts as pure.
-                    return [
-                        deduped_by_id[item.stable_id]
-                        for item in items
-                        if item.stable_id is not None
-                    ]
+                    return (
+                        [
+                            deduped_by_id[item.stable_id]
+                            for item in items
+                            if item.stable_id is not None
+                        ],
+                        False,
+                    )
 
             has_new_input = any(
                 index in input_candidates and item.stable_id not in existing_by_id
@@ -4165,6 +4184,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             else None
                         )
                         _write_session_recovery(session, conversation_id, recovery)
+                        labels_mutated = True
                     if item.stable_id is not None:
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
@@ -4302,21 +4322,26 @@ class SqlAlchemyConversationStore(ConversationStore):
             if row_values:
                 session.execute(insert(SqlConversationItem), row_values)
             insert_fts_bulk(session, fts_rows)
-            self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
-            self._record_scheduled_run_activity(session, conversation_id, fresh_items, now)
+            if self._fold_latest_activity_error(session, conversation_id, fresh_items, now):
+                labels_mutated = True
+            if self._record_scheduled_run_activity(session, conversation_id, fresh_items, now):
+                labels_mutated = True
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
             if conv_row is not None:
                 conv_row.next_position = next_pos
 
-            return persisted
+            return persisted, labels_mutated
 
-        return run_write_transaction(
+        persisted_items, mutated = run_write_transaction(
             self._conv_session_immediate,
             "append_conversation_items",
             write,
         )
+        if mutated:
+            _invalidate_activity_context(conversation_id)
+        return persisted_items
 
     @staticmethod
     def _record_scheduled_run_activity(
@@ -4324,14 +4349,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         fresh_items: list[tuple[int, NewConversationItem]],
         stamp: int,
-    ) -> None:
+    ) -> bool:
         """Latch the session-creating run's activity independently of continuations."""
         if not any(
             item.type in {"function_call", "function_call_output", "reasoning", "native_tool"}
             or (item.type == "message" and getattr(item.data, "role", None) == "assistant")
             for _, item in fresh_items
         ):
-            return
+            return False
         labels = dict(
             session.execute(
                 select(SqlConversationLabel.key, SqlConversationLabel.value).where(
@@ -4356,6 +4381,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_prepared_labels(
                 session, conversation_id, {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id}, stamp
             )
+            return True
+        return False
 
     def _fold_latest_activity_error(
         self,
@@ -4363,7 +4390,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         fresh_items: list[tuple[int, NewConversationItem]],
         stamp: int,
-    ) -> None:
+    ) -> bool:
         """
         Fold newly inserted items into the latest-activity-error label.
 
@@ -4377,7 +4404,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         items = [item for _, item in fresh_items]
         if fold_activity_error(items) is None:
-            return
+            return False
         keys = (LATEST_ACTIVITY_ERROR_LABEL_KEY, LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY)
         stored = dict(
             session.execute(
@@ -4404,6 +4431,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         changed = {key: value for key, value in labels.items() if stored.get(key) != value}
         if changed:
             _upsert_prepared_labels(session, conversation_id, changed, stamp)
+            return True
+        return False
 
     def list_projects(
         self,
@@ -4546,9 +4575,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._conv_session_immediate, "delete_label", write)
-        from omnigent.runtime import activity_metrics
-
-        activity_metrics.invalidate_session_context(conversation_id)
+        _invalidate_activity_context(conversation_id)
 
     def replace_label_if(
         self,
@@ -4587,9 +4614,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             except IntegrityError:
                 # Another writer set the label first.
                 return False
-            from omnigent.runtime import activity_metrics
-
-            activity_metrics.invalidate_session_context(conversation_id)
+            _invalidate_activity_context(conversation_id)
             return True
         match = (
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -4611,9 +4636,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         replaced = run_write_transaction(self._conv_session_immediate, "replace_label_if", write)
         if replaced:
-            from omnigent.runtime import activity_metrics
-
-            activity_metrics.invalidate_session_context(conversation_id)
+            _invalidate_activity_context(conversation_id)
         return replaced
 
     def clear_scheduled_run_label(
@@ -4644,9 +4667,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.delete(pending)
             return True
 
-        return run_write_transaction(
+        cleared = run_write_transaction(
             self._conv_session_immediate, "clear_scheduled_run_label", write
         )
+        if cleared:
+            _invalidate_activity_context(conversation_id)
+        return cleared
 
     def update_scheduled_run_label(
         self,
@@ -4731,6 +4757,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _upsert_labels(session, conversation_id, updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "update_scheduled_run_label", write)
+        _invalidate_activity_context(conversation_id)
 
     def list_conversations(
         self,
@@ -5729,10 +5756,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         else:
             meta = self._get_meta(conversation_id)
-        if label_updates or harness_override is not None or _unset_harness_override:
-            from omnigent.runtime import activity_metrics
-
-            activity_metrics.invalidate_session_context(conversation_id)
+        if (
+            label_updates
+            or archived is not None
+            or harness_override is not None
+            or _unset_harness_override
+        ):
+            _invalidate_activity_context(conversation_id)
         return ConversationUpdateResult(
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
@@ -6799,7 +6829,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
             return True
 
-        return run_write_transaction(self._session_immediate, "rollback_profiled_host", write)
+        rolled_back = run_write_transaction(
+            self._session_immediate, "rollback_profiled_host", write
+        )
+        if rolled_back:
+            _invalidate_activity_context(previous.session_id)
+        return rolled_back
 
     def rollback_runner_reassignment(
         self,
@@ -9047,6 +9082,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if ap_result is None:
             return False
         subtree_ids, retained_tasks = ap_result
+        _invalidate_activity_context(*subtree_ids)
 
         def delete_metadata(session: Session, batch_ids: tuple[str, ...]) -> None:
             host_ids = session.scalars(
