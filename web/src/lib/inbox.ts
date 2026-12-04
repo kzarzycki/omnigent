@@ -121,7 +121,7 @@ export function collectUnreadInboxItems(
         (row.pending_elicitations_count ?? 0) === 0 &&
         showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status)),
     )
-    .sort((a, b) => b.updated_at - a.updated_at)
+    .sort((a, b) => b.updated_at - a.updated_at || compareText(a.id, b.id))
     .map((row) => ({ row, kind: row.status === "failed" ? "error" : "done" }));
 }
 

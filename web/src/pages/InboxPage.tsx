@@ -590,7 +590,21 @@ export function InboxPage() {
       item,
     })),
   ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  // The top card by the pinned order the list shows, not the raw row order, so a
+  // background `updated_at` tick doesn't collapse the card being read.
+  const topApproval = items.length
+    ? items.reduce((best, item) => {
+        const timeOf = (it: InboxItem) =>
+          approvalTimes.current.get(`approval:${it.elicitation.elicitationId}`) ??
+          it.row.updated_at;
+        const diff = timeOf(item) - timeOf(best);
+        return diff > 0 ||
+          (diff === 0 && item.elicitation.elicitationId < best.elicitation.elicitationId)
+          ? item
+          : best;
+      })
+    : undefined;
+  const defaultExpandedKey = topApproval && `approval:${topApproval.elicitation.elicitationId}`;
 
   // A newer delivery attempt supersedes optimistic sending, even if the
   // old POST is still in flight. Other prompts retain their refresh behavior.
