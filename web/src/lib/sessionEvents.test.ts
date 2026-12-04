@@ -1964,6 +1964,25 @@ describe("session.model_options (FLAT envelope)", () => {
 });
 
 describe("session.circuit_breaker (FLAT envelope)", () => {
+  it.each(["budget_grant", "budget_revoke"] as const)("keeps a %s event", (action) => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action,
+      scope: "session",
+      signal: "",
+      mode: "enforce",
+      reason: "Budget granted by alice",
+    });
+    expect(out).toEqual([
+      expect.objectContaining({
+        type: "session_circuit_breaker",
+        conversationId: "conv_root",
+        action,
+      }),
+    ]);
+  });
+
   it("lifts the action, the burn numbers, and the recent tool calls", () => {
     const out = parse("session.circuit_breaker", {
       type: "session.circuit_breaker",

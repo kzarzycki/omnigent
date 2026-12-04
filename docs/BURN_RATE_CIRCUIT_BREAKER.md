@@ -109,5 +109,20 @@ for a later APM or multi-replica backend.
   users) a user can only **tighten** the server's limits and cannot downgrade `enforce` to
   `audit`; with `enforce_ceiling: false` (the default for a personal server) they can tune or
   disable them freely. The Circuit Breaker section of Settings edits all of this.
+* **Tree budgets.** For a known-expensive task the owner can approve a *budget* on a session's spawn
+  tree: a higher session-scope USD limit (token limits scale by the same factor) or an exemption from
+  the session-scope limits, lasting 30m to 24h. Descendants inherit it because the breaker measures a
+  tree under its root. A limit must exceed the current one and is at most 20x it; an exemption always
+  has an expiry. User-wide limits and the retry-loop check are never relaxed.
+  * `PUT`/`DELETE` `/v1/circuit-breaker/budgets/{session_id}` set (`{"limit_usd": 15}`,
+    `{"multiplier": 3}` or `{"exempt": true}`, plus `"ttl": "30m"|"2h"|"8h"|"24h"`) or end it;
+    `GET` reads it, and `/status` lists active ones. `POST .../trips/{id}/resume` also takes
+    `{"budget": {...}}` to lift a fence and raise the limit in one step (no snooze is applied).
+  * Owner only: an agent's runner credentials get 403, and the `omnigent.burn_rate_budget` label
+    cannot be set by clients, so an agent can never raise its own limit.
+  * Each grant and revoke is a `session.circuit_breaker` event (`budget_grant` / `budget_revoke`)
+    and a counter, and the label records who approved it and when it ends. The Web UI shows the
+    budget above the composer (with Revoke), offers "Set burn-rate budget" up front, and adds
+    "Resume & raise limit" buttons to the fence banner and Inbox card.
 * The switch stays `burn_rate_circuit_breaker` in the server config: a user's preference can make
   their sessions stricter than the server's `mode`, but nothing runs while the server's `mode` is `off`.

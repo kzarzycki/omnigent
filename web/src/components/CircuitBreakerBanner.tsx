@@ -1,5 +1,6 @@
 import { ShieldAlertIcon } from "lucide-react";
 import { CircuitBreakerControls } from "@/components/blocks/CircuitBreakerControls";
+import { TreeBudgetBar } from "@/components/TreeBudgetBar";
 import { useActiveRootSessionId } from "@/hooks/useSession";
 import { useCircuitBreakerBanner } from "@/hooks/useCircuitBreakerBanner";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -43,8 +44,13 @@ export function CircuitBreakerBanner({ tripId, banner }: CircuitBreakerBannerPro
 function ActiveBanner({ conversationId }: { conversationId: string }) {
   const rootSessionId = useActiveRootSessionId(conversationId);
   const banner = useCircuitBreakerBanner(rootSessionId);
-  if (!banner || !rootSessionId) return null;
-  return <CircuitBreakerBanner tripId={rootSessionId} banner={banner} />;
+  if (!rootSessionId) return null;
+  return (
+    <>
+      {banner && <CircuitBreakerBanner tripId={rootSessionId} banner={banner} />}
+      <TreeBudgetBar rootSessionId={rootSessionId} />
+    </>
+  );
 }
 
 /**

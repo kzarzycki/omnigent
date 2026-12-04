@@ -45,6 +45,8 @@ export function resolveBanner(
   rootSessionId: string | null,
   seeded: CircuitBreakerBannerState | null,
 ): CircuitBreakerBannerState | null {
+  // A budget change says nothing about the fence, so it leaves the banner as it was.
+  if (event !== null && event.action.startsWith("budget_")) return seeded;
   if (event !== null && event.conversationId === rootSessionId) return bannerFromEvent(event);
   return seeded;
 }

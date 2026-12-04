@@ -988,7 +988,8 @@ export interface SessionPresenceEvent {
 }
 
 /** What the burn-rate circuit breaker did to a root session's spawn tree. */
-export type CircuitBreakerAction = "warn" | "interrupt" | "escalate_stop" | "resume";
+export type CircuitBreakerAction =
+  "warn" | "interrupt" | "escalate_stop" | "resume" | "budget_grant" | "budget_revoke";
 
 /** One recent tool call carried on a `session.circuit_breaker` event. */
 export interface CircuitBreakerRecentToolCall {

@@ -1,7 +1,17 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { resumeTrip, stopTrip, type SnoozeDuration } from "@/lib/circuitBreakerApi";
-import { describeResume, SNOOZE_OPTIONS } from "@/lib/circuitBreakerFormat";
+import {
+  resumeTrip,
+  resumeWithBudget,
+  stopTrip,
+  type SnoozeDuration,
+} from "@/lib/circuitBreakerApi";
+import {
+  BUDGET_CHOICES,
+  describeBudget,
+  describeResume,
+  SNOOZE_OPTIONS,
+} from "@/lib/circuitBreakerFormat";
 
 export interface CircuitBreakerControlsProps {
   /** The root session id the breaker acted on. */
@@ -14,7 +24,7 @@ export interface CircuitBreakerControlsProps {
   componentIdPrefix: string;
 }
 
-type Pending = SnoozeDuration | "stop";
+type Pending = SnoozeDuration | "stop" | `budget:${string}`;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "The request failed.";
@@ -105,6 +115,27 @@ export function CircuitBreakerControls({
             Hard Stop Now
           </Button>
         )}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-sm text-muted-foreground">Resume &amp; raise limit</span>
+        {BUDGET_CHOICES.map(({ key, label, request }) => (
+          <Button
+            key={key}
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={() =>
+              void run(`budget:${key}`, async () => {
+                const result = await resumeWithBudget(tripId, { ...request, ttl: "2h" });
+                return result.budget ? `Resumed — ${describeBudget(result.budget)}` : "Resumed";
+              })
+            }
+            componentId={`${componentIdPrefix}.raise.${key}`}
+          >
+            {label}
+          </Button>
+        ))}
       </div>
       {error !== null && (
         <p role="alert" className="text-sm text-destructive">
