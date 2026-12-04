@@ -288,6 +288,7 @@ class ChatSessionContract:
     )
     reject_uploads: bool = True
     blocked_efforts: list[str] = field(default_factory=list)
+    voice_conversation_available: bool = False
     _stream_request_generation: int = 0
     _observed_stream_request_generation: int = 0
 
@@ -474,6 +475,7 @@ def install_chat_session_routes(handle: ChatSessionContract) -> None:
             "harness_install_enabled": False,
             "installable_harnesses": [],
             "dictation_available": False,
+            "voice_conversation_available": handle.voice_conversation_available,
             "branding": {
                 "app_name": None,
                 "heading": None,

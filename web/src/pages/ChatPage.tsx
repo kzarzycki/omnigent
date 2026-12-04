@@ -273,6 +273,7 @@ import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ComposerMicButton } from "@/components/ComposerMicButton";
+import { ComposerTalkButton } from "@/components/ComposerTalkButton";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
 import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
@@ -5060,6 +5061,13 @@ function ComposerImpl(
                   />
                 </div>
               </MobileHeaderControlPortal>
+              {!isMobile && composerSessionId && (
+                <ComposerTalkButton
+                  key={composerSessionId}
+                  sessionId={composerSessionId}
+                  disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
+                />
+              )}
               <ComposerMicButton
                 className="size-8 md:size-7"
                 enableHotkey

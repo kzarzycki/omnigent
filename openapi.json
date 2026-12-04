@@ -10361,6 +10361,16 @@
             "title": "Thinking Summaries",
             "type": "boolean"
           },
+          "voice_conversation_available": {
+            "default": false,
+            "title": "Voice Conversation Available",
+            "type": "boolean"
+          },
+          "voice_conversation_reason": {
+            "default": "",
+            "title": "Voice Conversation Reason",
+            "type": "string"
+          },
           "workflow_sharing": {
             "default": false,
             "title": "Workflow Sharing",
@@ -19980,6 +19990,21 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "VoiceOffer": {
+        "properties": {
+          "sdp": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Sdp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sdp"
+        ],
+        "title": "VoiceOffer",
         "type": "object"
       },
       "WorkflowDeleted": {
@@ -35790,6 +35815,106 @@
         "summary": "Open File",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/voice": {
+      "post": {
+        "operationId": "start_voice_v1_sessions__session_id__voice_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceOffer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Start Voice V1 Sessions  Session Id  Voice Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Voice",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/voice/{voice_id}": {
+      "delete": {
+        "operationId": "end_voice_v1_sessions__session_id__voice__voice_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "voice_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "End Voice",
+        "tags": [
+          "voice"
         ]
       }
     },
