@@ -1,9 +1,9 @@
 import { GaugeIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   clearTreeBudget,
-  getCircuitBreakerStatus,
+  getTreeBudget,
   setTreeBudget,
   type BudgetTtl,
   type TreeBudget,
@@ -38,18 +38,27 @@ export function TreeBudgetBar({ rootSessionId }: TreeBudgetBarProps) {
   // A grant or revoke made elsewhere (resume with a raise, another tab) arrives on the stream.
   const lastEvent = useChatStore((s) => s.circuitBreaker);
 
-  const refresh = useCallback(async () => {
-    try {
-      const status = await getCircuitBreakerStatus();
-      setBudget(status.budgets?.find((b) => b.trip_id === rootSessionId) ?? null);
-    } catch {
-      // The bar is a convenience; without the status it shows the "set" control only.
-    }
+  // A different tree starts from a clean slate, and an answer for the previous one is dropped.
+  useEffect(() => {
+    setBudget(null);
+    setOpen(false);
+    setError(null);
   }, [rootSessionId]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh, lastEvent]);
+    let cancelled = false;
+    getTreeBudget(rootSessionId).then(
+      (found) => {
+        if (!cancelled) setBudget(found);
+      },
+      () => {
+        // The bar is a convenience; without the budget it shows the "set" control only.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rootSessionId, lastEvent]);
 
   const submit = async () => {
     const usd = Number(limit);

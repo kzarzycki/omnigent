@@ -88,13 +88,28 @@ def test_apply_budget_scales_or_exempts_and_expires() -> None:
     assert apply_budget(DEFAULTS, None, 0.0) == DEFAULTS
 
 
+def test_a_budget_never_lowers_a_base_limit_already_above_it() -> None:
+    raised_base = ScopeThresholds(usd=30.0, weighted_tokens=3_000_000.0, raw_tokens=None)
+    out = apply_budget(raised_base, _make(limit_usd=15.0), 1001.0)
+    assert (out.usd, out.weighted_tokens) == (30.0, 3_000_000.0)
+
+
 def test_label_round_trip_and_garbage() -> None:
     budget = _make(limit_usd=15.0)
     assert TreeBudget.from_label("root", budget.to_label()) == budget
     exempt = _make(exempt=True)
     assert TreeBudget.from_label("root", exempt.to_label()) == exempt
     assert len(budget.to_label()) < 256
-    for junk in (None, "", "nope", "{}", '{"by":"a","at":1,"until":2,"usd":-3}', "[1]"):
+    for junk in (
+        None,
+        "",
+        "nope",
+        "{}",
+        '{"by":"a","at":1,"until":2,"usd":-3}',
+        "[1]",
+        '{"by":"a","at":NaN,"until":2}',
+        '{"by":"a","at":1,"until":Infinity}',
+    ):
         assert TreeBudget.from_label("root", junk) is None
 
 
@@ -314,3 +329,45 @@ async def test_only_the_owner_can_manage_a_budget(tmp_path: Path) -> None:
             )
             assert (await client.get(_budget_path(root))).status_code in (403, 404)
         assert app.breaker.budget_for_root(root) is None
+
+
+@pytest.mark.asyncio
+async def test_budgets_are_listed_only_to_their_owner_even_when_the_session_is_unknown(
+    tmp_path: Path,
+) -> None:
+    with build_breaker_app(tmp_path) as app:
+        root = await app.new_session(app.alice)
+        async with app.client(app.alice) as client:
+            await client.put(_budget_path(root), json={"limit_usd": 15})
+        # The breaker no longer knows the session (excluded, deleted): still not Bob's to see.
+        app.breaker._infos.clear()
+        assert [b.root_conversation_id for b in app.breaker.budgets_for("alice")] == [root]
+        assert app.breaker.budgets_for("bob") == []
+        # With no known owner at all (the session is excluded or deleted), nobody sees it.
+        app.breaker._info_for_id = lambda _root: None
+        app.breaker._budget_owners.clear()
+        assert app.breaker.budgets_for("alice") == []
+        assert app.breaker.budgets_for("bob") == []
+        async with app.client(app.bob) as client:
+            assert (await client.get("/v1/circuit-breaker/status")).json()["budgets"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_persisted_budget_is_listed_after_a_restart(tmp_path: Path) -> None:
+    with build_breaker_app(tmp_path) as app:
+        root = await app.new_session(app.alice)
+        async with app.client(app.alice) as client:
+            await client.put(_budget_path(root), json={"limit_usd": 15, "ttl": "8h"})
+        # A restart: the breaker's memory is empty, only the session's label remains.
+        b = app.breaker
+        b._budgets.clear()
+        b._no_budget.clear()
+        b._budget_owners.clear()
+        b._budgets_scanned.clear()
+        b._infos.clear()
+        async with app.client(app.alice) as client:
+            status = (await client.get("/v1/circuit-breaker/status")).json()
+            assert [x["trip_id"] for x in status["budgets"]] == [root]
+            assert status["budgets"][0]["granted_by"] == "alice"
+        async with app.client(app.bob) as client:
+            assert (await client.get("/v1/circuit-breaker/status")).json()["budgets"] == []

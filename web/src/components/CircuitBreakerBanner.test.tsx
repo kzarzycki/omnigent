@@ -18,6 +18,7 @@ vi.mock("@/lib/circuitBreakerApi", () => ({
   resumeTrip: vi.fn(),
   stopTrip: vi.fn(),
   resumeWithBudget: vi.fn(),
+  getTreeBudget: vi.fn().mockResolvedValue(null),
 }));
 // The viewed session is its own root unless a test says otherwise.
 vi.mock("@/hooks/useSession", async (importActual) => ({

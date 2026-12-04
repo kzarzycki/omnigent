@@ -3,16 +3,15 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearTreeBudget,
-  getCircuitBreakerStatus,
+  getTreeBudget,
   setTreeBudget,
-  type CircuitBreakerStatus,
   type TreeBudget,
 } from "@/lib/circuitBreakerApi";
 import { useChatStore } from "@/store/chatStore";
 import { TreeBudgetBar } from "./TreeBudgetBar";
 
 vi.mock("@/lib/circuitBreakerApi", () => ({
-  getCircuitBreakerStatus: vi.fn(),
+  getTreeBudget: vi.fn(),
   setTreeBudget: vi.fn(),
   clearTreeBudget: vi.fn(),
 }));
@@ -28,19 +27,8 @@ const BUDGET: TreeBudget = {
   description: "$15.00 limit",
 };
 
-function status(budgets: TreeBudget[]): CircuitBreakerStatus {
-  return {
-    mode: "enforce",
-    ceiling: false,
-    thresholds: { session: {}, user: {} },
-    trips: [],
-    snoozes: [],
-    budgets,
-  };
-}
-
 beforeEach(() => {
-  vi.mocked(getCircuitBreakerStatus).mockResolvedValue(status([]));
+  vi.mocked(getTreeBudget).mockResolvedValue(null);
   vi.mocked(setTreeBudget).mockResolvedValue(BUDGET);
   vi.mocked(clearTreeBudget).mockResolvedValue({
     trip_id: "root",
@@ -108,9 +96,7 @@ describe("TreeBudgetBar", () => {
   });
 
   it("shows an active budget with who approved it, and revokes it", async () => {
-    vi.mocked(getCircuitBreakerStatus).mockResolvedValue(
-      status([BUDGET, { ...BUDGET, trip_id: "another-root" }]),
-    );
+    vi.mocked(getTreeBudget).mockResolvedValue(BUDGET);
     render(<TreeBudgetBar rootSessionId="root" />);
 
     expect(await screen.findByTestId("tree-budget-text")).toHaveTextContent(
@@ -123,13 +109,31 @@ describe("TreeBudgetBar", () => {
     expect(await screen.findByRole("button", { name: "Set burn-rate budget" })).toBeInTheDocument();
   });
 
-  it("shows no budget when only another tree has one", async () => {
-    vi.mocked(getCircuitBreakerStatus).mockResolvedValue(
-      status([{ ...BUDGET, trip_id: "another-root" }]),
-    );
+  it("shows a budget that survived a server restart (read from the budget route)", async () => {
+    vi.mocked(getTreeBudget).mockResolvedValue(BUDGET);
     render(<TreeBudgetBar rootSessionId="root" />);
 
-    expect(await screen.findByRole("button", { name: "Set burn-rate budget" })).toBeInTheDocument();
+    expect(await screen.findByTestId("tree-budget-text")).toHaveTextContent("$15.00 limit");
+    expect(getTreeBudget).toHaveBeenCalledWith("root");
+  });
+
+  it("drops a stale answer and resets when the tree changes", async () => {
+    let resolveOld: (value: TreeBudget | null) => void = () => {};
+    vi.mocked(getTreeBudget).mockImplementation((id) =>
+      id === "old"
+        ? new Promise((resolve) => {
+            resolveOld = resolve;
+          })
+        : Promise.resolve(null),
+    );
+    const { rerender } = render(<TreeBudgetBar rootSessionId="old" />);
+    rerender(<TreeBudgetBar rootSessionId="new" />);
+    await screen.findByRole("button", { name: "Set burn-rate budget" });
+
+    resolveOld({ ...BUDGET, trip_id: "old" });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
     expect(screen.queryByTestId("tree-budget-bar")).not.toBeInTheDocument();
   });
 });

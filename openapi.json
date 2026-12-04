@@ -10876,12 +10876,14 @@
         "description": "A burn-rate circuit-breaker action on a root session's spawn tree.\n\nEmitted on the root session when the breaker warns, interrupts, escalates to a\nhard stop, or is resumed, so the Inbox card and UI banner subscribe here instead\nof re-implementing the breaker.",
         "properties": {
           "action": {
-            "description": "`\"warn\"`, `\"interrupt\"`, `\"escalate_stop\"` or `\"resume\"`.",
+            "description": "`\"warn\"`, `\"interrupt\"`, `\"escalate_stop\"`, `\"resume\"`, `\"budget_grant\"` or `\"budget_revoke\"` (a tree budget was approved or ended).",
             "enum": [
               "warn",
               "interrupt",
               "escalate_stop",
-              "resume"
+              "resume",
+              "budget_grant",
+              "budget_revoke"
             ],
             "title": "Action",
             "type": "string"

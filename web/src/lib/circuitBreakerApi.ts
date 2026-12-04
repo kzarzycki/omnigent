@@ -208,6 +208,12 @@ export async function setTreeBudget(tripId: string, budget: BudgetRequest): Prom
   );
 }
 
+/** The active budget on a session's tree, or `null`. Read straight from the budget route, so it is
+ * correct after a server restart. */
+export async function getTreeBudget(tripId: string): Promise<TreeBudget | null> {
+  return readJson(await authenticatedFetch(budgetPath(tripId)));
+}
+
 /** End a tree's approved budget so the server default applies again. Owner only. */
 export async function clearTreeBudget(tripId: string): Promise<CircuitBreakerActionResult> {
   return readJson(await authenticatedFetch(budgetPath(tripId), { method: "DELETE" }));

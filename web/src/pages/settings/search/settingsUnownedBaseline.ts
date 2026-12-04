@@ -5,7 +5,7 @@
  */
 export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: string }>> = {
   "src/components/blocks/CircuitBreakerControls.tsx › CircuitBreakerControls › Button": {
-    count: 2,
+    count: 3,
     reason:
       "Circuit-breaker settings page: no catalog entry yet, so search can't reveal its controls.",
   },

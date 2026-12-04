@@ -95,12 +95,15 @@ class TreeBudget:
             limit = None if usd is None else float(usd)
             if limit is not None and not (math.isfinite(limit) and limit > 0):
                 raise ValueError("limit")
+            granted_at, expires_at = float(data["at"]), float(data["until"])
+            if not (math.isfinite(granted_at) and math.isfinite(expires_at)):
+                raise ValueError("time")
             return cls(
                 root_conversation_id=root_conversation_id,
                 limit_usd=limit,
                 granted_by=str(data["by"]),
-                granted_at=float(data["at"]),
-                expires_at=float(data["until"]),
+                granted_at=granted_at,
+                expires_at=expires_at,
             )
         except (ValueError, TypeError, KeyError, AttributeError):
             logger.warning("Ignoring an unreadable %s label", BUDGET_LABEL_KEY)
@@ -171,15 +174,16 @@ def apply_budget(
     if budget.limit_usd is None:
         return replace(thresholds, usd=None, weighted_tokens=None, raw_tokens=None)
     base = thresholds.usd
-    factor = budget.limit_usd / base if base else 1.0
-    factor = max(factor, 1.0)
+    # A budget only raises: a base limit already above it (raised by the admin since) stays.
+    usd = max(base, budget.limit_usd) if base else budget.limit_usd
+    factor = max(usd / base, 1.0) if base else 1.0
 
     def scale(value: float | None) -> float | None:
         return None if value is None else value * factor
 
     return replace(
         thresholds,
-        usd=budget.limit_usd,
+        usd=usd,
         weighted_tokens=scale(thresholds.weighted_tokens),
         raw_tokens=scale(thresholds.raw_tokens),
     )

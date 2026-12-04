@@ -48,6 +48,7 @@ from omnigent.server.burn_rate_monitor import (
 )
 from omnigent.server.circuit_breaker_budget import (
     BUDGET_LABEL_KEY,
+    MAX_BUDGET_TTL_SECONDS,
     TreeBudget,
     apply_budget,
     build_budget,
@@ -265,6 +266,10 @@ class CircuitBreaker:
         # Approved per-tree budgets; roots whose label was read and held none.
         self._budgets: dict[str, TreeBudget] = {}
         self._no_budget: set[str] = set()
+        # Root -> owner, known from a grant or a scan of the owner's own sessions; a budget with
+        # no known owner is never listed to anyone.
+        self._budget_owners: dict[str, str | None] = {}
+        self._budgets_scanned: set[str] = set()
         self._last_eval: dict[tuple[str, str], float] = {}
         self._last_notice: dict[tuple[str, str, str, str], float] = {}
         self._watchdogs: dict[str, asyncio.Task[None]] = {}
@@ -1227,15 +1232,52 @@ class CircuitBreaker:
 
     def budgets_for(self, user_id: str | None) -> list[TreeBudget]:
         """The active budgets on the user's sessions the breaker knows, newest first."""
+        self._scan_persisted_budgets(user_id)
         now = self._clock()
         with self._lock:
             held = [b for b in self._budgets.values() if b.active(now)]
+            owners = dict(self._budget_owners)
         out = []
         for budget in held:
-            info = self._info_for_id(budget.root_conversation_id)
-            if info is None or info.user_id == user_id:
+            root = budget.root_conversation_id
+            info = self._info_for_id(root)
+            if info is not None:
+                owner, known = info.user_id, True
+            else:
+                owner, known = owners.get(root), root in owners
+            # Fail closed: a budget whose owner is unknown (an excluded or deleted session) is
+            # listed to no one.
+            if known and owner == user_id:
                 out.append(budget)
         return sorted(out, key=lambda b: b.granted_at, reverse=True)
+
+    def _scan_persisted_budgets(self, user_id: str | None) -> None:
+        """Load the user's budgets that survived a restart; once per user and process."""
+        key = user_id or ""
+        with self._lock:
+            if key in self._budgets_scanned:
+                return
+            self._budgets_scanned.add(key)
+        try:
+            sessions = self._store.list_conversations(
+                limit=200,
+                owned_by=user_id,
+                updated_after=int(self._clock() - MAX_BUDGET_TTL_SECONDS),
+            )
+            now = self._clock()
+            for conv in sessions.data:
+                if BUDGET_LABEL_KEY not in (conv.labels or {}):
+                    continue
+                budget = TreeBudget.from_label(conv.id, conv.labels[BUDGET_LABEL_KEY])
+                if budget is not None and budget.active(now):
+                    with self._lock:
+                        self._budgets.setdefault(conv.id, budget)
+                        self._no_budget.discard(conv.id)
+                        self._budget_owners.setdefault(conv.id, user_id)
+        except Exception:
+            logger.warning("could not look for persisted burn-rate budgets", exc_info=True)
+            with self._lock:
+                self._budgets_scanned.discard(key)
 
     def base_session_usd(self, user_id: str | None) -> float | None:
         """The session-scope USD limit that applies to a user's trees before any budget."""
@@ -1276,6 +1318,7 @@ class CircuitBreaker:
         )
         with self._lock:
             self._budgets[root] = budget
+            self._budget_owners[root] = owner
             self._no_budget.discard(root)
         self._record_budget("budget_grant", root, budget, f"Budget granted by {granted_by}")
         return budget
