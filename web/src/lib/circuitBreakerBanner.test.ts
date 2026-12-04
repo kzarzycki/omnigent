@@ -100,6 +100,9 @@ describe("resolveBanner", () => {
 
   it("ignores an event for another session", () => {
     expect(resolveBanner(event({ conversationId: "other" }), "root", seeded)).toBe(seeded);
+    // A budget grant or revoke says nothing about the fence.
+    expect(resolveBanner(event({ action: "budget_grant" }), "root", seeded)).toBe(seeded);
+    expect(resolveBanner(event({ action: "budget_revoke" }), "root", null)).toBeNull();
     expect(resolveBanner(event({ conversationId: "other" }), "root", null)).toBeNull();
   });
 });

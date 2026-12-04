@@ -1029,7 +1029,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       action !== "warn" &&
       action !== "interrupt" &&
       action !== "escalate_stop" &&
-      action !== "resume"
+      action !== "resume" &&
+      action !== "budget_grant" &&
+      action !== "budget_revoke"
     ) {
       return null;
     }

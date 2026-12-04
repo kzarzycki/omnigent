@@ -46,6 +46,13 @@ from omnigent.server.burn_rate_monitor import (
     hash_tool_arguments,
     summarize_tool_arguments,
 )
+from omnigent.server.circuit_breaker_budget import (
+    BUDGET_LABEL_KEY,
+    MAX_BUDGET_TTL_SECONDS,
+    TreeBudget,
+    apply_budget,
+    build_budget,
+)
 from omnigent.server.circuit_breaker_inbox import (
     AlertContributor,
     AlertToolCall,
@@ -256,6 +263,13 @@ class CircuitBreaker:
         # Roots whose label was read and held no fence: nothing else writes one.
         self._clean_roots: set[str] = set()
         self._snoozed: dict[str, float] = {}
+        # Approved per-tree budgets; roots whose label was read and held none.
+        self._budgets: dict[str, TreeBudget] = {}
+        self._no_budget: set[str] = set()
+        # Root -> owner, known from a grant or a scan of the owner's own sessions; a budget with
+        # no known owner is never listed to anyone.
+        self._budget_owners: dict[str, str | None] = {}
+        self._budgets_scanned: set[str] = set()
         self._last_eval: dict[tuple[str, str], float] = {}
         self._last_notice: dict[tuple[str, str, str, str], float] = {}
         self._watchdogs: dict[str, asyncio.Task[None]] = {}
@@ -589,7 +603,11 @@ class CircuitBreaker:
             usd=snap.usd,
         )
         levels = self._levels(
-            self.effective_for(info.user_id).session,
+            apply_budget(
+                self.effective_for(info.user_id).session,
+                self.budget_for_root(info.root_conversation_id),
+                self._clock(),
+            ),
             {
                 "usd": snap.usd,
                 "weighted_tokens": snap.weighted_tokens,
@@ -1178,6 +1196,163 @@ class CircuitBreaker:
         self._emit(root_conversation_id, "resume", None, "enforce", targets=[], reason="Resumed")
         await self._resolve_card(root_conversation_id, owner)
         return had
+
+    # -- per-tree budgets -----------------------------------------------
+
+    def budget_for_root(self, root: str) -> TreeBudget | None:
+        """
+        The active approved budget of a spawn tree, or ``None``.
+
+        The first look at a root reads its label once (so a budget survives a restart); later
+        looks are in memory because only this process writes budgets.
+        """
+        now = self._clock()
+        with self._lock:
+            budget = self._budgets.get(root)
+            if budget is not None:
+                if budget.active(now):
+                    return budget
+                self._budgets.pop(root, None)
+                return None
+            if root in self._no_budget:
+                return None
+        try:
+            root_conv = self._store.get_conversation(root)
+        except Exception:
+            logger.warning("could not read the burn-rate budget of %s", root, exc_info=True)
+            return None
+        labels = (root_conv.labels if root_conv else None) or {}
+        budget = TreeBudget.from_label(root, labels.get(BUDGET_LABEL_KEY))
+        with self._lock:
+            if budget is None or not budget.active(now):
+                self._no_budget.add(root)
+                return None
+            self._budgets[root] = budget
+        return budget
+
+    def budgets_for(self, user_id: str | None) -> list[TreeBudget]:
+        """The active budgets on the user's sessions the breaker knows, newest first."""
+        self._scan_persisted_budgets(user_id)
+        now = self._clock()
+        with self._lock:
+            held = [b for b in self._budgets.values() if b.active(now)]
+            owners = dict(self._budget_owners)
+        out = []
+        for budget in held:
+            root = budget.root_conversation_id
+            info = self._info_for_id(root)
+            if info is not None:
+                owner, known = info.user_id, True
+            else:
+                owner, known = owners.get(root), root in owners
+            # Fail closed: a budget whose owner is unknown (an excluded or deleted session) is
+            # listed to no one.
+            if known and owner == user_id:
+                out.append(budget)
+        return sorted(out, key=lambda b: b.granted_at, reverse=True)
+
+    def _scan_persisted_budgets(self, user_id: str | None) -> None:
+        """Load the user's budgets that survived a restart; once per user and process."""
+        key = user_id or ""
+        with self._lock:
+            if key in self._budgets_scanned:
+                return
+            self._budgets_scanned.add(key)
+        try:
+            sessions = self._store.list_conversations(
+                limit=200,
+                owned_by=user_id,
+                updated_after=int(self._clock() - MAX_BUDGET_TTL_SECONDS),
+            )
+            now = self._clock()
+            for conv in sessions.data:
+                if BUDGET_LABEL_KEY not in (conv.labels or {}):
+                    continue
+                budget = TreeBudget.from_label(conv.id, conv.labels[BUDGET_LABEL_KEY])
+                if budget is not None and budget.active(now):
+                    with self._lock:
+                        self._budgets.setdefault(conv.id, budget)
+                        self._no_budget.discard(conv.id)
+                        self._budget_owners.setdefault(conv.id, user_id)
+        except Exception:
+            logger.warning("could not look for persisted burn-rate budgets", exc_info=True)
+            with self._lock:
+                self._budgets_scanned.discard(key)
+
+    def base_session_usd(self, user_id: str | None) -> float | None:
+        """The session-scope USD limit that applies to a user's trees before any budget."""
+        return self.effective_for(user_id).session.usd
+
+    async def grant_budget(
+        self,
+        root: str,
+        *,
+        owner: str | None,
+        granted_by: str,
+        limit_usd: float | None = None,
+        multiplier: float | None = None,
+        exempt: bool = False,
+        ttl_seconds: float,
+    ) -> TreeBudget:
+        """
+        Approve a budget on a spawn tree. Callers must already have checked the caller is the
+        owner and not an agent (the routes do); this is the only writer of the budget.
+
+        :param owner: The session's owner, whose own limits are the base.
+        :param granted_by: Who approved it, kept in the label and the audit event.
+        :raises BudgetError: When the request is invalid or beyond the caps.
+        """
+        now = self._clock()
+        budget = build_budget(
+            root,
+            base_usd=self.base_session_usd(owner),
+            limit_usd=limit_usd,
+            multiplier=multiplier,
+            exempt=exempt,
+            ttl_seconds=ttl_seconds,
+            granted_by=granted_by,
+            now=now,
+        )
+        await asyncio.to_thread(
+            self._store.set_labels, root, {BUDGET_LABEL_KEY: budget.to_label()}
+        )
+        with self._lock:
+            self._budgets[root] = budget
+            self._budget_owners[root] = owner
+            self._no_budget.discard(root)
+        self._record_budget("budget_grant", root, budget, f"Budget granted by {granted_by}")
+        return budget
+
+    async def revoke_budget(self, root: str, *, revoked_by: str) -> bool:
+        """End a tree's budget now; ``True`` when one was active."""
+        had = self.budget_for_root(root) is not None
+        with self._lock:
+            budget = self._budgets.pop(root, None)
+            self._no_budget.add(root)
+        try:
+            await asyncio.to_thread(self._store.delete_label, root, BUDGET_LABEL_KEY)
+        except Exception:
+            logger.warning("could not clear the budget label on %s", root, exc_info=True)
+        if had:
+            self._record_budget("budget_revoke", root, budget, f"Budget revoked by {revoked_by}")
+        return had
+
+    def _record_budget(
+        self, action: str, root: str, budget: TreeBudget | None, headline: str
+    ) -> None:
+        """Count, log and publish a budget change: the audit trail of who raised what."""
+        usage_metrics.record_circuit_breaker_event(
+            action=action, signal="usd", scope="session", mode="enforce"
+        )
+        detail = budget.describe() if budget else ""
+        until = (
+            f" until {time.strftime('%H:%M', time.localtime(budget.expires_at))}"
+            if (budget and action == "budget_grant")
+            else ""
+        )
+        reason = f"{headline}: {detail}{until}" if detail else headline
+        logger.warning("burn-rate budget on %s: %s", root, reason)
+        self._emit(root, action, None, "enforce", targets=[], reason=reason)
 
     async def _store_snooze(self, owner: str | None, root: str, until: float | None) -> None:
         """Keep (or, with ``None``, drop) a snooze in the owner's preferences."""

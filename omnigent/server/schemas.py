@@ -4910,7 +4910,8 @@ class SessionCircuitBreakerEvent(_SSEEventBase):
 
     :param type: Always ``"session.circuit_breaker"``.
     :param conversation_id: The root session the action applies to.
-    :param action: ``"warn"``, ``"interrupt"``, ``"escalate_stop"`` or ``"resume"``.
+    :param action: ``"warn"``, ``"interrupt"``, ``"escalate_stop"``, ``"resume"``,
+        ``"budget_grant"`` or ``"budget_revoke"`` (a tree budget was approved or ended).
     :param scope: ``"session"`` (the spawn tree) or ``"user"`` (the owner's fleet).
     :param signal: The signal that tripped, e.g. ``"usd"``, ``"weighted_tokens"``,
         ``"raw_tokens"``, ``"quota_velocity"`` or ``"retry_loop"``; empty on a resume.
@@ -4930,7 +4931,9 @@ class SessionCircuitBreakerEvent(_SSEEventBase):
 
     type: Literal["session.circuit_breaker"]
     conversation_id: str
-    action: Literal["warn", "interrupt", "escalate_stop", "resume"]
+    action: Literal[
+        "warn", "interrupt", "escalate_stop", "resume", "budget_grant", "budget_revoke"
+    ]
     scope: Literal["session", "user"]
     signal: str = ""
     mode: Literal["audit", "enforce"] = "enforce"
