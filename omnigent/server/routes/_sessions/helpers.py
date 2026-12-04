@@ -360,6 +360,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -1818,11 +1819,19 @@ async def _apply_liveness_to_items(
         # A dead runner's parked prompts died with it, but the persisted
         # pending count has no crash-time writer (a runner/host/replica that
         # dies without a graceful resolve never decrements the row) — so an
-        # offline runner reads as zero pending rather than lighting a phantom
-        # inbox badge over an empty prompt list. Reconciled durably when the
-        # runner reconnects (see ``_on_runner_connect``'s pending resync).
+        # offline runner reads as no runner-bound prompts rather than lighting
+        # a phantom inbox badge over an empty prompt list. Reconciled durably
+        # when the runner reconnects (see ``_on_runner_connect``'s pending
+        # resync). Async ``question_*`` cards are the exception: they have no
+        # parked awaiter, are stored on the session and answered as a message,
+        # so they outlive the runner and stay counted. Zeroing them made the
+        # inbox card flicker between this stream and ``GET /v1/sessions``.
         if not result.runner_online:
-            item.pending_elicitations_count = 0
+            item.pending_elicitations_count = sum(
+                1
+                for event in pending_elicitations.snapshot_for(item.id)
+                if str(event.get("elicitation_id") or "").startswith(QUESTION_ID_PREFIX)
+            )
             # Background shells end with their runner, which may die without
             # reporting it; the runner re-reports on reconnect.
             item.background_work_running = False

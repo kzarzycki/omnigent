@@ -1076,6 +1076,64 @@ async def test_liveness_pass_zeroes_pending_count_for_offline_runner() -> None:
     ]
 
 
+@pytest.mark.asyncio
+async def test_liveness_pass_keeps_durable_questions_for_offline_runner() -> None:
+    """An offline runner keeps its async ``question_*`` cards, drops runner-bound prompts.
+
+    A ``sys_ask_user_question`` card has no parked awaiter: it is stored on the
+    session and survives a runner disconnect. Zeroing it made the inbox card
+    flicker between the stream and ``GET /v1/sessions``.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes.sessions import SessionLiveness, _apply_liveness_to_items
+    from omnigent.server.schemas import SessionListItem
+
+    pending_elicitations.reset_for_tests()
+
+    def _event(elicitation_id: str) -> dict[str, object]:
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "method": "elicitation/create",
+            "params": {},
+        }
+
+    def _item(session_id: str) -> SessionListItem:
+        return SessionListItem(
+            id=session_id,
+            agent_id="ag_1",
+            status="idle",
+            created_at=1,
+            updated_at=1,
+            pending_elicitations_count=2,
+        )
+
+    try:
+        pending_elicitations.restore("conv_mixed", _event("question_1"))
+        pending_elicitations.restore("conv_mixed", _event("elicit_1"))
+        pending_elicitations.restore("conv_transient", _event("elicit_2"))
+        pending_elicitations.restore("conv_online", _event("question_2"))
+        pending_elicitations.restore("conv_online", _event("elicit_3"))
+        items = [_item("conv_mixed"), _item("conv_transient"), _item("conv_online")]
+        for item in items:
+            item.pending_elicitations_count = pending_elicitations.count_for(item.id)
+        liveness = {
+            "conv_mixed": SessionLiveness(runner_online=False, host_online=True),
+            "conv_transient": SessionLiveness(runner_online=False, host_online=True),
+            "conv_online": SessionLiveness(runner_online=True, host_online=True),
+        }
+
+        await _apply_liveness_to_items(items, lambda ids: {i: liveness[i] for i in ids})
+    finally:
+        pending_elicitations.reset_for_tests()
+
+    assert [(i.id, i.pending_elicitations_count) for i in items] == [
+        ("conv_mixed", 1),
+        ("conv_transient", 0),
+        ("conv_online", 2),
+    ]
+
+
 @pytest.mark.parametrize(
     ("archive_when_done", "labels", "run_status", "archived"),
     [
