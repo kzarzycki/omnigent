@@ -351,8 +351,11 @@ def create_voice_router(
             context = "\n".join(message_text(item)[:1000] for item in reversed(page.data))
             answer = await call.start(
                 body.sdp,
-                f"Relay the session's answers aloud. Session: {conv.title}\n"
-                f"Recent messages:\n{context}",
+                "You are the voice interface to an Omnigent session, not an independent "
+                "assistant. Use the handoff mechanism for every spoken user request, even "
+                "if you already know the answer. Do not answer requests yourself. Wait for "
+                "the session's reply and speak the reply it supplies. "
+                f"Session: {conv.title}\nRecent messages:\n{context}",
             )
             assert call.task is not None
 

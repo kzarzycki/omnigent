@@ -40,6 +40,7 @@ for line in sys.stdin:
     if method == "thread/realtime/start":
         assert params["version"] == "v3"
         assert params["clientManagedHandoffs"] is True
+        assert "handoff mechanism for every spoken user request" in params["prompt"]
         assert params["outputModality"] == "audio"
         assert params["transport"] == {"type": "webrtc", "sdp": "offer"}
         emit({"method": "thread/realtime/sdp",
