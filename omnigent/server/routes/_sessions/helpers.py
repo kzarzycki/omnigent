@@ -144,6 +144,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
 from omnigent.server.circuit_breaker import FENCE_LABEL_KEY
+from omnigent.server.circuit_breaker_budget import BUDGET_LABEL_KEY
 from omnigent.server.harness_telemetry import HARNESS_TELEMETRY_LABEL_KEY, harness_telemetry_launch
 from omnigent.server.host_registry import (
     HostConnection,
@@ -12262,6 +12263,13 @@ def _reject_server_reserved_label_seed(
     if FENCE_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {FENCE_LABEL_KEY!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # The approved burn-rate budget: only the owner's budget routes may write it, never a client
+    # (or an agent's own label update).
+    if BUDGET_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {BUDGET_LABEL_KEY!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
     # The browser-tool mode is fixed at creation: from the app's header, or the

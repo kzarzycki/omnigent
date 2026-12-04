@@ -3,7 +3,12 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { getCircuitBreakerStatus, resumeTrip, stopTrip } from "@/lib/circuitBreakerApi";
+import {
+  getCircuitBreakerStatus,
+  resumeTrip,
+  resumeWithBudget,
+  stopTrip,
+} from "@/lib/circuitBreakerApi";
 import type * as useSessionModule from "@/hooks/useSession";
 import { useChatStore } from "@/store/chatStore";
 import { CircuitBreakerBanner, CircuitBreakerBannerSlot } from "./CircuitBreakerBanner";
@@ -12,6 +17,7 @@ vi.mock("@/lib/circuitBreakerApi", () => ({
   getCircuitBreakerStatus: vi.fn(),
   resumeTrip: vi.fn(),
   stopTrip: vi.fn(),
+  resumeWithBudget: vi.fn(),
 }));
 // The viewed session is its own root unless a test says otherwise.
 vi.mock("@/hooks/useSession", async (importActual) => ({
@@ -75,6 +81,46 @@ describe("CircuitBreakerBanner", () => {
     await userEvent.click(screen.getByRole("button", { name }));
 
     await waitFor(() => expect(resumeTrip).toHaveBeenCalledWith("root", duration));
+  });
+
+  it.each([
+    ["3× for 2h", { multiplier: 3, ttl: "2h" }],
+    ["Exempt for 2h", { exempt: true, ttl: "2h" }],
+  ] as const)("resumes and raises the tree limit with %s", async (name, budget) => {
+    vi.mocked(resumeWithBudget).mockResolvedValue({
+      trip_id: "root",
+      lifted: true,
+      snoozed_until: null,
+      budget: {
+        trip_id: "root",
+        session_title: null,
+        limit_usd: 15,
+        exempt: false,
+        granted_by: "alice",
+        granted_at: 1_700_000_000,
+        expires_at: 1_700_007_200,
+        description: "$15.00 limit",
+      },
+    });
+    render(<CircuitBreakerBanner tripId="root" banner={{ stage: "interrupted", reason: "r" }} />);
+
+    await userEvent.click(screen.getByRole("button", { name }));
+
+    await waitFor(() => expect(resumeWithBudget).toHaveBeenCalledWith("root", budget));
+    expect(resumeTrip).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("circuit-breaker-confirmation")).toHaveTextContent(
+      "approved by alice",
+    );
+  });
+
+  it("shows a refused raise and keeps the controls", async () => {
+    vi.mocked(resumeWithBudget).mockRejectedValue(new Error("reserved for the session's owner"));
+    render(<CircuitBreakerBanner tripId="root" banner={{ stage: "interrupted", reason: "r" }} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "2× for 2h" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("reserved for the session's owner");
+    expect(screen.getByRole("button", { name: "2× for 2h" })).toBeEnabled();
   });
 
   it("hides Hard Stop once the breaker escalated to a stop", () => {

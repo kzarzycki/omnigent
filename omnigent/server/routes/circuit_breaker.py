@@ -21,6 +21,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.burn_rate_config import BreakerMode, clean_warn_prompt
 from omnigent.server.circuit_breaker import DEFAULT_WARN_GUIDANCE, CircuitBreaker, Fence
+from omnigent.server.circuit_breaker_budget import BUDGET_TTLS, BudgetError, TreeBudget
 from omnigent.server.circuit_breaker_preferences import (
     SNOOZE_DURATIONS,
     BreakerPreferences,
@@ -39,16 +40,52 @@ SnoozeDuration = Literal["30m", "2h", "session"]
 _OverrideValue = StrictInt | StrictFloat | Literal["off"] | None
 
 
+BudgetTtl = Literal["30m", "2h", "8h", "24h"]
+
+
+class BudgetRequest(BaseModel):
+    """A tree budget the owner approves: exactly one of ``limit_usd``, ``multiplier``, ``exempt``.
+
+    :param limit_usd: The session-scope USD limit for the tree, above the server's.
+    :param multiplier: The same as a multiple of the limit that applies now, e.g. ``3``.
+    :param exempt: Exempt the tree from every session-scope limit.
+    :param ttl: How long the budget lasts (at most 24 hours).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit_usd: StrictInt | StrictFloat | None = Field(default=None, gt=0)
+    multiplier: StrictInt | StrictFloat | None = Field(default=None, gt=1)
+    exempt: bool = False
+    ttl: BudgetTtl = "2h"
+
+
 class ResumeRequest(BaseModel):
     """Body for ``POST /v1/circuit-breaker/trips/{trip_id}/resume``.
 
     :param snooze_duration: How long the breaker ignores new trips on the session afterwards:
         ``"30m"``, ``"2h"`` or ``"session"`` (until the session is deleted, at most 7 days).
+    :param budget: Instead of a snooze, approve a higher budget for the tree and resume under
+        it. A snooze is not applied then, so the budget's limit is what governs.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     snooze_duration: SnoozeDuration = "30m"
+    budget: BudgetRequest | None = None
+
+
+class BudgetView(BaseModel):
+    """An approved tree budget as the routes show it."""
+
+    trip_id: str
+    session_title: str | None = None
+    limit_usd: float | None
+    exempt: bool
+    granted_by: str
+    granted_at: float
+    expires_at: float
+    description: str
 
 
 class TripActionResponse(BaseModel):
@@ -62,6 +99,7 @@ class TripActionResponse(BaseModel):
     trip_id: str
     lifted: bool
     snoozed_until: float | None = None
+    budget: BudgetView | None = None
 
 
 class TripView(BaseModel):
@@ -102,6 +140,7 @@ class CircuitBreakerStatus(BaseModel):
     thresholds: ThresholdsView
     trips: list[TripView]
     snoozes: list[SnoozeView]
+    budgets: list[BudgetView] = Field(default_factory=list)
 
 
 class CircuitBreakerSettings(BaseModel):
@@ -226,6 +265,34 @@ def create_circuit_breaker_router(
             expires_at=fence.expires_at,
         )
 
+    def budget_view(budget: TreeBudget) -> BudgetView:
+        return BudgetView(
+            trip_id=budget.root_conversation_id,
+            session_title=title_of(budget.root_conversation_id),
+            limit_usd=budget.limit_usd,
+            exempt=budget.exempt,
+            granted_by=budget.granted_by,
+            granted_at=budget.granted_at,
+            expires_at=budget.expires_at,
+            description=budget.describe(),
+        )
+
+    async def grant(
+        breaker: CircuitBreaker, root: Conversation, user: str | None, body: BudgetRequest
+    ) -> TreeBudget:
+        try:
+            return await breaker.grant_budget(
+                root.id,
+                owner=user,
+                granted_by=user or RESERVED_USER_LOCAL,
+                limit_usd=body.limit_usd,
+                multiplier=body.multiplier,
+                exempt=body.exempt,
+                ttl_seconds=BUDGET_TTLS[body.ttl],
+            )
+        except BudgetError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
     def build_status(breaker: CircuitBreaker, user: str | None) -> CircuitBreakerStatus:
         effective = breaker.effective_for(user)
         return CircuitBreakerStatus(
@@ -240,6 +307,7 @@ def create_circuit_breaker_router(
                 SnoozeView(trip_id=root, session_title=title_of(root), until=until)
                 for root, until in sorted(breaker.snoozes_for(user).items(), key=lambda i: i[1])
             ],
+            budgets=[budget_view(b) for b in breaker.budgets_for(user)],
         )
 
     def build_settings(breaker: CircuitBreaker, user: str | None) -> CircuitBreakerSettings:
@@ -282,12 +350,45 @@ def create_circuit_breaker_router(
         user = caller(request)
         require_human_caller(request, auth_provider, action="Resuming a fenced session")
         root = await asyncio.to_thread(owned_root, trip_id, user)
-        duration = (body or ResumeRequest()).snooze_duration
-        seconds = SNOOZE_DURATIONS[duration]
+        request_body = body or ResumeRequest()
+        if request_body.budget is not None:
+            # The budget is validated before the fence lifts, so a refused raise changes nothing.
+            budget = await grant(breaker, root, user, request_body.budget)
+            lifted = await breaker.resume(root.id, snooze_seconds=0.0, owner=user)
+            return TripActionResponse(trip_id=root.id, lifted=lifted, budget=budget_view(budget))
+        seconds = SNOOZE_DURATIONS[request_body.snooze_duration]
         lifted = await breaker.resume(root.id, snooze_seconds=seconds, owner=user)
         return TripActionResponse(
             trip_id=root.id, lifted=lifted, snoozed_until=time.time() + seconds
         )
+
+    @router.get("/circuit-breaker/budgets/{trip_id}", response_model=BudgetView | None)
+    async def get_budget(request: Request, trip_id: str) -> BudgetView | None:
+        """The active budget on a session's spawn tree, or ``null``."""
+        breaker = breaker_of(request)
+        user = caller(request)
+        root = await asyncio.to_thread(owned_root, trip_id, user)
+        budget = await asyncio.to_thread(breaker.budget_for_root, root.id)
+        return budget_view(budget) if budget else None
+
+    @router.put("/circuit-breaker/budgets/{trip_id}", response_model=BudgetView)
+    async def put_budget(request: Request, trip_id: str, body: BudgetRequest) -> BudgetView:
+        """Approve a higher burn-rate budget for a session's spawn tree (owner only)."""
+        breaker = breaker_of(request)
+        user = caller(request)
+        require_human_caller(request, auth_provider, action="Raising a burn-rate budget")
+        root = await asyncio.to_thread(owned_root, trip_id, user)
+        return budget_view(await grant(breaker, root, user, body))
+
+    @router.delete("/circuit-breaker/budgets/{trip_id}", response_model=TripActionResponse)
+    async def delete_budget(request: Request, trip_id: str) -> TripActionResponse:
+        """End a spawn tree's approved budget (owner only)."""
+        breaker = breaker_of(request)
+        user = caller(request)
+        require_human_caller(request, auth_provider, action="Revoking a burn-rate budget")
+        root = await asyncio.to_thread(owned_root, trip_id, user)
+        revoked = await breaker.revoke_budget(root.id, revoked_by=user or RESERVED_USER_LOCAL)
+        return TripActionResponse(trip_id=root.id, lifted=revoked)
 
     @router.post("/circuit-breaker/trips/{trip_id}/stop", response_model=TripActionResponse)
     async def stop_trip(request: Request, trip_id: str) -> TripActionResponse:

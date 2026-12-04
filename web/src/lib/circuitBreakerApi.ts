@@ -65,12 +65,43 @@ export interface CircuitBreakerSnooze {
   until: number;
 }
 
+/** How long an approved tree budget lasts (the server caps it at 24 hours). */
+export type BudgetTtl = "30m" | "2h" | "8h" | "24h";
+
+/** A tree budget the owner approves: exactly one of `limit_usd`, `multiplier`, `exempt`. */
+export interface BudgetRequest {
+  /** Session-scope USD limit for the whole tree. */
+  limit_usd?: number;
+  /** The same as a multiple of the limit that applies now, e.g. `3`. */
+  multiplier?: number;
+  /** Exempt the tree from the session-scope limits (the user-wide limits still apply). */
+  exempt?: boolean;
+  ttl: BudgetTtl;
+}
+
+/** An approved burn-rate budget on a spawn tree, with who approved it and when it ends. */
+export interface TreeBudget {
+  trip_id: string;
+  session_title: string | null;
+  /** `null` for an exemption. */
+  limit_usd: number | null;
+  exempt: boolean;
+  granted_by: string;
+  /** Epoch seconds. */
+  granted_at: number;
+  /** Epoch seconds. */
+  expires_at: number;
+  description: string;
+}
+
 export interface CircuitBreakerStatus {
   mode: BreakerMode;
   ceiling: boolean;
   thresholds: { session: ThresholdMap; user: ThresholdMap };
   trips: CircuitBreakerTrip[];
   snoozes: CircuitBreakerSnooze[];
+  /** Active tree budgets; absent on an older server. */
+  budgets?: TreeBudget[];
 }
 
 /** What a resume, stop, or clear-snooze call did. */
@@ -79,6 +110,8 @@ export interface CircuitBreakerActionResult {
   lifted: boolean;
   /** Epoch seconds; `null` for a stop, or a snooze that lasts the session. */
   snoozed_until: number | null;
+  /** The budget a resume approved, when it carried one. */
+  budget?: TreeBudget | null;
 }
 
 /** The user's own overrides: a number is a limit, `null` means the user turned the signal off. */
@@ -146,6 +179,38 @@ export async function resumeTrip(
       body: JSON.stringify({ snooze_duration: snoozeDuration }),
     }),
   );
+}
+
+/** Lift a fence and approve a higher budget for the whole tree instead of a snooze. Owner only. */
+export async function resumeWithBudget(
+  tripId: string,
+  budget: BudgetRequest,
+): Promise<CircuitBreakerActionResult> {
+  return readJson(
+    await authenticatedFetch(`${tripPath(tripId)}/resume`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ budget }),
+    }),
+  );
+}
+
+const budgetPath = (tripId: string) => `/v1/circuit-breaker/budgets/${encodeURIComponent(tripId)}`;
+
+/** Approve a higher burn-rate budget for a session's tree, upfront or mid-run. Owner only. */
+export async function setTreeBudget(tripId: string, budget: BudgetRequest): Promise<TreeBudget> {
+  return readJson(
+    await authenticatedFetch(budgetPath(tripId), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(budget),
+    }),
+  );
+}
+
+/** End a tree's approved budget so the server default applies again. Owner only. */
+export async function clearTreeBudget(tripId: string): Promise<CircuitBreakerActionResult> {
+  return readJson(await authenticatedFetch(budgetPath(tripId), { method: "DELETE" }));
 }
 
 /** Hard-stop a fenced session tree. Owner only; 409 when the session is not fenced. */

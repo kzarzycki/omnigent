@@ -1789,6 +1789,141 @@
         "title": "BrowserActionRequestEvent",
         "type": "object"
       },
+      "BudgetRequest": {
+        "additionalProperties": false,
+        "description": "A tree budget the owner approves: exactly one of `limit_usd`, `multiplier`, `exempt`.",
+        "properties": {
+          "exempt": {
+            "default": false,
+            "description": "Exempt the tree from every session-scope limit.",
+            "title": "Exempt",
+            "type": "boolean"
+          },
+          "limit_usd": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  }
+                ],
+                "gt": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The session-scope USD limit for the tree, above the server's.",
+            "title": "Limit Usd"
+          },
+          "multiplier": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  }
+                ],
+                "gt": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same as a multiple of the limit that applies now, e.g. `3`.",
+            "title": "Multiplier"
+          },
+          "ttl": {
+            "default": "2h",
+            "description": "How long the budget lasts (at most 24 hours).",
+            "enum": [
+              "30m",
+              "2h",
+              "8h",
+              "24h"
+            ],
+            "title": "Ttl",
+            "type": "string"
+          }
+        },
+        "title": "BudgetRequest",
+        "type": "object"
+      },
+      "BudgetView": {
+        "description": "An approved tree budget as the routes show it.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "exempt": {
+            "title": "Exempt",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "granted_at": {
+            "format": "double",
+            "title": "Granted At",
+            "type": "number"
+          },
+          "granted_by": {
+            "title": "Granted By",
+            "type": "string"
+          },
+          "limit_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit Usd"
+          },
+          "session_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Title"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "limit_usd",
+          "exempt",
+          "granted_by",
+          "granted_at",
+          "expires_at",
+          "description"
+        ],
+        "title": "BudgetView",
+        "type": "object"
+      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -2651,6 +2786,13 @@
       "CircuitBreakerStatus": {
         "description": "The caller's breaker state: fenced sessions, snoozes and the limits that apply.",
         "properties": {
+          "budgets": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetView"
+            },
+            "title": "Budgets",
+            "type": "array"
+          },
           "ceiling": {
             "title": "Ceiling",
             "type": "boolean"
@@ -9071,6 +9213,17 @@
         "additionalProperties": false,
         "description": "Body for `POST /v1/circuit-breaker/trips/{trip_id}/resume`.",
         "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Instead of a snooze, approve a higher budget for the tree and resume under it. A snooze is not applied then, so the budget's limit is what governs."
+          },
           "snooze_duration": {
             "default": "30m",
             "description": "How long the breaker ignores new trips on the session afterwards: `\"30m\"`, `\"2h\"` or `\"session\"` (until the session is deleted, at most 7 days).",
@@ -18343,6 +18496,16 @@
       "TripActionResponse": {
         "description": "Result of resuming, stopping or un-snoozing a trip.",
         "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "lifted": {
             "description": "Whether a fence was lifted (resume) or a stop was issued (stop).",
             "title": "Lifted",
@@ -21824,6 +21987,149 @@
           }
         },
         "summary": "Branding Logo"
+      }
+    },
+    "/v1/circuit-breaker/budgets/{trip_id}": {
+      "delete": {
+        "description": "End a spawn tree's approved budget (owner only).",
+        "operationId": "delete_budget_v1_circuit_breaker_budgets__trip_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Budget",
+        "tags": [
+          "circuit_breaker"
+        ]
+      },
+      "get": {
+        "description": "The active budget on a session's spawn tree, or `null`.",
+        "operationId": "get_budget_v1_circuit_breaker_budgets__trip_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/BudgetView"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Get Budget V1 Circuit Breaker Budgets  Trip Id  Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Budget",
+        "tags": [
+          "circuit_breaker"
+        ]
+      },
+      "put": {
+        "description": "Approve a higher burn-rate budget for a session's spawn tree (owner only).",
+        "operationId": "put_budget_v1_circuit_breaker_budgets__trip_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Budget",
+        "tags": [
+          "circuit_breaker"
+        ]
       }
     },
     "/v1/circuit-breaker/snoozes/{trip_id}": {
