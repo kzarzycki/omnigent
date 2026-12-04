@@ -1,0 +1,129 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
+import type * as Identity from "@/lib/identity";
+import { ComposerTalkButton } from "./ComposerTalkButton";
+
+const fetcher = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof Identity>()),
+  authenticatedFetch: fetcher,
+}));
+
+const availableCapabilities = { voice_conversation_available: true } as ServerInfo;
+const unavailableCapabilities = { voice_conversation_available: false } as ServerInfo;
+
+function mount(available = true) {
+  const capabilities = available ? availableCapabilities : unavailableCapabilities;
+  return render(
+    <CapabilitiesContext.Provider value={capabilities}>
+      <ComposerTalkButton sessionId="session" />
+    </CapabilitiesContext.Provider>,
+  );
+}
+
+function installPeer() {
+  const track = { enabled: true, stop: vi.fn() };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => stream) } });
+  const peer = {
+    connectionState: "new",
+    createDataChannel: vi.fn(),
+    addTrack: vi.fn(),
+    createOffer: vi.fn(async () => ({ type: "offer", sdp: "offer" })),
+    setLocalDescription: vi.fn(),
+    localDescription: { sdp: "offer" },
+    setRemoteDescription: vi.fn(),
+    close: vi.fn(),
+    onconnectionstatechange: () => {},
+  };
+  vi.stubGlobal(
+    "RTCPeerConnection",
+    vi.fn(function () {
+      return peer;
+    }),
+  );
+  return { track, peer };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.resetAllMocks();
+});
+
+describe("ComposerTalkButton", () => {
+  it("is hidden when the server does not support voice", () => {
+    mount(false);
+    expect(screen.queryByRole("button", { name: "Talk" })).toBeNull();
+  });
+
+  it("shows connecting, live and muted, and releases the microphone on end", async () => {
+    const { track, peer } = installPeer();
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call", sdp: "answer" }),
+    });
+    fetcher.mockResolvedValueOnce({ ok: true });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    expect(screen.getByRole("status").textContent).toBe("connecting");
+    await waitFor(() =>
+      expect(peer.setRemoteDescription).toHaveBeenCalledWith({
+        type: "answer",
+        sdp: "answer",
+      }),
+    );
+    act(() => {
+      peer.connectionState = "connected";
+      peer.onconnectionstatechange();
+    });
+    expect(screen.getByRole("status").textContent).toBe("live");
+    fireEvent.click(screen.getByRole("button", { name: "Mute" }));
+    expect(track.enabled).toBe(false);
+    expect(screen.getByRole("status").textContent).toBe("muted");
+    fireEvent.click(screen.getByRole("button", { name: "Unmute" }));
+    expect(track.enabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "End talk" }));
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(peer.close).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenLastCalledWith("/v1/sessions/session/voice/call", {
+      method: "DELETE",
+    });
+    expect(screen.getByRole("button", { name: "Talk" })).toBeTruthy();
+  });
+
+  it("shows the server refusal and releases the microphone", async () => {
+    const { track, peer } = installPeer();
+    fetcher.mockResolvedValueOnce({
+      ok: false,
+      json: async () => ({ detail: "Voice conversation requires a Codex ChatGPT login." }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe(
+        "Voice conversation requires a Codex ChatGPT login.",
+      ),
+    );
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(peer.close).toHaveBeenCalledOnce();
+  });
+
+  it("shows a plain error when microphone permission is denied", async () => {
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => {
+          throw new DOMException("Denied", "NotAllowedError");
+        }),
+      },
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe("Microphone permission denied."),
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+});
