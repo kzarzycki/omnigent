@@ -29,6 +29,7 @@ class _StdioJsonRpc:
         self,
         timeout_s: float = _PROBE_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
+        env: dict[str, str] | None = None,
     ) -> None:
         codex = shutil.which("codex")
         if codex is None:
@@ -44,6 +45,7 @@ class _StdioJsonRpc:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
+            env=env,
             **_proc.spawn_kwargs(),
         )
         _proc.remember_process_group(self._proc)
@@ -124,6 +126,7 @@ def _codex_account(
     refresh_token: bool = False,
     deadline: float,
     cancel_event: threading.Event | None,
+    env: dict[str, str] | None = None,
 ) -> HarnessAccount | None:
     if shutil.which("codex") is None:
         return None
@@ -132,6 +135,7 @@ def _codex_account(
         rpc = _StdioJsonRpc(
             max(0.0, deadline - time.monotonic()),
             cancel_event=cancel_event,
+            env=env,
         )
         rpc.request(
             "initialize",
@@ -302,6 +306,7 @@ def probe_harness_account(
     harness: str,
     *,
     refresh_codex: bool = False,
+    codex_env: dict[str, str] | None = None,
     timeout_s: float = _PROBE_TIMEOUT_S,
     cancel_event: threading.Event | None = None,
 ) -> HarnessAccount | None:
@@ -312,6 +317,7 @@ def probe_harness_account(
             refresh_token=refresh_codex,
             deadline=deadline,
             cancel_event=cancel_event,
+            env=codex_env,
         ),
         "claude": lambda: _claude_account(
             deadline=deadline,

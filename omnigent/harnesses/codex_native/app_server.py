@@ -100,7 +100,11 @@ from omnigent.harnesses.codex_native.timeouts import (
     APP_SERVER_READY_TIMEOUT_SECONDS as _APP_SERVER_READY_TIMEOUT_SECONDS,
 )
 from omnigent.inner import _proc
-from omnigent.inner._subprocess_lifecycle import subprocess_exited
+from omnigent.inner._subprocess_lifecycle import (
+    close_subprocess_transport,
+    subprocess_exited,
+    terminate_subprocess,
+)
 from omnigent.inner.codex_executor import (
     _CODEX_ROUTER_HOOK_MODULE,
     _clean_codex_env,
@@ -1416,16 +1420,46 @@ def is_unreadable_thread_error(exc: BaseException) -> bool:
     return False
 
 
+class _StdioConnection:
+    """Line-delimited transport for a dedicated app-server process."""
+
+    close_code = None
+    close_reason = None
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self.write_lock = asyncio.Lock()
+
+    async def send(self, message: str) -> None:
+        assert self.process.stdin is not None
+        async with self.write_lock:
+            self.process.stdin.write(message.encode() + b"\n")
+            await self.process.stdin.drain()
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        assert self.process.stdout is not None
+        while line := await self.process.stdout.readline():
+            yield line.decode()
+
+    async def close(self) -> None:
+        try:
+            await terminate_subprocess(
+                self.process, terminate_timeout=2, kill_timeout=2, label="Codex voice app-server"
+            )
+        finally:
+            close_subprocess_transport(self.process)
+
+
 class CodexAppServerClient:
     """JSON-RPC client for a Codex app-server.
 
-    Connects via Unix socket (``socket_path``) or TCP websocket
-    (``ws_url``). Exactly one must be provided.
+    Connects via Unix socket, TCP websocket, or a dedicated stdio subprocess.
 
     :param socket_path: App-server Unix socket path, e.g.
         ``"/tmp/codex.sock"``.
     :param ws_url: App-server WebSocket URL, e.g.
         ``"ws://127.0.0.1:9876"``.
+    :param stdio_process: Dedicated app-server process using stdin and stdout.
     :param client_name: App-server client name for the initialize
         handshake, e.g. ``"omnigent-codex-native"``.
     """
@@ -1436,13 +1470,17 @@ class CodexAppServerClient:
         *,
         ws_url: str | None = None,
         client_name: str = "omnigent",
+        stdio_process: asyncio.subprocess.Process | None = None,
     ) -> None:
-        if socket_path is None and ws_url is None:
-            raise ValueError("CodexAppServerClient requires socket_path or ws_url")
+        if socket_path is None and ws_url is None and stdio_process is None:
+            raise ValueError("CodexAppServerClient requires a socket, websocket, or stdio process")
         self._socket_path = socket_path
         self._ws_url = ws_url
         self._client_name = client_name
-        self._ws: ClientConnection | None = None
+        self._stdio_process = stdio_process
+        self._ws: ClientConnection | _StdioConnection | None = (
+            _StdioConnection(stdio_process) if stdio_process is not None else None
+        )
         self._reader_task: asyncio.Task[None] | None = None
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
         # ``None`` marks the end of the event stream (reader exited).
@@ -1456,7 +1494,9 @@ class CodexAppServerClient:
 
         :returns: None.
         """
-        if self._ws_url is not None:
+        if self._stdio_process is not None:
+            self._ws = _StdioConnection(self._stdio_process)
+        elif self._ws_url is not None:
             self._ws = await websockets.connect(
                 self._ws_url,
                 max_size=_MAX_WEBSOCKET_MESSAGE_SIZE_BYTES,

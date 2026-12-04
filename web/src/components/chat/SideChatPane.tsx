@@ -53,6 +53,7 @@ import {
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { ComposerMicButton } from "@/components/ComposerMicButton";
+import { ComposerTalkButton } from "@/components/ComposerTalkButton";
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import {
   BUILTIN_SLASH_COMMANDS,
@@ -1700,6 +1701,9 @@ function SideChatComposer({
                 />
               )}
               {gridComposer?.trailing}
+              {!isMobile && !pending && (
+                <ComposerTalkButton key={childId} sessionId={childId} disabled={!ready} />
+              )}
               <ComposerMicButton
                 className="size-8 md:size-7"
                 disabled={!ready}

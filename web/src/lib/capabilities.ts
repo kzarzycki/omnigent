@@ -268,6 +268,7 @@ export interface ServerInfo {
    * backend (Electron, Firefox/Chromium).
    */
   dictation_available: boolean;
+  voice_conversation_available?: boolean;
   /**
    * True when the archive PATCH accepts ``delete_worktree``. Older servers
    * reject the unknown field, so the archive worktree prompt and setting are
@@ -935,6 +936,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
             : [],
           dictation_available: data.dictation_available === true,
+          voice_conversation_available: data.voice_conversation_available === true,
           scheduled_task_worktrees: data.scheduled_task_worktrees === true,
           archive_worktree_cleanup: data.archive_worktree_cleanup === true,
           automations_enabled: data.automations_enabled !== false,

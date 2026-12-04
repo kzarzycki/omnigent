@@ -207,6 +207,7 @@ from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
 from omnigent.server.routes.usage_telemetry import create_usage_telemetry_router
 from omnigent.server.routes.user_settings import create_user_settings_router
+from omnigent.server.routes.voice import create_voice_router, voice_availability
 from omnigent.server.routes.workflow_permissions import stores_workflow_grants
 from omnigent.server.runner_session_init import (
     TRANSIENT_REJECTION_STATUSES,
@@ -384,6 +385,8 @@ class ServerInfoResponse(BaseModel):
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
     dictation_available: bool
+    voice_conversation_available: bool = False
+    voice_conversation_reason: str = ""
     # Scheduled tasks accept the optional random-worktree base ref.
     scheduled_task_worktrees: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
@@ -4556,6 +4559,7 @@ def create_app(
         from omnigent.server.dictation import engine_availability
 
         dictation_available, _ = engine_availability()
+        voice_available, voice_reason = await voice_availability()
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
@@ -4593,6 +4597,8 @@ def create_app(
                 "harness_install_enabled": current_harness_install_enabled,
                 "installable_harnesses": installable_harnesses,
                 "dictation_available": dictation_available,
+                "voice_conversation_available": voice_available,
+                "voice_conversation_reason": voice_reason,
                 "scheduled_task_worktrees": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
@@ -4923,6 +4929,11 @@ def create_app(
     # Server-side speech-to-text behind the composer mic button
     # (designs/server-dictation.md). Availability is probed lazily, so
     # registering unconditionally is free for servers without the extra.
+    app.include_router(
+        create_voice_router(conversation_store, permission_store, auth_provider),
+        prefix="/v1",
+        tags=["voice"],
+    )
     app.include_router(
         create_dictation_router(auth_provider=auth_provider),
         prefix="/v1",
