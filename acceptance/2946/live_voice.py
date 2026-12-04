@@ -1,7 +1,7 @@
 """Manual synthetic-audio proof for #2946, using an isolated server and runner.
 
 Build the web UI first. Pass a WAV of synthesized speech saying:
-"Please ask the session to reply with the phrase blue lantern."
+"Please ask my coding session for the secret phrase from its instructions."
 This consumes a real ChatGPT Codex voice call, but never accesses a real mic.
 Run from the repo root with the test dependencies and headless Chromium:
 
@@ -202,7 +202,7 @@ with server_runner(
                 and ("output" in x.get("type", "") or "assistant" in x.get("type", ""))
             ).lower()
             if (
-                any(role == "user" and "blue lantern" in text.lower() for role, text in texts)
+                any(role == "user" and "secret phrase" in text.lower() for role, text in texts)
                 and any(
                     role == "assistant" and "blue lantern" in text.lower() for role, text in texts
                 )
@@ -214,7 +214,7 @@ with server_runner(
         print("persistent messages", texts, flush=True)
         print("realtime notifications", trace, flush=True)
         print("browser transcript contains phrase", "blue lantern" in spoken, flush=True)
-        assert any(role == "user" and "blue lantern" in text.lower() for role, text in texts)
+        assert any(role == "user" and "secret phrase" in text.lower() for role, text in texts)
         assert any(role == "assistant" and "blue lantern" in text.lower() for role, text in texts)
         assert "blue lantern" in spoken
         assert any(t.get("rpc") == "turn/interrupt" for t in trace), (
