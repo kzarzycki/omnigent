@@ -91,6 +91,22 @@ export function ComposerTalkButton({
       };
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
+      // Signaling carries one SDP offer, not trickled candidates.
+      if (peer.iceGatheringState !== "complete") {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timeout);
+            peer.removeEventListener("icegatheringstatechange", changed);
+            resolve();
+          };
+          const changed = () => {
+            if (peer.iceGatheringState === "complete") finish();
+          };
+          const timeout = setTimeout(finish, 3000);
+          peer.addEventListener("icegatheringstatechange", changed);
+          changed();
+        });
+      }
       if (call.closed) return;
       const response = await authenticatedFetch(path, {
         method: "POST",

@@ -41,6 +41,7 @@ def test_voice_conversation_in_session_composer(
           }) },
         });
         window.RTCPeerConnection = class {
+          iceGatheringState = "complete";
           addTrack() {}
           createDataChannel(name) { window.voiceMock.channel = name; }
           async createOffer() { return { type: "offer", sdp: "offer" }; }

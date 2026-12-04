@@ -29,6 +29,7 @@ function installPeer() {
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => stream) } });
   const peer = {
     connectionState: "new",
+    iceGatheringState: "complete",
     createDataChannel: vi.fn(),
     addTrack: vi.fn(),
     createOffer: vi.fn(async () => ({ type: "offer", sdp: "offer" })),
@@ -54,6 +55,29 @@ afterEach(() => {
 });
 
 describe("ComposerTalkButton", () => {
+  it("waits for ICE candidates before posting the non-trickle offer", async () => {
+    const { peer } = installPeer();
+    peer.iceGatheringState = "gathering";
+    const listeners = new Map<string, () => void>();
+    Object.assign(peer, {
+      addEventListener: (name: string, fn: () => void) => listeners.set(name, fn),
+      removeEventListener: (name: string) => listeners.delete(name),
+    });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(listeners.has("icegatheringstatechange")).toBe(true));
+    expect(fetcher).not.toHaveBeenCalled();
+    peer.localDescription.sdp = "offer with candidates";
+    peer.iceGatheringState = "complete";
+    act(() => listeners.get("icegatheringstatechange")?.());
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ sdp: "offer with candidates" });
+  });
+
   it("is hidden when the server does not support voice", () => {
     mount(false);
     expect(screen.queryByRole("button", { name: "Talk" })).toBeNull();
