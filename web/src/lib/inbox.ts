@@ -48,7 +48,11 @@ export interface InboxSource {
 export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
   const items: InboxItem[] = [];
   const seen = new Set<string>();
-  const newestFirst = [...sources].sort((a, b) => b.row.updated_at - a.row.updated_at);
+  // Equal `updated_at` falls back to the row id so the dedupe winner (and so the card's
+  // row) never flips between renders.
+  const newestFirst = [...sources].sort(
+    (a, b) => b.row.updated_at - a.row.updated_at || compareText(a.row.id, b.row.id),
+  );
   for (const { row, pendingElicitations } of newestFirst) {
     for (const raw of pendingElicitations) {
       const evt = parseEvent("response.elicitation_request", raw);
@@ -63,6 +67,31 @@ export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
     }
   }
   return items;
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Pin each pending-approval card to the time it was first listed.
+ *
+ * A card sorts by its session row's `updated_at`, which every background
+ * update bumps, so cards would reorder under the cursor while the viewer reads
+ * or answers one. Cards already in `previous` keep their time; new ones take
+ * the row's; cards that left the list are forgotten.
+ *
+ * @param previous Times from the last call, keyed by card key.
+ * @param cards Cards now listed, with the time the row currently reports.
+ * @returns The pinned time for every listed card, keyed by card key.
+ */
+export function pinCardTimes(
+  previous: ReadonlyMap<string, number>,
+  cards: readonly { key: string; at: number }[],
+): Map<string, number> {
+  const next = new Map<string, number>();
+  for (const { key, at } of cards) next.set(key, previous.get(key) ?? at);
+  return next;
 }
 
 /** A session whose agent output the viewer hasn't opened yet (the sidebar's unread dot). */
@@ -205,14 +234,15 @@ export function inboxTimeGroup(atSeconds: number, now: Date = new Date()): Inbox
 
 /**
  * Sort entries newest first and split them into recency groups, in order.
- * The sort is stable, so equal timestamps keep their input order.
+ * Equal timestamps order by `key` (then input order), so ties never flip.
  */
-export function groupInboxEntries<T extends { at: number }>(
+export function groupInboxEntries<T extends { at: number; key?: string }>(
   entries: T[],
   now: Date = new Date(),
 ): { label: InboxTimeGroup; entries: T[] }[] {
   const groups: { label: InboxTimeGroup; entries: T[] }[] = [];
-  for (const entry of [...entries].sort((a, b) => b.at - a.at)) {
+  const ordered = [...entries].sort((a, b) => b.at - a.at || compareText(a.key ?? "", b.key ?? ""));
+  for (const entry of ordered) {
     const label = inboxTimeGroup(entry.at, now);
     const last = groups.at(-1);
     if (last?.label === label) last.entries.push(entry);

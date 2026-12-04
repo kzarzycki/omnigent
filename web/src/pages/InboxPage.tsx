@@ -101,6 +101,7 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  pinCardTimes,
   type CommentInboxItem,
   type InboxItem,
   type InboxSource,
@@ -544,6 +545,17 @@ export function InboxPage() {
     }
   };
 
+  // Approval cards keep the time they were first listed, so background updates to
+  // their session row don't reorder them while the viewer reads or answers.
+  const approvalTimes = useRef<Map<string, number>>(new Map());
+  approvalTimes.current = pinCardTimes(
+    approvalTimes.current,
+    items.map((item) => ({
+      key: `approval:${item.elicitation.elicitationId}`,
+      at: item.row.updated_at,
+    })),
+  );
+
   const groups = groupInboxEntries<InboxEntry>([
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
@@ -560,7 +572,9 @@ export function InboxPage() {
     ...visibleApprovals.map((item) => ({
       kind: "approval" as const,
       key: `approval:${item.elicitation.elicitationId}`,
-      at: item.row.updated_at,
+      at:
+        approvalTimes.current.get(`approval:${item.elicitation.elicitationId}`) ??
+        item.row.updated_at,
       item,
     })),
     ...visibleComments.map((item) => ({
