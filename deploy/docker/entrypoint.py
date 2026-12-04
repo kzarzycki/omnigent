@@ -356,11 +356,13 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
     from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
     from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
         SqlAlchemyScheduledTaskStore,
@@ -378,6 +380,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     scheduled_task_store = SqlAlchemyScheduledTaskStore(database_url)
     project_store = SqlAlchemyProjectStore(database_url)
     memory_store = SqlAlchemyMemoryStore(database_url)
+    # Same as `omnigent server`: without these, create_app leaves Inbox items
+    # unavailable (no /v1/inbox/items router) and the proactive-agent settings off.
+    inbox_item_store = SqlAlchemyInboxItemStore(database_url)
+    proactive_agent_settings_store = ProactiveAgentSettingsStore(database_url)
     # Fail startup loud on a malformed `sandbox:` section (an operator
     # typo should not surface as a runtime 502 on the first managed
     # session); the startup catch-all below logs it.
@@ -507,6 +513,8 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         scheduled_task_store=scheduled_task_store,
         project_store=project_store,
         memory_store=memory_store,
+        inbox_item_store=inbox_item_store,
+        proactive_agent_settings_store=proactive_agent_settings_store,
         auth_provider=auth_provider,
         account_store=account_store,
         policy_modules=cfg.get("policy_modules"),
