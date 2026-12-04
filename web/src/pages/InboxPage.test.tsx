@@ -824,6 +824,57 @@ describe("InboxPage approval items", () => {
     expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded");
   });
 
+  it("keeps card order and the expanded card when a lower session's updated_at ticks past the top", async () => {
+    // WHY: background activity bumps a session row's updated_at; the card the
+    // viewer is reading must not move or collapse because another one got newer.
+    const rowB = conversation({ id: "sess_b", updated_at: 1_700_000_200 });
+    const rowA = conversation({ id: "sess_a", updated_at: 1_700_000_100 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([rowB, rowA]));
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
+      async (id) =>
+        ({
+          pendingElicitations: [rawElicitation(`eli_${id}`, `Approve ${id}?`)],
+        }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>,
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = () => (
+      <QueryClientProvider client={queryClient}>
+        <SidebarDataProvider>
+          <MemoryRouter>
+            <InboxPage />
+          </MemoryRouter>
+        </SidebarDataProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree());
+    await screen.findByText("Approve sess_b?");
+    await screen.findByText("Approve sess_a?");
+    const order = () =>
+      screen
+        .getAllByTestId("inbox-item")
+        .map((el) => [
+          el.textContent?.includes("Approve sess_b?") ? "b" : "a",
+          el.getAttribute("data-expanded"),
+        ]);
+    expect(order()).toEqual([
+      ["b", "true"],
+      ["a", "false"],
+    ]);
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([rowB, { ...rowA, updated_at: 1_700_000_300 }]),
+    );
+    rerender(tree());
+
+    await waitFor(() =>
+      expect(vi.mocked(sessionsApi.getSessionSlim).mock.calls.length).toBeGreaterThan(2),
+    );
+    expect(order()).toEqual([
+      ["b", "true"],
+      ["a", "false"],
+    ]);
+  });
+
   it("reconciles a re-parked prompt while another session's snapshot is loading", async () => {
     // WHY: a placeholder in one session must not hold back verdict cleanup for
     // sessions whose own snapshots are fresh.

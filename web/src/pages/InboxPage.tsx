@@ -101,6 +101,7 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  pinCardTimes,
   type CommentInboxItem,
   type InboxItem,
   type InboxSource,
@@ -544,6 +545,17 @@ export function InboxPage() {
     }
   };
 
+  // Approval cards keep the time they were first listed, so background updates to
+  // their session row don't reorder them while the viewer reads or answers.
+  const approvalTimes = useRef<Map<string, number>>(new Map());
+  approvalTimes.current = pinCardTimes(
+    approvalTimes.current,
+    items.map((item) => ({
+      key: `approval:${item.elicitation.elicitationId}`,
+      at: item.row.updated_at,
+    })),
+  );
+
   const groups = groupInboxEntries<InboxEntry>([
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
@@ -560,7 +572,9 @@ export function InboxPage() {
     ...visibleApprovals.map((item) => ({
       kind: "approval" as const,
       key: `approval:${item.elicitation.elicitationId}`,
-      at: item.row.updated_at,
+      at:
+        approvalTimes.current.get(`approval:${item.elicitation.elicitationId}`) ??
+        item.row.updated_at,
       item,
     })),
     ...visibleComments.map((item) => ({
@@ -576,7 +590,21 @@ export function InboxPage() {
       item,
     })),
   ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  // The top card by the pinned order the list shows, not the raw row order, so a
+  // background `updated_at` tick doesn't collapse the card being read.
+  const topApproval = items.length
+    ? items.reduce((best, item) => {
+        const timeOf = (it: InboxItem) =>
+          approvalTimes.current.get(`approval:${it.elicitation.elicitationId}`) ??
+          it.row.updated_at;
+        const diff = timeOf(item) - timeOf(best);
+        return diff > 0 ||
+          (diff === 0 && item.elicitation.elicitationId < best.elicitation.elicitationId)
+          ? item
+          : best;
+      })
+    : undefined;
+  const defaultExpandedKey = topApproval && `approval:${topApproval.elicitation.elicitationId}`;
 
   // A newer delivery attempt supersedes optimistic sending, even if the
   // old POST is still in flight. Other prompts retain their refresh behavior.

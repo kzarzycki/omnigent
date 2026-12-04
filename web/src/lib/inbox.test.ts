@@ -9,6 +9,7 @@ import {
   groupInboxEntries,
   inboxBadgeCount,
   inboxTimeGroup,
+  pinCardTimes,
   sumPendingApprovals,
 } from "./inbox";
 
@@ -365,6 +366,70 @@ describe("groupInboxEntries", () => {
       ["Earlier today", ["noon", "morning"]],
       ["Yesterday", ["yesterday"]],
     ]);
+  });
+});
+
+describe("groupInboxEntries ties", () => {
+  it("orders equal timestamps by key whatever the input order", () => {
+    const now = new Date(2026, 9, 7, 15, 0, 0);
+    const at = now.getTime() / 1000 - 60;
+    const forward = groupInboxEntries(
+      [
+        { key: "approval:a", at },
+        { key: "approval:b", at },
+      ],
+      now,
+    );
+    const reversed = groupInboxEntries(
+      [
+        { key: "approval:b", at },
+        { key: "approval:a", at },
+      ],
+      now,
+    );
+    expect(forward[0].entries.map((e) => e.key)).toEqual(["approval:a", "approval:b"]);
+    expect(reversed[0].entries.map((e) => e.key)).toEqual(["approval:a", "approval:b"]);
+  });
+});
+
+describe("collectInboxItems ties", () => {
+  it("lets the lowest row id win a mirrored prompt when updated_at ties", () => {
+    const a = makeRow({ id: "conv_a", updated_at: 5 });
+    const b = makeRow({ id: "conv_b", updated_at: 5 });
+    const raw = [makeRawElicitation("question_1")];
+    const one = collectInboxItems([
+      { row: b, pendingElicitations: raw },
+      { row: a, pendingElicitations: raw },
+    ]);
+    const two = collectInboxItems([
+      { row: a, pendingElicitations: raw },
+      { row: b, pendingElicitations: raw },
+    ]);
+    expect(one.map((i) => i.row.id)).toEqual(["conv_a"]);
+    expect(two.map((i) => i.row.id)).toEqual(["conv_a"]);
+  });
+});
+
+describe("pinCardTimes", () => {
+  it("keeps a listed card's first time when its row updated_at ticks", () => {
+    const first = pinCardTimes(new Map(), [
+      { key: "approval:x", at: 10 },
+      { key: "approval:y", at: 20 },
+    ]);
+    const later = pinCardTimes(first, [
+      { key: "approval:x", at: 99 },
+      { key: "approval:y", at: 20 },
+    ]);
+    expect(later.get("approval:x")).toBe(10);
+    expect(later.get("approval:y")).toBe(20);
+  });
+
+  it("takes a new card's time and forgets a card that left", () => {
+    const first = pinCardTimes(new Map(), [{ key: "approval:x", at: 10 }]);
+    const next = pinCardTimes(first, [{ key: "approval:z", at: 30 }]);
+    expect([...next.entries()]).toEqual([["approval:z", 30]]);
+    // A card that reappears is a new card.
+    expect(pinCardTimes(next, [{ key: "approval:x", at: 50 }]).get("approval:x")).toBe(50);
   });
 });
 
