@@ -1428,11 +1428,13 @@ class _StdioConnection:
 
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self.process = process
+        self.write_lock = asyncio.Lock()
 
     async def send(self, message: str) -> None:
         assert self.process.stdin is not None
-        self.process.stdin.write(message.encode() + b"\n")
-        await self.process.stdin.drain()
+        async with self.write_lock:
+            self.process.stdin.write(message.encode() + b"\n")
+            await self.process.stdin.drain()
 
     async def __aiter__(self) -> AsyncIterator[str]:
         assert self.process.stdout is not None

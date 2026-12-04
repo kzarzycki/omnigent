@@ -223,7 +223,11 @@ with server_runner(
         assert not any(
             t.get("event") == "turn/completed" and t.get("status") == "completed" for t in trace
         ), "Backing turn completed"
-        page.get_by_role("button", name="End talk").click()
+        with page.expect_response(
+            lambda response: response.request.method == "DELETE" and "/voice/" in response.url
+        ) as stopped:
+            page.get_by_role("button", name="End talk").click()
+        assert stopped.value.status == 204
         expect(talk).to_be_visible(timeout=15000)
         browser.close()
         print(

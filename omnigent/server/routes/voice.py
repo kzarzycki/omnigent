@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import re
+import tempfile
 import time
 import uuid
 from asyncio import create_subprocess_exec
@@ -23,14 +24,14 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerResponseError,
 )
 from omnigent.inner import _proc
-from omnigent.inner.codex_executor import _codex_cli_version
+from omnigent.inner.codex_executor import _clean_codex_env, _codex_cli_version
 from omnigent.onboarding.harness_accounts import probe_harness_account
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.machine_access import native_input_runs_on_host
 from omnigent.server.routes._auth_helpers import (
-    get_user_id,
     require_access_and_level,
     require_human_caller,
+    require_user,
 )
 from omnigent.server.routes._machine_start import require_not_machine
 from omnigent.server.routes._sessions.helpers import _session_status_from_cache
@@ -39,15 +40,34 @@ from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
 _IDLE_SECONDS = 900
+_REPLY_START_SECONDS = 30
+_AVAILABILITY_TTL = 30
+_availability_lock = asyncio.Lock()
+_availability_cache: tuple[float, tuple[bool, str]] | None = None
 
 
 async def voice_availability() -> tuple[bool, str]:
     if os.environ.get("OMNIGENT_VOICE_CONVERSATION") != "1":
         return False, "Voice conversation is disabled."
+    global _availability_cache
+    async with _availability_lock:
+        now = time.monotonic()
+        if _availability_cache and now < _availability_cache[0]:
+            return _availability_cache[1]
+        try:
+            result = await _probe_voice_availability()
+        except Exception:
+            _logger.exception("Voice availability probe failed")
+            result = False, "Could not check the Codex ChatGPT login."
+        _availability_cache = time.monotonic() + _AVAILABILITY_TTL, result
+        return result
+
+
+async def _probe_voice_availability() -> tuple[bool, str]:
     codex = find_codex("codex")
     if not codex or (await _codex_cli_version(codex) or (0, 0, 0)) < (0, 170, 0):
         return False, "Voice conversation requires Codex 0.170.0 or newer."
-    account = await asyncio.to_thread(probe_harness_account, "codex")
+    account = await asyncio.to_thread(probe_harness_account, "codex", codex_env=_clean_codex_env())
     if not account or account.get("kind") != "chatgpt":
         return False, "Voice conversation requires a Codex ChatGPT login."
     return True, ""
@@ -90,6 +110,7 @@ class VoiceCall:
         self.post = post
         self.permission_store = permission_store
         self.client: CodexAppServerClient | None = None
+        self.cwd: tempfile.TemporaryDirectory[str] | None = None
         self.task: asyncio.Task[None] | None = None
         self.answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.queue: asyncio.Queue[str] = asyncio.Queue()
@@ -103,8 +124,8 @@ class VoiceCall:
         )
 
     async def start(self, offer: str, prompt: str) -> str:
-        env = os.environ.copy()
-        env.pop("OPENAI_API_KEY", None)
+        env = _clean_codex_env()
+        self.cwd = tempfile.TemporaryDirectory(prefix="omnigent-voice-")
         process = await create_subprocess_exec(
             "codex",
             "app-server",
@@ -112,6 +133,7 @@ class VoiceCall:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
+            cwd=self.cwd.name,
             limit=1024 * 1024,
             **_proc.spawn_kwargs(),
         )
@@ -155,6 +177,9 @@ class VoiceCall:
             client, self.client = self.client, None
             with contextlib.suppress(Exception):
                 await client.close()
+        if self.cwd is not None:
+            self.cwd.cleanup()
+            self.cwd = None
 
     async def run(self) -> None:
         assert self.client is not None
@@ -192,10 +217,11 @@ class VoiceCall:
                 if method == "thread/realtime/sdp" and not self.answer.done():
                     self.answer.set_result(params["sdp"])
                 elif method == "turn/started":
-                    await self.rpc(
-                        "turn/interrupt",
-                        {"threadId": self.thread_id, "turnId": params["turn"]["id"]},
-                    )
+                    with contextlib.suppress(CodexAppServerResponseError):
+                        await self.rpc(
+                            "turn/interrupt",
+                            {"threadId": self.thread_id, "turnId": params["turn"]["id"]},
+                        )
                 elif method == "thread/realtime/itemAdded":
                     item = params.get("item", {})
                     if item.get("type") == "handoff_request":
@@ -238,6 +264,8 @@ class VoiceCall:
             baseline = previous.first_id
             result = await self.post(self.session_id, self.user_id, transcript)
             cursor = result.get("item_id")
+            deadline = time.monotonic() + _REPLY_START_SECONDS
+            ran = False
             while True:
                 await asyncio.sleep(0.5)
                 conv = await asyncio.to_thread(self.store.get_conversation, self.session_id)
@@ -250,6 +278,8 @@ class VoiceCall:
                     limit=100,
                     type="message",
                 )
+                status = _session_status_from_cache(conv.id, conv.live_status)
+                ran = ran or status == "running"
                 if not cursor:
                     # Native sessions persist the transcript only when the harness consumes it.
                     matched = next(
@@ -258,37 +288,46 @@ class VoiceCall:
                             for item in page.data
                             if isinstance(item.data, MessageData)
                             and item.data.role == "user"
-                            and message_text(item) == transcript
+                            and message_text(item).strip() == transcript.strip()
                         ),
                         None,
                     )
                     if matched is None:
+                        if status == "failed" or time.monotonic() >= deadline:
+                            await self.speak("The session did not receive the request.")
+                            break
                         continue
                     cursor = matched.id
                     continue
                 replies = []
+                superseded = False
                 for item in page.data:
                     if not isinstance(item.data, MessageData) or item.data.is_meta:
                         continue
                     if item.data.role == "user":
+                        superseded = True
                         break
                     text = message_text(item)
                     if text:
                         replies.append(text)
-                if replies and _session_status_from_cache(conv.id, conv.live_status) != "running":
-                    await require_access_and_level(
-                        self.user_id,
-                        self.session_id,
-                        LEVEL_EDIT,
-                        self.permission_store,
-                        self.store,
-                    )
-                    await self.rpc(
-                        "thread/realtime/appendSpeech",
-                        {"threadId": self.thread_id, "text": speakable_reply("\n".join(replies))},
-                    )
-                    self.last_activity = time.monotonic()
-                    break
+                if status != "running":
+                    if replies:
+                        await self.speak(speakable_reply("\n".join(replies)))
+                        break
+                    if status == "failed" or superseded or ran or time.monotonic() >= deadline:
+                        await self.speak("The session did not return a reply.")
+                        break
+
+    async def speak(self, text: str) -> None:
+        await require_access_and_level(
+            self.user_id,
+            self.session_id,
+            LEVEL_EDIT,
+            self.permission_store,
+            self.store,
+        )
+        await self.rpc("thread/realtime/appendSpeech", {"threadId": self.thread_id, "text": text})
+        self.last_activity = time.monotonic()
 
 
 def create_voice_router(
@@ -312,7 +351,7 @@ def create_voice_router(
 
     async def authorize(request: Request, session_id: str) -> tuple[str | None, Conversation]:
         require_human_caller(request, auth_provider, action="Starting a voice call")
-        user = get_user_id(request, auth_provider)
+        user = require_user(request, auth_provider)
         require_not_machine(request, user, "start a voice call")
         access = await require_access_and_level(
             user, session_id, LEVEL_EDIT, permission_store, conversation_store

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -69,12 +70,16 @@ for line in sys.stdin:
 
 def fake_app_server(monkeypatch, tmp_path, mode):
     monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", "1")
+    monkeypatch.setenv("VOICE_TEST_SERVER_SECRET", "not-for-codex")
     monkeypatch.setattr(voice, "voice_availability", AsyncMock(return_value=(True, "")))
     original_spawn = asyncio.create_subprocess_exec
     processes = []
     proof = tmp_path / "spoken"
 
     async def spawn(*_args, **kwargs):
+        assert "VOICE_TEST_SERVER_SECRET" not in kwargs["env"]
+        assert "OPENAI_API_KEY" not in kwargs["env"]
+        assert not list(Path(kwargs["cwd"]).iterdir())
         process = await original_spawn(
             sys.executable, "-u", "-c", FAKE_SERVER, str(proof), mode, **kwargs
         )
@@ -173,9 +178,10 @@ async def test_voice_availability_requires_recent_codex_and_chatgpt(
     monkeypatch, version, account, available
 ):
     monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", "1")
+    monkeypatch.setattr(voice, "_availability_cache", None)
     monkeypatch.setattr(voice, "find_codex", lambda _name: "codex")
     monkeypatch.setattr(voice, "_codex_cli_version", AsyncMock(return_value=version))
-    monkeypatch.setattr(voice, "probe_harness_account", lambda _name: account)
+    monkeypatch.setattr(voice, "probe_harness_account", lambda _name, **_kwargs: account)
     actual, reason = await voice.voice_availability()
     assert actual is available
     assert bool(reason) is not available
@@ -258,3 +264,46 @@ def test_speakable_reply_omits_code_and_bounds_length():
     spoken = voice.speakable_reply("word " * 200)
     assert len(spoken) <= 600 + len(" The full answer is in the chat.")
     assert spoken.endswith("The full answer is in the chat.")
+
+
+@pytest.mark.asyncio
+async def test_voice_availability_coalesces_concurrent_probes(monkeypatch):
+    monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", "1")
+    monkeypatch.setattr(voice, "_availability_cache", None)
+    monkeypatch.setattr(voice, "_availability_lock", asyncio.Lock())
+
+    async def probe():
+        await asyncio.sleep(0.01)
+        return True, ""
+
+    mocked = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(voice, "_probe_voice_availability", mocked)
+    assert (
+        await asyncio.gather(*(voice.voice_availability() for _ in range(5))) == [(True, "")] * 5
+    )
+    mocked.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_voice_reply_unblocks_next_handoff(monkeypatch):
+    store = Mock()
+    conv = SimpleNamespace(id="session", live_status="failed")
+    store.get_conversation.return_value = conv
+    store.list_items.return_value = PagedList(data=[])
+    posted = AsyncMock(return_value={"item_id": "user"})
+    voice_call = voice.VoiceCall("session", None, store, posted)
+    speak = AsyncMock()
+    monkeypatch.setattr(voice_call, "speak", speak)
+    voice_call.queue.put_nowait("first")
+    voice_call.queue.put_nowait("second")
+    task = asyncio.create_task(voice_call.relay())
+    try:
+        await poll_until_async(lambda: speak.await_count == 2, timeout_s=5)
+        assert posted.await_args_list == [
+            call("session", None, "first"),
+            call("session", None, "second"),
+        ]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
