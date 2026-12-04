@@ -79,9 +79,10 @@ export function ComposerTalkButton({
             call.stream?.getAudioTracks().every((track) => !track.enabled) ? "muted" : "live",
           );
         }
-        if (["failed", "closed", "disconnected"].includes(peer.connectionState)) {
+        const connectionState = peer.connectionState;
+        if (["failed", "closed", "disconnected"].includes(connectionState)) {
           void close(call).catch(() => {});
-          if (peer.connectionState === "failed") {
+          if (connectionState === "failed") {
             setError("The voice connection failed.");
             setState("error");
           } else {

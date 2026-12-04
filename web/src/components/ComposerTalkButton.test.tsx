@@ -118,6 +118,27 @@ describe("ComposerTalkButton", () => {
     expect(screen.getByRole("button", { name: "Talk" })).toBeTruthy();
   });
 
+  it("preserves a connection failure reason when closing the peer", async () => {
+    const { track, peer } = installPeer();
+    peer.close.mockImplementation(() => {
+      peer.connectionState = "closed";
+    });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call", sdp: "answer" }),
+    });
+    fetcher.mockResolvedValueOnce({ ok: true });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    act(() => {
+      peer.connectionState = "failed";
+      peer.onconnectionstatechange();
+    });
+    expect(screen.getByRole("status").textContent).toBe("The voice connection failed.");
+    expect(track.stop).toHaveBeenCalledOnce();
+  });
+
   it("shows the server refusal and releases the microphone", async () => {
     const { track, peer } = installPeer();
     fetcher.mockResolvedValueOnce({
