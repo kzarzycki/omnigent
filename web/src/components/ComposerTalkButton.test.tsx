@@ -190,7 +190,7 @@ describe("ComposerTalkButton", () => {
     expect(wrapper.getAttribute("data-composer-voice-active")).toBe("true");
   });
 
-  it("shows a clear error when mediaDevices or RTCPeerConnection is unavailable", async () => {
+  it("shows a clear error when mediaDevices is unavailable", async () => {
     vi.stubGlobal("navigator", {});
     mount();
     fireEvent.click(screen.getByRole("button", { name: "Talk" }));
@@ -199,6 +199,22 @@ describe("ComposerTalkButton", () => {
         "Microphone capture is unavailable in this browser.",
       ),
     );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("shows a clear error and releases the mic when RTCPeerConnection is unavailable", async () => {
+    const track = { enabled: true, stop: vi.fn() };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => stream) } });
+    vi.stubGlobal("RTCPeerConnection", undefined);
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe(
+        "Voice calls are not supported in this browser.",
+      ),
+    );
+    expect(track.stop).toHaveBeenCalledOnce();
     expect(fetcher).not.toHaveBeenCalled();
   });
 

@@ -62,14 +62,14 @@ export function ComposerTalkButton({
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone capture is unavailable in this browser.");
       }
-      if (typeof RTCPeerConnection === "undefined") {
-        throw new Error("Voice calls are not supported in this browser.");
-      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       call.stream = stream;
       if (call.closed) {
         stream.getTracks().forEach((track) => track.stop());
         return;
+      }
+      if (typeof RTCPeerConnection === "undefined") {
+        throw new Error("Voice calls are not supported in this browser.");
       }
       const peer = new RTCPeerConnection();
       call.peer = peer;
