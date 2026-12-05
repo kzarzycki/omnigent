@@ -3236,7 +3236,7 @@ async def test_codex_command_approval_hook_accept_round_trip(
         "test-codex-command-approval",
         executor={"type": "omnigent", "config": {"harness": "codex-native"}},
     )
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_asking_codex_session(client, agent["id"])
     payload = {
         "id": 13,
         "method": "item/commandExecution/requestApproval",
@@ -3281,6 +3281,18 @@ async def test_codex_command_approval_hook_accept_round_trip(
     resp = await hook_task
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"decision": "accept"}
+
+
+_CODEX_ASKING_STANCE = {"terminal_launch_args": ["-a", "on-request"]}
+
+
+async def _create_asking_codex_session(client: httpx.AsyncClient, agent_id: str) -> str:
+    """Create a Codex session with an explicit stance that asks, whatever the default is."""
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": agent_id, **_CODEX_ASKING_STANCE}
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
 
 
 _CODEX_COMMAND_APPROVAL = {
@@ -3356,8 +3368,11 @@ async def test_codex_command_approval_hook_never_ask_session_declines_without_ca
             ]
         },
         {"terminal_launch_args": ["--", "--yolo"]},
-        {"labels": {"omnigent.codex_native.bypass_sandbox": "0"}},
-        {},
+        {
+            "labels": {"omnigent.codex_native.bypass_sandbox": "0"},
+            "terminal_launch_args": ["-a", "on-request"],
+        },
+        {"terminal_launch_args": ["-a", "untrusted"]},
     ],
 )
 async def test_codex_command_approval_hook_asking_session_keeps_card(
@@ -3461,7 +3476,7 @@ async def test_mirrored_card_naming_an_unrelated_session_resolves_nothing_there(
         "test-codex-mirror-unrelated",
         executor={"type": "omnigent", "config": {"harness": "codex-native"}},
     )
-    unrelated_id = await _create_session(client, agent["id"])
+    unrelated_id = await _create_asking_codex_session(client, agent["id"])
     own_id = await _create_session(client, agent["id"])
     event, hook_task = await _park_codex_approval(client, unrelated_id)
     elicitation_id = event["elicitation_id"]
