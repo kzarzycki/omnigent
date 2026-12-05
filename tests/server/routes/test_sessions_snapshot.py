@@ -4040,3 +4040,121 @@ def test_in_session_picker_hides_blocked_models_and_efforts(
     assert [option.id for option in response.model_options] == ["fixture-model-kept"]
     efforts = response.model_options[0].supportedReasoningEfforts or []
     assert [effort.reasoningEffort for effort in efforts] == ["high"]
+
+
+def test_pending_elicitation_snapshot_uses_lightweight_lineage_without_decompression(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descendant prompt lookup preserves parity without decompressing metadata blobs."""
+    from sqlalchemy import event
+
+    from omnigent.db import compression
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions.helpers import (
+        _pending_descendant_session_ids,
+        _pending_elicitation_snapshot_for_session,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'lineage.db'}")
+    snapshot_payload = {"provider": "example", "models": [{"id": f"m-{i}"} for i in range(60)]}
+    root = store.create_conversation(title="root", inference_snapshot=snapshot_payload)
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=root.id,
+        inference_snapshot=snapshot_payload,
+    )
+    grandchild = store.create_conversation(
+        kind="sub_agent",
+        title="grandchild",
+        parent_conversation_id=child.id,
+        inference_snapshot=snapshot_payload,
+    )
+    archived_mid = store.create_conversation(
+        kind="sub_agent",
+        title="archived-mid",
+        parent_conversation_id=root.id,
+        inference_snapshot=snapshot_payload,
+    )
+    under_archived = store.create_conversation(
+        kind="sub_agent",
+        title="under-archived",
+        parent_conversation_id=archived_mid.id,
+        inference_snapshot=snapshot_payload,
+    )
+    store.update_conversation(archived_mid.id, archived=True)
+    other_root = store.create_conversation(title="other", inference_snapshot=snapshot_payload)
+    other_child = store.create_conversation(
+        kind="sub_agent",
+        title="other-child",
+        parent_conversation_id=other_root.id,
+        inference_snapshot=snapshot_payload,
+    )
+
+    def _elicitation(eid: str) -> dict[str, Any]:
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": eid,
+            "params": {"mode": "form", "message": f"approve {eid}"},
+        }
+
+    pending_elicitations.reset_for_tests()
+    try:
+        pending_elicitations.record_publish(root.id, _elicitation("elicit_root"))
+        pending_elicitations.record_publish(child.id, _elicitation("elicit_child"))
+        pending_elicitations.record_publish(grandchild.id, _elicitation("elicit_grandchild"))
+        # Duplicate elicitation id already on root must be deduplicated.
+        pending_elicitations.record_publish(child.id, _elicitation("elicit_root"))
+        pending_elicitations.record_publish(under_archived.id, _elicitation("elicit_archived"))
+        pending_elicitations.record_publish(other_child.id, _elicitation("elicit_other"))
+
+        decode_calls: list[Any] = []
+        real_decode = compression.decode
+
+        def spy_decode(*args: Any, **kwargs: Any) -> Any:
+            decode_calls.append(args)
+            return real_decode(*args, **kwargs)
+
+        monkeypatch.setattr(compression, "decode", spy_decode)
+
+        statements: list[str] = []
+
+        def record_query(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            statements.append(statement.lower())
+
+        event.listen(store._engine, "before_cursor_execute", record_query)
+        try:
+            events = _pending_elicitation_snapshot_for_session(store, root)
+        finally:
+            event.remove(store._engine, "before_cursor_execute", record_query)
+
+        assert decode_calls == []
+        assert all("omnigent_conversation_metadata" not in stmt for stmt in statements)
+        assert all("conversation_labels" not in stmt for stmt in statements)
+
+        by_id = {ev["elicitation_id"]: ev for ev in events}
+        assert list(by_id) == ["elicit_root", "elicit_child", "elicit_grandchild"]
+        assert "target_session_id" not in by_id["elicit_root"]["params"]
+        assert by_id["elicit_child"]["params"]["target_session_id"] == child.id
+        assert by_id["elicit_grandchild"]["params"]["target_session_id"] == grandchild.id
+
+        # Positive control: full get_conversations DOES decompress inference_snapshot,
+        # proving the spy detects CompressedText reads when they happen.
+        assert store.get_conversations([child.id])
+        assert len(decode_calls) >= 1
+
+        # Duck-typed test stub without get_conversation_lineage falls back cleanly.
+        class _FallbackStore:
+            def get_conversations(self, ids: list[str]) -> dict[str, Conversation]:
+                return store.get_conversations(ids)
+
+        assert _pending_descendant_session_ids(
+            _FallbackStore(),  # type: ignore[arg-type]
+            root,
+            [child.id, grandchild.id, under_archived.id, other_child.id],
+        ) == [child.id, grandchild.id]
+    finally:
+        pending_elicitations.reset_for_tests()
+        store._engine.dispose()
