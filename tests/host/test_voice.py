@@ -348,3 +348,113 @@ async def test_host_readiness_loop_publishes_initial_voice_availability(
     assert isinstance(frame, HostHarnessReadinessFrame)
     assert frame.voice_available is True
     assert process._voice_available is True
+
+
+@pytest.mark.asyncio
+async def test_host_voice_manager_enforces_concurrent_session_limit() -> None:
+    """Starting a session past _MAX_CONCURRENT_SESSIONS returns unavailable."""
+    manager = host_voice.HostVoiceManager()
+
+    async def on_event(_event: HostVoiceEventFrame) -> None:
+        return None
+
+    for idx in range(host_voice._MAX_CONCURRENT_SESSIONS):
+        vid = f"active-{idx}"
+        manager._sessions[vid] = host_voice.HostVoiceSession(
+            vid, idle_timeout_s=60.0, on_event=on_event
+        )
+
+    result = await manager.handle_start(
+        HostVoiceStartFrame(
+            request_id="req-cap",
+            voice_id="voice-over-cap",
+            sdp="offer",
+            prompt="Voice prompt",
+        ),
+        on_event,
+    )
+    assert result.status == "failed"
+    assert result.error_code == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_host_dispatch_unavailable_invalidates_voice_probe_cache(
+    monkeypatch, tmp_path
+) -> None:
+    """An unavailable voice_start result clears the host's cached voice availability."""
+    from omnigent.host.frames import HostVoiceStartResultFrame, decode_host_frame
+
+    identity = HostIdentity(host_id="33333333333333333333333333333333", name="voice-box")
+    process = host_connect.HostProcess(
+        server_url="http://example.test",
+        identity=identity,
+        config_path=tmp_path / "config.yaml",
+    )
+    process._voice_probe_cache = (9999999999.0, True)
+    monkeypatch.setattr(
+        process._voice_manager,
+        "handle_start",
+        AsyncMock(
+            return_value=HostVoiceStartResultFrame(
+                request_id="req-unavail",
+                voice_id="voice-unavail",
+                status="failed",
+                error="Voice conversation requires Codex 0.170.0 or newer.",
+                error_code="unavailable",
+            )
+        ),
+    )
+
+    sent: list[str] = []
+
+    class _RecordingWS:
+        async def send(self, data: str) -> None:
+            sent.append(data)
+
+    await process._dispatch_host_frame(
+        _RecordingWS(),  # type: ignore[arg-type]
+        HostVoiceStartFrame(
+            request_id="req-unavail",
+            voice_id="voice-unavail",
+            sdp="offer",
+            prompt="Voice prompt",
+        ),
+    )
+    assert process._voice_probe_cache is None
+    assert len(sent) == 1
+    reply = decode_host_frame(sent[0])
+    assert isinstance(reply, HostVoiceStartResultFrame)
+    assert reply.error_code == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_host_reconnect_hello_preserves_cached_voice_availability(tmp_path) -> None:
+    """A reconnecting host includes its cached voice_available in HostHelloFrame."""
+    from omnigent.host.frames import HostHelloFrame, decode_host_frame
+
+    identity = HostIdentity(host_id="44444444444444444444444444444444", name="voice-box")
+    process = host_connect.HostProcess(
+        server_url="http://example.test",
+        identity=identity,
+        config_path=tmp_path / "config.yaml",
+    )
+    process._voice_available = True
+    process._configured_harnesses = {"codex-native": True}
+    process._gateway_inference = {"codex-native": False}
+
+    sent: list[str] = []
+
+    class _DisconnectTunnel:
+        async def send(self, data: str) -> None:
+            sent.append(data)
+
+        async def recv(self) -> str:
+            raise ConnectionError("disconnect after hello")
+
+    with pytest.raises(ConnectionError, match="disconnect after hello"):
+        await process._serve_frames(_DisconnectTunnel())  # type: ignore[arg-type]
+
+    assert sent
+    hello = decode_host_frame(sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert hello.voice_available is True

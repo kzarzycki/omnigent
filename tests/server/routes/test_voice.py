@@ -507,6 +507,9 @@ async def test_host_selection_prefers_session_host_and_enforces_owner_isolation(
         owner="bob@example.com",
         voice_available=True,
     )
+    # Make alice_primary more recently active so alice_secondary wins only via session preference.
+    alice_primary.last_frame_monotonic = 200.0
+    alice_secondary.last_frame_monotonic = 100.0
 
     started_on: list[str] = []
 
@@ -735,7 +738,12 @@ async def test_host_delegated_voice_end_to_end_relay_stop_and_disconnect(
                     headers={"X-Test-User": "alice@example.com"},
                 )
                 assert resp_disc.status_code == 200, resp_disc.text
+                # Sever the bridge before deregistering so no host-emitted closed frame can arrive;
+                # only HostRegistry._fail_pending_voice_rpcs can unblock and free the slot.
+                host_conn.outbound_queue.put_nowait(None)
+                await asyncio.gather(bridge, return_exceptions=True)
                 registry.deregister(host_conn.host_id, conn=host_conn)
+                await poll_until_async(lambda: not host_conn.voice_events, timeout_s=5)
                 await manager.close_all()
                 await asyncio.wait_for(processes[2].wait(), timeout=5)
                 # Re-registering the host and starting again succeeds (not stuck in 409).
@@ -747,8 +755,6 @@ async def test_host_delegated_voice_end_to_end_relay_stop_and_disconnect(
                 )
                 reconnected_bridge = _start_host_voice_bridge(reconnected, manager)
                 try:
-                    # Wait for the previous call to release the slot after disconnect.
-                    await poll_until_async(lambda: not host_conn.voice_events, timeout_s=5)
                     resp_after = await client.post(
                         "/sessions/session-host/voice",
                         json={"sdp": "offer"},
@@ -889,3 +895,90 @@ async def test_host_unavailable_falls_through_to_second_host_and_filters_host_co
         first.outbound_queue.put_nowait(None)
         second.outbound_queue.put_nowait(None)
         await asyncio.gather(*pumps, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_host_unavailable_falls_back_to_server_local_voice(monkeypatch, tmp_path) -> None:
+    """When every caller host returns unavailable, the route falls back to a server-local call."""
+    monkeypatch.delenv("OMNIGENT_VOICE_CONVERSATION", raising=False)
+    monkeypatch.setattr(voice, "_availability_cache", None)
+    monkeypatch.setattr(voice, "_probe_voice_availability", AsyncMock(return_value=(True, "")))
+
+    original_spawn = asyncio.create_subprocess_exec
+    local_processes: list[asyncio.subprocess.Process] = []
+    proof = tmp_path / "local-spoken"
+
+    async def local_spawn(*_args, **kwargs):
+        process = await original_spawn(
+            sys.executable, "-u", "-c", FAKE_SERVER, str(proof), "stop", **kwargs
+        )
+        local_processes.append(process)
+        return process
+
+    monkeypatch.setattr(voice, "create_subprocess_exec", local_spawn)
+
+    registry = HostRegistry()
+    auth = _HeaderTestAuth()
+    only_host = _register_host(
+        registry,
+        host_id="77777777777777777777777777777777",
+        owner="alice@example.com",
+        voice_available=True,
+    )
+
+    async def pump_unavailable() -> None:
+        while True:
+            outbound = await only_host.outbound_queue.get()
+            if outbound is None:
+                return
+            frame = decode_host_frame(outbound.data)
+            if isinstance(frame, HostVoiceStartFrame):
+                fut = only_host.pending_voice_starts.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        HostVoiceStartResultFrame(
+                            request_id=frame.request_id,
+                            voice_id=frame.voice_id,
+                            status="failed",
+                            error="Voice conversation requires a Codex ChatGPT login.",
+                            error_code="unavailable",
+                        )
+                    )
+
+    pump = asyncio.create_task(pump_unavailable())
+    store = Mock()
+    conv = SimpleNamespace(
+        id="session-local-fallback",
+        title="Fallback",
+        live_status="idle",
+        host_id=only_host.host_id,
+        user_id="alice@example.com",
+    )
+    store.get_conversation.return_value = conv
+    store.list_items.return_value = PagedList(data=[])
+    app = FastAPI()
+    app.state.post_server_message = AsyncMock(return_value={"item_id": "m1"})
+    app.include_router(voice.create_voice_router(store, None, auth, host_registry=registry))
+
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://example.test"
+            ) as client:
+                resp = await client.post(
+                    "/sessions/session-local-fallback/voice",
+                    json={"sdp": "offer"},
+                    headers={"X-Test-User": "alice@example.com"},
+                )
+                assert resp.status_code == 200, resp.text
+                assert resp.json()["sdp"] == "answer"
+                assert len(local_processes) == 1
+                deleted = await client.delete(
+                    f"/sessions/session-local-fallback/voice/{resp.json()['voice_id']}",
+                    headers={"X-Test-User": "alice@example.com"},
+                )
+                assert deleted.status_code == 204
+                await asyncio.wait_for(local_processes[0].wait(), timeout=5)
+    finally:
+        only_host.outbound_queue.put_nowait(None)
+        await asyncio.gather(pump, return_exceptions=True)
