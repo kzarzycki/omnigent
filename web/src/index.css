@@ -612,12 +612,24 @@
       --composer-compact-start: 56px;
     }
 
-    &:has([data-composer-action="send"], [data-composer-action="microphone"]) {
+    &:has(
+      [data-composer-action="send"],
+      [data-composer-action="microphone"],
+      [data-composer-action="talk"]
+    ) {
       --composer-compact-end: 56px;
     }
 
-    &:has([data-composer-action="send"]):has([data-composer-action="microphone"]) {
+    &:has([data-composer-action="send"]):has([data-composer-action="microphone"]),
+    &:has([data-composer-action="send"]):has([data-composer-action="talk"]),
+    &:has([data-composer-action="microphone"]):has([data-composer-action="talk"]) {
       --composer-compact-end: 104px;
+    }
+
+    &:has([data-composer-action="send"]):has([data-composer-action="microphone"]):has(
+        [data-composer-action="talk"]
+      ) {
+      --composer-compact-end: 152px;
     }
 
     > [data-composer-input-area] {
@@ -646,14 +658,24 @@
       flex-wrap: wrap;
     }
 
+    [data-composer-action-group="right"] {
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
     @media (prefers-reduced-motion: no-preference) {
       [data-composer-action-group="left"]
         > :not([data-composer-action="add"], :has([data-composer-action="add"])),
       [data-composer-action-group="right"]
         > :not(
+          [data-composer-action="talk"],
           [data-composer-action="microphone"],
           [data-composer-action="send"],
-          :has([data-composer-action="microphone"], [data-composer-action="send"])
+          :has(
+            [data-composer-action="talk"],
+            [data-composer-action="microphone"],
+            [data-composer-action="send"]
+          )
         ) {
         animation: mobile-composer-controls-enter 220ms var(--composer-morph-easing) 60ms backwards;
       }
@@ -663,13 +685,18 @@
       [data-composer-action="add"],
       [data-composer-action="microphone"],
       [data-composer-action="send"],
-      [data-composer-action="permission"]
+      [data-composer-action="permission"],
+      [data-composer-action="talk"]:not([data-voice-ongoing="true"])
     ) {
       width: 44px;
       min-width: 44px;
       height: 44px;
       min-height: 44px;
       border-radius: 100%;
+    }
+
+    [data-composer-action="talk"]:not([data-voice-ongoing="true"]) {
+      padding: 0;
     }
 
     [data-composer-action="permission"] {
@@ -687,9 +714,10 @@
       color: transparent;
     }
 
-    /* Add opens independently of the compact input layout. */
+    /* Add opens independently of the compact input layout; active voice stays expanded. */
     &[data-mobile-composer="collapsed"]:not(
-        :has([data-state="open"]:not([data-composer-action="add"]))
+        :has([data-state="open"]:not([data-composer-action="add"])),
+        :has([data-composer-voice-active="true"])
       ) {
       border-radius: 30px;
 
@@ -733,10 +761,19 @@
 
       [data-composer-action-group="right"]
         > :not(
+          [data-composer-action="talk"],
           [data-composer-action="microphone"],
           [data-composer-action="send"],
-          :has([data-composer-action="microphone"], [data-composer-action="send"])
+          :has(
+            [data-composer-action="talk"],
+            [data-composer-action="microphone"],
+            [data-composer-action="send"]
+          )
         ) {
+        display: none;
+      }
+
+      [data-composer-voice] [role="status"] {
         display: none;
       }
     }

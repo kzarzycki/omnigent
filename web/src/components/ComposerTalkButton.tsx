@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { AudioLinesIcon } from "lucide-react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { cn } from "@/lib/utils";
 
 type VoiceState = "idle" | "connecting" | "live" | "muted" | "ended" | "error";
 
@@ -57,11 +59,17 @@ export function ComposerTalkButton({
     setState("connecting");
     setError("");
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Microphone capture is unavailable in this browser.");
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       call.stream = stream;
       if (call.closed) {
         stream.getTracks().forEach((track) => track.stop());
         return;
+      }
+      if (typeof RTCPeerConnection === "undefined") {
+        throw new Error("Voice calls are not supported in this browser.");
       }
       const peer = new RTCPeerConnection();
       call.peer = peer;
@@ -70,6 +78,11 @@ export function ComposerTalkButton({
       peer.ontrack = (event) => {
         if (audio.current && !call.closed) {
           audio.current.srcObject = event.streams[0] ?? new MediaStream([event.track]);
+          try {
+            void audio.current.play?.()?.catch?.(() => {});
+          } catch {
+            // Autoplay playback nudges are best-effort across mobile browsers.
+          }
         }
       };
       peer.onconnectionstatechange = () => {
@@ -125,11 +138,13 @@ export function ComposerTalkButton({
     } catch (cause) {
       if (call.closed) return;
       void close(call).catch(() => {});
-      setError(
+      const isPermissionDenied =
         typeof cause === "object" &&
-          cause !== null &&
-          "name" in cause &&
-          cause.name === "NotAllowedError"
+        cause !== null &&
+        "name" in cause &&
+        (cause.name === "NotAllowedError" || cause.name === "SecurityError");
+      setError(
+        isPermissionDenied
           ? "Microphone permission denied."
           : cause instanceof Error
             ? cause.message
@@ -141,28 +156,29 @@ export function ComposerTalkButton({
 
   if (info === "loading" || !info.voice_conversation_available) return null;
   const ongoing = state === "connecting" || state === "live" || state === "muted";
+  const keepExpanded = ongoing || state === "error";
   return (
-    <div className="flex items-center gap-1">
-      <audio ref={audio} autoPlay />
-      <button
-        type="button"
-        className="rounded-md px-2 text-xs"
-        disabled={disabled && !ongoing}
-        onClick={() => {
-          if (active.current) {
-            void close(active.current).catch(() => {});
-            setState("ended");
-          } else {
-            void start();
-          }
-        }}
+    <div
+      data-composer-voice
+      data-voice-state={state}
+      data-composer-voice-active={keepExpanded ? "true" : undefined}
+      className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1"
+    >
+      <audio ref={audio} autoPlay playsInline />
+      <span
+        role="status"
+        className={cn(
+          "min-w-0 max-w-full break-words text-xs",
+          state === "error" ? "text-destructive" : "text-muted-foreground",
+          state === "idle" && "empty:hidden",
+        )}
       >
-        {ongoing ? "End talk" : "Talk"}
-      </button>
+        {state === "error" ? error : state === "idle" ? "" : state}
+      </span>
       {(state === "live" || state === "muted") && (
         <button
           type="button"
-          className="rounded-md px-2 text-xs"
+          className="inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground max-md:min-h-[44px] max-md:px-3 md:h-7"
           onClick={() => {
             const muted = state === "live";
             active.current?.stream?.getAudioTracks().forEach((track) => {
@@ -174,9 +190,33 @@ export function ComposerTalkButton({
           {state === "muted" ? "Unmute" : "Mute"}
         </button>
       )}
-      <span role="status" className="text-xs">
-        {state === "error" ? error : state === "idle" ? "" : state}
-      </span>
+      <button
+        type="button"
+        data-composer-action="talk"
+        data-voice-ongoing={ongoing ? "true" : undefined}
+        title={ongoing ? "End talk" : "Talk"}
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs transition-colors",
+          "text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50",
+          ongoing
+            ? "h-8 bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive max-md:min-h-[44px] max-md:px-3"
+            : "h-8 md:h-7",
+        )}
+        disabled={disabled && !ongoing}
+        onClick={() => {
+          if (active.current) {
+            void close(active.current).catch(() => {});
+            setState("ended");
+          } else {
+            void start();
+          }
+        }}
+      >
+        {!ongoing && <AudioLinesIcon className="size-4 shrink-0" aria-hidden />}
+        <span className={ongoing ? undefined : "max-md:sr-only"}>
+          {ongoing ? "End talk" : "Talk"}
+        </span>
+      </button>
     </div>
   );
 }
