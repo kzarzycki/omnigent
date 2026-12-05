@@ -29,7 +29,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, conversation_parent_id
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -215,11 +215,16 @@ def register_items_routes(
             # Authorization, the existence check and the page share one checkout.
             with shared_read_scope():
                 access = require_access_and_level_sync(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    load_conversation=False,
                 )
                 if (
-                    access.conversation is None
-                    and conversation_store.get_conversation(session_id) is None
+                    not access.conversation_verified
+                    and not conversation_parent_id(conversation_store, session_id)[0]
                 ):
                     raise _session_not_found()
                 return conversation_store.list_items(

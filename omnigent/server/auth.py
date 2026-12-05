@@ -28,6 +28,7 @@ and closed over by route factories — no per-request import cost.
 from __future__ import annotations
 
 import asyncio
+import collections
 import ipaddress
 import logging
 import os
@@ -41,6 +42,8 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from starlette.requests import HTTPConnection
+
+from omnigent.util.single_flight import SingleFlightGroup
 
 logger = logging.getLogger(__name__)
 
@@ -489,7 +492,17 @@ class _ConnectionIdentity:
     generation: str | None
 
 
+@dataclass(frozen=True)
+class _DecodedTokenClaims:
+    user_id: str
+    generation: str | None
+    grant_id: str | None
+    scope: object
+    expires_at_mono: float
+
+
 _ACCEPTED_GENERATIONS_MAX = 10_000
+_DECODED_TOKEN_CACHE_MAX = 10_000
 _DEFAULT_ACCOUNT_CHECK_TTL_SECONDS = 5.0
 
 
@@ -565,6 +578,13 @@ class UnifiedAuthProvider(AuthProvider):
             else resolve_auth_header_strip_prefix()
         )
         self._cookie_cache: dict[str, tuple[str, float]] = {}
+        # Decoded HS256 JWT claims keyed by HMAC(token, cookie_secret) so repeat
+        # requests skip signature verification while still running live account,
+        # grant-revocation, and path-allowlist checks on every request.
+        self._decoded_token_cache: collections.OrderedDict[str, _DecodedTokenClaims] = (
+            collections.OrderedDict()
+        )
+        self._decoded_token_lock = threading.Lock()
         # Set by create_app when a device-grant store is wired. Returns
         # True if a grant_id has been revoked (or is unknown → fail
         # closed). Consulted only for delegated tokens (those carrying a
@@ -579,6 +599,10 @@ class UnifiedAuthProvider(AuthProvider):
         self._accepted_generations: dict[tuple[str, str], float] = {}
         # Workers insert while the event loop revokes; every access holds this.
         self._accepted_lock = threading.Lock()
+        self._accepted_generation = 0
+        self._accepted_single_flight: SingleFlightGroup[tuple[int, str, str], bool] = (
+            SingleFlightGroup()
+        )
         self._account_check_ttl = _account_check_ttl_seconds()
 
     def set_grant_revocation_check(self, check: Callable[[str], bool]) -> None:
@@ -593,24 +617,48 @@ class UnifiedAuthProvider(AuthProvider):
         """Wire uncached generation/revocation validation in accounts mode."""
         self._account_check = check
 
+    def _peek_account_accepted(self, user_id: str, generation: str) -> bool:
+        now = time.monotonic()
+        with self._accepted_lock:
+            return self._accepted_generations.get((user_id, generation), 0.0) > now
+
+    def _accepted_generation_now(self) -> int:
+        with self._accepted_lock:
+            return self._accepted_generation
+
     def _cookie_account_accepted(self, user_id: str, generation: str) -> bool:
         """Validate a cookie's account generation, reusing a very recent acceptance."""
         assert self._account_check is not None
         key = (user_id, generation)
-        now = time.monotonic()
-        with self._accepted_lock:
-            if self._accepted_generations.get(key, 0.0) > now:
-                return True
-        if not self._account_check(user_id, generation):
-            with self._accepted_lock:
-                self._accepted_generations.pop(key, None)
-            return False
-        if self._account_check_ttl > 0:
-            with self._accepted_lock:
-                if len(self._accepted_generations) > _ACCEPTED_GENERATIONS_MAX:
-                    self._accepted_generations.clear()
-                self._accepted_generations[key] = now + self._account_check_ttl
-        return True
+
+        def _load(sampled_generation: int | None) -> bool:
+            assert self._account_check is not None
+            if not self._account_check(user_id, generation):
+                with self._accepted_lock:
+                    self._accepted_generation += 1
+                    self._accepted_generations.pop(key, None)
+                return False
+            if sampled_generation is not None and self._account_check_ttl > 0:
+                expiry = time.monotonic() + self._account_check_ttl
+                with self._accepted_lock:
+                    if self._accepted_generation == sampled_generation:
+                        if len(self._accepted_generations) > _ACCEPTED_GENERATIONS_MAX:
+                            self._accepted_generations.clear()
+                        self._accepted_generations[key] = expiry
+            return True
+
+        if self._account_check_ttl <= 0:
+            return _load(None)
+
+        from omnigent.db.db_models import current_workspace_id
+
+        flight_key = (current_workspace_id(), user_id, generation)
+        return self._accepted_single_flight.run(
+            flight_key,
+            generation=self._accepted_generation_now,
+            lookup=lambda: True if self._peek_account_accepted(user_id, generation) else None,
+            load=_load,
+        )
 
     def accepts_account_generation(self, user_id: str, generation: str | None) -> bool:
         return self._account_check is None or (
@@ -630,7 +678,16 @@ class UnifiedAuthProvider(AuthProvider):
         ]
         for key in stale:
             del self._cookie_cache[key]
+        with self._decoded_token_lock:
+            stale_decoded = [
+                key
+                for key, claims in self._decoded_token_cache.items()
+                if claims.user_id == user_id
+            ]
+            for key in stale_decoded:
+                del self._decoded_token_cache[key]
         with self._accepted_lock:
+            self._accepted_generation += 1
             for accepted in [key for key in self._accepted_generations if key[0] == user_id]:
                 self._accepted_generations.pop(accepted, None)
 
@@ -753,6 +810,99 @@ class UnifiedAuthProvider(AuthProvider):
             return False
         return payload.get("actor") == RUNNER_TOKEN_ACTOR
 
+    def _extract_cookie_token(self, request: HTTPConnection) -> tuple[str | None, bytes | None]:
+        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        if cookie_config is None:
+            return None, None
+        token = request.cookies.get(cookie_config.session_cookie_name)
+        if not token:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header[7:]
+        if not token:
+            return None, cookie_config.cookie_secret
+        return token, cookie_config.cookie_secret
+
+    def _lookup_decoded_claims(self, cache_key: str) -> _DecodedTokenClaims | None:
+        now_mono = time.monotonic()
+        with self._decoded_token_lock:
+            claims = self._decoded_token_cache.get(cache_key)
+            if claims is None:
+                return None
+            if now_mono < claims.expires_at_mono:
+                self._decoded_token_cache.move_to_end(cache_key)
+                return claims
+            self._decoded_token_cache.pop(cache_key, None)
+            return None
+
+    def _store_decoded_claims(self, cache_key: str, claims: _DecodedTokenClaims) -> None:
+        with self._decoded_token_lock:
+            self._decoded_token_cache[cache_key] = claims
+            self._decoded_token_cache.move_to_end(cache_key)
+            while len(self._decoded_token_cache) > _DECODED_TOKEN_CACHE_MAX:
+                self._decoded_token_cache.popitem(last=False)
+
+    def _peek_grant_revoked_cache(self, grant_id: str) -> tuple[bool, bool]:
+        """Return ``(hit, revoked)`` when the wired check exposes a non-blocking cache peek."""
+        check = self._grant_revoked
+        if check is None:
+            return True, False
+        owner = getattr(check, "__self__", None)
+        func = getattr(check, "__func__", None)
+        if owner is None or func is not getattr(type(owner), "is_revoked", None):
+            return False, False
+        peek = getattr(owner, "peek_revoked_cache", None)
+        if not callable(peek):
+            return False, False
+        cached = peek(grant_id)
+        if cached is None:
+            return False, False
+        return True, bool(cached)
+
+    def try_authenticate_cached(
+        self, request: HTTPConnection
+    ) -> tuple[bool, str | None, str | None]:
+        """Authenticate purely from warm in-memory caches when possible.
+
+        Returns ``(True, user_id, generation)`` when resolved without blocking
+        I/O (including unauthenticated requests or cached rejections), and
+        ``(False, None, None)`` when a cache miss requires a worker thread.
+        """
+        if self._source not in ("oidc", "accounts"):
+            return False, None, None
+        token, cookie_secret = self._extract_cookie_token(request)
+        if cookie_secret is None or not token:
+            return True, None, None
+
+        from omnigent.server.oidc import hmac_digest
+
+        cache_key = hmac_digest(token, cookie_secret)
+        claims = self._lookup_decoded_claims(cache_key)
+        if claims is None:
+            return False, None, None
+
+        bound_generation: str | None = None
+        if self._account_check is not None and not (
+            claims.scope is not None and claims.grant_id is None
+        ):
+            if claims.generation is None:
+                return True, None, None
+            if not self._peek_account_accepted(claims.user_id, claims.generation):
+                return False, None, None
+            bound_generation = claims.generation
+
+        if claims.grant_id is not None:
+            hit, revoked = self._peek_grant_revoked_cache(claims.grant_id)
+            if not hit:
+                return False, None, None
+            if revoked:
+                return True, None, None
+
+        if claims.scope is not None and not delegated_path_allowed(request.url.path):
+            return True, None, None
+
+        return True, claims.user_id, bound_generation
+
     def _check_cookie(self, request: HTTPConnection) -> str | None:
         """Validate the session cookie or Bearer token and return the
         user ID.
@@ -778,51 +928,64 @@ class UnifiedAuthProvider(AuthProvider):
         # — read the active config wherever it lives. The two configs
         # share `cookie_secret` and `session_cookie_name` properties
         # by construction (see AccountsConfig docstring).
-        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
-        if cookie_config is None:
-            return None
-        cookie_name = cookie_config.session_cookie_name
-        token = request.cookies.get(cookie_name)
-        if not token:
-            # Fall back to Bearer token for CLI clients.
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]
-        if not token:
+        token, cookie_secret = self._extract_cookie_token(request)
+        if cookie_secret is None or not token:
             return None
 
-        cache_key = hmac_digest(token, cookie_config.cookie_secret)
+        cache_key = hmac_digest(token, cookie_secret)
         cached = self._cookie_cache.get(cache_key)
         if self._account_check is None and cached is not None and cached[1] > time.monotonic():
             return cached[0]
 
-        try:
-            payload = jwt.decode(
-                token,
-                cookie_config.cookie_secret,
-                algorithms=["HS256"],
-            )
-        except jwt.InvalidTokenError:
-            return None
+        claims = self._lookup_decoded_claims(cache_key)
+        remaining = 0.0
+        if claims is None:
+            try:
+                payload = jwt.decode(
+                    token,
+                    cookie_secret,
+                    algorithms=["HS256"],
+                )
+            except jwt.InvalidTokenError:
+                return None
 
-        user_id = payload.get("sub")
-        if not isinstance(user_id, str) or not user_id or user_id in _RESERVED_USERS:
-            return None
+            user_id = payload.get("sub")
+            if not isinstance(user_id, str) or not user_id or user_id in _RESERVED_USERS:
+                return None
+
+            grant_id = payload.get("grant_id")
+            if grant_id is not None and not isinstance(grant_id, str):
+                return None
+            scope = payload.get("scope")
+            raw_generation = payload.get("account_generation")
+            generation = raw_generation if isinstance(raw_generation, str) else None
+            exp = payload.get("exp", 0)
+            remaining = exp - time.time() if isinstance(exp, (int, float)) else 0.0
+            if remaining > 0:
+                claims = _DecodedTokenClaims(
+                    user_id=user_id,
+                    generation=generation,
+                    grant_id=grant_id,
+                    scope=scope,
+                    expires_at_mono=time.monotonic() + remaining,
+                )
+                self._store_decoded_claims(cache_key, claims)
+        else:
+            user_id = claims.user_id
+            generation = claims.generation
+            grant_id = claims.grant_id
+            scope = claims.scope
+            remaining = claims.expires_at_mono - time.monotonic()
 
         # Machine-issued tokens carry ``grant_id`` (store-backed grant),
         # ``scope`` (restricted authority), or both. Each claim gets its own
         # request-scoped check below, and a token carrying either is never
         # served from the plain user-id cache — the cache is token-keyed, so
         # a hit on one path would replay past both checks on every other.
-        grant_id = payload.get("grant_id")
-        scope = payload.get("scope")
         # Only client-credentials tokens (scope without a grant) are machine
         # principals. Every user-backed credential carries the account generation.
         if self._account_check is not None and not (scope is not None and grant_id is None):
-            generation = payload.get("account_generation")
-            if not isinstance(generation, str) or not self._cookie_account_accepted(
-                user_id, generation
-            ):
+            if generation is None or not self._cookie_account_accepted(user_id, generation):
                 return None
             from omnigent.db.account_authority import bind_account_authority
 
@@ -835,8 +998,6 @@ class UnifiedAuthProvider(AuthProvider):
             # (its revocation is secret rotation plus the capped TTL) rather
             # than run with ``None``, which fails closed on every request.
             if grant_id is not None:
-                if not isinstance(grant_id, str):
-                    return None
                 if self._grant_revoked is not None and self._grant_revoked(grant_id):
                     return None
             # The allowlist confines any token whose authority was RESTRICTED
@@ -849,10 +1010,8 @@ class UnifiedAuthProvider(AuthProvider):
                 return None
             return user_id
 
-        if self._account_check is None:
-            remaining = payload.get("exp", 0) - time.time()
-            if remaining > 0:
-                self._cookie_cache[cache_key] = (user_id, time.monotonic() + remaining)
+        if self._account_check is None and remaining > 0:
+            self._cookie_cache[cache_key] = (user_id, time.monotonic() + remaining)
 
         return user_id
 
@@ -964,8 +1123,10 @@ class AccountAuthenticationMiddleware:
     def _authenticate(self, connection: HTTPConnection) -> _ConnectionIdentity:
         from omnigent.db.account_authority import account_generation
         from omnigent.db.db_models import current_workspace_id
+        from omnigent.db.utils import shared_read_scope
 
-        user_id = self._auth_provider.get_user_id(connection)
+        with shared_read_scope():
+            user_id = self._auth_provider.get_user_id(connection)
         return _ConnectionIdentity(
             self._auth_provider,
             current_workspace_id(),
@@ -981,7 +1142,26 @@ class AccountAuthenticationMiddleware:
 
         with account_authority_scope(None, None):
             connection = HTTPConnection(scope)
-            identity = await asyncio.to_thread(self._authenticate, connection)
+            identity: _ConnectionIdentity | None = None
+            provider = self._auth_provider
+            if (
+                type(provider).get_user_id is UnifiedAuthProvider.get_user_id
+                and type(provider)._check_cookie is UnifiedAuthProvider._check_cookie
+                and "get_user_id" not in provider.__dict__
+                and "_check_cookie" not in provider.__dict__
+            ):
+                resolved, user_id, generation = provider.try_authenticate_cached(connection)
+                if resolved:
+                    from omnigent.db.db_models import current_workspace_id
+
+                    identity = _ConnectionIdentity(
+                        provider,
+                        current_workspace_id(),
+                        user_id,
+                        generation,
+                    )
+            if identity is None:
+                identity = await asyncio.to_thread(self._authenticate, connection)
             scope[_CONNECTION_IDENTITY_KEY] = identity
             try:
                 self._auth_provider.get_user_id(connection)

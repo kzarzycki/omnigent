@@ -27,6 +27,7 @@ from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -137,7 +138,13 @@ from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
 from omnigent.server.routes._auth_helpers import (
+    require_access_and_level as _default_require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_access_and_level_sync as _require_access_and_level_sync,
 )
 from omnigent.server.routes._auth_helpers import (
     require_user as _require_user,
@@ -1241,18 +1248,40 @@ def register_events_routes(
                 )
             if _has_bound_runner_authority(request, conv):
                 return user_id, conv
-        access = await _require_access_and_level(
-            user_id,
-            session_id,
-            LEVEL_OWNER if external_transcript else LEVEL_EDIT,
-            permission_store,
-            conversation_store,
-        )
-        conv = access.conversation or conv
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        required_level = LEVEL_OWNER if external_transcript else LEVEL_EDIT
+        if _require_access_and_level is _default_require_access_and_level:
+
+            def _authorize_and_load(existing: Conversation | None) -> Conversation:
+                with shared_read_scope():
+                    access = _require_access_and_level_sync(
+                        user_id,
+                        session_id,
+                        required_level,
+                        permission_store,
+                        conversation_store,
+                        load_conversation=existing is None,
+                    )
+                    loaded = access.conversation or existing
+                    if loaded is None:
+                        loaded = conversation_store.get_conversation(session_id)
+                    if loaded is None:
+                        raise _session_not_found()
+                    return loaded
+
+            conv = await asyncio.to_thread(_authorize_and_load, conv)
+        else:
+            access = await _require_access_and_level(
+                user_id,
+                session_id,
+                required_level,
+                permission_store,
+                conversation_store,
+            )
+            conv = access.conversation or conv
             if conv is None:
-                raise _session_not_found()
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if conv is None:
+                    raise _session_not_found()
         if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
             raise _RunnerNotBoundError(
                 "session is not bound to this runner", code=ErrorCode.FORBIDDEN
