@@ -165,6 +165,31 @@ export function ComposerTalkButton({
       className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1"
     >
       <audio ref={audio} autoPlay playsInline />
+      <span
+        role="status"
+        className={cn(
+          "min-w-0 max-w-full break-words text-xs",
+          state === "error" ? "text-destructive" : "text-muted-foreground",
+          state === "idle" && "empty:hidden",
+        )}
+      >
+        {state === "error" ? error : state === "idle" ? "" : state}
+      </span>
+      {(state === "live" || state === "muted") && (
+        <button
+          type="button"
+          className="inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground max-md:min-h-[44px] max-md:px-3 md:h-7"
+          onClick={() => {
+            const muted = state === "live";
+            active.current?.stream?.getAudioTracks().forEach((track) => {
+              track.enabled = !muted;
+            });
+            setState(muted ? "muted" : "live");
+          }}
+        >
+          {state === "muted" ? "Unmute" : "Mute"}
+        </button>
+      )}
       <button
         type="button"
         data-composer-action="talk"
@@ -192,31 +217,6 @@ export function ComposerTalkButton({
           {ongoing ? "End talk" : "Talk"}
         </span>
       </button>
-      {(state === "live" || state === "muted") && (
-        <button
-          type="button"
-          className="inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground max-md:min-h-[44px] max-md:px-3 md:h-7"
-          onClick={() => {
-            const muted = state === "live";
-            active.current?.stream?.getAudioTracks().forEach((track) => {
-              track.enabled = !muted;
-            });
-            setState(muted ? "muted" : "live");
-          }}
-        >
-          {state === "muted" ? "Unmute" : "Mute"}
-        </button>
-      )}
-      <span
-        role="status"
-        className={cn(
-          "min-w-0 max-w-full break-words text-xs",
-          state === "error" ? "text-destructive" : "text-muted-foreground",
-          state === "idle" && "empty:hidden",
-        )}
-      >
-        {state === "error" ? error : state === "idle" ? "" : state}
-      </span>
     </div>
   );
 }

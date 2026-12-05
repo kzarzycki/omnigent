@@ -3724,3 +3724,69 @@ describe("side-chat composer engine", () => {
     expect(codeMirrorComposerLoad().status).toBe("idle");
   });
 });
+
+describe("side-chat mobile live voice conversation", () => {
+  function forceMobileMatchMedia(): () => void {
+    const original = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width"),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    return () => {
+      window.matchMedia = original;
+    };
+  }
+
+  it("renders Talk on mobile viewports for an active side chat and hides it while pending", () => {
+    const restore = forceMobileMatchMedia();
+    try {
+      const { rerender } = renderPane(
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, voice_conversation_available: true }}
+        >
+          <SideChatPane childId={childId} />
+        </CapabilitiesProvider>,
+      );
+      const talk = screen.getByRole("button", { name: "Talk" });
+      expect(talk).toBeEnabled();
+      expect(talk).toHaveAttribute("data-composer-action", "talk");
+
+      rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <CapabilitiesProvider
+              info={{ ...FALLBACK_SERVER_INFO, voice_conversation_available: true }}
+            >
+              <SideChatPane childId="pending:side" />
+            </CapabilitiesProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByRole("button", { name: "Talk" })).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it("hides Talk on mobile viewports when voice conversation is unavailable", () => {
+    const restore = forceMobileMatchMedia();
+    try {
+      renderPane(
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, voice_conversation_available: false }}
+        >
+          <SideChatPane childId={childId} />
+        </CapabilitiesProvider>,
+      );
+      expect(screen.queryByRole("button", { name: "Talk" })).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+});
