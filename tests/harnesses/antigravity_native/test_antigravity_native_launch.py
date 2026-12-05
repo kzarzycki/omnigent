@@ -6,6 +6,7 @@ gemini_auth_has_credential, agy_binary_path) are monkeypatched.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -423,12 +424,13 @@ class TestShouldSkipPermissions:
 class TestAntigravityModelOptions:
     """Tests for :func:`parse_antigravity_cli_model_options`, composition, and CLI listing."""
 
-    def test_parses_tab_and_space_padded_rows_ignoring_noise(self) -> None:
+    def test_parses_only_tab_separated_rows(self) -> None:
         raw = (
             "\r\x1b[2KFetching available models...\n"
             "gemini-4-neon-high\tGemini 4 Neon (High)\n"
             "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
             "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
+            "Done.\n"
             "gemini-4-neon-high\tDuplicate Ignored\n"
             "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
             "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
@@ -441,7 +443,6 @@ class TestAntigravityModelOptions:
                 "displayName": "Gemini 4 Neon",
                 "isDefault": True,
                 "supportedReasoningEfforts": [
-                    {"reasoningEffort": "medium"},
                     {"reasoningEffort": "high"},
                     {"reasoningEffort": "xhigh"},
                 ],
@@ -449,7 +450,6 @@ class TestAntigravityModelOptions:
                 "aliases": [
                     "gemini-4-neon-high",
                     "gemini-4-neon-xhigh",
-                    "gemini-4-neon-medium",
                 ],
             },
             {
@@ -561,3 +561,248 @@ class TestAntigravityModelOptions:
         assert _mod.resolve_antigravity_launch_model("gemini-4-neon-medium", None) == (
             "gemini-4-neon-medium"
         )
+
+
+class TestAntigravityCatalogCaching:
+    """Tests for the antigravity model catalog caching via model_catalog_store."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_catalog(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+
+    @pytest.mark.asyncio
+    async def test_second_call_within_ttl_does_not_rerun_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A second call within the TTL returns cached rows without re-probing,
+        and the initial probe runs off the event loop thread.
+        """
+        import threading
+        from types import SimpleNamespace
+
+        from omnigent.harnesses.antigravity_native.launch import antigravity_launch_catalog
+
+        loop_thread = threading.get_ident()
+        probe_threads: list[int] = []
+
+        def _fake_run(cmd: list[str], **_kwargs: object) -> object:
+            assert cmd == ["/fake/agy", "models"]
+            probe_threads.append(threading.get_ident())
+            return SimpleNamespace(stdout="model-a\tModel A\n")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", lambda: "/fake/agy")
+        monkeypatch.setattr(_mod.subprocess, "run", _fake_run)
+
+        rows1 = await antigravity_launch_catalog()
+        assert len(probe_threads) == 1
+        assert probe_threads[0] != loop_thread, "probe must run off the event loop"
+        assert rows1 == [
+            {"id": "model-a", "model": "model-a", "displayName": "Model A", "isDefault": True}
+        ]
+
+        rows2 = await antigravity_launch_catalog()
+        assert len(probe_threads) == 1
+        assert rows2 == rows1
+
+    @pytest.mark.asyncio
+    async def test_changed_credentials_reruns_probe(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Changing api_key, base_url, or profile via resolve_antigravity_credentials()
+        invalidates the cache key and triggers a new probe without storing secrets.
+        """
+        from types import SimpleNamespace
+
+        import omnigent.harnesses.antigravity_native.credentials as creds_mod
+        from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
+        from omnigent.harnesses.antigravity_native.launch import antigravity_launch_catalog
+
+        current_creds: list[AntigravityCredentials | None] = [None]
+        seen_envs: list[dict[str, str] | None] = []
+
+        def _fake_run(_cmd: list[str], **kwargs: object) -> object:
+            env = kwargs.get("env")
+            seen_envs.append(dict(env) if isinstance(env, dict) else None)
+            n = len(seen_envs)
+            return SimpleNamespace(stdout=f"model-{n}\tModel {n}\n")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", lambda: "/fake/agy")
+        monkeypatch.setattr(_mod.subprocess, "run", _fake_run)
+        monkeypatch.setattr(creds_mod, "resolve_antigravity_credentials", lambda: current_creds[0])
+
+        # 1. OAuth (None) -> probe 1; repeat hits cache
+        rows = await antigravity_launch_catalog()
+        assert rows is not None and rows[0]["id"] == "model-1"
+        assert len(seen_envs) == 1
+        await antigravity_launch_catalog()
+        assert len(seen_envs) == 1
+
+        # 2. API key + base_url + profile -> probe 2; repeat hits cache
+        current_creds[0] = AntigravityCredentials(
+            api_key="secret-key-alpha",
+            base_url="https://api-a.example.com",
+            profile="profile-a",
+        )
+        rows = await antigravity_launch_catalog()
+        assert rows is not None and rows[0]["id"] == "model-2"
+        assert len(seen_envs) == 2
+        assert seen_envs[-1] is not None
+        assert seen_envs[-1]["GEMINI_API_KEY"] == "secret-key-alpha"
+        assert seen_envs[-1]["GOOGLE_GEMINI_BASE_URL"] == "https://api-a.example.com"
+        assert seen_envs[-1]["OMNIGENT_AGY_DATABRICKS_PROFILE"] == "profile-a"
+        await antigravity_launch_catalog()
+        assert len(seen_envs) == 2
+
+        # 3. Change only api_key -> probe 3
+        current_creds[0] = AntigravityCredentials(
+            api_key="secret-key-beta",
+            base_url="https://api-a.example.com",
+            profile="profile-a",
+        )
+        rows = await antigravity_launch_catalog()
+        assert rows is not None and rows[0]["id"] == "model-3"
+        assert len(seen_envs) == 3
+
+        # 4. Change only base_url -> probe 4
+        current_creds[0] = AntigravityCredentials(
+            api_key="secret-key-beta",
+            base_url="https://api-b.example.com",
+            profile="profile-a",
+        )
+        rows = await antigravity_launch_catalog()
+        assert rows is not None and rows[0]["id"] == "model-4"
+        assert len(seen_envs) == 4
+
+        # 5. Change only profile -> probe 5
+        current_creds[0] = AntigravityCredentials(
+            api_key="secret-key-beta",
+            base_url="https://api-b.example.com",
+            profile="profile-b",
+        )
+        rows = await antigravity_launch_catalog()
+        assert rows is not None and rows[0]["id"] == "model-5"
+        assert len(seen_envs) == 5
+
+        # Raw secrets must never appear in cache filenames or contents.
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                for secret in ("secret-key-alpha", "secret-key-beta"):
+                    assert secret not in path.name
+                    assert secret not in text
+
+    @pytest.mark.asyncio
+    async def test_expired_entry_refreshes_through_launch_catalog(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An expired catalog entry triggers a background refresh through
+        antigravity_launch_catalog() itself when the clock passes TTL.
+        """
+        import time
+        from types import SimpleNamespace
+
+        from omnigent.harnesses.antigravity_native.launch import (
+            antigravity_catalog_fingerprint,
+            antigravity_launch_catalog,
+        )
+        from omnigent.models import model_catalog_store
+
+        real_time = time.time
+        fake_now = [real_time()]
+        monkeypatch.setattr(model_catalog_store.time, "time", lambda: fake_now[0])
+
+        probe_count = 0
+
+        def _fake_run(_cmd: list[str], **_kwargs: object) -> object:
+            nonlocal probe_count
+            probe_count += 1
+            return SimpleNamespace(stdout=f"model-{probe_count}\tModel {probe_count}\n")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", lambda: "/fake/agy")
+        monkeypatch.setattr(_mod.subprocess, "run", _fake_run)
+
+        # First call populates the cache.
+        rows1 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows1 is not None and rows1[0]["id"] == "model-1"
+
+        fingerprint = antigravity_catalog_fingerprint()
+
+        # Still within TTL: no refresh is scheduled.
+        fake_now[0] += model_catalog_store.CATALOG_STALE_AFTER_S - 60
+        rows_fresh = await antigravity_launch_catalog()
+        assert rows_fresh == rows1
+        assert probe_count == 1
+        assert ("antigravity-native", fingerprint) not in model_catalog_store._inflight
+
+        # Advance fake clock past TTL: antigravity_launch_catalog() serves the
+        # stale rows and kicks off a background refresh.
+        fake_now[0] += 120
+        rows_stale = await antigravity_launch_catalog()
+        assert rows_stale == rows1
+        task = model_catalog_store._inflight.get(("antigravity-native", fingerprint))
+        assert task is not None, "stale hit must start a background refresh task"
+        await task
+        assert probe_count == 2
+
+        # Sync fake clock to the real filesystem mtime written by the refresh,
+        # then verify antigravity_launch_catalog() serves the refreshed rows
+        # without re-probing.
+        fake_now[0] = real_time()
+        rows_refreshed = await antigravity_launch_catalog()
+        assert rows_refreshed is not None and rows_refreshed[0]["id"] == "model-2"
+        assert probe_count == 2
+
+    @pytest.mark.asyncio
+    async def test_missing_agy_returns_none(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """When agy is not installed, antigravity_launch_catalog() returns None
+        instead of raising RuntimeError.
+        """
+        from omnigent.harnesses.antigravity_native.launch import antigravity_launch_catalog
+
+        missing_fallback = tmp_path / "missing-agy"
+        monkeypatch.setattr("shutil.which", lambda _name: None)
+        monkeypatch.setattr(_mod, "_AGY_FALLBACK_PATH", missing_fallback)
+
+        def _should_not_run(*_args: object, **_kwargs: object) -> object:
+            pytest.fail("subprocess.run should not be called when agy is missing")
+
+        monkeypatch.setattr(_mod.subprocess, "run", _should_not_run)
+
+        assert await antigravity_launch_catalog() is None
+
+    @pytest.mark.asyncio
+    async def test_binary_replacement_reruns_probe(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Replacing the agy binary invalidates the cache key and re-probes."""
+        from types import SimpleNamespace
+
+        from omnigent.harnesses.antigravity_native.launch import antigravity_launch_catalog
+
+        fake_bin = tmp_path / "agy"
+        fake_bin.write_text("v1")
+
+        probe_count = 0
+
+        def _fake_run(_cmd: list[str], **_kwargs: object) -> object:
+            nonlocal probe_count
+            probe_count += 1
+            return SimpleNamespace(stdout=f"model-{probe_count}\tModel {probe_count}\n")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", lambda: str(fake_bin))
+        monkeypatch.setattr(_mod.subprocess, "run", _fake_run)
+
+        rows1 = await antigravity_launch_catalog()
+        assert probe_count == 1
+        assert rows1 is not None and rows1[0]["id"] == "model-1"
+
+        # Upgrade binary in place (different size and mtime).
+        fake_bin.write_text("v2-longer-binary")
+        os.utime(fake_bin, (0, 0))
+
+        rows2 = await antigravity_launch_catalog()
+        assert probe_count == 2
+        assert rows2 is not None and rows2[0]["id"] == "model-2"
