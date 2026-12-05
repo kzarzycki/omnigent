@@ -128,6 +128,27 @@ service.
    isolated venv with the gate's dependencies. Homebrew and `uv` Pythons are
    user-owned and are never trusted by the gate.
 
+### Installing on a secondary host (CLI not logged in)
+
+If the target host's local `omnigent` CLI is not logged in to the server (so
+minting directly fails with `HTTP 401`), either run `omnigent login <server>`
+on that host, or mint a token from a host that is already logged in:
+
+```bash
+# On a logged-in host, using the target host's id:
+omnigent host osudo mint \
+  --server https://omnigent.example.com \
+  --host-id <target-host-id> \
+  --output osudo.token
+
+# Copy osudo.token (mode 0600) to the target host, then run there:
+omnigent host osudo install \
+  --server https://omnigent.example.com \
+  --host-id <target-host-id> \
+  --token-file osudo.token \
+  --allow '/usr/bin/systemctl *'
+```
+
 ### Broad mode: `--allow-all`
 
 Per-binary `--allow` rules stay the default. For ad-hoc admin work (for

@@ -25,6 +25,7 @@ from omnigent.cli import (
     _osudo_sudo_argv,
     _osudo_sudo_install_args,
     host_osudo_install,
+    host_osudo_mint,
 )
 
 _ALLOW = "/usr/bin/systemctl *"
@@ -432,3 +433,108 @@ def test_osudo_sudo_argv_passes_dash_b_for_python_module_fallback() -> None:
         "omnigent",
         "x",
     ]
+
+
+def test_401_error_includes_secondary_host_mint_guidance_without_tunnel_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", "host_secondary", "secondary"),
+    )
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
+
+    class _Resp401:
+        status_code = 401
+
+        def json(self) -> dict[str, str]:
+            return {"detail": "Not authenticated"}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _Resp401())
+
+    for cmd, args in (
+        (host_osudo_install, ["--user", "alice", "--allow", _ALLOW]),
+        (host_osudo_mint, []),
+    ):
+        result = CliRunner().invoke(cmd, args, obj={})
+        assert result.exit_code != 0
+        assert "Server refused osudo token creation (HTTP 401): Not authenticated" in result.output
+        assert "omnigent login https://srv.example" in result.output
+        assert (
+            "omnigent host osudo mint --server https://srv.example --host-id host_secondary "
+            "--output osudo.token" in result.output
+        )
+        assert "--token-file osudo.token" in result.output
+        assert "tunnel" not in result.output.lower()
+        assert "stale" not in result.output.lower()
+
+
+def test_host_osudo_mint_stdout_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", host_id or "host_1", None),
+    )
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
+
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict[str, str]:
+            return {"host_id": "target_host", "token": "osudo_minted_tok"}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _Resp())
+
+    res = CliRunner().invoke(host_osudo_mint, ["--host-id", "target_host"], obj={})
+    assert res.exit_code == 0, res.output
+    assert res.stdout.strip() == "osudo_minted_tok"
+    assert "--token-file" in res.stderr
+
+    res_json = CliRunner().invoke(host_osudo_mint, ["--host-id", "target_host", "--json"], obj={})
+    assert res_json.exit_code == 0, res_json.output
+    assert '"token": "osudo_minted_tok"' in res_json.stdout
+
+
+def test_host_osudo_mint_writes_0600_output_file_without_echoing_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", host_id or "host_1", None),
+    )
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
+
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict[str, str]:
+            return {"host_id": "target_host", "token": "osudo_file_secret"}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _Resp())
+
+    out_file = tmp_path / "nested" / "osudo.token"
+    res = CliRunner().invoke(
+        host_osudo_mint,
+        ["--host-id", "target_host", "--output", str(out_file)],
+        obj={},
+    )
+    assert res.exit_code == 0, res.output
+    assert "osudo_file_secret" not in res.output
+    assert out_file.read_text(encoding="utf-8") == "osudo_file_secret\n"
+    assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+    assert "--token-file osudo.token" in res.output
+
+    out_json = tmp_path / "osudo_json.token"
+    res_json = CliRunner().invoke(
+        host_osudo_mint,
+        ["--host-id", "target_host", "--output", str(out_json), "--json"],
+        obj={},
+    )
+    assert res_json.exit_code == 0, res_json.output
+    assert "osudo_file_secret" not in res_json.stdout
+    assert '"host_id": "target_host"' in res_json.stdout
+    assert out_json.read_text(encoding="utf-8") == "osudo_file_secret\n"
+    assert stat.S_IMODE(out_json.stat().st_mode) == 0o600
