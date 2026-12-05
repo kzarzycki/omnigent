@@ -724,6 +724,90 @@ def test_get_conversations_keys_by_caller_spelling(
     assert result[asked].title == "alpha"
 
 
+def test_get_conversation_lineage_avoids_metadata_and_decompression(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``get_conversation_lineage`` reads only 4 columns from ``conversations``."""
+    from omnigent.db import compression
+
+    snapshot_payload = {"provider": "example", "models": [{"id": f"m-{i}"} for i in range(50)]}
+    root = conversation_store.create_conversation(
+        title="root", inference_snapshot=snapshot_payload
+    )
+    child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=root.id,
+        inference_snapshot=snapshot_payload,
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="grandchild",
+        parent_conversation_id=child.id,
+        inference_snapshot=snapshot_payload,
+    )
+    archived = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="archived",
+        parent_conversation_id=root.id,
+        inference_snapshot=snapshot_payload,
+    )
+    conversation_store.set_labels(child.id, {"omnigent.ui": "terminal"})
+    conversation_store.update_conversation(archived.id, archived=True)
+
+    decode_calls: list[Any] = []
+    real_decode = compression.decode
+
+    def spy_decode(*args: Any, **kwargs: Any) -> Any:
+        decode_calls.append(args)
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(compression, "decode", spy_decode)
+
+    statements: list[str] = []
+
+    def record_query(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement.lower())
+
+    dashed_child = str(uuid.UUID(child.id))
+    prefixed_grandchild = f"conv_{grandchild.id}"
+    missing_id = "5eca720dc2bc6cdc3a99028d7bd0f917"
+
+    event.listen(conversation_store._engine, "before_cursor_execute", record_query)
+    try:
+        result = conversation_store.get_conversation_lineage(
+            [root.id, dashed_child, prefixed_grandchild, archived.id, missing_id, root.id]
+        )
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", record_query)
+
+    reads = [stmt for stmt in statements if stmt.startswith("select")]
+    assert len(reads) == 1
+    assert "omnigent_conversation_metadata" not in reads[0]
+    assert "conversation_labels" not in reads[0]
+    assert decode_calls == []
+
+    assert set(result) == {root.id, dashed_child, prefixed_grandchild, archived.id}
+    assert result[root.id].kind == "default"
+    assert result[root.id].parent_conversation_id is None
+    assert result[root.id].root_conversation_id == root.id
+    assert result[root.id].archived is False
+
+    assert result[dashed_child].id == child.id
+    assert result[dashed_child].kind == "sub_agent"
+    assert result[dashed_child].parent_conversation_id == root.id
+    assert result[dashed_child].root_conversation_id == root.id
+    assert result[dashed_child].archived is False
+
+    assert result[prefixed_grandchild].id == grandchild.id
+    assert result[prefixed_grandchild].parent_conversation_id == child.id
+    assert result[prefixed_grandchild].root_conversation_id == root.id
+
+    assert result[archived.id].archived is True
+    assert conversation_store.get_conversation_lineage([]) == {}
+
+
 def test_list_latest_message_items_for_conversations(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
