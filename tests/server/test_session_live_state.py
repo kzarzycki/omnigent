@@ -817,6 +817,108 @@ async def test_relay_ready_and_shutdown_handoff_force_liveness_touch(
         session_live_state.configure(None)
 
 
+async def test_debouncer_failure_release_inflight_dedupe_and_generation_guard(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify write failure release, in-flight dedupe, and concurrent bind generation guard."""
+    from omnigent.stores.conversation_store import sqlalchemy_store as sa_mod
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    clock = [5000.0]
+    monkeypatch.setattr(session_live_state.time, "time", lambda: clock[0])
+
+    # 1. Failed touch_runner_liveness and stamp_runner_liveness release _in_flight so retry runs.
+    class _FlakyStore(SqlAlchemyConversationStore):
+        def __init__(self, uri: str) -> None:
+            super().__init__(uri)
+            self.fail_next = False
+            self.entered = threading.Event()
+            self.gate: threading.Event | None = None
+            self.touch_calls = 0
+
+        def touch_runner_liveness(
+            self, runner_ids: list[str], now: int, *, force: bool = False
+        ) -> None:
+            self.touch_calls += 1
+            if self.gate is not None:
+                self.entered.set()
+                self.gate.wait(timeout=10)
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("transient db failure")
+            super().touch_runner_liveness(runner_ids, now, force=force)
+
+    flaky = _FlakyStore(db_uri)
+    session_live_state.configure(flaky)
+    try:
+        conv_fail = flaky.create_conversation(title="fail-touch", runner_id="runner_fail")
+        flaky.fail_next = True
+        session_live_state.touch_runner_liveness(["runner_fail"])
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert flaky.get_conversation(conv_fail.id).runner_last_seen is None  # type: ignore[union-attr]
+
+        clock[0] = 5030.0
+        session_live_state.touch_runner_liveness(["runner_fail"])
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert flaky.get_conversation(conv_fail.id).runner_last_seen == 5030  # type: ignore[union-attr]
+
+        conv_stamp = flaky.create_conversation(title="fail-stamp", runner_id="runner_stamp_fail")
+        flaky.fail_next = True
+        clock[0] = 5100.0
+        await session_live_state.stamp_runner_liveness("runner_stamp_fail")
+        assert flaky.get_conversation(conv_stamp.id).runner_last_seen is None  # type: ignore[union-attr]
+
+        clock[0] = 5130.0
+        session_live_state.touch_runner_liveness(["runner_stamp_fail"])
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert flaky.get_conversation(conv_stamp.id).runner_last_seen == 5130  # type: ignore[union-attr]
+
+        # 2. A second call while the first write is still in flight is skipped by _in_flight.
+        flaky.create_conversation(title="inflight", runner_id="runner_inflight")
+        flaky.touch_calls = 0
+        flaky.entered.clear()
+        flaky.gate = threading.Event()
+        clock[0] = 5200.0
+        session_live_state.touch_runner_liveness(["runner_inflight"])
+        assert flaky.entered.wait(timeout=10)
+        clock[0] = 5210.0
+        session_live_state.touch_runner_liveness(["runner_inflight"])
+        flaky.gate.set()
+        flaky.gate = None
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert flaky.touch_calls == 1
+    finally:
+        session_live_state.configure(None)
+
+    # 3. A bind racing a mid-flight touch bumps generation so mark_written does not suppress next.
+    race_store = SqlAlchemyConversationStore(db_uri)
+    race_store.create_conversation(title="race-a", runner_id="runner_race")
+    conv_b = race_store.create_conversation(title="race-b")
+
+    real_run_write = sa_mod.run_write_transaction
+    raced = False
+
+    def _racing_write(session_maker: Any, query_name: str, fn: Any, *args: Any, **kwargs: Any):
+        nonlocal raced
+        result = real_run_write(session_maker, query_name, fn, *args, **kwargs)
+        if not raced and query_name == "touch_runner_liveness":
+            raced = True
+            assert race_store.set_runner_id(conv_b.id, "runner_race") is True
+        return result
+
+    monkeypatch.setattr(sa_mod, "run_write_transaction", _racing_write)
+    race_store.touch_runner_liveness(["runner_race"], now=5300)
+    assert raced is True
+    assert race_store.get_conversation(conv_b.id).runner_last_seen is None  # type: ignore[union-attr]
+
+    # Inside the 45s window, the next unforced touch must still write and stamp conv_b.
+    race_store.touch_runner_liveness(["runner_race"], now=5305)
+    assert race_store.get_conversation(conv_b.id).runner_last_seen == 5305  # type: ignore[union-attr]
+
+
 def test_unconfigured_module_is_a_no_op() -> None:
     """Without a wired store (runner process, most tests) nothing runs.
 
