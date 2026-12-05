@@ -145,6 +145,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     ConversationAlreadyExistsError,
+    ConversationLineage,
     ConversationNotFoundError,
     ConversationStore,
     ConversationUpdateResult,
@@ -2041,6 +2042,54 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             for row in rows
         }
+
+    def get_conversation_lineage(
+        self, conversation_ids: list[str]
+    ) -> dict[str, ConversationLineage]:
+        """
+        Fetch lightweight ancestry fields for a batch of conversations.
+
+        Queries only ``id``, ``parent_conversation_id``,
+        ``root_conversation_id``, and ``archived`` from ``conversations``,
+        avoiding ``conversation_labels`` and ``omnigent_conversation_metadata``
+        (and its compressed blobs). Missing ids are omitted.
+
+        :param conversation_ids: Conversation ids to inspect. Duplicates are
+            tolerated; empty input returns ``{}`` without a query.
+        :returns: Mapping ``{conversation_id: ConversationLineage}`` keyed by
+            the caller's id spelling.
+        """
+        if not conversation_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        with self._conv_session("get_conversation_lineage") as session:
+            rows = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.archived,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(unique_ids),
+                )
+            ).all()
+        by_id = {
+            row.id: ConversationLineage(
+                id=row.id,
+                kind="sub_agent" if row.parent_conversation_id is not None else "default",
+                parent_conversation_id=row.parent_conversation_id,
+                root_conversation_id=row.root_conversation_id,
+                archived=bool(row.archived),
+            )
+            for row in rows
+        }
+        result: dict[str, ConversationLineage] = {}
+        for cid in unique_ids:
+            normalized = normalize_uuid(cid)
+            if normalized in by_id:
+                result[cid] = by_id[normalized]
+        return result
 
     def list_child_conversation_ids_by_parent(
         self,
