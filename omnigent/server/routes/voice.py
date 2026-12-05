@@ -42,12 +42,20 @@ _logger = logging.getLogger(__name__)
 _IDLE_SECONDS = 900
 _REPLY_START_SECONDS = 30
 _AVAILABILITY_TTL = 30
+_DISABLED_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _availability_lock = asyncio.Lock()
 _availability_cache: tuple[float, tuple[bool, str]] | None = None
 
 
+def _voice_conversation_enabled() -> bool:
+    raw = os.environ.get("OMNIGENT_VOICE_CONVERSATION")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _DISABLED_ENV_VALUES
+
+
 async def voice_availability() -> tuple[bool, str]:
-    if os.environ.get("OMNIGENT_VOICE_CONVERSATION") != "1":
+    if not _voice_conversation_enabled():
         return False, "Voice conversation is disabled."
     global _availability_cache
     async with _availability_lock:
@@ -365,7 +373,7 @@ def create_voice_router(
 
     @router.post("/sessions/{session_id}/voice")
     async def start_voice(request: Request, session_id: str, body: VoiceOffer) -> dict[str, str]:
-        if os.environ.get("OMNIGENT_VOICE_CONVERSATION") != "1":
+        if not _voice_conversation_enabled():
             raise HTTPException(404, "Voice conversation is disabled.")
         user, conv = await authorize(request, session_id)
         available, reason = await voice_availability()
