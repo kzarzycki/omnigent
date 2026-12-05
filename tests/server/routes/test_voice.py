@@ -407,8 +407,11 @@ def _start_host_voice_bridge(
 
 
 @pytest.mark.asyncio
-async def test_info_voice_availability_is_scoped_per_user(monkeypatch, db_uri, tmp_path) -> None:
+async def test_info_voice_availability_is_scoped_per_user(
+    monkeypatch, db_uri, tmp_path, runtime_init
+) -> None:
     """User A's online voice host enables /v1/info for User A only, never User B or anonymous."""
+    _ = runtime_init
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
