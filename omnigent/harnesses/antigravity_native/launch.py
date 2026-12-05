@@ -37,6 +37,8 @@ Key design points:
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -46,9 +48,18 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.models.model_catalog_store import (
+    binary_identity,
+    ensure_catalog,
+    fingerprint_of,
+)
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
+
+if TYPE_CHECKING:
+    from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
 
 _logger = logging.getLogger(__name__)
 
@@ -352,11 +363,91 @@ def _strip_antigravity_effort_label(display_name: str, family_id: str) -> str:
     return stripped or family_id
 
 
+def _credentials_fingerprint(
+    credentials: AntigravityCredentials | None,
+) -> str | None:
+    """Stable fingerprint of resolved antigravity credentials.
+
+    Includes everything that changes the model catalog: profile (for Databricks),
+    base_url, and a hash of the API key (never the secret itself).
+    """
+    if credentials is None:
+        return None
+    # Hash the API key so we never store the secret, but the fingerprint
+    # changes when the key changes.
+    key_hash = hashlib.sha256(credentials.api_key.encode("utf-8")).hexdigest()[:16]
+    parts = [
+        credentials.profile or "",
+        credentials.base_url,
+        key_hash,
+    ]
+    return fingerprint_of(*parts)
+
+
+def antigravity_catalog_fingerprint() -> str:
+    """The launch fingerprint keying agy's shared model catalog.
+
+    One formula for every consumer (host boot probe, runner launch, session
+    listing), so they read and write the same catalog file.
+
+    The agy executable is part of the key. The catalog holds that binary's
+    own answer, so an upgraded CLI must re-probe instead of serving model
+    names the previous release printed.
+
+    :returns: A stable fingerprint string.
+    """
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+
+    credentials = None
+    try:
+        credentials = resolve_antigravity_credentials()
+    except OmnigentError:
+        credentials = None
+    creds_fp = _credentials_fingerprint(credentials)
+    command = agy_binary_path()
+    return fingerprint_of(
+        "antigravity-native",
+        "model-catalog-v1",
+        creds_fp,
+        command,
+        binary_identity(command),
+    )
+
+
+async def antigravity_launch_catalog() -> list[dict[str, object]] | None:
+    """
+    The shared catalog for this launch config: read the store, probe on miss.
+
+    The store read is what keeps launches fast once the host's boot probe
+    (or a previous launch) has run; a cold miss pays one probe and persists
+    the answer for every later consumer.
+
+    :returns: Catalog rows, or ``None`` when no catalog could be obtained.
+    """
+    try:
+        fingerprint = antigravity_catalog_fingerprint()
+    except RuntimeError:
+        _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+        return None
+    return await ensure_catalog(
+        "antigravity-native", fingerprint, _probe_antigravity_model_catalog
+    )
+
+
+async def _probe_antigravity_model_catalog() -> list[dict[str, object]] | None:
+    """Probe agy models off the event loop and return parsed rows, or None on failure."""
+    try:
+        return await asyncio.to_thread(list_antigravity_cli_model_options)
+    except Exception:  # no catalog, never a crash
+        _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+        return None
+
+
 def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
     """Parse ``agy models`` stdout into grouped host model-options picker rows.
 
     ``agy models`` writes one ``<model_id>\\t<display_name>`` line per model
-    when stdout is piped (or multi-space padded columns on a TTY). Blank lines,
+    when stdout is piped. Only tab-separated rows are accepted; blank lines,
     ANSI escapes, and non-model status text are ignored.
 
     Effort-suffixed rows (``-low``, ``-medium``, ``-high``, ``-xhigh``, etc.)
@@ -377,12 +468,10 @@ def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
         cleaned = _ANSI_ESCAPE_RE.sub("", raw_line).replace("\r", "").strip()
         if not cleaned:
             continue
-        if "\t" in cleaned:
-            raw_id, raw_name = cleaned.split("\t", 1)
-        else:
-            parts = re.split(r"\s{2,}", cleaned, maxsplit=1)
-            raw_id = parts[0]
-            raw_name = parts[1] if len(parts) > 1 else ""
+        # Only accept tab-separated rows as model entries.
+        if "\t" not in cleaned:
+            continue
+        raw_id, raw_name = cleaned.split("\t", 1)
         model_id = raw_id.strip()
         if not _AGY_MODEL_ID_RE.fullmatch(model_id) or model_id in seen_ids:
             continue
