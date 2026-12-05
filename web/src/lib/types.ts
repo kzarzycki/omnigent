@@ -358,6 +358,8 @@ export interface Session {
    */
   backgroundAgents?: BackgroundTaskInfo[];
   createdAt: number;
+  /** Unix seconds of the last persisted change (the sidebar's sort key); absent on older servers. */
+  updatedAt?: number | null;
   /**
    * Human-readable session title, e.g. ``"researcher:auth"`` for a
    * sub-agent (the spawn tool seeds this) or a user-supplied string
@@ -434,6 +436,8 @@ export interface Session {
   shareWorkspaceFiles?: boolean;
   /** Model context window size in tokens as looked up server-side. */
   contextWindow?: number | null;
+  /** Token count at which the session auto-compacts; `null` when unknown. */
+  compactionWindow?: number | null;
   /**
    * Input token count from the most recently completed task's usage.
    * ``null`` when no task has completed yet. Lets the context-ring
@@ -448,6 +452,8 @@ export interface Session {
    * unpriced, so unknown spend is never displayed as ``$0.00``.
    */
   totalCostUsd?: number | null;
+  /** True when the operator hides USD cost: clear a cached cost, keep tokens. */
+  costHidden?: boolean;
   /**
    * Per-model breakdown of the same subtree usage, keyed by the raw harness
    * model id (e.g. `"claude-sonnet-4-6"`). Each value is the model's token
@@ -701,6 +707,8 @@ export interface NativeModelOption {
   isDefault?: boolean;
   /** Configuration that supplies this model; never includes credentials. */
   source?: ModelConfigurationSource;
+  /** Concrete variant aliases (e.g. effort-suffixed ids) that map to this family row. */
+  aliases?: string[];
   /** Present only on Devin's Fusion option: its lead/sidekick combo table. */
   fusion?: FusionDescriptor;
 }

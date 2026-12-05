@@ -1,10 +1,13 @@
 """Conversation store — manages conversations and their items."""
 
+import collections
 import hashlib
 import math
+import os
+import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -16,6 +19,7 @@ from omnigent.entities import (
     PagedList,
 )
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
+from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
@@ -30,6 +34,9 @@ MAX_PENDING_INPUTS = 100
 MAX_OPEN_QUESTIONS = 10
 # Items one find-in-chat request scans, newest first; a longer chat pages by cursor.
 FIND_WINDOW_ITEMS = 2000
+# Most sub-agents of one spawn tree read in a single bounded read; a bigger
+# tree is read in pages or not at all, depending on the reader.
+SPAWN_TREE_READ_CAP = 2000
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
@@ -144,6 +151,10 @@ class DailyCostState(TypedDict):
 # mirrors the canonical key as ``PINNED_LABEL_KEY``.
 PINNED_LABEL_KEY = "omnigent.pinned"
 
+# A viewer's mute (dimmed row, no notifications). Stored per-user and presented
+# under this bare key exactly like ``PINNED_LABEL_KEY``; deleted on unmute.
+MUTED_LABEL_KEY = "omnigent.muted"
+
 # Marks a top-level fork created as a side chat. A side chat surfaces only as a
 # Workspace-rail tab, so a conversation carrying this label is hidden from the
 # left sidebar (the ``GET /v1/sessions`` list filters it out). The fork
@@ -157,6 +168,10 @@ SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
 SIDE_CHAT_COPY_ID_PREFIX_LEN = 12
+
+# Server-owned: the user id whose turn is running; dispatched items take their
+# ``created_by`` from it. The value is a user id, so an identity remap rewrites it.
+TURN_ACTOR_LABEL_KEY = "omnigent.turn_actor"
 
 # Single-user / no-auth sentinel for the per-user pin key suffix, mirroring the
 # reserved ``"local"`` identity used elsewhere (see ``RESERVED_USER_LOCAL``).
@@ -186,6 +201,17 @@ def pinned_label_key(user_id: str | None) -> str:
         the id is too long).
     """
     return _scoped_pin_key(PINNED_LABEL_KEY + ".", user_id)
+
+
+def muted_label_key(user_id: str | None) -> str:
+    """
+    The per-user muted-label key for ``user_id``, derived like :func:`pinned_label_key`.
+
+    :param user_id: Authenticated user id, e.g. ``"alice@example.com"``, or
+        ``None`` in single-user / no-auth mode (→ the ``local`` sentinel).
+    :returns: ``"omnigent.muted.<suffix>"``.
+    """
+    return _scoped_pin_key(MUTED_LABEL_KEY + ".", user_id)
 
 
 # Epoch-SECONDS time a session was archived, written on archive and deleted on
@@ -251,6 +277,7 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
     {
         "omnigent.claude_native.bridge_id",
         "omnigent.codex_native.bridge_id",
+        "omnigent.antigravity_native.bridge_id",
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
         "omnigent.startup",
@@ -434,6 +461,31 @@ class SessionActivity:
     current_run_id: str | None = None
 
 
+@dataclass(frozen=True)
+class ConversationLineage:
+    """
+    Lightweight hierarchy projection of a conversation row.
+
+    Returned by :meth:`ConversationStore.get_conversation_lineage` for callers
+    that walk sub-agent ancestry without reading labels, metadata rows, or
+    compressed snapshot blobs.
+
+    :param id: Conversation id.
+    :param kind: ``"sub_agent"`` when ``parent_conversation_id`` is set, else
+        ``"default"``.
+    :param parent_conversation_id: Direct parent id, or ``None`` for a
+        top-level session.
+    :param root_conversation_id: Root id of the spawn tree.
+    :param archived: Whether the conversation is archived.
+    """
+
+    id: str
+    kind: str
+    parent_conversation_id: str | None
+    root_conversation_id: str | None
+    archived: bool = False
+
+
 # Freshness window for ``omnigent_conversation_metadata.runner_last_seen``. The tunnel
 # replica refreshes live runners every ~30s (the tunnel ping interval),
 # so 3 missed refreshes = offline — the same budget the tunnel's own
@@ -442,6 +494,148 @@ class SessionActivity:
 # replica holding the tunnel dies without a graceful disconnect, the
 # stale value self-corrects after this window.
 RUNNER_LIVENESS_TTL_S = 90
+
+# Minimum seconds between redundant ``touch_runner_liveness`` DB writes per
+# runner. 45s (> 30s tunnel ping interval, half of 90s RUNNER_LIVENESS_TTL_S)
+# skips every second steady-state ping while keeping worst-case stamp age <= 60s.
+RUNNER_LIVENESS_WRITE_INTERVAL_ENV = "OMNIGENT_RUNNER_LIVENESS_WRITE_INTERVAL_S"
+DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S = 45
+_MAX_RUNNER_LIVENESS_DEBOUNCE_ENTRIES = 10_000
+
+
+def runner_liveness_write_interval_s() -> int:
+    """Read the per-runner liveness DB write debounce window in seconds (<= 0 disables)."""
+    raw = os.environ.get(RUNNER_LIVENESS_WRITE_INTERVAL_ENV)
+    if raw is None:
+        return DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
+
+
+def _liveness_stamp_is_due(last: int | None, now: int, interval_s: int) -> bool:
+    return last is None or now < last or now - last >= interval_s
+
+
+class RunnerLivenessDebouncer:
+    """Thread-safe per-(workspace, runner_id) debounce shared by store and live-state."""
+
+    def __init__(self, *, interval_s: int | None = None) -> None:
+        self._interval_override = interval_s
+        self._lock = threading.Lock()
+        self._written: collections.OrderedDict[tuple[int, str], int] = collections.OrderedDict()
+        self._in_flight: dict[tuple[int, str], int] = {}
+        self._generation = 0
+
+    @property
+    def interval_s(self) -> int:
+        if self._interval_override is not None:
+            return self._interval_override
+        return runner_liveness_write_interval_s()
+
+    def claim_async(
+        self, workspace_id: int, runner_ids: Sequence[str], now: int, *, force: bool = False
+    ) -> list[str]:
+        """Return runner ids due for an async write and mark them in-flight."""
+        unique_ids = list(dict.fromkeys(runner_ids))
+        interval = self.interval_s
+        with self._lock:
+            if force or interval <= 0:
+                due_ids = unique_ids
+            else:
+                due_ids = [
+                    rid
+                    for rid in unique_ids
+                    if _liveness_stamp_is_due(
+                        self._written.get((workspace_id, rid)), now, interval
+                    )
+                    and _liveness_stamp_is_due(
+                        self._in_flight.get((workspace_id, rid)), now, interval
+                    )
+                ]
+            for rid in due_ids:
+                self._in_flight[(workspace_id, rid)] = now
+            return due_ids
+
+    def filter_for_write(
+        self, workspace_id: int, runner_ids: Sequence[str], now: int, *, force: bool = False
+    ) -> tuple[list[str], int]:
+        """Return ``(due_ids, generation)`` for a synchronous DB write."""
+        unique_ids = list(dict.fromkeys(runner_ids))
+        interval = self.interval_s
+        with self._lock:
+            gen = self._generation
+            if force or interval <= 0:
+                return unique_ids, gen
+            due_ids = [
+                rid
+                for rid in unique_ids
+                if _liveness_stamp_is_due(self._written.get((workspace_id, rid)), now, interval)
+            ]
+            return due_ids, gen
+
+    def mark_written(
+        self,
+        workspace_id: int,
+        runner_ids: Sequence[str],
+        now: int,
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
+        """Record completed DB writes unless an invalidation raced with the write."""
+        with self._lock:
+            for rid in runner_ids:
+                key = (workspace_id, rid)
+                in_flight = self._in_flight.get(key)
+                if in_flight is not None and in_flight <= now:
+                    self._in_flight.pop(key, None)
+            if expected_generation is not None and self._generation != expected_generation:
+                return
+            for rid in runner_ids:
+                key = (workspace_id, rid)
+                self._written[key] = now
+                self._written.move_to_end(key)
+            while len(self._written) > _MAX_RUNNER_LIVENESS_DEBOUNCE_ENTRIES:
+                self._written.popitem(last=False)
+
+    def complete_async(self, workspace_id: int, runner_ids: Sequence[str], now: int) -> None:
+        """Promote in-flight entries to written for stores without built-in debouncing."""
+        with self._lock:
+            for rid in runner_ids:
+                key = (workspace_id, rid)
+                if self._in_flight.get(key) != now:
+                    continue
+                self._in_flight.pop(key, None)
+                self._written[key] = now
+                self._written.move_to_end(key)
+            while len(self._written) > _MAX_RUNNER_LIVENESS_DEBOUNCE_ENTRIES:
+                self._written.popitem(last=False)
+
+    def release_in_flight(self, workspace_id: int, runner_ids: Sequence[str], now: int) -> None:
+        """Release in-flight claims after a failed async write so retries proceed."""
+        with self._lock:
+            for rid in runner_ids:
+                key = (workspace_id, rid)
+                if self._in_flight.get(key) == now:
+                    self._in_flight.pop(key, None)
+
+    def invalidate(self, workspace_id: int, runner_id: str | None) -> None:
+        """Clear both written and in-flight entries for *runner_id*."""
+        if not runner_id:
+            return
+        key = (workspace_id, runner_id)
+        with self._lock:
+            self._generation += 1
+            self._written.pop(key, None)
+            self._in_flight.pop(key, None)
+
+    def clear(self) -> None:
+        """Drop all tracked debounce state (for tests / reconfigure)."""
+        with self._lock:
+            self._generation += 1
+            self._written.clear()
+            self._in_flight.clear()
 
 
 def runner_seen_is_fresh(last_seen: int | None, now: int | None = None) -> bool:
@@ -666,6 +860,35 @@ class ConversationStore(ABC):
         """Compare-and-set delivery state; None discards a canceled, unsent input."""
         raise NotImplementedError
 
+    supports_session_recovery = False
+
+    def admit_session_recovery(self, conversation_id: str, expected: SessionRecovery) -> bool:
+        """Order turn admission against new input and the current host/runner binding."""
+        del conversation_id, expected
+        return False
+
+    def get_session_recovery(self, conversation_id: str) -> SessionRecovery | None:
+        """Read private recovery intent; unsupported stores do not opt in."""
+        del conversation_id
+        return None
+
+    def get_session_interruption_time(self, conversation_id: str) -> int | None:
+        """Original disconnect-error timestamp, or None when unavailable."""
+        del conversation_id
+        return None
+
+    def replace_session_recovery(
+        self,
+        conversation_id: str,
+        expected: SessionRecovery | None,
+        recovery: SessionRecovery | None,
+        *,
+        expected_conversation: Conversation | None = None,
+    ) -> bool:
+        """Compare and replace recovery intent under the conversation input lock."""
+        del conversation_id, expected, recovery, expected_conversation
+        return False
+
     def list_host_conversation_ids(
         self,
         host_id: str,  # noqa: ARG002
@@ -674,6 +897,21 @@ class ConversationStore(ABC):
         limit: int = 32,  # noqa: ARG002
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
+        return []
+
+    def list_unarchived_host_running_sessions(
+        self,
+        host_ids: Sequence[str],  # noqa: ARG002
+        *,
+        extra_session_ids: Collection[str] = (),  # noqa: ARG002
+    ) -> list[tuple[str, str, str, str | None]]:
+        """Return non-archived sessions running on ``host_ids``.
+
+        :param host_ids: Host IDs to inspect.
+        :param extra_session_ids: Additional session IDs currently marked running
+            in this replica's in-memory status cache.
+        :returns: ``(session_id, root_session_id, host_id, db_live_status)`` tuples.
+        """
         return []
 
     def __init__(
@@ -903,6 +1141,34 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_conversation_lineage(
+        self, conversation_ids: list[str]
+    ) -> dict[str, ConversationLineage]:
+        """
+        Fetch lightweight ancestry fields for a batch of conversations.
+
+        Reads only ``id``, ``parent_conversation_id``, ``root_conversation_id``,
+        and ``archived`` from the conversations table, skipping label rows and
+        ``omnigent_conversation_metadata`` (including compressed snapshot
+        blobs). Missing ids are omitted from the result.
+
+        :param conversation_ids: Conversation ids to inspect. Duplicates are
+            tolerated; empty input returns ``{}`` without touching the
+            database.
+        :returns: Mapping ``{conversation_id: ConversationLineage}`` keyed by
+            the caller's id spelling.
+        """
+        return {
+            session_id: ConversationLineage(
+                id=conv.id,
+                kind=conv.kind,
+                parent_conversation_id=conv.parent_conversation_id,
+                root_conversation_id=conv.root_conversation_id,
+                archived=conv.archived,
+            )
+            for session_id, conv in self.get_conversations(conversation_ids).items()
+        }
+
     @abstractmethod
     def list_child_conversation_ids_by_parent(
         self,
@@ -1098,6 +1364,8 @@ class ConversationStore(ABC):
         pinned_owner: str | None = None,
         title: str | None = None,
         root_conversation_ids: Sequence[str] | None = None,
+        host_id: str | None = None,
+        updated_after: int | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1701,8 +1969,16 @@ class ConversationStore(ABC):
         """Persist the Plan snapshot and return its update; missing metadata returns None."""
         raise NotImplementedError
 
-    def add_new_sibling(self, source_id: str, session_id: str, *, user_id: str | None) -> None:
+    def add_new_sibling(
+        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+    ) -> None:
         """Assign a freshly created session to its source's family before launch."""
+        raise NotImplementedError
+
+    def set_session_nest(
+        self, session_id: str, source_id: str | None, *, user_id: str | None
+    ) -> None:
+        """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
 
     def get_session_family(self, session_id: str) -> list[Conversation]:
@@ -2005,7 +2281,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
+    def touch_runner_liveness(
+        self, runner_ids: list[str], now: int, *, force: bool = False
+    ) -> None:
         """
         Stamp ``runner_last_seen`` for every session bound to these runners.
 
@@ -2017,6 +2295,7 @@ class ConversationStore(ABC):
         :param runner_ids: Runner ids with a live tunnel,
             e.g. ``["runner_token_abc123"]``. Empty is a no-op.
         :param now: Epoch seconds to stamp.
+        :param force: When ``True``, bypass per-runner write debouncing.
         """
         ...
 

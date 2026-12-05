@@ -16,6 +16,7 @@ import {
   readSidebarViewPreferences,
   sidebarBaseOrdering,
   writeSidebarViewPreferences,
+  type SidebarShowField,
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import { parseProjectSessionsQueryKey, recentlyCreatedSessions } from "@/lib/sessionListCache";
@@ -40,10 +41,11 @@ import {
 } from "@/lib/sidebarConfig";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
-import { sumPendingApprovals } from "@/lib/inbox";
+import { inboxBadgeCount, sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
+import { useHardApprovals } from "./useHardApprovals";
 import {
   usePinnedConversations,
   PINNED_CONVERSATIONS_KEY,
@@ -52,6 +54,7 @@ import {
   type useConversations,
 } from "./useConversations";
 import { useScopeCache } from "./useScopeCache";
+import { useInboxBadgeMode } from "./useInboxBadgeMode";
 
 export type SidebarListQuery = Pick<
   ReturnType<typeof useConversations>,
@@ -88,9 +91,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const client = useQueryClient();
   const serverInfo = useServerInfo();
   const [storedView, setView] = useState(readSidebarViewPreferences);
-  const view = isFeatureEnabled(serverInfo, "sidebar_grouping_ui")
-    ? storedView
-    : DEFAULT_SIDEBAR_VIEW;
+  const groupingUi = isFeatureEnabled(serverInfo, "sidebar_grouping_ui");
+  const view = groupingUi ? storedView : DEFAULT_SIDEBAR_VIEW;
   const sortBy: SessionSortBy = sidebarSortBy(sidebarBaseOrdering(view));
   const customOrder = useMemo(
     () => (view.ordering === "custom" && view.custom ? customSortOrder(view.custom) : null),
@@ -239,8 +241,19 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
-  // Pending approvals and questions only; read-only items stay on the Unread tab.
-  const inboxCount = sumPendingApprovals(inboxRows);
+  const hardApprovals = useHardApprovals(identityReady);
+  // Pending approvals: session prompts plus approval-broker cards. The Inbox
+  // header shows this; the sidebar badge adds the unread read-only items.
+  const pendingApprovalCount = sumPendingApprovals(inboxRows) + hardApprovals.data.length;
+  const inboxBadgeMode = useInboxBadgeMode();
+  const allInboxCount =
+    pendingApprovalCount +
+    comments.items.length +
+    automationInbox.items.length +
+    proactiveInbox.unreadCount;
+  const inboxCount = inboxBadgeCount(inboxBadgeMode, pendingApprovalCount, allInboxCount);
+  // The server stops counting unread suggestions at its limit.
+  const inboxCountCapped = proactiveInbox.unreadCountCapped;
   const watchedIds = useMemo(() => loadedRows.map((row) => row.id), [loadedRows]);
   const mineCursor = mine.data?.pages.at(-1)?.last_id;
   const sharedCursor = shared.data?.pages.at(-1)?.last_id;
@@ -282,12 +295,23 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       ...(sharedActive && shared.hasNextPage ? [fetchSharedPage()] : []),
     ]);
   }, [mine.hasNextPage, fetchMinePage, sharedActive, shared.hasNextPage, fetchSharedPage]);
-  const allData = useMemo(
+  const mixedData = useMemo(
     () =>
       mine.data || (sharedActive && shared.data)
         ? { pages: [sessionRowsPage(merged.rows, hasNextPage)], pageParams: [undefined] }
         : undefined,
     [mine.data, shared.data, sharedActive, merged.rows, hasNextPage],
+  );
+  // With Default grouping, All lists "Shared with me" above Sessions, so each
+  // section can show every row its scope loaded. Lists mixing both scopes (other
+  // groupings, the flag-off sidebar, the Inbox) stop where both are complete.
+  const splitShared = groupingUi && view.grouping === "default";
+  const allData = useMemo(
+    () =>
+      splitShared && mixedData
+        ? { pages: [sessionRowsPage(merged.loaded, hasNextPage)], pageParams: [undefined] }
+        : mixedData,
+    [splitShared, mixedData, merged.loaded, hasNextPage],
   );
   const all: SidebarListQuery = {
     data: allData,
@@ -301,6 +325,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     isError: mine.isError || (sharedActive && shared.isError),
     error: mine.error ?? (sharedActive ? shared.error : null),
   };
+  const mixed: SidebarListQuery = splitShared ? { ...all, data: mixedData } : all;
   const loadedData = useMemo(
     () =>
       mine.data !== undefined || (sharedActive && shared.data !== undefined)
@@ -325,7 +350,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     mine: mineView,
     shared: sharedView,
     all,
-    inbox: config.inboxIncludesShared ? all : mineView,
+    splitShared,
+    inbox: config.inboxIncludesShared ? mixed : mineView,
     pinned: { ...pinned, data: pinnedData },
     loadedRows,
     loadedData,
@@ -333,6 +359,11 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxRows,
     serverInboxRows,
     inboxCount,
+    inboxBadgeMode,
+    pendingApprovalCount,
+    inboxCountIncomplete: automationInbox.hasNextPage,
+    inboxCountCapped,
+    hardApprovals: hardApprovals.data,
     comments,
     automationInbox,
     proactiveInbox,
@@ -400,6 +431,11 @@ export function useLoadedConversations() {
 /** Loaded rows when a SidebarDataProvider is mounted, else ``undefined``. */
 export function useOptionalLoadedConversations() {
   return useContext(SidebarDataContext)?.loadedData;
+}
+
+/** The sidebar's "Show" row metadata when a SidebarDataProvider is mounted, else none. */
+export function useOptionalSidebarShow(): readonly SidebarShowField[] {
+  return useContext(SidebarDataContext)?.view.show ?? DEFAULT_SIDEBAR_VIEW.show;
 }
 
 /** The caller's own sessions when a SidebarDataProvider is mounted, else ``undefined``. */

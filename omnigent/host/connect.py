@@ -72,6 +72,8 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    CAP_KEEPS_RUNNERS_ON_RESTART,
+    CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     HOST_RESOURCES_INTERVAL_S,
@@ -126,6 +128,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
@@ -147,6 +150,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostUpdateFrame,
     HostWorkspaceCallFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
@@ -159,7 +163,9 @@ from omnigent.host.frames import (
 from omnigent.host.git_clone import clone_repository
 from omnigent.host.git_worktree import (
     WorktreeError,
+    WorktreeInfo,
     create_worktree,
+    get_origin_url,
     list_worktrees,
     remove_worktree,
 )
@@ -184,6 +190,7 @@ from omnigent.host.runner_registry import (
     session_leaders,
 )
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.self_update import configured_updater_argv, run_updater
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.host.session_slice import (
     SESSION_SLICE_ENV_VAR,
@@ -236,6 +243,7 @@ from omnigent.process_logging import (
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
+    RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR,
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
     RUNNER_FINISH_WORK_SIGNAL,
@@ -583,6 +591,7 @@ def _connection_refused(exc: BaseException) -> bool:
 
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
+_DEAD_LOGIN_RECONNECT_S = 60.0
 _RECONNECT_JITTER = 0.5
 # How often the lifecycle monitor re-checks that this daemon still owns its
 # registry record. Cheap local-file read; a stale daemon retiring within a
@@ -1109,6 +1118,7 @@ def _build_runner_env(
     harness: str | None = None,
     mcp_disabled_servers_active_harnesses: list[str] | None = None,
     thinking_summaries: bool | None = None,
+    autocompact_tokens: int | None = None,
     interactive_shells: list[str] | None = None,
     host_owns_global_cleanup: bool = False,
     harness_tmp_parent: Path | None = None,
@@ -1146,6 +1156,8 @@ def _build_runner_env(
         at boot. ``None`` (unknown / older server) omits the stamp.
     :param thinking_summaries: ``True`` stamps the runner so Claude and Codex
         launch with thinking summaries; ``None`` or ``False`` leaves them as before.
+    :param autocompact_tokens: Optional positive integer auto-compaction token
+        cap from the server launch frame. ``None`` leaves harness defaults untouched.
     :param host_owns_global_cleanup: Whether an active host janitor owns the
         machine-global cleanup that standalone runners perform synchronously.
     :param harness_tmp_parent: Absolute harness socket root shared with the
@@ -1204,6 +1216,14 @@ def _build_runner_env(
     else:
         # The host's own environment never decides it; only the launch frame does.
         env.pop(RUNNER_THINKING_SUMMARIES_ENV_VAR, None)
+    if (
+        autocompact_tokens is not None
+        and not isinstance(autocompact_tokens, bool)
+        and autocompact_tokens > 0
+    ):
+        env[RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR] = str(autocompact_tokens)
+    else:
+        env.pop(RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR, None)
     if interactive_shells is not None:
         env[RUNNER_INTERACTIVE_SHELLS_ENV_VAR] = json.dumps(interactive_shells)
     return env
@@ -1492,6 +1512,7 @@ class HostProcess:
         keep_runners_on_restart: bool = False,
         session_slice: SessionSliceLaunch | None = None,
         config_path: Path | None = None,
+        default_agent: str | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1542,6 +1563,13 @@ class HostProcess:
         self._pending_replacements: dict[str, asyncio.Future[HostReplaceRunnerResultFrame]] = {}
         self._replacement_task: asyncio.Task[None] | None = None
         self._replacement_settings_error: str | None = None
+        from omnigent.onboarding.provider_config import load_config
+
+        host_config = load_config().get("host", {})
+        self._recover_interrupted_sessions = (
+            isinstance(host_config, dict)
+            and host_config.get("recover_interrupted_sessions") is True
+        )
         from omnigent.host.skills import HostSkillDiscovery
 
         self._skill_discovery = HostSkillDiscovery(self._fetch_skill_bundle)
@@ -1598,6 +1626,9 @@ class HostProcess:
         self._login_redirect_streak = 0
         # Reset by a successful upgrade or non-auth error; bounds fresh-host refresh retries.
         self._auth_retry_streak = 0
+        # Set when a tunnel 401/403 follows a refused refresh grant (HTTP 400/401).
+        self._dead_login = False
+        self._dead_login_reported = False
         # Consecutive connection-refused connect failures; reset by an accepted
         # upgrade or any non-refused error. Fatal past a bounded streak only
         # when the server URL is loopback (the local server is gone).
@@ -1712,6 +1743,7 @@ class HostProcess:
         # serve and tears down cleanly instead of lingering as a stale daemon.
         self._lifecycle_lock = lifecycle_lock
         self._keep_runners_on_restart = keep_runners_on_restart
+        self._default_agent = default_agent
         # Runners on disk, so the next daemon for this target can adopt them.
         self._runner_registry = (
             RunnerRegistry(runner_registry_path(lifecycle_lock.target))
@@ -2035,9 +2067,32 @@ class HostProcess:
         if status == 404:
             return self._classify_transient_404()
         if status in (401, 403):
+            from omnigent.cli_auth import refresh_was_refused
+
             # Fresh hosts can race OAuth refresh; connected hosts preserve active sessions.
             self._auth_retry_streak += 1
             cause = f"Connection refused (HTTP {status}): the host tunnel was rejected."
+            refresh_refused = refresh_was_refused(self._server_url)
+            self._dead_login = refresh_refused
+            if refresh_refused:
+                login_url = self._login_hint_url()
+                fix = f"{cli_invocation()} login {login_url}"
+                if not self._ever_connected:
+                    return HostConnectError(
+                        f"{cause} Your login for {login_url} is no longer valid: run `{fix}`."
+                    )
+                if not self._dead_login_reported:
+                    self._dead_login_reported = True
+                    dead_login_msg = (
+                        f"{cause} Your login for {login_url} is no longer valid: "
+                        f"run `{fix}`. Retrying slowly — it will reconnect automatically "
+                        "once you sign in."
+                    )
+                    _logger.error("%s", dead_login_msg)
+                    _print_host_status(f"✖ {dead_login_msg}", stderr=True)
+                    _publish_auth_rejection(self._auth_retry_streak, fix)
+                return None
+            self._dead_login_reported = False
             should_retry = self._ever_connected or (
                 self._auth_retry_streak < _MAX_CONSECUTIVE_AUTH_ERRORS
             )
@@ -2370,6 +2425,12 @@ class HostProcess:
 
         workspace = Path(frame.workspace).expanduser()
         workspace_recreated = False
+        if frame.recovery and not workspace.is_dir():
+            return self._launch_failed(
+                frame,
+                workspace_missing_message(workspace),
+                error_code=WORKSPACE_MISSING_ERROR_CODE,
+            )
         if not workspace.is_dir():
             # Recreate a vanished leaf (pruned worktree, an agent's rm -rf) so the
             # session keeps working; a missing *parent* signals a stale path or an
@@ -2441,6 +2502,7 @@ class HostProcess:
             harness=frame.harness,
             mcp_disabled_servers_active_harnesses=frame.mcp_disabled_servers_active_harnesses,
             thinking_summaries=frame.thinking_summaries,
+            autocompact_tokens=frame.autocompact_tokens,
             interactive_shells=self._interactive_shells,
             host_owns_global_cleanup=self._maintenance_janitor is not None,
             harness_tmp_parent=self._harness_tmp_parent,
@@ -3185,14 +3247,14 @@ class HostProcess:
         Dropping it marks the host offline until a reconnect presents one that works.
         Managed hosts are skipped because ``/v1/me`` does not accept their launch token.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+        from omnigent.host.identity import resolve_host_token
 
         ws = self._ws
         if (
             ws is None
             or ws is self._credentials_rejected_ws
             or self._credential_check_running
-            or os.environ.get(HOST_TOKEN_ENV_VAR)
+            or resolve_host_token()
         ):
             return
         self._credential_check_running = True
@@ -4628,10 +4690,19 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
+        )
+
         path = quote(frame.session_id or "", safe="")
         return httpx.get(
             f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
+            # This host parses every tool group, so it reads the bundle as written.
+            headers={
+                **self._build_connect_headers(),
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
             timeout=10.0,
             # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
             # deleted bundle; verify like the host tunnel does instead.
@@ -4733,7 +4804,17 @@ class HostProcess:
             return None
         if rows is None:
             return None
-        routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
+        routable: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            aliases = row.get("aliases")
+            candidates: list[object] = [row.get("id")]
+            if isinstance(aliases, list):
+                candidates.extend(aliases)
+            for candidate in candidates:
+                if isinstance(candidate, str) and candidate and candidate not in seen:
+                    seen.add(candidate)
+                    routable.append(candidate)
         return ModelOptionsResult(models=rows, routable_models=routable)
 
     async def _handle_model_options(
@@ -4989,6 +5070,8 @@ class HostProcess:
                 session_id,
                 cast("str | None", params.get("pr_url")),
                 background=params.get("background"),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_threads":
             return r.github_review_threads(
@@ -4997,6 +5080,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -5004,6 +5089,7 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
             return r.github_changes(
@@ -5350,15 +5436,20 @@ class HostProcess:
         :returns: Result frame with worktrees on success, or
             ``status: "failed"`` with an error message.
         """
+
+        def _list_with_origin() -> tuple[list[WorktreeInfo], str | None]:
+            listed = list_worktrees(
+                repo_path=frame.repo_path,
+                for_cleanup=frame.for_cleanup,
+            )
+            origin_url = get_origin_url(listed[0].path) if listed else None
+            return listed, origin_url
+
         try:
             # Pause the orphan reaper while git runs — see
             # _handle_create_worktree above and _reap_orphans_once.
             with self._host_subprocess_op():
-                worktrees = await asyncio.to_thread(
-                    list_worktrees,
-                    repo_path=frame.repo_path,
-                    for_cleanup=frame.for_cleanup,
-                )
+                worktrees, origin_url = await asyncio.to_thread(_list_with_origin)
         except WorktreeError as exc:
             return HostListWorktreesResultFrame(
                 request_id=frame.request_id,
@@ -5378,6 +5469,7 @@ class HostProcess:
                 }
                 for wt in worktrees
             ],
+            origin_url=origin_url,
         )
 
     async def _probe_configured_harnesses(
@@ -5712,6 +5804,8 @@ class HostProcess:
                     ):
                         # Keep the refresh window limited to consecutive auth rejections.
                         self._auth_retry_streak = 0
+                        self._dead_login = False
+                        self._dead_login_reported = False
                     if not (isinstance(exc, InvalidStatus) and exc.response.status_code == 404):
                         # The 404 streak counts CONSECUTIVE restart-window
                         # rejections only, so escalation reflects one outage.
@@ -5818,14 +5912,23 @@ class HostProcess:
                             # gently instead of twice a second forever.
                             classified_recycle = False
                     recycle = woke or classified_recycle
-                    wait_s = _RECONNECT_BASE_S if recycle else backoff
+                    if self._dead_login:
+                        wait_s = _DEAD_LOGIN_RECONNECT_S
+                    elif recycle:
+                        wait_s = _RECONNECT_BASE_S
+                    else:
+                        wait_s = backoff
                     _logger.warning(
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
                         " (resumed from suspend — prompt reconnect)"
                         if woke
-                        else (" (recycle — prompt reconnect)" if recycle else ""),
+                        else (
+                            " (login refused — slow retry)"
+                            if self._dead_login
+                            else (" (recycle — prompt reconnect)" if recycle else "")
+                        ),
                     )
                     # Interruptible backoff: wake early if the lifecycle
                     # monitor loses ownership mid-backoff so the top-of-loop
@@ -5834,7 +5937,7 @@ class HostProcess:
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
                     import random
 
-                    if recycle:
+                    if recycle or self._dead_login:
                         backoff = _RECONNECT_BASE_S
                     else:
                         backoff = min(
@@ -6059,6 +6162,8 @@ class HostProcess:
         self._ever_connected = True
         self._login_redirect_streak = 0
         self._auth_retry_streak = 0
+        self._dead_login = False
+        self._dead_login_reported = False
         _clear_auth_rejection()
         self._refused_streak = 0
         self._transient_404_streak = 0
@@ -6223,7 +6328,7 @@ class HostProcess:
             managed-host token header or — only when a token could be
             minted — ``{"Authorization": "Bearer <token>"}``.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
+        from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER, resolve_host_token
         from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 
         # Identify as a first-party client so the server's WebSocket origin
@@ -6242,7 +6347,7 @@ class HostProcess:
             databricks_request_headers(self._server_url, host_id=self._identity.host_id)
         )
 
-        managed_token = os.environ.get(HOST_TOKEN_ENV_VAR)
+        managed_token = resolve_host_token()
         if managed_token:
             headers[MANAGED_HOST_TOKEN_HEADER] = managed_token
             # Behind an authenticating front door (Databricks Apps OAuth proxy)
@@ -6272,9 +6377,9 @@ class HostProcess:
         :returns: Current bearer token, or ``None`` when credentials are not
             available or this is a managed host authenticated by launch token.
         """
-        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+        from omnigent.host.identity import resolve_host_token
 
-        if os.environ.get(HOST_TOKEN_ENV_VAR):
+        if resolve_host_token():
             from omnigent.util.proxy_bearer import read_proxy_bearer
 
             return read_proxy_bearer(self._server_url)
@@ -6361,12 +6466,19 @@ class HostProcess:
             host_capabilities=await asyncio.to_thread(self._host_capability_tags),
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
-            capabilities=list(HOST_CAPABILITIES),
+            capabilities=[
+                *HOST_CAPABILITIES,
+                *([CAP_SELF_UPDATE] if configured_updater_argv() else []),
+                *([CAP_KEEPS_RUNNERS_ON_RESTART] if self._keep_runners_on_restart else []),
+            ],
             connection_id=connection_id,
             commit=await asyncio.to_thread(source_install_commit),
             stale_adopted_runners=self._stale_adopted_runner_count(),
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
+            recover_interrupted_sessions=self._recover_interrupted_sessions,
+            home_dir=str(Path.home()),
+            default_agent=self._default_agent,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -6381,6 +6493,7 @@ class HostProcess:
         self._ws = ws
         readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
         resources_task = asyncio.create_task(self._resources_loop(ws))
+        recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
         credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
             # Reports raised while disconnected must wait until registration;
@@ -6424,11 +6537,28 @@ class HostProcess:
         finally:
             if (diagnostics := self._diagnostics_for(ws)) is not None:
                 diagnostics.freeze()
-            for task in (readiness_task, resources_task, credential_probe_task):
+            for task in (readiness_task, resources_task, credential_probe_task, recovery_task):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
             await self._cancel_all_harness_logins()
+
+    async def _session_recovery_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
+        """Only opted-in hosts request recovery after their local state is ready."""
+        from omnigent.session_recovery import RECOVERY_RETRY_S
+
+        if not self._recover_interrupted_sessions:
+            return
+        while True:
+            await self._send_text(
+                ws,
+                encode_host_frame(
+                    HostRecoverSessionsFrame(
+                        runners=self._alive_runner_ids(),
+                    )
+                ),
+            )
+            await asyncio.sleep(RECOVERY_RETRY_S)
 
     async def _harness_readiness_loop(
         self,
@@ -6898,6 +7028,15 @@ class HostProcess:
             # off the event loop.
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, self._encode_frame(credentials_result))
+        elif isinstance(frame, HostUpdateFrame):
+            # The updater can run for minutes, and may restart this very host
+            # (the tunnel then drops and no result is sent: the reconnect on the
+            # new build is the answer).
+            # The updater is an unregistered child: keep the orphan reaper from
+            # stealing its exit status while it runs.
+            with self._host_subprocess_op():
+                updater_result = await run_updater(frame)
+            await self._send_text(ws, self._encode_frame(updater_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))
@@ -7184,6 +7323,7 @@ def _serve_host_until_exit(
     from omnigent.host.identity import (
         export_configured_slice_key,
         host_config_path,
+        load_default_agent,
         load_keep_runners_on_restart,
     )
 
@@ -7192,6 +7332,7 @@ def _serve_host_until_exit(
     try:
         identity = load_or_create_host_identity(path)
         keep_runners_on_restart = load_keep_runners_on_restart(path)
+        default_agent = load_default_agent(path)
         session_slice = load_session_slice_config(path)
     except ValueError as exc:
         crash_reporting.report_host_exit(
@@ -7254,6 +7395,24 @@ def _serve_host_until_exit(
     from omnigent.host.databricks_credential import configure_host_databricks
 
     configure_host_databricks(server_url, identity.host_id)
+
+    # Provider-agnostic harness credential sync: materialize the owner's
+    # access-token-only subscription credentials (0600) and wipe revoked files
+    # on any managed/dynamic host (IS_SANDBOX=1, or OMNIGENT_HARNESS_CREDENTIAL_SYNC=1
+    # for other ephemeral hosts holding a host token). Best-effort and never fatal to
+    # host startup; no-op elsewhere or when credentials are not configured.
+    from omnigent.host.harness_credentials import (
+        configure_host_harnesses,
+        start_host_harness_refresh,
+    )
+
+    try:
+        harness_outcomes = configure_host_harnesses(server_url, identity.host_id)
+        if harness_outcomes:
+            _logger.info("Harness credential sync: %s", harness_outcomes)
+        start_host_harness_refresh(server_url, identity.host_id)
+    except Exception:
+        _logger.warning("Harness credential sync failed to start", exc_info=True)
     _generate_ucode_configs()
 
     if lifecycle_lock is None and daemon_target is not None:
@@ -7267,6 +7426,7 @@ def _serve_host_until_exit(
         keep_runners_on_restart=keep_runners_on_restart,
         session_slice=activate_session_slice(session_slice),
         config_path=path,
+        default_agent=default_agent,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:

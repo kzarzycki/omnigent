@@ -6,7 +6,7 @@
 // selection is URL-driven (/settings/<section>) so the nav (in the sidebar)
 // and the content (in the outlet) stay in sync without shared state.
 
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import {
   ArchiveIcon,
   ArrowLeftIcon,
@@ -15,7 +15,9 @@ import {
   DownloadIcon,
   GitBranchIcon,
   KeyboardIcon,
+  KeyRoundIcon,
   PaletteIcon,
+  PanelRightOpenIcon,
   PlugIcon,
   SettingsIcon,
   Share2Icon,
@@ -31,6 +33,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   adminGeneralSettingsAvailable,
   customAgentsSettingsEnabled,
+  isFeatureEnabled,
   isSingleUserMode,
 } from "@/lib/capabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
@@ -42,6 +45,8 @@ export type SettingsSectionId =
   | "appearance"
   | "harnesses"
   | "custom-agents"
+  | "credentials"
+  | "passkeys"
   | "general"
   | "git"
   | "integrations"
@@ -61,6 +66,8 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "appearance",
   "harnesses",
   "custom-agents",
+  "credentials",
+  "passkeys",
   "general",
   "git",
   "integrations",
@@ -82,7 +89,7 @@ export function settingsSectionPath(id: SettingsSectionId): string {
   return `/settings/${id}`;
 }
 
-interface SettingsNavItem {
+export interface SettingsNavItem {
   id: SettingsSectionId;
   label: string;
   icon: typeof PaletteIcon;
@@ -115,6 +122,7 @@ export function settingsNavGroups(
   mcpEnabled = false,
   adminGeneralEnabled = false,
   harnessesOffered = true,
+  approvalBrokerEnabled = false,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -125,6 +133,10 @@ export function settingsNavGroups(
     { id: "general", label: "General", icon: SettingsIcon },
     { id: "appearance", label: "Appearance", icon: PaletteIcon },
     { id: "git", label: "Git", icon: GitBranchIcon },
+    { id: "credentials", label: "Credentials", icon: KeyRoundIcon },
+    ...(approvalBrokerEnabled
+      ? [{ id: "passkeys" as const, label: "Passkeys", icon: ShieldCheckIcon }]
+      : []),
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
   ];
@@ -214,11 +226,13 @@ export function useSettingsRoute(): {
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
   const singleUser = isSingleUserMode(info);
+  const approvalBrokerEnabled = isFeatureEnabled(info, "approval_broker");
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
-    !(next === "custom-agents" && !customAgentsSettingsEnabled(info));
+    !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
+    !(next === "passkeys" && !approvalBrokerEnabled);
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
   const harness = section === "harnesses" ? segments[idx + 2] : undefined;
   if (section === "custom-agents" && segments[idx + 2]) {
@@ -257,14 +271,8 @@ export function useTrackSettingsReturn(): void {
  * Settings nav rendered inside the sidebar card, replacing the conversation
  * list on /settings. Its Back row matches the navigation rows below it.
  */
-export function SettingsSidebarBody({
-  onNavClick,
-  harnessesOffered = true,
-}: {
-  onNavClick: (e: React.MouseEvent<HTMLAnchorElement>) => void;
-  /** False when the deployment curated out every harness, which drops Harnesses. */
-  harnessesOffered?: boolean;
-}) {
+/** The sections Settings shows here: this viewer's, this deploy's and this build's. */
+export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[] {
   const info = useServerInfo();
   // Account section shows whenever there's a login session (accounts OR OIDC).
   const hasAuthSession = info !== "loading" && info.login_url !== null;
@@ -275,8 +283,7 @@ export function SettingsSidebarBody({
   const integrationsEnabled =
     info !== "loading" && (info.enabled_connections ?? []).some((provider) => provider !== "mcp");
   const mcpEnabled = info !== "loading" && (info.enabled_connections ?? []).includes("mcp");
-  const { section } = useSettingsRoute();
-  const groups = settingsNavGroups(
+  return settingsNavGroups(
     hasAuthSession,
     isElectronShell(),
     isAdmin,
@@ -286,7 +293,28 @@ export function SettingsSidebarBody({
     mcpEnabled,
     adminGeneralSettingsAvailable(info),
     harnessesOffered,
+    isFeatureEnabled(info, "approval_broker"),
   );
+}
+
+export function SettingsSidebarBody({
+  onNavClick,
+  onCollapse,
+  harnessesOffered = true,
+  search,
+  searching = false,
+}: {
+  onNavClick: (e: React.MouseEvent<HTMLAnchorElement>) => void;
+  /** Shown while the menu docks beside the page, which leaves no strip to tap away. */
+  onCollapse?: () => void;
+  /** False when the deployment curated out every harness, which drops Harnesses. */
+  harnessesOffered?: boolean;
+  /** The search field, shown under Back; a search's results take the section nav's place. */
+  search?: ReactNode;
+  searching?: boolean;
+}) {
+  const { section } = useSettingsRoute();
+  const groups = useSettingsNavGroups(harnessesOffered);
 
   return (
     <>
@@ -294,7 +322,7 @@ export function SettingsSidebarBody({
       home sidebar's header row gets: with the sidebar now starting at the
       window's top edge on the macOS shell, this Back row would otherwise sit
       underneath the window controls (see index.css). Inert elsewhere. */}
-      <div className="settings-sidebar-header px-3 pt-3">
+      <div className="settings-sidebar-header flex items-center justify-between px-3 pt-3">
         <Button
           asChild
           variant="ghost"
@@ -305,7 +333,7 @@ export function SettingsSidebarBody({
         >
           {/* Returns to wherever the user was before entering settings (the
           conversation they were viewing, or home) — see settingsReturnPath.
-          No onNavClick here: on mobile the sidebar is a full-screen overlay.
+          No onNavClick here: on mobile the sidebar is an overlay.
           Leaving /settings swaps the sidebar back to the conversation list —
           but we keep the overlay OPEN so mobile lands on that list rather than
           closing onto the content behind it. On desktop onNavClick is a no-op
@@ -315,54 +343,69 @@ export function SettingsSidebarBody({
             Back
           </Link>
         </Button>
+        {onCollapse && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Close sidebar"
+            onClick={onCollapse}
+            className="size-6 text-muted-foreground hover:text-foreground"
+          >
+            <PanelRightOpenIcon className="size-4" />
+          </Button>
+        )}
       </div>
-      <nav className="flex flex-1 flex-col gap-4 overflow-y-auto px-3 py-3">
-        {groups.map((group) => (
-          <div key={group.title} className="flex flex-col">
-            <h2 className="flex h-7 items-center px-2 text-sm font-normal text-muted-foreground">
-              {group.title}
-            </h2>
-            <div className="mt-1 flex flex-col gap-px">
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                const selected = section === item.id;
-                return (
-                  <Button
-                    key={item.id}
-                    asChild
-                    variant="ghost"
-                    className={cn(
-                      SIDEBAR_ROW,
-                      "w-full justify-start border-0 font-normal",
-                      selected &&
-                        "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)] hover:bg-[var(--sidebar-active)] hover:text-[var(--sidebar-active-foreground)] dark:hover:bg-[var(--sidebar-active)] dark:hover:text-[var(--sidebar-active-foreground)]",
-                      item.hideOnMobile && "max-md:hidden",
-                    )}
-                  >
-                    <Link
-                      to={settingsSectionPath(item.id)}
-                      onClick={onNavClick}
-                      data-testid={`settings-nav-${item.id}`}
-                      componentId={`settings.nav.${item.id}`}
-                      aria-current={selected ? "page" : undefined}
+      {search}
+      {searching ? null : (
+        <nav className="flex flex-1 flex-col gap-4 overflow-y-auto px-3 py-3">
+          {groups.map((group) => (
+            <div key={group.title} className="flex flex-col">
+              <h2 className="flex h-7 items-center px-2 text-sm font-normal text-muted-foreground">
+                {group.title}
+              </h2>
+              <div className="mt-1 flex flex-col gap-px">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const selected = section === item.id;
+                  return (
+                    <Button
+                      key={item.id}
+                      asChild
+                      variant="ghost"
+                      className={cn(
+                        SIDEBAR_ROW,
+                        "w-full justify-start border-0 font-normal",
+                        selected &&
+                          "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)] hover:bg-[var(--sidebar-active)] hover:text-[var(--sidebar-active-foreground)] dark:hover:bg-[var(--sidebar-active)] dark:hover:text-[var(--sidebar-active-foreground)]",
+                        item.hideOnMobile && "max-md:hidden",
+                      )}
                     >
-                      <Icon
-                        className={cn(
-                          "ui-icon",
-                          selected
-                            ? "text-[var(--sidebar-active-foreground)]"
-                            : "text-muted-foreground",
-                        )}
-                      />
-                      {item.label}
-                    </Link>
-                  </Button>
-                );
-              })}
+                      <Link
+                        to={settingsSectionPath(item.id)}
+                        onClick={onNavClick}
+                        data-testid={`settings-nav-${item.id}`}
+                        componentId={`settings.nav.${item.id}`}
+                        aria-current={selected ? "page" : undefined}
+                      >
+                        <Icon
+                          className={cn(
+                            "ui-icon",
+                            selected
+                              ? "text-[var(--sidebar-active-foreground)]"
+                              : "text-muted-foreground",
+                          )}
+                        />
+                        {item.label}
+                      </Link>
+                    </Button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ))}
-      </nav>
+          ))}
+        </nav>
+      )}
     </>
   );
 }

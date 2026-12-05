@@ -136,7 +136,22 @@ def cancel_scenario(
 
         with caplog.at_level(logging.DEBUG, logger=acp.__name__):
             try:
-                await asyncio.wait_for(prompt_ready.wait(), timeout=2)
+                prompt_wait = asyncio.create_task(prompt_ready.wait())
+                done, _ = await asyncio.wait(
+                    {prompt_wait, task},
+                    timeout=20,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if prompt_wait not in done:
+                    prompt_wait.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await prompt_wait
+                    if task in done:
+                        exc = task.exception()
+                        raise AssertionError(
+                            f"run_turn exited before sending session/prompt: {exc!r}"
+                        ) from exc
+                    raise TimeoutError("Timed out waiting for ACP session/prompt")
                 # The HTTP interrupt path returns while the delayed response is outstanding.
                 reply = await asyncio.wait_for(
                     adapter._handle_interrupt_event(), timeout=grace / 4

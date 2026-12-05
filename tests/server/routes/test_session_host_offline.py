@@ -175,14 +175,30 @@ async def test_connected_host_is_not_offline() -> None:
     assert state.host_store.reads == 0
 
 
-async def test_host_live_on_another_replica_is_not_offline() -> None:
-    """A fresh online row with no local tunnel means a sibling replica holds it."""
+async def test_host_live_on_another_replica_is_not_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh online row with no local tunnel means a sibling replica holds it when sharded."""
+    from omnigent.server.routes import _host_launch
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     live = _host(status="online", age_s=1)
     assert (
         await _session_offline_host_id(
             _conv(_HOST_ID), _state(connected=False, host=live), _ConversationStore()
         )
         is None
+    )
+
+
+async def test_fresh_online_row_on_single_replica_is_offline() -> None:
+    """On a single replica, no local tunnel means the host is offline even if the row is fresh."""
+    live = _host(status="online", age_s=1)
+    assert (
+        await _session_offline_host_id(
+            _conv(_HOST_ID), _state(connected=False, host=live), _ConversationStore()
+        )
+        == _HOST_ID
     )
 
 

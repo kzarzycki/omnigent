@@ -48,17 +48,21 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.harness_aliases import is_native_harness
+from omnigent.runtime import pending_elicitations
 from omnigent.server.session_ended import notify_session_ended
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    RunnerLivenessDebouncer,
 )
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY
 
 if TYPE_CHECKING:
+    from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.stores import ConversationStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -72,6 +76,7 @@ _logger = logging.getLogger(__name__)
 _KNOWN_LIVE_STATUSES: frozenset[str] = frozenset(SESSION_LIVE_STATUS)
 
 _store: ConversationStore | None = None
+_host_session_recoverer: HostSessionRecoverer | None = None
 # Scheduled-task store for the event-driven run-completion hook. Wired
 # alongside ``_store`` by :func:`configure`; ``None`` disables the hook (the
 # runner process and unit tests that never configure it are unaffected).
@@ -85,6 +90,10 @@ _executor: ThreadPoolExecutor | None = None
 _last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Last count persisted per session, for dedupe.
 _last_pending: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+# Children read before lowering a stored pending count; a full page leaves it as is.
+_PENDING_COUNT_REPAIR_CHILD_LIMIT = 128
+# Sessions one repair may examine, counting the same-runner children it corrects.
+_PENDING_COUNT_REPAIR_SESSION_BUDGET = 32
 # Last parked reason persisted per session (``""`` = not parked), for dedupe.
 _last_blocked_on: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Handoffs to another replica per session. A write queued before a handoff sees
@@ -98,11 +107,25 @@ _child_activity_lock = threading.Lock()
 # Never erased by clear_runner_liveness — only configure() resets it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
 _last_liveness_stamp: dict[str, int] = {}
+# Fallback debounce state for test doubles that do not expose a store-owned
+# ``RunnerLivenessDebouncer``; real stores share their own debouncer so binds
+# (``set_runner_id`` / ``replace_runner_id`` / ``create_conversation``) reset
+# both layers atomically.
+_fallback_liveness_debouncer = RunnerLivenessDebouncer()
+
+
+def _liveness_debouncer(store: ConversationStore) -> RunnerLivenessDebouncer:
+    debouncer = getattr(store, "runner_liveness_debouncer", None)
+    if isinstance(debouncer, RunnerLivenessDebouncer):
+        return debouncer
+    return _fallback_liveness_debouncer
 
 
 def configure(
     store: ConversationStore | None,
     scheduled_task_store: ScheduledTaskStore | None = None,
+    *,
+    host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> None:
     """
     Wire (or clear) the stores live-state writes go to.
@@ -112,18 +135,41 @@ def configure(
     :param scheduled_task_store: The server's scheduled-task store, enabling
         the event-driven run-completion hook
         (:func:`persist_scheduled_run_completion`); ``None`` disables it.
+    :param host_session_recoverer: Configured recovery integration; ``None`` keeps
+        recovery lifecycle writes disabled.
     """
-    global _store, _scheduled_task_store
+    global _store, _scheduled_task_store, _host_session_recoverer
     _store = store
+    _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
     _last_status.clear()
     _last_pending.clear()
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
+    _fallback_liveness_debouncer.clear()
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
+
+
+def record_recovery_turn(
+    store: ConversationStore,
+    session_id: str,
+    runner_id: str | None,
+    response_id: str | None,
+    *,
+    finished: bool,
+) -> None:
+    """Persist lifecycle fences only for an explicitly configured recovery integration."""
+    if _host_session_recoverer is not None and _host_session_recoverer.store is store:
+        from omnigent.server.routes.sessions import _is_native_terminal_session
+
+        conv = store.get_conversation(session_id)
+        # Native response frames acknowledge delivery; external status owns the turn.
+        if conv is not None and _is_native_terminal_session(conv):
+            return
+        _host_session_recoverer.record_turn(session_id, runner_id, response_id, finished=finished)
 
 
 def _remove_active_child(session_id: str) -> None:
@@ -451,6 +497,170 @@ def persist_pending_count(conversation_id: str, count: int) -> None:
     )
 
 
+def reconcile_pending_count(
+    conversation_id: str, stored_count: int | None, *, runner_id: str | None = None
+) -> Future[Any] | None:
+    """
+    Repair a stored pending count that disagrees with this replica's index.
+
+    Call only on the replica holding the session's runner, where the
+    session's own prompts park. The repair runs on the ordered writer, so a
+    count change made while it reads queues its own write behind the repair,
+    and it writes nothing once the session is handed to another replica.
+    Raising the stored count is always safe. Lowering it is safe only when no
+    child counts a prompt: whichever replica records a child's prompt also
+    mirrors it into this count, and that replica may be another one. A child
+    on the same runner parks its prompts here too, so its own count is
+    repaired first, within a bounded budget.
+
+    :param conversation_id: Session/conversation identifier.
+    :param stored_count: The session's stored count as the caller read it,
+        or ``None`` when never reported.
+    :param runner_id: The session's runner, which this replica holds.
+        ``None`` takes every child's stored count as reported.
+    :returns: Future of ``True`` once the repair ran, of ``None`` when it was
+        skipped or failed; ``None`` without a store.
+    """
+    store = _store
+    if store is None:
+        return None
+    handoffs = _handoffs.get(conversation_id, 0)
+    repair = _PendingCountRepair(store, runner_id)
+    return _submit_while_owned(
+        conversation_id,
+        "pending_count_repair",
+        repair.repair,
+        conversation_id,
+        stored_count or 0,
+        lambda: _handoffs.get(conversation_id, 0) == handoffs,
+        handoffs=handoffs,
+    )
+
+
+class _PendingCountRepair:
+    """One repair of a session's stored pending count and its same-runner children."""
+
+    def __init__(self, store: ConversationStore, runner_id: str | None) -> None:
+        """
+        :param store: Store holding the session and its children.
+        :param runner_id: The runner this replica holds for the session, or ``None``.
+        """
+        self._store = store
+        self._runner_id = runner_id
+        self._budget = _PENDING_COUNT_REPAIR_SESSION_BUDGET
+
+    def repair(self, conversation_id: str, stored: int, owned: Callable[[], bool]) -> int:
+        """
+        Repair one stored count on the writer thread.
+
+        :param conversation_id: Session whose stored count to repair.
+        :param stored: Its stored count as last read.
+        :param owned: Whether this replica still owns the session, checked
+            before every write.
+        :returns: The count the row holds after the repair.
+        """
+        self._budget -= 1
+        live = pending_elicitations.count_for(conversation_id)
+        if live == stored or (
+            live < stored
+            and self._children_may_count_prompts(conversation_id, owned, correct=True)
+        ):
+            return stored
+        # Read again: a prompt published during the child reads is counted now.
+        count = pending_elicitations.count_for(conversation_id)
+        if not self._write(conversation_id, count, owned):
+            return stored
+        if count >= stored:
+            return count
+        # A child prompt published elsewhere after the check wrote the child's
+        # count before its mirror into this row, so a second look finds it.
+        try:
+            restore = self._children_may_count_prompts(conversation_id, owned, correct=False)
+        except Exception:
+            _logger.warning(
+                "pending-count repair could not confirm children; restoring the count",
+                exc_info=True,
+            )
+            restore = True
+        if not restore:
+            return count
+        restored = max(stored, pending_elicitations.count_for(conversation_id))
+        return restored if self._write(conversation_id, restored, owned) else count
+
+    def _write(self, conversation_id: str, count: int, owned: Callable[[], bool]) -> bool:
+        """Store *count* unless the session has been handed off; report whether it did."""
+        if not owned():
+            return False
+        self._store.set_pending_elicitation_count(conversation_id, count)
+        # This replica's last write no longer describes the row, so the next
+        # count change must reach the store even when it repeats that value.
+        _last_pending.pop(conversation_id, None)
+        return True
+
+    def _child_owned(
+        self, child_id: str, handoffs: int, parent_owned: Callable[[], bool]
+    ) -> Callable[[], bool]:
+        """
+        Build the ownership check for a same-runner child being repaired.
+
+        :param child_id: The child session.
+        :param handoffs: The child's handoff count from before its activity was read.
+        :param parent_owned: The ownership check of the session being repaired.
+        :returns: A check that this replica still owns the child.
+        """
+
+        def owned() -> bool:
+            if not parent_owned() or _handoffs.get(child_id, 0) != handoffs:
+                return False
+            # A rebind to another runner can land before this replica notices it.
+            activity = self._store.get_session_activity([child_id]).get(child_id)
+            return activity is not None and activity.runner_id == self._runner_id
+
+        return owned
+
+    def _children_may_count_prompts(
+        self, conversation_id: str, owned: Callable[[], bool], *, correct: bool
+    ) -> bool:
+        """
+        Report whether a child of the session may count an outstanding prompt.
+
+        :param conversation_id: Parent session identifier.
+        :param owned: The parent's ownership check, which every child write also passes.
+        :param correct: Repair the stored counts of same-runner children first.
+        :returns: ``True`` when a child's stored count or this replica's index
+            counts a prompt, or when there are too many children to tell.
+        """
+        children = self._store.list_child_conversation_ids_page(
+            conversation_id, limit=_PENDING_COUNT_REPAIR_CHILD_LIMIT
+        )
+        if len(children) >= _PENDING_COUNT_REPAIR_CHILD_LIMIT:
+            return True
+        child_ids = [child_id for child_id, _ in children]
+        if any(pending_elicitations.counts_for(child_ids).values()):
+            return True
+        # Taken before the activity read, so a handoff during it fences the child.
+        child_handoffs = {child_id: _handoffs.get(child_id, 0) for child_id in child_ids}
+        for child_id, activity in self._store.get_session_activity(child_ids).items():
+            child_stored = activity.pending_elicitation_count or 0
+            if child_stored == 0:
+                continue
+            # A child on another runner may hold a genuine prompt elsewhere.
+            if (
+                not correct
+                or self._runner_id is None
+                or activity.runner_id != self._runner_id
+                or self._budget <= 0
+                or self.repair(
+                    child_id,
+                    child_stored,
+                    self._child_owned(child_id, child_handoffs.get(child_id, 0), owned),
+                )
+                > 0
+            ):
+                return True
+        return False
+
+
 def persist_background_work_running(
     session_id: str,
     running: bool,
@@ -555,31 +765,58 @@ def persist_blocked_on(session_id: str, blocked_on: str | None) -> None:
     )
 
 
-def touch_runner_liveness(runner_ids: list[str]) -> None:
+def _write_runner_liveness(
+    store: ConversationStore,
+    runner_ids: list[str],
+    now: int,
+    force: bool,
+    debouncer: RunnerLivenessDebouncer,
+    workspace_id: int,
+) -> None:
+    store.touch_runner_liveness(runner_ids, now, force=force)
+    if debouncer is _fallback_liveness_debouncer:
+        debouncer.complete_async(workspace_id, runner_ids, now)
+
+
+def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None:
     """
     Stamp ``runner_last_seen`` (now) for sessions bound to live runners.
 
     Called on the tunnel-holding replica: once on runner-tunnel connect,
     then every ping interval from that tunnel's own ping loop
-    (``runner_tunnel._ping_loop``). Re-stamping from the per-connection
-    ping loop — rather than a central lifespan sweep over the whole
-    registry — keeps the write inside the tunnel handler's
-    ``workspace_scope``, so the row's ``workspace_id`` filter resolves to
-    the owning workspace on a multi-tenant replica. It mirrors how the
-    host tunnel refreshes ``host_store.heartbeat`` from its ping loop.
+    (``runner_tunnel._ping_loop``). Shares the store's
+    :class:`RunnerLivenessDebouncer` to skip redundant DB writes within the
+    configured debounce window unless *force* is ``True``.
 
     Also records the stamp in :func:`last_liveness_stamp`, so a later
     disconnect on this same replica can tell its own writes apart from a
     fresher one another replica made after the runner re-tunnelled there.
 
     :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
+    :param force: When ``True``, bypass the per-runner write debounce.
     """
     if _store is None or not runner_ids:
         return
     now = int(time.time())
-    for runner_id in runner_ids:
+    workspace_id = current_workspace_id()
+    debouncer = _liveness_debouncer(_store)
+    due_ids = debouncer.claim_async(workspace_id, runner_ids, now, force=force)
+    if not due_ids:
+        return
+    for runner_id in due_ids:
         _last_liveness_stamp[runner_id] = now
-    submit("runner_liveness", _store.touch_runner_liveness, list(runner_ids), now)
+
+    submit(
+        "runner_liveness",
+        _write_runner_liveness,
+        _store,
+        due_ids,
+        now,
+        force,
+        debouncer,
+        workspace_id,
+        on_failure=lambda: debouncer.release_in_flight(workspace_id, due_ids, now),
+    )
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:
@@ -596,10 +833,16 @@ async def stamp_runner_liveness(runner_id: str) -> None:
     if _store is None:
         return
     now = int(time.time())
+    workspace_id = current_workspace_id()
+    debouncer = _liveness_debouncer(_store)
+    debouncer.claim_async(workspace_id, [runner_id], now, force=True)
     _last_liveness_stamp[runner_id] = now
     try:
-        await asyncio.to_thread(_store.touch_runner_liveness, [runner_id], now)
+        await asyncio.to_thread(
+            _write_runner_liveness, _store, [runner_id], now, True, debouncer, workspace_id
+        )
     except Exception:  # best-effort, like the background stamp
+        debouncer.release_in_flight(workspace_id, [runner_id], now)
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
 
 
@@ -634,6 +877,7 @@ def clear_runner_liveness(runner_id: str) -> None:
     """
     if _store is None:
         return
+    _liveness_debouncer(_store).invalidate(current_workspace_id(), runner_id)
     submit(
         "runner_liveness_clear",
         _store.clear_runner_liveness,

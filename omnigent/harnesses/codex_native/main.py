@@ -1231,6 +1231,8 @@ async def _prepare_codex_terminal(
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe:
             _probe.bind(("127.0.0.1", 0))
             codex_ws_url = f"ws://127.0.0.1:{_probe.getsockname()[1]}"
+        from omnigent.autocompact import resolve_effective_autocompact_tokens
+
         app_server = build_codex_native_server(
             session_id=session_id,
             # This process owns the session, so it is top-level: its own primary.
@@ -1247,6 +1249,7 @@ async def _prepare_codex_terminal(
             ap_auth_headers=headers,
             developer_instructions=developer_instructions,
             terminal_launch_args=codex_args,
+            autocompact_tokens=resolve_effective_autocompact_tokens(session_id=session_id),
         )
         app_server.listen_url = codex_ws_url
         event_client: CodexAppServerClient | None = None

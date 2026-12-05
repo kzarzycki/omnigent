@@ -288,6 +288,7 @@ class ChatSessionContract:
     )
     reject_uploads: bool = True
     blocked_efforts: list[str] = field(default_factory=list)
+    voice_conversation_available: bool = False
     _stream_request_generation: int = 0
     _observed_stream_request_generation: int = 0
 
@@ -474,6 +475,7 @@ def install_chat_session_routes(handle: ChatSessionContract) -> None:
             "harness_install_enabled": False,
             "installable_harnesses": [],
             "dictation_available": False,
+            "voice_conversation_available": handle.voice_conversation_available,
             "branding": {
                 "app_name": None,
                 "heading": None,
@@ -502,6 +504,11 @@ def install_chat_session_routes(handle: ChatSessionContract) -> None:
     contract.json(f"/v1/hosts/{handle.host_id}/mcp-servers", {"mcp_servers": []})
     contract.json("/v1/projects", empty)
     contract.json("/v1/projects/order", {"ordered_project_ids": None, "sort_mode": "alphabetical"})
+    contract.json(
+        "/v1/scheduled-tasks/default-timezone",
+        lambda request: request.post_data_json,
+        method="PUT",
+    )
     contract.json("/v1/extensions", empty)
     contract.json(
         "/v1/harnesses",

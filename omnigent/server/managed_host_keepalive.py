@@ -210,6 +210,22 @@ def configure(
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="managed-keepalive")
 
 
+def reset_for_tests() -> None:
+    """Clear configured stores, sandbox config, and per-runner state (test isolation)."""
+    global _conversation_store, _host_store, _sandbox_config, _executor
+    _conversation_store = None
+    _host_store = None
+    _sandbox_config = None
+    if isinstance(_executor, ThreadPoolExecutor):
+        _executor.shutdown(wait=False)
+    _executor = None
+    _runner_interval_s.clear()
+    _last_kept.clear()
+    _reports.clear()
+    with _inflight_lock:
+        _inflight.clear()
+
+
 def _interval_for(runner_id: str) -> float:
     """The keepalive cadence for *runner_id*: its provider's, once cached, else
     the fast agent_sandbox cadence so a short-window sandbox is never under-refreshed."""

@@ -30,6 +30,7 @@ Resolution order for the config path:
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from PIL import Image, ImageSequence, UnidentifiedImageError
@@ -59,6 +60,12 @@ RESTRICT_TO_AGENT_NAMES_KEY = "restrict_to_agent_names"
 DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
 SESSION_RECAPS_KEY = "session_recaps"
+AUTOCOMPACT_TOKENS_KEY = "autocompact_tokens"
+INBOX_BADGE_KEY = "inbox_badge"
+INBOX_BADGE_ENV_VAR = "OMNIGENT_INBOX_BADGE"
+INBOX_BADGE_MODES = ("all", "approvals_only")
+InboxBadgeMode = Literal["all", "approvals_only"]
+ROLES_KEY = "roles"
 
 
 def resolve_config_path() -> Path | None:
@@ -245,6 +252,158 @@ def session_recaps_enabled(config: Mapping[str, Any]) -> bool:
     return config.get(SESSION_RECAPS_KEY) is not False
 
 
+def parse_inbox_badge_mode(value: object) -> InboxBadgeMode | None:
+    """Return the badge mode ``value`` names, or ``None`` when it names none.
+
+    Case and surrounding whitespace are ignored.
+    """
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized == "all":
+        return "all"
+    if normalized == "approvals_only":
+        return "approvals_only"
+    return None
+
+
+def load_inbox_badge(
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> InboxBadgeMode:
+    """Resolve the setup default for the sidebar Inbox badge count.
+
+    ``OMNIGENT_INBOX_BADGE`` takes precedence over the ``inbox_badge`` server-config key
+    when non-empty. ``all`` (everything unread, upstream's behavior) is the result when
+    neither is set; an unknown value logs a warning and also resolves to ``all``.
+    """
+    env = os.environ if environ is None else environ
+    raw_env = env.get(INBOX_BADGE_ENV_VAR)
+    if raw_env is not None and raw_env.strip():
+        raw: object = raw_env
+        source = INBOX_BADGE_ENV_VAR
+    else:
+        loaded = load_server_config() if config is None else config
+        raw = loaded.get(INBOX_BADGE_KEY)
+        source = f"server config {INBOX_BADGE_KEY}"
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "all"
+    mode = parse_inbox_badge_mode(raw)
+    if mode is None:
+        logger.warning(
+            "Ignoring %s=%r: expected one of %s; using 'all'", source, raw, INBOX_BADGE_MODES
+        )
+        return "all"
+    return mode
+
+
+def load_autocompact_tokens(
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve the central ``autocompact_tokens`` cap from env or server config.
+
+    ``OMNIGENT_AUTOCOMPACT_TOKENS`` takes precedence over the ``autocompact_tokens``
+    YAML key when non-empty. Invalid or non-positive values log a warning and
+    resolve to ``None`` so harnesses keep their built-in defaults.
+    """
+    from omnigent.autocompact import AUTOCOMPACT_TOKENS_ENV_VAR, parse_autocompact_tokens
+
+    env = os.environ if environ is None else environ
+    raw_env = env.get(AUTOCOMPACT_TOKENS_ENV_VAR)
+    if raw_env is not None and raw_env.strip():
+        return parse_autocompact_tokens(raw_env, source=AUTOCOMPACT_TOKENS_ENV_VAR)
+    loaded = load_server_config() if config is None else config
+    return parse_autocompact_tokens(
+        loaded.get(AUTOCOMPACT_TOKENS_KEY),
+        source=f"server config {AUTOCOMPACT_TOKENS_KEY}",
+    )
+
+
+def _load_compaction_settings(
+    config: Mapping[str, Any] | None, environ: Mapping[str, str] | None
+) -> tuple[int | None, float | None]:
+    """Read the (absolute cap, ratio) pair that sizes the compaction window."""
+    from omnigent.context_fill import (
+        COMPACTION_WINDOW_RATIO_ENV_VAR,
+        COMPACTION_WINDOW_RATIO_KEY,
+        parse_compaction_window_ratio,
+    )
+
+    env = os.environ if environ is None else environ
+    loaded = load_server_config() if config is None else config
+    ratio = parse_compaction_window_ratio(
+        env.get(COMPACTION_WINDOW_RATIO_ENV_VAR), source=COMPACTION_WINDOW_RATIO_ENV_VAR
+    )
+    if ratio is None:
+        ratio = parse_compaction_window_ratio(
+            loaded.get(COMPACTION_WINDOW_RATIO_KEY),
+            source=f"server config {COMPACTION_WINDOW_RATIO_KEY}",
+        )
+    return load_autocompact_tokens(loaded, env), ratio
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_compaction_settings() -> tuple[int | None, float | None]:
+    """Process-wide settings, read once: this runs per session snapshot (hot path)."""
+    return _load_compaction_settings(None, None)
+
+
+def resolve_compaction_window(
+    context_window: int | None,
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int | None:
+    """Return the autocompaction window the web context ring uses as its denominator.
+
+    Uses the central ``autocompact_tokens`` cap when set, else
+    ``OMNIGENT_COMPACTION_WINDOW_RATIO`` / the ``compaction_window_ratio`` key, else
+    the default ratio (see :mod:`omnigent.context_fill`). With no explicit
+    ``config``/``environ`` the settings are read once per process; tests clear
+    ``_cached_compaction_settings``.
+
+    :param context_window: The model's full window in tokens, or ``None`` when unknown.
+    :returns: Compaction window in tokens, or ``None`` when the window is unknown.
+    """
+    from omnigent.context_fill import compute_compaction_window
+
+    if context_window is None or context_window <= 0:
+        return None
+    if config is None and environ is None:
+        cap, ratio = _cached_compaction_settings()
+    else:
+        cap, ratio = _load_compaction_settings(config, environ)
+    return compute_compaction_window(context_window, autocompact_tokens=cap, ratio=ratio)
+
+
+def load_role_autocompact_tokens(
+    role: str | None,
+    config: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Resolve ``roles.<role>.autocompact_tokens`` from the server config.
+
+    :param role: A session's ``omni.role`` label, e.g. ``"lead"``; any name works.
+    :param config: Loaded server config; read from disk when ``None``.
+    :returns: Positive token cap, or ``None`` when the role has no valid entry
+        (a bad or non-positive value logs a warning and is ignored).
+    """
+    from omnigent.autocompact import parse_autocompact_tokens
+
+    if not role:
+        return None
+    loaded = load_server_config() if config is None else config
+    roles = loaded.get(ROLES_KEY)
+    if not isinstance(roles, Mapping):
+        return None
+    entry = roles.get(role)
+    if not isinstance(entry, Mapping):
+        return None
+    return parse_autocompact_tokens(
+        entry.get(AUTOCOMPACT_TOKENS_KEY),
+        source=f"server config {ROLES_KEY}.{role}.{AUTOCOMPACT_TOKENS_KEY}",
+    )
+
+
 def _config_positive_int(key: str, default: int) -> int:
     """Read a positive-int setting from the server config, else *default*.
 
@@ -270,6 +429,44 @@ def _config_positive_int(key: str, default: int) -> int:
         )
         return default
     return value
+
+
+ADMIN_SESSION_ACCESS_ENV = "OMNIGENT_ADMIN_SESSION_ACCESS"
+ADMIN_SESSION_ACCESS_MODES = ("owner", "grant")
+
+
+@functools.cache
+def _configured_admin_session_access() -> object:
+    admins = load_server_config().get("admins")
+    return admins.get("session_access") if isinstance(admins, Mapping) else None
+
+
+def admin_session_access() -> str:
+    """How admins reach sessions they don't own: ``"owner"`` (default) or ``"grant"``.
+
+    Env ``OMNIGENT_ADMIN_SESSION_ACCESS`` (when non-empty) overrides
+    ``admins.session_access`` in the server config; absent means ``"owner"``. The config
+    file is read once per process.
+
+    :raises ValueError: when the value is anything but ``owner`` or ``grant``, so a typo
+        can't leave admins with full access while the operator expects none.
+    """
+    env_value = os.environ.get(ADMIN_SESSION_ACCESS_ENV)
+    if env_value:
+        raw: object = env_value
+        source = ADMIN_SESSION_ACCESS_ENV
+    else:
+        raw = _configured_admin_session_access()
+        source = "admins.session_access"
+    if raw is None:
+        return "owner"
+    mode = raw.strip().lower() if isinstance(raw, str) else raw
+    if mode not in ADMIN_SESSION_ACCESS_MODES:
+        raise ValueError(
+            f"{source}={raw!r} is invalid: allowed values are "
+            + " or ".join(ADMIN_SESSION_ACCESS_MODES)
+        )
+    return str(mode)
 
 
 def copy_file_count_limit() -> int:
@@ -941,3 +1138,28 @@ def branding_logo_asset(variant: str = "main") -> BrandingAsset | None:
 def branding_config() -> dict[str, Any]:
     """Branding block surfaced by ``GET /v1/info`` for the web UI."""
     return load_branding_snapshot().config()
+
+
+def read_only_code_hosts(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Host patterns whose pull requests this server serves read-only.
+
+    :param config: Loaded server config with the optional ``read_only_code_hosts`` key, a
+        list of host names where ``*`` matches any run of characters, such as
+        ``["*.code.example.com"]``. Their pull requests can be read, but they offer no write
+        capabilities and the server refuses their writes. A URL or a path isn't a host name
+        and is ignored.
+    """
+    from omnigent.server.read_only_code_hosts import is_host_pattern, parse_patterns
+
+    raw = config.get("read_only_code_hosts")
+    if "read_only_code_hosts" in config and not isinstance(raw, list):
+        logger.warning("server config read_only_code_hosts=%r is not a list, ignoring", raw)
+        return ()
+    for entry in raw or ():
+        if not is_host_pattern(entry):
+            logger.warning(
+                "server config read_only_code_hosts entry %r is not a host name, such as "
+                "code.example.com, ignoring",
+                entry,
+            )
+    return parse_patterns(raw)

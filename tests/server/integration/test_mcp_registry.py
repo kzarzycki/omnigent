@@ -605,3 +605,54 @@ async def test_source_name_conflict_can_be_resolved_by_removing_selection(client
     assert (await client.delete(f"{url}/tracker")).status_code == 204
     servers = (await client.get(url)).json()["data"]
     assert [(s["name"], s["transport"]) for s in servers] == [("tracker", "http")]
+
+
+async def test_sys_session_create_selects_and_validates_mcp_registry_services(
+    client, launch_registry, monkeypatch
+):
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.runtime import get_conversation_store
+
+    source = await create_test_session(client)
+
+    created_raw = await execute_tool(
+        tool_name="sys_session_create",
+        arguments=json.dumps(
+            {"agent_id": source["agent_id"], "mcp_registry_services": ["tracker"]}
+        ),
+        server_client=client,
+        conversation_id=source["id"],
+    )
+    created = json.loads(created_raw)
+    assert "conversation_id" in created, created_raw
+    summary = await client.get(f"/v1/sessions/{created['conversation_id']}/agent")
+    assert summary.status_code == 200, summary.text
+    assert [(s["name"], s["transport"]) for s in summary.json()["mcp_servers"]] == [
+        ("tracker", "registry")
+    ]
+
+    omitted_raw = await execute_tool(
+        tool_name="sys_session_create",
+        arguments=json.dumps({"agent_id": source["agent_id"]}),
+        server_client=client,
+        conversation_id=source["id"],
+    )
+    omitted = json.loads(omitted_raw)
+    assert "conversation_id" in omitted, omitted_raw
+    omitted_summary = await client.get(f"/v1/sessions/{omitted['conversation_id']}/agent")
+    assert omitted_summary.json()["mcp_servers"] == []
+
+    create = Mock(side_effect=AssertionError("unknown service must not persist a session"))
+    monkeypatch.setattr(get_conversation_store(), "create_session_with_agent", create)
+    unknown_raw = await execute_tool(
+        tool_name="sys_session_create",
+        arguments=json.dumps(
+            {"agent_id": source["agent_id"], "mcp_registry_services": ["missing"]}
+        ),
+        server_client=client,
+        conversation_id=source["id"],
+    )
+    unknown = json.loads(unknown_raw)
+    assert unknown["error"] == "access_denied"
+    assert "MCP service is unavailable" in unknown["detail"]
+    create.assert_not_called()

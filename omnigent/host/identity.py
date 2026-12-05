@@ -30,6 +30,8 @@ CONFIG_PATH = Path.home() / ".omnigent" / "config.yaml"
 HOST_ID_ENV_VAR = identity_env.HOST_ID_ENV_VAR
 HOST_NAME_ENV_VAR = identity_env.HOST_NAME_ENV_VAR
 HOST_TOKEN_ENV_VAR = identity_env.HOST_TOKEN_ENV_VAR
+HOST_TOKEN_FILE_ENV_VAR = identity_env.HOST_TOKEN_FILE_ENV_VAR
+resolve_host_token = identity_env.resolve_host_token
 
 # WebSocket upgrade header carrying a managed host's launch token.
 # Mirrors the runner tunnel's X-Omnigent-Runner-Tunnel-Token pattern:
@@ -101,6 +103,74 @@ def load_keep_runners_on_restart(path: Path) -> bool:
             f"host.keep_runners_on_restart in {path} must be true or false, got {value!r}."
         )
     return value
+
+
+def load_default_agent(path: Path) -> str | None:
+    """Read ``host.default_agent``: optional default agent for sessions on this host.
+
+    :param path: The host's ``config.yaml``.
+    :returns: The trimmed agent name/id, or ``None`` when the file or key is absent.
+    :raises ValueError: If the value is not a non-empty string or ``None``.
+    """
+    if not path.exists():
+        return None
+    with open(path) as f:
+        cfg = yaml.safe_load(f) or {}
+    host_section = cfg.get("host") if isinstance(cfg, dict) else None
+    if not isinstance(host_section, dict) or "default_agent" not in host_section:
+        return None
+    value = host_section["default_agent"]
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"host.default_agent in {path} must be a non-empty string, got {value!r}."
+        )
+    return value.strip()
+
+
+def save_default_agent(default_agent: str | None, path: Path | None = None) -> str | None:
+    """Persist or clear ``host.default_agent`` in the host's ``config.yaml``.
+
+    :param default_agent: Agent name or id to set (e.g. ``"claude-cloud"``),
+        or ``None`` / empty string to clear the setting.
+    :param path: Optional config YAML path. Defaults to the user-level path.
+    :returns: The normalized value saved, or ``None`` when cleared.
+    """
+    resolved_path = host_config_path(path)
+    normalized = default_agent.strip() if isinstance(default_agent, str) else None
+    if normalized == "":
+        normalized = None
+
+    cfg: dict[str, object] = {}
+    if resolved_path.exists():
+        with open(resolved_path) as f:
+            cfg = yaml.safe_load(f) or {}
+
+    host_section = cfg.get("host")
+    if not isinstance(host_section, dict):
+        host_section = {}
+
+    if normalized is None:
+        host_section.pop("default_agent", None)
+    else:
+        host_section["default_agent"] = normalized
+    cfg["host"] = host_section
+
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(resolved_path.parent), prefix=f".{resolved_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
+        os.replace(tmp_name, resolved_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+    return normalized
 
 
 @dataclass(frozen=True)

@@ -57,7 +57,7 @@ import shlex
 import tempfile
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
@@ -77,6 +77,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    MidTurnUsageReconciler,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -87,6 +88,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+    UsageDelta,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -95,6 +97,13 @@ from omnigent.runtime.prompt import (
     ASK_USER_QUESTION_INSTRUCTION,
     offers_ask_user_question,
     strip_ask_user_question_guidance,
+)
+
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
+    validate_harness_sandbox,
 )
 
 logger = logging.getLogger(__name__)
@@ -278,6 +287,10 @@ class AcpAgentConfig:
     :param default_model: Model to restore when a per-turn override is cleared.
         ``None`` preserves the launch-model fallback; an empty string uses the
         model originally reported by the ACP session.
+    :param session_new_meta: Optional ``_meta`` object to include in
+        ``session/new`` params (e.g. ``{"claudeCloud": {"remote_url": ...,
+        "ref": ..., "environment_id": ...}}``). ``None`` or empty omits
+        ``_meta`` completely.
     """
 
     command: str
@@ -293,6 +306,7 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    session_new_meta: Mapping[str, Any] | None = None
 
 
 class _AcpEffortError(Exception):
@@ -509,6 +523,22 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
         ) from None
 
 
+def _resolve_policy_cwd(
+    cwd: str | None, os_env: OSEnvSpec | None, *, session_id: str | None = None
+) -> str:
+    """Give confined sessions fixed guidance when their working directory is unavailable."""
+    sandbox_requested = os_env is not None and (
+        os_env.sandbox is None or os_env.sandbox.type != "none"
+    )
+    with harness_sandbox_preparation() if sandbox_requested else contextlib.nullcontext():
+        try:
+            return _resolve_cwd(cwd, session_id=session_id)
+        except RuntimeError as exc:
+            if not sandbox_requested:
+                raise
+            raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -546,7 +576,7 @@ class AcpExecutor(Executor):
         self._between_turns = asyncio.Event()
         self._between_turns.set()
         self._extension = extension
-        self._cwd = _resolve_cwd(cwd)
+        self._cwd = _resolve_policy_cwd(cwd, os_env)
         self._os_env = os_env
         # Advertise ``clientCapabilities.fs`` so the agent delegates file
         # reads/writes back to us (executed through the Omnigent OSEnvironment,
@@ -621,6 +651,9 @@ class AcpExecutor(Executor):
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
         self._context_window: int | None = None
+        # Tracks mid-turn UsageDelta emissions within the active turn so
+        # terminal result.usage / error.data.usage reconciles without double-counting.
+        self._turn_usage_reconciler = MidTurnUsageReconciler()
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -659,11 +692,10 @@ class AcpExecutor(Executor):
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
         spawn_cwd = cwd if cwd is not None else self._cwd
-        _resolve_cwd(spawn_cwd, session_id=self._session_id)
-        # If the cwd is relative the spawn resolves it against the process cwd;
-        # fail early with a clear message if that directory was also deleted.
+        _resolve_policy_cwd(spawn_cwd, self._os_env, session_id=self._session_id)
+        # Relative paths also require an available inherited process directory.
         if not os.path.isabs(spawn_cwd):
-            _resolve_cwd(None, session_id=self._session_id)
+            _resolve_policy_cwd(None, self._os_env, session_id=self._session_id)
         # Reset handshake state: this may be a restart after the previous
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
@@ -700,8 +732,7 @@ class AcpExecutor(Executor):
 
         When ``os_env.sandbox`` requests confinement, wraps the agent binary in
         the platform sandbox so its whole process tree runs confined to the
-        spec's read/write roots. Falls back to the bare binary (never blocks
-        startup) when no sandbox is requested or the backend is unavailable.
+        spec's read/write roots. Requested sandbox failures prevent startup.
 
         ponytail: a sandboxed *generic* agent gets only its binary dir (read),
         the cwd, and private scratch space (write) — we can't know an arbitrary agent's config
@@ -714,10 +745,12 @@ class AcpExecutor(Executor):
         os_env = self._os_env
         if os_env is None:
             return binary, rest
-        sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
-        if sandbox_spec.type == "none":
-            return binary, rest
-        try:
+        with harness_sandbox_preparation():
+            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            validate_harness_sandbox(os_env, "ACP", cwd=cwd)
+            sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
+            if sandbox_spec.type == "none":
+                return binary, rest
             from .sandbox import (
                 create_exec_launcher,
                 resolve_sandbox,
@@ -725,22 +758,14 @@ class AcpExecutor(Executor):
                 with_spawn_env_allowlist,
             )
 
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             sandbox = resolve_sandbox(os_env, cwd)
             if not sandbox.active:
-                return binary, rest
+                raise OSError("ACP requires an active sandbox for the requested policy")
             resolved_bin = Path(binary)
             if resolved_bin.parent != Path(".") and resolved_bin.exists():
                 sandbox = with_additional_read_roots(sandbox, [resolved_bin.resolve().parent])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
-            return create_exec_launcher(binary, sandbox), rest
-        except (OSError, ImportError, NotImplementedError) as exc:
-            logger.warning(
-                "Could not apply sandbox for ACP agent %s; running unsandboxed: %s",
-                self._config.name,
-                exc,
-            )
-            return binary, rest
+            return create_exec_launcher(binary, sandbox, cwd=str(cwd)), rest
 
     def _startup_error_message(self, exc: BaseException) -> str:
         """Describe a handshake failure, quoting the agent's own stderr.
@@ -1064,6 +1089,8 @@ class AcpExecutor(Executor):
             params["sessionId"] = client_id
         if self._config.send_model_in_session_new and self._config.model:
             params["model"] = self._config.model
+        if self._config.session_new_meta:
+            params["_meta"] = dict(self._config.session_new_meta)
 
         resp = await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
@@ -1573,24 +1600,8 @@ class AcpExecutor(Executor):
         return self._context_window
 
     @staticmethod
-    def _usage_from_result(result: _AcpJsonObject) -> dict[str, Any] | None:
-        """Map an agent's final ``result.usage`` to Omnigent's usage keys.
-
-        ACP does not standardize usage, but agents that report it (Goose, Devin,
-        jcode) use ``{totalTokens, inputTokens, outputTokens}`` plus optional
-        ``cachedReadTokens`` / ``cachedWriteTokens``; Omnigent's ``TurnComplete.usage``
-        uses ``{input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
-        cache_creation_input_tokens}``. Absent → ``None`` (usage simply isn't shown for
-        agents that don't report).
-
-        ``cachedReadTokens`` is kept as its own key rather than folded into
-        ``input_tokens``: cache reads are real consumption but billed at a
-        fraction of the rate, so collapsing them would overstate cost — in one
-        measured turn 10,944 of 15,637 input tokens were cache reads.
-        ``cache_read_input_tokens`` is the key the rest of the stack already
-        speaks, so it renders without any UI change.
-        """
-        usage = result.get("usage")
+    def _usage_from_acp_dict(usage: Any) -> dict[str, Any] | None:
+        """Map an ACP usage dict (from ``result.usage`` or ``usage_update``) to Omnigent keys."""
         if not isinstance(usage, dict):
             return None
         out: dict[str, Any] = {}
@@ -1615,6 +1626,26 @@ class AcpExecutor(Executor):
         if isinstance(model, str) and model:
             out["model"] = model
         return out or None
+
+    @classmethod
+    def _usage_from_result(cls, result: _AcpJsonObject) -> dict[str, Any] | None:
+        """Map an agent's final ``result.usage`` to Omnigent's usage keys.
+
+        ACP does not standardize usage, but agents that report it (Goose, Devin,
+        jcode) use ``{totalTokens, inputTokens, outputTokens}`` plus optional
+        ``cachedReadTokens`` / ``cachedWriteTokens``; Omnigent's ``TurnComplete.usage``
+        uses ``{input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
+        cache_creation_input_tokens}``. Absent → ``None`` (usage simply isn't shown for
+        agents that don't report).
+
+        ``cachedReadTokens`` is kept as its own key rather than folded into
+        ``input_tokens``: cache reads are real consumption but billed at a
+        fraction of the rate, so collapsing them would overstate cost — in one
+        measured turn 10,944 of 15,637 input tokens were cache reads.
+        ``cache_read_input_tokens`` is the key the rest of the stack already
+        speaks, so it renders without any UI change.
+        """
+        return cls._usage_from_acp_dict(result.get("usage"))
 
     def _usage_with_active_model(self, result: _AcpJsonObject) -> dict[str, Any] | None:
         """Usage from the result, tagged with the active model for cost attribution.
@@ -1798,6 +1829,31 @@ class AcpExecutor(Executor):
             size = update.get("size")
             if isinstance(size, int) and size > 0:
                 self._context_window = size
+            # Optional mid-turn token/cost burn fields (direct or nested under ``usage``).
+            # Legacy context-only ``usage_update`` payloads carry none of these and stay a no-op.
+            delta = self._usage_from_acp_dict(update)
+            if delta is None and isinstance(update.get("usage"), dict):
+                delta = self._usage_from_acp_dict(update["usage"])
+            if delta is not None and any(
+                (
+                    (delta.get("input_tokens") or 0) > 0,
+                    (delta.get("output_tokens") or 0) > 0,
+                    (delta.get("total_tokens") or 0) > 0,
+                    (delta.get("cache_read_input_tokens") or 0) > 0,
+                    (delta.get("cache_creation_input_tokens") or 0) > 0,
+                    (delta.get("cost_usd") or 0) > 0,
+                )
+            ):
+                if self._active_model and "model" not in delta:
+                    delta["model"] = self._active_model
+                if "total_tokens" not in delta and (
+                    "input_tokens" in delta or "output_tokens" in delta
+                ):
+                    delta["total_tokens"] = delta.get("input_tokens", 0) + delta.get(
+                        "output_tokens", 0
+                    )
+                self._turn_usage_reconciler.note_reported(delta)
+                events.append(UsageDelta(usage=delta))
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -2082,6 +2138,8 @@ class AcpExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+        except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
+            raise
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
@@ -2196,6 +2254,7 @@ class AcpExecutor(Executor):
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
         self._cancel_grace_deadline = None
+        self._turn_usage_reconciler = MidTurnUsageReconciler()
 
         await self._send(
             {
@@ -2255,14 +2314,20 @@ class AcpExecutor(Executor):
                     # An agent may report what the failed turn spent in ``error.data.usage``.
                     error_data = response["error"].get("data")
                     failed_usage = (
-                        self._usage_with_active_model(error_data)
+                        self._turn_usage_reconciler.reconcile(
+                            self._usage_with_active_model(error_data)
+                        )
                         if isinstance(error_data, dict)
                         else None
                     )
                     yield ExecutorError(message=error_msg, retryable=True, usage=failed_usage)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                usage = (
+                    self._turn_usage_reconciler.reconcile(self._usage_with_active_model(result))
+                    if isinstance(result, dict)
+                    else None
+                )
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
@@ -2324,12 +2389,12 @@ class AcpExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""
 
-    async def end_session(self, session_key: str) -> None:
+    async def end_session(self, session_key: str, *, remote_session_id: str | None = None) -> None:
         """Tell an agent that asked to hear it that its Omnigent session ended.
 
-        An agent that left idle is started again to be told, since it is the one that can
-        end what it holds, then stopped so the next turn spawns afresh; one that exited
-        otherwise is not. A failure is logged, never raised.
+        An agent that left idle (or when a remote session id is known) is started again to
+        be told, since it is the one that can end what it holds, then stopped so the next
+        turn spawns afresh. Raises when the agent fails to end its remote session.
         """
         method, acp_session_id = self._session_ended_method, self._session_id
         handed_off = False
@@ -2342,16 +2407,19 @@ class AcpExecutor(Executor):
                 self._session_id = acp_session_id
                 handed_off = True
         if method is None or acp_session_id is None:
-            if self._advertised_session_ended:
-                logger.warning(
-                    "acp[%s] session %s ended with no session to tell (respawned, no turn since)",
-                    self._config.name,
-                    session_key,
-                )
-            return
+            if remote_session_id is None:
+                if self._advertised_session_ended:
+                    logger.warning(
+                        "acp[%s] session %s ended with no session to tell "
+                        "(respawned, no turn since)",
+                        self._config.name,
+                        session_key,
+                    )
+                return
         restarted = False
+        succeeded = False
         try:
-            if self._proc is None and handed_off:
+            if self._proc is None and (handed_off or remote_session_id is not None):
                 restarted = True
                 await self._start_process(
                     cwd=self._cwd if os.path.isdir(self._cwd) else tempfile.gettempdir()
@@ -2359,6 +2427,7 @@ class AcpExecutor(Executor):
                 await self._ensure_initialized()
                 method = self._session_ended_method
                 if method is None:
+                    succeeded = True
                     return
             elif self._proc is None:
                 logger.warning(
@@ -2368,7 +2437,7 @@ class AcpExecutor(Executor):
                 )
                 return
             if self._proc is not None and self._proc.returncode is not None:
-                if self._proc.returncode != self._idle_exit_status:
+                if self._proc.returncode != self._idle_exit_status and remote_session_id is None:
                     logger.warning(
                         "acp[%s] session %s ended after the agent exited (status %s)",
                         self._config.name,
@@ -2385,19 +2454,27 @@ class AcpExecutor(Executor):
                 await self._ensure_initialized()
                 method = self._session_ended_method
                 if method is None:
+                    succeeded = True
                     return
-            await self._rpc(
-                method, {"sessionId": acp_session_id}, timeout=_SESSION_ENDED_TIMEOUT_SECONDS
-            )
-        except Exception:
+            params: dict[str, str] = {"sessionId": acp_session_id or session_key}
+            if remote_session_id is not None:
+                params["cloudSessionId"] = remote_session_id
+            assert method is not None
+            await self._rpc(method, params, timeout=_SESSION_ENDED_TIMEOUT_SECONDS)
+            succeeded = True
+        except Exception as exc:
             logger.warning(
                 "acp[%s] session-ended notice failed for %s",
                 self._config.name,
                 session_key,
                 exc_info=True,
             )
+            raise RuntimeError(
+                f"acp[{self._config.name}] session-ended notice failed for {session_key}: {exc}"
+            ) from exc
         finally:
-            _clear_idle_handoff(current_session_id() or session_key)
+            if succeeded:
+                _clear_idle_handoff(current_session_id() or session_key)
             if restarted:
                 await self._stop_notice_process()
 

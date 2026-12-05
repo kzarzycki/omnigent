@@ -22,7 +22,7 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +65,7 @@ from omnigent.host.frames import (
     HostModelOptionsResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeResultFrame,
     HostReplaceRunnerFrame,
@@ -78,6 +79,7 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
+    HostUpdateResultFrame,
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
@@ -174,6 +176,8 @@ def create_host_tunnel_router(
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_runner_exited: RunnerExitedCallback | None = None,
     on_replace_runner: ReplaceRunnerCallback | None = None,
+    on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
+    | None = None,
     local_single_user: bool | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     harness_install: HarnessInstallGate = False,
@@ -245,10 +249,11 @@ def create_host_tunnel_router(
         2. Accept the WS upgrade.
         3. Receive the ``host.hello`` frame.
         4. Validate ``frame_protocol_version`` (strict-major).
-        5. Upsert in the ``hosts`` DB table.
-        6. Register in the :class:`HostRegistry`.
-        7. Start sender, receiver, and ping loops.
-        8. On disconnect: deregister, set offline in DB.
+        5. Refuse an older host while a newer one is live on the same id.
+        6. Upsert in the ``hosts`` DB table.
+        7. Register in the :class:`HostRegistry`.
+        8. Start sender, receiver, and ping loops.
+        9. On disconnect: deregister, set offline in DB.
         """
         # Legacy hosts dial in with ``host_<hex>`` — normalise to the stored
         # bare form. Malformed ids are refused here because WebSocket routes
@@ -288,13 +293,13 @@ def create_host_tunnel_router(
             # THIS path's host_id, so presenting it for any other path
             # fails closed — a leaked token cannot register arbitrary hosts.
             managed = await asyncio.to_thread(
-                host_store.resolve_launch_token, host_id, managed_token
+                host_store.resolve_tunnel_token, host_id, managed_token
             )
             if managed is None:
                 await ws.close(code=4004, reason="unauthenticated")
                 return
             tunnel_owner = managed.user_id
-            if sandbox_config is not None:
+            if managed.sandbox_id is not None and sandbox_config is not None:
                 provider_config = sandbox_config.for_provider(managed.sandbox_provider)
                 if (
                     provider_config is None
@@ -435,6 +440,44 @@ def create_host_tunnel_router(
                 await ws.close(code=4002, reason=error)
                 return
 
+            stage = "duplicate_host"
+            # Server-provisioned sandboxes are replaced by the server itself.
+            newer = (
+                None
+                if managed_token is not None
+                else host_registry.live_newer_duplicate(
+                    host_id,
+                    frame,
+                    tunnel_owner,
+                    max_silence_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                )
+            )
+            if newer is not None:
+                _logger.warning(
+                    "Refusing host %s version %s (name=%s): version %s (name=%s) is "
+                    "already connected with this host id",
+                    host_id,
+                    frame.version,
+                    frame.name,
+                    newer.hello.version,
+                    newer.hello.name,
+                )
+                # Non-retryable, so a host that understands the frame exits
+                # instead of reconnecting.
+                await _send_connection_error(
+                    ws,
+                    stage="duplicate_host",
+                    error=(
+                        f"A newer Omnigent host ({newer.hello.version}, "
+                        f"{newer.hello.name!r}) is already connected with this "
+                        f"host id, so this older host ({frame.version}) was "
+                        "refused. Stop this host process; only one host per "
+                        "host id can be connected."
+                    ),
+                )
+                await ws.close(code=4009, reason="older duplicate host")
+                return
+
             stage = "registration"
             persisted_host = await asyncio.to_thread(
                 host_store.upsert_on_connect,
@@ -443,6 +486,7 @@ def create_host_tunnel_router(
                 user_id=tunnel_owner,
                 allow_host_id_reown=allow_host_id_reown,
                 configured_harnesses=frame.configured_harnesses,
+                default_agent=frame.default_agent,
                 managed_token=managed_token,
             )
             host_persisted = True
@@ -457,9 +501,13 @@ def create_host_tunnel_router(
                 ws,
                 frame,
                 owner=tunnel_owner,
-                # A resolved launch token is proof this is a server-provisioned
-                # sandbox, not a user machine reconnecting on a managed host id.
-                registered_with_managed_token=managed_token is not None,
+                # Only a sandbox-backed launch token marks this as a server-
+                # provisioned sandbox; external persistent host tokens stay
+                # ordinary user-owned hosts.
+                registered_with_managed_token=(
+                    managed_token is not None and persisted_host.sandbox_id is not None
+                ),
+                authenticated_with_host_token=managed_token is not None,
             )
             # Delivered on the handshake, never persisted: a replica that just
             # started learns the host's gateway backing here, so a server
@@ -526,6 +574,7 @@ def create_host_tunnel_router(
                         on_runner_exited,
                         on_host_update,
                         on_replace_runner,
+                        on_session_recovery,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -572,6 +621,8 @@ def create_host_tunnel_router(
                     # stalled dependency hold shutdown indefinitely.
                     try:
                         cleanup_tasks = [sender_task, ping_task, receive_task, heartbeat_task]
+                        if conn.recovery_task is not None:
+                            cleanup_tasks.append(conn.recovery_task)
                         if account_probe_task is not None:
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
@@ -851,6 +902,17 @@ async def _answer_replace_runner(
         host_registry.send_text(conn, encode_host_frame(result))
 
 
+async def _recover_sessions(
+    callback: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]],
+    connection: HostConnection,
+    runners: list[str],
+) -> None:
+    try:
+        await callback(connection, runners)
+    except Exception:
+        _logger.exception("Session recovery request failed for host %s", connection.host_id)
+
+
 async def _receive_loop(
     ws: WebSocket,
     conn: HostConnection,
@@ -861,6 +923,8 @@ async def _receive_loop(
     on_runner_exited: RunnerExitedCallback | None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None,
     on_replace_runner: ReplaceRunnerCallback | None = None,
+    on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
+    | None = None,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -934,6 +998,19 @@ async def _receive_loop(
                 host_id,
                 type(runner_frame).__name__,
             )
+            continue
+
+        if isinstance(frame, HostRecoverSessionsFrame):
+            if (
+                on_session_recovery is not None
+                and conn.hello.recover_interrupted_sessions
+                and host_registry.get(host_id) is conn
+                and (conn.recovery_task is None or conn.recovery_task.done())
+            ):
+                conn.recovery_task = asyncio.create_task(
+                    _recover_sessions(on_session_recovery, conn, frame.runners),
+                    name=f"host-recovery:{host_id}",
+                )
             continue
 
         if isinstance(frame, HostHarnessReadinessFrame):
@@ -1090,6 +1167,7 @@ async def _receive_loop(
                         "status": frame.status,
                         "worktrees": frame.worktrees,
                         "error": frame.error,
+                        "origin_url": frame.origin_url,
                     }
                 )
             continue
@@ -1241,6 +1319,23 @@ async def _receive_loop(
                         "gateway_inference": frame.gateway_inference,
                         "error": frame.error,
                     }
+                )
+            continue
+
+        if isinstance(frame, HostUpdateResultFrame):
+            progress = host_registry.update_progress(conn.host_id)
+            # A late result for an earlier click must not overwrite a newer one.
+            if progress is not None and progress.get("request_id") == frame.request_id:
+                host_registry.record_update_progress(
+                    conn.host_id,
+                    {
+                        **progress,
+                        "state": "failed" if frame.status == "failed" else "finished",
+                        "exit_code": frame.exit_code,
+                        "message": frame.output_tail or frame.error or "",
+                        "error": frame.error,
+                        "at": time.time(),
+                    },
                 )
             continue
 

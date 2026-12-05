@@ -160,9 +160,13 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
 
 
 def clear_goose_bridge_state(bridge_dir: Path) -> None:
-    """Remove the persisted forward cursor so a re-created terminal starts clean."""
+    """Remove persisted cursor and extension wrapper so a re-created terminal starts clean."""
+    from omnigent.harnesses.goose_native.bridge import HINDSIGHT_EXTENSION_WRAPPER_FILE
+
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
+    with contextlib.suppress(OSError):
+        (bridge_dir / HINDSIGHT_EXTENSION_WRAPPER_FILE).unlink()
 
 
 def _connect_ro(db_path: Path) -> sqlite3.Connection | None:

@@ -59,6 +59,11 @@ import {
 } from "@/lib/browserNotifications";
 import { isNativeShell, onNativeNotificationActivated, setBadgeCount } from "@/lib/nativeBridge";
 import { fetchLastAssistantText } from "@/lib/lastAssistantText";
+import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
+import {
+  NOTIFICATION_MODE_STORAGE_KEY,
+  writeNotificationMode,
+} from "@/lib/notificationPreferences";
 import {
   resetReadStateForTests,
   markConversationSeen,
@@ -161,6 +166,8 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  clearSessionMuteState();
+  localStorage.removeItem(NOTIFICATION_MODE_STORAGE_KEY);
 });
 
 describe("useIdleNotifications turn-end transitions", () => {
@@ -197,6 +204,48 @@ describe("useIdleNotifications turn-end transitions", () => {
       body: "Fixed the badge bug and shipped it.",
     });
   });
+
+  it.each([false, true])(
+    "stays silent when the session is muted while its preview loads, then removed=%s",
+    async (removed) => {
+      let resolvePreview: (text: string) => void = () => {};
+      fetchPreviewMock.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolvePreview = resolve;
+        }),
+      );
+      setConversations([conv("a", "running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      setConversations([conv("a", "idle")]);
+      rerender();
+      await settle();
+      expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+
+      setConversations([{ ...conv("a", "idle"), labels: { "omnigent.muted": "1" } }]);
+      rerender();
+      // Archiving (or any other removal) must not lose the observed mute.
+      if (removed) {
+        setConversations([]);
+        rerender();
+      }
+      await act(async () => {
+        resolvePreview("Fixed the badge bug and shipped it.");
+        await Promise.resolve();
+      });
+
+      expect(showMock).not.toHaveBeenCalled();
+
+      // Unmuting permits the next completion without opening the session.
+      fetchPreviewMock.mockResolvedValue("Another turn finished.");
+      setConversations([conv("a", "running")]);
+      rerender();
+      setConversations([conv("a", "idle")]);
+      rerender();
+      await settle();
+      expect(showMock).toHaveBeenCalledOnce();
+      expect(showMock.mock.calls[0][0].body).toBe("Another turn finished.");
+    },
+  );
 
   it("navigates to the conversation when the notification is clicked", async () => {
     setConversations([conv("a", "running")]);
@@ -264,6 +313,136 @@ describe("useIdleNotifications turn-end transitions", () => {
     await settle();
     expect(showMock).toHaveBeenCalledOnce();
   });
+
+  it.each(["its cue settles", "its preview loads"] as const)(
+    "stays silent when the session's project is muted while %s",
+    async (phase) => {
+      let resolvePreview: (text: string) => void = () => {};
+      fetchPreviewMock.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolvePreview = resolve;
+        }),
+      );
+      const filed = (status: Conversation["status"]) => ({ ...conv("a", status), project_id: "p" });
+      setConversations([filed("running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      // Stable rows, as the real list serves them between polls.
+      const idle = [filed("idle")];
+      serverRowsOverride.rows = idle;
+      setConversations(idle);
+      rerender();
+
+      // Muting a project changes no row, so no poll lands before delivery.
+      const muteProject = () =>
+        act(() => setMutedProjects([{ id: "p", name: "Factory", muted: true }], null));
+      if (phase === "its cue settles") muteProject();
+      await settle();
+      if (phase === "its preview loads") {
+        expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+        muteProject();
+      }
+      await act(async () => {
+        resolvePreview("Finished the worker task.");
+        await Promise.resolve();
+      });
+
+      expect(showMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["its cue settles", "p_new", false],
+    ["its cue settles", "p_old", true],
+    ["its preview loads", "p_new", false],
+    ["its preview loads", "p_old", true],
+  ] as const)(
+    "checks the project a session moved to while %s: muting %s notifies=%s",
+    async (phase, mutedProject, notifies) => {
+      let resolvePreview: (text: string) => void = () => {};
+      fetchPreviewMock.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolvePreview = resolve;
+        }),
+      );
+      const filed = (status: Conversation["status"], projectId: string) => ({
+        ...conv("a", status),
+        project_id: projectId,
+      });
+      setConversations([filed("running", "p_old")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      const finished = [filed("idle", "p_old")];
+      serverRowsOverride.rows = finished;
+      setConversations(finished);
+      rerender();
+
+      const moveThenMute = () => {
+        // An idle session's move is a plain row update: no new transition re-arms the cue.
+        const moved = [filed("idle", "p_new")];
+        serverRowsOverride.rows = moved;
+        setConversations(moved);
+        rerender();
+        act(() => setMutedProjects([{ id: mutedProject, name: mutedProject, muted: true }], null));
+      };
+      if (phase === "its cue settles") moveThenMute();
+      await settle();
+      if (phase === "its preview loads") {
+        expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+        moveThenMute();
+      }
+      await act(async () => {
+        resolvePreview("Finished the worker task.");
+        await Promise.resolve();
+      });
+
+      if (notifies) expect(showMock).toHaveBeenCalledOnce();
+      else expect(showMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["its cue settles", "its preview loads"] as const)(
+    "delivers when the project is unmuted again while %s, even after a poll saw it muted",
+    async (phase) => {
+      let resolvePreview: (text: string) => void = () => {};
+      fetchPreviewMock.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolvePreview = resolve;
+        }),
+      );
+      const filed = (status: Conversation["status"], updatedAt = 0) => ({
+        ...conv("a", status),
+        project_id: "p",
+        updated_at: updatedAt,
+      });
+      setConversations([filed("running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      const finished = [filed("idle")];
+      serverRowsOverride.rows = finished;
+      setConversations(finished);
+      rerender();
+
+      const muteThenPollThenUnmute = () => {
+        act(() => setMutedProjects([{ id: "p", name: "Factory", muted: true }], null));
+        // A poll lands while the project is muted: a changed row, but no new transition.
+        const polled = [filed("idle", 1)];
+        serverRowsOverride.rows = polled;
+        setConversations(polled);
+        rerender();
+        act(() => setMutedProjects([{ id: "p", name: "Factory", muted: false }], null));
+      };
+      if (phase === "its cue settles") muteThenPollThenUnmute();
+      await settle();
+      if (phase === "its preview loads") {
+        expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+        muteThenPollThenUnmute();
+      }
+      await act(async () => {
+        resolvePreview("Finished the worker task.");
+        await Promise.resolve();
+      });
+
+      expect(showMock).toHaveBeenCalledOnce();
+    },
+  );
 
   it("cancels the deferred cue when the agent resumes (a step, not the end)", async () => {
     setConversations([conv("a", "running")]);
@@ -585,6 +764,26 @@ describe("useIdleNotifications badge (native shell)", () => {
     );
   });
 
+  it("recounts when only a project mute changes, with no row update", () => {
+    // Stable rows, as the real list serves them between polls.
+    const rows = [{ ...unseenConv("a"), project_id: "p" }];
+    serverRowsOverride.rows = rows;
+    setConversations(rows);
+    renderHook(() => useIdleNotifications());
+    expect(setBadgeMock).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ navigatePath: "/c/a" }),
+    );
+
+    act(() => setMutedProjects([{ id: "p", name: "Factory", muted: true }], null));
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+    act(() => setMutedProjects([{ id: "p", name: "Factory", muted: false }], null));
+    expect(setBadgeMock).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ navigatePath: "/c/a" }),
+    );
+  });
+
   it("does not resend an unchanged count", () => {
     setConversations([unseenConv("a")]);
     const { rerender } = renderHook(() => useIdleNotifications());
@@ -771,4 +970,155 @@ it("cancels a deferred notification when its scope leaves the loaded rows", asyn
   expect(showMock).not.toHaveBeenCalled();
   expect(fetchPreviewMock).not.toHaveBeenCalled();
   expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+});
+
+describe("useIdleNotifications notification filter", () => {
+  function unseenConv(id: string, pendingElicitations = 0): Conversation {
+    markConversationSeen(id, 50);
+    return {
+      ...conv(id, "idle", pendingElicitations),
+      updated_at: 200,
+    };
+  }
+
+  it("suppresses turn-end notifications in 'questions' mode while still notifying on new elicitations", async () => {
+    writeNotificationMode("questions");
+    setConversations([conv("a", "running", 0), conv("b", "running", 0)]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+
+    // Turn completion is suppressed in 'questions' mode.
+    setConversations([conv("a", "idle", 0), conv("b", "running", 0)]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+    expect(fetchPreviewMock).not.toHaveBeenCalled();
+
+    // New elicitation / question card still notifies immediately.
+    setConversations([conv("a", "idle", 0), conv("b", "running", 1)]);
+    rerender();
+    expect(showMock).toHaveBeenCalledOnce();
+    expect(showMock.mock.calls[0][0]).toMatchObject({
+      title: "b",
+      body: "Agent is asking for your input.",
+      tag: "omnigent:session:b",
+    });
+  });
+
+  it("limits badge counts to pending elicitations in 'questions' mode and updates immediately on mode switch", () => {
+    setConversations([unseenConv("unseen", 0), unseenConv("question", 1)]);
+    renderHook(() => useIdleNotifications());
+
+    // Default 'all' counts both unseen and awaiting sessions.
+    expect(setBadgeMock).toHaveBeenLastCalledWith(2, {
+      navigatePath: "/inbox",
+      body: "2 sessions need your attention",
+    });
+
+    // Switching to 'questions' immediately recomputes the badge to only the awaiting session.
+    act(() => {
+      writeNotificationMode("questions");
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(1, {
+      navigatePath: "/c/question",
+      body: "question needs your attention",
+    });
+
+    // Switching to 'off' immediately clears the badge to 0.
+    act(() => {
+      writeNotificationMode("off");
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+
+    // Switching back to 'all' restores both sessions.
+    act(() => {
+      writeNotificationMode("all");
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(2, {
+      navigatePath: "/inbox",
+      body: "2 sessions need your attention",
+    });
+  });
+
+  it("suppresses all notifications and keeps badge at 0 in 'off' mode", async () => {
+    writeNotificationMode("off");
+    setConversations([conv("a", "running", 0)]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+
+    setConversations([{ ...conv("a", "idle", 1), updated_at: 200 }]);
+    rerender();
+    await settle();
+
+    expect(showMock).not.toHaveBeenCalled();
+    expect(fetchPreviewMock).not.toHaveBeenCalled();
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+  });
+
+  it.each(["questions", "off"] as const)(
+    "clears pending deferred turn-end timers when switching from 'all' to '%s'",
+    async (nextMode) => {
+      setConversations([conv("a", "running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+
+      // Turn finishes under 'all' -> schedules deferred settle timer.
+      setConversations([conv("a", "idle")]);
+      rerender();
+
+      // Switch mode before settle window elapses -> pending timer must be cancelled.
+      act(() => {
+        writeNotificationMode(nextMode);
+      });
+      await settle();
+
+      expect(showMock).not.toHaveBeenCalled();
+      expect(fetchPreviewMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["questions", "off"] as const)(
+    "suppresses an in-flight turn-end preview when switching from 'all' to '%s'",
+    async (nextMode) => {
+      let resolvePreview: (text: string) => void = () => {};
+      fetchPreviewMock.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolvePreview = resolve;
+        }),
+      );
+      setConversations([conv("a", "running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      setConversations([conv("a", "idle")]);
+      rerender();
+      await settle();
+      expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+
+      act(() => {
+        writeNotificationMode(nextMode);
+      });
+      await act(async () => {
+        resolvePreview("Completed task.");
+        await Promise.resolve();
+      });
+
+      expect(showMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not request web notification permission while mode is 'off'", () => {
+    writeNotificationMode("off");
+    getPermMock.mockReturnValue("default");
+    renderHook(() => useIdleNotifications());
+
+    act(() => {
+      window.dispatchEvent(new Event("pointerdown"));
+    });
+    expect(requestPermMock).not.toHaveBeenCalled();
+
+    act(() => {
+      writeNotificationMode("questions");
+    });
+    act(() => {
+      window.dispatchEvent(new Event("pointerdown"));
+    });
+    expect(requestPermMock).toHaveBeenCalledOnce();
+  });
 });

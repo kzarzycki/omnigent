@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
@@ -254,4 +256,58 @@ it("restores the count when the POST for an answer in flight fails", async () =>
   expect(result.current.inboxCount).toBe(2);
   act(() => cancelLocalElicitationResolution("elicit_1", holdToken));
   expect(result.current.inboxCount).toBe(3);
+});
+
+function hardApproval(id: string) {
+  return { id, action_kind: "sudo", target: "/usr/bin/id", host_id: "host_1", session_id: null };
+}
+
+it("counts pending approval-broker cards in the Inbox badge and tracks them live", async () => {
+  let pending = [hardApproval("apr_1")];
+  fetchMock.mockImplementation((url: string) => {
+    if (String(url).includes("/v1/approvals/requests")) {
+      return Promise.resolve({ ok: true, json: async () => ({ data: pending }) });
+    }
+    const params = new URL(url, "http://localhost").searchParams;
+    const shared = params.get("visibility") === "shared";
+    const pinned = params.get("pinned") === "true";
+    const rows = [row(shared ? "shared" : pinned ? "old-pin" : "mine", shared ? 1 : 4)];
+    if (pinned) rows[0]!.labels[PINNED_LABEL_KEY] = "1";
+    return Promise.resolve({ ok: true, json: async () => sessionRowsPage(rows) });
+  });
+  const brokerInfo = {
+    ...FALLBACK_SERVER_INFO,
+    features: { ...FALLBACK_SERVER_INFO.features, approval_broker: true },
+  };
+  const brokerWrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider info={brokerInfo}>
+        <SidebarDataProvider>{children}</SidebarDataProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>
+  );
+  const { result } = renderHook(useSidebarData, { wrapper: brokerWrapper });
+  // Three session prompts plus the one broker card.
+  await waitFor(() => expect(result.current.inboxCount).toBe(4));
+  expect(result.current.pendingApprovalCount).toBe(4);
+  expect(result.current.hardApprovals.map((card) => card.id)).toEqual(["apr_1"]);
+
+  // A card created elsewhere raises the badge on the next refresh...
+  pending = [hardApproval("apr_1"), hardApproval("apr_2")];
+  await act(async () => client.invalidateQueries({ queryKey: ["hard-approvals-pending"] }));
+  await waitFor(() => expect(result.current.pendingApprovalCount).toBe(5));
+  expect(result.current.inboxCount).toBe(5);
+  // ...and resolving them drops it again.
+  pending = [];
+  await act(async () => client.invalidateQueries({ queryKey: ["hard-approvals-pending"] }));
+  await waitFor(() => expect(result.current.inboxCount).toBe(3));
+});
+
+it("ignores approval-broker cards while the broker is off", async () => {
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.inboxCount).toBe(3));
+  expect(result.current.hardApprovals).toEqual([]);
+  expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/v1/approvals/requests"))).toBe(
+    false,
+  );
 });

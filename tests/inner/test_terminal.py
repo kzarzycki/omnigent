@@ -8,23 +8,34 @@ import json
 import logging
 import os
 import shutil
+import ssl
+import stat
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 import omnigent.inner.terminal as terminal_mod
 import omnigent.util.tmux_compat as tmux_compat
 from omnigent.errors import ErrorCategory, ErrorImpact, classify_exception
 from omnigent.harnesses.diagnostics import sanitize_diagnostic_text
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
+from omnigent.inner.claude_model_access import ClaudeModelAccess
+from omnigent.inner.datamodel import (
+    GitSshBinding,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+    TcpEgressRoute,
+    TerminalEnvSpec,
+)
+from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import (
     TerminalInstance,
     _apply_utf8_locale_default,
@@ -40,7 +51,10 @@ from omnigent.inner.terminal_lifecycle import (
 from omnigent.native import owner_claim
 from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.resource_registry import trim_terminal_output
+from tests._helpers.egress_ca import prepare_isolated_egress_ca
+from tests._helpers.live_server import terminate_process
 from tests._helpers.polling import poll_until
+from tests._helpers.stdio_jsonrpc import read_json_line
 
 
 @dataclass
@@ -2021,6 +2035,97 @@ async def test_is_alive_true_when_pane_live(
     assert instance.running is True
 
 
+class _StalledProcess:
+    """A tmux probe that never answers until it's killed."""
+
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.killed = False
+        self.reaped = False
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    def kill(self) -> None:
+        self.killed = True
+
+    async def wait(self) -> int:
+        self.reaped = True
+        self.returncode = -9
+        return -9
+
+
+@pytest.mark.asyncio
+async def test_is_alive_kills_and_reaps_its_probe_when_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that gives up on a stalled liveness probe leaves no tmux child behind."""
+    probe = _StalledProcess()
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+    ) -> _StalledProcess:
+        del cmd, stdout, stderr
+        return probe
+
+    monkeypatch.setattr(
+        terminal_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
+    )
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(instance.is_alive(), 0.05)
+    assert probe.killed and probe.reaped
+    # Giving up says nothing about the terminal, so it stays running.
+    assert instance.running is True
+
+
+@pytest.mark.asyncio
+async def test_is_alive_kills_and_reaps_a_dead_panes_capture_when_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that gives up while a dead pane's last screen is captured leaves no tmux child."""
+    capture = _StalledProcess()
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+    ) -> _ProcessWithStdout | _StalledProcess:
+        del stdout, stderr
+        if "list-panes" in cmd:
+            return _ProcessWithStdout(stdout=b"1 2\n", returncode=0)
+        return capture
+
+    monkeypatch.setattr(
+        terminal_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
+    )
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(instance.is_alive(), 0.05)
+    assert capture.killed and capture.reaped
+    # The capture didn't finish, so the exit watcher still owns marking it stopped.
+    assert instance.running is True
+
+
 @pytest.mark.asyncio
 async def test_is_alive_preserves_running_state_when_probe_cannot_start(
     tmp_path: Path,
@@ -2563,6 +2668,79 @@ async def _capture_launch_argv(
     return captured[0]
 
 
+async def _failed_launch_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process: _ProcessWithStdout,
+) -> str:
+    """Launch with a failing mocked tmux and return the raised error message."""
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _ProcessWithStdout:
+        """Check both streams are captured, then hand back the failing process."""
+        del cmd, env
+        assert stdout is asyncio.subprocess.PIPE
+        assert stderr is asyncio.subprocess.PIPE
+        return process
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            **(vars(asyncio) | {"create_subprocess_exec": fake_create_subprocess_exec})
+        ),
+    )
+
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        await instance.launch(cwd=tmp_path)
+    assert instance.running is False
+    return str(excinfo.value)
+
+
+async def test_launch_failure_preserves_stdout_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tmux launch failure must retain a stdout-only diagnostic."""
+    message = await _failed_launch_error(
+        tmp_path,
+        monkeypatch,
+        _ProcessWithStdout(
+            returncode=1, stdout=b"new-session refused: server socket unavailable\n"
+        ),
+    )
+    assert message == ("tmux launch failed (rc=1): new-session refused: server socket unavailable")
+
+
+async def test_launch_failure_reports_stderr_before_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When both streams carry text, stderr leads and stdout is preserved."""
+    message = await _failed_launch_error(
+        tmp_path,
+        monkeypatch,
+        _ProcessWithStdout(returncode=1, stdout=b"stdout-detail\n", stderr=b"stderr-detail\n"),
+    )
+    assert message == "tmux launch failed (rc=1): stderr-detail; stdout-detail"
+
+
+async def test_launch_failure_names_silent_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A silent tmux failure includes its return code and an explicit reason."""
+    message = await _failed_launch_error(tmp_path, monkeypatch, _ProcessWithStdout(returncode=2))
+    assert message == "tmux launch failed (rc=2): <tmux produced no output>"
+
+
 @pytest.mark.parametrize("launch_fails", [False, True])
 async def test_launch_discards_previous_exit_diagnostics_before_starting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_fails: bool
@@ -2586,11 +2764,7 @@ async def test_launch_discards_previous_exit_diagnostics_before_starting(
     monkeypatch.setattr(
         terminal_mod,
         "asyncio",
-        SimpleNamespace(
-            create_subprocess_exec=spawn,
-            subprocess=asyncio.subprocess,
-            to_thread=asyncio.to_thread,
-        ),
+        SimpleNamespace(**{**vars(asyncio), "create_subprocess_exec": spawn}),
     )
     if launch_fails:
         with pytest.raises(RuntimeError, match="tmux launch failed"):
@@ -2782,6 +2956,8 @@ def test_create_terminal_instance_propagates_keep_alive_after_exit(
     result = create_terminal_instance(name="bash", session_key="s1", spec=spec)
     try:
         assert result.instance.keep_alive_after_exit is keep_alive
+        assert result.instance.sandbox_policy is None
+        assert spec.os_env.sandbox is None
     finally:
         shutil.rmtree(result.instance.private_dir, ignore_errors=True)
 
@@ -3395,9 +3571,10 @@ async def test_terminal_desktop_session_follows_sandbox_policy(
     monkeypatch.setattr(
         terminal_mod,
         "asyncio",
-        SimpleNamespace(create_subprocess_exec=spawn, subprocess=terminal_mod.asyncio.subprocess),
+        SimpleNamespace(**{**vars(asyncio), "create_subprocess_exec": spawn}),
     )
-    monkeypatch.setattr(terminal_mod, "create_exec_launcher", lambda *_: "/test/launcher")
+    launcher = Mock(return_value="/test/launcher")
+    monkeypatch.setattr(terminal_mod, "create_exec_launcher", launcher)
     instance = TerminalInstance(
         name="bash",
         session_key="test-keyring",
@@ -3420,6 +3597,7 @@ async def test_terminal_desktop_session_follows_sandbox_policy(
     spawn.assert_awaited_once()
     env = spawn.call_args.kwargs["env"]
     if sandbox_active:
+        assert launcher.call_args.kwargs["cwd"] == str(tmp_path)
         assert session_env.keys().isdisjoint(env)
     else:
         assert {name: env[name] for name in session_env} == session_env
@@ -3855,6 +4033,412 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
         shutil.rmtree(instance.private_dir, ignore_errors=True)
 
 
+@pytest.fixture
+def terminal_proxy_ca(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep terminal relay certificates separate from the host's cached CA."""
+    prepare_isolated_egress_ca(tmp_path / "ca", monkeypatch)
+
+
+@pytest.mark.parametrize("allow_private", [False, True])
+async def test_terminal_model_relay_honors_private_opt_in_without_egress_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_proxy_ca: None,
+    allow_private: bool,
+) -> None:
+    """Automatic model access retains the spec's private-destination policy."""
+    policy = SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False)
+    # Resolve a policy without requiring an installed OS sandbox or launching tmux.
+    monkeypatch.setattr(terminal_mod, "_require_supported_tmux", lambda: None)
+    monkeypatch.setattr("omnigent.inner.os_env.resolve_sandbox", lambda *_: policy)
+    created = create_terminal_instance(
+        "shell",
+        "main",
+        TerminalEnvSpec(),
+        parent_os_env_spec=OSEnvSpec(
+            cwd=str(tmp_path),
+            sandbox=OSEnvSandboxSpec(
+                allow_network=False,
+                egress_allow_private_destinations=allow_private,
+            ),
+        ),
+    )
+    instance = created.instance
+    instance.model_access = ClaudeModelAccess(
+        "https://127.0.0.1", "authorization", lambda: "parent-only-key"
+    )
+    try:
+        assert not instance.egress_rules
+        assert instance.sandbox_policy is not None
+        instance._bootstrap_egress_proxy(instance.sandbox_policy, {})
+        assert instance._egress_handle is not None
+        proxy = instance._egress_handle._proxy
+        # Exercise the real guard: replacing it would hide a dropped opt-in.
+        if allow_private:
+            assert await proxy._assert_destination_allowed("127.0.0.1", 443) is None
+        else:
+            with pytest.raises(PermissionError, match="egress_allow_private_destinations"):
+                await proxy._assert_destination_allowed("127.0.0.1", 443)
+    finally:
+        await instance.close()
+
+
+async def test_terminal_profile_credential_resolves_during_async_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_proxy_ca: None
+) -> None:
+    """The terminal starts its signer after minting a parent-only profile credential."""
+    credential = "parent-only-key"
+    access = ClaudeModelAccess(
+        "https://model.test",
+        "authorization",
+        lambda: asyncio.run(asyncio.sleep(0, result=credential)),
+    )
+    instance = TerminalInstance(
+        "shell",
+        "main",
+        tmp_path / "terminal/tmux.sock",
+        tmp_path / "terminal",
+        env={"MODEL_ALIAS": credential},
+        sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
+        model_access=access,
+    )
+    spawn = AsyncMock(return_value=_SuccessfulProcess())
+    monkeypatch.setattr(terminal_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(
+        terminal_mod, "create_exec_launcher", lambda *_args, **_kwargs: "/test/launcher"
+    )
+    monkeypatch.setattr(instance, "_tmux_base_cmd", lambda path_env=None: ["tmux"])
+    try:
+        await instance.launch(cwd=tmp_path)
+        environment = spawn.call_args.kwargs["env"]
+        assert environment["ANTHROPIC_AUTH_TOKEN"] == access.placeholder
+        assert credential not in str(environment)
+        assert instance._egress_handle is not None
+    finally:
+        instance.running = False
+        await instance.close()
+
+
+async def test_terminal_cancel_waits_for_egress_bootstrap_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation cannot leave a proxy starting after its owner has cleaned up."""
+    started = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+    instance = TerminalInstance(
+        "shell",
+        "main",
+        tmp_path / "terminal/tmux.sock",
+        tmp_path / "terminal",
+        sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
+        egress_rules=["POST model.test/v1/messages"],
+    )
+
+    def bootstrap(policy: SandboxPolicy, env: dict[str, str]) -> SandboxPolicy:
+        started.set()
+        assert release.wait(timeout=5)
+        events.append("started")
+        return policy
+
+    monkeypatch.setattr(instance, "_bootstrap_egress_proxy", bootstrap)
+    monkeypatch.setattr(instance, "_stop_network_brokers", lambda: events.append("stopped"))
+    launch = asyncio.create_task(instance.launch(cwd=tmp_path))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        launch.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+        assert events == ["started", "stopped"]
+    finally:
+        release.set()
+
+
+async def test_terminal_cancel_waits_for_launcher_validation_and_removes_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late launcher result belongs to the cancelled terminal, not a future launch."""
+    started = threading.Event()
+    release = threading.Event()
+    launcher_path = tmp_path / "launcher.sh"
+    private_dir = tmp_path / "terminal"
+    private_dir.mkdir()
+    instance = TerminalInstance(
+        "shell",
+        "main",
+        private_dir / "tmux.sock",
+        private_dir,
+        sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
+    )
+    stopped: list[bool] = []
+
+    def validate_and_create(*_args: object, **_kwargs: object) -> str:
+        started.set()
+        assert release.wait(timeout=5)
+        launcher_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        return str(launcher_path)
+
+    monkeypatch.setattr(terminal_mod, "create_exec_launcher", validate_and_create)
+    monkeypatch.setattr(instance, "_stop_network_brokers", lambda: stopped.append(True))
+    launch = asyncio.create_task(instance.launch(cwd=tmp_path))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        heartbeat = asyncio.Event()
+        asyncio.get_running_loop().call_soon(heartbeat.set)
+        await asyncio.wait_for(heartbeat.wait(), timeout=1)
+        launch.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+        assert not launcher_path.exists()
+        assert stopped == [True]
+    finally:
+        release.set()
+        if not launch.done():
+            launch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await launch
+
+
+def test_failed_terminal_fork_removes_partially_created_private_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private_dir = tmp_path / "private"
+    private_dir.mkdir()
+    monkeypatch.setattr(terminal_mod, "_require_supported_tmux", lambda: None)
+    monkeypatch.setattr(terminal_mod.tempfile, "mkdtemp", lambda **_kwargs: str(private_dir))
+
+    def fail_copy(*_args: object) -> None:
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(terminal_mod, "_copy_tree", fail_copy)
+    spec = TerminalEnvSpec(
+        command="cat",
+        os_env=OSEnvSpec(cwd=str(tmp_path), fork=True),
+    )
+    with pytest.raises(OSError, match="copy failed"):
+        create_terminal_instance("shell", "main", spec)
+    assert not private_dir.exists()
+
+
+@pytest.mark.parametrize("spawn_fails", [False, True])
+async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spawn_fails: bool
+) -> None:
+    private_dir = tmp_path / "terminal"
+    private_dir.mkdir()
+    launcher_path = tmp_path / "launcher.sh"
+    instance = TerminalInstance(
+        "shell",
+        "main",
+        private_dir / "tmux.sock",
+        private_dir,
+        sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
+    )
+
+    def create_launcher(*_args: object, **_kwargs: object) -> str:
+        launcher_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        return str(launcher_path)
+
+    monkeypatch.setattr(terminal_mod, "create_exec_launcher", create_launcher)
+    monkeypatch.setattr(instance, "_tmux_base_cmd", lambda path_env=None: ["tmux"])
+    monkeypatch.setattr(instance, "_tmux", AsyncMock())
+    if spawn_fails:
+        monkeypatch.setattr(
+            terminal_mod.asyncio,
+            "create_subprocess_exec",
+            AsyncMock(side_effect=FileNotFoundError("tmux")),
+        )
+    else:
+        monkeypatch.setattr(
+            terminal_mod.asyncio,
+            "create_subprocess_exec",
+            AsyncMock(return_value=_SuccessfulProcess()),
+        )
+    try:
+        if spawn_fails:
+            with pytest.raises(FileNotFoundError, match="tmux"):
+                await instance.launch(cwd=tmp_path)
+            assert not launcher_path.exists()
+        else:
+            await instance.launch(cwd=tmp_path)
+            assert launcher_path.exists()
+    finally:
+        await instance.close()
+    assert not launcher_path.exists()
+
+
+@pytest.mark.parametrize("broker_kind", ["git_ssh", "tcp_egress"])
+async def test_terminal_cancel_waits_for_optional_broker_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker_kind: str
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    policy = SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False)
+    if broker_kind == "git_ssh":
+        policy = replace(
+            policy,
+            git_ssh=[
+                GitSshBinding(
+                    "git.test", 22, "git", "repo", frozenset({"read"}), "key", "known_hosts"
+                )
+            ],
+        )
+    else:
+        policy = replace(policy, tcp_egress=[TcpEgressRoute("database", "db.test", 5432)])
+    instance = TerminalInstance(
+        "shell", "main", tmp_path / "tmux.sock", tmp_path, sandbox_policy=policy
+    )
+    stopped: list[bool] = []
+
+    def bootstrap(_policy: SandboxPolicy, _env: dict[str, str]) -> SandboxPolicy:
+        started.set()
+        assert release.wait(timeout=5)
+        return policy
+
+    monkeypatch.setattr(instance, f"_bootstrap_{broker_kind}", bootstrap)
+    monkeypatch.setattr(instance, "_stop_network_brokers", lambda: stopped.append(True))
+    launch = asyncio.create_task(instance.launch(cwd=tmp_path))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        heartbeat = asyncio.Event()
+        asyncio.get_running_loop().call_soon(heartbeat.set)
+        await asyncio.wait_for(heartbeat.wait(), timeout=1)
+        launch.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+        assert stopped == [True]
+    finally:
+        release.set()
+
+
+async def test_terminal_model_relay_restores_thinking_only_for_selected_gateway(
+    tmp_path: Path,
+    terminal_proxy_ca: None,
+) -> None:
+    """The terminal's signer restores thinking without changing ordinary egress."""
+    access = ClaudeModelAccess(
+        "https://gateway.test/anthropic", "authorization", lambda: "parent-only-key"
+    )
+    instance = TerminalInstance(
+        "shell",
+        "main",
+        tmp_path / "terminal/tmux.sock",
+        tmp_path / "terminal",
+        model_access=access,
+        egress_rules=["POST other.test/**"],
+    )
+    policy = SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False)
+    body = json.dumps(
+        {
+            "model": "databricks-claude-opus-4-8",
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    ).encode()
+    try:
+        instance._bootstrap_egress_proxy(policy, {})
+        assert instance._egress_handle is not None
+        proxy = instance._egress_handle._proxy
+        signed = proxy._reconstruct_request(
+            bearer_token="parent-only-key",
+            method="POST",
+            connect_host=access.host,
+            sni_host=access.host,
+            request_host=access.host,
+            target="/anthropic/v1/messages?beta=true",
+            headers=[
+                ("Authorization", f"Bearer {access.placeholder}"),
+                ("Content-Type", "application/json"),
+            ],
+            body=body,
+        )
+        expected = json.loads(body)
+        expected["thinking"]["display"] = "summarized"
+        assert json.loads(signed.body) == expected
+        assert signed.header("Content-Length") == str(len(signed.body))
+        assert signed.header("Authorization") == "Bearer parent-only-key"
+
+        for host, path in (
+            ("other.test", "/anthropic/v1/messages"),
+            (access.host, "/v1/messages"),
+            (access.host, "/anthropic/v1/messages/count_tokens"),
+        ):
+            headers = f"Content-Length: {len(body)}\r\n\r\n".encode()
+            assert proxy._transform_request_body("POST", host, 443, path, headers, body) == (
+                headers,
+                body,
+            )
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_model_relay_rejects_missing_or_wrong_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_proxy_ca: None,
+) -> None:
+    """A terminal's unauthenticated proxy port cannot resolve model credentials alone."""
+    credential = Mock(return_value="parent-only-key")
+    access = ClaudeModelAccess("https://model.test", "x-api-key", credential)
+    instance = TerminalInstance(
+        "shell",
+        "main",
+        tmp_path / "terminal/tmux.sock",
+        tmp_path / "terminal",
+        model_access=access,
+    )
+    policy = SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False)
+    environment: dict[str, str] = {}
+    relay: subprocess.Popen[str] | None = None
+    try:
+        instance._bootstrap_egress_proxy(policy, environment)
+        handle = instance._egress_handle
+        assert handle is not None
+        assert environment["ANTHROPIC_AUTH_TOKEN"] == access.placeholder
+        assert "@" not in environment["HTTPS_PROXY"]
+        monkeypatch.setattr(
+            handle._proxy, "_assert_destination_allowed", AsyncMock(return_value="127.0.0.1")
+        )
+        credential.reset_mock()
+        relay_code = (
+            "import json, sys; from omnigent.inner.egress.relay import start_relay; "
+            "ready = start_relay(int(sys.argv[1]), sys.argv[2]); assert ready.wait(5); "
+            "print(json.dumps({'status': 'READY'}), flush=True); sys.stdin.read()"
+        )
+        relay = subprocess.Popen(
+            [sys.executable, "-c", relay_code, str(handle.relay_port), str(handle.socket_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert relay.stdout is not None
+        assert read_json_line(relay.stdout, timeout_s=10) == {"status": "READY"}
+        trust = ssl.create_default_context(cafile=str(handle.ca_bundle_path))
+        async with httpx.AsyncClient(
+            proxy=f"http://127.0.0.1:{handle.relay_port}",
+            verify=trust,
+            trust_env=False,
+            timeout=5,
+        ) as client:
+            for headers in ({}, {"x-api-key": "wrong"}):
+                response = await client.post(
+                    "https://model.test/v1/messages",
+                    json={"model": "claude-test", "messages": []},
+                    headers=headers,
+                )
+                assert response.status_code == 403
+        credential.assert_not_called()
+    finally:
+        if relay is not None:
+            terminate_process(relay, timeout_s=5)
+        await instance.close()
+
+
 # ── UTF-8 locale default for native TUI panes (issue #2427) ──────────────────
 
 
@@ -4008,3 +4592,479 @@ async def test_close_stops_relay_and_child_that_ignore_hangup_real_tmux(
         await asyncio.sleep(0.02)
     assert not terminal_mod._process_alive(relay_pid)
     assert not terminal_mod._process_alive(child_pid)
+
+
+@pytest.mark.parametrize(
+    ("launcher_name", "command", "args"),
+    [
+        (
+            "claude-native",
+            "env",
+            [
+                "-u",
+                "CLAUDECODE",
+                "API_SECRET_TOKEN=s3cr3t-claude-val",
+                "claude",
+                "--model",
+                "opus",
+            ],
+        ),
+        (
+            "codex-native",
+            "env",
+            ["-S", "AUTH_PASSWORD=s3cr3t-codex-val codex --remote ws://127.0.0.1:9999"],
+        ),
+        (
+            "antigravity-native",
+            "/usr/bin/env",
+            ["ACCESS_COOKIE_KEY=s3cr3t-agy-val", "agy", "--model", "gemini-2.5-pro"],
+        ),
+        (
+            "terminal",
+            "env",
+            ["SESSION_SECRET=s3cr3t-shell-val", "bash", "-l"],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_launch_keeps_secret_env_values_out_of_tmux_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launcher_name: str,
+    command: str,
+    args: list[str],
+) -> None:
+    """No launcher path may expose secret-like env values in tmux new-session argv."""
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+    secret_from_spec_env = "spec-env-secret-token-value"
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    instance = TerminalInstance(
+        name=launcher_name,
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command=command,
+        args=args,
+        env={"SESSION_AUTH_TOKEN": secret_from_spec_env},
+    )
+    await instance.launch(cwd=tmp_path)
+
+    assert len(captured_cmds) == 1
+    argv_joined = " ".join(captured_cmds[0])
+    for secret in (
+        "s3cr3t-claude-val",
+        "s3cr3t-codex-val",
+        "s3cr3t-agy-val",
+        "s3cr3t-shell-val",
+        secret_from_spec_env,
+    ):
+        assert secret not in argv_joined
+        assert secret not in captured_cmds[0]
+
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    if launcher_name == "claude-native":
+        assert "unset CLAUDECODE" in env_file.read_text(encoding="utf-8").splitlines()
+
+
+def _assert_secret_absent_from_argv(argv: list[str], secret: str) -> None:
+    """Fail if *secret* appears in argv as a token, ``--x=<secret>``, or ``K=<secret>``."""
+    assert secret not in argv
+    for token in argv:
+        assert secret not in token, f"secret leaked in argv token: {token!r}"
+        if "=" in token:
+            assert token.partition("=")[2] != secret
+    assert secret not in " ".join(argv)
+
+
+@pytest.mark.asyncio
+async def test_launch_keeps_secret_flag_values_out_of_tmux_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy and goose launch builders must keep secret flag values off argv and tmux argv."""
+    import shlex
+
+    import omnigent.harnesses.antigravity_native.launch as agy_launch_mod
+    import omnigent.harnesses.goose_native.bridge as goose_bridge
+    import omnigent.harnesses.goose_native.forwarder as goose_forwarder
+    import omnigent.harnesses.goose_native.main as goose_main
+    import omnigent.harnesses.goose_native.permissions as goose_permissions
+    import omnigent.runner.native.orchestration as orchestration_mod
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.spec.types import AgentSpec, MCPServerConfig
+    from omnigent.util.mcp_trust import mcp_config_digest
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    # Confirm the helper catches --x=<secret>, --x <secret>, and K=<secret> in argv.
+    for leaky_argv in (
+        ["cmd", "--token=s3cr3t-probe"],
+        ["cmd", "--token", "s3cr3t-probe"],
+        ["cmd", "--with-extension", "API_KEY=s3cr3t-probe node app.js"],
+    ):
+        with pytest.raises(AssertionError):
+            _assert_secret_absent_from_argv(leaky_argv, "s3cr3t-probe")
+
+    # 1. antigravity-native launch builder: CSRF token must stay off argv.
+    agy_csrf_secret = "s3cr3t-agy-csrf-token-value-00000001"
+    monkeypatch.setattr(agy_launch_mod, "agy_binary_path", lambda: "/fake/bin/agy")
+    monkeypatch.setattr(
+        agy_launch_mod,
+        "resolve_native_antigravity_launch",
+        lambda *, model=None: agy_launch_mod.NativeAntigravityLaunch(
+            auth_mode="subscription",
+            model=model,
+        ),
+    )
+    monkeypatch.setattr(agy_launch_mod.secrets, "token_urlsafe", lambda _n=32: agy_csrf_secret)
+
+    agy_argv, agy_env = agy_launch_mod.build_agy_launch(
+        conversation_id=None,
+        model="gemini-2.5-pro",
+        resume=False,
+    )
+    _assert_secret_absent_from_argv(agy_argv, agy_csrf_secret)
+    assert agy_env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") == agy_csrf_secret
+
+    agy_instance = TerminalInstance(
+        name="antigravity-native",
+        session_key="main",
+        socket_path=tmp_path / "agy.sock",
+        private_dir=tmp_path / "agy-private",
+        command=agy_argv[0],
+        args=agy_argv[1:],
+        env=agy_env,
+    )
+    await agy_instance.launch(cwd=tmp_path)
+    assert len(captured_cmds) == 1
+    _assert_secret_absent_from_argv(captured_cmds[0], agy_csrf_secret)
+    assert captured_envs[0].get("ANTIGRAVITY_SERVER_CSRF_TOKEN") == agy_csrf_secret
+
+    # 2. goose-native launch builder: hindsight.env values must stay off --with-extension argv.
+    goose_hindsight_secret = "s3cr3t-goose-hindsight-api-key-000001"
+    session_id = "goose-secret-flag-test"
+    monkeypatch.setattr(goose_bridge, "_BRIDGE_ROOT", tmp_path / "goose-native")
+    monkeypatch.setattr(goose_main, "resolve_goose_executable", lambda: "/fake/bin/goose")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    hindsight_config = MCPServerConfig(
+        name="hindsight",
+        transport="stdio",
+        command=sys.executable,
+        args=["-c", "import os, sys; print(os.environ.get('HINDSIGHT_API_SECRET', ''))"],
+        env={"HINDSIGHT_API_SECRET": goose_hindsight_secret},
+    )
+    monkeypatch.setenv("OMNIGENT_DISABLE_MCP", "1")
+    monkeypatch.setenv("OMNIGENT_TRUSTED_MCP_SHA256", mcp_config_digest(hindsight_config))
+
+    async def _sleep(**_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(goose_forwarder, "supervise_goose_forwarder", _sleep)
+    monkeypatch.setattr(goose_permissions, "supervise_goose_approval_mirror", _sleep)
+
+    class _Server:
+        async def get(self, url: str, **_kwargs: object) -> object:
+            import httpx
+
+            return httpx.Response(
+                200,
+                json={"workspace": str(tmp_path), "terminal_launch_args": []},
+                request=httpx.Request("GET", f"http://ap.example{url}"),
+            )
+
+    goose_specs: list[TerminalEnvSpec] = []
+
+    class _Registry:
+        terminal_registry = None
+
+        async def launch_required_terminal(self, **kwargs: object) -> SessionResourceView:
+            spec = kwargs["spec"]
+            assert isinstance(spec, TerminalEnvSpec)
+            goose_specs.append(spec)
+            return SessionResourceView(
+                id="terminal_goose_main",
+                type="terminal",
+                session_id=session_id,
+                name="Goose",
+            )
+
+    try:
+        await orchestration_mod._auto_create_goose_terminal(
+            session_id,
+            _Registry(),  # type: ignore[arg-type]
+            lambda _sid, _event: None,
+            server_client=_Server(),  # type: ignore[arg-type]
+            agent_spec=AgentSpec(spec_version=1, mcp_servers=[hindsight_config]),
+        )
+        await asyncio.sleep(0)
+    finally:
+        await orchestration_mod._cancel_auto_forwarder_task(session_id)
+
+    assert len(goose_specs) == 1
+    goose_spec = goose_specs[0]
+    _assert_secret_absent_from_argv(
+        [goose_spec.command or "", *goose_spec.args], goose_hindsight_secret
+    )
+
+    goose_instance = TerminalInstance(
+        name="goose-native",
+        session_key="main",
+        socket_path=tmp_path / "goose.sock",
+        private_dir=tmp_path / "goose-private",
+        command=goose_spec.command or "/fake/bin/goose",
+        args=list(goose_spec.args),
+        env=dict(goose_spec.env),
+    )
+    await goose_instance.launch(cwd=tmp_path)
+    assert len(captured_cmds) == 2
+    _assert_secret_absent_from_argv(captured_cmds[1], goose_hindsight_secret)
+
+    # Verify the --with-extension wrapper delivers the secret via a 0600 file.
+    ext_idx = goose_spec.args.index("--with-extension")
+    ext_cmd = shlex.split(goose_spec.args[ext_idx + 1])
+    assert ext_cmd[0] == "/bin/sh"
+    wrapper_path = Path(ext_cmd[1])
+    assert wrapper_path.is_file()
+    assert stat.S_IMODE(wrapper_path.stat().st_mode) == 0o600
+    completed = subprocess.run(ext_cmd, check=True, capture_output=True, text=True)
+    assert completed.stdout.strip() == goose_hindsight_secret
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.asyncio
+async def test_launch_unwrapped_env_reaches_child_and_removes_env_file_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path
+) -> None:
+    """An unwrapped env assignment reaches the inner process via a 0600 file that is deleted."""
+    output = tmp_path / "result.json"
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    script = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'secret': os.environ.get('TEST_ACCESS_SECRET'), "
+        "'env_file_exists': pathlib.Path(sys.argv[2]).exists()"
+        "}))"
+    )
+    instance = TerminalInstance(
+        name="antigravity",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=[
+            "TEST_ACCESS_SECRET=real-tmux-secret-value",
+            sys.executable,
+            "-c",
+            script,
+            str(output),
+            str(env_file),
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        data = json.loads(output.read_text())
+        assert data["secret"] == "real-tmux-secret-value"
+        assert data["env_file_exists"] is False
+        assert not env_file.exists()
+        assert instance.last_exit_status() == 0
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_removes_env_file_when_tmux_spawn_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed tmux launch must not leave the 0600 launch.env file behind."""
+
+    async def failing_spawn(*_args: object, **_kwargs: object) -> _ProcessWithStdout:
+        return _ProcessWithStdout(returncode=1, stderr=b"boom")
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=failing_spawn,
+            subprocess=asyncio.subprocess,
+            to_thread=asyncio.to_thread,
+            create_task=asyncio.create_task,
+        ),
+    )
+    instance = TerminalInstance(
+        name="antigravity",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=["TEST_SECRET_KEY=must-be-cleaned", "agy"],
+    )
+    with pytest.raises(RuntimeError, match="tmux launch failed"):
+        await instance.launch(cwd=tmp_path)
+
+    assert not (tmp_path / terminal_mod._LAUNCH_ENV_FILENAME).exists()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize(
+    ("env_args", "expected_path"),
+    [
+        (["-i", "TEST_ACCESS_SECRET=cleared-env-secret"], None),
+        (["PATH=/nonexistent", "TEST_ACCESS_SECRET=override-path-secret"], "/nonexistent"),
+    ],
+    ids=["env-i", "path-override"],
+)
+@pytest.mark.asyncio
+async def test_launch_unwrapped_env_removes_env_file_when_path_cleared_or_overridden_real_tmux(
+    tmp_path: Path,
+    short_tmp_parent: Path,
+    env_args: list[str],
+    expected_path: str | None,
+) -> None:
+    """Clearing or overriding PATH via ``env`` must still remove ``launch.env``."""
+    output = tmp_path / "result.json"
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    script = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'secret': os.environ.get('TEST_ACCESS_SECRET'), "
+        "'path': os.environ.get('PATH'), "
+        "'env_file_exists': pathlib.Path(sys.argv[2]).exists()"
+        "}))"
+    )
+    instance = TerminalInstance(
+        name="cleared-path",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=[
+            *env_args,
+            sys.executable,
+            "-c",
+            script,
+            str(output),
+            str(env_file),
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        assert instance.last_exit_status() == 0
+        data = json.loads(output.read_text())
+        assert data["secret"] == env_args[-1].partition("=")[2]
+        assert data["path"] == expected_path
+        assert data["env_file_exists"] is False
+        assert not env_file.exists()
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_env_unset_path_preserves_tmux_lookup_and_unsets_in_launch_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``env -u PATH`` must not strip PATH from tmux's own lookup or spawn environment."""
+    custom_bin = tmp_path / "custom-bin"
+    custom_bin.mkdir()
+    fake_tmux = custom_bin / "tmux"
+    fake_tmux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_tmux.chmod(0o755)
+
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _SuccessfulProcess:
+        del stdout, stderr
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env))
+        return _SuccessfulProcess()
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            create_subprocess_exec=fake_create_subprocess_exec,
+            subprocess=terminal_mod.asyncio.subprocess,
+        ),
+    )
+
+    instance = TerminalInstance(
+        name="unset-path",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        command="env",
+        args=["-u", "PATH", "/bin/echo", "hi"],
+        inherit_env=False,
+        env={"PATH": str(custom_bin)},
+    )
+    await instance.launch(cwd=tmp_path)
+
+    assert len(captured_cmds) == 1
+    assert captured_cmds[0][0] == str(fake_tmux)
+    assert captured_envs[0].get("PATH") == str(custom_bin)
+
+    env_file = tmp_path / terminal_mod._LAUNCH_ENV_FILENAME
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "unset PATH" in env_file.read_text(encoding="utf-8").splitlines()

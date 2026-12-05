@@ -631,6 +631,7 @@ async def test_attach_terminal_tunnel_factory_failure_close_code(
         conversation_store=conversations,
         host_registry=HostRegistry(),
         host_store=_HostLiveness(),
+        host_sharded=True,
     )
     if runtime_failure:
         from unittest.mock import Mock

@@ -9,7 +9,8 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
 from typing import Any
 
@@ -49,6 +50,7 @@ from omnigent.entities import (
     Agent,
     CommentsFingerprint,
     Conversation,
+    ScheduledTask,
     StoredFile,
     synthesize_conversation_title,
 )
@@ -76,12 +78,13 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runtime import (
+    activity_metrics,
     pending_elicitations,
     user_session_stream,
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import open_questions
+from omnigent.server import open_questions, session_live_state
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -104,6 +107,7 @@ from omnigent.server.background_session_titles import (
 )
 from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
+from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.harness_telemetry import harness_telemetry_launch
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
@@ -121,7 +125,10 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.routes._auth_helpers import SessionAccess
+from omnigent.server.routes._auth_helpers import (
+    SessionAccess,
+    require_access_and_level_sync,
+)
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
 )
@@ -149,7 +156,7 @@ from omnigent.server.routes._errors import (
     agent_removed,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
-from omnigent.server.routes._host_launch import _deployment_is_sharded
+from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
 from omnigent.server.routes._machine_start import (
     machine_access_for,
     require_machine_agent_allowed,
@@ -206,6 +213,7 @@ from omnigent.server.routes._sessions.helpers import (
     _native_coding_agent_for_session,
     _note_settings_write,
     _notify_runner_of_bundled_child,
+    _owns_host_runner,
     _parse_session_create_metadata,
     _permission_level_from_grants,
     _pin_claude_permission_launch_args,
@@ -270,6 +278,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _spawn_archive_stop,
     _validate_session_model_selection,
     ensure_runner_connected,
+    inherited_labels,
     read_snapshot_extras,
 )
 from omnigent.server.runner_session_init import post_runner_session_init
@@ -283,6 +292,8 @@ from omnigent.server.schemas import (
     ReadStatePutRequest,
     ResetSessionModelOverrideRequest,
     ResetSessionModelOverrideResponse,
+    SessionCreateInput,
+    SessionCreateMetadata,
     SessionCreateRequest,
     SessionEventInput,
     SessionFamily,
@@ -300,6 +311,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
+from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
     require_named_source_private,
@@ -314,6 +326,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
@@ -321,6 +334,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -363,6 +377,46 @@ ClearSessionIntoFreshSession = Callable[
     [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# Wider re-reads one session-list page may spend making room for dropped side
+# chats. Past this a long run of side chats returns a short page with
+# ``has_more``, and the client continues from ``last_id``.
+_SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
+    """Drop side chats, which surface as Workspace-rail tabs rather than sidebar rows."""
+    return [conv for conv in conversations if SIDE_CHAT_LABEL_KEY not in (conv.labels or {})]
+
+
+def _list_page_without_side_chats(
+    read_page: Callable[[int], PagedList[Conversation]], limit: int, *, allow_reread: bool
+) -> PagedList[Conversation]:
+    """
+    Read up to ``limit`` sessions, re-reading a wider range when side chats crowd them out.
+
+    Every read starts from the caller's cursor and the result is one read's rows and
+    cursor, so rows changing between reads cannot duplicate or skip sessions, and no
+    internal cursor can go stale.
+
+    :param read_page: Reads the requested range with the given row limit.
+    :param limit: Maximum number of visible sessions to return.
+    :param allow_reread: Whether a short page may be re-read with a wider limit.
+    :returns: The visible sessions and the store's cursor for them.
+    """
+    page = read_page(limit)
+    visible = _without_side_chats(page.data)
+    for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
+        if not page.has_more or len(visible) >= limit:
+            break
+        # Room for exactly the side chats seen so far, so the wider read holds at
+        # most ``limit`` visible rows unless rows changed in between.
+        wider = read_page(limit + len(page.data) - len(visible))
+        wider_visible = _without_side_chats(wider.data)
+        if len(wider_visible) > limit:
+            break
+        page, visible = wider, wider_visible
+    page.data = visible
+    return page
 
 
 def _require_attachment_compatible_history(
@@ -482,8 +536,8 @@ async def _require_archive_teardown_replica(
     :param request: The PATCH request, for this replica's host registry/store.
     :param session_id: Session being archived, e.g. ``"conv_abc123"``.
     :param conversation_store: Store to read the session's host binding from.
-    :raises OmnigentError: ``WRONG_REPLICA`` when the session's host is live
-        on another replica of a sharded deployment.
+    :raises WrongReplicaError: When the session's routing host is live on
+        another replica of a sharded deployment.
     """
     if not _deployment_is_sharded():
         return
@@ -492,16 +546,56 @@ async def _require_archive_teardown_replica(
     if host_registry is None or host_store is None:
         return
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if conv is None or conv.host_id is None or conv.runner_id is None:
+    if conv is None or conv.runner_id is None:
         return
-    if host_registry.get(conv.host_id) is not None:
+    # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
+    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
-    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+    host_id = owner.host_id
+    if host_registry.get(host_id) is not None:
+        return
+    host = await asyncio.to_thread(host_store.get_host, host_id)
     # An offline host has no runner to stop; archiving it here loses nothing.
     if host is not None and host_is_live(host):
+        raise WrongReplicaError(
+            "host is on another replica; retry with the host's slice key", host_id=host_id
+        )
+
+
+async def _require_archive_spares_source_runner(
+    request: Request,
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Refuse an agent-tool archive whose teardown would stop the caller's runner.
+
+    Archive stops a host runner the target owns. A caller on that runner, such
+    as a sibling left on it after their parent was rebound, would stop mid-turn.
+    A caller archiving itself is deferred until its turn ends, so it is allowed.
+
+    :param request: The PATCH request; its orchestration-source header names the caller.
+    :param session_id: Session being archived, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store to read both sessions' runner bindings from.
+    :raises OmnigentError: ``FORBIDDEN`` when the caller shares a runner the target owns.
+    """
+    raw_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+    if not raw_source:
+        return
+    source_id = normalize_uuid(raw_source)
+    if not source_id or source_id == normalize_uuid(session_id):
+        return
+    target = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    if target is None or source is None or not source.runner_id:
+        return
+    if source.runner_id == target.runner_id and await _owns_host_runner(
+        target, conversation_store
+    ):
         raise OmnigentError(
-            "host is on another replica; retry with the host's slice key",
-            code=ErrorCode.WRONG_REPLICA,
+            "An agent cannot archive a session that owns the runner it runs on",
+            code=ErrorCode.FORBIDDEN,
         )
 
 
@@ -594,6 +688,32 @@ class _SessionPageReads:
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
+
+
+# Request work running on after its request was cancelled.
+# custom-lint: disable-next=workspace-scoped-cache -- holds globally unique task objects
+_unattended_work: set[asyncio.Task[Any]] = set()
+
+
+def _forget_unattended(done: asyncio.Task[Any]) -> None:
+    """Drop finished work, logging a failure no request is left to report."""
+    _unattended_work.discard(done)
+    if not done.cancelled() and (error := done.exception()) is not None:
+        _logger.warning(
+            "%s failed after its request was cancelled", done.get_name(), exc_info=error
+        )
+
+
+async def _finish_despite_cancellation[T](work: Coroutine[Any, Any, T], *, name: str) -> T:
+    """Await *work*, letting it run to its end if the request is cancelled."""
+    task = asyncio.create_task(work, name=name)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Work that failed just before the cancellation landed still needs its failure logged.
+        _unattended_work.add(task)
+        task.add_done_callback(_forget_unattended)
+        raise
 
 
 def register_core_routes(
@@ -841,7 +961,8 @@ def register_core_routes(
             and the working directory is the parent that holds them.
         :param requested_host_id: Host id the caller chose for the sandbox
             host (already checked against existing hosts),
-            or ``None`` to let the launch mint one.
+            or ``None`` to mint one: here when *request* is keyed on a
+            host-sharded deployment, so the host keys by it, else in the launch.
         :param held_runner_id: The claim a move holds on the session's runner
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
@@ -898,6 +1019,10 @@ def register_core_routes(
         # launch clones inside the sandbox; parse each now so a malformed
         # URL is a synchronous 4xx, not a background failure.
         repos = [parse_repo_workspace(w) for w in workspaces]
+        if requested_host_id is None and _deployment_is_sharded() and routed_slice_key(request):
+            # Keyed callers re-address via wrong_replica by host id, so mint one to key
+            # the host; keyless callers only reach the default replica, so stay unkeyed.
+            requested_host_id = uuid.uuid4().hex
         managed_labels: dict[str, str] = {}
         if requested_host_id is not None:
             managed_labels[REQUESTED_HOST_ID_LABEL_KEY] = requested_host_id
@@ -1190,6 +1315,7 @@ def register_core_routes(
                             )
                     if labels:
                         await asyncio.to_thread(conversation_store.set_labels, session_id, labels)
+                    activity_metrics.invalidate_session_context(session_id)
             except Exception:  # Must not replace the refusal being raised.
                 _logger.warning(
                     "Could not restore session %s's host binding after a refused sandbox move",
@@ -1358,6 +1484,7 @@ def register_core_routes(
                 harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 thinking_summaries=thinking_summaries,
+                autocompact_tokens=getattr(host_registry, "autocompact_tokens", None),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
                     if target.conv.inference_snapshot
@@ -1519,6 +1646,8 @@ def register_core_routes(
             raise OmnigentError(
                 "Independent sessions require agent_id", code=ErrorCode.INVALID_INPUT
             )
+        # Form/File parameters or an async form context would close uploads when
+        # the request ends, before an outliving create can finish reading them.
         form = await request.form(max_files=21) if content_type == "multipart/form-data" else None
         machine_access = machine_access_for(request, user_id)
         if form is not None and (form.get("bundle") is not None or "initial_files" not in form):
@@ -1541,6 +1670,26 @@ def register_core_routes(
                 if form is not None
                 else await request.json()
             )
+            # When a host is targeted without an explicit agent or project, fill
+            # agent_id from the host's configured default_agent (when available).
+            if (
+                isinstance(payload, dict)
+                and payload.get("project_id") is None
+                and payload.get("agent_id") is None
+                and isinstance(payload.get("host_id"), str)
+                and payload["host_id"].strip()
+            ):
+                from omnigent.server.host_default_agent import resolve_host_default_agent_id
+
+                host_default_agent_id = await resolve_host_default_agent_id(
+                    host_store=getattr(request.app.state, "host_store", None),
+                    host_id=payload["host_id"].strip(),
+                    user_id=user_id,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+                if host_default_agent_id is not None:
+                    payload = {**payload, "agent_id": host_default_agent_id}
             # Dispatch on the VALUE, not key presence: a null project_id is
             # "no project", so it must keep the legacy request shape (and its
             # 422 contract) byte-identical to an absent key.
@@ -1628,6 +1777,34 @@ def register_core_routes(
         await _check_initial_input(request, body.initial_input)
         if body.requested_host_id is not None:
             await _check_requested_host_id(request, body.requested_host_id, user_id)
+        if orchestration_source is None:
+            if (
+                body.initial_input is not None
+                and body.initial_input.type == "message"
+                and "sender_session_id" in body.initial_input.data
+            ):
+                body.initial_input = body.initial_input.model_copy(
+                    update={
+                        "data": {
+                            k: v
+                            for k, v in body.initial_input.data.items()
+                            if k != "sender_session_id"
+                        }
+                    }
+                )
+            if body.initial_items:
+                body.initial_items = [
+                    item.model_copy(
+                        update={
+                            "data": {
+                                k: v for k, v in item.data.items() if k != "sender_session_id"
+                            }
+                        }
+                    )
+                    if item.type == "message" and "sender_session_id" in item.data
+                    else item
+                    for item in body.initial_items
+                ]
         project_placement = None
         if orchestration_source is not None:
             # Recheck source permissions and placement after asynchronous validation.
@@ -1815,8 +1992,34 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
             )
+        create = _create_validated_session(
+            request,
+            user_id,
+            body,
+            source=source,
+            orchestration_source=orchestration_source,
+            launching_task=launching_task,
+        )
+        if body.parent_session_id is not None:
+            # A runner reconciles and retries its own timed-out child create, so
+            # finishing an abandoned one would leave a duplicate child.
+            return await create
+        # A stored session gets its first input and launch even if the client
+        # gives up, so a cancelled request never strands it half-made.
+        return await _finish_despite_cancellation(create, name="create-session")
+
+    async def _create_validated_session(
+        request: Request,
+        user_id: str | None,
+        body: SessionCreateInput,
+        *,
+        source: Conversation | None,
+        orchestration_source: str | None,
+        launching_task: ScheduledTask | None,
+    ) -> SessionResponse:
+        """Store, grant, and launch a session from a validated JSON create *body*."""
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
-        launcher_id = None
+        launcher = None
         if source is None and body.created_by_session_id is not None:
             # A launcher outside a tool call names itself; it must own that session. A
             # server without session permissions has no owners, so it must just exist.
@@ -1838,7 +2041,6 @@ def register_core_routes(
                     conversation_store,
                     permission_store,
                 )
-            launcher_id = launcher.id
         resp, conv, resolved_body = await _create_session_from_existing_agent(
             conversation_store,
             agent_store,
@@ -1854,12 +2056,14 @@ def register_core_routes(
             background_title_coordinator=background_title_coordinator,
             project_store=project_store,
             created_by_session_id=source.id if source is not None else None,
-            launcher_session_id=launcher_id,
+            launcher_session_id=launcher.id if launcher is not None else None,
             created_by_project_id=source.project_id if source is not None else None,
             created_by_scheduled_task_id=(
                 source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) if source is not None else None
             ),
             created_by=source,
+            # A script's worker starts with its launcher's MCP services, as a tool's does.
+            mcp_source=source or launcher,
             launched_by_scheduled_task_id=(
                 launching_task.id if launching_task is not None else None
             ),
@@ -1916,6 +2120,7 @@ def register_core_routes(
                     lambda body: _rc.post("/v1/sessions", json=body, timeout=10.0),
                     payload_options=lambda: {"suppress_recovery_turn": True},
                     ids_only_on_build_error=True,
+                    autocompact_tokens=getattr(request.app.state, "autocompact_tokens", None),
                 )
             except (httpx.HTTPError, ConnectionError):
                 _logger.warning(
@@ -2126,6 +2331,20 @@ def register_core_routes(
         )
         parsed_metadata = project_resolution.body
         await _check_initial_input(request, parsed_metadata.initial_input)
+        if (
+            parsed_metadata.initial_input is not None
+            and parsed_metadata.initial_input.type == "message"
+            and "sender_session_id" in parsed_metadata.initial_input.data
+        ):
+            parsed_metadata.initial_input = parsed_metadata.initial_input.model_copy(
+                update={
+                    "data": {
+                        k: v
+                        for k, v in parsed_metadata.initial_input.data.items()
+                        if k != "sender_session_id"
+                    }
+                }
+            )
         if parsed_metadata.requested_host_id is not None:
             await _check_requested_host_id(request, parsed_metadata.requested_host_id, user_id)
         orchestration_marks = getattr(request.app.state, "orchestration_hosts", None)
@@ -2177,6 +2396,7 @@ def register_core_routes(
         parsed_metadata = parsed_metadata.model_copy(
             update={
                 "labels": {
+                    **inherited_labels(parent_conv),
                     **parsed_metadata.labels,
                     CLIENT_SURFACE_LABEL_KEY: resolve_session_surface(
                         request.headers,
@@ -2303,168 +2523,184 @@ def register_core_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
         )
         git_options = parsed_metadata.git
-        git_branch: str | None = None
-        created_worktree_path: str | None = None
-        if git_options is not None:
-            if git_options.existing_worktree:
-                from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+        if git_options is not None and git_options.existing_worktree:
+            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
 
-                try:
-                    validate_branch_name(git_options.branch_name)
-                except WorktreeError as exc:
-                    raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-                git_branch = git_options.branch_name
-            else:
-                created_worktree = await _create_session_worktree(
-                    host_id=parsed_metadata.host_id,
-                    source_repo=parsed_metadata.workspace,
-                    git=git_options,
-                    request=request,
-                )
-                created_worktree_path = created_worktree.worktree_path
-                git_branch = created_worktree.branch
-                from omnigent.server.routes._host_worktree import (
-                    WORKTREE_ROOT_LABEL_KEY,
-                    worktree_root_fingerprint,
-                )
+            try:
+                validate_branch_name(git_options.branch_name)
+            except WorktreeError as exc:
+                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
 
-                parsed_metadata = parsed_metadata.model_copy(
-                    update={
-                        "workspace": created_worktree.workspace or created_worktree.worktree_path,
-                        "labels": {
-                            **parsed_metadata.labels,
-                            WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(
-                                created_worktree.worktree_path
-                            ),
-                        },
-                    }
-                )
-        try:
-            with creation_stage("create_persistence_ms"):
-                result = await asyncio.to_thread(
-                    _create_session_from_bundle,
-                    conversation_store,
-                    artifact_store,
-                    parsed_metadata,
-                    bundle_bytes,
-                    inherited_runner_id,
-                    spec,
-                    inference_snapshot,
-                    inference_model,
-                    git_branch=git_branch,
-                    created_by=user_id,
-                    agent_store=agent_store,
-                )
-            if parsed_metadata.sibling_source_id is not None:
-                from omnigent.server.session_families import complete_sibling_creation
+        async def create(parsed_metadata: SessionCreateMetadata) -> CreatedSessionResponse:
+            git_branch: str | None = None
+            created_worktree_path: str | None = None
+            if git_options is not None:
+                if git_options.existing_worktree:
+                    git_branch = git_options.branch_name
+                else:
+                    created_worktree = await _create_session_worktree(
+                        host_id=parsed_metadata.host_id,
+                        source_repo=parsed_metadata.workspace,
+                        git=git_options,
+                        request=request,
+                    )
+                    created_worktree_path = created_worktree.worktree_path
+                    git_branch = created_worktree.branch
+                    from omnigent.server.routes._host_worktree import (
+                        WORKTREE_ROOT_LABEL_KEY,
+                        worktree_root_fingerprint,
+                    )
 
-                await complete_sibling_creation(
-                    conversation_store,
-                    parsed_metadata.sibling_source_id,
-                    result.session_id,
-                    user_id=user_id,
+                    parsed_metadata = parsed_metadata.model_copy(
+                        update={
+                            "workspace": created_worktree.workspace
+                            or created_worktree.worktree_path,
+                            "labels": {
+                                **parsed_metadata.labels,
+                                WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(
+                                    created_worktree.worktree_path
+                                ),
+                            },
+                        }
+                    )
+            try:
+                with creation_stage("create_persistence_ms"):
+                    result = await asyncio.to_thread(
+                        _create_session_from_bundle,
+                        conversation_store,
+                        artifact_store,
+                        parsed_metadata,
+                        bundle_bytes,
+                        inherited_runner_id,
+                        spec,
+                        inference_snapshot,
+                        inference_model,
+                        git_branch=git_branch,
+                        created_by=user_id,
+                        agent_store=agent_store,
+                        parent=parent_conv,
+                    )
+                if parsed_metadata.sibling_source_id is not None:
+                    from omnigent.server.session_families import complete_sibling_creation
+
+                    await complete_sibling_creation(
+                        conversation_store,
+                        parsed_metadata.sibling_source_id,
+                        result.session_id,
+                        user_id=user_id,
+                    )
+                await record_profile(
+                    request, result.session_id, sandbox_profile, conversation_store
                 )
-            await record_profile(request, result.session_id, sandbox_profile, conversation_store)
-        except Exception:
-            if (
-                created_worktree_path is not None
-                and parsed_metadata.host_id is not None
-                and git_branch is not None
-            ):
-                await _remove_session_worktree_best_effort(
-                    host_id=parsed_metadata.host_id,
-                    worktree_path=created_worktree_path,
-                    branch=git_branch,
-                    delete_branch=git_options is None or not git_options.existing_branch,
-                    host_registry=getattr(request.app.state, "host_registry", None),
-                    reason="create-rollback",
-                )
-            raise
-        session_created(
-            result.session_id,
-            inherited_runner_id,
-            parent_session_id=parsed_metadata.parent_session_id,
-            agent_id=result.agent_id,
-            harness=spec_harness(spec),
-        )
-        # Top-level creates (no inherited runner) skip the notify —
-        # their runner registers itself later.
-        if inherited_runner_id is not None:
-            await _notify_runner_of_bundled_child(
+            except Exception:
+                if (
+                    created_worktree_path is not None
+                    and parsed_metadata.host_id is not None
+                    and git_branch is not None
+                ):
+                    await _remove_session_worktree_best_effort(
+                        host_id=parsed_metadata.host_id,
+                        worktree_path=created_worktree_path,
+                        branch=git_branch,
+                        delete_branch=git_options is None or not git_options.existing_branch,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        reason="create-rollback",
+                    )
+                raise
+            session_created(
                 result.session_id,
-                result.agent_id,
-                runner_router,
-                conversation_store=conversation_store,
-            )
-        # Grant the creator ownership BEFORE scheduling the managed
-        # launch, mirroring the JSON path: a managed-guard failure
-        # (misconfigured server, unconfigured provider) must not leave
-        # the just-persisted session unowned and thus invisible to the
-        # caller. Push to the caller's other open tabs, too.
-        if permission_store is not None and user_id is not None:
-            with creation_stage("create_identity_ms"):
-                await asyncio.to_thread(permission_store.ensure_user, user_id)
-            with creation_stage("create_acl_ms"):
-                await asyncio.to_thread(
-                    permission_store.grant, user_id, result.session_id, LEVEL_OWNER
-                )
-        await _accept_initial_input(
-            request, result.session_id, parsed_metadata.initial_input, user_id
-        )
-        _announce_session_added(user_id, result.session_id)
-        # Managed bundle create: provision a sandbox host for the
-        # just-uploaded session-scoped agent (same background launch as
-        # the JSON path). The managed runner fetches the uploaded bundle
-        # over its tunnel like any session-scoped agent, so no separate
-        # bundle delivery is needed. A sub-agent child (inherited runner)
-        # is never itself managed — it co-locates on the parent's runner.
-        if parsed_metadata.host_type == "managed" and inherited_runner_id is None:
-            await _schedule_managed_launch(
-                request,
-                session_id=result.session_id,
+                inherited_runner_id,
+                parent_session_id=parsed_metadata.parent_session_id,
                 agent_id=result.agent_id,
-                user_id=user_id,
-                sandbox_provider=parsed_metadata.sandbox_provider,
-                workspaces=parsed_metadata.managed_repo_workspaces(),
-                requested_host_id=parsed_metadata.requested_host_id,
+                harness=spec_harness(spec),
             )
-        # Caller-supplied external host: bind + launch a runner on it,
-        # exactly like the JSON create form (same authorization, atomic
-        # bind, and lenient launch-failure semantics — the ownership
-        # grant above is what resolve_host_launch's session-owner check
-        # sees). A sub-agent child (inherited runner) is never launched
-        # here — it co-locates on the parent's runner.
-        if parsed_metadata.host_id is not None and inherited_runner_id is None:
-            from omnigent.harness_aliases import canonicalize_harness
-            from omnigent.models.model_catalog import spec_harness
-
-            raw_harness = spec_harness(spec)
-            with creation_stage("create_host_launch_ms"):
-                await _bind_and_launch_on_caller_host(
-                    request,
-                    user_id=user_id,
-                    session_id=result.session_id,
-                    host_id=parsed_metadata.host_id,
-                    workspace=parsed_metadata.workspace,
-                    harness=canonicalize_harness(raw_harness) or raw_harness,
+            # Top-level creates (no inherited runner) skip the notify —
+            # their runner registers itself later.
+            if inherited_runner_id is not None:
+                await _notify_runner_of_bundled_child(
+                    result.session_id,
+                    result.agent_id,
+                    runner_router,
+                    conversation_store=conversation_store,
                 )
-        # Default-public grant only after the launch steps were accepted (see the
-        # JSON path). Sub-agent children follow their parent's grants, whether or
-        # not they inherited its runner.
-        if (
-            user_id is not None
-            and parsed_metadata.parent_session_id is None
-            and parsed_metadata.sibling_source_id is None
-        ):
-            await _grant_default_public(
-                request.app.state,
-                permission_store,
-                result.session_id,
-                managed=parsed_metadata.host_type == "managed",
-                workspace=parsed_metadata.workspace,
-                host_id=parsed_metadata.host_id,
+            # Grant the creator ownership BEFORE scheduling the managed
+            # launch, mirroring the JSON path: a managed-guard failure
+            # (misconfigured server, unconfigured provider) must not leave
+            # the just-persisted session unowned and thus invisible to the
+            # caller. Push to the caller's other open tabs, too.
+            if permission_store is not None and user_id is not None:
+                with creation_stage("create_identity_ms"):
+                    await asyncio.to_thread(permission_store.ensure_user, user_id)
+                with creation_stage("create_acl_ms"):
+                    await asyncio.to_thread(
+                        permission_store.grant, user_id, result.session_id, LEVEL_OWNER
+                    )
+            await _accept_initial_input(
+                request, result.session_id, parsed_metadata.initial_input, user_id
             )
-        return result
+            _announce_session_added(user_id, result.session_id)
+            # Managed bundle create: provision a sandbox host for the
+            # just-uploaded session-scoped agent (same background launch as
+            # the JSON path). The managed runner fetches the uploaded bundle
+            # over its tunnel like any session-scoped agent, so no separate
+            # bundle delivery is needed. A sub-agent child (inherited runner)
+            # is never itself managed — it co-locates on the parent's runner.
+            if parsed_metadata.host_type == "managed" and inherited_runner_id is None:
+                await _schedule_managed_launch(
+                    request,
+                    session_id=result.session_id,
+                    agent_id=result.agent_id,
+                    user_id=user_id,
+                    sandbox_provider=parsed_metadata.sandbox_provider,
+                    workspaces=parsed_metadata.managed_repo_workspaces(),
+                    requested_host_id=parsed_metadata.requested_host_id,
+                )
+            # Caller-supplied external host: bind + launch a runner on it,
+            # exactly like the JSON create form (same authorization, atomic
+            # bind, and lenient launch-failure semantics — the ownership
+            # grant above is what resolve_host_launch's session-owner check
+            # sees). A sub-agent child (inherited runner) is never launched
+            # here — it co-locates on the parent's runner.
+            if parsed_metadata.host_id is not None and inherited_runner_id is None:
+                from omnigent.harness_aliases import canonicalize_harness
+
+                raw_harness = spec_harness(spec)
+                with creation_stage("create_host_launch_ms"):
+                    await _bind_and_launch_on_caller_host(
+                        request,
+                        user_id=user_id,
+                        session_id=result.session_id,
+                        host_id=parsed_metadata.host_id,
+                        workspace=parsed_metadata.workspace,
+                        harness=canonicalize_harness(raw_harness) or raw_harness,
+                    )
+            # Default-public grant only after the launch steps were accepted (see the
+            # JSON path). Sub-agent children follow their parent's grants, whether or
+            # not they inherited its runner.
+            if (
+                user_id is not None
+                and parsed_metadata.parent_session_id is None
+                and parsed_metadata.sibling_source_id is None
+            ):
+                await _grant_default_public(
+                    request.app.state,
+                    permission_store,
+                    result.session_id,
+                    managed=parsed_metadata.host_type == "managed",
+                    workspace=parsed_metadata.workspace,
+                    host_id=parsed_metadata.host_id,
+                )
+            return result
+
+        if parsed_metadata.parent_session_id is not None:
+            # Like JSON creates, children stay cancellable: finishing one after a
+            # timeout could duplicate it if the caller retries.
+            return await create(parsed_metadata)
+        # Bundle and worktree writes can't be stopped by a cancelled await,
+        # so finish everything from the first write on.
+        return await _finish_despite_cancellation(
+            create(parsed_metadata), name="create-bundled-session"
+        )
 
     # ── GET /sessions/projects ────────────────────────────────────
     #
@@ -2507,6 +2743,7 @@ def register_core_routes(
                         id=proj.id,
                         name=proj.name,
                         icon=icon if isinstance(icon, str) else None,
+                        muted=proj.config.get("muted") is True,
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).
             for name in sorted(conversation_store.list_projects(owned_by=user_id)):
@@ -2623,8 +2860,11 @@ def register_core_routes(
         user_id = _get_user_id(request, auth_provider)
 
         # One read burst over a single pool checkout: authorization, the
-        # conversation row, the bound agent row and the side-chat owner
-        # grant, each reused by the snapshot instead of re-read.
+        # conversation row, the bound agent row, overlays, and the side-chat
+        # owner grant, each reused by the snapshot instead of re-read.
+        host_store = getattr(request.app.state, "host_store", None)
+        sandbox_config = getattr(request.app.state, "sandbox_config", None)
+
         def _read_inputs() -> tuple[
             SessionAccess, Conversation, Agent | None, bool, SnapshotReads
         ]:
@@ -2642,6 +2882,13 @@ def register_core_routes(
                     include_items=include_items,
                     include_usage=include_usage,
                     liveness_lookup=liveness_lookup if include_liveness else None,
+                    host_store=host_store,
+                    sandbox_config=sandbox_config,
+                    include_host_for_resume=True,
+                    include_pending_elicitations=True,
+                    permission_store=permission_store,
+                    viewer_id=user_id,
+                    include_families=True,
                 )
                 return access, conv, agent, _side_chat_allowed_sync(user_id, conv), extras
 
@@ -2660,13 +2907,22 @@ def register_core_routes(
             include_usage=include_usage,
             runner_exit_reports=runner_exit_reports,
             refresh_state=refresh_state,
-            host_store=getattr(request.app.state, "host_store", None),
-            sandbox_config=getattr(request.app.state, "sandbox_config", None),
+            host_store=host_store,
+            sandbox_config=sandbox_config,
             viewer_id=user_id,
             request=request,
             prefetched=extras,
         )
         snapshot.side_chat_allowed = side_chat_ok
+        # The session list also reads the stored pending count, which stays stale
+        # when a prompt is resolved on a replica that never recorded it.
+        tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
+        if bound_runner_connection(tunnel_registry, conv.runner_id) is not None and (
+            pending_elicitations.count_for(conv.id) != (conv.pending_elicitation_count or 0)
+        ):
+            session_live_state.reconcile_pending_count(
+                conv.id, conv.pending_elicitation_count, runner_id=conv.runner_id
+            )
         return snapshot
 
     @router.get(
@@ -2695,14 +2951,20 @@ def register_core_routes(
         """
         response.headers["Cache-Control"] = "no-store"
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None:
-            raise _session_not_found()
+
+        def _read_labels_conv() -> Conversation:
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = access.conversation
+                if conv is None:
+                    conv = conversation_store.get_conversation(session_id)
+                if conv is None:
+                    raise _session_not_found()
+                return conv
+
+        conv = await asyncio.to_thread(_read_labels_conv)
         return SessionLabelsResponse(
             id=conv.id,
             # Collapse per-user pin keys for this caller (never leak another
@@ -2771,6 +3033,8 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
+        host_id: str | None = Query(default=None),
+        updated_after: int | None = Query(default=None, ge=0),
     ) -> dict[str, Any]:
         """
         List sessions with cursor-based pagination.
@@ -2856,6 +3120,7 @@ def register_core_routes(
         # disabled entirely — no auth_provider).
         user_id = _require_user(request, auth_provider)
         normalized_query = search_query if search_query else None
+        normalized_host_id = host_id if host_id else None
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
         #   because owner-level implies access.
@@ -2907,45 +3172,47 @@ def register_core_routes(
             include_archived_param = include_archived
             archived_only_param = False
 
+        def _list_store_page(page_limit: int) -> PagedList[Conversation]:
+            return conversation_store.list_conversations(
+                limit=page_limit,
+                after=after,
+                before=before,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                accessible_by=accessible_by_param,
+                owned_by=owned_by_param,
+                shared_only=shared_only_param,
+                has_agent_id=True,
+                # The store treats ``None`` as "no kind filter"; the API
+                # spells that ``kind=any`` to keep the param required-ish
+                # and pattern-validated.
+                kind=None if kind == "any" else kind,
+                order=order,
+                sort_by=sort_by,
+                search_query=normalized_query,
+                search_scope=search_scope,
+                include_archived=include_archived_param,
+                archived_only=archived_only_param,
+                project=project,
+                pinned=pinned,
+                # Pins are per-user: filter to the caller's own pin key.
+                pinned_owner=user_id,
+                host_id=normalized_host_id,
+                updated_after=updated_after,
+            )
+
         def _read_page() -> _SessionPageReads:
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
             with shared_read_scope():
-                page = conversation_store.list_conversations(
-                    limit=limit,
-                    after=after,
-                    before=before,
-                    agent_id=agent_id,
-                    agent_name=agent_name,
-                    accessible_by=accessible_by_param,
-                    owned_by=owned_by_param,
-                    shared_only=shared_only_param,
-                    has_agent_id=True,
-                    # The store treats ``None`` as "no kind filter"; the API
-                    # spells that ``kind=any`` to keep the param required-ish
-                    # and pattern-validated.
-                    kind=None if kind == "any" else kind,
-                    order=order,
-                    sort_by=sort_by,
-                    search_query=normalized_query,
-                    search_scope=search_scope,
-                    include_archived=include_archived_param,
-                    archived_only=archived_only_param,
-                    project=project,
-                    pinned=pinned,
-                    # Pins are per-user: filter to the caller's own pin key.
-                    pinned_owner=user_id,
+                page = (
+                    _list_store_page(limit)
+                    if include_side_chats
+                    else _list_page_without_side_chats(
+                        _list_store_page, limit, allow_reread=before is None
+                    )
                 )
-                # Side chats surface only as Workspace-rail tabs, so drop any
-                # side-chat-labeled fork from the sidebar list (it is still a
-                # normal session, just not listed as a top-level one here).
-                if not include_side_chats:
-                    page.data = [
-                        conv
-                        for conv in page.data
-                        if SIDE_CHAT_LABEL_KEY not in (conv.labels or {})
-                    ]
                 boundary_row = page.data[-1] if page.data else None
                 page_boundary = (
                     {
@@ -3032,6 +3299,7 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 liveness_lookup=liveness_lookup,
                 host_store=getattr(request.app.state, "host_store", None),
+                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
                 # Only an owner's read may settle a row.
                 may_settle=lambda conv, perms=perms_by_conv: (
                     permission_store is None
@@ -3114,12 +3382,6 @@ def register_core_routes(
             return {}
         return comment_store.get_comments_fingerprints(conv_ids)
 
-    async def _comments_fingerprints_for(
-        conv_ids: list[str],
-    ) -> dict[str, CommentsFingerprint]:
-        """Threaded :func:`_comments_fingerprints_sync` for the updates stream."""
-        return await asyncio.to_thread(_comments_fingerprints_sync, conv_ids)
-
     pull_request_store = server_prs.open_store(conversation_store)
 
     def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
@@ -3140,25 +3402,6 @@ def register_core_routes(
             rollback_shared_reads()
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
-
-    async def _pull_requests_for(
-        conv_ids: list[str],
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """
-        Batch-fetch each session's first linked pull request in one query.
-
-        Shared by the ``GET /v1/sessions`` page builder and
-        ``WS /v1/sessions/updates``, so a PR the host reports reaches the
-        sidebar and canvas through the stream's diff. Listed sessions the
-        server hasn't imported, or whose first open PR is stale, are
-        refreshed from their runner or host in the background.
-
-        :param conv_ids: Session ids to summarize, e.g. ``["conv_abc123"]``.
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced; the map is empty without PR storage.
-        """
-        summaries = await asyncio.to_thread(_pull_request_summaries_sync, conv_ids)
-        return _pull_requests_from_summaries(summaries)
 
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
@@ -3216,63 +3459,96 @@ def register_core_routes(
         """
         if not watched:
             return []
-        if permission_store is not None:
-            perms_by_conv = await asyncio.to_thread(permission_store.list_for_sessions, watched)
-            user_is_admin = (
-                await asyncio.to_thread(permission_store.is_admin, user_id)
-                if user_id is not None
-                else False
-            )
-            accessible = [
-                cid
-                for cid in watched
-                if _permission_level_from_grants(
-                    user_id, perms_by_conv.get(cid, []), user_is_admin
+
+        def _read_watched() -> (
+            tuple[
+                list[Conversation],
+                dict[str, SessionFamily],
+                dict[str, list[SessionPermission]],
+                bool,
+                dict[str, Agent],
+                dict[str, list[str]],
+                dict[str, CommentsFingerprint],
+                dict[str, SessionSummary],
+                dict[str, SessionLiveness] | None,
+            ]
+            | None
+        ):
+            # One read-only burst over a single pool checkout per engine for the
+            # whole watch-set rescan (access, rows, families, enrichments, liveness).
+            with shared_read_scope():
+                if permission_store is not None:
+                    perms_by_conv = permission_store.list_for_sessions(watched)
+                    user_is_admin = (
+                        permission_store.is_admin(user_id) if user_id is not None else False
+                    )
+                    accessible = [
+                        cid
+                        for cid in watched
+                        if _permission_level_from_grants(
+                            user_id, perms_by_conv.get(cid, []), user_is_admin
+                        )
+                        is not None
+                    ]
+                else:
+                    perms_by_conv = {}
+                    user_is_admin = False
+                    accessible = list(watched)
+                if not accessible:
+                    return None
+                by_id = conversation_store.get_conversations(accessible)
+                convs = [
+                    conv
+                    for cid in accessible
+                    if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
+                ]
+                if not convs:
+                    return None
+                from omnigent.server.session_families import project_families
+
+                convs, family_info = project_families(
+                    conversation_store, permission_store, convs, user_id
                 )
-                is not None
-            ]
-        else:
-            perms_by_conv = {}
-            user_is_admin = False
-            accessible = list(watched)
-        if not accessible:
+                conv_ids = [c.id for c in convs]
+                agents_by_id = _session_agents(convs)
+                child_ids_by_parent = conversation_store.list_child_conversation_ids_by_parent(
+                    conv_ids
+                )
+                comments_fingerprints = _comments_fingerprints_sync(conv_ids)
+                pull_request_summaries = _pull_request_summaries_sync(conv_ids)
+                liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+                return (
+                    convs,
+                    family_info,
+                    perms_by_conv,
+                    user_is_admin,
+                    agents_by_id,
+                    child_ids_by_parent,
+                    comments_fingerprints,
+                    pull_request_summaries,
+                    liveness,
+                )
+
+        watched_reads = await asyncio.to_thread(_read_watched)
+        if watched_reads is None:
             return []
-
-        def _load_sessions(ids: list[str]) -> list[Conversation]:
-            """Bulk-load the accessible conversations that are sessions
-            (non-null ``agent_id``) in one batched store call, preserving
-            the caller's id order for deterministic output."""
-            by_id = conversation_store.get_conversations(ids)
-            return [
-                conv
-                for cid in ids
-                if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
-            ]
-
-        convs = await asyncio.to_thread(_load_sessions, accessible)
-        if not convs:
-            return []
-        from omnigent.server.session_families import project_families
-
-        convs, family_info = await asyncio.to_thread(
-            project_families, conversation_store, permission_store, convs, user_id
-        )
-        conv_ids = [c.id for c in convs]
         (
-            agent_metadata,
+            convs,
+            family_info,
+            perms_by_conv,
+            user_is_admin,
+            agents_by_id,
             child_ids_by_parent,
             comments_fingerprints,
-            pull_requests,
-        ) = await asyncio.gather(
-            asyncio.to_thread(_session_agent_metadata, convs),
-            asyncio.to_thread(
-                conversation_store.list_child_conversation_ids_by_parent,
-                conv_ids,
-            ),
-            _comments_fingerprints_for(conv_ids),
-            _pull_requests_for(conv_ids),
+            pull_request_summaries,
+            liveness,
+        ) = watched_reads
+        conv_ids = [c.id for c in convs]
+        # Harness resolution may load agent bundles, so it runs after the scope closes.
+        agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
+            _session_agent_metadata, convs, agents_by_id
         )
-        agent_names_by_id, harnesses_by_id = agent_metadata
+        pull_requests = _pull_requests_from_summaries(pull_request_summaries)
         open_questions.restore(convs)
         pending_counts = pending_elicitations.counts_for(conv_ids)
         items = [
@@ -3296,7 +3572,7 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        await _apply_liveness_to_items(items, liveness_lookup)
+        await _apply_liveness_to_items(items, liveness_lookup, prefetched=liveness)
         # Full-row dumps (every field, nulls included) — NOT exclude_none. The
         # stream is a diff source: the client overlays these onto its cached
         # rows, so a field that cleared to null must arrive as an explicit null
@@ -3735,6 +4011,11 @@ def register_core_routes(
             return AutomaticSessionRenameResponse(renamed=False, reason="no_seed")
         if conv.title != seed_title:
             return AutomaticSessionRenameResponse(renamed=False, reason="title_changed")
+        # A run's workflow name isn't a seed, even when its first message reads the same.
+        if await asyncio.to_thread(
+            titled_for_workflow_run, conversation_store, session_id, conv.title
+        ):
+            return AutomaticSessionRenameResponse(renamed=False, reason="title_changed")
         updated = await asyncio.to_thread(
             conversation_store.rename_conversation_if_title_matches,
             session_id,
@@ -3863,6 +4144,11 @@ def register_core_routes(
         # resolved (strictest requested) level gates them all with no redundant
         # second permission-store read.
         set_project = "project_id" in body.model_fields_set
+        set_nest = "nest_source_id" in body.model_fields_set
+        if set_nest and body.model_fields_set != {"nest_source_id"}:
+            raise OmnigentError(
+                "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
+            )
         set_launch_args = (
             body.terminal_launch_args is not None
             or body.permission_mode is not None
@@ -3874,12 +4160,15 @@ def register_core_routes(
                 # Launch args and runner binding decide what runs on the host.
                 refuse_machine_request("change a session's launch settings or runner")
         set_share_workspace = "share_workspace_files" in body.model_fields_set
-        pin_only = body.model_fields_set == {"labels"} and set(body.labels or {}) == {
-            PINNED_LABEL_KEY
-        }
-        if pin_only:
+        # Mute is a per-viewer preference like a pin, so it needs only READ too.
+        viewer_preference_only = (
+            body.model_fields_set == {"labels"}
+            and bool(body.labels)
+            and set(body.labels) <= {PINNED_LABEL_KEY, MUTED_LABEL_KEY}
+        )
+        if viewer_preference_only:
             required_level = LEVEL_READ
-        elif body.archived is not None or set_project or set_launch_args:
+        elif body.archived is not None or set_project or set_nest or set_launch_args:
             required_level = LEVEL_OWNER
         elif set_share_workspace:
             required_level = LEVEL_MANAGE
@@ -3903,6 +4192,7 @@ def register_core_routes(
                 require_archive_outside_source_lineage, request, session_id, conversation_store
             )
         if body.archived is True:
+            await _require_archive_spares_source_runner(request, session_id, conversation_store)
             await _require_archive_teardown_replica(request, session_id, conversation_store)
         if body.runner_id is not None and permission_store is not None:
             if not check_session_access(
@@ -3915,11 +4205,27 @@ def register_core_routes(
                 )
         if body.labels:
             _reject_server_reserved_label_seed(body.labels)
+            # Agent-tool PATCHes carry ORCHESTRATION_SOURCE_HEADER; refuse
+            # policy-owned cost_control.* and sandbox-bypass keys even when the
+            # request rides the caller's bound runner tunnel token.
+            is_agent_tool_write = ORCHESTRATION_SOURCE_HEADER in request.headers
+            if is_agent_tool_write and _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in body.labels:
+                raise OmnigentError(
+                    f"label {_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY!r} cannot be set "
+                    "by agent session tools",
+                    code=ErrorCode.FORBIDDEN,
+                )
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
             _reserved_labels = reserved_cost_control_keys(body.labels)
             if _reserved_labels:
+                if is_agent_tool_write:
+                    raise OmnigentError(
+                        f"label {_reserved_labels[0]!r} is policy-owned and cannot be set "
+                        "by agent session tools",
+                        code=ErrorCode.FORBIDDEN,
+                    )
                 _conv_for_reserved = await asyncio.to_thread(
                     conversation_store.get_conversation, session_id
                 )
@@ -4087,6 +4393,8 @@ def register_core_routes(
         # through to the delete-clear loop below under the per-user key.
         if PINNED_LABEL_KEY in labels_to_set:
             labels_to_set[pinned_label_key(user_id)] = labels_to_set.pop(PINNED_LABEL_KEY)
+        if MUTED_LABEL_KEY in labels_to_set:
+            labels_to_set[muted_label_key(user_id)] = labels_to_set.pop(MUTED_LABEL_KEY)
         if requested_codex_collaboration_mode is not None:
             labels_to_set[_CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY] = (
                 requested_codex_collaboration_mode
@@ -4230,6 +4538,9 @@ def register_core_routes(
             # claims the session meanwhile keeps its claim.
             if body.runner_id == "":
                 try:
+                    recoverer = getattr(request.app.state, "host_session_recoverer", None)
+                    if recoverer is not None:
+                        await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
                     if profile_catalog is not None:
                         await asyncio.to_thread(
                             profile_catalog.reassign_runner,
@@ -4307,6 +4618,9 @@ def register_core_routes(
                             host_id=runner_hosts[0] if len(runner_hosts) == 1 else None,
                             host_type="external",
                         )
+                    recoverer = getattr(request.app.state, "host_session_recoverer", None)
+                    if recoverer is not None and runner_id != conv.runner_id:
+                        await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
                     handled = profile_catalog is not None and await asyncio.to_thread(
                         profile_catalog.reassign_runner,
                         conv,
@@ -4379,6 +4693,9 @@ def register_core_routes(
                                 "/v1/sessions", json=body, timeout=10.0
                             ),
                             payload_options=lambda: {"suppress_recovery_turn": side_chat},
+                            autocompact_tokens=getattr(
+                                request.app.state, "autocompact_tokens", None
+                            ),
                         )
                     except (httpx.HTTPError, ConnectionError):
                         # ConnectionError covers a tunnel close mid-POST
@@ -4571,6 +4888,66 @@ def register_core_routes(
                     )
                     if owned is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if set_nest:
+            from omnigent.server.session_orchestration import require_owned_session
+
+            if user_id is None or permission_store is None:
+                raise OmnigentError("Moving sessions requires an owner", code=ErrorCode.FORBIDDEN)
+            if body.nest_source_id is not None and not request.app.state.feature_flags.enabled(
+                Feature.SIBLING_SESSIONS
+            ):
+                raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
+            for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
+                if participant_id is None:
+                    continue
+                await asyncio.to_thread(
+                    require_owned_session,
+                    participant_id,
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                )
+            await asyncio.to_thread(
+                conversation_store.set_session_nest,
+                session_id,
+                body.nest_source_id,
+                user_id=user_id,
+            )
+        # Archiving or closing a claude-cloud session must stop its remote claude.ai session
+        # before committing the archive/close so a failed stop (offline runner, API error) is
+        # reported to the caller naming the remote session instead of succeeding silently.
+        remote_session_ended = False
+        lifecycle_id = normalize_uuid(session_id) or session_id
+        self_archive = (
+            normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER)) == lifecycle_id
+        )
+        if body.archived is True and not self_archive:
+            archive_conv = conv
+            if archive_conv is None:
+                archive_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id
+                )
+            if archive_conv is not None and not archive_conv.archived:
+                from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+                from omnigent.server.session_ended import stop_remote_session_or_raise
+
+                try:
+                    archive_harness = _resolve_harness(archive_conv, agent_store=agent_store)
+                except Exception:
+                    # An unreadable spec bundle must not block archiving the session.
+                    _logger.warning(
+                        "Could not resolve harness of %s on archive; skipping remote stop",
+                        session_id,
+                        exc_info=True,
+                    )
+                    archive_harness = None
+                if archive_harness == CLOUD_SESSION_HARNESS:
+                    remote_session_ended = await stop_remote_session_or_raise(
+                        archive_conv,
+                        runner_router=runner_router,
+                        agent_store=agent_store,
+                        conversation_store=conversation_store,
+                    )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -4868,6 +5245,7 @@ def register_core_routes(
             )
             if not filed:
                 raise _session_not_found()
+            activity_metrics.invalidate_session_context(session_id)
         if body.archived is not None:
             await asyncio.to_thread(
                 conversation_store.update_conversation, session_id, archived=body.archived
@@ -4891,8 +5269,9 @@ def register_core_routes(
                 delete_worktree=body.delete_worktree,
                 host_store=getattr(request.app.state, "host_store", None),
                 sandbox_config=getattr(request.app.state, "sandbox_config", None),
-                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
-                == lifecycle_id,
+                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
+                after_turn=self_archive,
+                skip_session_ended=remote_session_ended,
             )
         elif body.archived is False:
             # Cancel local teardown immediately; the deferred flag check handles
@@ -4905,12 +5284,17 @@ def register_core_routes(
         # so without this an empty string would linger as a stored value.
         # The pinned key was rewritten to the caller's per-user key above, so
         # clear that one (not the canonical bare key) on an empty value.
-        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id)):
+        labels_mutated = False
+        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id), muted_label_key(user_id)):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
+                labels_mutated = True
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+            labels_mutated = True
+        if labels_mutated:
+            activity_metrics.invalidate_session_context(session_id)
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
         if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
@@ -6004,6 +6388,8 @@ def register_core_routes(
             }
             for key in stale_labels:
                 await _settled_write(session_id, conversation_store.delete_label, session_id, key)
+            if stale_labels:
+                activity_metrics.invalidate_session_context(session_id)
             await _schedule_managed_launch(
                 request,
                 session_id=session_id,
@@ -6081,15 +6467,6 @@ def register_core_routes(
         )
 
     # ── Continuing a session's work in another session ──────────
-
-    # Moves into a continuation still running after their request was cancelled.
-    _continuation_tasks: set[asyncio.Task[str]] = set()
-
-    def _forget_continuation(done: asyncio.Task[str]) -> None:
-        """Drop a finished move; its failure was reported to a waiting request."""
-        _continuation_tasks.discard(done)
-        if not done.cancelled():
-            done.exception()  # Retrieved, so an abandoned request's failure is not re-logged.
 
     async def _continue_session_in_fork(
         request: Request,
@@ -6392,10 +6769,7 @@ def register_core_routes(
         # back) even if the request is cancelled, e.g. by a client disconnect,
         # so a cancellation never strands a half-made successor; meanwhile the
         # move guard refuses a retry.
-        task = asyncio.create_task(move(), name=f"continue-{source.id}")
-        _continuation_tasks.add(task)
-        task.add_done_callback(_forget_continuation)
-        return await asyncio.shield(task)
+        return await _finish_despite_cancellation(move(), name=f"continue-{source.id}")
 
     async def clear_session_into_fresh_session(
         request: Request,

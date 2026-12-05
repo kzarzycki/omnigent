@@ -33,6 +33,7 @@ from omnigent.server.auth import (
     AuthProvider,
     effective_admin,
     local_single_user_enabled,
+    session_admin,
 )
 from omnigent.server.permissions import (
     check_session_access,
@@ -64,6 +65,35 @@ def get_user_id(
     if auth_provider is None:
         return None
     return auth_provider.get_user_id(request)
+
+
+def require_human_caller(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    *,
+    action: str,
+) -> None:
+    """Refuse a request an agent's runner made, so only the signed-in person can do ``action``.
+
+    A runaway agent holds its runner's credentials: a bearer minted for the runner (which
+    signs in as the session owner), and the tunnel-token and source-session headers it adds
+    to its own calls. None of them may lift a circuit-breaker fence, snooze it or loosen its
+    limits.
+
+    :param request: The incoming request.
+    :param auth_provider: The server's auth provider; ``None`` when auth is off.
+    :param action: What the caller tried, e.g. ``"Resuming a fenced session"``.
+    :raises OmnigentError: 403 when the request carries a runner credential.
+    """
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    if request_from_agent(request) or (
+        auth_provider is not None and auth_provider.is_runner_credential(request)
+    ):
+        raise OmnigentError(
+            f"{action} is reserved for the session's owner; an agent's runner cannot do it",
+            code=ErrorCode.FORBIDDEN,
+        )
 
 
 def attribution_user(user_id: str | None) -> str | None:
@@ -348,7 +378,7 @@ def require_access_and_level_sync(
         # check_session_access's admin short-circuit, which never reads the
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
-        if effective_admin(access.is_admin):
+        if session_admin(access.is_admin):
             return SessionAccess(level=level, conversation=None)
 
         conv = conversation_store.get_conversation(conversation_id)

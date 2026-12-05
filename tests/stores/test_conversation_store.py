@@ -270,6 +270,35 @@ def test_fork_drops_the_automation_run_label(
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
 
 
+def test_worker_finds_its_creator_run_by_the_stored_creator_id(db_uri: str) -> None:
+    """A store that names sessions by other ids still gives a worker its creator's run."""
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    )
+
+    class ExternalIdStore(SqlAlchemyConversationStore):
+        def __init__(self, uri: str) -> None:
+            super().__init__(uri)
+            self.stored_ids: dict[str, str] = {}
+
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return self.stored_ids.get(conversation_id, conversation_id)
+
+    store = ExternalIdStore(db_uri)
+    run_id = "0123456789abcdef0123456789abcdef"
+    source = store.create_conversation(
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1", SCHEDULED_TASK_RUN_LABEL_KEY: run_id}
+    )
+    store.stored_ids["1001"] = source.id
+
+    worker = store.create_conversation(labels={CREATED_BY_SESSION_LABEL_KEY: "1001"})
+
+    assert worker.labels[CREATED_BY_SESSION_LABEL_KEY] == "1001"
+    assert worker.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == "st_1"
+    assert worker.labels[SCHEDULED_TASK_RUN_LABEL_KEY] == run_id
+
+
 def test_fork_drops_sandbox_repo_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -370,13 +399,13 @@ def test_fork_drops_per_repo_sandbox_labels(
     assert not any(k.startswith(f"{MANAGED_REPO_LABEL_KEY}.") for k in fork.labels)
 
 
-def test_fork_drops_per_user_pin_labels(
+def test_fork_drops_per_user_pin_and_mute_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """A fork is a NEW conversation, so it must not inherit the source's pins:
-    neither the forker's nor any other user's per-user pin key rides along
-    (those keys have a dynamic suffix, so a prefix drop is required)."""
-    from omnigent.stores.conversation_store import pinned_label_key
+    """A fork is a NEW conversation, so it must not inherit the source's pins or
+    mutes: no user's per-user key rides along (those keys have a dynamic
+    suffix, so a prefix drop is required)."""
+    from omnigent.stores.conversation_store import muted_label_key, pinned_label_key
 
     source = conversation_store.create_conversation()
     conversation_store.set_labels(
@@ -384,6 +413,7 @@ def test_fork_drops_per_user_pin_labels(
         {
             pinned_label_key("alice"): "1721760000000",
             pinned_label_key("bob"): "1700000000000",
+            muted_label_key("alice"): "1",
             "kept": "yes",
         },
     )
@@ -393,6 +423,7 @@ def test_fork_drops_per_user_pin_labels(
     assert fork.labels["kept"] == "yes"
     assert pinned_label_key("alice") not in fork.labels
     assert pinned_label_key("bob") not in fork.labels
+    assert muted_label_key("alice") not in fork.labels
 
 
 def test_side_chats_page_by_parent_in_id_order(tmp_path: Path) -> None:
@@ -691,6 +722,188 @@ def test_get_conversations_keys_by_caller_spelling(
 
     assert set(result) == {asked}
     assert result[asked].title == "alpha"
+
+
+def test_touch_runner_liveness_debounces_and_invalidates_on_clear_and_bind(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``touch_runner_liveness`` halves steady-state 30s pings and resets on binds/clears."""
+    from omnigent.server.routes.runner_tunnel import PING_INTERVAL_S
+    from omnigent.stores.conversation_store import (
+        DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S,
+        RUNNER_LIVENESS_TTL_S,
+    )
+
+    assert DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S == 45
+    conv = conversation_store.create_conversation(title="runner-live")
+    assert conversation_store.set_runner_id(conv.id, "runner_debounce") is True
+
+    updates: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().lower().startswith("update"):
+            updates.append(statement)
+
+    event.listen(conversation_store._engine, "before_cursor_execute", record)
+    try:
+        # First stamp writes to DB.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1000)
+        assert len(updates) == 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1000  # type: ignore[union-attr]
+
+        # Within the 45s debounce window (including a 30s steady-state ping): skipped.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1030)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1044)
+        assert len(updates) == 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1000  # type: ignore[union-attr]
+
+        # At the 45s boundary: writes to DB.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1045)
+        assert len(updates) == 2
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1045  # type: ignore[union-attr]
+
+        # force=True bypasses debounce immediately.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1050, force=True)
+        assert len(updates) == 3
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1050  # type: ignore[union-attr]
+
+        # set_runner_id invalidates debounce so newly bound conversations get stamped.
+        conv2 = conversation_store.create_conversation(title="runner-live-2")
+        assert conversation_store.set_runner_id(conv2.id, "runner_debounce") is True
+        updates_before_touch = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1051)
+        assert len(updates) == updates_before_touch + 1
+        assert conversation_store.get_conversation(conv2.id).runner_last_seen == 1051  # type: ignore[union-attr]
+
+        # replace_runner_id invalidates debounce for the newly bound runner.
+        conv3 = conversation_store.create_conversation(
+            title="runner-live-3", runner_id="runner_old"
+        )
+        conversation_store.replace_runner_id(conv3.id, "runner_debounce")
+        updates_before_replace = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1052)
+        assert len(updates) == updates_before_replace + 1
+        assert conversation_store.get_conversation(conv3.id).runner_last_seen == 1052  # type: ignore[union-attr]
+
+        # create_conversation(runner_id=...) invalidates debounce for that runner.
+        conv4 = conversation_store.create_conversation(
+            title="runner-live-4", runner_id="runner_debounce"
+        )
+        updates_before_create = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1053)
+        assert len(updates) == updates_before_create + 1
+        assert conversation_store.get_conversation(conv4.id).runner_last_seen == 1053  # type: ignore[union-attr]
+
+        # clear_runner_liveness invalidates debounce so a fast reconnect stamps immediately.
+        conversation_store.clear_runner_liveness("runner_debounce", not_after=1053)
+        updates_before_reconnect = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1054)
+        assert len(updates) == updates_before_reconnect + 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1054  # type: ignore[union-attr]
+
+        # Steady-state tunnel ping cadence (30s): skips every second ping while keeping
+        # worst-case stamp age (60s) safely below RUNNER_LIVENESS_TTL_S (90s).
+        ping_s = int(PING_INTERVAL_S)
+        steady_conv = conversation_store.create_conversation(
+            title="runner-steady", runner_id="runner_steady"
+        )
+        updates.clear()
+        max_stamp_age = 0
+        for step in range(5):
+            now = 2000 + step * ping_s
+            conversation_store.touch_runner_liveness(["runner_steady"], now=now)
+            seen = conversation_store.get_conversation(steady_conv.id).runner_last_seen  # type: ignore[union-attr]
+            assert seen is not None
+            max_stamp_age = max(max_stamp_age, now - seen)
+        assert len(updates) == 3
+        assert max_stamp_age == ping_s
+        assert max_stamp_age + ping_s < RUNNER_LIVENESS_TTL_S
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", record)
+
+
+def test_get_conversation_lineage_avoids_metadata_and_decompression(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``get_conversation_lineage`` reads only 4 columns from ``conversations``."""
+    from omnigent.db import compression
+
+    snapshot_payload = {"provider": "example", "models": [{"id": f"m-{i}"} for i in range(50)]}
+    root = conversation_store.create_conversation(
+        title="root", inference_snapshot=snapshot_payload
+    )
+    child = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=root.id,
+        inference_snapshot=snapshot_payload,
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="grandchild",
+        parent_conversation_id=child.id,
+        inference_snapshot=snapshot_payload,
+    )
+    archived = conversation_store.create_conversation(
+        kind="sub_agent",
+        title="archived",
+        parent_conversation_id=root.id,
+        inference_snapshot=snapshot_payload,
+    )
+    conversation_store.set_labels(child.id, {"omnigent.ui": "terminal"})
+    conversation_store.update_conversation(archived.id, archived=True)
+
+    decode_calls: list[Any] = []
+    real_decode = compression.decode
+
+    def spy_decode(*args: Any, **kwargs: Any) -> Any:
+        decode_calls.append(args)
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(compression, "decode", spy_decode)
+
+    statements: list[str] = []
+
+    def record_query(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement.lower())
+
+    dashed_child = str(uuid.UUID(child.id))
+    prefixed_grandchild = f"conv_{grandchild.id}"
+    missing_id = "5eca720dc2bc6cdc3a99028d7bd0f917"
+
+    event.listen(conversation_store._engine, "before_cursor_execute", record_query)
+    try:
+        result = conversation_store.get_conversation_lineage(
+            [root.id, dashed_child, prefixed_grandchild, archived.id, missing_id, root.id]
+        )
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", record_query)
+
+    reads = [stmt for stmt in statements if stmt.startswith("select")]
+    assert len(reads) == 1
+    assert "omnigent_conversation_metadata" not in reads[0]
+    assert "conversation_labels" not in reads[0]
+    assert decode_calls == []
+
+    assert set(result) == {root.id, dashed_child, prefixed_grandchild, archived.id}
+    assert result[root.id].kind == "default"
+    assert result[root.id].parent_conversation_id is None
+    assert result[root.id].root_conversation_id == root.id
+    assert result[root.id].archived is False
+
+    assert result[dashed_child].id == child.id
+    assert result[dashed_child].kind == "sub_agent"
+    assert result[dashed_child].parent_conversation_id == root.id
+    assert result[dashed_child].root_conversation_id == root.id
+    assert result[dashed_child].archived is False
+
+    assert result[prefixed_grandchild].id == grandchild.id
+    assert result[prefixed_grandchild].parent_conversation_id == child.id
+    assert result[prefixed_grandchild].root_conversation_id == root.id
+
+    assert result[archived.id].archived is True
+    assert conversation_store.get_conversation_lineage([]) == {}
 
 
 def test_list_latest_message_items_for_conversations(
@@ -1244,15 +1457,19 @@ def test_append_encodes_item_data_in_one_batch_call(db_uri: str) -> None:
     assert [item.data.content[0]["text"] for item in read_back] == texts
 
 
+@pytest.mark.parametrize("recovering", [False, True])
 def test_append_retry_reuses_prepared_id_and_encoded_payload(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    recovering: bool,
 ) -> None:
     """A serialization replay repeats SQL, not ID generation or encoding."""
     from contextlib import contextmanager
     from unittest.mock import MagicMock
 
     from sqlalchemy.exc import DBAPIError
+
+    from omnigent.session_recovery import RECOVERY_PROMPT, SessionRecovery
 
     class SerializationFailure(Exception):
         sqlstate = "40001"
@@ -1296,6 +1513,11 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     )
     store = RecordingStore(db_uri)
     conv = store.create_conversation()
+    recovery = SessionRecovery(
+        "a" * 32, "runner", 100, phase="dispatching", attempts=1, attempt_id="attempt"
+    )
+    if recovering:
+        assert store.replace_session_recovery(conv.id, None, recovery)
     retrying_maker = RetryOnceMaker(store._conv_session_immediate)
     store._conv_session_immediate = retrying_maker
     statements: list[str] = []
@@ -1320,7 +1542,12 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
                     response_id="resp_retry",
                     data=MessageData(
                         role="user",
-                        content=[{"type": "input_text", "text": "retry once"}],
+                        content=[
+                            {
+                                "type": "input_text",
+                                "text": RECOVERY_PROMPT if recovering else "retry once",
+                            }
+                        ],
                     ),
                 )
             ],
@@ -1336,6 +1563,8 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     assert id_calls == 1
     assert store.encode_calls == 1
     assert persisted.id == item_id
+    assert persisted.data.is_meta is recovering
+    assert store.get_session_recovery(conv.id) == (recovery if recovering else None)
     assert [item.id for item in store.list_items(conv.id).data] == [item_id]
 
 
@@ -7457,6 +7686,9 @@ def test_instance_scoped_label_keys_match_harness_constants() -> None:
     forks would re-inherit the source's bridge. Importing the real
     constants here makes that rename fail loudly at test time.
     """
+    from omnigent.harnesses.antigravity_native.bridge import (
+        ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+    )
     from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
     from omnigent.stores.conversation_store import _INSTANCE_SCOPED_LABEL_KEYS
@@ -7465,6 +7697,7 @@ def test_instance_scoped_label_keys_match_harness_constants() -> None:
     # miss means a rename slipped past the store's hard-coded literal.
     assert BRIDGE_ID_LABEL_KEY in _INSTANCE_SCOPED_LABEL_KEYS
     assert CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in _INSTANCE_SCOPED_LABEL_KEYS
+    assert ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY in _INSTANCE_SCOPED_LABEL_KEYS
 
 
 def test_fork_only_dropped_label_keys_match_sandbox_repo_constant() -> None:
@@ -10868,10 +11101,12 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert store.get_conversation(replacement.id).project_id is None
     assert all(member.project_id == project_id for member in store.get_session_family(later.id))
     candidate = store.create_conversation()
-    with pytest.raises(OmnigentError, match="another family"):
-        store.add_new_sibling(replacement.id, candidate.id, user_id=user_id)
-    assert store.get_conversation(replacement.id).family_id is None
-    assert store.get_conversation(candidate.id).family_id is None
+    store.add_new_sibling(replacement.id, candidate.id, user_id=user_id)
+    assert (
+        store.get_conversation(candidate.id).family_id
+        == store.get_conversation(replacement.id).family_id
+    )
+    assert store.get_conversation(candidate.id).family_id != source.id
 
     another = store.create_conversation()
     another_sibling = store.create_conversation(labels={"omni_project": "Other project"})
@@ -11005,6 +11240,66 @@ def test_failed_family_membership_preserves_source_pin(
         assert pinned_label_key("alice") not in member.labels
     store.set_family_pin(source.id, "", user_id="alice")
     assert not store.list_conversations(pinned=True, pinned_owner="alice").data
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_move_one_session_between_nests(request, store_name, monkeypatch):
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
+
+    store = request.getfixturevalue(store_name)
+    clock = [100]
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: clock[0]
+    )
+    moved = store.create_conversation(host_id="b" * 32, runner_id="c" * 32, workspace="/workspace")
+    clock[0] = 200
+    head = store.create_conversation()
+    peer = store.create_conversation()
+    store.add_new_sibling(head.id, peer.id, user_id="owner")
+    store.set_conversation_project(head.id, "a" * 32)
+    store.set_family_pin(head.id, "123", user_id="owner")
+    store.set_session_nest(moved.id, head.id, user_id="owner")
+    saved = store.get_conversation(moved.id)
+    assert saved.family_id == head.id and saved.project_id == "a" * 32
+    assert saved.labels[family_pinned_label_key("owner")] == "123"
+    assert (saved.host_id, saved.runner_id, saved.root_conversation_id) == (
+        moved.host_id,
+        moved.runner_id,
+        moved.root_conversation_id,
+    )
+    assert store.get_session_family(moved.id)[0].id == head.id
+    store.set_family_pin(head.id, "234", user_id="owner")
+    store.set_conversation_project(head.id, "d" * 32)
+    assert store.get_conversation(moved.id).project_id == "d" * 32
+    assert store.get_conversation(moved.id).labels[family_pinned_label_key("owner")] == "234"
+    other = store.create_conversation()
+    store.set_session_nest(moved.id, other.id, user_id="owner")
+    assert {row.id for row in store.get_session_family(head.id)} == {head.id, peer.id}
+    assert family_pinned_label_key("owner") not in store.get_conversation(moved.id).labels
+    store.set_session_nest(other.id, None, user_id="owner")
+    assert store.get_conversation(other.id).family_id is None
+    store.set_labels(other.id, {pinned_label_key("owner"): "345"})
+    fresh = store.create_conversation()
+    store.add_new_sibling(other.id, fresh.id, user_id="owner")
+    assert store.get_conversation(fresh.id).labels[family_pinned_label_key("owner")] == "345"
+    assert store.get_conversation(fresh.id).family_id != store.get_conversation(moved.id).family_id
+    child = store.create_conversation(parent_conversation_id=head.id)
+    with pytest.raises(OmnigentError):
+        store.set_session_nest(child.id, head.id, user_id="owner")
+    assert store.get_conversation(child.id).family_id is None
+
+    # Another creation can commit after this caller reads the standalone source.
+    later = store.create_conversation()
+    get_conversation = store.get_conversation
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store,
+            "get_conversation",
+            lambda session_id: head if session_id == head.id else get_conversation(session_id),
+        )
+        store.add_new_sibling(head.id, later.id, user_id="owner")
+    assert store.get_conversation(later.id).family_id == head.id
 
 
 @pytest.mark.parametrize("split_database", [False, True])

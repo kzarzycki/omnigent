@@ -337,6 +337,8 @@ class Conversation:
     live_status: str | None = None
     pending_elicitation_count: int | None = None
     runner_last_seen: int | None = None
+    # Store snapshot used to fence recovery against concurrently accepted input.
+    next_position: int | None = None
     background_work_running: bool | None = None
     background_work_lost_at: int | None = None
     blocked_on: str | None = None
@@ -392,6 +394,9 @@ class MessageData(BaseModel):
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param sender_session_id: Verified source session ID populated server-side
+        exclusively on ``session_message`` orchestration events; omitted when
+        ``None``.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
         Stored as given so clients can act on values added later; ``None``
@@ -405,6 +410,7 @@ class MessageData(BaseModel):
     is_meta: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    sender_session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -710,6 +716,13 @@ class ResourceEventData(BaseModel):
     resource: dict[str, Any] | None = None
 
 
+class TerminalCommandSubmission(BaseModel):
+    """Server-owned identity of the web submission consumed by a shell input."""
+
+    pending_id: str | None = None
+    stable_id: str | None = None
+
+
 class TerminalCommandData(BaseModel):
     """
     Data payload for a runner-side terminal command (``!cmd``) observed
@@ -734,6 +747,8 @@ class TerminalCommandData(BaseModel):
         ``None`` otherwise.
     """
 
+    # None is legacy; an empty identity explicitly consumed no web submission.
+    submission: TerminalCommandSubmission | None = None
     kind: Literal["input", "output"]
     input: str | None = None
     stdout: str | None = None

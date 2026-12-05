@@ -178,11 +178,12 @@ def validate_omnigent_executor(
     :param spec: The agent spec to check.
     :param result: Accumulator for any validation errors found.
     """
-    if spec.compaction is not None:
+    if spec.compaction is not None and not spec.compaction.is_autocompact_tokens_only():
         result.add(
             "compaction",
             f"not supported when executor.type is {OMNIGENT_EXECUTOR_TYPE!r}"
-            " — harness manages context internally",
+            " — harness manages context internally"
+            " (only compaction.autocompact_tokens is allowed)",
         )
     harness = spec.executor.config.get("harness")
     if "context_files" in spec.executor.config:

@@ -197,13 +197,17 @@ def record_host_harness_telemetry(
     enabled = payload.get("harness_telemetry_enabled") if isinstance(payload, dict) else None
     if not isinstance(enabled, bool):
         return
+    from omnigent.runtime import activity_metrics
+
     value = "on" if enabled else "off"
     if (conv.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == value:
+        activity_metrics.invalidate_session_context(conv.id, excluded=not enabled)
         return
     try:
         conversation_store.set_labels(conv.id, {HARNESS_TELEMETRY_LABEL_KEY: value})
     except Exception:
         logger.warning("could not save harness telemetry %s for %s", value, conv.id, exc_info=True)
+    activity_metrics.invalidate_session_context(conv.id, excluded=not enabled)
 
 
 def usage_metrics_excluded(

@@ -117,16 +117,18 @@ def _make_hello(
     name: str = "test-laptop",
     runners: list[str] | None = None,
     connection_id: str | None = None,
+    version: str = "0.1.0-test",
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
     :param name: Human-readable host name.
     :param runners: Live runner IDs, defaults to empty.
+    :param version: Host software version, e.g. ``"0.24.0"``.
     :returns: JSON-encoded hello frame string.
     """
     return encode_host_frame(
         HostHelloFrame(
-            version="0.1.0-test",
+            version=version,
             frame_protocol_version=1,
             name=name,
             runners=runners or [],
@@ -160,6 +162,7 @@ async def _send_hello_and_wait(
     name: str = "test-laptop",
     runners: list[str] | None = None,
     connection_id: str | None = None,
+    version: str = "0.1.0-test",
 ) -> None:
     """Send hello and wait for registration.
 
@@ -168,9 +171,13 @@ async def _send_hello_and_wait(
     :param host_id: Expected host_id in the registry.
     :param name: Host name for the hello frame.
     :param runners: Live runner IDs for the hello frame.
+    :param version: Host software version for the hello frame.
     """
     await communicator.send_input(
-        {"type": "websocket.receive", "text": _make_hello(name, runners, connection_id)},
+        {
+            "type": "websocket.receive",
+            "text": _make_hello(name, runners, connection_id, version),
+        },
     )
     await wait_for_tunnel_registration(communicator, registry, host_id)
 
@@ -640,6 +647,57 @@ async def test_host_replacement_names_retirement_without_inventing_close_code(
         await new.wait(timeout=budget(2.0))
         old.stop(exceptions=False)
         await asyncio.gather(old.future, return_exceptions=True)
+
+
+async def test_older_duplicate_host_cannot_replace_live_newer_host(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    """A forgotten older daemon sharing the host id must not take over launches."""
+    app, registry, store = host_app
+    current = await _connect_route(app, _TUNNEL_PATH)
+    stale = await _connect_route(app, _TUNNEL_PATH)
+    try:
+        await _send_hello_and_wait(
+            current,
+            registry,
+            name="current-host",
+            connection_id="current-host-socket",
+            version="0.24.0",
+        )
+        await stale.send_input(
+            {
+                "type": "websocket.receive",
+                "text": _make_hello(
+                    name="stale-host", connection_id="stale-host-socket", version="0.3.0"
+                ),
+            }
+        )
+
+        sent = await stale.receive_output(timeout=budget(1.0))
+        assert sent["type"] == "websocket.send"
+        error = decode_host_frame(sent["text"])
+        assert isinstance(error, HostConnectionErrorFrame)
+        assert error.stage == "duplicate_host"
+        assert error.retryable is False
+        assert "0.24.0" in error.error
+        assert "0.3.0" in error.error
+        close = await stale.receive_output(timeout=budget(1.0))
+        assert close["type"] == "websocket.close"
+        assert close.get("code") == 4009
+
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        assert conn.hello.connection_id == "current-host-socket"
+        assert conn.retirement_reason is None
+        host = store.get_host(_HOST_ID)
+        assert host is not None
+        assert host.name == "current-host"
+        assert store.is_online(_HOST_ID)
+    finally:
+        await current.send_input({"type": "websocket.disconnect", "code": 1000})
+        await current.wait(timeout=budget(2.0))
+        stale.stop(exceptions=False)
+        await asyncio.gather(stale.future, return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -2368,3 +2426,189 @@ async def test_malformed_mcp_tools_reply_returns_502(
     assert response.json() == {"detail": "host MCP tools lookup failed"}
     assert not conn.pending_mcp_tools
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_host_requests_recovery_without_blocking_tunnel(
+    db_uri: str, enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.frames import HostRecoverSessionsFrame
+
+    monkeypatch.setattr("omnigent.server.routes.host_tunnel.PING_INTERVAL_S", 0.02)
+    registry, store = HostRegistry(), HostStore(db_uri)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def recover(connection, runners):
+        calls.append((connection.host_id, runners))
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    app = FastAPI()
+    app.include_router(
+        create_host_tunnel_router(registry, store, on_session_recovery=recover), prefix="/v1"
+    )
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    hello = decode_host_frame(_make_hello())
+    assert isinstance(hello, HostHelloFrame)
+    hello.recover_interrupted_sessions = enabled
+    await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    request = {
+        "type": "websocket.receive",
+        "text": encode_host_frame(HostRecoverSessionsFrame(runners=["alive"])),
+    }
+    await comm.send_input(request)
+    if enabled:
+        await asyncio.wait_for(started.wait(), timeout=budget(2))
+    await comm.send_input(request)
+    await _receive_ping_and_pong(comm)
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2))
+    if enabled:
+        await asyncio.wait_for(cancelled.wait(), timeout=budget(2))
+        assert calls == [(_HOST_ID, ["alive"])]
+    else:
+        assert calls == []
+
+
+async def test_external_host_token_mint_connect_revoke_and_scope(db_uri: str) -> None:
+    """Mint, connect, reject wrong host, and revoke a non-expiring external host token."""
+    from fastapi.testclient import TestClient
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+    from omnigent.server.routes.hosts import create_hosts_router
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    class _HeaderAuth(AuthProvider):
+        def get_user_id(self, request) -> str | None:
+            return request.headers.get("x-test-user")
+
+    host_store = HostStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    host_registry = HostRegistry()
+    auth_provider = _HeaderAuth()
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(_request, exc: OmnigentError):
+        from starlette.responses import JSONResponse
+
+        status = 401 if exc.code is ErrorCode.UNAUTHORIZED else 400
+        return JSONResponse(status_code=status, content={"detail": exc.message})
+
+    app.include_router(
+        create_host_tunnel_router(host_registry, host_store, auth_provider=auth_provider),
+        prefix="/v1",
+    )
+    app.include_router(
+        create_hosts_router(
+            host_registry, host_store, conversation_store, auth_provider=auth_provider
+        ),
+        prefix="/v1",
+    )
+
+    host_id = "33333333444455556666777788889999"
+    other_host_id = "44444444555566667777888899990000"
+    client = TestClient(app)
+
+    # Unauthenticated mint is rejected.
+    assert client.post(f"/v1/hosts/{host_id}/token").status_code == 401
+
+    # Owner mints a non-expiring token.
+    mint = client.post(
+        f"/v1/hosts/{host_id}/token",
+        json={"name": "linux-worker"},
+        headers={"x-test-user": "alice@example.com"},
+    )
+    assert mint.status_code == 200
+    assert mint.headers.get("cache-control") == "no-store"
+    body = mint.json()
+    assert body["host_id"] == host_id
+    assert body["expires_at"] is None
+    raw_token = body["token"]
+    assert isinstance(raw_token, str) and len(raw_token) >= 32
+
+    # Managed sandbox host returns 409 on token mint/revoke.
+    sandbox_id = "55555555666677778888999900001111"
+    host_store.register_managed_host(
+        host_id=sandbox_id,
+        name="sb",
+        user_id="alice@example.com",
+        token="sb-tok",
+        provider="modal",
+        sandbox_id="sb-123",
+        token_expires_at=now_epoch() + 3600,
+    )
+    assert (
+        client.post(
+            f"/v1/hosts/{sandbox_id}/token",
+            headers={"x-test-user": "alice@example.com"},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.delete(
+            f"/v1/hosts/{sandbox_id}/token",
+            headers={"x-test-user": "alice@example.com"},
+        ).status_code
+        == 409
+    )
+
+    # Wrong host_id is refused before accept.
+    wrong_scope = _websocket_scope(f"/v1/hosts/{other_host_id}/tunnel")
+    wrong_scope["headers"] = [(MANAGED_HOST_TOKEN_HEADER.lower().encode(), raw_token.encode())]
+    wrong_comm = ApplicationCommunicator(app, wrong_scope)
+    await wrong_comm.send_input({"type": "websocket.connect"})
+    closed = await wrong_comm.receive_output(timeout=budget(1.0))
+    assert closed["type"] == "websocket.close"
+
+    # Matching host_id authenticates and registers as an external (non-managed) host.
+    scope = _websocket_scope(f"/v1/hosts/{host_id}/tunnel")
+    scope["headers"] = [(MANAGED_HOST_TOKEN_HEADER.lower().encode(), raw_token.encode())]
+    comm = ApplicationCommunicator(app, scope)
+    await comm.send_input({"type": "websocket.connect"})
+    accepted = await comm.receive_output(timeout=budget(1.0))
+    assert accepted["type"] == "websocket.accept"
+    await comm.send_input({"type": "websocket.receive", "text": _make_hello(name="linux-worker")})
+    await wait_for_tunnel_registration(comm, host_registry, host_id)
+    conn = host_registry.get(host_id)
+    assert conn is not None
+    assert conn.owner == "alice@example.com"
+    assert conn.registered_with_managed_token is False
+    assert conn.authenticated_with_host_token is True
+
+    # Non-owner cannot revoke.
+    assert (
+        client.delete(
+            f"/v1/hosts/{host_id}/token",
+            headers={"x-test-user": "bob@example.com"},
+        ).status_code
+        == 403
+    )
+
+    # Owner revokes on the same event loop: live tunnel closes with 4004 and reconnect is refused.
+    import httpx
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as async_client:
+        revoked = await async_client.delete(
+            f"/v1/hosts/{host_id}/token",
+            headers={"x-test-user": "alice@example.com"},
+        )
+    assert revoked.status_code == 200
+    assert revoked.json() == {"host_id": host_id, "revoked": True}
+    live_close = await comm.receive_output(timeout=budget(1.0))
+    assert live_close["type"] == "websocket.close"
+    assert live_close["code"] == 4004
+    await comm.send_input({"type": "websocket.disconnect", "code": 4004})
+
+    retry_comm = ApplicationCommunicator(app, scope)
+    await retry_comm.send_input({"type": "websocket.connect"})
+    retry_closed = await retry_comm.receive_output(timeout=budget(1.0))
+    assert retry_closed["type"] == "websocket.close"

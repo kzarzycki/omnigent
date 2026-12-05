@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shlex
+import stat
 import subprocess
 import threading
 from collections.abc import Callable
@@ -16,6 +17,7 @@ import pytest
 
 import omnigent.harnesses.antigravity_native.bridge as _mod
 from omnigent.harnesses.antigravity_native.bridge import (
+    _AGY_MCP_ALLOW_RULES,
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AntigravityNativeBridgeState,
@@ -33,6 +35,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     seed_isolated_agy_home,
     send_interaction_keys_via_tui,
     update_conversation_id,
+    write_agent_instructions,
     write_bridge_state,
     write_mcp_bridge_config,
     write_mcp_config,
@@ -818,6 +821,7 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_PASTE_SETTLE_S", 0.0)
     monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 0.3)
     monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(_mod, "_OVERLAY_DISMISS_TIMEOUT_S", 0.05)
     monkeypatch.setattr(_mod, "_VERIFY_PROBE_TIMEOUT_S", 0.05)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
@@ -1626,13 +1630,434 @@ def test_inject_user_message_via_tui_short_message_raises_when_not_submitted(
         inject_user_message_via_tui(bridge_dir, content="ok", timeout_s=0.5)
 
 
+@pytest.mark.parametrize(
+    ("pane", "expected"),
+    [
+        pytest.param(
+            "Context Usage\n"
+            + "─" * 40
+            + "\nSystem prompt: 12%\nMessages: 34%\n"
+            + "─" * 40
+            + "\nesc Close",
+            True,
+            id="context-overlay",
+        ),
+        pytest.param(
+            "Skills\n"
+            + "─" * 40
+            + "\n> my-skill\n  other-skill\n"
+            + "─" * 40
+            + "\n↑/↓ Navigate · Enter Select · esc Close",
+            True,
+            id="skill-picker-overlay",
+        ),
+        pytest.param(
+            "╭──────────────────────────────╮\n"
+            "│ Artifact Preview             │\n"
+            "│ esc Close                    │\n"
+            "╰──────────────────────────────╯",
+            True,
+            id="boxed-artifact-overlay",
+        ),
+        pytest.param(
+            "Assistant: The idle footer shows ? for shortcuts.\n"
+            "line 2\nline 3\nline 4\nline 5\n"
+            "Rewind\n" + "─" * 40 + "\n> Turn 2\n" + "─" * 40 + "\nEsc Close",
+            True,
+            id="overlay-with-stale-idle-marker-in-transcript",
+        ),
+        pytest.param("", False, id="empty-pane"),
+        pytest.param("> \n? for shortcuts", False, id="idle-composer"),
+        pytest.param("> \nesc to cancel", False, id="active-turn"),
+        pytest.param(
+            "Allow command?\n  ls -la\n1. Yes\n2. Allow for session\n3. Always allow\n4. No\n"
+            "Enter to confirm · esc to cancel",
+            False,
+            id="approval-dialog-with-cancel",
+        ),
+        pytest.param(
+            "Allow command?\n  ls -la\n1. Yes\n2. No\nEnter to select",
+            False,
+            id="approval-dialog-without-cancel",
+        ),
+        pytest.param(
+            "Assistant: We should handle esc Close overlays.\n"
+            "Allow command?\n  pytest tests/\n1. Yes\n2. No\nEnter to confirm",
+            False,
+            id="approval-dialog-with-esc-close-in-transcript",
+        ),
+        pytest.param(
+            "Notice: Press esc Close to exit the help screen.",
+            False,
+            id="prose-sentence-not-footer",
+        ),
+        pytest.param(
+            "─" * 40 + "\n> esc Close\n" + "─" * 40 + "\n? for shortcuts",
+            False,
+            id="user-draft-containing-esc-close",
+        ),
+        pytest.param(
+            "esc Close\n> \n? for shortcuts",
+            False,
+            id="esc-close-above-idle-composer",
+        ),
+        pytest.param(
+            "esc Close\n> \nesc to cancel",
+            False,
+            id="esc-close-above-active-turn",
+        ),
+        pytest.param(
+            "─" * 40 + "\n> esc Close\n" + "─" * 40,
+            False,
+            id="user-draft-esc-close-without-footer",
+        ),
+    ],
+)
+def test_is_dismissible_agy_overlay(pane: str, expected: bool) -> None:
+    """Only bottom-footer ``esc Close`` overlays without an active composer match."""
+    assert _mod._is_dismissible_agy_overlay(pane) is expected
+
+
+@pytest.mark.parametrize(
+    "overlay_pane",
+    [
+        pytest.param(
+            "Context Usage\n" + "─" * 40 + "\nTokens: 42%\n" + "─" * 40 + "\nesc Close",
+            id="context-overlay",
+        ),
+        pytest.param(
+            "Skills\n"
+            + "─" * 40
+            + "\n> my-skill\n  other-skill\n"
+            + "─" * 40
+            + "\n↑/↓ Navigate · Enter Select · esc Close",
+            id="skill-overlay",
+        ),
+    ],
+)
+def test_inject_user_message_via_tui_dismisses_open_overlay_before_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    overlay_pane: str,
+) -> None:
+    """An open ``esc Close`` overlay is dismissed with one Escape before pasting."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "Reply with overlay dismissed"
+    sep = "─" * 40
+    captured: list[list[str]] = []
+    # Model a brief repaint delay: overlay stays visible for one capture after Escape.
+    state = {"pane": overlay_pane, "escape_captures_left": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Close the overlay shortly after Escape, then model normal paste + submit."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if state["escape_captures_left"] > 0:
+                state["escape_captures_left"] -= 1
+                if state["escape_captures_left"] == 0:
+                    state["pane"] = f"{sep}\n> \n{sep}\n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            state["escape_captures_left"] = 2
+        if "paste-buffer" in cmd and "? for shortcuts" in state["pane"]:
+            state["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter" and content in state["pane"]:
+            state["pane"] = f"{sep}\n> \n{sep}\nesc to cancel"
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    escapes = [cmd for cmd in captured if cmd[-1] == "Escape"]
+    assert escapes == [["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Escape"]]
+    # Escape must precede draft-clear (C-a/C-k), load-buffer, paste-buffer, and Enter.
+    assert [cmd[-1] if "send-keys" in cmd else cmd[3] for cmd in captured] == [
+        "Escape",
+        "C-a",
+        "C-k",
+        "load-buffer",
+        "paste-buffer",
+        "Enter",
+    ]
+
+
+def test_inject_user_message_via_tui_does_not_dismiss_approval_dialog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """An approval/permission dialog is never dismissed with Escape."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    approval_pane = (
+        "Allow command?\n"
+        "  rm -rf /tmp/example\n"
+        "1. Yes\n"
+        "2. Allow commands starting with rm for this session\n"
+        "3. Always allow commands starting with rm\n"
+        "4. No\n"
+        "Enter to confirm"
+    )
+    escapes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Keep the approval dialog on screen and record any Escape key."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=approval_pane, stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=0.05)
+    assert escapes == [], "must never send Escape to an approval/permission dialog"
+
+
+def test_inject_user_message_via_tui_does_not_escape_active_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A running turn (``esc to cancel``) never receives Escape before a steer."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    tui = {"pane": "> \nesc to cancel"}
+    escapes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Model mid-turn steer while recording any Escape key."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+        if "paste-buffer" in cmd:
+            tui["pane"] = "> steer while running\nesc to cancel"
+        if cmd[-1] == "Enter":
+            tui["pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content="steer while running", timeout_s=0.5)
+    assert escapes == [], "must never send Escape during an active turn"
+
+
+def test_inject_user_message_via_tui_sends_single_escape_when_overlay_stays_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A stuck overlay gets at most one Escape and then fails loudly on render."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    stuck_overlay = "Context Usage\n" + "─" * 40 + "\nTokens: 42%\n" + "─" * 40 + "\nesc Close"
+    escapes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Keep the overlay open even after Escape."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=stuck_overlay, stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=0.1)
+    assert len(escapes) == 1, "must send Escape at most once for a stuck overlay"
+
+
+def test_inject_user_message_via_tui_waits_for_overlay_repaint_despite_stale_idle_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """
+    ``_dismiss_agy_overlay`` must wait for the overlay to finish repainting even
+    when a stale ``? for shortcuts`` string appears higher up in the transcript
+    (which would satisfy ``_wait_for_agy_prompt_ready``'s whole-pane check).
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "Paste after repaint completes"
+    sep = "─" * 40
+    overlay_with_stale_marker = (
+        "Assistant: Press ? for shortcuts to see help.\n"
+        "line 2\nline 3\nline 4\nline 5\n"
+        f"Context Usage\n{sep}\nTokens: 42%\n{sep}\nesc Close"
+    )
+    state = {"pane": overlay_with_stale_marker, "escape_captures_left": 0}
+    pasted_while_overlay_open: list[bool] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Keep the overlay visible for 2 captures after Escape, then repaint composer."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if state["escape_captures_left"] > 0:
+                state["escape_captures_left"] -= 1
+                if state["escape_captures_left"] == 0:
+                    state["pane"] = f"{sep}\n> \n{sep}\n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            state["escape_captures_left"] = 2
+        if "paste-buffer" in cmd:
+            overlay_still_open = "esc Close" in state["pane"]
+            pasted_while_overlay_open.append(overlay_still_open)
+            if not overlay_still_open:
+                state["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter" and content in state["pane"]:
+            state["pane"] = f"{sep}\n> \n{sep}\nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert pasted_while_overlay_open == [False]
+
+
+def test_inject_user_message_via_tui_dismisses_overlay_before_verification_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """
+    If an ``esc Close`` overlay opens before an account-verification retry,
+    ``inject_user_message_via_tui`` dismisses it with Escape before re-pasting.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "Retry after overlay"
+    sep = "─" * 40
+    overlay_pane = f"Context Usage\n{sep}\nTokens: 42%\n{sep}\nesc Close"
+    retry_sleep_sentinel = 0.013
+    monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", retry_sleep_sentinel)
+    state = {
+        "pane": f"{sep}\n> \n{sep}\n? for shortcuts",
+        "pastes": 0,
+        "escape_captures_left": 0,
+    }
+    escapes: list[list[str]] = []
+
+    def _fake_sleep(seconds: float) -> None:
+        # Simulate an overlay opening during the account-verification retry delay.
+        if seconds == retry_sleep_sentinel:
+            state["pane"] = overlay_pane
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Reject first submit with verifying notice, then open overlay before retry."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if state["escape_captures_left"] > 0:
+                state["escape_captures_left"] -= 1
+                if state["escape_captures_left"] == 0:
+                    state["pane"] = f"{sep}\n> \n{sep}\n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "Escape":
+            escapes.append(cmd)
+            state["escape_captures_left"] = 2
+        if "paste-buffer" in cmd and "esc Close" not in state["pane"]:
+            state["pastes"] += 1
+            state["pane"] = f"{sep}\n> {content}\n{sep}\n? for shortcuts"
+        if cmd[-1] == "Enter" and content in state["pane"]:
+            state["pane"] = (
+                _VERIFYING_PANE if state["pastes"] == 1 else f"{sep}\n> \n{sep}\nesc to cancel"
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr(_mod.time, "sleep", _fake_sleep)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert len(escapes) == 1
+    assert state["pastes"] == 2
+
+
 # ---------------------------------------------------------------------------
 # Omnigent MCP relay wiring (sys_* tools) — #1194
 # ---------------------------------------------------------------------------
 
 
+def test_write_agent_instructions_refreshes_only_the_owned_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Always-on startup text is private and coexists with the user's rules."""
+    bridge_dir = tmp_path / "bridge"
+    rules_dir = agy_gemini_dir(bridge_dir) / "config" / "rules"
+    rules_dir.mkdir(parents=True)
+    user_rule = rules_dir / "user-rule.md"
+    user_rule.write_text("Keep the user's rule.", encoding="utf-8")
+    instructions = "  Authored instructions.  \n\nFramework guidance."
+
+    path = write_agent_instructions(bridge_dir, instructions)
+
+    assert path == rules_dir / "omnigent_instructions.md"
+    assert path.read_text(encoding="utf-8") == (
+        "---\ntrigger: always_on\n---\n\n" + instructions + "\n"
+    )
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert write_agent_instructions(bridge_dir, "Updated on resume.") == path
+    assert "Updated on resume." in path.read_text(encoding="utf-8")
+    assert "Authored instructions." not in path.read_text(encoding="utf-8")
+    previous = path.read_bytes()
+
+    def fail_replace(*_args: object) -> None:
+        raise PermissionError("read-only startup rule")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("omnigent.harnesses.antigravity_native.bridge.os.replace", fail_replace)
+        with pytest.raises(PermissionError, match="read-only startup rule"):
+            write_agent_instructions(bridge_dir, "Replacement must not be visible.")
+    assert path.read_bytes() == previous
+    assert {entry.name for entry in rules_dir.iterdir()} == {path.name, user_rule.name}
+    assert write_agent_instructions(bridge_dir, None) is None
+    assert not path.exists()
+    assert user_rule.read_text(encoding="utf-8") == "Keep the user's rule."
+
+
+@pytest.mark.parametrize("linked_dir", ["gemini", "rules", "cyclic-rules"])
+def test_write_agent_instructions_never_follows_rules_outside_the_bridge(
+    tmp_path: Path, linked_dir: str
+) -> None:
+    """A linked user configuration must not receive a generated startup rule."""
+    bridge_dir = tmp_path / "bridge"
+    gemini_dir = agy_gemini_dir(bridge_dir)
+    real_rules = tmp_path / "real-rules"
+    real_rules.mkdir()
+    link = gemini_dir if linked_dir == "gemini" else gemini_dir / "config" / "rules"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(
+        link.name if linked_dir == "cyclic-rules" else real_rules, target_is_directory=True
+    )
+
+    expected_errors = (ValueError, OSError) if linked_dir == "cyclic-rules" else (ValueError,)
+    with pytest.raises(expected_errors) as raised:
+        write_agent_instructions(bridge_dir, "Startup text.")
+    if isinstance(raised.value, ValueError):
+        assert "isolated Gemini dir" in str(raised.value)
+
+    assert list(real_rules.iterdir()) == []
+
+
 def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
-    """build_mcp_config emits the shared serve-mcp relay command + enabledTools."""
+    """build_mcp_config emits the shared serve-mcp relay command without enabledTools."""
     config = build_mcp_config(tmp_path, python_executable="python-test")
     server = config["mcpServers"]["omnigent"]
     assert server["command"] == "python-test"
@@ -1644,15 +2069,9 @@ def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
         "--bridge-dir",
         str(tmp_path),
     ]
-    # agy's auto-approve allowlist is the enabledTools key (not cursor's autoApprove).
-    assert "sys_session_send" in server["enabledTools"]
-    assert "sys_os_shell" in server["enabledTools"]
-    assert "sys_terminal_launch" in server["enabledTools"]
-    assert "sys_list_models" in server["enabledTools"]
-    assert "sys_project_list" in server["enabledTools"]
-    assert "sys_session_update" in server["enabledTools"]
-    assert "sys_project_update" in server["enabledTools"]
-    assert server["enabledTools"] == sorted(server["enabledTools"])
+    # enabledTools is a visibility allowlist in agy and must stay omitted so
+    # dynamically advertised relay tools (browser, memory, automations) stay visible.
+    assert "enabledTools" not in server
     assert server["env"]["TMPDIR"]
     # The relay's HOME and data dir are pinned to the runner's so its bridge-root
     # validation matches where the bridge dir lives, even if a future agy launch
@@ -1848,9 +2267,9 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     assert (fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").read_text(
         encoding="utf-8"
     ) == "linux-token"
-    # Onboarding + migration markers seeded so a headless launch never blocks.
+    # Migration marker is seeded, while onboarding.json is not synthesized when absent.
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
-    assert json.loads(onboarding.read_text(encoding="utf-8"))["onboardingComplete"] is True
+    assert not onboarding.exists()
     assert (iso_gemini / "config" / ".migrated").is_file()
 
 
@@ -1952,7 +2371,146 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
 
     seed_isolated_agy_home(bridge_dir)
 
-    assert json.loads(iso_settings.read_text(encoding="utf-8")) == {"model": "session-pick"}
+    isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
+    assert isolated["model"] == "session-pick"
+    assert "theme" not in isolated
+    assert isolated["permissions"]["allow"] == list(_AGY_MCP_ALLOW_RULES)
+
+
+def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP allow-rule merges into permissions.allow idempotently without mutating real home."""
+    fake_home = tmp_path / "real-home"
+    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_payload = {
+        "theme": "dark",
+        "permissions": {
+            "allow": ["mcp(other/*)"],
+            "ask": ["shell(git push *)", "mcp(omnigent/*)"],
+            "deny": ["shell(rm -rf *)", "mcp(omnigent/memory_search)"],
+        },
+    }
+    real_settings.write_text(json.dumps(real_payload), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
+    assert isolated["theme"] == "dark"
+    assert isolated["permissions"] == {
+        "allow": ["mcp(other/*)", *_AGY_MCP_ALLOW_RULES],
+        "ask": ["shell(git push *)", "mcp(omnigent/*)"],
+        "deny": ["shell(rm -rf *)", "mcp(omnigent/memory_search)"],
+    }
+    assert json.loads(real_settings.read_text(encoding="utf-8")) == real_payload
+
+
+@pytest.mark.parametrize("fault", ["read", "replace"])
+def test_relay_permissions_preserve_settings_and_remove_temporary_files_after_io_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    settings = agy_gemini_dir(bridge_dir) / "antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    original = b'{"theme":"dark","permissions":{"deny":["mcp(other/write)"]}}'
+    settings.write_bytes(original)
+    read_text = Path.read_text
+
+    def read(path: Path, *args: object, **kwargs: object) -> str:
+        if path == settings:
+            raise PermissionError("settings are unreadable")
+        return read_text(path, *args, **kwargs)
+
+    def replace(*_args: object) -> None:
+        raise OSError("replacement failed")
+
+    if fault == "read":
+        monkeypatch.setattr(Path, "read_text", read)
+    else:
+        monkeypatch.setattr(_mod.os, "replace", replace)
+
+    _mod._seed_isolated_agy_mcp_permissions(bridge_dir)
+
+    assert settings.read_bytes() == original
+    assert list(settings.parent.iterdir()) == [settings]
+
+
+@pytest.mark.parametrize("escaped_parent", ["gemini", "cli"])
+def test_relay_permissions_leave_settings_outside_the_bridge_unchanged(
+    tmp_path: Path, escaped_parent: str
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    gemini_dir = agy_gemini_dir(bridge_dir)
+    outside = tmp_path / "outside"
+    settings = outside / (
+        "antigravity-cli/settings.json" if escaped_parent == "gemini" else "settings.json"
+    )
+    settings.parent.mkdir(parents=True)
+    original = b'{"theme":"dark","permissions":{"allow":["mcp(other/read)"]}}'
+    settings.write_bytes(original)
+    linked = gemini_dir if escaped_parent == "gemini" else gemini_dir / "antigravity-cli"
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(outside, target_is_directory=True)
+
+    _mod._seed_isolated_agy_mcp_permissions(bridge_dir)
+
+    assert settings.read_bytes() == original
+    assert list(settings.parent.iterdir()) == [settings]
+
+
+def test_seed_isolated_agy_home_populates_empty_settings_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty or whitespace-only settings.json still receives the Omnigent allow-rule."""
+    fake_home = tmp_path / "real-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    iso_settings.parent.mkdir(parents=True)
+    iso_settings.write_text("  \n", encoding="utf-8")
+
+    seed_isolated_agy_home(bridge_dir)
+
+    isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
+    assert isolated["permissions"] == {"allow": list(_AGY_MCP_ALLOW_RULES)}
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        "{not valid json",
+        "[]",
+        json.dumps({"permissions": "not-an-object"}),
+        json.dumps({"permissions": {"allow": "not-a-list"}}),
+    ],
+    ids=["invalid-json", "non-object-root", "non-object-permissions", "non-list-allow"],
+)
+def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_content: str
+) -> None:
+    """Malformed or unexpected-shape isolated settings.json is left untouched."""
+    fake_home = tmp_path / "real-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    iso_settings.parent.mkdir(parents=True)
+    iso_settings.write_text(raw_content, encoding="utf-8")
+
+    seed_isolated_agy_home(bridge_dir)
+
+    assert iso_settings.read_text(encoding="utf-8") == raw_content
 
 
 def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
@@ -2007,17 +2565,91 @@ def test_seed_isolated_agy_home_tolerates_absent_real_settings_json(
         assert "gcp" not in json.loads(iso_settings.read_text(encoding="utf-8"))
 
 
-def test_seed_isolated_agy_home_synthetic_onboarding_does_not_downgrade_enterprise_flag(
+def test_seed_isolated_agy_home_seeds_first_run_theme_without_skipping_onboarding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The synthetic onboarding marker never hard-wires enterpriseOnboardingComplete=false.
+    """Empty real home seeds dark theme without synthesizing onboarding.json or dead keys."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: empty_home))
 
-    When the real onboarding.json is absent (e.g. a cleared agy cache on a
-    GCP-authenticated host), a synthetic marker with
-    ``enterpriseOnboardingComplete: false`` re-triggers the first-run wizard
-    for enterprise accounts, which blocks TUI injection. If the seeder writes
-    the key at all, it must be True.
-    """
+    bridge_empty = tmp_path / "bridge-empty"
+    bridge_empty.mkdir()
+    seed_isolated_agy_home(bridge_empty)
+
+    empty_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_empty) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert empty_iso_settings["colorScheme"] == "dark"
+    assert "enableTelemetry" not in empty_iso_settings
+    assert not (
+        agy_gemini_dir(bridge_empty) / "antigravity-cli" / "cache" / "onboarding.json"
+    ).exists()
+    assert not (empty_home / ".gemini").exists()
+
+    # Real theme and incomplete onboarding.json are preserved verbatim; real files stay untouched.
+    themed_home = tmp_path / "themed-home"
+    real_settings = themed_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"colorScheme": "tokyo night"}), encoding="utf-8")
+    real_onboarding = themed_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    real_onboarding.parent.mkdir(parents=True)
+    incomplete_onboarding = {
+        "consumerOnboardingComplete": False,
+        "enterpriseOnboardingComplete": False,
+        "onboardingComplete": False,
+        "previousAuthMethod": "gcp",
+    }
+    real_onboarding.write_text(json.dumps(incomplete_onboarding), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: themed_home))
+
+    bridge_themed = tmp_path / "bridge-themed"
+    bridge_themed.mkdir()
+    seed_isolated_agy_home(bridge_themed)
+
+    themed_iso_settings = json.loads(
+        (agy_gemini_dir(bridge_themed) / "antigravity-cli" / "settings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert themed_iso_settings["colorScheme"] == "tokyo night"
+    assert "enableTelemetry" not in themed_iso_settings
+    assert json.loads(real_settings.read_text(encoding="utf-8")) == {"colorScheme": "tokyo night"}
+
+    themed_iso_onboarding = json.loads(
+        (
+            agy_gemini_dir(bridge_themed) / "antigravity-cli" / "cache" / "onboarding.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert themed_iso_onboarding == incomplete_onboarding
+
+
+def test_seed_isolated_agy_home_preserves_unparsable_real_settings_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unparsable real settings.json is copied verbatim so its gcp block is kept."""
+    fake_home = tmp_path / "real-home"
+    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    raw = b'// user comment\n{"gcp": {"project": "my-project", "location": "us-central1"}}\n'
+    real_settings.write_bytes(raw)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    assert iso_settings.read_bytes() == raw
+    assert real_settings.read_bytes() == raw
+
+
+def test_seed_isolated_agy_home_does_not_synthesize_absent_onboarding_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When real onboarding.json is absent, seeding does not skip the data-use screen silently."""
     fake_home = tmp_path / "real-home"
     (fake_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
     # No real onboarding.json.
@@ -2028,10 +2660,7 @@ def test_seed_isolated_agy_home_synthetic_onboarding_does_not_downgrade_enterpri
     seed_isolated_agy_home(bridge_dir)
 
     onboarding_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
-    onboarding = json.loads(onboarding_path.read_text(encoding="utf-8"))
-    assert onboarding.get("onboardingComplete") is True
-    if "enterpriseOnboardingComplete" in onboarding:
-        assert onboarding["enterpriseOnboardingComplete"] is True
+    assert not onboarding_path.exists()
 
 
 def test_seed_isolated_agy_home_tolerates_missing_credential(
@@ -2048,9 +2677,10 @@ def test_seed_isolated_agy_home_tolerates_missing_credential(
 
     iso_gemini = agy_gemini_dir(bridge_dir)
     assert env == {}
-    # No token copied (none existed), but the isolated Gemini dir + markers still exist.
+    # No token or onboarding marker copied (none existed), while isolated settings still exist.
     assert not (iso_gemini / "antigravity-cli" / "antigravity-oauth-token").exists()
-    assert (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").is_file()
+    assert not (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").exists()
+    assert (iso_gemini / "antigravity-cli" / "settings.json").is_file()
 
 
 def test_seed_isolated_agy_home_exposes_user_plugins(
@@ -2439,7 +3069,7 @@ def test_seed_isolated_agy_home_tolerates_absent_skill_dirs(
     assert not (iso_gemini / "skills").exists()
     assert not (iso_gemini / "antigravity-cli" / "skills").exists()
     # agy owns ``antigravity-cli`` itself; seeding must not have clobbered it.
-    assert (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").is_file()
+    assert (iso_gemini / "antigravity-cli" / "settings.json").is_file()
 
 
 def test_seed_isolated_agy_home_skill_links_never_mutate_real_home(

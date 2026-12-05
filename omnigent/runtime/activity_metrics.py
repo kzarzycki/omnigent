@@ -1,0 +1,1341 @@
+"""Deterministic server-side activity classification, OTel metrics, and tool-call spans.
+
+Observes persisted ``function_call`` / ``function_call_output`` items and usage
+growth in memory (zero DB migrations, zero extra hot-path queries once a
+session's labels are cached) and emits:
+
+- Three low-cardinality OpenTelemetry counters:
+  - ``omnigent.activity.calls`` (``{call}``)
+  - ``omnigent.activity.seconds`` (``s``)
+  - ``omnigent.activity.cost`` (``USD``)
+  whose labels stay strictly low-cardinality: ``activity``, ``subactivity``,
+  ``omnigent.role``, ``omnigent.harness``, ``omnigent.repo``,
+  ``omnigent.project``, ``omnigent.user`` (never ``session_id``, ``pr``, or raw
+  command strings).
+- One ``omnigent.activity.tool_call`` OpenTelemetry span per tool call carrying
+  session/PR/tool/activity/duration/error attributes for trace-table analytics
+  (still never raw command strings, arguments, or tool outputs).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import time
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from opentelemetry import metrics as otel_metrics
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace import Status, StatusCode
+
+from omnigent.runtime import telemetry
+from omnigent.runtime.telemetry import telemetry_guarded
+
+_OTEL_METER_NAME = "omnigent.activity"
+_OTEL_TRACER_NAME = "omnigent.activity"
+CALLS_METRIC_NAME = "omnigent.activity.calls"
+SECONDS_METRIC_NAME = "omnigent.activity.seconds"
+COST_METRIC_NAME = "omnigent.activity.cost"
+TOOL_CALL_SPAN_NAME = "omnigent.activity.tool_call"
+
+_SPAN_ATTR_KEYS = ("omnigent.root_session.id", "omnigent.pr")
+
+# Bounded session and in-flight call caches; oldest entries are evicted past the cap.
+_MAX_TRACKED_SESSIONS = 2048
+_MAX_INFLIGHT_PER_SESSION = 256
+
+ACTIVITIES = frozenset(
+    {
+        "coding",
+        "building",
+        "linting",
+        "testing",
+        "e2e",
+        "verifying",
+        "loop_overhead",
+        "research",
+        "waiting",
+        "other",
+    }
+)
+SUBACTIVITIES = frozenset(
+    {
+        "edit",
+        "docs",
+        "notebook",
+        "compile",
+        "deps",
+        "typecheck",
+        "lint",
+        "format",
+        "unit",
+        "smoke",
+        "detached_poll",
+        "e2e",
+        "browser",
+        "acceptance",
+        "review",
+        "mutation",
+        "gate",
+        "evidence",
+        "orchestration",
+        "git",
+        "forge",
+        "tracker",
+        "env",
+        "read",
+        "search",
+        "inspect",
+        "web",
+        "sync_poll",
+        "unknown",
+    }
+)
+
+# Dominance ordering for compound shell commands and REPL scripts:
+# e2e > verifying > testing > building > linting > waiting > coding >
+# loop_overhead > research > other
+_DOMINANCE_WEIGHTS: dict[str, float] = {
+    "e2e": 12.0,
+    "verifying": 11.0,
+    "testing": 10.0,
+    "building": 9.0,
+    "linting": 8.0,
+    "waiting": 7.0,
+    "coding": 5.0,
+    "loop_overhead": 3.0,
+    "research": 1.5,
+    "other": 1.0,
+}
+
+_SHELL_TOOLS = frozenset(
+    {
+        "Bash",
+        "bash",
+        "run_command",
+        "exec_command",
+        "shell",
+        "shell_command",
+        "terminal",
+    }
+)
+_EDIT_TOOLS = frozenset(
+    {
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "edit_file",
+        "write_file",
+        "apply_patch",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+_READ_TOOLS = frozenset(
+    {
+        "Read",
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "list_dir",
+        "LS",
+        "read_resource",
+        "list_resources",
+    }
+)
+_SEARCH_TOOLS = frozenset(
+    {
+        "Glob",
+        "Grep",
+        "find_by_name",
+        "grep_search",
+        "ripgrep",
+    }
+)
+_WEB_TOOLS = frozenset({"WebSearch", "WebFetch", "search_web", "read_url_content"})
+_WAIT_TOOLS = frozenset({"schedule", "ask_question", "AskUserQuestion"})
+_BOILERPLATE_CMDS = frozenset(
+    {
+        "cd",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "export",
+        "set",
+        "unset",
+        "mkdir",
+        "touch",
+        "pwd",
+        "test",
+        "[",
+        "[[",
+        "if",
+        "fi",
+        "for",
+        "done",
+        "while",
+        "then",
+        "else",
+        "elif",
+        "trap",
+        "wait",
+        "exit",
+        "return",
+        ":",
+    }
+)
+_SSH_VAL_OPTS = frozenset(
+    {
+        "-b",
+        "-c",
+        "-D",
+        "-E",
+        "-e",
+        "-F",
+        "-I",
+        "-i",
+        "-J",
+        "-L",
+        "-l",
+        "-m",
+        "-O",
+        "-o",
+        "-p",
+        "-Q",
+        "-R",
+        "-S",
+        "-W",
+        "-w",
+    }
+)
+_POLL_PROBES = frozenset({"tail", "head", "cat", "grep", "pgrep", "ps"})
+_TEST_PROC_MARKERS = (
+    "pytest",
+    "unittest",
+    "vitest",
+    "cargo test",
+    "xcodebuild",
+    "acceptance",
+    "jest",
+    "mocha",
+)
+_TEST_LOG_RE = re.compile(
+    r"(?:^|[/\s\"'=._-])(?:test[a-z0-9._-]*|tests|pytest|unittest|vitest|acceptance|gate)"
+    r"[a-z0-9._-]*\.(?:log|out|txt)\b"
+)
+
+
+class _InflightCall(NamedTuple):
+    tool_name: str
+    activity: str
+    subactivity: str
+    start_mono: float
+    start_ns: int
+
+
+@dataclass
+class _SessionState:
+    labels: dict[str, str] | None = None
+    span_attrs: dict[str, str] | None = None
+    excluded: bool = False
+    inflight: OrderedDict[str, _InflightCall] = field(default_factory=OrderedDict)
+    pending_weights: dict[tuple[str, str], float] = field(default_factory=dict)
+
+
+_sessions: OrderedDict[str, _SessionState] = OrderedDict()
+
+
+def reset_state() -> None:
+    """Clear bounded in-memory session state (for tests)."""
+    _sessions.clear()
+
+
+def _normalize_labels(labels: Mapping[str, str] | None) -> dict[str, str]:
+    src = labels or {}
+    return {
+        "omnigent.role": str(src.get("omnigent.role") or "other"),
+        "omnigent.harness": str(src.get("omnigent.harness") or "unknown"),
+        "omnigent.repo": str(src.get("omnigent.repo") or ""),
+        "omnigent.project": str(src.get("omnigent.project") or ""),
+        "omnigent.user": str(src.get("omnigent.user") or "unknown"),
+    }
+
+
+def _normalize_span_attrs(span_attrs: Mapping[str, str] | None) -> dict[str, str]:
+    if not span_attrs:
+        return {}
+    out: dict[str, str] = {}
+    for key in _SPAN_ATTR_KEYS:
+        val = span_attrs.get(key)
+        if val:
+            out[key] = str(val)
+    return out
+
+
+def _emit_tool_call_span(
+    session_id: str,
+    *,
+    tool_name: str,
+    call_id: str | None,
+    activity: str,
+    subactivity: str,
+    start_ns: int,
+    end_ns: int,
+    duration_s: float,
+    timed: bool,
+    is_error: bool,
+    labels: Mapping[str, str],
+    span_attrs: Mapping[str, str] | None,
+) -> None:
+    """Emit one ``omnigent.activity.tool_call`` OTel span with bounded tool metadata."""
+    if not telemetry.telemetry_enabled():
+        return
+    attrs: dict[str, Any] = {
+        **labels,
+        "omnigent.session.id": session_id,
+        "omnigent.tool.name": tool_name,
+        "omnigent.activity": activity,
+        "omnigent.subactivity": subactivity,
+        "omnigent.tool.duration_s": float(duration_s),
+        "omnigent.tool.timed": bool(timed),
+        "omnigent.tool.is_error": bool(is_error),
+    }
+    if span_attrs:
+        for key in _SPAN_ATTR_KEYS:
+            val = span_attrs.get(key)
+            if val:
+                attrs[key] = val
+    if call_id:
+        attrs["omnigent.tool.call_id"] = call_id
+    tracer = otel_trace.get_tracer(_OTEL_TRACER_NAME)
+    with telemetry.session_scope(session_id):
+        span = tracer.start_span(
+            TOOL_CALL_SPAN_NAME,
+            start_time=start_ns,
+            attributes=attrs,
+        )
+        span.set_status(Status(StatusCode.ERROR if is_error else StatusCode.OK))
+        span.end(end_time=end_ns)
+
+
+def _emit_untimed_tool_call_span(
+    session_id: str,
+    *,
+    tool_name: str,
+    call_id: str | None,
+    activity: str,
+    subactivity: str,
+    start_ns: int,
+    labels: Mapping[str, str],
+    span_attrs: Mapping[str, str] | None,
+) -> None:
+    """Emit one zero-duration untimed ``omnigent.activity.tool_call`` span."""
+    _emit_tool_call_span(
+        session_id,
+        tool_name=tool_name,
+        call_id=call_id,
+        activity=activity,
+        subactivity=subactivity,
+        start_ns=start_ns,
+        end_ns=start_ns,
+        duration_s=0.0,
+        timed=False,
+        is_error=False,
+        labels=labels,
+        span_attrs=span_attrs,
+    )
+
+
+def _get_or_create_session(session_id: str) -> _SessionState:
+    state = _sessions.get(session_id)
+    if state is not None:
+        _sessions.move_to_end(session_id)
+        return state
+    state = _SessionState()
+    _sessions[session_id] = state
+    while len(_sessions) > _MAX_TRACKED_SESSIONS:
+        evicted_sid, evicted_state = _sessions.popitem(last=False)
+        # Fail closed: only emit untimed spans for sessions with verified non-excluded context.
+        if evicted_state.labels is not None and not evicted_state.excluded:
+            for evicted_call_id, entry in evicted_state.inflight.items():
+                _emit_untimed_tool_call_span(
+                    evicted_sid,
+                    tool_name=entry.tool_name,
+                    call_id=evicted_call_id,
+                    activity=entry.activity,
+                    subactivity=entry.subactivity,
+                    start_ns=entry.start_ns,
+                    labels=evicted_state.labels,
+                    span_attrs=evicted_state.span_attrs,
+                )
+    return state
+
+
+def knows_session(session_id: str) -> bool:
+    """Return True when the session's labels/exclusion have already been cached."""
+    state = _sessions.get(session_id)
+    return state is not None and state.labels is not None
+
+
+def set_session_context(
+    session_id: str,
+    *,
+    labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
+    excluded: bool = False,
+) -> None:
+    """Cache low-cardinality labels, span metadata, and exclusion status for *session_id*."""
+    if not telemetry.telemetry_enabled():
+        return
+    state = _get_or_create_session(session_id)
+    state.labels = _normalize_labels(labels)
+    state.span_attrs = _normalize_span_attrs(span_attrs)
+    state.excluded = excluded
+    if excluded:
+        state.inflight.clear()
+        state.pending_weights.clear()
+
+
+def invalidate_session_context(session_id: str, *, excluded: bool | None = None) -> None:
+    """Invalidate cached session labels/exclusion so the next observation refreshes them."""
+    state = _sessions.get(session_id)
+    if state is None:
+        return
+    state.labels = None
+    state.span_attrs = None
+    if excluded is not None:
+        state.excluded = excluded
+        if excluded:
+            state.inflight.clear()
+            state.pending_weights.clear()
+
+
+@lru_cache(maxsize=1)
+def _instruments() -> tuple[Any, Any, Any]:
+    """Create process-wide activity counters on first use."""
+    meter = otel_metrics.get_meter(_OTEL_METER_NAME)
+    return (
+        meter.create_counter(
+            CALLS_METRIC_NAME,
+            unit="{call}",
+            description="Classified tool calls, by activity and subactivity.",
+        ),
+        meter.create_counter(
+            SECONDS_METRIC_NAME,
+            unit="s",
+            description="Measured tool execution seconds, by activity and subactivity.",
+        ),
+        meter.create_counter(
+            COST_METRIC_NAME,
+            unit="USD",
+            description="Priced LLM spend attributed to session activities.",
+        ),
+    )
+
+
+def _split_pipeline_stages(cmd_line: str) -> list[str]:
+    """Split a shell statement on unquoted single ``|`` pipe operators."""
+    stages: list[str] = []
+    buf: list[str] = []
+    sq = dq = False
+    i = 0
+    n = len(cmd_line)
+    while i < n:
+        ch = cmd_line[i]
+        if ch == "\\" and not sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd_line[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not dq:
+            sq = not sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not sq:
+            dq = not dq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "|" and not sq and not dq:
+            if i + 1 < n and cmd_line[i + 1] == "|":
+                buf.append("||")
+                i += 2
+                continue
+            stage = "".join(buf).strip()
+            if stage:
+                stages.append(stage)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
+def _split_shell_statements(cmd: str) -> list[str]:
+    def _strip_line_comment(text: str, sq: bool, dq: bool) -> tuple[str, bool, bool]:
+        out_chars: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "\\" and not sq and i + 1 < n:
+                out_chars.append(ch)
+                out_chars.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'" and not dq:
+                sq = not sq
+                out_chars.append(ch)
+                i += 1
+                continue
+            if ch == '"' and not sq:
+                dq = not dq
+                out_chars.append(ch)
+                i += 1
+                continue
+            if (
+                ch == "#"
+                and not sq
+                and not dq
+                and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";&|()")
+            ):
+                break
+            out_chars.append(ch)
+            i += 1
+        return "".join(out_chars), sq, dq
+
+    logical_lines: list[str] = []
+    acc_line = ""
+    in_sq = False
+    in_dq = False
+    for raw_line in cmd.splitlines():
+        cleaned, in_sq, in_dq = _strip_line_comment(raw_line, in_sq, in_dq)
+        if acc_line:
+            acc_line = acc_line + "\n" + cleaned
+        else:
+            if not cleaned.strip():
+                continue
+            acc_line = cleaned
+        stripped_r = cleaned.rstrip()
+        cont = (
+            not in_sq
+            and not in_dq
+            and stripped_r.endswith("\\")
+            and ((len(stripped_r) - len(stripped_r.rstrip("\\"))) % 2 == 1)
+        )
+        if in_sq or in_dq or cont:
+            if cont:
+                acc_line = acc_line.rstrip()[:-1] + " "
+            continue
+        logical_lines.append(acc_line)
+        acc_line = ""
+    if acc_line:
+        logical_lines.append(acc_line)
+
+    out: list[str] = []
+    for line in logical_lines:
+        buf: list[str] = []
+        sq = dq = False
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if ch == "\\" and not sq and i + 1 < n:
+                buf.append(ch)
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == "'" and not dq:
+                sq = not sq
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"' and not sq:
+                dq = not dq
+                buf.append(ch)
+                i += 1
+                continue
+            if not sq and not dq:
+                if ch == ";":
+                    st = "".join(buf).strip()
+                    if st:
+                        out.append(st)
+                    buf = []
+                    i += 1
+                    continue
+                if line[i : i + 2] in ("&&", "||"):
+                    st = "".join(buf).strip()
+                    if st:
+                        out.append(st)
+                    buf = []
+                    i += 2
+                    continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            out.append(tail)
+    return out
+
+
+def _coding_sub_for_path(path: str | None) -> tuple[str, str]:
+    p = (path or "").lower()
+    if any(
+        marker in p
+        for marker in (
+            "/tmp/loop/",
+            "tmp/loop/",
+            ".brief",
+            "journal.md",
+            "scratchpad",
+        )
+    ):
+        return ("loop_overhead", "orchestration")
+    if p.endswith(".ipynb"):
+        return ("coding", "notebook")
+    if p.endswith((".md", ".mdx", ".rst", ".txt")) or "/docs/" in p or "changelog" in p:
+        return ("coding", "docs")
+    return ("coding", "edit")
+
+
+def _classify_task_runner(task: str) -> tuple[str, str]:
+    t = task.lower()
+    if any(k in t for k in ("e2e", "accept", "browser")):
+        return ("e2e", "e2e")
+    if "smoke" in t:
+        return ("testing", "smoke")
+    if any(k in t for k in ("test", "pytest", "spec", "unit", "vitest")):
+        return ("testing", "unit")
+    if "mutat" in t:
+        return ("verifying", "mutation")
+    if any(k in t for k in ("fmt", "format", "prettier")):
+        return ("linting", "format")
+    if any(k in t for k in ("lint", "ruff", "style", "clippy")):
+        return ("linting", "lint")
+    if any(k in t for k in ("type", "mypy", "pyrefly", "tsc", "pyright")):
+        return ("building", "typecheck")
+    if any(k in t for k in ("install", "sync", "deps", "setup", "bootstrap")):
+        return ("building", "deps")
+    if any(k in t for k in ("build", "compile", "bundle", "vendor", "gen", "check", "ci", "gate")):
+        return ("building", "compile")
+    return ("other", "unknown")
+
+
+def _classify_known_script(base: str, rest: list[str]) -> tuple[str, str] | None:
+    if base == "omnigent_agent.py":
+        if any(tok in ("wait", "wait-for") for tok in rest):
+            return ("waiting", "sync_poll")
+        return ("loop_overhead", "orchestration")
+    if base == "mutate.py":
+        return ("verifying", "mutation")
+    if base in ("gatekeeper.py", "approvals.py"):
+        if any(tok in ("check", "status", "verify", "gate-record", "local-ci") for tok in rest):
+            return ("verifying", "gate")
+        if "affected-tests" in rest:
+            return ("testing", "unit")
+        return ("loop_overhead", "tracker")
+    if base in ("browse.py", "acceptance.py"):
+        return ("e2e", "acceptance" if base == "acceptance.py" else "browser")
+    if base in ("board.py", "labels.py", "rulesets.py", "verifier_metrics.py", "loop_metrics.py"):
+        return ("loop_overhead", "tracker")
+    if base in ("events.py", "loop.py", "job.py"):
+        return ("loop_overhead", "orchestration")
+    if base in ("cloud_verifier.py", "one_shot.py"):
+        return ("verifying", "evidence")
+    return None
+
+
+def _is_test_probe_leaf(cmd: str, stmt_low: str) -> bool:
+    if cmd not in _POLL_PROBES:
+        return False
+    if cmd in ("pgrep", "ps", "grep") and any(k in stmt_low for k in _TEST_PROC_MARKERS):
+        return True
+    return bool(_TEST_LOG_RE.search(stmt_low))
+
+
+def _classify_shell_stmt_items(
+    stmt: str, role: str, *, _depth: int = 0
+) -> list[tuple[str, str, bool]]:
+    """Return ``[(activity, subactivity, is_test_probe), ...]`` for one shell statement."""
+    items: list[tuple[str, str, bool]] = []
+    for stage in _split_pipeline_stages(stmt):
+        items.extend(_classify_pipeline_stage_items(stage, role, _depth=_depth))
+    return items
+
+
+def _classify_pipeline_stage_items(
+    stage: str, role: str, *, _depth: int = 0
+) -> list[tuple[str, str, bool]]:
+    """Classify one unpiped shell command stage."""
+    s = stage.strip()
+    if not s:
+        return []
+    s = re.sub(r"^(?:then|else|do|!|\()\s+", "", s)
+    while True:
+        m = re.match(
+            r"^[A-Za-z_][A-Za-z0-9_]*=(?:\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)\s+(.*)$",
+            s,
+            re.DOTALL,
+        )
+        if not m:
+            break
+        s = m.group(1).strip()
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", s):
+        return []
+
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        tokens = s.split()
+    if not tokens:
+        return []
+
+    idx = 0
+    while idx < len(tokens):
+        t = Path(tokens[idx]).name
+        if t == "env":
+            idx += 1
+            while idx < len(tokens):
+                if tokens[idx] in ("-u", "-C", "-S") and idx + 1 < len(tokens):
+                    idx += 2
+                elif tokens[idx].startswith("-") or "=" in tokens[idx]:
+                    idx += 1
+                else:
+                    break
+            continue
+        if t in ("command", "time", "nohup"):
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if t == "sudo":
+            idx += 1
+            while idx < len(tokens):
+                if tokens[idx] in (
+                    "-u",
+                    "-g",
+                    "-C",
+                    "-h",
+                    "-p",
+                    "-r",
+                    "-t",
+                    "-U",
+                ) and idx + 1 < len(tokens):
+                    idx += 2
+                elif tokens[idx].startswith("-") or "=" in tokens[idx]:
+                    idx += 1
+                else:
+                    break
+            continue
+        if t == "timeout":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-k", "--kill-after", "-s", "--signal") and idx + 1 < len(
+                    tokens
+                ):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(tokens):
+                idx += 1
+            continue
+        if t == "mise" and idx + 1 < len(tokens):
+            sub = tokens[idx + 1]
+            if sub in ("run", "r"):
+                ti = idx + 2
+                while ti < len(tokens) and tokens[ti].startswith("-"):
+                    ti += 1
+                act, subact = _classify_task_runner(tokens[ti] if ti < len(tokens) else "run")
+                return [(act, subact, False)]
+            if sub in ("x", "exec"):
+                if "--" in tokens[idx + 2 :]:
+                    idx = tokens.index("--", idx + 2) + 1
+                else:
+                    idx += 2
+                    while idx < len(tokens) and tokens[idx].startswith("-"):
+                        idx += 1
+                continue
+            if sub in ("use", "trust", "prune"):
+                return [("loop_overhead", "env", False)]
+            if sub in ("install", "upgrade", "sync"):
+                return [("building", "deps", False)]
+            return [("research", "inspect", False)]
+        if t == "uv" and idx + 1 < len(tokens):
+            sub = tokens[idx + 1]
+            if sub == "run":
+                idx += 2
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    if tokens[idx] in (
+                        "--with",
+                        "-p",
+                        "--python",
+                        "--directory",
+                        "--project",
+                        "--group",
+                        "--extra",
+                    ) and idx + 1 < len(tokens):
+                        idx += 2
+                    else:
+                        idx += 1
+                continue
+            if sub == "venv":
+                return [("loop_overhead", "env", False)]
+            if sub in ("sync", "pip", "add", "lock", "tool"):
+                return [("building", "deps", False)]
+        if t in ("npx", "bunx"):
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if t == "pnpm" and idx + 1 < len(tokens):
+            sub = tokens[idx + 1]
+            if sub in ("exec", "dlx"):
+                idx += 2
+                continue
+            if sub == "run" and idx + 2 < len(tokens):
+                act, subact = _classify_task_runner(tokens[idx + 2])
+                return [(act, subact, False)]
+            if sub in ("install", "add", "remove", "up", "update"):
+                return [("building", "deps", False)]
+            act, subact = _classify_task_runner(sub)
+            return [(act, subact, False)]
+        if t == "just" and idx + 1 < len(tokens):
+            act, subact = _classify_task_runner(tokens[idx + 1])
+            return [(act, subact, False)]
+        break
+
+    if idx >= len(tokens):
+        return []
+    raw_cmd = tokens[idx]
+    cmd = Path(raw_cmd).name
+    rest = tokens[idx + 1 :]
+    low = s.lower()
+
+    if cmd in _BOILERPLATE_CMDS:
+        return []
+
+    if cmd in ("bash", "sh", "zsh"):
+        if "-n" in rest:
+            return [("linting", "lint", False)]
+        ci = next((i for i, tok in enumerate(rest) if tok in ("-c", "-lc", "-cl")), None)
+        if ci is not None and ci + 1 < len(rest) and _depth < 4:
+            sub_items = _collect_shell_items(rest[ci + 1], role, _depth=_depth + 1)
+            if sub_items:
+                return sub_items
+        if rest:
+            target = Path(rest[0]).name.lower()
+            if "accept" in target or "e2e" in target:
+                return [("e2e", "acceptance", False)]
+            if "smoke" in target:
+                return [("testing", "smoke", False)]
+            if "test" in target:
+                return [("testing", "unit", False)]
+            if "gate" in target or "check" in target:
+                return [("verifying", "gate", False)]
+        return [("research", "read", False)]
+
+    if cmd == "ssh":
+        si = 0
+        while si < len(rest):
+            tok = rest[si]
+            if tok == "--":
+                si += 1
+                break
+            if tok in _SSH_VAL_OPTS and si + 1 < len(rest):
+                si += 2
+            elif tok.startswith("-"):
+                si += 1
+            else:
+                break
+        if si + 1 < len(rest) and _depth < 4:
+            sub_items = _collect_shell_items(" ".join(rest[si + 1 :]), role, _depth=_depth + 1)
+            if sub_items:
+                return sub_items
+        return [("research", "read", False)]
+
+    known = _classify_known_script(cmd, rest)
+    if known is not None:
+        return [(known[0], known[1], False)]
+
+    if cmd == "sleep":
+        return [("waiting", "sync_poll", False)]
+
+    if cmd in ("python", "python3"):
+        for tok in rest:
+            base = Path(tok).name
+            known_py = _classify_known_script(base, rest)
+            if known_py is not None:
+                return [(known_py[0], known_py[1], False)]
+            if "/acceptance/" in tok:
+                return [("e2e", "acceptance", False)]
+        if "-m" in rest:
+            mi = rest.index("-m")
+            if mi + 1 < len(rest):
+                mod = rest[mi + 1]
+                if "pytest" in mod or "unittest" in mod:
+                    return [("testing", "unit", False)]
+                if mod in ("ruff", "black", "isort", "flake8"):
+                    return [("linting", "lint", False)]
+                if mod in ("mypy", "pyrefly", "pyright"):
+                    return [("building", "typecheck", False)]
+                if mod in ("py_compile", "compileall"):
+                    return [("building", "compile", False)]
+                if mod in ("pip", "venv", "build"):
+                    return [("building", "deps", False)]
+        return [("research", "read", False)]
+
+    if cmd in ("pytest", "py.test", "vitest", "jest", "mocha", "xcodebuild", "swift") or (
+        cmd == "go" and rest and rest[0] == "test"
+    ):
+        if cmd == "swift" and rest and rest[0] == "build":
+            return [("building", "compile", False)]
+        if cmd == "xcodebuild" and "test" not in low:
+            return [("building", "compile", False)]
+        if any(k in low for k in ("e2e", "acceptance", "uitest")):
+            return [("e2e", "e2e", False)]
+        if "smoke" in low:
+            return [("testing", "smoke", False)]
+        return [("testing", "unit", False)]
+    if cmd in ("playwright", "cypress"):
+        return [("e2e", "browser", False)]
+    if cmd == "cargo" and rest:
+        sub = rest[0]
+        if sub == "test":
+            return [("testing", "unit", False)]
+        if sub in ("build", "check", "rustc"):
+            return [("building", "compile", False)]
+        if sub == "fmt":
+            return [("linting", "format", False)]
+        if sub == "clippy":
+            return [("linting", "lint", False)]
+        if sub in ("fetch", "update", "add"):
+            return [("building", "deps", False)]
+    if cmd in ("prettier", "black", "shfmt"):
+        return [("linting", "format", False)]
+    if cmd in (
+        "ruff",
+        "eslint",
+        "oxlint",
+        "biome",
+        "shellcheck",
+        "pre-commit",
+        "yamllint",
+        "hadolint",
+    ):
+        if cmd == "ruff" and rest and rest[0] == "format":
+            return [("linting", "format", False)]
+        return [("linting", "lint", False)]
+    if cmd in ("pyrefly", "mypy", "pyright", "tsc", "basedpyright", "ty"):
+        return [("building", "typecheck", False)]
+    if cmd in ("make", "cmake", "ninja", "bazel", "buf", "podman", "helm", "terraform"):
+        return [("building", "compile", False)]
+    if cmd in ("pip", "pip3", "npm", "yarn", "bun", "brew", "apt", "apt-get", "apm"):
+        if cmd in ("bun", "npm") and rest and rest[0] == "test":
+            return [("testing", "unit", False)]
+        if cmd == "npm" and len(rest) >= 2 and rest[0] == "run":
+            act, subact = _classify_task_runner(rest[1])
+            return [(act, subact, False)]
+        return [("building", "deps", False)]
+    if cmd == "git":
+        gi = 0
+        while gi < len(rest):
+            if rest[gi] in ("-C", "-c", "--git-dir", "--work-tree") and gi + 1 < len(rest):
+                gi += 2
+            elif rest[gi].startswith("-"):
+                gi += 1
+            else:
+                break
+        gsub = rest[gi] if gi < len(rest) else ""
+        if gsub == "diff" and role == "verifier":
+            return [("verifying", "review", False)]
+        if gsub in ("log", "diff", "show", "blame", "grep", "rev-parse", "ls-files", "merge-base"):
+            return [("research", "inspect", False)]
+        return [("loop_overhead", "git", False)]
+    if cmd == "gh":
+        if (
+            len(rest) >= 2
+            and rest[0] == "pr"
+            and rest[1] in ("diff", "view")
+            and role == "verifier"
+        ):
+            return [("verifying", "review", False)]
+        return [("loop_overhead", "forge", False)]
+    if cmd in ("rg", "grep", "egrep", "fgrep", "ag", "find", "fd"):
+        return [("research", "search", _is_test_probe_leaf(cmd, low))]
+    if cmd in ("cat", "head", "tail", "less", "wc", "ls", "stat", "jq", "awk", "ps", "pgrep"):
+        if cmd == "pgrep" and any(k in low for k in _TEST_PROC_MARKERS):
+            return [("testing", "detached_poll", True)]
+        return [("research", "read", _is_test_probe_leaf(cmd, low))]
+    if cmd in ("sed", "perl", "patch", "tee"):
+        if cmd == "sed" and not any(f.startswith("-i") for f in rest):
+            return [("research", "read", False)]
+        return [("coding", "edit", False)]
+    if cmd in ("cp", "mv", "rm", "ln"):
+        return [("loop_overhead", "env", False)]
+    if cmd in ("curl", "wget", "http"):
+        if "api.github.com" in low:
+            return [("loop_overhead", "forge", False)]
+        if any(k in low for k in ("localhost", "127.0.0.1", ":6767", ":8000")):
+            return [("testing", "smoke", False)]
+        return [("research", "web", False)]
+    return [("other", "unknown", False)]
+
+
+def _collect_shell_items(
+    cmd_str: str, role: str, *, _depth: int = 0
+) -> list[tuple[str, str, bool]]:
+    entries: list[list[tuple[str, str, bool]]] = []
+    for st in _split_shell_statements(cmd_str):
+        items = _classify_shell_stmt_items(st, role, _depth=_depth)
+        if items:
+            entries.append(items)
+
+    def _is_probe_entry(entry: list[tuple[str, str, bool]]) -> bool:
+        return any(it[2] for it in entry) and all(
+            it[2] or it[0] in ("research", "other") for it in entry
+        )
+
+    out: list[tuple[str, str, bool]] = []
+    i = 0
+    n = len(entries)
+    while i < n:
+        items = entries[i]
+        is_sleep = len(items) == 1 and items[0][0] == "waiting" and items[0][1] == "sync_poll"
+        if is_sleep and i + 1 < n and _is_probe_entry(entries[i + 1]):
+            out.append(("testing", "detached_poll", False))
+            j = i + 1
+            while j < n and _is_probe_entry(entries[j]):
+                j += 1
+            i = j
+            continue
+        out.extend(items)
+        i += 1
+    return out
+
+
+def _pick_dominant(items: list[tuple[str, str]]) -> tuple[str, str]:
+    if not items:
+        return ("research", "read")
+    counts: dict[tuple[str, str], int] = {}
+    for pair in items:
+        counts[pair] = counts.get(pair, 0) + 1
+    return max(
+        counts.items(),
+        key=lambda kv: (_DOMINANCE_WEIGHTS.get(kv[0][0], 0.0), kv[1], kv[0]),
+    )[0]
+
+
+def _parse_arguments(arguments: Any) -> tuple[dict[str, Any], str]:
+    if isinstance(arguments, Mapping):
+        return (dict(arguments), "")
+    if not isinstance(arguments, str) or not arguments:
+        return ({}, "")
+    try:
+        parsed = json.loads(arguments)
+        if isinstance(parsed, dict):
+            return (parsed, arguments)
+    except ValueError:
+        pass
+    return ({}, arguments)
+
+
+def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
+    args, raw = _parse_arguments(arguments)
+    code = str(args.get("code") or args.get("script") or args.get("input") or "")
+    if not code and raw:
+        m = re.search(r'"(?:code|script|input)"\s*:\s*"(.*)$', raw, re.DOTALL)
+        if m:
+            code = m.group(1).replace("\\n", "\n").replace('\\"', '"')
+    if not code:
+        return ("other", "unknown")
+    code_low = code.lower()
+    items: list[tuple[str, str]] = []
+    if "sleep(" in code_low and any(k in code_low for k in (*_TEST_PROC_MARKERS, ".log")):
+        items.append(("testing", "detached_poll"))
+    elif "sleep(" in code_low:
+        items.append(("waiting", "sync_poll"))
+    for m in re.finditer(r"(?:\$|sh\s*\()\s*`((?:\\.|[^`\\])*)`", code, re.DOTALL):
+        for act, sub, _ in _collect_shell_items(m.group(1), role):
+            items.append((act, sub))
+    for m in re.finditer(r"sh\s*\(\s*(['\"])((?:\\.|(?!\1).)*)\1", code, re.DOTALL):
+        for act, sub, _ in _collect_shell_items(m.group(2), role):
+            items.append((act, sub))
+    if re.search(r"\b(?:write|edit|writeFileSync|writeFile)\s*\(", code):
+        items.append(("coding", "edit"))
+    if re.search(r"\b(?:readFileSync|readFile|readdirSync|statSync|file)\s*\(", code):
+        items.append(("research", "read"))
+    if re.search(r"\b(?:glob|grep)\s*\(", code):
+        items.append(("research", "search"))
+    if re.search(r"browser_", code):
+        items.append(("e2e", "browser"))
+    if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", code):
+        items.append(("loop_overhead", "orchestration"))
+    return _pick_dominant(items) if items else ("other", "unknown")
+
+
+def classify_tool_call(
+    name: str,
+    arguments: Any,
+    *,
+    role: str | None = None,
+) -> tuple[str, str]:
+    """Deterministically classify one tool call into ``(activity, subactivity)``."""
+    tool = name or ""
+    role_s = (role or "").lower()
+    if tool == "repl" or tool.endswith("__repl"):
+        return _classify_repl(arguments, role_s)
+
+    args, _ = _parse_arguments(arguments)
+    if tool in _SHELL_TOOLS or tool.endswith(("__bash", "__shell", "__run_command")):
+        cmd = str(args.get("command") or args.get("CommandLine") or args.get("cmd") or "")
+        if not cmd:
+            return ("other", "unknown")
+        items = [(act, sub) for act, sub, _ in _collect_shell_items(cmd, role_s)]
+        return _pick_dominant(items)
+
+    if tool == "NotebookEdit":
+        return ("coding", "notebook")
+    if tool in _EDIT_TOOLS:
+        path = str(
+            args.get("file_path")
+            or args.get("Path")
+            or args.get("TargetFile")
+            or args.get("path")
+            or ""
+        )
+        return _coding_sub_for_path(path)
+    if tool in _READ_TOOLS:
+        return ("research", "read")
+    if tool in _SEARCH_TOOLS:
+        return ("research", "search")
+    if tool in _WEB_TOOLS:
+        return ("research", "web")
+    if tool in _WAIT_TOOLS:
+        return ("waiting", "sync_poll")
+    if tool.startswith("browser_") or "__browser_" in tool:
+        return ("e2e", "browser")
+    if tool == "call_mcp_tool":
+        mcp_tool = str(args.get("ToolName") or args.get("tool_name") or "")
+        if mcp_tool.startswith("browser_"):
+            return ("e2e", "browser")
+        if mcp_tool.startswith("sys_"):
+            return ("loop_overhead", "orchestration")
+        return ("other", "unknown")
+    if tool.startswith(("sys_", "mcp__omnigent__sys_")) or tool in (
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "send_message",
+        "update_steps",
+        "manage_task",
+        "swarm",
+        "run_workflow",
+    ):
+        return ("loop_overhead", "orchestration")
+    return ("other", "unknown")
+
+
+@telemetry_guarded
+def observe_tool_call(
+    session_id: str,
+    name: str,
+    arguments: Any,
+    call_id: str | None = None,
+    *,
+    labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
+    excluded: bool | None = None,
+    now: float | None = None,
+    now_ns: int | None = None,
+) -> tuple[str, str] | None:
+    """Classify one ``function_call``, emit ``omnigent.activity.calls``, and record start time."""
+    if not telemetry.telemetry_enabled():
+        return None
+    state = _get_or_create_session(session_id)
+    if labels is not None:
+        state.labels = _normalize_labels(labels)
+    if span_attrs is not None:
+        state.span_attrs = _normalize_span_attrs(span_attrs)
+    if excluded is not None:
+        state.excluded = excluded
+    if state.excluded:
+        return None
+
+    base = state.labels if state.labels is not None else _normalize_labels(None)
+    tool_name = str(name or "")
+    act, sub = classify_tool_call(tool_name, arguments, role=base["omnigent.role"])
+    calls, _, _ = _instruments()
+    calls.add(1, {**base, "activity": act, "subactivity": sub})
+
+    ts = time.monotonic() if now is None else now
+    start_ns = time.time_ns() if now_ns is None else now_ns
+    if call_id:
+        state.inflight[call_id] = _InflightCall(
+            tool_name=tool_name,
+            activity=act,
+            subactivity=sub,
+            start_mono=ts,
+            start_ns=start_ns,
+        )
+        state.inflight.move_to_end(call_id)
+        while len(state.inflight) > _MAX_INFLIGHT_PER_SESSION:
+            evicted_call_id, evicted = state.inflight.popitem(last=False)
+            _emit_untimed_tool_call_span(
+                session_id,
+                tool_name=evicted.tool_name,
+                call_id=evicted_call_id,
+                activity=evicted.activity,
+                subactivity=evicted.subactivity,
+                start_ns=evicted.start_ns,
+                labels=base,
+                span_attrs=state.span_attrs,
+            )
+    else:
+        _emit_untimed_tool_call_span(
+            session_id,
+            tool_name=tool_name,
+            call_id=None,
+            activity=act,
+            subactivity=sub,
+            start_ns=start_ns,
+            labels=base,
+            span_attrs=state.span_attrs,
+        )
+
+    # Small floor ensures completion-only harnesses still attribute turn cost and spans.
+    floor = 0.1 if act == "waiting" else 1.0
+    state.pending_weights[(act, sub)] = state.pending_weights.get((act, sub), 0.0) + floor
+    return (act, sub)
+
+
+@telemetry_guarded
+def observe_tool_result(
+    session_id: str,
+    call_id: str | None,
+    *,
+    labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
+    excluded: bool | None = None,
+    is_error: bool = False,
+    now: float | None = None,
+) -> float | None:
+    """Match a ``function_call_output`` to its start time and emit activity seconds and a span."""
+    if not telemetry.telemetry_enabled() or not call_id:
+        return None
+    state = _sessions.get(session_id)
+    if state is None:
+        return None
+    _sessions.move_to_end(session_id)
+    if labels is not None:
+        state.labels = _normalize_labels(labels)
+    if span_attrs is not None:
+        state.span_attrs = _normalize_span_attrs(span_attrs)
+    if excluded is not None:
+        state.excluded = excluded
+    if state.excluded:
+        state.inflight.pop(call_id, None)
+        return None
+    started = state.inflight.pop(call_id, None)
+    if started is None:
+        return None
+    ts = time.monotonic() if now is None else now
+    elapsed = max(0.0, ts - started.start_mono)
+    base = state.labels if state.labels is not None else _normalize_labels(None)
+    if elapsed > 0:
+        _, seconds, _ = _instruments()
+        seconds.add(
+            elapsed, {**base, "activity": started.activity, "subactivity": started.subactivity}
+        )
+        state.pending_weights[(started.activity, started.subactivity)] = (
+            state.pending_weights.get((started.activity, started.subactivity), 0.0) + elapsed
+        )
+    end_ns = started.start_ns + int(elapsed * 1e9)
+    _emit_tool_call_span(
+        session_id,
+        tool_name=started.tool_name,
+        call_id=call_id,
+        activity=started.activity,
+        subactivity=started.subactivity,
+        start_ns=started.start_ns,
+        end_ns=end_ns,
+        duration_s=elapsed,
+        timed=True,
+        is_error=is_error,
+        labels=base,
+        span_attrs=state.span_attrs,
+    )
+    return elapsed
+
+
+@telemetry_guarded
+def record_usage_cost(
+    session_id: str,
+    cost_usd: float | int | None,
+    *,
+    labels: Mapping[str, str] | None = None,
+    span_attrs: Mapping[str, str] | None = None,
+    excluded: bool | None = None,
+) -> tuple[str, str] | None:
+    """Attribute usage-growth cost across pending session activities and return the leader."""
+    state = _sessions.get(session_id)
+    if state is not None:
+        _sessions.move_to_end(session_id)
+        pending = dict(state.pending_weights)
+        state.pending_weights.clear()
+    else:
+        pending = {}
+
+    if not telemetry.telemetry_enabled():
+        return None
+    if state is not None:
+        if labels is not None:
+            state.labels = _normalize_labels(labels)
+        if span_attrs is not None:
+            state.span_attrs = _normalize_span_attrs(span_attrs)
+        if excluded is not None:
+            state.excluded = excluded
+        if state.excluded:
+            return None
+    elif excluded:
+        return None
+
+    # Prefer active categories over blocking waits when attributing LLM cost and spans.
+    active_pending = {k: v for k, v in pending.items() if k[0] != "waiting" and v > 0}
+    weights = active_pending or {k: v for k, v in pending.items() if v > 0}
+    if not weights:
+        return None
+
+    dominant = max(weights.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool) and cost_usd > 0:
+        base = (
+            _normalize_labels(labels)
+            if labels is not None
+            else (
+                state.labels
+                if state is not None and state.labels is not None
+                else _normalize_labels(None)
+            )
+        )
+        total_w = sum(weights.values())
+        _, _, cost_counter = _instruments()
+        for (act, sub), w in weights.items():
+            share = float(cost_usd) * (w / total_w)
+            if share > 0:
+                cost_counter.add(share, {**base, "activity": act, "subactivity": sub})
+    return dominant

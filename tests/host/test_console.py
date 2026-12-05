@@ -61,6 +61,8 @@ with (
     patch("omnigent.git_credential_github.configure_host_gh"),
     patch("omnigent.git_credential_github.start_host_gh_refresh"),
     patch("omnigent.host.databricks_credential.configure_host_databricks"),
+    patch("omnigent.host.harness_credentials.configure_host_harnesses"),
+    patch("omnigent.host.harness_credentials.start_host_harness_refresh"),
     patch.object(hc.HostProcess, "run",
                  new=AsyncMock(side_effect=hc.HostConnectError("HTTP 403: refused"))),
 ):

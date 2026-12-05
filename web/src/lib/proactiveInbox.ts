@@ -1,6 +1,7 @@
 // Agent-posted Inbox suggestions (`/v1/inbox/items`): wire types, the API
 // calls, and pure helpers the Inbox page renders from. Kept free of React so
 // the mapping, cache updates, and link checks are unit-testable.
+import type { CircuitBreakerCardData } from "@/lib/circuitBreakerApi";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
@@ -41,6 +42,8 @@ export interface Suggestion {
   actions: SuggestionAction[];
   /** Rich content drawn on the card, in order. */
   media: SuggestionMediaBlock[];
+  /** The poster's short slug for what the item is about; `""` on servers that omit it. */
+  topic: string;
   sourceSessionId: string;
   /** Agent of the posting session; Omni Advisor's items carry its agent id. */
   agentId: string;
@@ -57,6 +60,7 @@ interface SuggestionWire {
   links?: SuggestionLink[];
   actions?: SuggestionAction[];
   media?: unknown;
+  topic?: string;
   source_session_id: string;
   agent_id?: string;
   status: SuggestionStatus;
@@ -77,6 +81,11 @@ export const OPEN_SUGGESTION_STATUSES: readonly SuggestionStatus[] = ["unread", 
 
 /** What the UI calls the proactive agent; the one place to change when it is renamed. */
 export const PROACTIVE_AGENT_DISPLAY_NAME = "Omni Advisor";
+/** What Omni Advisor's switch says it does, for the viewer's own switch and the workspace's. */
+export const PROACTIVE_AGENT_SCOPE_COPY = {
+  me: `${PROACTIVE_AGENT_DISPLAY_NAME} reads your recent sessions on a schedule and posts follow-ups, related information, and reminders to your Inbox.`,
+  workspace: `Let ${PROACTIVE_AGENT_DISPLAY_NAME} post follow-ups, related information, and reminders to each user's Inbox. Users can turn it off for themselves.`,
+} as const;
 export const SUGGESTION_PAGE_SIZE = 50;
 
 /** Reasons the Dismiss menu offers, in menu order. */
@@ -107,6 +116,7 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
             typeof block === "object" && block !== null && typeof block.type === "string",
         )
       : [],
+    topic: typeof wire.topic === "string" ? wire.topic : "",
     sourceSessionId: wire.source_session_id,
     agentId: wire.agent_id ?? "",
     status: wire.status,
@@ -302,6 +312,91 @@ export function suggestionLinkTarget(link: SuggestionLink): SuggestionLinkTarget
   // Agents write these refs, so only plain web links are rendered as links.
   const href = safeWebHref(ref);
   return href ? { kind: "external", href } : null;
+}
+
+/** The topic of the burn-rate circuit breaker's Inbox alerts. */
+export const CIRCUIT_BREAKER_TOPIC = "circuit-breaker";
+export const CIRCUIT_BREAKER_KIND_LABEL = "Circuit breaker";
+
+const BREAKER_STAGES = new Set(["warning", "interrupted", "stopped"]);
+const BREAKER_MODES = new Set(["audit", "enforce"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function optionalText(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+/**
+ * The circuit-breaker alert in a `circuit_breaker` media block's payload, or
+ * `null` when it lacks the fields the card needs. The server wrote it, but an
+ * older or newer server may differ, so the card never draws a half-formed one.
+ */
+export function parseCircuitBreakerCard(raw: unknown): CircuitBreakerCardData | null {
+  if (!isRecord(raw)) return null;
+  const { trip_id: tripId, stage, mode, scope, signal, summary } = raw;
+  if (typeof tripId !== "string" || !tripId) return null;
+  if (typeof stage !== "string" || !BREAKER_STAGES.has(stage)) return null;
+  if (typeof mode !== "string" || !BREAKER_MODES.has(mode)) return null;
+  if (typeof summary !== "string") return null;
+  const contributors = Array.isArray(raw.contributors) ? raw.contributors : [];
+  const toolCalls = Array.isArray(raw.tool_calls) ? raw.tool_calls : [];
+  return {
+    trip_id: tripId,
+    stage: stage as CircuitBreakerCardData["stage"],
+    mode: mode as CircuitBreakerCardData["mode"],
+    scope: scope === "user" ? "user" : "session",
+    signal: typeof signal === "string" ? signal : "",
+    summary,
+    value: finiteNumber(raw.value),
+    threshold: finiteNumber(raw.threshold),
+    window_seconds: finiteNumber(raw.window_seconds),
+    session_title: optionalText(raw.session_title),
+    harness: optionalText(raw.harness),
+    model: optionalText(raw.model),
+    host: optionalText(raw.host),
+    contributors: contributors.filter(isRecord).flatMap((entry) =>
+      typeof entry.session_id === "string" && entry.session_id
+        ? [
+            {
+              session_id: entry.session_id,
+              title: optionalText(entry.title),
+              usd: finiteNumber(entry.usd),
+              weighted_tokens: finiteNumber(entry.weighted_tokens),
+            },
+          ]
+        : [],
+    ),
+    tool_calls: toolCalls.filter(isRecord).flatMap((entry) =>
+      typeof entry.tool === "string" && entry.tool
+        ? [
+            {
+              tool: entry.tool,
+              args: typeof entry.args === "string" ? entry.args : "",
+              status: entry.status === "ok" || entry.status === "error" ? entry.status : "pending",
+            },
+          ]
+        : [],
+    ),
+  };
+}
+
+/** The circuit-breaker alert a suggestion carries in its media, if it carries one. */
+export function suggestionCircuitBreakerCard(
+  media: readonly SuggestionMediaBlock[],
+): CircuitBreakerCardData | null {
+  for (const block of media) {
+    if (block.type !== "circuit_breaker") continue;
+    const card = parseCircuitBreakerCard(block.circuit_breaker);
+    if (card) return card;
+  }
+  return null;
 }
 
 export function suggestionKindLabel(kind: SuggestionKind): string {

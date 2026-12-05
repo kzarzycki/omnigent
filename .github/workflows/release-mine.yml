@@ -1,0 +1,170 @@
+# Automated versioned `-next` pre-releases and `stable` promotions on `mine`.
+#
+# Tag format:
+#   - Pre-release (`-next`): v<upstream_base>-mine.<N>-next
+#   - Stable release:        v<upstream_base>-mine.<N>
+#
+# Upstream base version is derived from pyproject.toml by dev/release/mine_release.py,
+# so releases never edit pyproject.toml or conflict with upstream syncs.
+name: Release mine
+
+on:
+  push:
+    branches: [mine]
+  workflow_run:
+    workflows: ["Fork nightly"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Release action to run"
+        required: true
+        type: choice
+        default: cut-next
+        options:
+          - cut-next
+          - promote-stable
+      ref:
+        description: "Commit SHA or ref to release/promote (defaults to workflow ref)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  cut-next:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'cut-next')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-mine-cut-next
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Plan next pre-release tag
+        id: plan
+        env:
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          python3 dev/release/mine_release.py plan-next \
+            --commit HEAD \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$NOTES_FILE" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Tag and publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          ALREADY_TAGGED: ${{ steps.plan.outputs.already_tagged }}
+          COMMIT: ${{ steps.plan.outputs.commit }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          if [ "$ALREADY_TAGGED" = "true" ]; then
+            echo "Commit $COMMIT is already tagged as $TAG — skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$COMMIT" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub pre-release $TAG already exists — skipping creation." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE"
+          echo "Published pre-release $TAG for $COMMIT." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  promote-stable:
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'schedule' &&
+       github.event.workflow_run.head_branch == 'mine') ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'promote-stable')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-mine-promote-stable
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.ref || github.sha }}
+
+      - name: Plan stable promotion
+        id: plan
+        env:
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+          RUN_URL: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.html_url || '' }}
+        run: |
+          args=(
+            --commit HEAD
+            --repo "$GITHUB_REPOSITORY"
+            --notes-file "$NOTES_FILE"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -n "$RUN_URL" ]; then
+            args+=(--run-url "$RUN_URL")
+          fi
+          python3 dev/release/mine_release.py plan-stable "${args[@]}"
+
+      - name: Tag and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.plan.outputs.status }}
+          NEXT_TAG: ${{ steps.plan.outputs.next_tag }}
+          STABLE_TAG: ${{ steps.plan.outputs.stable_tag }}
+          TARGET_COMMIT: ${{ steps.plan.outputs.target_commit }}
+          TESTED_COMMIT: ${{ steps.plan.outputs.tested_commit }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          if [ "$STATUS" = "no_next_tag" ]; then
+            echo "No -next tag found at or before $TESTED_COMMIT — skipping promotion." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$STATUS" = "already_promoted" ]; then
+            echo "$NEXT_TAG is already promoted to $STABLE_TAG — skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$STABLE_TAG" "$TARGET_COMMIT" -m "Promote $NEXT_TAG to $STABLE_TAG"
+          git push origin "refs/tags/$STABLE_TAG"
+
+          if gh release view "$STABLE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub release $STABLE_TAG already exists — skipping creation." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          gh release create "$STABLE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --latest \
+            --title "$STABLE_TAG" \
+            --notes-file "$NOTES_FILE"
+          echo "Promoted $NEXT_TAG to stable release $STABLE_TAG at $TARGET_COMMIT." | tee -a "$GITHUB_STEP_SUMMARY"

@@ -22,11 +22,13 @@ Key design points:
   ``scratch`` dir). The launcher pins the terminal cwd to the session working
   directory, so no ``--add-dir`` flag is required.
 
-* **No usable env knobs** — agy also ignores ``ANTIGRAVITY_SIDECAR_WEB_PORT``
-  (it binds its own ephemeral ports) and ``ANTIGRAVITY_EXECUTABLE_DATA_DIR``
-  (its conversation store stays under the default ``~/.gemini/antigravity-cli``)
-  for the host process; both are sidecar-plugin-scoped no-ops. So
-  :func:`build_agy_launch` emits no env overrides for a fresh session.
+* **Minimal env knobs** — agy ignores ``ANTIGRAVITY_SIDECAR_WEB_PORT`` (it binds
+  its own ephemeral ports) and ``ANTIGRAVITY_EXECUTABLE_DATA_DIR`` (its
+  conversation store stays under the default ``~/.gemini/antigravity-cli``) for
+  the host process; both are sidecar-plugin-scoped no-ops. It does honor
+  ``ANTIGRAVITY_SERVER_CSRF_TOKEN`` for its local RPC server, so
+  :func:`build_agy_launch` delivers the per-launch CSRF token via env rather
+  than ``--csrf_token`` on argv.
 
 * **Auth is inherited** — current agy releases accept either their persisted
   Google OAuth login or ``GEMINI_API_KEY``. The isolated settings prepared by
@@ -43,7 +45,7 @@ import re
 import secrets
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -61,6 +63,8 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# Env var agy reads for its local RPC server CSRF token (keeps it off argv).
+AGY_CSRF_TOKEN_ENV = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
 # agy's coarse permission control. agy honors exactly one pre-emptive flag,
 # ``--dangerously-skip-permissions`` ("Auto-approve all tool permission requests
 # without prompting"); without it agy defaults to ``toolPermission=request-review``
@@ -70,8 +74,10 @@ _logger = logging.getLogger(__name__)
 # so there is no per-tool / web-routed gate. Omnigent therefore maps its
 # ``permission_mode`` onto this single flag.
 _SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
-# Omnigent permission mode that maps to agy's all-or-nothing bypass.
-_BYPASS_PERMISSION_MODE = "bypassPermissions"
+# Omnigent permission modes that map to agy's all-or-nothing bypass
+# (``"bypassPermissions"`` is the cross-harness mode; ``"skip"`` is
+# antigravity-native's mode name in ``PERMISSION_LAUNCH_ARGS``).
+_BYPASS_PERMISSION_MODES: frozenset[str] = frozenset({"bypassPermissions", "skip"})
 # Fallback binary path when ``agy`` is not on PATH.
 _AGY_FALLBACK_PATH = Path.home() / ".local" / "bin" / "agy"
 # Install instructions surfaced in the RuntimeError when agy is missing.
@@ -202,7 +208,7 @@ def should_skip_permissions(
         autonomous / server-spawned / detached launch).
     :returns: ``True`` when the bypass flag should be appended to the agy argv.
     """
-    if permission_mode == _BYPASS_PERMISSION_MODE:
+    if permission_mode in _BYPASS_PERMISSION_MODES:
         return True
     return headless
 
@@ -216,6 +222,7 @@ def build_agy_launch(
     headless: bool = False,
     extra_args: tuple[str, ...] = (),
     log_dir: Path | None = None,
+    autocompact_tokens: int | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the argv and environment overrides for an agy launch.
 
@@ -266,6 +273,8 @@ def build_agy_launch(
     :param extra_args: Additional raw CLI args appended after all generated
         flags, e.g. ``("--print-timeout", "30")``.
     :param log_dir: Private directory for this launch's RPC discovery log.
+    :param autocompact_tokens: Optional central auto-compaction token cap passed
+        via ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` unless explicitly set in env.
     :returns: A ``(argv, env_overrides)`` tuple where *argv* is the full
         command list starting with the agy binary path and *env_overrides*
         is a dict of env variables to layer on top of the process
@@ -278,8 +287,21 @@ def build_agy_launch(
     launch = resolve_native_antigravity_launch(model=model)
     model = launch.model
     argv: list[str] = [agy_binary_path()]
-    if not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args):
-        argv.append(f"--csrf_token={secrets.token_urlsafe(32)}")
+    env_overrides = dict(launch.extra_env)
+    if (
+        not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args)
+        and AGY_CSRF_TOKEN_ENV not in env_overrides
+    ):
+        env_overrides[AGY_CSRF_TOKEN_ENV] = secrets.token_urlsafe(32)
+    if autocompact_tokens is not None:
+        from omnigent.autocompact import agy_autocompact_env_override
+
+        env_overrides.update(
+            agy_autocompact_env_override(
+                autocompact_tokens=autocompact_tokens,
+                target_env=env_overrides,
+            )
+        )
     if log_dir is not None:
         argv.append(f"--log-file={log_dir / f'agy-{secrets.token_hex(16)}.log'}")
     if resume:
@@ -297,12 +319,48 @@ def build_agy_launch(
         argv.append(_SKIP_PERMISSIONS_FLAG)
     argv.extend(extra_args)
 
-    return argv, launch.extra_env
+    return argv, env_overrides
 
 
 _AGY_MODEL_LIST_TIMEOUT_S = 15.0
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _AGY_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+
+#: Canonical effort rung ordering recognized in ``agy models`` ids/labels.
+ANTIGRAVITY_EFFORTS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+_ANTIGRAVITY_EFFORT_LABEL_RE = re.compile(
+    r"\s*\((?:none|minimal|low|medium|high|xhigh|max)\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _split_antigravity_effort(model_id: str) -> tuple[str, str | None]:
+    """Split a trailing ``-<effort>`` suffix from an ``agy`` model id.
+
+    :param model_id: Raw model id, e.g. ``"gemini-4-neon-xhigh"``.
+    :returns: ``(family_id, effort)`` when *model_id* ends with a known effort
+        rung and a non-empty prefix, otherwise ``(model_id, None)``.
+    """
+    lower = model_id.lower()
+    for effort in ANTIGRAVITY_EFFORTS:
+        suffix = f"-{effort}"
+        if lower.endswith(suffix) and len(model_id) > len(suffix):
+            return model_id[: -len(suffix)], effort
+    return model_id, None
+
+
+def _strip_antigravity_effort_label(display_name: str, family_id: str) -> str:
+    """Drop a trailing ``(High)`` / ``(XHigh)`` effort tag from a display name."""
+    stripped = _ANTIGRAVITY_EFFORT_LABEL_RE.sub("", display_name).strip()
+    return stripped or family_id
 
 
 def _credentials_fingerprint(
@@ -386,19 +444,26 @@ async def _probe_antigravity_model_catalog() -> list[dict[str, object]] | None:
 
 
 def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
-    """Parse ``agy models`` stdout into host model-options picker rows.
+    """Parse ``agy models`` stdout into grouped host model-options picker rows.
 
     ``agy models`` writes one ``<model_id>\\t<display_name>`` line per model
     when stdout is piped. Only tab-separated rows are accepted; blank lines,
     ANSI escapes, and non-model status text are ignored.
 
+    Effort-suffixed rows (``-low``, ``-medium``, ``-high``, ``-xhigh``, etc.)
+    are grouped into one row per family with ``supportedReasoningEfforts``,
+    ``defaultReasoningEffort`` (from the family's first listed row), and
+    ``aliases`` (concrete variant ids). Standalone models without an effort
+    suffix stay single rows with no effort ladder.
+
     :param output: Raw stdout from ``agy models``.
-    :returns: Ordered picker rows with ``id``, ``model``, ``displayName``, and
-        ``isDefault`` (first listed model).
+    :returns: Ordered picker rows with ``id``, ``model``, ``displayName``,
+        ``isDefault`` (first listed family/model), and effort metadata when
+        applicable.
     :raises ValueError: When *output* contains no valid model rows.
     """
-    options: list[dict[str, object]] = []
-    seen: set[str] = set()
+    raw_rows: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
     for raw_line in output.splitlines():
         cleaned = _ANSI_ESCAPE_RE.sub("", raw_line).replace("\r", "").strip()
         if not cleaned:
@@ -408,21 +473,217 @@ def parse_antigravity_cli_model_options(output: str) -> list[dict[str, object]]:
             continue
         raw_id, raw_name = cleaned.split("\t", 1)
         model_id = raw_id.strip()
-        if not _AGY_MODEL_ID_RE.fullmatch(model_id) or model_id in seen:
+        if not _AGY_MODEL_ID_RE.fullmatch(model_id) or model_id in seen_ids:
             continue
-        seen.add(model_id)
-        display_name = raw_name.strip() or model_id
-        options.append(
-            {
-                "id": model_id,
-                "model": model_id,
-                "displayName": display_name,
-                "isDefault": not options,
-            }
-        )
-    if not options:
+        seen_ids.add(model_id)
+        raw_rows.append((model_id, raw_name.strip() or model_id))
+
+    if not raw_rows:
         raise ValueError("agy models output did not contain any valid models")
+
+    # Group effort-suffixed ids by family while preserving first-seen order.
+    family_order: list[str] = []
+    family_display: dict[str, str] = {}
+    family_efforts: dict[str, dict[str, str]] = {}
+    family_default_effort: dict[str, str] = {}
+    family_aliases: dict[str, list[str]] = {}
+
+    for model_id, display_name in raw_rows:
+        family_id, effort = _split_antigravity_effort(model_id)
+        if family_id not in family_display:
+            family_order.append(family_id)
+            family_display[family_id] = (
+                _strip_antigravity_effort_label(display_name, family_id)
+                if effort is not None
+                else display_name
+            )
+            family_efforts[family_id] = {}
+            family_aliases[family_id] = []
+        elif effort is None:
+            # Prefer a standalone row's explicit display name if one appears.
+            family_display[family_id] = display_name
+
+        if effort is not None:
+            if effort not in family_efforts[family_id]:
+                family_efforts[family_id][effort] = model_id
+            if family_id not in family_default_effort:
+                family_default_effort[family_id] = effort
+            if model_id not in family_aliases[family_id]:
+                family_aliases[family_id].append(model_id)
+
+    options: list[dict[str, object]] = []
+    for index, family_id in enumerate(family_order):
+        option: dict[str, object] = {
+            "id": family_id,
+            "model": family_id,
+            "displayName": family_display[family_id],
+            "isDefault": index == 0,
+        }
+        efforts_map = family_efforts[family_id]
+        if efforts_map:
+            ordered_efforts = [effort for effort in ANTIGRAVITY_EFFORTS if effort in efforts_map]
+            option["supportedReasoningEfforts"] = [
+                {"reasoningEffort": effort} for effort in ordered_efforts
+            ]
+            default_effort = family_default_effort.get(family_id)
+            if default_effort is not None:
+                option["defaultReasoningEffort"] = default_effort
+            aliases = family_aliases[family_id]
+            if aliases:
+                option["aliases"] = aliases
+        options.append(option)
     return options
+
+
+def _option_aliases(option: Mapping[str, object]) -> list[str]:
+    raw = option.get("aliases")
+    if not isinstance(raw, list):
+        return []
+    return [alias for alias in raw if isinstance(alias, str) and alias]
+
+
+def _option_supported_efforts(option: Mapping[str, object]) -> list[str]:
+    raw = option.get("supportedReasoningEfforts")
+    if not isinstance(raw, list):
+        return []
+    efforts: list[str] = []
+    for entry in raw:
+        if isinstance(entry, Mapping):
+            effort = entry.get("reasoningEffort")
+            if isinstance(effort, str) and effort and effort not in efforts:
+                efforts.append(effort)
+    return efforts
+
+
+def _find_antigravity_option(
+    model: str,
+    options: Sequence[Mapping[str, object]],
+) -> Mapping[str, object] | None:
+    """Locate the catalog row for a family id or concrete variant id."""
+    base, _ = _split_antigravity_effort(model)
+    for option in options:
+        option_id = option.get("id")
+        if option_id == model or model in _option_aliases(option):
+            return option
+    for option in options:
+        if option.get("id") == base:
+            return option
+    return None
+
+
+def _variant_for_effort(option: Mapping[str, object], effort: str) -> str:
+    """Return the concrete ``agy`` model id for *effort* on *option*."""
+    option_id = str(option.get("id") or "")
+    target_lower = f"{option_id}-{effort}".lower()
+    for alias in _option_aliases(option):
+        if alias.lower() == target_lower:
+            return alias
+    return f"{option_id}-{effort}"
+
+
+def compose_antigravity_model(
+    model: str | None,
+    effort: str | None,
+    *,
+    options: Sequence[Mapping[str, object]] | None = None,
+) -> str | None:
+    """Combine an Antigravity model family and effort rung into an ``agy --model`` id.
+
+    ``agy`` has no ``--effort`` flag: effort is encoded as a suffix on the model
+    id (e.g. ``gemini-4-neon-medium``). This helper recombines a family id +
+    effort pair into the concrete id while keeping already-suffixed ids and
+    standalone models (without an effort ladder) working unchanged.
+
+    :param model: Family id, standalone id, already-suffixed variant id, or
+        ``None`` (default family).
+    :param effort: Requested reasoning effort (e.g. ``"medium"``), or ``None``.
+    :param options: Grouped catalog rows from :func:`parse_antigravity_cli_model_options`;
+        ``None`` skips catalog validation and composes offline.
+    :returns: Concrete ``--model`` value for ``agy``, or ``None`` when neither
+        model nor resolvable default effort was requested.
+    """
+    normalized_model = model.strip() if isinstance(model, str) and model.strip() else None
+    normalized_effort = (
+        effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+    )
+
+    if normalized_model is None:
+        if normalized_effort is None or not options:
+            return None
+        default_option = next(
+            (opt for opt in options if opt.get("isDefault") is True),
+            options[0],
+        )
+        supported = _option_supported_efforts(default_option)
+        if not supported:
+            return None
+        if normalized_effort in supported:
+            return _variant_for_effort(default_option, normalized_effort)
+        return None
+
+    _, existing_effort = _split_antigravity_effort(normalized_model)
+
+    if options is None:
+        if normalized_effort is None:
+            return normalized_model
+        base, _ = _split_antigravity_effort(normalized_model)
+        return f"{base}-{normalized_effort}"
+
+    matched = _find_antigravity_option(normalized_model, options)
+    if matched is None:
+        return normalized_model
+
+    supported = _option_supported_efforts(matched)
+    if not supported:
+        # Standalone model without an effort ladder: launch with its exact id.
+        return str(matched.get("id") or normalized_model)
+
+    if normalized_effort is None:
+        # Already-suffixed concrete variant passes through unchanged.
+        if existing_effort is not None and normalized_model in _option_aliases(matched):
+            return normalized_model
+        default_effort = matched.get("defaultReasoningEffort")
+        if isinstance(default_effort, str) and default_effort in supported:
+            return _variant_for_effort(matched, default_effort)
+        return _variant_for_effort(matched, supported[0])
+
+    if normalized_effort in supported:
+        return _variant_for_effort(matched, normalized_effort)
+
+    # Family lacks the requested rung: fall back to its default rung so launch
+    # still runs the requested model instead of failing on an unknown variant.
+    default_effort = matched.get("defaultReasoningEffort")
+    if isinstance(default_effort, str) and default_effort in supported:
+        return _variant_for_effort(matched, default_effort)
+    return _variant_for_effort(matched, supported[0])
+
+
+def resolve_antigravity_launch_model(
+    model: str | None,
+    effort: str | None = None,
+) -> str | None:
+    """Resolve a session's ``(model_override, reasoning_effort)`` into an ``agy --model`` id.
+
+    Already-suffixed ids with no separate effort pass through immediately without
+    probing ``agy models``. Otherwise probes the installed ``agy`` catalog so
+    family ids, default-model effort overrides, and standalone models all resolve
+    to valid concrete ``agy`` ids.
+    """
+    normalized_model = model.strip() if isinstance(model, str) and model.strip() else None
+    normalized_effort = (
+        effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+    )
+    if normalized_model is None and normalized_effort is None:
+        return None
+    if normalized_model is not None and normalized_effort is None:
+        _, existing_effort = _split_antigravity_effort(normalized_model)
+        if existing_effort is not None:
+            return normalized_model
+    try:
+        options: Sequence[Mapping[str, object]] | None = list_antigravity_cli_model_options()
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError):
+        options = None
+    return compose_antigravity_model(normalized_model, normalized_effort, options=options)
 
 
 def list_antigravity_cli_model_options(

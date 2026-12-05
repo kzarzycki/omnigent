@@ -17,6 +17,7 @@ _UNSPLIT = {
     "omnigent.role": "other",
     "omnigent.pr": "",
     "omnigent.user": "unknown",
+    "omnigent.repo": "",
 }
 
 
@@ -81,6 +82,7 @@ def test_usage_growth_carries_harness_host_agent_project_role_pr_and_user(
             role="verifier",
             pr="123",
             user="alice",
+            repo="o/r",
         )
         points = _points(reader)
     finally:
@@ -95,6 +97,7 @@ def test_usage_growth_carries_harness_host_agent_project_role_pr_and_user(
         "omnigent.role": "verifier",
         "omnigent.pr": "123",
         "omnigent.user": "alice",
+        "omnigent.repo": "o/r",
     }
     assert points[usage_metrics.TOKENS_METRIC_NAME] == [({**split, "token.type": "output"}, 3)]
     assert points[usage_metrics.COST_METRIC_NAME] == [(split, pytest.approx(0.25))]

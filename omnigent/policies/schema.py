@@ -236,6 +236,11 @@ class EventContext(TypedDict, total=False):
     # RESPONSE policies skip only explicit False for completion actions;
     # None preserves callers that do not distinguish segments.
     turn_final: bool | None
+    # The session's permission mode in its harness's vocabulary, resolved by the
+    # server from launch settings (never from the event). ``None`` when unknown.
+    permission_mode: str | None
+    # Scheduled-task tools an ``allow_scheduled_task_tools`` policy opted in.
+    scheduled_task_opt_in: list[str]
 
 
 class PolicyEvent(TypedDict, total=False):

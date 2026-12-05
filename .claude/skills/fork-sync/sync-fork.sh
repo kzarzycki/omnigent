@@ -72,7 +72,8 @@ push "$FORK" "$MIRROR"
 open_sync=$(gh api "repos/$REPO/pulls?state=open&base=$PATCHED&per_page=100" \
   --jq '.[] | select(.head.ref | startswith("sync/")) | .number' | head -n1)
 if [ -n "$open_sync" ]; then
-  echo "VERDICT: HOLD sync PR #$open_sync not landed yet"
+  bash "$(dirname "${BASH_SOURCE[0]}")/sync-pr.sh" status "$open_sync" \
+    || echo "VERDICT: HOLD sync PR #$open_sync not landed yet"
   exit 1
 fi
 

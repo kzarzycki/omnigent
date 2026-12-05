@@ -14,11 +14,13 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import pytest_asyncio
+import yaml
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.utils import builtin_agent_id
+from omnigent.runner.policy import RunnerToolPolicyGate
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import proactive_agent
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
@@ -43,6 +45,8 @@ from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxIte
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher
 
 _BUNDLE = Path(proactive_agent.__file__).parent.parent / "resources" / "proactive" / "bundle"
@@ -77,6 +81,21 @@ def test_request_timezone_keeps_a_valid_name() -> None:
     assert request_timezone("America/Los_Angeles") == "America/Los_Angeles"
 
 
+# The tool groups runners released before the gadgets and files groups accept. The bundle is
+# served to those runners too, and they refuse a config naming any other group.
+_GROUPS_RELEASED_RUNNERS_ACCEPT = {
+    "user_inbox",
+    "browser",
+    "scheduled_tasks",
+    "comments",
+    "policies",
+    "agent_discovery",
+    "projects",
+    "journal",
+    "memory",
+}
+
+
 def test_bundle_opts_into_the_inbox_tools_only() -> None:
     spec = load(_BUNDLE)
 
@@ -84,7 +103,40 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     groups = dataclasses.asdict(spec.tool_groups)
     # A new framework group defaults to on, so the bundle must turn it off explicitly.
     assert groups.pop("user_inbox") is True
+    # Gadgets stay on as a group for older runners' sake; a policy denies their tools instead.
+    assert groups.pop("gadgets") is True
     assert not any(groups.values()), groups
+    raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
+    assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
+
+
+@pytest.mark.parametrize("tool", sorted(GADGET_TOOL_NAMES))
+@pytest.mark.asyncio
+async def test_bundle_denies_every_gadget_tool(tool: str) -> None:
+    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
+
+    verdict = await gate.evaluate_tool_call(tool, {})
+
+    assert verdict.action == "deny", verdict
+
+
+@pytest.mark.parametrize(
+    ("tool", "action"),
+    [
+        ("sys_files_upload", "deny"),
+        ("sys_files_list", "deny"),
+        ("sys_files_download", "deny"),
+        ("sys_session_list", "allow"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bundle_denies_the_session_file_tools(tool: str, action: str) -> None:
+    """The bundle's policies refuse the session file tools and nothing else here."""
+    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
+
+    verdict = await gate.evaluate_tool_call(tool, {})
+
+    assert verdict.action == action, verdict
 
 
 def test_seeded_outside_the_seeded_agents_allowlist(
@@ -319,7 +371,11 @@ _PROBE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
 
 
 # Create is not probed: test_users_cannot_schedule_the_proactive_agent covers it.
-_UNPROBED_ROUTES = {("POST", "/v1/scheduled-tasks")}
+# The default-timezone route reads no task and echoes only the caller's zone.
+_UNPROBED_ROUTES = {
+    ("POST", "/v1/scheduled-tasks"),
+    ("PUT", "/v1/scheduled-tasks/default-timezone"),
+}
 
 _SHARING_USER = "alice@example.com"
 _RECIPIENT = "bob@example.com"
@@ -465,18 +521,19 @@ async def test_slow_provisioning_does_not_hold_the_create(
     store: Any = client.app.state.scheduled_task_store  # type: ignore[attr-defined]
     release = threading.Event()
     real_get = store.get
+    real_get_many = store.get_many
 
-    def slow_get(task_id: str) -> Any:
-        release.wait(timeout=10)
-        return real_get(task_id)
+    def slow_get_many(task_ids: list[str]) -> Any:
+        release.wait(timeout=budget(10.0))
+        return real_get_many(task_ids)
 
     monkeypatch.setattr(proactive_agent, "_PROVISION_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(store, "get", slow_get)
+    monkeypatch.setattr(store, "get_many", slow_get_many)
 
     try:
         # Bounded well below the blocked lookup, so a create that waited on it fails here.
         resp = await asyncio.wait_for(
-            client.post("/v1/sessions", json={"agent_id": "f" * 32}), timeout=3
+            client.post("/v1/sessions", json={"agent_id": "f" * 32}), timeout=budget(3.0)
         )
         assert not release.is_set()
     finally:
@@ -484,7 +541,8 @@ async def test_slow_provisioning_does_not_hold_the_create(
 
     # The create's own response is returned while provisioning still runs.
     assert resp.status_code == 404
-    for _ in range(100):
+    deadline = asyncio.get_running_loop().time() + budget(2.0)
+    while asyncio.get_running_loop().time() < deadline:
         if real_get(proactive_task_id(None)) is not None:
             break
         await asyncio.sleep(0.02)
@@ -510,18 +568,47 @@ async def test_provisioning_failure_does_not_fail_the_create(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store: Any = client.app.state.scheduled_task_store  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        proactive_agent, "_PROVISION_TIMEOUT_S", budget(proactive_agent._PROVISION_TIMEOUT_S)
+    )
+    attempts = 0
 
     def broken(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
         raise RuntimeError("store down")
 
-    monkeypatch.setattr(store, "create", broken)
-
-    resp = await client.post("/v1/sessions", json={"agent_id": "f" * 32})
+    with monkeypatch.context() as fail:
+        fail.setattr(store, "create", broken)
+        resp = await client.post("/v1/sessions", json={"agent_id": "f" * 32})
 
     assert resp.status_code == 404
-    monkeypatch.undo()
+    assert attempts == 1
     await _create_session(client)
     assert store.get(proactive_task_id(None)) is not None
+
+
+def test_free_task_id_batches_slot_lookups(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    batch_calls: list[int] = []
+    single_calls = 0
+    real_get_many = store.get_many
+
+    def counting_get_many(task_ids: list[str]) -> Any:
+        batch_calls.append(len(task_ids))
+        return real_get_many(task_ids)
+
+    def forbid_single_get(task_id: str) -> Any:
+        nonlocal single_calls
+        single_calls += 1
+        raise AssertionError(f"expected batched get_many, got single get({task_id!r})")
+
+    monkeypatch.setattr(store, "get_many", counting_get_many)
+    monkeypatch.setattr(store, "get", forbid_single_get)
+
+    assert proactive_agent.find_proactive_task(store, "alice") is None
+    assert batch_calls == [proactive_agent._MAX_TASK_SLOTS]
+    assert single_calls == 0
 
 
 @pytest.mark.parametrize("header", ["America", "a" * 300], ids=["directory", "overlong"])

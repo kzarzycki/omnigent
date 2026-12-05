@@ -14,7 +14,6 @@ try:
 except ImportError:  # pragma: no cover - Python < 3.11
     import tomli as tomllib  # type: ignore[no-redef]
 from omnigent.harnesses.codex_native.app_server import (
-    _FRAMEWORK_APPROVED_TOOLS,
     _build_native_codex_app_server_argv,
     framework_approved_tools,
 )
@@ -28,22 +27,25 @@ from tests.harnesses.codex_native.app_server._support import (
     _test_app_server,
 )
 
+# Spell out expected routed approvals; deriving them from the production helper
+# would hide an unintended expansion of the approved tool surface.
 _ROUTED_TOOL_APPROVALS = {
-    "sys_scheduled_task_create": {"approval_mode": "approve"},
-    "sys_scheduled_task_update": {"approval_mode": "approve"},
-    "sys_session_rename": {"approval_mode": "approve"},
-    "sys_session_keep": {"approval_mode": "approve"},
+    "sys_agent_get": {"approval_mode": "approve"},
+    "sys_agent_list": {"approval_mode": "approve"},
     "sys_ask_user_question": {"approval_mode": "approve"},
     "sys_read_answer": {"approval_mode": "approve"},
-    "sys_resolve_question": {"approval_mode": "approve"},
-    "sys_session_get_info": {"approval_mode": "approve"},
-    "sys_session_get_history": {"approval_mode": "approve"},
-    "sys_session_list": {"approval_mode": "approve"},
-    "sys_agent_list": {"approval_mode": "approve"},
-    "sys_agent_get": {"approval_mode": "approve"},
-    "sys_session_create": {"approval_mode": "approve"},
-    "sys_session_send": {"approval_mode": "approve"},
     "sys_read_inbox": {"approval_mode": "approve"},
+    "sys_resolve_question": {"approval_mode": "approve"},
+    "sys_scheduled_task_create": {"approval_mode": "approve"},
+    "sys_scheduled_task_update": {"approval_mode": "approve"},
+    "sys_session_create": {"approval_mode": "approve"},
+    "sys_session_get_history": {"approval_mode": "approve"},
+    "sys_session_get_info": {"approval_mode": "approve"},
+    "sys_compact": {"approval_mode": "approve"},
+    "sys_session_keep": {"approval_mode": "approve"},
+    "sys_session_list": {"approval_mode": "approve"},
+    "sys_session_rename": {"approval_mode": "approve"},
+    "sys_session_send": {"approval_mode": "approve"},
 }
 
 
@@ -52,7 +54,7 @@ def test_the_framework_tool_approvals_are_scoped_to_the_session_class() -> None:
     assert set(framework_approved_tools(routed_spawns=True)) == set(_ROUTED_TOOL_APPROVALS)
     # The base set is a subset of the routed one, so a routed session never
     # loses an approval a plain session has.
-    assert set(_FRAMEWORK_APPROVED_TOOLS) <= set(_ROUTED_TOOL_APPROVALS)
+    assert set(framework_approved_tools(routed_spawns=False)) <= set(_ROUTED_TOOL_APPROVALS)
     # No tool twice: each is a TOML table, and a repeated table fails to parse.
     for routed in (False, True):
         tools = framework_approved_tools(routed_spawns=routed)
@@ -61,12 +63,26 @@ def test_the_framework_tool_approvals_are_scoped_to_the_session_class() -> None:
 
 def test_a_plain_session_pre_approves_only_tools_that_change_nothing() -> None:
     plain = set(framework_approved_tools(routed_spawns=False))
+    routed = set(framework_approved_tools(routed_spawns=True))
     assert not plain & {
         "sys_session_create",
         "sys_session_send",
         "sys_session_close",
         "sys_read_inbox",
     }
+    high_risk = {
+        "sys_terminal_launch",
+        "sys_terminal_send",
+        "sys_terminal_close",
+        "sys_add_policy",
+        "sys_session_close",
+        "sys_session_share",
+        "sys_session_message",
+        "sys_scheduled_task_delete",
+        "memory_delete",
+    }
+    assert not (plain & high_risk)
+    assert not (routed & high_risk)
 
 
 # ── The codex-native session classes ────────────────────────────────

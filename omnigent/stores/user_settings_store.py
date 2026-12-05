@@ -16,7 +16,7 @@ import zstandard
 from sqlalchemy import LargeBinary, delete, select, type_coerce
 from sqlalchemy.orm import Session
 
-from omnigent.db.account_authority import require_active_account
+from omnigent.db.account_authority import lock_account, require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.preference_rows import upsert_preference_row
@@ -25,10 +25,14 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.circuit_breaker_preferences import BreakerPreferences
 from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
+    InboxBadgeMode,
     normalize_session_title_instructions,
+    parse_inbox_badge_mode,
 )
 
 if TYPE_CHECKING:
@@ -38,6 +42,12 @@ _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 THINKING_SUMMARIES_PREFERENCE_KEY = "thinking_summaries"
+CIRCUIT_BREAKER_PREFERENCE_KEY = "circuit_breaker"
+INBOX_BADGE_PREFERENCE_KEY = "inbox_badge"
+# The admin's workspace-wide breaker override, under the reserved workspace owner.
+CIRCUIT_BREAKER_ADMIN_KEY = "circuit_breaker.v1.admin_override"
+# Same reserved owner as :mod:`omnigent.stores.proactive_agent_settings_store`.
+WORKSPACE_SETTINGS_USER = "__workspace_settings__"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The only stored value; turning the setting off deletes the row.
@@ -63,6 +73,10 @@ class UserSettingsStore:
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.user_settings_store", immediate=True
         )
+        # The burn-rate breaker reads these on its evaluation path, so a user's value is
+        # read once and kept until this process writes it.
+        self._breaker_cache: dict[tuple[int, str], BreakerPreferences] = {}
+        self._breaker_lock = threading.RLock()
 
     def _read_value(self, key: str, *, user_id: str | None, operation: str) -> str | None:
         """Return the user's decoded value for ``key``, or ``None`` when unset or unreadable."""
@@ -161,6 +175,149 @@ class UserSettingsStore:
             operation="save_thinking_summaries",
         )
         return enabled
+
+    def get_inbox_badge(self, *, user_id: str | None) -> InboxBadgeMode | None:
+        """Return the user's own sidebar-badge choice, or ``None`` to follow the server default.
+
+        An unreadable or unknown stored value also reads as ``None``.
+        """
+        value = self._read_value(
+            INBOX_BADGE_PREFERENCE_KEY, user_id=user_id, operation="read_inbox_badge"
+        )
+        mode = parse_inbox_badge_mode(value)
+        if value is not None and mode is None:
+            _logger.warning(
+                "stored %s setting is not a known mode — ignoring it", INBOX_BADGE_PREFERENCE_KEY
+            )
+        return mode
+
+    def save_inbox_badge(
+        self, mode: InboxBadgeMode | None, *, user_id: str | None
+    ) -> InboxBadgeMode | None:
+        """Save the user's sidebar-badge choice; ``None`` deletes the row (follow the default).
+
+        :param mode: ``"all"``, ``"approvals_only"``, or ``None`` to clear the choice.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved choice.
+        """
+        self._write_value(
+            INBOX_BADGE_PREFERENCE_KEY, mode, user_id=user_id, operation="save_inbox_badge"
+        )
+        return mode
+
+    def get_circuit_breaker_admin_override(self) -> str | None:
+        """Return the admin's saved workspace-wide breaker override as JSON, or ``None``."""
+        return self._read_value(
+            CIRCUIT_BREAKER_ADMIN_KEY,
+            user_id=WORKSPACE_SETTINGS_USER,
+            operation="read_circuit_breaker_admin_override",
+        )
+
+    def save_circuit_breaker_admin_override(
+        self, value: str | None, *, actor: str | None, require_admin: bool = False
+    ) -> None:
+        """Save, or with ``None`` clear, the workspace-wide breaker override on *actor*'s behalf.
+
+        The route checked the actor before calling; the actor's account is checked again under
+        its lock in the write's transaction, so a request in flight when the actor was deleted
+        or demoted cannot land.
+
+        :param value: The override as JSON; ``None`` deletes it.
+        :param actor: The admin making the change; ``None`` is single-user mode.
+        :param require_admin: Re-check that an account actor is still an admin.
+        :raises OmnigentError: When the actor's account was revoked or is no longer an admin.
+        """
+
+        def write(session: Session) -> None:
+            require_active_account(session, actor)
+            if require_admin and actor is not None:
+                row = lock_account(session, actor)
+                if row is not None and not row.is_admin:
+                    raise OmnigentError(
+                        "Admin privileges required to change the circuit breaker",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+            if value is not None:
+                upsert_preference_row(
+                    session,
+                    user_id=WORKSPACE_SETTINGS_USER,
+                    key=CIRCUIT_BREAKER_ADMIN_KEY,
+                    value=value,
+                )
+                return
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                    SqlPreference.key == CIRCUIT_BREAKER_ADMIN_KEY,
+                )
+            )
+
+        run_write_transaction(
+            self._session_immediate, "save_circuit_breaker_admin_override", write
+        )
+
+    def get_circuit_breaker_preferences(self, *, user_id: str | None) -> BreakerPreferences:
+        """Return the user's burn-rate breaker preferences; unset or unreadable is empty.
+
+        The value is cached in memory after the first read and replaced on every write
+        through this store, so the breaker's evaluation path makes no database query.
+
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        """
+        cache_key = (current_workspace_id(), RESERVED_USER_LOCAL if user_id is None else user_id)
+        with self._breaker_lock:
+            cached = self._breaker_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        prefs = BreakerPreferences.from_json(
+            self._read_value(
+                CIRCUIT_BREAKER_PREFERENCE_KEY,
+                user_id=user_id,
+                operation="read_circuit_breaker_preferences",
+            )
+        )
+        with self._breaker_lock:
+            return self._breaker_cache.setdefault(cache_key, prefs)
+
+    def save_circuit_breaker_preferences(
+        self, prefs: BreakerPreferences, *, user_id: str | None
+    ) -> BreakerPreferences:
+        """Save the user's burn-rate breaker preferences; empty preferences delete the row.
+
+        :param prefs: The preferences to store, already checked against the server's ceiling.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved preferences.
+        """
+        return self.update_circuit_breaker_preferences(lambda _current: prefs, user_id=user_id)
+
+    def update_circuit_breaker_preferences(
+        self,
+        change: Callable[[BreakerPreferences], BreakerPreferences],
+        *,
+        user_id: str | None,
+    ) -> BreakerPreferences:
+        """Read, change and save the user's breaker preferences as one step in this process.
+
+        :param change: Maps the current preferences to the ones to store.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved preferences.
+        """
+        cache_key = (current_workspace_id(), RESERVED_USER_LOCAL if user_id is None else user_id)
+        with self._breaker_lock:
+            updated = change(self.get_circuit_breaker_preferences(user_id=user_id))
+            try:
+                self._write_value(
+                    CIRCUIT_BREAKER_PREFERENCE_KEY,
+                    None if updated.empty else updated.to_json(),
+                    user_id=user_id,
+                    operation="save_circuit_breaker_preferences",
+                )
+            except Exception:
+                self._breaker_cache.pop(cache_key, None)
+                raise
+            self._breaker_cache[cache_key] = updated
+        return updated
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

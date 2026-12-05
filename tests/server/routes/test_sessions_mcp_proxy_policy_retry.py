@@ -149,6 +149,8 @@ class _FixedPolicyEngine:
     """
 
     result: PolicyResult
+    ask_timeout: int = 300
+    permission_mode: str | None = None
 
     async def evaluate(self, ctx: EvaluationContext) -> PolicyResult:
         """
@@ -158,6 +160,15 @@ class _FixedPolicyEngine:
         :returns: ``self.result``.
         """
         return self.result
+
+    def spec_for(self, policy_name: str | None) -> None:
+        """
+        Return no spec, so approvals fall back to the default ask timeout.
+
+        :param policy_name: Ignored.
+        :returns: Always ``None``.
+        """
+        return
 
     def apply_label_writes(self, set_labels: dict[str, str]) -> None:
         """No-op — labels are not under test here.
@@ -931,3 +942,206 @@ async def test_retry_dispatches_policy_owned_arguments(
             assert "transformed_arguments" not in json.loads(initial["result"]["requestState"])
         finally:
             _pending_policy_ask_writes.pop(eid, None)
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_call_skip_approval_emits_capped_ask_timeout_and_proxy_honors_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """
+    In a skip-approval session, ``_handle_mcp_tools_call`` emits ``ask_timeout=120``
+    in ``input_required`` and ``ProxyMcpManager`` passes it to
+    ``pending_approvals.wait_for_user_verdict`` and surfaces a clear timeout refusal.
+    """
+    import httpx
+
+    from omnigent.policies.builtins.safety import SKIP_APPROVAL_ASK_TIMEOUT_S
+    from omnigent.runner import pending_approvals
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+    from omnigent.runtime.policies.builder import build_policy_engine
+    from omnigent.spec.parser import parse
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    (tmp_path / "config.yaml").write_text(
+        "spec_version: 1\n"
+        "name: mcp-timeout-probe\n"
+        "executor:\n"
+        "  type: omnigent\n"
+        "  config:\n"
+        "    harness: claude-native\n"
+    )
+    spec = parse(tmp_path)
+    conv_store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    conv = conv_store.create_conversation(
+        agent_id="0123456789abcdef0123456789abcdef",
+        terminal_launch_args=["--permission-mode", "bypassPermissions"],
+    )
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conv_store,
+    )
+
+    monkeypatch.setattr(
+        sessions_mod,
+        "_load_agent_spec_for_session",
+        lambda _conv, _agent_store: spec,
+    )
+    monkeypatch.setattr(
+        sessions_mod,
+        "_build_policy_engine_from_spec",
+        lambda *_args, **_kwargs: engine,
+    )
+
+    from omnigent.server.routes._sessions import orchestration
+
+    async def _fake_register(_sid: str, _res: Any, _preview: str, _store: Any) -> str:
+        return "elicit_skip_timeout"
+
+    monkeypatch.setattr(orchestration, "_register_policy_elicitation", _fake_register)
+
+    create_args = {
+        "name": "nightly",
+        "prompt": "Triage new issues.",
+        "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        "agent_id": "ag_1",
+        "permission_mode": None,
+    }
+    try:
+        response = await _handle_mcp_tools_call(
+            rpc_id=1,
+            session_id=conv.id,
+            params={"name": "sys_scheduled_task_create", "arguments": create_args},
+            conversation_store=conv_store,
+            agent_store=_StubAgentStore(),  # type: ignore[arg-type]
+            runner_router=None,
+        )
+        body = json.loads(response.body)
+        assert body["result"]["resultType"] == "input_required"
+        assert body["result"]["ask_timeout"] == SKIP_APPROVAL_ASK_TIMEOUT_S
+
+        captured_timeouts: list[float | None] = []
+
+        async def _timed_out_verdict(
+            *,
+            elicitation_id: str,
+            conversation_id: str,
+            publish_event: Any,
+            timeout_seconds: float | None = None,
+            retry_on_server_reconnect: bool = False,
+            **_kwargs: Any,
+        ) -> pending_approvals.Verdict:
+            del elicitation_id, conversation_id, publish_event, retry_on_server_reconnect
+            captured_timeouts.append(timeout_seconds)
+            return pending_approvals.Verdict(approved=False, content=None, timed_out=True)
+
+        monkeypatch.setattr(pending_approvals, "wait_for_user_verdict", _timed_out_verdict)
+
+        http_calls = 0
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal http_calls
+            http_calls += 1
+            return httpx.Response(status_code=200, json=body)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler),
+            base_url="http://testserver",
+        ) as client:
+            manager = ProxyMcpManager(conv.id, client)
+            raw_out = await manager.call_tool(None, "sys_scheduled_task_create", create_args)
+
+        out = json.loads(raw_out)
+        assert captured_timeouts == [float(SKIP_APPROVAL_ASK_TIMEOUT_S)]
+        assert http_calls == 1
+        assert "Approval timed out" in out["error"]
+        assert f"{SKIP_APPROVAL_ASK_TIMEOUT_S} seconds" in out["error"]
+        assert "Omnigent Inbox" in out["error"]
+    finally:
+        _pending_policy_ask_writes.pop("elicit_skip_timeout", None)
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_call_broker_branch_passes_capped_ask_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """When ``approval_broker`` governs an ASK, it receives ``resolve_ask_timeout``."""
+    from omnigent.policies.builtins.safety import SKIP_APPROVAL_ASK_TIMEOUT_S
+    from omnigent.runtime.policies.builder import build_policy_engine
+    from omnigent.spec.parser import parse
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    (tmp_path / "config.yaml").write_text(
+        "spec_version: 1\n"
+        "name: mcp-broker-timeout-probe\n"
+        "executor:\n"
+        "  type: omnigent\n"
+        "  config:\n"
+        "    harness: claude-native\n"
+    )
+    spec = parse(tmp_path)
+    conv_store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    conv = conv_store.create_conversation(
+        agent_id="0123456789abcdef0123456789abcdef",
+        terminal_launch_args=["--permission-mode", "bypassPermissions"],
+    )
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conv_store,
+    )
+
+    monkeypatch.setattr(
+        sessions_mod,
+        "_load_agent_spec_for_session",
+        lambda _conv, _agent_store: spec,
+    )
+    monkeypatch.setattr(
+        sessions_mod,
+        "_build_policy_engine_from_spec",
+        lambda *_args, **_kwargs: engine,
+    )
+
+    from types import SimpleNamespace
+
+    seen_timeouts: list[float | None] = []
+
+    class _StubBroker:
+        async def request_approval(self, **kwargs: Any) -> Any:
+            seen_timeouts.append(kwargs.get("timeout_seconds"))
+            return type("_Decision", (), {"approved": False, "reason": "Timed out"})()
+
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                approval_broker_available=lambda: True,
+                approval_broker=_StubBroker(),
+            )
+        )
+    )
+
+    response = await _handle_mcp_tools_call(
+        rpc_id=1,
+        session_id=conv.id,
+        params={
+            "name": "sys_scheduled_task_create",
+            "arguments": {
+                "name": "nightly",
+                "prompt": "Triage new issues.",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                "agent_id": "ag_1",
+                "permission_mode": None,
+            },
+        },
+        conversation_store=conv_store,
+        agent_store=_StubAgentStore(),  # type: ignore[arg-type]
+        runner_router=None,
+        request=fake_request,  # type: ignore[arg-type]
+        use_approval_broker=True,
+        credential_user="alice@example.com",
+    )
+    error = _parse_rpc_error(response)
+    assert error["message"] == "Timed out"
+    assert seen_timeouts == [float(SKIP_APPROVAL_ASK_TIMEOUT_S)]

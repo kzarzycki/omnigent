@@ -334,6 +334,9 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
         "tail_items",
         "content_max_chars",
         "content_offset_chars",
+        "before",
+        "after",
+        "order",
     }
 
 
@@ -470,7 +473,10 @@ def test_peek_projects_tool_call_and_result_items(
         )
     )
 
-    assert payload["items"] == [
+    assert [
+        {k: v for k, v in item.items() if k not in ("id", "created_at")}
+        for item in payload["items"]
+    ] == [
         {
             "role": "assistant",
             "type": "tool_call",
@@ -484,6 +490,8 @@ def test_peek_projects_tool_call_and_result_items(
             "content": "/workspace/project",
         },
     ]
+    assert all(isinstance(item["id"], str) and item["id"] for item in payload["items"])
+    assert all(isinstance(item["created_at"], int) for item in payload["items"])
 
 
 def test_peek_truncates_and_offsets_tool_call_fields(
@@ -567,13 +575,19 @@ def test_peek_joins_text_blocks_and_ignores_non_text_blocks(
         )
     )
 
-    assert payload["items"] == [
+    assert [
+        {k: v for k, v in item.items() if k not in ("id", "created_at")}
+        for item in payload["items"]
+    ] == [
         {
             "role": "assistant",
             "type": "text",
+            "origin": "assistant",
             "content": "first\nsecond",
         }
     ]
+    assert isinstance(payload["items"][0]["id"], str)
+    assert isinstance(payload["items"][0]["created_at"], int)
 
 
 _HISTORY_CONTENT_SCENARIOS = [
@@ -1592,6 +1606,170 @@ def test_peek_empty_conversation_id_returns_error(session_fixture: _Fixture) -> 
     payload = json.loads(raw)
     assert "error" in payload
     assert "conversation_id" in payload["error"]
+
+
+def test_info_and_list_schemas_advertise_new_fields() -> None:
+    from omnigent.tools.builtins.spawn import SysSessionGetInfoTool
+
+    info_props = SysSessionGetInfoTool().get_schema()["function"]["parameters"]["properties"]
+    assert info_props["include_usage"]["type"] == "boolean"
+    list_props = SysSessionListTool().get_schema()["function"]["parameters"]["properties"]
+    assert list_props["host_id"]["type"] == "string"
+    assert list_props["updated_after"]["type"] == "integer"
+    assert list_props["updated_after"]["minimum"] == 0
+
+
+def test_peek_in_process_provenance_and_pagination(session_fixture: _Fixture) -> None:
+    """In-process history projects id, created_at, origin, and paginates with cursors."""
+    appended = session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_p1",
+                created_by="alice@example.com",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "human turn"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_p2",
+                created_by="alice@example.com",
+                data=MessageData(
+                    role="user",
+                    sender_session_id="conv_peer_1",
+                    content=[{"type": "input_text", "text": "peer turn"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_p3",
+                created_by="alice@example.com",
+                data=MessageData(
+                    role="user",
+                    is_meta=True,
+                    sender_session_id="conv_peer_1",
+                    content=[{"type": "input_text", "text": "meta turn"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_p4",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "system turn"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_p4",
+                data=MessageData(
+                    role="assistant",
+                    agent="researcher",
+                    content=[{"type": "output_text", "text": "assistant turn"}],
+                ),
+            ),
+        ],
+    )
+    tool = SysSessionGetHistoryTool()
+    tail = json.loads(
+        tool.invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id, "tail_items": 5}),
+            session_fixture.ctx,
+        )
+    )
+    assert tail["has_more"] is True
+    assert tail["first_id"] == appended[0].id
+    assert tail["last_id"] == appended[-1].id
+    by_content = {item["content"]: item for item in tail["items"]}
+    assert by_content["human turn"]["origin"] == "human"
+    assert by_content["human turn"]["created_by"] == "alice@example.com"
+    assert "sender_session_id" not in by_content["human turn"]
+    assert by_content["peer turn"]["origin"] == "session"
+    assert by_content["peer turn"]["sender_session_id"] == "conv_peer_1"
+    assert by_content["meta turn"]["origin"] == "system"
+    assert by_content["meta turn"]["is_meta"] is True
+    assert by_content["system turn"]["origin"] == "system"
+    assert "created_by" not in by_content["system turn"]
+    assert by_content["assistant turn"]["origin"] == "assistant"
+
+    older_desc = json.loads(
+        tool.invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "tail_items": 2,
+                    "order": "desc",
+                    "after": tail["first_id"],
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+    assert [item["content"] for item in older_desc["items"]] == [
+        "looking at handlers.py",
+        "find the auth bug",
+    ]
+    assert older_desc["has_more"] is False
+    assert older_desc["first_id"] == older_desc["items"][0]["id"]
+    assert older_desc["last_id"] == older_desc["items"][-1]["id"]
+
+    asc_before = json.loads(
+        tool.invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "tail_items": 2,
+                    "before": tail["first_id"],
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+    assert [item["content"] for item in asc_before["items"]] == [
+        "find the auth bug",
+        "looking at handlers.py",
+    ]
+
+    bad_order = json.loads(
+        tool.invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id, "order": "sideways"}),
+            session_fixture.ctx,
+        )
+    )
+    assert "order must be 'asc' or 'desc'" in bad_order["error"]
+
+
+@pytest.mark.parametrize("cursor_field", ["before", "after"])
+@pytest.mark.parametrize(
+    "cursor_value",
+    [
+        "msg_does_not_exist",
+        "00000000000000000000000000000000",
+    ],
+)
+def test_peek_stale_and_malformed_cursors_return_structured_error(
+    session_fixture: _Fixture,
+    cursor_field: str,
+    cursor_value: str,
+) -> None:
+    """Stale or malformed before/after cursors return JSON error instead of raising."""
+    tool = SysSessionGetHistoryTool()
+    payload = json.loads(
+        tool.invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    cursor_field: cursor_value,
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+    assert payload.get("error")
+    assert cursor_value in payload["error"]
 
 
 # Tree-scoping resolution via the parent task is exercised by

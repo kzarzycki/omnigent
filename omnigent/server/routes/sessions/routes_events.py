@@ -18,6 +18,7 @@ import httpx
 from fastapi import (
     APIRouter,
     HTTPException,
+    Query,
     Request,
 )
 from fastapi.responses import StreamingResponse
@@ -42,6 +43,7 @@ from omnigent.entities.conversation import (
     parse_item_data,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.harness_aliases import is_native_harness
 from omnigent.harness_plugins import NativeCodingAgent
 from omnigent.harnesses.codex_native.shell_input import shell_command_from_input
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
@@ -73,6 +75,7 @@ from omnigent.runner.launch_failure import (
     diagnose_codex_compaction_model_failure,
     diagnose_codex_model_rejection,
     diagnose_codex_provider_auth_failure,
+    diagnose_content_policy_refusal,
     turn_error_display_message,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id
@@ -105,7 +108,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
-    effective_admin,
+    session_admin,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -114,6 +117,7 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.circuit_breaker import get_circuit_breaker
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -144,6 +148,7 @@ from omnigent.server.routes._machine_start import (
     require_not_machine,
 )
 from omnigent.server.routes._sessions.common import (
+    _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _ALLOWED_EVENT_TYPES,
     _APPROVAL_TYPE,
     _CLEAR_TYPE,
@@ -208,6 +213,7 @@ from omnigent.server.routes._sessions.helpers import (
     _background_task_delivery_status,
     _build_actor,
     _build_skill_slash_command_policy_body,
+    _delete_session_tree_files,
     _dispatch_skill_slash_command_to_runner,
     _evaluate_output_policy,
     _extract_user_text_from_event,
@@ -269,7 +275,9 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _await_exit_report,
     _best_effort_stop,
+    _cancel_pending_archive_stop,
     _cancel_runner_relays,
     _child_session_summaries_from_conversations,
     _codex_side_chat_thread_id,
@@ -322,7 +330,10 @@ from omnigent.server.session_live_state import (
     last_liveness_stamp,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
-from omnigent.server.session_orchestration import require_orchestration_source
+from omnigent.server.session_orchestration import (
+    require_archive_outside_source_lineage,
+    require_orchestration_source,
+)
 from omnigent.server.startup_inputs import (
     StartupDispatch,
     StartupInputContext,
@@ -364,6 +375,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -371,6 +383,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import normalize_uuid
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -405,11 +418,6 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
         _SUBAGENT_STATUS_TYPE,
     }
 )
-
-
-# A host that confirmed the spawn has a runner process that may still be
-# booting (slow imports on a busy machine), so it earns a longer connect wait.
-_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR = 2.0
 
 
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
@@ -533,6 +541,10 @@ async def _raise_if_runner_on_another_replica(
     :raises WrongReplicaError: When the routing host is live on another
         replica.
     """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if not _deployment_is_sharded():
+        return
     host_registry = getattr(app_state, "host_registry", None)
     host_store = getattr(app_state, "host_store", None)
     if host_registry is None or host_store is None:
@@ -609,8 +621,8 @@ async def _session_offline_host_id(
     launch. A host that is not connected cannot start a runner, so the failure
     is an offline host rather than a runner that failed to start. Managed
     sandboxes are excluded (the server wakes those itself and the user cannot
-    start them), as is a host whose row still reads live, which can only be
-    connected to another replica.
+    start them), as is a host whose row still reads live on a sharded
+    deployment, which can be connected to another replica.
 
     Side chats and sub-agents can inherit their host from an ancestor, so the
     routing host is authoritative rather than only ``conv.host_id``.
@@ -634,7 +646,11 @@ async def _session_offline_host_id(
     if host_store is None:
         return host_id
     host = await asyncio.to_thread(host_store.get_host, host_id)
-    if host is None or host.sandbox_provider is not None or host_is_live(host):
+    if host is None or host.sandbox_provider is not None:
+        return None
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if _deployment_is_sharded() and host_is_live(host):
         return None
     return host_id
 
@@ -715,6 +731,22 @@ def _host_offline_hold_message() -> str:
     return "The host for this session is offline. Your message will be sent when it reconnects."
 
 
+def _peer_message_prompt_status(session_id: str) -> dict[str, Any]:
+    """Report pending elicitations on *session_id* and whether a blocking prompt is open."""
+    own_pending = [
+        event
+        for event in pending_elicitations.snapshot_for(session_id)
+        if (event.get("params") or {}).get("target_session_id") in (None, session_id)
+    ]
+    return {
+        "pending_elicitations_count": len(own_pending),
+        "queued_behind_prompt": any(
+            not str(event.get("elicitation_id") or "").startswith(QUESTION_ID_PREFIX)
+            for event in own_pending
+        ),
+    }
+
+
 def _refuse_offline_host_send(
     *,
     headers: Mapping[str, str],
@@ -722,6 +754,7 @@ def _refuse_offline_host_send(
     runner_id: str | None,
     host_id: str,
     waited_s: float,
+    always_host_offline: bool = False,
 ) -> Never:
     """Refuse an unconsumed send using the caller's supported retry contract."""
     client_holds = _client_holds_host_offline_sends(headers)
@@ -742,6 +775,8 @@ def _refuse_offline_host_send(
     )
     if client_holds:
         raise OmnigentError(_host_offline_hold_message(), code=ErrorCode.HOST_OFFLINE)
+    if always_host_offline:
+        raise OmnigentError(_host_offline_message(), code=ErrorCode.HOST_OFFLINE)
     raise OmnigentError(_host_offline_message(), code=ErrorCode.RUNNER_UNAVAILABLE)
 
 
@@ -1224,6 +1259,22 @@ def register_events_routes(
             )
         return user_id, conv
 
+    @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
+    async def admit_recovery_turn(
+        request: Request,
+        session_id: str,
+        recovery_id: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, bool]:
+        _, conv = await _authorized_conversation(request, session_id, external_transcript=True)
+        reporting_runner = _reporting_runner_id(request)
+        if reporting_runner is not None and reporting_runner != conv.runner_id:
+            raise OmnigentError("session is not bound to this runner", code=ErrorCode.FORBIDDEN)
+        recoverer = getattr(request.app.state, "host_session_recoverer", None)
+        admitted = recoverer is not None and await asyncio.to_thread(
+            recoverer.admit_turn, session_id, recovery_id
+        )
+        return {"admitted": admitted}
+
     @event_router.post(
         "/sessions/{session_id}/events",
         # Internal event ingestion — hidden from the public API reference.
@@ -1401,6 +1452,42 @@ def register_events_routes(
         register_runner_ingest(ingest_runner_batch)
 
     pull_request_store = server_prs.open_store(conversation_store)
+
+    async def _end_run_pull_request_turn(
+        app: Any, session_id: str, labels: Mapping[str, str]
+    ) -> None:
+        """End the run's PR attribution because a person wrote to the session.
+
+        Also for a session the automation created, whose run label stays for its
+        journal. A prompt still being dispatched keeps its run unless that run
+        finished or its pending stamp went stale, as when clearing the label.
+        """
+        run_id = labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+        if not run_id or pull_request_store is None:
+            return
+        run_finished = False
+        if SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX + run_id in labels:
+            scheduled_store = getattr(getattr(app, "state", None), "scheduled_task_store", None)
+            run = (
+                await asyncio.to_thread(scheduled_store.get_run, run_id)
+                if scheduled_store is not None
+                else None
+            )
+            run_finished = run is not None and run.status not in {
+                "scheduled",
+                "starting",
+                "running",
+            }
+        try:
+            await asyncio.to_thread(
+                pull_request_store.end_run_turn, session_id, run_id, run_finished=run_finished
+            )
+        except Exception:  # PR attribution must not block the message.
+            _logger.warning(
+                "Could not end a run's pull request attribution",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
 
     async def _store_reported_pull_requests(session_id: str, body: SessionEventInput) -> None:
         """Merge the PRs a runner discovered; the runner retries until this succeeds."""
@@ -1590,19 +1677,28 @@ def register_events_routes(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
             )
         start_fire_stage("input_validation", session_id=session_id)
+        if body.type in _TURN_STARTING_EVENT_TYPES:
+            # A tripped burn-rate circuit breaker holds every follow-up on the fenced tree.
+            breaker = get_circuit_breaker()
+            fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
+            if breaker is not None and fence is not None:
+                raise OmnigentError(breaker.deny_reason(fence), code=ErrorCode.CONFLICT)
         peer_message = body.type == "session_message"
-        interactive_run_id = (
-            conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
-            if isinstance(request, Request)
+        # A person writing to the session, not an agent, workflow or runner.
+        human_input = (
+            isinstance(request, Request)
             and not peer_message
             and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
-            and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
             and (
                 (body.type == "message" and body.data.get("role", "user") == "user")
                 or body.type == _SLASH_COMMAND_TYPE
             )
+        )
+        interactive_run_id = (
+            conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+            if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
             else None
         )
         if peer_message:
@@ -1610,6 +1706,9 @@ def register_events_routes(
                 raise OmnigentError(
                     "Session messages require a runner HTTP request", code=ErrorCode.FORBIDDEN
                 )
+            unarchive_target = body.data.get("unarchive", False)
+            if not isinstance(unarchive_target, bool):
+                raise OmnigentError("unarchive must be a boolean", code=ErrorCode.INVALID_INPUT)
             source = await asyncio.to_thread(
                 require_orchestration_source,
                 request,
@@ -1617,6 +1716,7 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+                allow_archived_target=unarchive_target,
             )
             from omnigent.server.session_orchestration import orchestration_message
 
@@ -1628,6 +1728,26 @@ def register_events_routes(
                     if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool)
                     else None,
                 }
+            )
+            if conv.archived:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation, session_id, archived=False
+                )
+                _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
+                refreshed = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id
+                )
+                if refreshed is None:
+                    raise _session_not_found()
+                conv = refreshed
+        elif (
+            isinstance(request, Request)
+            and body.type == "message"
+            and "sender_session_id" in body.data
+        ):
+            # Provenance is server-stamped on verified session_message events only.
+            body = body.model_copy(
+                update={"data": {k: v for k, v in body.data.items() if k != "sender_session_id"}}
             )
         native_shell_authorized = False
         if (
@@ -1800,14 +1920,15 @@ def register_events_routes(
                     f"Invalid data payload for event type {body.type!r}: {exc}",
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
-        # Set when this message sends a file outside the default extensions, which
+        # Set when this message sends a file outside the legacy extensions, which
         # the bound runtime must be able to deliver as a file.
         outgoing_needs_delivery_capability = False
         if body.type in ("message", _SLASH_COMMAND_TYPE):
             from omnigent.inner.native_attachments import (
+                CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                 DELIVERY_KEY,
+                filesystem_attachment_capability,
                 inline_filesystem_attachment_name,
-                requires_filesystem,
                 uses_filesystem_delivery,
             )
             from omnigent.runtime.content_resolver import attachment_delivery
@@ -1844,7 +1965,10 @@ def register_events_routes(
                         stored.filename, stored.source_metadata
                     ):
                         filesystem_name = filesystem_name or stored.filename
-                        if not requires_filesystem(stored.filename):
+                        if (
+                            filesystem_attachment_capability([stored.filename])
+                            == CAP_FILESYSTEM_ATTACHMENT_DELIVERY
+                        ):
                             outgoing_needs_delivery_capability = True
                 if filesystem_name is not None:
                     await _require_filesystem_attachment_harness(conv, filesystem_name)
@@ -1902,6 +2026,9 @@ def register_events_routes(
                 user_id=user_id,
                 permission_store=permission_store,
             )
+            recoverer = getattr(request.app.state, "host_session_recoverer", None)
+            if recoverer is not None:
+                await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
             if startup is not None and await startup.retry(session_id):
                 if conv.host_id is not None:
                     startup.host_changed(request.app, conv.host_id)
@@ -1983,10 +2110,13 @@ def register_events_routes(
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)
-            return {
+            result: dict[str, Any] = {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+            if peer_message:
+                result.update(_peer_message_prompt_status(current.id))
+            return result
 
         if (held := await wait_for_startup(conv)) is not None:
             return held
@@ -2203,9 +2333,12 @@ def register_events_routes(
                 # the message path) so the client re-addresses with the key it
                 # names, rather than getting a false "reconnect" 503 for a session that
                 # is actually wakeable on another replica.
+                from omnigent.server.routes._host_launch import _deployment_is_sharded
+
                 _host_store = getattr(_app_state, "host_store", None)
                 if (
-                    _host_reg is not None
+                    _deployment_is_sharded()
+                    and _host_reg is not None
                     and _host_store is not None
                     and _host_reg.get(wake_conv.host_id) is None
                 ):
@@ -2281,11 +2414,34 @@ def register_events_routes(
             )
             return wake_conv, _client
 
+        orchestrated_control = (
+            body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE)
+            and isinstance(request, Request)
+            and ORCHESTRATION_SOURCE_HEADER in request.headers
+        )
+        if orchestrated_control:
+            await asyncio.to_thread(
+                require_orchestration_source,
+                cast("Request", request),
+                user_id,
+                conversation_store,
+                permission_store,
+                target_id=session_id,
+            )
+            await asyncio.to_thread(
+                require_archive_outside_source_lineage,
+                cast("Request", request),
+                session_id,
+                conversation_store,
+            )
         if body.type == _STOP_SESSION_TYPE:
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
+            recoverer = getattr(request.app.state, "host_session_recoverer", None)
+            if recoverer is not None:
+                await asyncio.to_thread(recoverer.stop_recovery, conv)
             startup = getattr(request.app.state, "startup_inputs", None)
             if startup is not None:
                 await startup.cancel(session_id)
@@ -2384,6 +2540,8 @@ def register_events_routes(
                     session_id,
                     {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                 )
+            if orchestrated_control:
+                return {"queued": False, "delivered": interrupt_delivered}
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
             control_runner = await _get_runner_client(
@@ -2459,6 +2617,9 @@ def register_events_routes(
                     stop_host_registry,
                     conversation_store,
                     reason="stop",
+                    host_session_recoverer=getattr(
+                        request.app.state, "host_session_recoverer", None
+                    ),
                 )
                 if not host_stopped:
                     host_conn = (
@@ -2537,6 +2698,9 @@ def register_events_routes(
                         session_id,
                         conversation_store,
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
+                        host_session_recoverer=getattr(
+                            request.app.state, "host_session_recoverer", None
+                        ),
                     )
             # Stop is non-sticky: no persistent marker is written. The
             # runner tunnel dropping above flips ``runner_online`` to false
@@ -2629,10 +2793,16 @@ def register_events_routes(
             # TUI budget, not the 5s default: the claude-native handler
             # drives a delivery-verified slash-command inject, and a timeout
             # here would surface as an error mid-TUI-compact.
+            # Optional focus text for harnesses whose compact command takes one; a
+            # runner that predates it ignores the field.
+            compact_event: dict[str, Any] = {"type": _COMPACT_TYPE}
+            compact_instructions = body.data.get("instructions")
+            if isinstance(compact_instructions, str) and compact_instructions.strip():
+                compact_event["instructions"] = " ".join(compact_instructions.split())[:2000]
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
-                {"type": _COMPACT_TYPE},
+                compact_event,
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
             if runner_result is not None and runner_result.status_code == 200:
@@ -2662,7 +2832,7 @@ def register_events_routes(
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
-                        {"type": _COMPACT_TYPE},
+                        compact_event,
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
                     if runner_result is not None and runner_result.status_code == 200:
@@ -2797,6 +2967,13 @@ def register_events_routes(
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+
+            async def _direct_input() -> None:
+                # Typed in a native terminal; read the label as the item lands.
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                labels = current.labels if current is not None else conv.labels if conv else {}
+                await _end_run_pull_request_turn(getattr(request, "app", None), session_id, labels)
+
             item_id = await _persist_external_conversation_item(
                 session_id,
                 conv,
@@ -2805,6 +2982,7 @@ def register_events_routes(
                 created_by=created_by,
                 background_title_coordinator=background_title_coordinator,
                 enabled=background_session_titles_enabled(request.headers),
+                on_direct_input=_direct_input,
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -3003,12 +3181,12 @@ def register_events_routes(
                 else:
                     error_code = "native_turn_error"
                 classified_code = classify_native_turn_error(error_code, output)
-                # The old-CLI refusal carries the versions, so the card can name the fix.
-                diagnosis = (
-                    diagnose_client_update_required(output)
-                    if classified_code == "client_update_required"
-                    else None
-                )
+                # Claude Code's refusal text identifies the cause, so the card can name the fix.
+                diagnosis = None
+                if classified_code == "client_update_required":
+                    diagnosis = diagnose_client_update_required(output)
+                elif classified_code == "content_policy_refusal":
+                    diagnosis = diagnose_content_policy_refusal(output)
                 if harness == "codex-native" and classified_code in {
                     "codex_turn_error",
                     "native_turn_error",
@@ -3046,6 +3224,34 @@ def register_events_routes(
             # A confirmed turn completion after a failure means a later turn
             # succeeded, so the earlier failure must not outlive it.
             turn_completed = status == "idle" and data.get("turn_completed") is True
+            recoverer = getattr(request.app.state, "host_session_recoverer", None)
+            recovery_terminal = turn_completed
+            if recoverer is not None and status == "idle":
+                harness = await asyncio.to_thread(
+                    _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                )
+                recovery_terminal = turn_completed or (
+                    is_native_harness(harness)
+                    and native_subagent_terminal_status(
+                        status,
+                        harness=harness,
+                        turn_outcome=data.get("turn_outcome"),
+                        turn_completed=data.get("turn_completed"),
+                    )
+                    is not None
+                )
+            if recoverer is not None and (
+                status in {"running", "failed", "waiting"} or recovery_terminal
+            ):
+                await asyncio.to_thread(
+                    recoverer.record_turn,
+                    session_id,
+                    conv.runner_id,
+                    response_id,
+                    finished=status in {"failed", "waiting"}
+                    or recovery_terminal
+                    or bool(blocked_on),
+                )
             recovered_from_failure = (
                 turn_completed and _session_status_cache.get(session_id) == "failed"
             )
@@ -3947,6 +4153,7 @@ def register_events_routes(
                         runner_id=relaunched_runner_id or conv.runner_id,
                         host_id=offline_host_id,
                         waited_s=time.monotonic() - host_wait_started,
+                        always_host_offline=peer_message,
                     )
                 if exit_cause:
                     failure_message = exit_cause
@@ -3971,12 +4178,34 @@ def register_events_routes(
                     created_by=created_by,
                 )
                 return {"queued": True, "item_id": item_id}
+            if (
+                peer_message
+                and not relaunched_launch_acknowledged
+                and not relaunched_launch_refused
+            ):
+                offline_host_id = await _session_offline_host_id(
+                    conv,
+                    request.app.state,
+                    conversation_store,
+                )
+                if offline_host_id is not None:
+                    _refuse_offline_host_send(
+                        headers=request.headers,
+                        session_id=session_id,
+                        runner_id=relaunched_runner_id or conv.runner_id,
+                        host_id=offline_host_id,
+                        waited_s=time.monotonic() - host_wait_started,
+                        always_host_offline=True,
+                    )
             # Raise so the Omnigent server doesn't persist an item the
             # harness will never see. Other event paths (interrupt,
             # approval) are best-effort and silently skip when no
             # runner is bound — item events can't, because that
             # would desync conversation store and harness state.
             if relaunched_runner_id:
+                # The wait can end on a dead status before the runner's exit report arrives.
+                if not relaunched_launch_refused:
+                    await _await_exit_report(relaunched_runner_id, runner_exit_reports)
                 # Name the failed phase to users and log a correlated ERROR.
                 exit_report = (
                     runner_exit_reports.get(relaunched_runner_id)
@@ -4079,6 +4308,8 @@ def register_events_routes(
         if refreshed_conv is None:
             raise _session_not_found()
         conv = refreshed_conv
+        if human_input:
+            await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.
         # Leave a newer fire or a prompt still being dispatched untouched.
         pending_run_finished = False
@@ -4296,6 +4527,8 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
+        if peer_message:
+            response.update(_peer_message_prompt_status(conv.id))
         return response
 
     if register_startup_dispatch is not None:
@@ -4550,7 +4783,7 @@ def register_events_routes(
         user_id = _require_user(request, auth_provider)
         if permission_store is not None and user_id is not None:
             is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
-            if not effective_admin(is_admin):
+            if not session_admin(is_admin):
                 grant = await asyncio.to_thread(permission_store.get, user_id, session_id)
                 if grant is None or grant.level < LEVEL_OWNER:
                     if grant is not None:
@@ -4565,6 +4798,37 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if not conv.archived:
+            from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+            from omnigent.server.session_ended import (
+                notify_session_ended,
+                stop_remote_session_or_raise,
+            )
+
+            try:
+                delete_harness = _resolve_harness(conv, agent_store=agent_store)
+            except Exception:
+                # An unreadable spec bundle must not block deleting the session.
+                _logger.warning(
+                    "Could not resolve harness of %s on delete; skipping remote stop",
+                    session_id,
+                    exc_info=True,
+                )
+                delete_harness = None
+            if delete_harness == CLOUD_SESSION_HARNESS:
+                await stop_remote_session_or_raise(
+                    conv,
+                    runner_router=runner_router,
+                    agent_store=agent_store,
+                    conversation_store=conversation_store,
+                )
+            else:
+                await notify_session_ended(
+                    conv,
+                    runner_router=runner_router,
+                    agent_store=agent_store,
+                    conversation_store=conversation_store,
+                )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
         # Runner-side resource cleanup is best-effort: if the bound
@@ -4629,34 +4893,12 @@ def register_events_routes(
                 exclude_conversation_id=conv.id,
                 fail_if_unavailable=True,
             )
-        # Session file cleanup. delete_all_for_session returns only the blob
-        # keys that became orphaned — a blob still shared by a fork in another
-        # session is not returned, so the fork's attachment survives.
+        # The subtree delete below also removes every sub-agent, so clean their
+        # files too; a blob a fork in another session still shares survives.
         if file_store is not None and artifact_store is not None:
-            orphaned_blob_keys = await asyncio.to_thread(
-                file_store.delete_all_for_session, session_id
+            await _delete_session_tree_files(
+                conversation_store, file_store, artifact_store, session_id
             )
-            # Best-effort: a backend failure on one blob must not abort the
-            # delete after the file rows are already gone.
-            failed_blob_count = 0
-            for blob_key in orphaned_blob_keys:
-                try:
-                    await asyncio.to_thread(artifact_store.delete, blob_key)
-                except Exception as exc:
-                    failed_blob_count += 1
-                    _logger.warning(
-                        "Failed to delete attachment blob %s for session %s: %s",
-                        blob_key,
-                        session_id,
-                        type(exc).__name__,
-                    )
-            if failed_blob_count:
-                _logger.warning(
-                    "Session %s deleted with %d of %d attachment blobs left behind",
-                    session_id,
-                    failed_blob_count,
-                    len(orphaned_blob_keys),
-                )
         _interrupt_fenced_sessions.discard(session_id)
         _intentional_stop_sessions.pop(session_id, None)
         deleted = await conversation_store.delete_conversation(session_id)

@@ -1,4 +1,4 @@
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -426,6 +426,7 @@ export interface RoutingDecision {
  */
 export interface TerminalCommandEvent {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
   input: string | null;
@@ -591,6 +592,7 @@ export const TERMINAL_PROMPT_BLOCKED_ON = "terminal prompt";
  *   (server-computed, the cost-budget total). Present only when the
  *   session is priced; absent on an unpriced session or a broadcast
  *   carrying no cost change, in which case the cached value is kept.
+ * - `costHidden`: the operator hides USD cost; clear any cached cost.
  * - `usageByModel`: per-model breakdown of the subtree usage, keyed by
  *   raw harness model id; absent on a broadcast carrying no per-model
  *   change (the client keeps its cached map).
@@ -600,7 +602,10 @@ export interface SessionUsageEvent {
   conversationId: string;
   contextTokens?: number;
   contextWindow?: number;
+  /** Token count at which the session auto-compacts; absent when unknown. */
+  compactionWindow?: number;
   totalCostUsd?: number;
+  costHidden?: true;
   usageByModel?: Record<string, ModelUsage>;
 }
 
@@ -982,6 +987,44 @@ export interface SessionPresenceEvent {
   viewers: SessionViewer[];
 }
 
+/** What the burn-rate circuit breaker did to a root session's spawn tree. */
+export type CircuitBreakerAction =
+  "warn" | "interrupt" | "escalate_stop" | "resume" | "budget_grant" | "budget_revoke";
+
+/** One recent tool call carried on a `session.circuit_breaker` event. */
+export interface CircuitBreakerRecentToolCall {
+  tool: string;
+  isError: boolean;
+  /** Short summary of the call's arguments, when it had any. */
+  args?: string;
+}
+
+/**
+ * `session.circuit_breaker` — the burn-rate breaker warned, interrupted,
+ * escalated to a hard stop, or was resumed on a root session.
+ *
+ * Published on the ROOT session's stream and live-only (no replay), so a page
+ * that loads after it learns the fence from `GET /v1/circuit-breaker/status`.
+ */
+export interface SessionCircuitBreakerEvent {
+  type: "session_circuit_breaker";
+  /** The root session the action applies to. */
+  conversationId: string;
+  action: CircuitBreakerAction;
+  /** `"session"` is the spawn tree, `"user"` the owner's whole fleet. */
+  scope: "session" | "user";
+  /** The signal that tripped, e.g. `"usd"`; empty on a resume. */
+  signal: string;
+  mode: "audit" | "enforce";
+  /** Human-readable reason shown to the user. */
+  reason: string;
+  value?: number;
+  threshold?: number;
+  windowSeconds?: number;
+  targetSessionIds?: string[];
+  recentToolCalls?: CircuitBreakerRecentToolCall[];
+}
+
 /**
  * `session.superseded` — this conversation was superseded and the client
  * should follow to `targetConversationId`.
@@ -1101,6 +1144,7 @@ export type StreamEvent =
   | SessionTerminalActivityEvent
   | SessionModelOptionsEvent
   | SessionPresenceEvent
+  | SessionCircuitBreakerEvent
   | SessionBtwSidechatEvent
   | BrowserActionRequestEvent
   | UiOpenFileEvent;

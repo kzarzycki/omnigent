@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { MUTED_LABEL_KEY } from "./sessionMute";
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import {
@@ -6,7 +7,9 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  inboxBadgeCount,
   inboxTimeGroup,
+  pinCardTimes,
   sumPendingApprovals,
 } from "./inbox";
 
@@ -63,6 +66,16 @@ describe("collectInboxItems", () => {
     // Content must survive the parse, not just the structure.
     expect(items[0].elicitation.message).toBe("approve elicit_1?");
     expect(items[0].elicitation.policyName).toBe("ask_everything");
+  });
+
+  it("keeps a muted session's approval under Awaiting response", () => {
+    const row = makeRow({ id: "conv_muted", labels: { [MUTED_LABEL_KEY]: "1" } });
+    const items = collectInboxItems([
+      { row, pendingElicitations: [makeRawElicitation("elicit_muted")] },
+    ]);
+
+    // Muting only hides unread output; a prompt still needs an answer.
+    expect(items.map((item) => item.elicitation.message)).toEqual(["approve elicit_muted?"]);
   });
 
   it("routes mirrored child prompts to the child via target_session_id", () => {
@@ -290,10 +303,18 @@ describe("collectUnreadInboxItems", () => {
     ]);
   });
 
-  it("skips archived rows and rows already listed as approvals", () => {
+  it("skips muted and archived rows and rows already listed as approvals", () => {
     // A session with a pending prompt shows as its approval card; listing it
     // again as unread would put one session in the inbox twice.
     const rows = [
+      ...(["idle", "failed"] as const).map((status) =>
+        makeRow({
+          id: `muted_${status}`,
+          status,
+          updated_at: 2_000,
+          labels: { [MUTED_LABEL_KEY]: "1" },
+        }),
+      ),
       makeRow({ id: "archived", status: "idle", updated_at: 2_000, archived: true }),
       makeRow({ id: "awaiting", status: "idle", updated_at: 2_000, pending_elicitations_count: 1 }),
       makeRow({ id: "unread", status: "idle", updated_at: 2_000 }),
@@ -345,5 +366,81 @@ describe("groupInboxEntries", () => {
       ["Earlier today", ["noon", "morning"]],
       ["Yesterday", ["yesterday"]],
     ]);
+  });
+});
+
+describe("groupInboxEntries ties", () => {
+  it("orders equal timestamps by key whatever the input order", () => {
+    const now = new Date(2026, 9, 7, 15, 0, 0);
+    const at = now.getTime() / 1000 - 60;
+    const forward = groupInboxEntries(
+      [
+        { key: "approval:a", at },
+        { key: "approval:b", at },
+      ],
+      now,
+    );
+    const reversed = groupInboxEntries(
+      [
+        { key: "approval:b", at },
+        { key: "approval:a", at },
+      ],
+      now,
+    );
+    expect(forward[0].entries.map((e) => e.key)).toEqual(["approval:a", "approval:b"]);
+    expect(reversed[0].entries.map((e) => e.key)).toEqual(["approval:a", "approval:b"]);
+  });
+});
+
+describe("collectInboxItems ties", () => {
+  it("lets the lowest row id win a mirrored prompt when updated_at ties", () => {
+    const a = makeRow({ id: "conv_a", updated_at: 5 });
+    const b = makeRow({ id: "conv_b", updated_at: 5 });
+    const raw = [makeRawElicitation("question_1")];
+    const one = collectInboxItems([
+      { row: b, pendingElicitations: raw },
+      { row: a, pendingElicitations: raw },
+    ]);
+    const two = collectInboxItems([
+      { row: a, pendingElicitations: raw },
+      { row: b, pendingElicitations: raw },
+    ]);
+    expect(one.map((i) => i.row.id)).toEqual(["conv_a"]);
+    expect(two.map((i) => i.row.id)).toEqual(["conv_a"]);
+  });
+});
+
+describe("pinCardTimes", () => {
+  it("keeps a listed card's first time when its row updated_at ticks", () => {
+    const first = pinCardTimes(new Map(), [
+      { key: "approval:x", at: 10 },
+      { key: "approval:y", at: 20 },
+    ]);
+    const later = pinCardTimes(first, [
+      { key: "approval:x", at: 99 },
+      { key: "approval:y", at: 20 },
+    ]);
+    expect(later.get("approval:x")).toBe(10);
+    expect(later.get("approval:y")).toBe(20);
+  });
+
+  it("takes a new card's time and forgets a card that left", () => {
+    const first = pinCardTimes(new Map(), [{ key: "approval:x", at: 10 }]);
+    const next = pinCardTimes(first, [{ key: "approval:z", at: 30 }]);
+    expect([...next.entries()]).toEqual([["approval:z", 30]]);
+    // A card that reappears is a new card.
+    expect(pinCardTimes(next, [{ key: "approval:x", at: 50 }]).get("approval:x")).toBe(50);
+  });
+});
+
+describe("inboxBadgeCount", () => {
+  it("is the whole unread total in all mode", () => {
+    expect(inboxBadgeCount("all", 2, 9)).toBe(9);
+  });
+
+  it("is exactly the pending questions and approvals in approvals_only mode", () => {
+    // Whatever else is unread (comments, automation runs, suggestions, sessions) is left out.
+    expect(inboxBadgeCount("approvals_only", 2, 9)).toBe(2);
+    expect(inboxBadgeCount("approvals_only", 0, 9)).toBe(0);
   });
 });

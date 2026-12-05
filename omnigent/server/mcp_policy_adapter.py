@@ -126,4 +126,5 @@ class McpPolicyAdapter:
             credential_user=context.credential_user,
             request=request,
             execute_tool=execute,
+            use_approval_broker=True,
         )

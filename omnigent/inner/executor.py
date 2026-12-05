@@ -405,6 +405,107 @@ class ExecutorError(ExecutorEvent):
     undelivered: bool = False
 
 
+@dataclass
+class UsageDelta(ExecutorEvent):
+    """Incremental mid-turn token/cost usage emitted before turn completion.
+
+    Multi-call executors (``claude-sdk``, ACP cloud bridges) yield this while a
+    turn is still running so the server's burn-rate circuit breaker and live
+    cost indicator see spend as it happens. The executor tracks emitted totals
+    via :class:`MidTurnUsageReconciler` and subtracts them from the terminal
+    usage so cumulative totals never double-count.
+
+    :param usage: Incremental usage dict using the same keys as
+        :attr:`TurnComplete.usage`.
+    """
+
+    usage: ExecutorUsage
+
+
+_ADDITIVE_TOKEN_KEYS: tuple[str, ...] = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+class MidTurnUsageReconciler:
+    """Track mid-turn :class:`UsageDelta` emissions and reconcile terminal usage.
+
+    Subtracts already-emitted additive counters from a turn's final usage dict
+    (clamped at zero) while preserving gauge/metadata fields such as
+    ``context_tokens`` and ``model``. Guarantees zero double-counting across
+    ``session_usage``, ``user_daily_cost``, OTel counters, and the burn-rate
+    monitor.
+    """
+
+    def __init__(self) -> None:
+        self._reported_tokens: dict[str, int] = {}
+        self._reported_total_tokens: int = 0
+        self._reported_cost_usd: float = 0.0
+        self._has_reported: bool = False
+        self._has_reported_unpriced_tokens: bool = False
+
+    @property
+    def has_reported(self) -> bool:
+        """Whether at least one mid-turn delta has been recorded for this turn."""
+        return self._has_reported
+
+    def reported_count(self, key: str) -> int:
+        """Cumulative count already reported mid-turn for token counter *key*."""
+        return self._reported_tokens.get(key, 0)
+
+    def note_reported(self, usage: ExecutorUsage) -> None:
+        """Record an emitted mid-turn usage delta."""
+        self._has_reported = True
+        any_tokens = False
+        for key in _ADDITIVE_TOKEN_KEYS:
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                self._reported_tokens[key] = self._reported_tokens.get(key, 0) + value
+                any_tokens = True
+        total_value = usage.get("total_tokens")
+        if isinstance(total_value, int) and not isinstance(total_value, bool) and total_value > 0:
+            self._reported_total_tokens += total_value
+            any_tokens = True
+        cost_value = usage.get("cost_usd")
+        if isinstance(cost_value, (int, float)) and not isinstance(cost_value, bool):
+            if cost_value >= 0:
+                self._reported_cost_usd += float(cost_value)
+        elif any_tokens:
+            self._has_reported_unpriced_tokens = True
+
+    def reconcile(self, final_usage: ExecutorUsage | None) -> ExecutorUsage | None:
+        """Return *final_usage* minus everything already reported mid-turn."""
+        if not self._has_reported or final_usage is None:
+            return final_usage
+        reconciled: ExecutorUsage = dict(final_usage)
+        for key in _ADDITIVE_TOKEN_KEYS:
+            raw = reconciled.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                reconciled[key] = max(0, raw - self._reported_tokens.get(key, 0))
+        if "input_tokens" in reconciled or "output_tokens" in reconciled:
+            reconciled["total_tokens"] = reconciled.get("input_tokens", 0) + reconciled.get(
+                "output_tokens", 0
+            )
+        elif "total_tokens" in reconciled and isinstance(reconciled["total_tokens"], int):
+            reconciled["total_tokens"] = max(
+                0, reconciled["total_tokens"] - self._reported_total_tokens
+            )
+        if "cost_usd" in reconciled:
+            raw_cost = reconciled["cost_usd"]
+            if self._has_reported_unpriced_tokens:
+                # Mid-turn tokens were catalog-priced by the server; drop the
+                # authoritative turn-level cost so only remaining tokens are priced.
+                reconciled.pop("cost_usd", None)
+            elif isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                reconciled["cost_usd"] = round(
+                    max(0.0, float(raw_cost) - self._reported_cost_usd), 6
+                )
+        return reconciled
+
+
 def _close_stream_quietly(stream: Iterator[ProviderStreamItem]) -> None:
     """Close ``stream`` if it exposes a ``close`` method, swallowing errors.
 

@@ -177,3 +177,279 @@ async def test_session_sidebar_list_costs_one_checkout_across_batches(
     assert response.status_code == 200, response.text
     assert {row["id"] for row in response.json()["data"]} == {first_id, second_id}
     _assert_one_checkout(meter, f"GET {request} in one-row batches")
+
+
+@pytest.mark.asyncio
+async def test_session_snapshot_read_with_overlays_costs_one_checkout(
+    auth_app: object,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Snapshot with all overlays (host-for-resume, pending, family) uses one checkout."""
+    import asyncio
+    import uuid
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server import session_live_state
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+
+    assert isinstance(auth_app, FastAPI)
+    session_id = await _create_session(auth_client)
+    sibling_id = await _create_session(auth_client)
+    other_session_id = await _create_session(auth_client)
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    host_store = HostStore(db_uri)
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "budget-host", OWNER["X-Forwarded-Email"])
+    conv_store.set_host_id(session_id, host_id, workspace="/tmp/budget-workspace")
+    conv_store.add_new_sibling(session_id, sibling_id, user_id=OWNER["X-Forwarded-Email"])
+
+    # Use restore() to seed the in-memory index without firing background
+    # subscription/count-persist tasks that would race into the meter.
+    pending_elicitations.restore(
+        other_session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_budget_probe",
+            "params": {"mode": "form", "message": "Confirm?"},
+        },
+    )
+    session_live_state.submit("drain", lambda: None).result(timeout=5)
+    request = (
+        f"/v1/sessions/{session_id}"
+        "?include_items=true&include_liveness=true&include_usage=true&refresh_state=true"
+    )
+    previous_host_store = getattr(auth_app.state, "host_store", None)
+    previous_sandbox_config = getattr(auth_app.state, "sandbox_config", None)
+    auth_app.state.host_store = host_store
+    auth_app.state.sandbox_config = SimpleNamespace(
+        recorded=lambda _provider: SimpleNamespace(
+            launcher_factory=lambda: SimpleNamespace(
+                provider=None, capabilities=SimpleNamespace(resume_stopped=False)
+            )
+        )
+    )
+
+    thread_fn_names: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _spy_to_thread(func: object, /, *args: object, **kwargs: object) -> object:
+        thread_fn_names.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(asyncio, "to_thread", _spy_to_thread)
+    try:
+        with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+            response = await auth_client.get(request, headers=OWNER)
+    finally:
+        auth_app.state.host_store = previous_host_store
+        auth_app.state.sandbox_config = previous_sandbox_config
+        pending_elicitations.reset_for_tests()
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["id"] == session_id
+    assert payload["family"] is not None
+    assert payload["family"]["id"] == session_id
+    assert "_read_overlays" not in thread_fn_names
+    _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
+async def test_session_snapshot_overlays_without_prefetch_share_one_checkout(
+    auth_app: object,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_get_session_snapshot`` without ``prefetched`` shares one checkout across overlays."""
+    from fastapi import FastAPI
+
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server import session_live_state
+    from omnigent.server.routes._sessions.orchestration import _get_session_snapshot
+    from omnigent.server.routes.sessions import SessionLiveness
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    assert isinstance(auth_app, FastAPI)
+    session_id = await _create_session(auth_client)
+    other_session_id = await _create_session(auth_client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.agent_id is not None
+    agent = agent_store.get(conv.agent_id)
+    assert agent is not None
+
+    def _liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+        conv_store.get_session_connectivity(ids)
+        return {sid: SessionLiveness(runner_online=True, host_online=None) for sid in ids}
+
+    pending_elicitations.restore(
+        other_session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_overlay_probe",
+            "params": {"mode": "form", "message": "Confirm?"},
+        },
+    )
+    session_live_state.submit("drain", lambda: None).result(timeout=5)
+    try:
+        with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+            snapshot = await _get_session_snapshot(
+                conv_store,
+                session_id,
+                permission_level=3,
+                conversation=conv,
+                agent=agent,
+                liveness_lookup=_liveness,
+                include_items=False,
+                include_live_status=False,
+                include_usage=True,
+                viewer_id=OWNER["X-Forwarded-Email"],
+            )
+    finally:
+        pending_elicitations.reset_for_tests()
+
+    assert snapshot.id == session_id
+    _assert_one_checkout(meter, "_get_session_snapshot overlays (no prefetch)")
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as agent_meter:
+        fetched = agent_store.get(conv.agent_id)
+    assert fetched is not None
+    _assert_one_checkout(agent_meter, "SqlAlchemyAgentStore.get")
+
+
+@pytest.mark.asyncio
+async def test_session_updates_watch_costs_one_checkout(
+    auth_app: object,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``WS /v1/sessions/updates`` watch rescan shares one checkout across all reads."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    assert isinstance(auth_app, FastAPI)
+    first_id = await _create_session(auth_client)
+    second_id = await _create_session(auth_client)
+    _skip_background_pull_request_refresh(monkeypatch)
+
+    with TestClient(auth_app).websocket_connect("/v1/sessions/updates", headers=OWNER) as ws:
+        with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+            ws.send_json({"type": "watch", "session_ids": [first_id, second_id]})
+            frame = ws.receive_json()
+
+    assert frame["type"] == "snapshot"
+    assert {item["id"] for item in frame["items"]} == {first_id, second_id}
+    _assert_one_checkout(meter, "WS /v1/sessions/updates watch")
+
+
+@pytest.mark.asyncio
+async def test_session_pull_requests_list_costs_one_checkout(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``GET /v1/sessions/{id}/pull-requests`` shares one checkout across auth and PR read."""
+    session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+    request = f"/v1/sessions/{session_id}/pull-requests"
+
+    for label, headers in (("owner", OWNER), ("admin", ADMIN)):
+        with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+            response = await auth_client.get(request, headers=headers)
+        assert response.status_code == 200, response.text
+        _assert_one_checkout(meter, f"GET {request} ({label})")
+
+
+@pytest.mark.asyncio
+async def test_session_labels_read_costs_one_checkout_for_admin(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``GET /v1/sessions/{id}/labels`` shares one checkout even when admin skips conv fetch."""
+    session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+    request = f"/v1/sessions/{session_id}/labels"
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        response = await auth_client.get(request, headers=ADMIN)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == session_id
+    _assert_one_checkout(meter, f"GET {request} (admin)")
+
+
+@pytest.mark.asyncio
+async def test_get_conversations_costs_one_checkout(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``SqlAlchemyConversationStore.get_conversations`` shares one checkout across conv + meta."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    session_id = await _create_session(auth_client)
+    store = SqlAlchemyConversationStore(db_uri)
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        rows = store.get_conversations([session_id])
+
+    assert session_id in rows
+    _assert_one_checkout(meter, "SqlAlchemyConversationStore.get_conversations")
+
+
+@pytest.mark.asyncio
+async def test_validate_session_and_refresh_pull_requests_cost_one_checkout(
+    auth_app: object,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_validate_session`` (admin) and ``_refresh_session_pull_requests`` each use 1 checkout."""
+    import uuid
+
+    from fastapi import FastAPI
+
+    from omnigent.server import session_pull_requests
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    assert isinstance(auth_app, FastAPI)
+    session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+
+    # Admin calls on resource routes run access check + fallback
+    # get_conversation inside _validate_session.
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as validate_meter:
+        response = await auth_client.get(
+            f"/v1/sessions/{session_id}/resources/environments", headers=ADMIN
+        )
+    assert response.status_code == 502, response.text
+    _assert_one_checkout(validate_meter, "GET /resources/environments (_validate_session admin)")
+
+    # Background PR refresh checks session + stored PR state inside one shared read scope.
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    refresh_host_id = uuid.uuid4().hex
+    conv_store.set_host_id(session_id, refresh_host_id, workspace="/tmp/budget-workspace")
+    pr_store = session_pull_requests.open_store(conv_store)
+    assert pr_store is not None
+    pr_store.apply_report(session_id, [], complete=True)
+
+    host_registry = auth_app.state.host_registry
+    monkeypatch.setattr(
+        host_registry,
+        "get",
+        lambda host_id: object() if host_id == refresh_host_id else None,
+    )
+    async with auth_app.router.lifespan_context(auth_app):
+        refresher = session_pull_requests._installed
+        assert refresher is not None and refresher._refresh is not None
+        refresh_fn = refresher._refresh
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as refresh_meter:
+        await refresh_fn(session_id)
+    _assert_one_checkout(refresh_meter, "_refresh_session_pull_requests")

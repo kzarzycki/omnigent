@@ -49,12 +49,10 @@ jobs:
         uses: ./.github/actions/setup-pnpm
 
       - name: Install mise
-        env:
-          MISE_VERSION: v2026.11.10
-        run: |
-          curl -fsSL https://mise.run | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-mise
+
+      - name: Put the venv on PATH
+        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       # The hooks check:all runs, on the files the PR changes since `mine`.
       - name: Run the lint hooks
@@ -108,13 +106,11 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Install mise
-        env:
-          MISE_VERSION: v2026.11.10
-        run: |
-          curl -fsSL https://mise.run | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          # check:setup builds the venv; its tools (pre-commit) run bare in the tasks.
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-mise
+
+      # check:setup builds the venv; its tools (pre-commit) run bare in the tasks.
+      - name: Put the venv on PATH
+        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       # The PR's newest red gate run (this run's earlier attempts included): its head and failed tests are the
       # inputs of `rerun-tests`. Finding none, or any failure here, leaves the output empty: the full selection runs.
@@ -144,6 +140,16 @@ jobs:
           echo "Rerunning after $url (head $sha)." >> "$GITHUB_STEP_SUMMARY"
           { echo "failed=$failed"; echo "run=$url"; echo "sha=$sha"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
 
+      # The pack's `queue-select` (R6) on the draft: when every PR of the batch has an `affected-tests --record`
+      # pass for its head's tree and command, the tests below are already proved and are skipped; a PR
+      # without one, or any error, runs them. Undo: drop this step and the `if:` on "Run the checks".
+      - name: Read the batch's pass records
+        id: records
+        env:
+          DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash .claude/skills/cloud-dev/queue-skip.sh "$DRAFT_HEAD" "$BASE_SHA"
+
       # Peak memory of this shard's runner, for the job summary.
       - name: Sample memory
         run: |
@@ -153,6 +159,7 @@ jobs:
       # check-fast (mise.toml): check:all, then pytest on the tests the change touches. Shard 0 alone runs
       # check:all; the others install the same environment and run only their slice of the tests.
       - name: Run the checks
+        if: steps.records.outputs.skip != 'true'
         env:
           # The matrix's own size, so a shard dropped from the list is never silently skipped.
           AFFECTED_TESTS_SHARDS: ${{ strategy.job-total }}

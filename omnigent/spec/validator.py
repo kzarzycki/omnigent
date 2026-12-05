@@ -173,10 +173,11 @@ def _validate_claude_sdk_executor(
             "executor.connection",
             "not supported when executor.type is 'claude_sdk'",
         )
-    if spec.compaction is not None:
+    if spec.compaction is not None and not spec.compaction.is_autocompact_tokens_only():
         result.add(
             "compaction",
-            "not supported when executor.type is 'claude_sdk'",
+            "not supported when executor.type is 'claude_sdk'"
+            " (only compaction.autocompact_tokens is allowed)",
         )
 
 
@@ -499,6 +500,14 @@ def _validate_compaction(spec: AgentSpec, result: ValidationResult) -> None:
         result.add(
             "compaction.recent_window",
             f"must be non-negative, got {spec.compaction.recent_window}",
+        )
+    if spec.compaction.autocompact_tokens is not None and (
+        isinstance(spec.compaction.autocompact_tokens, bool)
+        or spec.compaction.autocompact_tokens <= 0
+    ):
+        result.add(
+            "compaction.autocompact_tokens",
+            f"must be positive, got {spec.compaction.autocompact_tokens}",
         )
 
 
