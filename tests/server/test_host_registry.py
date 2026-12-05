@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,14 +42,15 @@ class FakeWebSocket:
         return ""  # pragma: no cover
 
 
-def _make_hello(name: str = "test-host") -> HostHelloFrame:
+def _make_hello(name: str = "test-host", version: str = "0.1.0") -> HostHelloFrame:
     """Build a minimal HostHelloFrame for tests.
 
     :param name: Human-readable host name.
+    :param version: Host software version, e.g. ``"0.24.0"``.
     :returns: A :class:`HostHelloFrame` with default values.
     """
     return HostHelloFrame(
-        version="0.1.0",
+        version=version,
         frame_protocol_version=1,
         name=name,
     )
@@ -415,6 +417,51 @@ def test_register_replaces_stale_connection() -> None:
     assert poison is None
 
 
+@pytest.mark.parametrize(
+    ("registered_version", "connecting_version", "connecting_owner", "silent_s", "refused"),
+    [
+        ("0.24.0", "0.3.0", "dave", 0.0, True),
+        ("0.24.0", "0.24.0.dev20261123", "dave", 0.0, True),
+        ("0.24.0", "0.24.0", "dave", 0.0, False),
+        ("0.3.0", "0.24.0", "dave", 0.0, False),
+        ("0.24.0", "0.3.0", "dave", 91.0, False),
+        ("0.24.0", "0.3.0", "erin", 0.0, False),
+        ("0.24.0", "not-a-version", "dave", 0.0, False),
+    ],
+    ids=[
+        "older-refused",
+        "dev-build-of-same-release-refused",
+        "same-version-replaces",
+        "newer-replaces",
+        "silent-incumbent-replaced",
+        "other-owner-not-matched",
+        "unparsable-version-replaces",
+    ],
+)
+def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
+    registered_version: str,
+    connecting_version: str,
+    connecting_owner: str,
+    silent_s: float,
+    refused: bool,
+) -> None:
+    """Only a live, strictly newer connection of the same owner blocks a reconnect."""
+    registry = HostRegistry()
+    registered = registry.register(
+        "host_ddd", FakeWebSocket(), _make_hello(version=registered_version), owner="dave"
+    )
+    registered.last_frame_monotonic -= silent_s
+
+    newer = registry.live_newer_duplicate(
+        "host_ddd",
+        _make_hello(version=connecting_version),
+        connecting_owner,
+        max_silence_s=90.0,
+    )
+
+    assert newer is (registered if refused else None)
+
+
 def test_send_text_enqueues_frame() -> None:
     """
     Verify that send_text puts the frame on the connection's
@@ -690,3 +737,52 @@ def test_mcp_launch_activation_defaults_closed_and_reads_gate_per_launch():
     assert registry.mcp_disabled_servers_active_harnesses() is None
     # Exhausting the callable also fails closed.
     assert registry.mcp_disabled_servers_active_harnesses() is None
+
+
+def test_thinking_summaries_launch_field_follows_the_resolver():
+    conv = SimpleNamespace(id="conv_1")
+    registry = HostRegistry()
+    # Without a settings store the field is omitted, as on an older server.
+    assert registry.thinking_summaries(conv) is None
+
+    registry.thinking_summaries_resolver = lambda _conv: True
+    assert registry.thinking_summaries(conv) is True
+    registry.thinking_summaries_resolver = lambda _conv: False
+    assert registry.thinking_summaries(conv) is None
+
+
+def test_thinking_summaries_read_failure_launches_with_the_setting_off(caplog):
+    def broken(_conv):
+        raise RuntimeError("database is locked")
+
+    registry = HostRegistry()
+    registry.thinking_summaries_resolver = broken
+
+    with caplog.at_level("WARNING"):
+        assert registry.thinking_summaries(SimpleNamespace(id="conv_1")) is None
+    assert "thinking summaries setting for session conv_1" in caplog.text
+
+
+def test_host_capabilities_are_normalized_and_cleared_on_reconnect() -> None:
+    """Reported tags are cleaned; a reconnect without a report forgets them."""
+    registry = HostRegistry()
+    hello = _make_hello()
+    hello.host_capabilities = ["tool:xcode", "BAD", "tool:xcode", "os:macos"]
+    registry.register("host_caps", FakeWebSocket(), hello, owner="alice")
+
+    assert registry.host_capabilities("host_caps") == ["os:macos", "tool:xcode"]
+    registry.register("host_caps", FakeWebSocket(), _make_hello(), owner="alice")
+    assert registry.host_capabilities("host_caps") is None
+
+
+def test_host_capabilities_are_cleared_on_deregister() -> None:
+    """A disconnected host reports no capabilities, not its last connection's tags."""
+    registry = HostRegistry()
+    hello = _make_hello()
+    hello.host_capabilities = ["os:macos"]
+    registry.register("host_caps", FakeWebSocket(), hello, owner="alice")
+    assert registry.host_capabilities("host_caps") == ["os:macos"]
+
+    assert registry.deregister("host_caps") is True
+
+    assert registry.host_capabilities("host_caps") is None

@@ -67,11 +67,14 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
+from omnigent.gadgets.access import GadgetAccess, PermissionStoreGadgetAccess
+from omnigent.gadgets.accounts import DeletedAccountGadgets
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.host_capabilities import CLOUD_KIND_CAPABILITIES
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runtime import (
@@ -84,7 +87,9 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.runtime.policies.session_fence import set_session_fence_check
 from omnigent.server import (
+    gadgets,
     managed_host_keepalive,
     open_questions,
     orphaned_background_work,
@@ -97,6 +102,12 @@ from omnigent.server import (
     shutdown_state,
     workflows,
 )
+from omnigent.server.approval_broker import ApprovalBroker
+from omnigent.server.approval_signing import (
+    GrantSigner,
+    load_or_generate_grant_signing_key,
+    resolve_default_signing_key_dir,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -108,6 +119,21 @@ from omnigent.server.auth import (
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     RunnerBackgroundTitleGenerator,
+)
+from omnigent.server.background_session_titles import (
+    install_coordinator as install_background_title_coordinator,
+)
+from omnigent.server.burn_rate_config import BurnRateSetting, burn_rate_setting
+from omnigent.server.circuit_breaker import (
+    CircuitBreaker,
+    get_circuit_breaker,
+    install_circuit_breaker,
+    set_circuit_breaker,
+)
+from omnigent.server.circuit_breaker_admin import (
+    AdminOverride,
+    CircuitBreakerAdmin,
+    apply_override,
 )
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
@@ -139,17 +165,22 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.server.routes.circuit_breaker import create_circuit_breaker_router
+from omnigent.server.routes.circuit_breaker_admin import create_circuit_breaker_admin_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.debug_profile import create_debug_profile_router
 from omnigent.server.routes.default_policies import create_default_policies_router
 from omnigent.server.routes.dictation import create_dictation_router
 from omnigent.server.routes.extension_assets import create_extension_assets_router
 from omnigent.server.routes.extensions import create_extensions_router
+from omnigent.server.routes.gadget_permissions import stores_gadget_grants
 from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.passkeys import create_passkeys_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -174,7 +205,10 @@ from omnigent.server.routes.sessions import (
 from omnigent.server.routes.sharing import create_sharing_router
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
+from omnigent.server.routes.usage_telemetry import create_usage_telemetry_router
 from omnigent.server.routes.user_settings import create_user_settings_router
+from omnigent.server.routes.voice import create_voice_router, voice_availability
+from omnigent.server.routes.workflow_permissions import stores_workflow_grants
 from omnigent.server.runner_session_init import (
     TRANSIENT_REJECTION_STATUSES,
     RunnerSessionInitializer,
@@ -195,8 +229,11 @@ from omnigent.server.seeded_agents import (
 from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
+    admin_session_access,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
+from omnigent.server.step_up import oidc_step_up_available
+from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
     AgentStore,
@@ -204,6 +241,7 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.approval_store import SqlAlchemyApprovalStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
@@ -211,6 +249,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     runner_seen_is_fresh,
 )
+from omnigent.stores.gadget_store import GadgetStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
@@ -223,6 +262,7 @@ from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
 from omnigent.stores.user_settings_store import (
     open_user_settings_store,
+    session_owner_thinking_summaries,
     session_owner_title_instructions,
 )
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
@@ -319,6 +359,9 @@ class ServerInfoResponse(BaseModel):
     # ``{"agent_sandbox": "Keep your laptop signed in."}``. The automation form
     # shows the run target's notice. Providers without one are absent.
     sandbox_provider_automation_notices: dict[str, str] = {}
+    # Capability tags each cloud sandbox kind declares, e.g.
+    # ``{"claude-cloud": ["os:linux"]}``; matched against a start's ``needs``.
+    cloud_kind_capabilities: dict[str, list[str]] = {}
     enabled_connections: list[str]
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
@@ -336,29 +379,47 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether the passkey-enforced approval broker and grants routes are active.
+    approval_broker_available: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
     dictation_available: bool
+    voice_conversation_available: bool = False
+    voice_conversation_reason: str = ""
     # Scheduled tasks accept the optional random-worktree base ref.
     scheduled_task_worktrees: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
     archive_worktree_cleanup: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
     session_search_scope: bool = True
+    # PATCH stores the ``omnigent.muted`` label per viewer; older servers would
+    # store it as an ordinary label every collaborator sees.
+    session_mute: bool = True
+    # GET /v1/sessions/projects reports ``config.muted``; older servers drop it,
+    # so a saved project mute would never read back.
+    project_mute: bool = True
     # GET /v1/sessions applies ``include_archived`` to ``visibility=mine`` and
     # ``shared``; older servers drop archived rows there.
     session_list_scoped_archives: bool = True
     # Scheduled tasks accept ``session_mode`` and ``session_id``; older servers
     # reject them.
     scheduled_task_session_modes: bool = True
+    # Explicit null timezone requests the owner's recorded default; omission stays UTC.
+    scheduled_task_default_timezone: bool = True
     # Scheduled tasks accept ``source_session_id``: each run starts from a copy
     # of a session. Older servers reject it.
     scheduled_task_source_sessions: bool = True
     # Scheduled tasks accept ``mcp_services``; older servers reject it.
     scheduled_task_mcp_services: bool = True
+    # Scheduled tasks accept ``workflow_id`` and ``workflow_details`` and write the prompt
+    # that runs the saved workflow; older servers reject them.
+    scheduled_task_workflow_id: bool = True
     # Connected hosts and continued sandbox sessions accept ten-minute schedules.
     scheduled_task_subhour: bool = True
+    # A sandbox that starts a new session each run also accepts ten-minute schedules;
+    # older servers require an hour.
+    scheduled_task_subhour_new_sandbox: bool = True
     # Scheduled tasks accept an explicit ``COUNT=1`` rule that fires once, such as
     # a reminder, and ``first_run_at``. Needs the database scheduler and the
     # ``one_time_automations`` release feature; absent on older servers.
@@ -366,6 +427,9 @@ class ServerInfoResponse(BaseModel):
     # Scheduled-task runs drop a trigger prompt's ``<!-- omnigent-trigger ... -->`` header
     # before dispatch; older servers would send it to the model.
     scheduled_task_trigger_headers: bool = True
+    # ``POST /v1/sessions/{id}/timers`` saves sys_timer_set timers as scheduled tasks,
+    # which needs the database scheduler; absent on older servers.
+    session_timers: bool = False
     automation_trigger_poll_minutes: int = 10
     # Longest session message this server delivers; older servers omit it and
     # deliver at most 8,000 characters.
@@ -377,12 +441,15 @@ class ServerInfoResponse(BaseModel):
     # Session creates accept ``workflow_id``; older servers ignore it.
     session_create_workflow_id: bool = True
     scripted_sessions: bool = False
+    # A `scripted_host_policy` is loaded; `placement="host"` is refused without one.
+    scripted_host_policy: bool = False
     # Scheduled tasks accept explicit modes that skip approval; servers that omit
     # this may reject them, so clients hide those modes.
     scheduled_task_approval_skipping_modes: bool = True
     scheduled_task_sandbox_workspaces: bool = True
     # Owner-private families and reuse of the source session's sandbox.
     sibling_sessions: bool = False
+    session_nest_moves: bool = False
     # Uploaded-agent sessions accept repository lists and worktree options.
     session_bundle_workspaces: bool = True
     # A managed create or fork accepts ``host_id`` naming its new sandbox host;
@@ -423,9 +490,39 @@ class ServerInfoResponse(BaseModel):
     # /v1/workflows, the caller's saved workflows; absent on older servers, which
     # clients treat as unsupported.
     workflows: bool = False
+    # Workflows can be shared through ``/v1/workflows/{id}/permissions``, and
+    # ``GET /v1/workflows/shared`` lists those shared with the caller: needs
+    # ``workflows`` and a store that keeps workflow grants.
+    workflow_sharing: bool = False
+    # /v1/gadgets, with the ``gadgets`` feature and a gadget store; absent on older
+    # servers, which clients treat as unsupported.
+    gadgets: bool = False
+    # Gadgets can be shared through ``/v1/gadgets/{id}/permissions``: needs
+    # ``gadgets`` and a store that keeps gadget grants.
+    gadget_sharing: bool = False
+    # POST /v1/gadgets/{id}/copy makes a copy; needs ``gadgets``. Absent on older servers,
+    # which clients treat as unsupported.
+    gadget_copy: bool = False
+    # Gadgets can be shared "Can use as template" and made from under New gadget
+    # (/v1/gadgets/templates, /v1/gadgets/{id}/from-template): needs ``gadget_sharing``.
+    # Absent on older servers, which clients treat as unsupported.
+    gadget_templates: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    # GET/PUT /v1/settings/thinking-summaries; absent on older servers, which
+    # clients treat as unsupported.
+    thinking_summaries: bool = False
+    # GET/PUT /v1/settings/circuit-breaker; true only when the burn-rate breaker and the
+    # user settings store are both active. Absent on older servers, which clients treat
+    # as unsupported.
+    circuit_breaker_available: bool = False
+    # GET/PUT /v1/settings/inbox-badge; absent on older servers, which clients treat as
+    # unsupported.
+    inbox_badge_setting: bool = False
+    # Setup default for the sidebar Inbox badge when a user has not chosen: "all"
+    # (upstream behavior) or "approvals_only". Absent on older servers (treated as "all").
+    inbox_badge_default: Literal["all", "approvals_only"] = "all"
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
@@ -439,6 +536,12 @@ class ServerInfoResponse(BaseModel):
     blocked_efforts: list[str] = []
     # Model ids ``blocked_models`` hides from the web's built-in model lists.
     blocked_models: list[str] = []
+    # Model ids / globs the allowed_models setting limits sessions to; empty allows all.
+    allowed_models: list[str] = []
+    # Per-harness and per-model default permission modes from server config.
+    default_permission_modes: dict[str, dict[str, str]] | None = None
+    # Central auto-compaction token cap across harnesses; None = harness default.
+    autocompact_tokens: int | None = None
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -447,12 +550,21 @@ class ServerInfoResponse(BaseModel):
     # under the same conditions as ``scheduled_task_sharing``. Older servers that
     # advertise sharing lack the route.
     scheduled_task_shared_with_me: bool = False
+    # ``GET /v1/scheduled-tasks/{id}/run-pull-requests``, the PRs of each run, served
+    # beside ``session_pull_requests``. Older servers that store session PRs lack it.
+    scheduled_task_run_pull_requests: bool = False
+    # ``POST /v1/scheduled-tasks/{id}/clone`` copies an automation under a new ID, on
+    # the database scheduler (``automations_v2``) only; absent on older servers.
+    scheduled_task_clone: bool = False
     # Session PATCH and project create check the agent tool's calling session;
     # absent on older servers, where moves must not run.
     session_move_source_checks: bool = False
     # Every other agent-tool organizing write checks it too: session title, pin
     # and archive, and project rename, icon and delete.
     session_organize_source_checks: bool = False
+    # Sub-agent archives check runner ownership and route through inherited hosts;
+    # runner tools require this capability before archiving a sub-agent.
+    session_archive_runner_checks: bool = False
     # An agent's create that names a project other than its source's project makes a
     # standalone session; older servers refuse it while sibling sessions are on.
     sibling_other_project_standalone: bool = False
@@ -1616,7 +1728,7 @@ _ACP_AGENT_PROMPT = (
 )
 
 
-def _build_acp_bundle(*, harness: str, name: str) -> bytes:
+def _build_acp_bundle(*, harness: str, name: str, permission_mode: str | None = None) -> bytes:
     """
     Materialize a one-file ACP picker agent and tar it.
 
@@ -1629,6 +1741,8 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
     :param harness: The harness id, e.g. ``"acp:devin"`` or ``"grok"``.
     :param name: The agent name / stable-id seed — a valid ``[a-zA-Z0-9_-]+``
         slug (e.g. ``"devin"``, ``"grok"``), never a display label with spaces.
+    :param permission_mode: The agent's declared default ACP permission mode,
+        written as ``executor.config.permission_mode``; ``None`` omits it.
     :returns: Gzipped tarball bytes suitable for the artifact store.
     """
     import tempfile
@@ -1637,11 +1751,14 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
 
     from omnigent.spec import materialize_bundle
 
+    executor_config: dict[str, str] = {"harness": harness}
+    if permission_mode:
+        executor_config["permission_mode"] = permission_mode
     raw = {
         "spec_version": 1,
         "name": name,
         "prompt": _ACP_AGENT_PROMPT,
-        "executor": {"type": "omnigent", "config": {"harness": harness}},
+        "executor": {"type": "omnigent", "config": executor_config},
         "os_env": {"type": "caller_process", "cwd": ".", "sandbox": {"type": "none"}},
     }
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1729,7 +1846,11 @@ def _ensure_default_acp_agents(
             artifact_store,
             agent_cache,
             name=agent.slug,
-            bundle_bytes=_build_acp_bundle(harness=f"acp:{agent.slug}", name=agent.slug),
+            bundle_bytes=_build_acp_bundle(
+                harness=f"acp:{agent.slug}",
+                name=agent.slug,
+                permission_mode=agent.permission_mode,
+            ),
         )
 
     # (2) Builtin ACP CLI harnesses — one row each, seeded like the natives because
@@ -1968,6 +2089,7 @@ def create_app(
     github_store: Any | None = None,  # GithubConnectionStore — GitHub App integration
     databricks_config: Any | None = None,  # DatabricksConfig — Databricks Connect
     databricks_store: Any | None = None,  # DatabricksConnectionStore — Databricks Connect
+    harness_credential_store: Any | None = None,  # HarnessCredentialStore — per-user harness creds
     mcp_registry: Any | None = None,
     mcp_gateway_backend: McpGatewayBackend | None = None,
     sharing_mode: SharingMode | Callable[[], SharingMode] | None = None,
@@ -1995,8 +2117,15 @@ def create_app(
     inbox_item_store: InboxItemStore | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
+    host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
+    approval_store: SqlAlchemyApprovalStore | None = None,
+    approval_broker: ApprovalBroker | None = None,
+    approval_broker_enabled: DeploymentGate | None = None,
+    approval_signing_key_dir: str | os.PathLike[str] | None = None,
+    gadget_store: GadgetStore | None = None,
+    gadget_access: GadgetAccess | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2040,6 +2169,10 @@ def create_app(
         automation access without deleting saved tasks.
     :param preference_store: Optional shared-preference API; no launcher adoption.
     :param memory_store: Optional long-term memory backend; mounts ``/v1/memory`` when set.
+    :param gadget_store: Where gadgets are kept; mounts ``/v1/gadgets`` when set. The
+        routes and the ``sys_gadget_*`` tools also need the ``gadgets`` release feature.
+    :param gadget_access: Who may do what with a gadget; ``None`` gives the owner
+        everything and everyone else their gadget grants in ``permission_store``.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2051,6 +2184,8 @@ def create_app(
         When off, ``/v1/inbox/items`` returns 404, runners drop the Inbox tools,
         the proactive agent is off too, and ``GET /v1/info`` reports
         ``inbox_items_available`` false.
+    :param host_session_recovery: Live permission for explicitly opted-in hosts
+        to continue interrupted tasks. Embedded deployments default to disabled.
     :param proactive_agent: Whether the deployment offers the proactive agent to
         this request's caller. A static bool or a zero-arg callable resolved per
         request; ``None`` follows the ``proactive_agent`` release feature (off by
@@ -2197,11 +2332,15 @@ def create_app(
         base_path if base_path is not None else os.environ.get("OMNIGENT_WEB_BASE_PATH")
     )
 
+    from omnigent.server.default_permission_modes import load_default_permission_modes
     from omnigent.server.server_config import (
         automation_trigger_poll_minutes,
+        load_autocompact_tokens,
         load_branding_snapshot,
+        load_inbox_badge,
         load_picker_curation,
         load_server_config,
+        read_only_code_hosts,
         session_recaps_enabled,
         session_title_instructions,
     )
@@ -2209,6 +2348,9 @@ def create_app(
     resolved_server_config = load_server_config() if server_config is None else server_config
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
+    default_permission_modes = load_default_permission_modes(resolved_server_config)
+    autocompact_tokens = load_autocompact_tokens(resolved_server_config)
+    inbox_badge_default = load_inbox_badge(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     from omnigent.server.model_block_list import (
@@ -2217,6 +2359,7 @@ def create_app(
     )
 
     configure_model_block_list(resolved_server_config)
+    read_only_hosts = read_only_code_hosts(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
     if harness_install is None:
         app_harness_install: bool | Callable[[], bool] = resolved_feature_flags.enabled(
@@ -2328,8 +2471,14 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        autocompact_tokens=autocompact_tokens,
     )
+    host_registry.autocompact_tokens = autocompact_tokens
     user_settings_store = open_user_settings_store(conversation_store)
+    if user_settings_store is not None:
+        host_registry.thinking_summaries_resolver = session_owner_thinking_summaries(
+            user_settings_store, conversation_store, single_user=auth_provider is None
+        )
     background_title_coordinator = BackgroundSessionTitleCoordinator(
         conversation_store,
         RunnerBackgroundTitleGenerator(runner_router),
@@ -2438,6 +2587,12 @@ def create_app(
         session_revival.configure(app_inst, conversation_store, permission_store)
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
+        harness_refresh_task: asyncio.Task[None] | None = None
+        _harness_refresher = getattr(app_inst.state, "harness_token_refresher", None)
+        if _harness_refresher is not None:
+            from omnigent.connections.harness.refresher import run_refresh_loop
+
+            harness_refresh_task = asyncio.create_task(run_refresh_loop(_harness_refresher))
 
         from omnigent.runner.resource_registry import (
             SessionResourceRegistry,
@@ -2519,6 +2674,14 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
+        # A deleted account's gadget cleanup noted while gadgets were off goes on once they
+        # are on, without waiting for the next account deletion or registration.
+        deleted_account_gadgets = getattr(app_inst.state, "deleted_account_gadgets", None)
+        if deleted_account_gadgets is not None and app_inst.state.gadgets_available():
+            try:
+                await asyncio.to_thread(deleted_account_gadgets.resume)
+            except Exception:
+                _logger.exception("Gadget cleanup of deleted accounts deferred at startup")
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2663,10 +2826,18 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        circuit_breaker = get_circuit_breaker()
+        if circuit_breaker is not None and circuit_breaker is app_inst.state.circuit_breaker:
+            circuit_breaker.attach_loop(asyncio.get_running_loop())
+        install_background_title_coordinator(background_title_coordinator)
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if circuit_breaker is not None and get_circuit_breaker() is circuit_breaker:
+                set_circuit_breaker(None)
+                set_session_fence_check(None)
+            install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
             if scheduler_start_retry is not None:
@@ -2694,6 +2865,8 @@ def create_app(
             )
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
+            if host_session_recoverer is not None:
+                await host_session_recoverer.shutdown()
             await background_title_coordinator.shutdown()
             session_recaps.configure(None)
             if session_recap_coordinator is not None:
@@ -2703,6 +2876,10 @@ def create_app(
             subscription_retry_task.cancel()
             with suppress(asyncio.CancelledError):
                 await subscription_retry_task
+            if harness_refresh_task is not None:
+                harness_refresh_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await harness_refresh_task
             set_resource_registry(None)
             set_runner_ws_factory(None)
             set_runner_direct_attach_resolver(None)
@@ -2800,10 +2977,62 @@ def create_app(
 
     host_registry.launch_authorizer = _admit_host_launch
     app.state.agent_store = agent_store
+
+    from omnigent.server.orchestration_hosts import OrchestrationHosts, OrchestrationLaunchGuard
+
+    app.state.orchestration_hosts = OrchestrationHosts.from_env()
+    from omnigent.server.scripted_host_policy import load_scripted_host_policy
+
+    app.state.scripted_host_policy = load_scripted_host_policy(resolved_server_config)
+    if app.state.orchestration_hosts is not None:
+        orchestration_guard = OrchestrationLaunchGuard(
+            app.state.orchestration_hosts, host_store, agent_store, agent_cache
+        )
+        host_registry.orchestration_launch_guard = orchestration_guard
+        host_registry.orchestration_host_check = orchestration_guard.check
     app.state.sandbox_config = sandbox_config
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
+    app.state.default_permission_modes = default_permission_modes
+    app.state.autocompact_tokens = autocompact_tokens
     app.state.feature_flags = resolved_feature_flags
+    # The admin's saved override (Settings > Admin) is layered on the config's setting, at start
+    # and on every change, so an admin edits the breaker without a restart.
+    _breaker_yaml_setting = burn_rate_setting(resolved_server_config)
+    _breaker_override = None
+    if user_settings_store is not None:
+        try:
+            _breaker_override = AdminOverride.from_json(
+                user_settings_store.get_circuit_breaker_admin_override()
+            )
+        except Exception:
+            _logger.warning("could not read the circuit-breaker admin override", exc_info=True)
+
+    def _install_breaker(setting: BurnRateSetting) -> CircuitBreaker | None:
+        return install_circuit_breaker(
+            resolved_server_config,
+            resolved_feature_flags,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            host_registry=host_registry,
+            agent_store=agent_store,
+            user_settings=user_settings_store,
+            inbox_store=inbox_item_store,
+            multi_user=auth_provider is not None,
+            setting=setting,
+        )
+
+    app.state.circuit_breaker = _install_breaker(
+        apply_override(_breaker_yaml_setting, _breaker_override)
+    )
+    app.state.circuit_breaker_admin = CircuitBreakerAdmin(
+        app=app,
+        yaml_setting=_breaker_yaml_setting,
+        override=_breaker_override,
+        install=_install_breaker,
+        feature_enabled=resolved_feature_flags.enabled(Feature.BURN_RATE_CIRCUIT_BREAKER),
+        multi_user=auth_provider is not None,
+    )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -2867,13 +3096,82 @@ def create_app(
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    app.state.gadgets_available = lambda: (
+        gadget_store is not None and app.state.feature_flags.enabled(Feature.GADGETS)
+    )
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
+
+    def _resolve_approval_store_db_uri(*stores: object) -> str | None:
+        """Return the first SQLAlchemy DB URI exposed by a server store."""
+        for store in stores:
+            if store is None:
+                continue
+            for attr in ("storage_location", "_db_uri"):
+                value = getattr(store, attr, None)
+                if isinstance(value, str) and "://" in value:
+                    return value
+        return None
+
+    approval_broker_gate: DeploymentGate = (
+        resolved_feature_flags.enabled(Feature.APPROVAL_BROKER)
+        if approval_broker_enabled is None
+        else approval_broker_enabled
+    )
+    resolved_approval_broker = approval_broker
+    if resolved_approval_broker is None:
+        resolved_approval_store = approval_store
+        if resolved_approval_store is None and deployment_gate_enabled(
+            approval_broker_gate, "approval_broker"
+        ):
+            db_uri = _resolve_approval_store_db_uri(
+                conversation_store, permission_store, account_store
+            )
+            if db_uri is not None:
+                resolved_approval_store = SqlAlchemyApprovalStore(db_uri)
+        if resolved_approval_store is not None:
+            resolved_approval_broker = ApprovalBroker(
+                resolved_approval_store,
+                GrantSigner(
+                    load_or_generate_grant_signing_key(
+                        # Never fall back to an in-memory key: it changes on every
+                        # restart and bricks every enforcement point pinned to the
+                        # old kid.
+                        approval_signing_key_dir
+                        if approval_signing_key_dir is not None
+                        else resolve_default_signing_key_dir()
+                    )
+                ),
+                WebAuthnService(),
+            )
+
+    def approval_broker_available() -> bool:
+        return resolved_approval_broker is not None and deployment_gate_enabled(
+            approval_broker_gate, "approval_broker"
+        )
+
+    def egress_ask_owner_available() -> bool:
+        # Asking the owner rides on the broker's step-up and grants, so it needs both.
+        return approval_broker_available() and resolved_feature_flags.enabled(
+            Feature.EGRESS_ASK_OWNER
+        )
+
+    app.state.approval_broker = resolved_approval_broker
+    app.state.approval_broker_available = approval_broker_available
+    app.state.egress_ask_owner_available = egress_ask_owner_available
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
+    # Agent timers are scheduled tasks only the database scheduler fires. Creating them
+    # waits for the release feature, until every server on the database reads them.
+    app.state.session_timers_enabled = (
+        automations_enabled
+        and automations_v2_enabled
+        and scheduled_task_store is not None
+        and resolved_feature_flags.enabled(Feature.SESSION_TIMERS)
+    )
     # Separate from dispatch: schedulers accept one-time rules from this release on,
     # and creating them waits until every scheduler on the database does.
     app.state.one_time_automations_enabled = automations_v2_enabled and (
@@ -2929,6 +3227,18 @@ def create_app(
             f"{_provider.name}_client",
             _provider.client_factory(_cfg) if _on else None,
         )
+    app.state.harness_credential_store = harness_credential_store
+    # Opt-in (OMNIGENT_HARNESS_SERVER_REFRESH=1): the server keeps rotating-token
+    # claude/codex logins fresh so hosts only ever receive live access tokens.
+    app.state.harness_token_refresher = None
+    if harness_credential_store is not None:
+        from omnigent.connections.harness.refresher import (
+            HarnessTokenRefresher,
+            server_refresh_enabled,
+        )
+
+        if server_refresh_enabled():
+            app.state.harness_token_refresher = HarnessTokenRefresher(harness_credential_store)
     # Managed-sandbox owner identity: a launcher that acts as the host's owner
     # (e.g. the `databricks` provider) resolves that user's
     # connected credential through these, keyed by connection provider.
@@ -2950,6 +3260,24 @@ def create_app(
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
             app.state.sandbox_config = sandbox_config
+    from omnigent.server.host_session_recovery import HostSessionRecoverer
+
+    host_session_recoverer = (
+        HostSessionRecoverer(
+            conversation_store,
+            host_registry,
+            host_store,
+            runner_router,
+            runner_session_initializer,
+            sandbox_config=sandbox_config,
+            deployment_gate=host_session_recovery,
+            recovery_prompt=(server_config or {}).get("recovery_prompt"),
+        )
+        if host_store is not None and host_session_recovery is not False
+        else None
+    )
+    app.state.host_session_recoverer = host_session_recoverer
+
     from omnigent.server.sandbox_profiles import SandboxProfileCatalog
 
     sandbox_profiles = (
@@ -3151,6 +3479,7 @@ def create_app(
     # outermost WS middleware — a forbidden origin is closed without even
     # reaching the metrics counter (which only counts on accept anyway).
     app.add_middleware(WebSocketOriginMiddleware)
+    admin_session_access()  # an invalid setting fails startup
     admin_view_supported = (
         authentication_requires_identity(auth_provider) and permission_store is not None
     )
@@ -3171,7 +3500,9 @@ def create_app(
     # scheduled-task store additionally enables the event-driven
     # run-completion hook (persist_scheduled_run_completion) fired from
     # _publish_status when a fired conversation's turn reaches terminal.
-    session_live_state.configure(conversation_store, scheduled_task_store)
+    session_live_state.configure(
+        conversation_store, scheduled_task_store, host_session_recoverer=host_session_recoverer
+    )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.
     managed_host_keepalive.configure(conversation_store, host_store, sandbox_config)
@@ -3970,6 +4301,21 @@ def create_app(
         """
         return {"version": _server_version()}
 
+    @app.get("/.well-known/assetlinks.json", response_model=None)
+    async def well_known_asset_links() -> JSONResponse:
+        """Digital Asset Links so the Android app's WebView can use passkeys.
+
+        Unauthed (Android fetches it anonymously). 404 unless
+        ``OMNIGENT_ANDROID_ASSET_LINKS_SHA256`` configures at least one valid
+        signing-cert fingerprint; see :mod:`omnigent.server.android_asset_links`.
+        """
+        from omnigent.server.android_asset_links import build_asset_links
+
+        statements = build_asset_links()
+        if statements is None:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return JSONResponse(statements, headers={"Cache-Control": "public, max-age=3600"})
+
     @app.get("/.well-known/omnigent.json")
     async def well_known_manifest() -> dict[str, object]:
         """Version manifest for NON-BROWSER clients — chiefly the desktop shell.
@@ -4194,6 +4540,8 @@ def create_app(
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
+        # The flag alone doesn't mount the gadget routes; the web reads this to show gadgets.
+        frontend_features[Feature.GADGETS.value] = app.state.gadgets_available()
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to
@@ -4211,10 +4559,15 @@ def create_app(
         from omnigent.server.dictation import engine_availability
 
         dictation_available, _ = engine_availability()
+        voice_available, voice_reason = await voice_availability()
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
             app.state, permission_store
+        )
+        workflows_available = (
+            frontend_features[Feature.WORKFLOWS.value]
+            and workflows.open_store(conversation_store) is not None
         )
         return ServerInfoResponse.model_validate(
             {
@@ -4229,6 +4582,9 @@ def create_app(
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
                 "sandbox_provider_automation_notices": sandbox_provider_automation_notices,
+                "cloud_kind_capabilities": {
+                    kind: list(tags) for kind, tags in CLOUD_KIND_CAPABILITIES.items()
+                },
                 "enabled_connections": enabled_connections,
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,
@@ -4241,12 +4597,18 @@ def create_app(
                 "harness_install_enabled": current_harness_install_enabled,
                 "installable_harnesses": installable_harnesses,
                 "dictation_available": dictation_available,
+                "voice_conversation_available": voice_available,
+                "voice_conversation_reason": voice_reason,
                 "scheduled_task_worktrees": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
+                "session_mute": True,
+                "project_mute": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
+                "scripted_host_policy": app.state.scripted_host_policy is not None,
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
+                "session_nest_moves": True,
                 "request_managed_sandbox_host_id": True,
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
@@ -4261,12 +4623,29 @@ def create_app(
                 "session_rewind": True,
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,
+                "scheduled_task_run_pull_requests": session_pull_requests.open_store(
+                    conversation_store
+                )
+                is not None,
                 "session_journal": frontend_features[Feature.WORKFLOWS.value]
                 and session_journal.open_store(conversation_store) is not None,
-                "workflows": frontend_features[Feature.WORKFLOWS.value]
-                and workflows.open_store(conversation_store) is not None,
+                "workflows": workflows_available,
+                "workflow_sharing": workflows_available
+                and stores_workflow_grants(permission_store),
+                "gadgets": app.state.gadgets_available(),
+                "gadget_sharing": app.state.gadgets_available()
+                and stores_gadget_grants(permission_store),
+                "gadget_copy": app.state.gadgets_available(),
+                "gadget_templates": app.state.gadgets_available()
+                and stores_gadget_grants(permission_store),
                 "session_title_instructions": user_settings_store is not None,
-                "admin_view": admin_view_supported,
+                "circuit_breaker_available": app.state.circuit_breaker is not None
+                and user_settings_store is not None,
+                "thinking_summaries": user_settings_store is not None,
+                "inbox_badge_setting": user_settings_store is not None,
+                "inbox_badge_default": inbox_badge_default,
+                # Under ``grant`` the switch does nothing for sessions, so the UI hides it.
+                "admin_view": admin_view_supported and admin_session_access() != "grant",
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),
                     "all_types": filesystem_attachment_policy.all_types,
@@ -4277,18 +4656,26 @@ def create_app(
                 and bool(app.state.one_time_automations_enabled),
                 "scheduled_task_sharing": automation_sharing,
                 "scheduled_task_shared_with_me": automation_sharing,
+                "scheduled_task_clone": automations_enabled
+                and bool(app.state.scheduled_task_dispatch_enabled),
+                "session_timers": bool(app.state.session_timers_enabled),
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,
+                "session_archive_runner_checks": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "approval_broker_available": app.state.approval_broker_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "blocked_efforts": sorted(current_model_block_list().efforts),
                 "blocked_models": sorted(current_model_block_list().models),
+                "allowed_models": sorted(current_model_block_list().allowed_models),
                 "branding": branding_snapshot.config(),
                 "picker": picker_curation.config(),
+                "default_permission_modes": default_permission_modes.config(),
+                "autocompact_tokens": autocompact_tokens,
             }
         )
 
@@ -4389,6 +4776,7 @@ def create_app(
         create_sessions_router(
             conversation_store,
             agent_store,
+            read_only_code_hosts=read_only_hosts,
             file_store=file_store,
             artifact_store=artifact_store,
             runner_router=runner_router,
@@ -4465,6 +4853,18 @@ def create_app(
             conversation_store,
             auth_provider=auth_provider,
             feature_flags=resolved_feature_flags,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["usage"],
+    )
+    # Read-only telemetry for the omnigent-telemetry report (same user scope).
+    app.include_router(
+        create_usage_telemetry_router(
+            conversation_store,
+            scheduled_task_store=scheduled_task_store,
+            host_store=host_store,
+            auth_provider=auth_provider,
         ),
         prefix="/v1",
         tags=["usage"],
@@ -4530,6 +4930,11 @@ def create_app(
     # (designs/server-dictation.md). Availability is probed lazily, so
     # registering unconditionally is free for servers without the extra.
     app.include_router(
+        create_voice_router(conversation_store, permission_store, auth_provider),
+        prefix="/v1",
+        tags=["voice"],
+    )
+    app.include_router(
         create_dictation_router(auth_provider=auth_provider),
         prefix="/v1",
         tags=["dictation"],
@@ -4570,10 +4975,46 @@ def create_app(
             conversation_store,
             auth_provider=auth_provider,
             permission_store=permission_store,
+            scheduled_task_store=scheduled_task_store,
         ),
         prefix="/v1",
         tags=["workflows"],
     )
+    if resolved_approval_broker is not None:
+        # Step-up for approvals and passkey enrolment rides on the deployment's
+        # own sign-in: a fresh OIDC login, or the account password.
+        resolved_approval_broker.configure_step_up(
+            oidc=oidc_step_up_available(auth_provider),
+            password_hash_lookup=(
+                account_store.get_password_hash
+                if account_store is not None
+                and getattr(auth_provider, "_source", None) == "accounts"
+                else None
+            ),
+        )
+        app.include_router(
+            create_passkeys_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+                account_store=account_store,
+            ),
+            prefix="/v1",
+            tags=["passkeys"],
+        )
+        app.include_router(
+            create_approvals_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+                host_store=host_store,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                egress_enabled=egress_ask_owner_available,
+            ),
+            prefix="/v1",
+            tags=["approvals"],
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(
@@ -4664,6 +5105,27 @@ def create_app(
             prefix="/v1",
             tags=["scheduled_tasks"],
         )
+    if gadget_store is not None:
+        resolved_gadget_access = gadget_access or PermissionStoreGadgetAccess(
+            gadget_store, permission_store
+        )
+        # Deleting an account deletes its gadgets, which live outside the database.
+        if account_store is not None and hasattr(account_store, "attach_gadgets"):
+            app.state.deleted_account_gadgets = DeletedAccountGadgets(
+                gadget_store, resolved_gadget_access, enabled=app.state.gadgets_available
+            )
+            account_store.attach_gadgets(app.state.deleted_account_gadgets)
+        app.include_router(
+            gadgets.create_gadgets_router(
+                gadget_store,
+                resolved_gadget_access,
+                conversation_store=conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["gadgets"],
+        )
     if memory_store is not None:
         app.include_router(
             create_memory_router(
@@ -4711,10 +5173,35 @@ def create_app(
 
     if user_settings_store is not None:
         app.include_router(
-            create_user_settings_router(user_settings_store, auth_provider),
+            create_user_settings_router(
+                user_settings_store, auth_provider, inbox_badge_default=inbox_badge_default
+            ),
             prefix="/v1",
             tags=["settings"],
         )
+
+    app.include_router(
+        create_circuit_breaker_admin_router(
+            user_settings_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ),
+        prefix="/v1",
+        tags=["circuit_breaker"],
+    )
+
+    # Mounted whether or not the breaker is on, so the API spec documents the routes; each
+    # answers 404 while `app.state.circuit_breaker` is None.
+    app.include_router(
+        create_circuit_breaker_router(
+            conversation_store=conversation_store,
+            settings_store=user_settings_store,
+            permission_store=permission_store,
+            auth_provider=auth_provider,
+        ),
+        prefix="/v1",
+        tags=["circuit_breaker"],
+    )
 
     if preference_store is not None:
         app.include_router(
@@ -4820,6 +5307,7 @@ def create_app(
         # Event-driven: `register` resolves the wait the instant the runner
         # reconnects here. A non-positive grace collapses to an immediate
         # registry check, matching the sleep(0) behavior tests pin.
+        interrupted_at = reference_stamp if reference_stamp is not None else int(time.time())
         reconnected = await tunnel_registry.wait_for_runner(
             runner_id, timeout_s=RUNNER_DISCONNECT_GRACE_S
         )
@@ -4969,6 +5457,8 @@ def create_app(
             error,
             conversation_store,
             disconnect_evidence=drop_attributes(evidence, hold_s=hold_s, hold_outcome=hold),
+            host_session_recoverer=host_session_recoverer,
+            interrupted_at=interrupted_at,
         )
         if relaunch_host_id is not None:
             # Settlement must still own the old binding before a launch rotates it.
@@ -5014,6 +5504,12 @@ def create_app(
             return
         for conv in roots:
             try:
+                if (
+                    host_session_recoverer is not None
+                    and await asyncio.to_thread(host_session_recoverer.enabled, host_id)
+                    and host_conn.hello.recover_interrupted_sessions
+                ):
+                    continue
                 fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 last_error = _last_task_error_from_labels(fresh.labels) if fresh else None
                 if (
@@ -5155,13 +5651,30 @@ def create_app(
         return _HostOfflineHold(outcome, mid_turn_sessions, owners)
 
     async def _relay_turn_held_for_host(runner_id: str, session_id: str) -> bool:
-        """Whether this replica's disconnect task holds a lost relay's turn for its host."""
+        """Whether host recovery owns the lost relay's outcome."""
         task = _disconnect_grace_tasks.get(runner_id)
-        if task is None or task.done():
+        if (task is None or task.done()) and host_session_recoverer is None:
             return False
         try:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if (
+                conv is not None
+                and host_session_recoverer is not None
+                and await asyncio.to_thread(host_session_recoverer.enabled, conv.host_id)
+            ):
+                recovery = await asyncio.to_thread(
+                    conversation_store.get_session_recovery, session_id
+                )
+                if (
+                    recovery is not None
+                    and recovery.host_id == conv.host_id
+                    and recovery.runner_id == conv.runner_id
+                    and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
+                ):
+                    return True
         except Exception:  # noqa: BLE001 — unreadable: the relay fails the turn as before
+            return False
+        if task is None or task.done():
             return False
         return conv is not None and await _host_offline(await _routing_host_id([conv])) is True
 
@@ -5232,7 +5745,7 @@ def create_app(
             shutdown_state.server_shutting_down()
             or shutdown_state.runner_handoff_reason(runner_id) is not None
         ):
-            session_live_state.touch_runner_liveness([runner_id])
+            session_live_state.touch_runner_liveness([runner_id], force=True)
         else:
             session_live_state.clear_runner_liveness(runner_id)
 
@@ -5311,6 +5824,8 @@ def create_app(
             ErrorDetail(code=failure_code, message=error),
             conversation_store,
             fail_idle_top_level=not runner_ran,
+            host_session_recoverer=host_session_recoverer,
+            interrupted_at=int(time.time()),
         )
 
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
@@ -5468,8 +5983,8 @@ def create_app(
                         # Questions asked before a restart are only in the store.
                         open_questions.restore([conv])
                         # A crash can leave a persisted count absent from the live index.
-                        session_live_state.persist_pending_count(
-                            conv.id, pending_elicitations.count_for(conv.id)
+                        session_live_state.reconcile_pending_count(
+                            conv.id, conv.pending_elicitation_count, runner_id=runner_id
                         )
                         cached_sandbox = _session_sandbox_status_cache.get(conv.id)
                         # A reconnect proves readiness only for a launch already marked failed.
@@ -5593,6 +6108,16 @@ def create_app(
                             generation=connection.generation,
                             store_slots=store_slots,
                             trigger="runner_connect",
+                            suppress_recovery_turn=bool(
+                                host_session_recoverer is not None
+                                and await asyncio.to_thread(
+                                    host_session_recoverer.enabled, conv.host_id
+                                )
+                                and await asyncio.to_thread(
+                                    conversation_store.get_session_recovery, conv.id
+                                )
+                                is not None
+                            ),
                         )
                         # A removed agent was already logged as expected.
                         if is_session_agent_removed(response):
@@ -5746,6 +6271,12 @@ def create_app(
             if startup_inputs is not None:
                 startup_inputs.host_changed(app, _host_id)
 
+        async def _on_host_connected(host_id: str, owner: str | None) -> None:
+            await _on_hosts_changed(host_id, owner)
+            connection = host_registry.get(host_id)
+            if connection is not None and host_session_recoverer is not None:
+                host_session_recoverer.schedule_retirement(connection)
+
         app.include_router(
             create_host_tunnel_router(
                 host_registry,
@@ -5754,7 +6285,10 @@ def create_app(
                 runner_exit_reports=runner_exit_reports,
                 on_runner_exited=_on_runner_exited,
                 on_replace_runner=_on_replace_runner,
-                on_host_connect=_on_hosts_changed,
+                on_session_recovery=(
+                    host_session_recoverer.recover if host_session_recoverer is not None else None
+                ),
+                on_host_connect=_on_host_connected,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
                 harness_install=app.state.harness_install,
@@ -5839,6 +6373,21 @@ def create_app(
             create_host_credentials_router(host_store),
             prefix="/v1",
             tags=["hosts"],
+        )
+
+    if harness_credential_store is not None:
+        from omnigent.server.routes.harness_credentials import create_harness_credentials_router
+
+        app.include_router(
+            create_harness_credentials_router(
+                harness_credential_store,
+                host_store,
+                auth_provider=auth_provider,
+                server_config=resolved_server_config,
+                refresher=getattr(app.state, "harness_token_refresher", None),
+            ),
+            prefix="/v1",
+            tags=["credentials"],
         )
 
     if mcp_registry is not None:

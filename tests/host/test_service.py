@@ -8,6 +8,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -60,6 +62,7 @@ def test_enable_launchd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "ProcessType" not in payload
     assert calls == [
         ["launchctl", "bootout", "gui/501/ai.omnigent.host"],
+        ["launchctl", "print", "gui/501/ai.omnigent.host"],
         [
             "launchctl",
             "bootstrap",
@@ -68,6 +71,275 @@ def test_enable_launchd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
         ],
     ]
     assert installed.path.stat().st_mode & 0o777 == 0o600
+
+
+def _enable_launchd_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(service.os, "getuid", lambda: 501)
+    monkeypatch.setattr(service.sys, "executable", "/opt/omnigent/bin/python")
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_POLL_INTERVAL", 0.0)
+    monkeypatch.setattr(service, "_record_service", lambda installed: None)
+    path = tmp_path / "Library/LaunchAgents/ai.omnigent.host.plist"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"old definition")
+    return path
+
+
+def test_enable_launchd_bootstraps_only_after_the_old_job_unloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``bootout`` returns before the job is gone, and a ``bootstrap`` then fails with EIO.
+
+    Re-enabling over a running host must wait out the unload, or launchd is left
+    with no job and the host stays offline.
+    """
+    _enable_launchd_env(tmp_path, monkeypatch)
+    calls: list[list[str]] = []
+    print_answers = iter([0, 113])  # still unloading, then gone
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        returncode = next(print_answers) if args[:2] == ["launchctl", "print"] else 0
+        return subprocess.CompletedProcess(args, returncode, "", "")
+
+    monkeypatch.setattr(service.subprocess, "run", _run)
+
+    installed = service.enable_user_host_service(
+        "https://example.com", environment={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    )
+
+    assert calls == [
+        ["launchctl", "bootout", "gui/501/ai.omnigent.host"],
+        ["launchctl", "print", "gui/501/ai.omnigent.host"],
+        ["launchctl", "print", "gui/501/ai.omnigent.host"],
+        ["launchctl", "bootstrap", "gui/501", str(installed.path)],
+    ]
+    assert plistlib.loads(installed.path.read_bytes())["Label"] == "ai.omnigent.host"
+
+
+def test_enable_launchd_keeps_the_old_definition_when_the_job_never_unloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A job stuck past the timeout is left running on its old plist, never half-replaced."""
+    path = _enable_launchd_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_TIMEOUT", 0.0)
+    calls: list[list[str]] = []
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")  # print keeps finding the job
+
+    monkeypatch.setattr(service.subprocess, "run", _run)
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        service.subprocess, "Popen", lambda args, **kwargs: spawned.append(list(args))
+    )
+
+    with pytest.raises(service.HostServiceError, match="did not stop"):
+        service.enable_user_host_service(
+            "https://example.com", environment={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+        )
+
+    assert path.read_bytes() == b"old definition"
+    assert not any(args[:2] == ["launchctl", "bootstrap"] for args in calls)
+    # The job still stops later; the helper loads the unchanged definition then, unless
+    # a newer step removed its marker.
+    marker = tmp_path / "state/host/ai.omnigent.host.reload-pending"
+    lock_path = tmp_path / "state/host/ai.omnigent.host.lifecycle.lock"
+    assert [args[4:] for args in spawned] == [
+        [
+            "gui/501/ai.omnigent.host",
+            "gui/501",
+            str(path),
+            "300",
+            str(marker),
+            str(lock_path),
+        ]
+    ]
+    assert marker.exists()
+    installed = service.HostService("launchd", path, service.LAUNCHD_LABEL, tmp_path / "log")
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_TIMEOUT", 1.0)
+    calls.clear()
+    monkeypatch.setattr(
+        service.subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 1 if args[:2] == ["launchctl", "print"] else 0, "", ""
+        ),
+    )
+    service.stop_user_host_service(installed)
+    assert not marker.exists(), "a stop after the failed enable must cancel the pending reload"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs launchd")
+def test_launchd_reload_script_loads_a_job_that_stops_after_the_wait(tmp_path: Path) -> None:
+    """The helper waits out a real job that stops late, then loads its definition again."""
+    label = f"ai.omnigent.test-reload.{os.getpid()}"
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{label}"
+    plist = tmp_path / f"{label}.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": label,
+                "ProgramArguments": [
+                    "/bin/sh",
+                    "-c",
+                    "trap 'sleep 3; exit 0' TERM; while :; do sleep 1; done",
+                ],
+                "RunAtLoad": True,
+            }
+        )
+    )
+
+    def loaded() -> bool:
+        return subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0
+
+    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+    try:
+        time.sleep(1)
+        subprocess.run(["launchctl", "bootout", target], check=True)  # returns while it stops
+        marker = tmp_path / "reload-pending"
+        lock_path = tmp_path / "lifecycle.lock"
+        marker.touch()
+        reload_cmd = service._launchd_reload_command(
+            service_target=target,
+            domain=domain,
+            plist_path=plist,
+            timeout=30,
+            marker=marker,
+            lock_path=lock_path,
+        )
+        subprocess.run(reload_cmd, check=True, timeout=60)
+        assert loaded(), "the helper did not load the job again"
+        assert not marker.exists()
+        # Without its marker (a newer stop removed it) the helper leaves the stopped job alone.
+        subprocess.run(["launchctl", "bootout", target], check=True)
+        subprocess.run(reload_cmd, check=True, timeout=60)
+        assert not loaded(), "the helper reloaded a job a newer step had stopped"
+    finally:
+        subprocess.run(["launchctl", "bootout", target], capture_output=True)
+
+
+def test_launchd_reload_helper_serialized_with_stop_after_marker_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pausing the reload helper after its marker check cannot race a later stop.
+
+    The helper holds the lifecycle lock from its marker check through
+    ``launchctl bootstrap``; ``stop_user_host_service`` waits on the same lock
+    and then boots out the loaded job, leaving it unloaded.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(service.os, "getuid", lambda: 501)
+    monkeypatch.setattr(service, "_LAUNCHD_UNLOAD_POLL_INTERVAL", 0.01)
+
+    state_dir = tmp_path / "fake-launchd"
+    state_dir.mkdir()
+    loaded_file = state_dir / "loaded"
+    pause_gate = state_dir / "pause-bootstrap"
+    paused_signal = state_dir / "bootstrap-paused"
+    resume_signal = state_dir / "bootstrap-resume"
+    events_log = state_dir / "events.log"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_launchctl = fake_bin / "launchctl"
+    fake_launchctl.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"state = Path({str(state_dir)!r})\n"
+        'loaded = state / "loaded"\n'
+        'pause_gate = state / "pause-bootstrap"\n'
+        'paused = state / "bootstrap-paused"\n'
+        'resume = state / "bootstrap-resume"\n'
+        'log = state / "events.log"\n'
+        "cmd = sys.argv[1]\n"
+        'if cmd == "print":\n'
+        "    sys.exit(0 if loaded.exists() else 113)\n"
+        'if cmd == "bootstrap":\n'
+        "    if pause_gate.exists():\n"
+        "        paused.touch()\n"
+        "        deadline = time.monotonic() + 10.0\n"
+        "        while not resume.exists() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.01)\n"
+        "    loaded.touch()\n"
+        '    with log.open("a") as fh:\n'
+        '        fh.write("bootstrap\\n")\n'
+        "    sys.exit(0)\n"
+        'if cmd == "bootout":\n'
+        "    loaded.unlink(missing_ok=True)\n"
+        '    with log.open("a") as fh:\n'
+        '        fh.write("bootout\\n")\n'
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_launchctl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    plist = tmp_path / "Library/LaunchAgents/ai.omnigent.host.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(b"plist")
+    installed = service.HostService("launchd", plist, service.LAUNCHD_LABEL, tmp_path / "log")
+    marker = service._launchd_reload_marker(service.LAUNCHD_LABEL)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    lock_path = service._launchd_lifecycle_lock_path(service.LAUNCHD_LABEL)
+    pause_gate.touch()
+
+    helper = subprocess.Popen(
+        service._launchd_reload_command(
+            service_target=f"gui/501/{service.LAUNCHD_LABEL}",
+            domain="gui/501",
+            plist_path=plist,
+            timeout=30,
+            marker=marker,
+            lock_path=lock_path,
+        )
+    )
+    stop_errors: list[BaseException] = []
+
+    def _stop() -> None:
+        try:
+            service.stop_user_host_service(installed)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    stop_thread = threading.Thread(target=_stop)
+    try:
+        deadline = time.monotonic() + 5.0
+        while not paused_signal.exists() and time.monotonic() < deadline:
+            assert helper.poll() is None, "reload helper exited before reaching bootstrap"
+            time.sleep(0.01)
+        assert paused_signal.exists(), "reload helper did not pause after its marker check"
+        assert not marker.exists(), "helper must have already passed and cleared its marker"
+        assert not loaded_file.exists()
+
+        stop_thread.start()
+        # stop_user_host_service must wait for the helper's lock rather than racing ahead.
+        stop_thread.join(timeout=0.2)
+        assert stop_thread.is_alive(), "stop returned while the helper still held the lock"
+
+        resume_signal.touch()
+        assert helper.wait(timeout=10) == 0
+        stop_thread.join(timeout=10)
+        assert not stop_thread.is_alive()
+    finally:
+        resume_signal.touch()
+        if helper.poll() is None:
+            helper.kill()
+            helper.wait(timeout=5)
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+
+    assert not stop_errors
+    assert not loaded_file.exists(), "stop raced the reload helper and left the job loaded"
+    assert events_log.read_text().splitlines() == ["bootstrap", "bootout"]
 
 
 def test_installed_user_host_service_reads_launchd_target(
@@ -285,6 +557,7 @@ def test_wrapper_launched_service_survives_interpreter_cache_cleanup(
     reloads = {
         "Darwin": [
             ["launchctl", "bootout", f"gui/501/{installed.label}"],
+            ["launchctl", "print", f"gui/501/{installed.label}"],
             ["launchctl", "bootstrap", "gui/501", str(installed.path)],
         ],
         "Linux": [

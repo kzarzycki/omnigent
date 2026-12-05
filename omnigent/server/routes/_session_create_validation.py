@@ -12,11 +12,13 @@ import asyncio
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, TypeGuard
 
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.host_capabilities import missing_needs
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -39,6 +41,7 @@ class ProjectCreateResolution:
 
     body: Any
     project_id: str | None = None
+    project_config: dict[str, Any] = dataclass_field(default_factory=dict)
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -58,6 +61,9 @@ async def resolve_project_session_create(
     project_store: ProjectStore | None,
     default_host: bool = True,
     launchable_sandbox_providers: Collection[str] = (),
+    host_store: Any = None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -141,6 +147,21 @@ async def resolve_project_session_create(
         ) from exc
 
     if getattr(resolved, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+        resolved_host_id = getattr(resolved, "host_id", None)
+        if host_store is not None and agent_store is not None and resolved_host_id:
+            from omnigent.server.host_default_agent import resolve_host_default_agent_id
+
+            host_default_id = await resolve_host_default_agent_id(
+                host_store=host_store,
+                host_id=resolved_host_id,
+                user_id=user_id,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            if host_default_id is not None:
+                resolved = resolved.model_copy(update={"agent_id": host_default_id})
+                updates["agent_id"] = host_default_id
+    if getattr(resolved, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
         raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
     if "agent_id" in updates:
         # The request's own agent_id was checked by its route; a project's saved
@@ -152,7 +173,11 @@ async def resolve_project_session_create(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    return ProjectCreateResolution(body=resolved, project_id=project_id)
+    return ProjectCreateResolution(
+        body=resolved,
+        project_id=project_id,
+        project_config=dict(config),
+    )
 
 
 def _pinned(value: object) -> TypeGuard[str]:
@@ -491,7 +516,7 @@ async def _authorize_host_for_workspace(
     :raises WrongReplicaError: When the host is live but its tunnel is on
         another replica.
     """
-    from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.server.routes._host_launch import _deployment_is_sharded, resolve_host_owner
 
     if host_store is None:
         return None
@@ -505,14 +530,19 @@ async def _authorize_host_for_workspace(
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
     # → "host is offline" (invalid_input), which the client can't recover
-    # from. If the host is live per the store but its tunnel isn't on this
-    # replica, the create landed on the wrong replica — surface WRONG_REPLICA
-    # naming the slice key that re-addresses it. A genuinely offline host
-    # falls through to the invalid_input case. Both are 400; the distinct
-    # code, not the status, is what tells the client to re-address rather
-    # than give up. Safe to raise here: workspace validation runs BEFORE
-    # create_conversation, so no orphan row is left.
-    if host_registry is not None and host_registry.get(host_id) is None and host_is_live(host):
+    # from. On a sharded deployment, if the host is live per the store but its
+    # tunnel isn't on this replica, the create landed on the wrong replica —
+    # surface WRONG_REPLICA naming the slice key that re-addresses it. On a
+    # single-replica deployment the local registry is authoritative, so an
+    # absent host (even with a stale-but-online DB row) falls through to the
+    # offline invalid_input case. Safe to raise here: workspace validation runs
+    # BEFORE create_conversation, so no orphan row is left.
+    if (
+        _deployment_is_sharded()
+        and host_registry is not None
+        and host_registry.get(host_id) is None
+        and host_is_live(host)
+    ):
         raise WrongReplicaError(
             f"host {host.name or host_id!r} is on another replica", host_id=host_id
         )
@@ -558,8 +588,13 @@ async def validate_existing_host_workspace(
     host_store: Any | None,
     host_registry: Any | None,
     machine_access: MachineSessionAccess | None = None,
+    needs: list[str] | None = None,
 ) -> str:
-    """Validate a connected-host workspace against the agent's os_env boundary."""
+    """Validate a connected-host workspace against the agent's os_env boundary.
+
+    :param needs: Capability tags the host must have; one it lacks is refused,
+        naming it. ``None`` or empty skips the check.
+    """
     workspace = _require_absolute_host_workspace(workspace)
     if agent_cache is None:
         # Should never happen in production — the route factory always wires
@@ -582,6 +617,14 @@ async def validate_existing_host_workspace(
         host_registry=host_registry,
         machine_access=machine_access,
     )
+
+    if needs:
+        missing = missing_needs(needs, host_registry.host_capabilities(host_id))
+        if missing:
+            raise OmnigentError(
+                f"host {host_name or host_id!r} lacks required capabilities: {', '.join(missing)}",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block
     # (headless agents). Headless agents have no filesystem access at all but

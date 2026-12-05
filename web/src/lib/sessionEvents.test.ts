@@ -16,6 +16,7 @@ import type {
   SessionCollaborationModeEvent,
   SessionChangedFilesInvalidatedEvent,
   SessionChildSessionUpdatedEvent,
+  SessionCircuitBreakerEvent,
   SessionModelOptionsEvent,
   SessionCreatedEvent,
   SessionInputConsumedEvent,
@@ -1109,6 +1110,38 @@ describe("session.usage (FLAT envelope)", () => {
     expect(ev.contextWindow).toBe(1000000);
   });
 
+  it("lifts compaction_window alongside the model window", () => {
+    const out = parse("session.usage", {
+      type: "session.usage",
+      conversation_id: "conv_abc",
+      context_tokens: 100,
+      context_window: 1000000,
+      compaction_window: 800000,
+    });
+    const ev = out[0] as SessionUsageEvent;
+    expect(ev.compactionWindow).toBe(800000);
+    expect(ev.contextWindow).toBe(1000000);
+  });
+
+  it("accepts a compaction-window-only broadcast and rejects a malformed one", () => {
+    const only = parse("session.usage", {
+      type: "session.usage",
+      conversation_id: "conv_abc",
+      compaction_window: 800000,
+    });
+    expect((only[0] as SessionUsageEvent).compactionWindow).toBe(800000);
+    for (const bad of [0, -1, "800000"]) {
+      expect(
+        parse("session.usage", {
+          type: "session.usage",
+          conversation_id: "conv_abc",
+          context_tokens: 1,
+          compaction_window: bad,
+        }),
+      ).toHaveLength(0);
+    }
+  });
+
   it("accepts window-only broadcasts (no context_tokens)", () => {
     // The forwarder may send just context_window when the user
     // switches models without producing a new message.usage block.
@@ -1121,6 +1154,18 @@ describe("session.usage (FLAT envelope)", () => {
     const ev = out[0] as SessionUsageEvent;
     expect(ev.contextTokens).toBeUndefined();
     expect(ev.contextWindow).toBe(1000000);
+  });
+
+  it("lifts a cost-only cost_hidden broadcast", () => {
+    const out = parse("session.usage", {
+      type: "session.usage",
+      conversation_id: "conv_abc",
+      cost_hidden: true,
+    });
+    expect(out).toHaveLength(1);
+    const ev = out[0] as SessionUsageEvent;
+    expect(ev.costHidden).toBe(true);
+    expect(ev.totalCostUsd).toBeUndefined();
   });
 
   it("rejects payloads with neither field", () => {
@@ -1915,5 +1960,107 @@ describe("session.model_options (FLAT envelope)", () => {
       type: "session.model_options",
     });
     expect(out).toEqual([]);
+  });
+});
+
+describe("session.circuit_breaker (FLAT envelope)", () => {
+  it.each(["budget_grant", "budget_revoke"] as const)("keeps a %s event", (action) => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action,
+      scope: "session",
+      signal: "",
+      mode: "enforce",
+      reason: "Budget granted by alice",
+    });
+    expect(out).toEqual([
+      expect.objectContaining({
+        type: "session_circuit_breaker",
+        conversationId: "conv_root",
+        action,
+      }),
+    ]);
+  });
+
+  it("lifts the action, the burn numbers, and the recent tool calls", () => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action: "interrupt",
+      scope: "session",
+      signal: "usd",
+      mode: "enforce",
+      reason: "$6.20 in 10m > $5.00",
+      value: 6.2,
+      threshold: 5,
+      window_seconds: 600,
+      target_session_ids: ["conv_root", "conv_child"],
+      recent_tool_calls: [
+        { tool: "bash", is_error: false, args: "command=ls" },
+        { tool: "edit", is_error: true },
+        { tool: "", is_error: false },
+        "junk",
+      ],
+    });
+    expect(out).toEqual([
+      {
+        type: "session_circuit_breaker",
+        conversationId: "conv_root",
+        action: "interrupt",
+        scope: "session",
+        signal: "usd",
+        mode: "enforce",
+        reason: "$6.20 in 10m > $5.00",
+        value: 6.2,
+        threshold: 5,
+        windowSeconds: 600,
+        targetSessionIds: ["conv_root", "conv_child"],
+        recentToolCalls: [
+          { tool: "bash", isError: false, args: "command=ls" },
+          { tool: "edit", isError: true },
+        ],
+      } satisfies SessionCircuitBreakerEvent,
+    ]);
+  });
+
+  it("parses a resume that carries only the required fields", () => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action: "resume",
+      scope: "user",
+    });
+    expect(out).toEqual([
+      {
+        type: "session_circuit_breaker",
+        conversationId: "conv_root",
+        action: "resume",
+        scope: "user",
+        signal: "",
+        mode: "enforce",
+        reason: "",
+      },
+    ]);
+  });
+
+  it("keeps an explicit audit mode", () => {
+    const out = parse("session.circuit_breaker", {
+      type: "session.circuit_breaker",
+      conversation_id: "conv_root",
+      action: "warn",
+      scope: "session",
+      mode: "audit",
+    });
+    expect((out[0] as SessionCircuitBreakerEvent).mode).toBe("audit");
+  });
+
+  it.each([
+    ["an unknown action", { conversation_id: "conv_root", action: "explode" }],
+    ["no conversation id", { action: "warn" }],
+  ])("drops an event with %s", (_name, fields) => {
+    expect(
+      parse("session.circuit_breaker", { type: "session.circuit_breaker", ...fields }),
+    ).toEqual([]);
   });
 });

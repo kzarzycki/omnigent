@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
+from omnigent.harnesses.claude_native import bridge
 
 
 def test_usage_from_status_state_surfaces_cumulative_cost() -> None:
@@ -652,6 +653,135 @@ async def test_forward_session_cost_carries_cumulative_tokens_with_the_display_c
     assert posted[1] == {"policy_cost_usd": pytest.approx(0.4)}
 
 
+@pytest.mark.asyncio
+async def test_forward_session_cost_prices_saved_inference_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Saved bindings price child spend; invalid bindings still forward known cost."""
+    from omnigent.llms.context_window import ModelPricing
+
+    def provider(rate: float, *, default: bool) -> dict[str, Any]:
+        return {
+            "kind": "local",
+            "default": default,
+            "anthropic": {
+                "base_url": "${OMNI_NATIVE_PRICING_ENDPOINT}",
+                "api_key": "${OMNI_NATIVE_PRICING_KEY}",
+                "pricing": {"input_per_million": rate, "output_per_million": 0.0},
+            },
+        }
+
+    monkeypatch.delenv("OMNI_NATIVE_PRICING_ENDPOINT", raising=False)
+    monkeypatch.delenv("OMNI_NATIVE_PRICING_KEY", raising=False)
+    ambient_config: dict[str, Any] = {"providers": {"ambient": provider(1.0, default=True)}}
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config._load_config",
+        lambda: ambient_config,
+    )
+    saved_path = tmp_path / "inference.json"
+    saved_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "cheap-default": provider(0.25, default=True),
+                    "launch-named": provider(7.0, default=False),
+                },
+                "inference": {"harnesses": {"claude-native": {"provider": "launch-named"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OMNIGENT_INFERENCE_CONFIG", str(saved_path))
+    monkeypatch.setattr(bridge, "_TRANSCRIPT_PRICING_CACHE", {})
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda _model: pytest.fail("Static provider rates must not query the catalog"),
+    )
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    parent = tmp_path / "sess.jsonl"
+    child = forwarder._subagents_dir_for_transcript(parent) / "agent-aaa.jsonl"
+    child.parent.mkdir(parents=True)
+    for path, tokens in [(parent, 100_000), (child, 200_000)]:
+        path.write_text(
+            json.dumps(
+                {
+                    "message": {
+                        "role": "assistant",
+                        "model": "self-hosted",
+                        "usage": {"input_tokens": tokens, "output_tokens": 0},
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _: {"total_cost_usd": 0.01})
+    posted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "external_session_usage":
+            posted.append(body["data"])
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+
+        async def poll() -> None:
+            await forwarder._forward_session_cost(
+                client=client,
+                session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                parent_transcript_path=parent,
+                subagent_state=forwarder.SubagentForwardState(
+                    subagents={
+                        "aaa": forwarder.SubagentEntry(
+                            subagent_id="aaa", child_conversation_id="conv_child"
+                        )
+                    }
+                ),
+                dedupe=forwarder._ForwardDedupeState(),
+                cost_cache={},
+            )
+
+        await poll()
+        caplog.clear()
+        monkeypatch.delenv("OMNIGENT_INFERENCE_CONFIG")
+        ambient_config.clear()
+        ambient_config["inference"] = {
+            "harnesses": {"claude-native": {"provider": "removed-provider"}}
+        }
+        monkeypatch.setattr(
+            "omnigent.llms.context_window.fetch_model_pricing",
+            lambda _: ModelPricing(input_per_token=3.0 / 1_000_000, output_per_token=0.0),
+        )
+        await poll()
+        assert "Could not resolve transcript pricing provider; using legacy pricing" in caplog.text
+    assert posted == [
+        {
+            "cumulative_cost_usd": pytest.approx(0.01),
+            "policy_cost_usd": pytest.approx(2.1),
+            "cumulative_input_tokens": 300_000,
+            "cumulative_cache_read_input_tokens": 0,
+            "cumulative_cache_creation_input_tokens": 0,
+            "cumulative_output_tokens": 0,
+            "subagent_costs_usd": {"conv_child": pytest.approx(1.4)},
+        },
+        {
+            "cumulative_cost_usd": pytest.approx(0.01),
+            "policy_cost_usd": pytest.approx(0.9),
+            "cumulative_input_tokens": 300_000,
+            "cumulative_cache_read_input_tokens": 0,
+            "cumulative_cache_creation_input_tokens": 0,
+            "cumulative_output_tokens": 0,
+            "subagent_costs_usd": {"conv_child": pytest.approx(0.6)},
+        },
+    ]
+
+
+@pytest.mark.asyncio
 async def test_forward_session_cost_attaches_changed_subagent_estimates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -911,3 +1041,239 @@ async def test_forward_session_cost_tags_display_advance_with_model(
         estimate_box["value"] = 0.90
         await run()
         assert posted[-1] == {"policy_cost_usd": pytest.approx(0.90)}
+
+
+def _seed_resume_cost(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, cost_usd: float) -> Path:
+    """Record a cold resume that seeded *cost_usd* into Claude session ``sid-resumed``."""
+    monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    bridge_dir = bridge.bridge_dir_for_bridge_id("bridge_resumed")
+    bridge.record_resume_cost_baseline(
+        bridge_dir, claude_session_id="sid-resumed", cost_usd=cost_usd
+    )
+    return bridge_dir
+
+
+async def _forward_status_cost(
+    bridge_dir: Path,
+    transcript: Path,
+    dedupe: forwarder._ForwardDedupeState,
+    cost: float,
+    *,
+    api_duration_ms: float,
+) -> list[dict[str, Any]]:
+    """Forward one statusLine total; return the ``external_session_usage`` data posted."""
+    (bridge_dir / "context.json").write_text(
+        json.dumps(
+            {
+                "context_window_size": 200_000,
+                "total_cost_usd": cost,
+                "total_api_duration_ms": api_duration_ms,
+            }
+        ),
+        encoding="utf-8",
+    )
+    posted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "external_session_usage":
+            posted.append(body["data"])
+        return httpx.Response(200, json={})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_resumed",
+            bridge_dir=bridge_dir,
+            parent_transcript_path=transcript,
+            subagent_state=forwarder.SubagentForwardState(subagents={}),
+            dedupe=dedupe,
+            cost_cache={},
+        )
+    return posted
+
+
+@pytest.mark.parametrize(
+    ("seed", "snapshots", "expected"),
+    [
+        # Claude reported $0 before its first API call, so it counted from zero
+        # whatever that call then cost: a sub-cent seed, or a call above the seed.
+        (1.25, [(0.0, 0), (0.05, 900)], [1.25, 1.30]),
+        (0.005, [(0.0, 0), (0.003, 900)], [0.005, 0.008]),
+        (0.05, [(0.0, 0), (0.10, 900)], [0.05, 0.15]),
+        # The total from before the first call was missed, but any total below the
+        # seed still proves a fresh count, however close to the seed it is.
+        (1.25, [(0.05, 900)], [1.30]),
+        (0.005, [(0.003, 900)], [0.008]),
+        (100.0, [(99.995, 900)], [199.995]),
+    ],
+    ids=[
+        "dollar-seed",
+        "sub-cent-seed",
+        "first-call-over-seed",
+        "missed-startup-total",
+        "missed-startup-sub-cent-seed",
+        "missed-startup-just-below-seed",
+    ],
+)
+@pytest.mark.asyncio
+async def test_forward_session_cost_adds_a_seeded_cost_claude_did_not_restore(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seed: float,
+    snapshots: list[tuple[float, float]],
+    expected: list[float],
+) -> None:
+    """
+    A resumed Claude that counted from $0 still reports the session's whole cost.
+
+    The server keeps only the highest total, so posting the new process's own
+    count would hold the session at the seed until that count passed it.
+    """
+    bridge_dir = _seed_resume_cost(monkeypatch, tmp_path, cost_usd=seed)
+    transcript = tmp_path / "sid-resumed.jsonl"
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+    for cost, api_duration_ms in snapshots:
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=api_duration_ms
+        )
+    # A forwarder restarted under the same Claude process keeps the decision.
+    # Claude's own total only rises within a process, so it continues from its last one.
+    restarted = forwarder._ForwardDedupeState()
+    posted += await _forward_status_cost(
+        bridge_dir, transcript, restarted, snapshots[-1][0] + 0.5, api_duration_ms=5_000
+    )
+
+    totals = [*expected, expected[-1] + 0.5]
+    assert [entry["cumulative_cost_usd"] for entry in posted] == pytest.approx(totals)
+    assert [entry["policy_cost_usd"] for entry in posted] == pytest.approx(totals)
+    assert bridge.read_resume_cost_baseline(bridge_dir) == bridge.ResumeCostBaseline(
+        claude_session_id="sid-resumed", cost_usd=seed, restored=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("seed", "transcript_stem", "snapshots", "restored"),
+    [
+        # Claude restored the seed, so its total is already the session's.
+        (1.25, "sid-resumed", [(1.25, 0), (1.30, 900)], True),
+        (0.005, "sid-resumed", [(0.005, 0), (0.008, 900)], True),
+        # The total from before the first call was missed; one above the seed is
+        # taken as restored, so the seed is never counted twice.
+        (0.05, "sid-resumed", [(0.10, 900)], True),
+        # A Claude session started after the resume, e.g. by /clear, never got it.
+        (1.25, "sid-cleared", [(0.05, 900)], None),
+    ],
+    ids=["restored", "restored-sub-cent-seed", "missed-startup-total", "other-claude-session"],
+)
+@pytest.mark.asyncio
+async def test_forward_session_cost_keeps_a_cost_that_needs_no_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seed: float,
+    transcript_stem: str,
+    snapshots: list[tuple[float, float]],
+    restored: bool | None,
+) -> None:
+    """A restored total, or another Claude session's, is posted as reported."""
+    bridge_dir = _seed_resume_cost(monkeypatch, tmp_path, cost_usd=seed)
+    transcript = tmp_path / f"{transcript_stem}.jsonl"
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+    for cost, api_duration_ms in snapshots:
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=api_duration_ms
+        )
+
+    assert [entry["cumulative_cost_usd"] for entry in posted] == pytest.approx(
+        [cost for cost, _ in snapshots]
+    )
+    baseline = bridge.read_resume_cost_baseline(bridge_dir)
+    assert baseline is not None and baseline.restored is restored
+
+
+def test_segment_aware_cost_banks_peak_when_counter_restarts(tmp_path: Path) -> None:
+    """
+    A restarted Claude process (total drops) adds to, not replaces, prior spend (#495).
+
+    Failure means a Claude Code upgrade or crash relaunch hides the new
+    process's first dollars behind the server's monotonic clamp.
+    """
+    cost = forwarder._segment_aware_cost
+    assert cost(tmp_path, None) is None
+    assert cost(tmp_path, 10.0) == pytest.approx(10.0)
+    assert cost(tmp_path, 0.0) == pytest.approx(10.0)
+    assert cost(tmp_path, 4.0) == pytest.approx(14.0)
+    assert cost(tmp_path, 1.0) == pytest.approx(15.0)  # second restart
+    assert cost(tmp_path, 1.0 - 1e-9) == pytest.approx(15.0)  # float noise is no restart
+    (tmp_path / "cost_segments.json").write_text("not json", encoding="utf-8")
+    assert cost(tmp_path, 0.7) == pytest.approx(0.7)  # corrupt state falls back
+
+
+@pytest.mark.asyncio
+async def test_forward_status_cost_banks_a_mid_session_counter_drop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no cold-resume seed, a drop in the total is banked, across a forwarder restart too."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "sid.jsonl"
+    posted: list[dict[str, Any]] = []
+    for cost, restart in ((10.0, False), (2.0, False), (6.0, True), (1.0, False)):
+        dedupe = forwarder._ForwardDedupeState()
+        if not restart:
+            pass
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=900
+        )
+    totals = [10.0, 12.0, 16.0, 17.0]
+    assert [p["cumulative_cost_usd"] for p in posted] == pytest.approx(totals)
+    assert [p["policy_cost_usd"] for p in posted] == pytest.approx(totals)
+
+
+@pytest.mark.asyncio
+async def test_cold_resume_seed_and_mid_session_drop_do_not_double_count(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """
+    A cold resume whose seed Claude did not restore, then a later restart.
+
+    The seed is added once; the previous process's banked peak is not banked on
+    top of it; a later restart banks the new process's peak without re-adding
+    the seed.
+    """
+    bridge_dir = _seed_resume_cost(monkeypatch, tmp_path, cost_usd=10.0)
+    transcript = tmp_path / "sid-resumed.jsonl"
+    # The previous Claude process had banked its spend in this bridge dir.
+    (bridge_dir / "cost_segments.json").write_text(
+        json.dumps({"base": 4.0, "last": 6.0}), encoding="utf-8"
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+    for cost, api_ms in ((0.0, 0), (0.5, 900), (3.0, 5_000), (0.2, 100), (1.0, 900)):
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=api_ms
+        )
+    # seed + 0.0, + 0.5, + 3.0; the drop to 0.2 banks 3.0: seed + 3.2, seed + 4.0.
+    assert [p["cumulative_cost_usd"] for p in posted] == pytest.approx(
+        [10.0, 10.5, 13.0, 13.2, 14.0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_cold_resume_that_claude_restored_then_drop_is_banked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A restored seed is not added again, and a later counter drop still banks."""
+    bridge_dir = _seed_resume_cost(monkeypatch, tmp_path, cost_usd=10.0)
+    transcript = tmp_path / "sid-resumed.jsonl"
+    dedupe = forwarder._ForwardDedupeState()
+    posted: list[dict[str, Any]] = []
+    for cost, api_ms in ((10.0, 0), (11.0, 900), (0.5, 100)):
+        posted += await _forward_status_cost(
+            bridge_dir, transcript, dedupe, cost, api_duration_ms=api_ms
+        )
+    assert [p["cumulative_cost_usd"] for p in posted] == pytest.approx([10.0, 11.0, 11.5])

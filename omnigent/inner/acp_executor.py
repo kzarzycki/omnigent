@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -56,12 +57,13 @@ import shlex
 import tempfile
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
-from omnigent.debug_logging import debug_event
+from omnigent._platform import stable_user_id
+from omnigent.debug_logging import current_session_id, debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
@@ -75,6 +77,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    MidTurnUsageReconciler,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -85,6 +88,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+    UsageDelta,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -93,6 +97,13 @@ from omnigent.runtime.prompt import (
     ASK_USER_QUESTION_INSTRUCTION,
     offers_ask_user_question,
     strip_ask_user_question_guidance,
+)
+
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
+    validate_harness_sandbox,
 )
 
 logger = logging.getLogger(__name__)
@@ -276,6 +287,10 @@ class AcpAgentConfig:
     :param default_model: Model to restore when a per-turn override is cleared.
         ``None`` preserves the launch-model fallback; an empty string uses the
         model originally reported by the ACP session.
+    :param session_new_meta: Optional ``_meta`` object to include in
+        ``session/new`` params (e.g. ``{"claudeCloud": {"remote_url": ...,
+        "ref": ..., "environment_id": ...}}``). ``None`` or empty omits
+        ``_meta`` completely.
     """
 
     command: str
@@ -291,6 +306,7 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    session_new_meta: Mapping[str, Any] | None = None
 
 
 class _AcpEffortError(Exception):
@@ -417,6 +433,41 @@ def _unattended_auth_method_id(initialize_result: _AcpJsonObject) -> str | None:
     return None
 
 
+def _idle_handoff_path(session_key: str) -> Path:
+    """Where a worker that left idle notes its ACP session for the worker that is told the end."""
+    digest = hashlib.sha256(session_key.encode()).hexdigest()[:32]
+    return Path(tempfile.gettempdir()) / f"omnigent-acp-idle-{stable_user_id()}" / f"{digest}.json"
+
+
+def _write_idle_handoff(session_key: str, method: str, acp_session_id: str | None) -> None:
+    """Note the ACP session an idle-exiting worker held; best effort."""
+    if acp_session_id is None:
+        return
+    path = _idle_handoff_path(session_key)
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(json.dumps({"method": method, "sessionId": acp_session_id}))
+        path.chmod(0o600)
+
+
+def _read_idle_handoff(session_key: str) -> tuple[str, str] | None:
+    """The ``(method, ACP session id)`` an idle-exited worker noted, or ``None``."""
+    try:
+        data = json.loads(_idle_handoff_path(session_key).read_text())
+    except (OSError, ValueError):
+        return None
+    method, sid = (
+        (data.get("method"), data.get("sessionId")) if isinstance(data, dict) else (None, None)
+    )
+    return (method, sid) if isinstance(method, str) and isinstance(sid, str) else None
+
+
+def _clear_idle_handoff(session_key: str) -> None:
+    """Drop a handoff once it is used or the session has ended."""
+    with contextlib.suppress(OSError):
+        _idle_handoff_path(session_key).unlink()
+
+
 def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
     """Resolve and validate the working directory for the ACP agent subprocess.
 
@@ -472,6 +523,22 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
         ) from None
 
 
+def _resolve_policy_cwd(
+    cwd: str | None, os_env: OSEnvSpec | None, *, session_id: str | None = None
+) -> str:
+    """Give confined sessions fixed guidance when their working directory is unavailable."""
+    sandbox_requested = os_env is not None and (
+        os_env.sandbox is None or os_env.sandbox.type != "none"
+    )
+    with harness_sandbox_preparation() if sandbox_requested else contextlib.nullcontext():
+        try:
+            return _resolve_cwd(cwd, session_id=session_id)
+        except RuntimeError as exc:
+            if not sandbox_requested:
+                raise
+            raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -482,6 +549,7 @@ class AcpExecutor(Executor):
         os_env: OSEnvSpec | None = None,
         *,
         extension: AcpExtension = NO_ACP_EXTENSION,
+        on_idle_exit: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the generic ACP executor.
 
@@ -495,10 +563,20 @@ class AcpExecutor(Executor):
             that vendor's harness wrap (e.g.
             a vendor wrap). The default is protocol-only,
             so the generic ``acp`` harness reads no vendor field.
+        :param on_idle_exit: Called, on the event loop, once an agent that declared an idle
+            exit has left with that status between turns. The harness process passes the call
+            that ends itself, so the runner holds no worker for a session whose agent is gone;
+            the next message starts a worker, which starts the agent again.
         """
         self._config = config
+        self._on_idle_exit = on_idle_exit
+        self._idle_watch_task: asyncio.Task[None] | None = None
+        self._handoff_key: str | None = None
+        self._turns_active = 0
+        self._between_turns = asyncio.Event()
+        self._between_turns.set()
         self._extension = extension
-        self._cwd = _resolve_cwd(cwd)
+        self._cwd = _resolve_policy_cwd(cwd, os_env)
         self._os_env = os_env
         # Advertise ``clientCapabilities.fs`` so the agent delegates file
         # reads/writes back to us (executed through the Omnigent OSEnvironment,
@@ -573,6 +651,9 @@ class AcpExecutor(Executor):
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
         self._context_window: int | None = None
+        # Tracks mid-turn UsageDelta emissions within the active turn so
+        # terminal result.usage / error.data.usage reconciles without double-counting.
+        self._turn_usage_reconciler = MidTurnUsageReconciler()
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -611,11 +692,10 @@ class AcpExecutor(Executor):
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
         spawn_cwd = cwd if cwd is not None else self._cwd
-        _resolve_cwd(spawn_cwd, session_id=self._session_id)
-        # If the cwd is relative the spawn resolves it against the process cwd;
-        # fail early with a clear message if that directory was also deleted.
+        _resolve_policy_cwd(spawn_cwd, self._os_env, session_id=self._session_id)
+        # Relative paths also require an available inherited process directory.
         if not os.path.isabs(spawn_cwd):
-            _resolve_cwd(None, session_id=self._session_id)
+            _resolve_policy_cwd(None, self._os_env, session_id=self._session_id)
         # Reset handshake state: this may be a restart after the previous
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
@@ -652,8 +732,7 @@ class AcpExecutor(Executor):
 
         When ``os_env.sandbox`` requests confinement, wraps the agent binary in
         the platform sandbox so its whole process tree runs confined to the
-        spec's read/write roots. Falls back to the bare binary (never blocks
-        startup) when no sandbox is requested or the backend is unavailable.
+        spec's read/write roots. Requested sandbox failures prevent startup.
 
         ponytail: a sandboxed *generic* agent gets only its binary dir (read),
         the cwd, and private scratch space (write) — we can't know an arbitrary agent's config
@@ -666,10 +745,12 @@ class AcpExecutor(Executor):
         os_env = self._os_env
         if os_env is None:
             return binary, rest
-        sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
-        if sandbox_spec.type == "none":
-            return binary, rest
-        try:
+        with harness_sandbox_preparation():
+            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            validate_harness_sandbox(os_env, "ACP", cwd=cwd)
+            sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
+            if sandbox_spec.type == "none":
+                return binary, rest
             from .sandbox import (
                 create_exec_launcher,
                 resolve_sandbox,
@@ -677,22 +758,14 @@ class AcpExecutor(Executor):
                 with_spawn_env_allowlist,
             )
 
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             sandbox = resolve_sandbox(os_env, cwd)
             if not sandbox.active:
-                return binary, rest
+                raise OSError("ACP requires an active sandbox for the requested policy")
             resolved_bin = Path(binary)
             if resolved_bin.parent != Path(".") and resolved_bin.exists():
                 sandbox = with_additional_read_roots(sandbox, [resolved_bin.resolve().parent])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
-            return create_exec_launcher(binary, sandbox), rest
-        except (OSError, ImportError, NotImplementedError) as exc:
-            logger.warning(
-                "Could not apply sandbox for ACP agent %s; running unsandboxed: %s",
-                self._config.name,
-                exc,
-            )
-            return binary, rest
+            return create_exec_launcher(binary, sandbox, cwd=str(cwd)), rest
 
     def _startup_error_message(self, exc: BaseException) -> str:
         """Describe a handshake failure, quoting the agent's own stderr.
@@ -928,6 +1001,7 @@ class AcpExecutor(Executor):
         )
         status = idle_exit.get("status") if isinstance(idle_exit, dict) else None
         self._idle_exit_status = status if isinstance(status, int) else None
+        self._watch_idle_exit()
         ended = (
             result.get("agentCapabilities", {}).get(_SESSION_ENDED_CAPABILITY)
             if isinstance(result, dict)
@@ -1015,6 +1089,8 @@ class AcpExecutor(Executor):
             params["sessionId"] = client_id
         if self._config.send_model_in_session_new and self._config.model:
             params["model"] = self._config.model
+        if self._config.session_new_meta:
+            params["_meta"] = dict(self._config.session_new_meta)
 
         resp = await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
@@ -1524,24 +1600,8 @@ class AcpExecutor(Executor):
         return self._context_window
 
     @staticmethod
-    def _usage_from_result(result: _AcpJsonObject) -> dict[str, Any] | None:
-        """Map an agent's final ``result.usage`` to Omnigent's usage keys.
-
-        ACP does not standardize usage, but agents that report it (Goose, Devin,
-        jcode) use ``{totalTokens, inputTokens, outputTokens}`` plus optional
-        ``cachedReadTokens`` / ``cachedWriteTokens``; Omnigent's ``TurnComplete.usage``
-        uses ``{input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
-        cache_creation_input_tokens}``. Absent → ``None`` (usage simply isn't shown for
-        agents that don't report).
-
-        ``cachedReadTokens`` is kept as its own key rather than folded into
-        ``input_tokens``: cache reads are real consumption but billed at a
-        fraction of the rate, so collapsing them would overstate cost — in one
-        measured turn 10,944 of 15,637 input tokens were cache reads.
-        ``cache_read_input_tokens`` is the key the rest of the stack already
-        speaks, so it renders without any UI change.
-        """
-        usage = result.get("usage")
+    def _usage_from_acp_dict(usage: Any) -> dict[str, Any] | None:
+        """Map an ACP usage dict (from ``result.usage`` or ``usage_update``) to Omnigent keys."""
         if not isinstance(usage, dict):
             return None
         out: dict[str, Any] = {}
@@ -1566,6 +1626,26 @@ class AcpExecutor(Executor):
         if isinstance(model, str) and model:
             out["model"] = model
         return out or None
+
+    @classmethod
+    def _usage_from_result(cls, result: _AcpJsonObject) -> dict[str, Any] | None:
+        """Map an agent's final ``result.usage`` to Omnigent's usage keys.
+
+        ACP does not standardize usage, but agents that report it (Goose, Devin,
+        jcode) use ``{totalTokens, inputTokens, outputTokens}`` plus optional
+        ``cachedReadTokens`` / ``cachedWriteTokens``; Omnigent's ``TurnComplete.usage``
+        uses ``{input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
+        cache_creation_input_tokens}``. Absent → ``None`` (usage simply isn't shown for
+        agents that don't report).
+
+        ``cachedReadTokens`` is kept as its own key rather than folded into
+        ``input_tokens``: cache reads are real consumption but billed at a
+        fraction of the rate, so collapsing them would overstate cost — in one
+        measured turn 10,944 of 15,637 input tokens were cache reads.
+        ``cache_read_input_tokens`` is the key the rest of the stack already
+        speaks, so it renders without any UI change.
+        """
+        return cls._usage_from_acp_dict(result.get("usage"))
 
     def _usage_with_active_model(self, result: _AcpJsonObject) -> dict[str, Any] | None:
         """Usage from the result, tagged with the active model for cost attribution.
@@ -1610,6 +1690,36 @@ class AcpExecutor(Executor):
             )
         candidates = {c for c in (name, raw_tool, meta_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
+
+    def note_conversation(self, conversation_id: str) -> None:
+        """Keep the conversation id, the key an idle-exited worker's note is left under."""
+        self._handoff_key = conversation_id
+
+    def _watch_idle_exit(self) -> None:
+        """Report the agent's idle exit to ``on_idle_exit``, once it happens between turns."""
+        proc, status = self._proc, self._idle_exit_status
+        if self._on_idle_exit is None or proc is None or status is None:
+            return
+        if self._idle_watch_task is not None:
+            self._idle_watch_task.cancel()
+
+        async def watch() -> None:
+            await proc.wait()
+            # An agent leaves right after answering, before its turn has returned, so wait the
+            # turn out. One that left as a prompt arrived is replaced by that turn (it resends the
+            # prompt), and a stopped agent is not an idle one.
+            await self._between_turns.wait()
+            if proc.returncode != status or proc is not self._proc:
+                return
+            logger.info("acp[%s] agent left idle; ending this worker", self._config.name)
+            if self._handoff_key is not None and self._session_ended_method is not None:
+                _write_idle_handoff(
+                    self._handoff_key, self._session_ended_method, self._session_id
+                )
+            if self._on_idle_exit is not None:
+                self._on_idle_exit()
+
+        self._idle_watch_task = asyncio.create_task(watch())
 
     async def _exited_idle(self) -> bool:
         """Whether the agent declared an idle exit and ended with its status."""
@@ -1719,6 +1829,31 @@ class AcpExecutor(Executor):
             size = update.get("size")
             if isinstance(size, int) and size > 0:
                 self._context_window = size
+            # Optional mid-turn token/cost burn fields (direct or nested under ``usage``).
+            # Legacy context-only ``usage_update`` payloads carry none of these and stay a no-op.
+            delta = self._usage_from_acp_dict(update)
+            if delta is None and isinstance(update.get("usage"), dict):
+                delta = self._usage_from_acp_dict(update["usage"])
+            if delta is not None and any(
+                (
+                    (delta.get("input_tokens") or 0) > 0,
+                    (delta.get("output_tokens") or 0) > 0,
+                    (delta.get("total_tokens") or 0) > 0,
+                    (delta.get("cache_read_input_tokens") or 0) > 0,
+                    (delta.get("cache_creation_input_tokens") or 0) > 0,
+                    (delta.get("cost_usd") or 0) > 0,
+                )
+            ):
+                if self._active_model and "model" not in delta:
+                    delta["model"] = self._active_model
+                if "total_tokens" not in delta and (
+                    "input_tokens" in delta or "output_tokens" in delta
+                ):
+                    delta["total_tokens"] = delta.get("input_tokens", 0) + delta.get(
+                        "output_tokens", 0
+                    )
+                self._turn_usage_reconciler.note_reported(delta)
+                events.append(UsageDelta(usage=delta))
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -1961,6 +2096,24 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        """Run one turn of the agent loop via ACP, counted so an idle exit never ends it."""
+        self._turns_active += 1
+        self._between_turns.clear()
+        try:
+            async for event in self._run_turn(messages, tools, system_prompt, config):
+                yield event
+        finally:
+            self._turns_active -= 1
+            if not self._turns_active:
+                self._between_turns.set()
+
+    async def _run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncIterator[ExecutorEvent]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -1985,6 +2138,8 @@ class AcpExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+        except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
+            raise
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
@@ -2099,6 +2254,7 @@ class AcpExecutor(Executor):
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
         self._cancel_grace_deadline = None
+        self._turn_usage_reconciler = MidTurnUsageReconciler()
 
         await self._send(
             {
@@ -2155,10 +2311,23 @@ class AcpExecutor(Executor):
                     error_msg = response["error"].get("message", "Unknown ACP error")
                     if "Session not found" in error_msg:
                         self._reset_session_state()
-                    yield ExecutorError(message=error_msg, retryable=True)
+                    # An agent may report what the failed turn spent in ``error.data.usage``.
+                    error_data = response["error"].get("data")
+                    failed_usage = (
+                        self._turn_usage_reconciler.reconcile(
+                            self._usage_with_active_model(error_data)
+                        )
+                        if isinstance(error_data, dict)
+                        else None
+                    )
+                    yield ExecutorError(message=error_msg, retryable=True, usage=failed_usage)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                usage = (
+                    self._turn_usage_reconciler.reconcile(self._usage_with_active_model(result))
+                    if isinstance(result, dict)
+                    else None
+                )
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
@@ -2220,33 +2389,55 @@ class AcpExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""
 
-    async def end_session(self, session_key: str) -> None:
+    async def end_session(self, session_key: str, *, remote_session_id: str | None = None) -> None:
         """Tell an agent that asked to hear it that its Omnigent session ended.
 
-        An agent that left idle is started again to be told, since it is the one that can
-        end what it holds, then stopped so the next turn spawns afresh; one that exited
-        otherwise is not. A failure is logged, never raised.
+        An agent that left idle (or when a remote session id is known) is started again to
+        be told, since it is the one that can end what it holds, then stopped so the next
+        turn spawns afresh. Raises when the agent fails to end its remote session.
         """
         method, acp_session_id = self._session_ended_method, self._session_id
+        handed_off = False
+        if (method is None or acp_session_id is None) and self._proc is None:
+            # A fresh worker, started only to be told: the one that left idle noted the ACP
+            # session it held, which is how the agent finds what it must end.
+            handoff = _read_idle_handoff(current_session_id() or session_key)
+            if handoff is not None:
+                method, acp_session_id = handoff
+                self._session_id = acp_session_id
+                handed_off = True
         if method is None or acp_session_id is None:
-            if self._advertised_session_ended:
-                logger.warning(
-                    "acp[%s] session %s ended with no session to tell (respawned, no turn since)",
-                    self._config.name,
-                    session_key,
-                )
-            return
+            if remote_session_id is None:
+                if self._advertised_session_ended:
+                    logger.warning(
+                        "acp[%s] session %s ended with no session to tell "
+                        "(respawned, no turn since)",
+                        self._config.name,
+                        session_key,
+                    )
+                return
         restarted = False
+        succeeded = False
         try:
-            if self._proc is None:
+            if self._proc is None and (handed_off or remote_session_id is not None):
+                restarted = True
+                await self._start_process(
+                    cwd=self._cwd if os.path.isdir(self._cwd) else tempfile.gettempdir()
+                )
+                await self._ensure_initialized()
+                method = self._session_ended_method
+                if method is None:
+                    succeeded = True
+                    return
+            elif self._proc is None:
                 logger.warning(
                     "acp[%s] session %s ended with no live agent to tell",
                     self._config.name,
                     session_key,
                 )
                 return
-            if self._proc.returncode is not None:
-                if self._proc.returncode != self._idle_exit_status:
+            if self._proc is not None and self._proc.returncode is not None:
+                if self._proc.returncode != self._idle_exit_status and remote_session_id is None:
                     logger.warning(
                         "acp[%s] session %s ended after the agent exited (status %s)",
                         self._config.name,
@@ -2263,18 +2454,27 @@ class AcpExecutor(Executor):
                 await self._ensure_initialized()
                 method = self._session_ended_method
                 if method is None:
+                    succeeded = True
                     return
-            await self._rpc(
-                method, {"sessionId": acp_session_id}, timeout=_SESSION_ENDED_TIMEOUT_SECONDS
-            )
-        except Exception:
+            params: dict[str, str] = {"sessionId": acp_session_id or session_key}
+            if remote_session_id is not None:
+                params["cloudSessionId"] = remote_session_id
+            assert method is not None
+            await self._rpc(method, params, timeout=_SESSION_ENDED_TIMEOUT_SECONDS)
+            succeeded = True
+        except Exception as exc:
             logger.warning(
                 "acp[%s] session-ended notice failed for %s",
                 self._config.name,
                 session_key,
                 exc_info=True,
             )
+            raise RuntimeError(
+                f"acp[{self._config.name}] session-ended notice failed for {session_key}: {exc}"
+            ) from exc
         finally:
+            if succeeded:
+                _clear_idle_handoff(current_session_id() or session_key)
             if restarted:
                 await self._stop_notice_process()
 
@@ -2311,6 +2511,9 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._reset_session_state()
+        if self._idle_watch_task is not None:
+            self._idle_watch_task.cancel()
+            self._idle_watch_task = None
         # Tear down the Omnigent MCP relay HTTP server + its bridge dir first.
         with contextlib.suppress(Exception):
             self._mcp.close()

@@ -1494,6 +1494,9 @@ class SqlHost(OmnigentBase):
         host has never reported it (older host build) — unknown, not
         "nothing configured". Surfaced via ``GET /v1/hosts`` so the web
         agent picker can warn about unconfigured harnesses.
+    :param default_agent: Optional per-host default agent name or id
+        (e.g. ``"claude-cloud"``). Configured via ``host.default_agent`` on
+        the host or updated by the host's owner via ``PATCH /v1/hosts/{host_id}``.
     """
 
     __tablename__ = "hosts"
@@ -1520,12 +1523,14 @@ class SqlHost(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(Integer)
     token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     token_expires_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    osudo_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sandbox_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     sandbox_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     terminating_sandbox_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     deleted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Opaque; never SQL-filtered — stored compressed (CompressedText).
     configured_harnesses: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    default_agent: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     __table_args__ = (
         CheckConstraint(
@@ -1674,10 +1679,16 @@ class SqlScheduledTask(OmnigentBase):
         continue (relates to ``conversations.id``; no DB foreign key, Rule R032).
         ``None`` until the first such firing creates it, unless a session was
         chosen.
-    :param kind: What the task is for — ``automation`` (1, the default) or
-        ``reminder`` (2), a one-time message an agent set for its own session.
-        Clients use it to list reminders apart from automations; scheduling
-        and firing do not depend on it.
+    :param workflow_id: The saved workflow every run starts as a run of (relates
+        to ``workflows.id``; no DB foreign key, Rule R032). ``None`` for a task
+        that runs no saved workflow.
+    :param kind: What the task is for — ``automation`` (1, the default),
+        ``reminder`` (2), a one-time message an agent set for its own session, or
+        ``timer`` (3), a hidden one-shot or repeating wake an agent set with
+        ``sys_timer_set``. Clients list only automations; timers also have their
+        own schedule arithmetic and delivery.
+    :param smart_routing: Whether the task's runs use Smart Routing instead of
+        a fixed model: on (1) or off (2). ``None`` until the owner chooses.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -1769,9 +1780,14 @@ class SqlScheduledTask(OmnigentBase):
     # The session each run's new session starts as a copy of. Relates to
     # conversations.id. No DB foreign key (Rule R032).
     source_session_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
-    # Stable int code: automation=1, reminder=2. Defaults to automation so
+    # The saved workflow every run starts as a run of. Relates to workflows.id.
+    # No DB foreign key (Rule R032).
+    workflow_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    # Stable int code: automation=1, reminder=2, timer=3. Defaults to automation so
     # existing tasks keep listing as automations.
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    # Stable int code: on=1, off=2. NULL keeps "never chosen" apart from off.
+    smart_routing: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -1779,11 +1795,22 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint("state IN (1, 2, 3, 4)", name="ck_scheduled_tasks_lifecycle_state"),
         CheckConstraint("execution_target IN (1, 2)", name="ck_scheduled_tasks_execution_target"),
         CheckConstraint("session_mode IN (1, 2)", name="ck_scheduled_tasks_session_mode"),
-        CheckConstraint("kind IN (1, 2)", name="ck_scheduled_tasks_kind"),
+        CheckConstraint("kind IN (1, 2, 3)", name="ck_scheduled_tasks_task_kind"),
+        CheckConstraint("smart_routing IN (1, 2)", name="ck_scheduled_tasks_smart_routing"),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(
             "ix_scheduled_tasks_user_scope",
+            "workspace_id",
+            "user_id",
+            "created_at",
+            "id",
+        ),
+        # Lists one kind of a user's tasks without reading other kinds' rows, and finds
+        # any task of a kind in one lookup, as the timer-kind downgrade does.
+        Index(
+            "ix_scheduled_tasks_kind_scope",
+            "kind",
             "workspace_id",
             "user_id",
             "created_at",
@@ -2161,7 +2188,8 @@ class SqlWorkflow(OmnigentBase):
     ``session_journal_entries.workflow_id``. Workflows have no versions: an edit
     rewrites the row, and each run's journal keeps the plan it ran.
 
-    :param id: UUID of the workflow, in the session ID's format (bare hex).
+    :param id: The workflow's ID from the store's allocator, in the session ID's format
+        (bare hex); by default a UUID4.
     :param user_id: The owning user, or the reserved ``local`` user in single-user mode.
     :param name: One line, e.g. ``"nightly-build"``; a run's plan takes this name.
     :param description: What the workflow is for; a run gives it to the agent as
@@ -2199,6 +2227,65 @@ class SqlWorkflow(OmnigentBase):
 
     __table_args__ = (
         Index("uq_workflows_user_id_name", "workspace_id", "user_id", "name", unique=True),
+    )
+
+
+class SqlWorkflowShare(OmnigentBase):
+    """
+    SQLAlchemy model for the ``workflow_shares`` table.
+
+    One row per user or group a saved workflow is shared with. They may view, run
+    and copy it, but not change it; a run is their own session, which stays theirs.
+    These rows are not session grants; those stay in ``session_permissions``. Public
+    shares (``__public__``) are never stored; the application enforces that.
+
+    :param workflow_id: The workflow this share belongs to (relates to
+        ``workflows.id``). Rows are deleted with their workflow by the application;
+        there is no DB foreign key (schema Rule R032).
+    :param user_id: The grantee, a user or group ID, e.g. ``"alice@example.com"``.
+        String(128) matches ``session_permissions.user_id``.
+    :param level: The permission level granted. No CHECK constraint: the permission
+        store owns the set of valid levels.
+    """
+
+    __tablename__ = "workflow_shares"
+
+    # Tenant partition key: Databricks workspace id owning this row (0 = default). Part of the PK.
+    # No database default; the ORM always supplies it.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    workflow_id: Mapped[str] = mapped_column(Uuid16, primary_key=True, nullable=False)
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True, nullable=False)
+    # Permission level code, stored as a small integer like scheduled_task_shares.level.
+    level: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+
+    __table_args__ = (
+        # SQLite and D1 ignore VARCHAR lengths: 128 characters at up to four bytes each.
+        CheckConstraint(
+            "length(CAST(user_id AS BLOB)) <= 512",
+            name="ck_workflow_shares_user_id_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        # SQLite and D1 store any value in an integer column.
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_workflow_shares_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(level) = 'integer'",
+            name="ck_workflow_shares_level_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        # Looks up the workflows shared with one user; the primary key already
+        # covers the remaining columns.
+        Index(
+            "ix_workflow_shares_user_id",
+            "workspace_id",
+            "user_id",
+            "workflow_id",
+        ),
     )
 
 
@@ -2375,5 +2462,240 @@ class SqlScheduledTaskShare(OmnigentBase):
             "workspace_id",
             "user_id",
             "scheduled_task_id",
+        ),
+    )
+
+
+class SqlUserPasskey(OmnigentBase):
+    """WebAuthn passkey credentials enrolled for a user in a workspace."""
+
+    __tablename__ = "user_passkeys"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    credential_id_b64: Mapped[str] = mapped_column(String(512), nullable=False)
+    public_key: Mapped[bytes] = mapped_column(BoundedBinary(4096), nullable=False)
+    sign_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    transports: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    aaguid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_used_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_user_passkeys_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(id AS BLOB)) <= 256",
+            name="ck_user_passkeys_id_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(user_id AS BLOB)) <= 512",
+            name="ck_user_passkeys_user_id_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(credential_id_b64 AS BLOB)) <= 2048",
+            name="ck_user_passkeys_credential_id_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(public_key AS BLOB)) <= 4096",
+            name="ck_user_passkeys_public_key_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(sign_count) = 'integer'",
+            name="ck_user_passkeys_sign_count_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(created_at) = 'integer'",
+            name="ck_user_passkeys_created_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "last_used_at IS NULL OR typeof(last_used_at) = 'integer'",
+            name="ck_user_passkeys_last_used_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        Index("ix_user_passkeys_user_created", "workspace_id", "user_id", "created_at", "id"),
+        Index(
+            "uq_user_passkeys_credential_id",
+            "workspace_id",
+            "credential_id_b64",
+            unique=True,
+        ),
+    )
+
+
+class SqlPasskeyEnrolmentCode(OmnigentBase):
+    """Short-lived single-use server-minted code for first passkey enrolment without a password."""
+
+    __tablename__ = "passkey_enrolment_codes"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    code_hash: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    redeemed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_passkey_enrolment_codes_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(created_at) = 'integer'",
+            name="ck_passkey_enrolment_codes_created_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(expires_at) = 'integer'",
+            name="ck_passkey_enrolment_codes_expires_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "redeemed_at IS NULL OR typeof(redeemed_at) = 'integer'",
+            name="ck_passkey_enrolment_codes_redeemed_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        Index(
+            "ix_passkey_enrolment_codes_user",
+            "workspace_id",
+            "user_id",
+            "created_at",
+            "code_hash",
+        ),
+    )
+
+
+class SqlApprovalGrant(OmnigentBase):
+    """Passkey-approved signed grants issued by the approval broker."""
+
+    __tablename__ = "approval_grants"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    action_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_pattern: Mapped[str] = mapped_column(String(512), nullable=False)
+    scope_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_value: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    duration_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    passkey_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    signed_token: Mapped[str] = mapped_column(Text, nullable=False)
+    exec_constraints_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    consumed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_used_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    use_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+    __table_args__ = (
+        CheckConstraint(
+            "scope_type IN ('session', 'host', 'everywhere')",
+            name="ck_approval_grants_scope_type",
+        ),
+        CheckConstraint(
+            "duration_kind IN ('once', '1h', 'until_revoked')",
+            name="ck_approval_grants_duration_kind",
+        ),
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_approval_grants_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(created_at) = 'integer'",
+            name="ck_approval_grants_created_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "expires_at IS NULL OR typeof(expires_at) = 'integer'",
+            name="ck_approval_grants_expires_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "consumed_at IS NULL OR typeof(consumed_at) = 'integer'",
+            name="ck_approval_grants_consumed_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "revoked_at IS NULL OR typeof(revoked_at) = 'integer'",
+            name="ck_approval_grants_revoked_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "last_used_at IS NULL OR typeof(last_used_at) = 'integer'",
+            name="ck_approval_grants_last_used_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(use_count) = 'integer'",
+            name="ck_approval_grants_use_count_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        Index(
+            "ix_approval_grants_user_created",
+            "workspace_id",
+            "user_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_approval_grants_user_action",
+            "workspace_id",
+            "user_id",
+            "action_kind",
+            "id",
+        ),
+    )
+
+
+class SqlApprovalAuditEvent(OmnigentBase):
+    """Audit log of every approval broker request, decision, grant use, and revoke."""
+
+    __tablename__ = "approval_audit_events"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    grant_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    action_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    target: Mapped[str] = mapped_column(String(512), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    host_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    harness: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail_json: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_approval_audit_events_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(created_at) = 'integer'",
+            name="ck_approval_audit_events_created_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        Index(
+            "ix_approval_audit_events_user_created",
+            "workspace_id",
+            "user_id",
+            "created_at",
+            "id",
         ),
     )

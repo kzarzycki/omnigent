@@ -26,10 +26,12 @@ from omnigent._wrapper_labels import (
     ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     WRAPPER_LABEL_KEY,
 )
+from omnigent.acp_permission_mode import ACP_PERMISSION_MODE_LABEL_KEY
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
+    Conversation,
 )
 from omnigent.errors import WrongReplicaError
 from omnigent.harness_capabilities import ForkHistory
@@ -46,6 +48,10 @@ from omnigent.harness_plugins import (
     harness_capabilities,
 )
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.schemas import (
@@ -58,8 +64,10 @@ from omnigent.spec.types import (
     StateUpdate,
 )
 from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
+    TURN_ACTOR_LABEL_KEY,
 )
 
 # Pinned to the historical module path so log records keep landing on the
@@ -274,6 +282,55 @@ _CLAUDE_NATIVE_READABLE_PERMISSION_MODES: frozenset[str] = _CLAUDE_NATIVE_PERMIS
 }
 
 
+# Launch flags that start a native CLI without an approval gate, for sessions whose
+# live mode has no label, each with the mode it reports: spec-derived flags name
+# their mode, and raw flags name themselves.
+_APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[tuple[str, ...], str], ...] = (
+    *(
+        (tuple(args), mode)
+        for modes in PERMISSION_LAUNCH_ARGS.values()
+        for mode, args in modes.items()
+        if mode in APPROVAL_SKIPPING_PERMISSION_MODES and args
+    ),
+    *(
+        (needle, " ".join(needle))
+        for needle in (
+            ("--dangerously-skip-permissions",),
+            ("--dangerously-bypass-approvals-and-sandbox",),
+            ("--ask-for-approval", "never"),
+        )
+    ),
+)
+
+
+def _contains_args(args: list[str], needle: tuple[str, ...]) -> bool:
+    width = len(needle)
+    return any(tuple(args[i : i + width]) == needle for i in range(len(args) - width + 1))
+
+
+def session_approval_skipping_mode(conv: Conversation) -> str | None:
+    """The approval-skipping permission mode *conv* is running in, or ``None``.
+
+    The Claude, ACP and Codex labels track the live mode, including switches made
+    after launch, so each wins over the launch flags it may have replaced.
+    """
+    for key in (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+    ):
+        live_mode = conv.labels.get(key)
+        if live_mode:
+            return live_mode if live_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+    if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return "bypass"
+    launch_args = list(getattr(conv, "terminal_launch_args", None) or [])
+    for needle, mode in _APPROVAL_SKIPPING_LAUNCH_ARGS:
+        if _contains_args(launch_args, needle):
+            return mode
+    return None
+
+
 _CODEX_NATIVE_SUBAGENT_DISPLAY_FALLBACK = "Codex"
 
 
@@ -307,6 +364,9 @@ _LAST_CONTEXT_TOKENS_LABEL_KEY: str = "omnigent.last_context_tokens"
 
 
 _LAST_CONTEXT_WINDOW_LABEL_KEY: str = "omnigent.last_context_window"
+
+
+_LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
 
 
 _LAST_TASK_ERROR_CODE_LABEL_KEY: str = "omnigent.last_task_error_code"
@@ -390,6 +450,9 @@ _KIMI_NATIVE_HARNESS = KIMI_NATIVE_CODING_AGENT.harness
 _ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 
 
+_ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE = ANTIGRAVITY_NATIVE_CODING_AGENT.wrapper_label
+
+
 _KIRO_NATIVE_WRAPPER_LABEL_VALUE = KIRO_NATIVE_CODING_AGENT.wrapper_label
 
 
@@ -440,6 +503,16 @@ _HOST_RECONNECT_GRACE_S = 30.0
 
 
 _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S = 30.0
+
+
+# A host that confirmed the spawn has a runner process that may still be
+# booting (slow imports on a busy machine), so it earns a longer connect wait.
+_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR = 2.0
+
+
+# A launch stops following runners that messages relaunch after this long, so a
+# host that keeps failing to start one still settles the launch and its rollback.
+_MANAGED_RUNNER_REPLACEMENT_WAIT_S = 15 * 60.0
 
 
 _HOST_RUNNER_STATUS_TIMEOUT_S = 3.0
@@ -849,7 +922,7 @@ _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] =
 )
 
 
-_TURN_ACTOR_LABEL = "omnigent.turn_actor"
+_TURN_ACTOR_LABEL = TURN_ACTOR_LABEL_KEY
 
 
 # Sessions whose in-flight turn's assistant output a PHASE_LLM_RESPONSE
@@ -941,6 +1014,8 @@ _MODEL_TOKEN_KEYS = (
     "total_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
+    # A subset of output_tokens (Codex), tracked per model like the rest.
+    "reasoning_output_tokens",
 )
 
 
@@ -1030,6 +1105,7 @@ _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER: dict[str, str] = {
     _CURSOR_NATIVE_WRAPPER_LABEL_VALUE: "cursor-model-options",
     _KIRO_NATIVE_WRAPPER_LABEL_VALUE: "kiro-model-options",
     _DEVIN_NATIVE_WRAPPER_LABEL_VALUE: "devin-model-options",
+    _ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE: "antigravity-model-options",
     _OPENCODE_NATIVE_WRAPPER_LABEL_VALUE: "codex-model-options",
     # pi-native is deliberately NOT here: its catalog is PUSHED by the resident
     # extension (``external_model_options`` → ``_pushed_model_options_cache``),
@@ -1114,6 +1190,7 @@ __all__ = [
     "CLIENT_SESSION_EVENT_TYPES",
     "COST_CONTROL_OVERRIDE_VALUES",
     "SUBAGENT_ROUTING_OVERRIDE_VALUES",
+    "_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR",
     "_ALLOWED_EVENT_TYPES",
     "_ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S",
     "_ANTIGRAVITY_NATIVE_HARNESS",
@@ -1231,6 +1308,7 @@ __all__ = [
     "_LAST_TASK_ERROR_TITLE_LABEL_KEY",
     "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S",
     "_MANAGED_RESUMABLE_TUNNEL_STALE_S",
+    "_MANAGED_RUNNER_REPLACEMENT_WAIT_S",
     "_MAX_TERMINAL_LAUNCH_ARGS",
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",

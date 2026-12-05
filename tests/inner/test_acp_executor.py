@@ -15,6 +15,7 @@ Two layers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -52,6 +53,7 @@ from omnigent.inner.executor import (
     TurnComplete,
     describe_exception,
 )
+from omnigent.inner.sandbox import HarnessSandboxValidationError
 
 # ---------------------------------------------------------------------------
 # Construction / argv
@@ -136,6 +138,43 @@ def _grok_like_initialize_result() -> dict:
         "authMethods": [{"id": "grok.com"}, {"id": "cached_token"}],
         "_meta": {"defaultAuthMethodId": "cached_token"},
     }
+
+
+@pytest.mark.asyncio
+async def test_session_new_forwards_meta_only_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``session_new_meta`` is sent as ``session/new`` ``_meta``; omitted when unset."""
+    from omnigent.inner import acp_harness
+
+    sent_params: list[dict] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        if method == "session/new":
+            sent_params.append(dict(params))
+            return {"result": {"sessionId": "sid-meta"}}
+        raise AssertionError(f"unexpected {method}")
+
+    plain = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    plain._rpc = fake_rpc  # type: ignore[assignment]
+    await plain._ensure_session()
+    assert "_meta" not in sent_params[-1]
+
+    meta_payload = {
+        "claudeCloud": {
+            "remote_url": "https://github.com/example/repo",
+            "ref": "main",
+            "environment_id": "env_01ExampleExample",
+        }
+    }
+    monkeypatch.setenv("HARNESS_ACP_COMMAND", "echo")
+    monkeypatch.setenv("HARNESS_ACP_OMNIGENT_MCP", "0")
+    monkeypatch.setenv("HARNESS_ACP_SESSION_NEW_META", json.dumps(meta_payload))
+    executor = acp_harness._build_acp_executor()
+    assert isinstance(executor, AcpExecutor)
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    await executor._ensure_session()
+    assert sent_params[-1]["_meta"] == meta_payload
 
 
 @pytest.mark.asyncio
@@ -2297,6 +2336,125 @@ async def test_session_ended_after_idle_exit_restarts_agent_and_tells_it(tmp_pat
     ]
 
 
+@pytest.mark.asyncio
+async def test_agent_leaving_idle_after_its_turn_ends_the_worker(tmp_path: Path) -> None:
+    """An agent that declared an idle exit and left after answering its turn tells the
+    worker to end (the runner then holds nothing for the session); the next turn, in a new
+    worker, gets its answer from the same session id."""
+    agent_path = tmp_path / "idle_then_ended_acp_agent.py"
+    agent_path.write_text(_IDLE_THEN_ENDED_ACP_AGENT)
+    log_path = tmp_path / "events.jsonl"
+    ended = asyncio.Event()
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=shlex.join([sys.executable, str(agent_path), str(log_path)]), name="Fake"
+        ),
+        on_idle_exit=ended.set,
+    )
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(e, TurnComplete) for e in events), events
+        await asyncio.wait_for(ended.wait(), timeout=10)
+    finally:
+        await ex.close()
+
+    # What the next worker does: a fresh executor starts the agent and replies again.
+    again = AcpExecutor(
+        AcpAgentConfig(
+            command=shlex.join([sys.executable, str(agent_path), str(log_path)]), name="Fake"
+        )
+    )
+    try:
+        events = [
+            ev async for ev in again.run_turn([{"role": "user", "content": "again"}], [], "")
+        ]
+    finally:
+        await again.close()
+    assert any(isinstance(e, TurnComplete) for e in events), events
+
+
+def test_harness_executor_ends_its_process_on_an_idle_exit(monkeypatch) -> None:
+    """The harness wires an idle exit to a SIGTERM of its own process (a graceful stop)."""
+    import signal
+
+    from omnigent.inner import acp_harness
+
+    monkeypatch.setenv("HARNESS_ACP_COMMAND", "agent")
+    raised: list[int] = []
+    monkeypatch.setattr(signal, "raise_signal", raised.append)
+    executor = acp_harness._build_acp_executor()
+    assert isinstance(executor, AcpExecutor)
+    assert executor._on_idle_exit is not None
+    executor._on_idle_exit()
+    assert raised == [signal.SIGTERM]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("capability", "status"), [("declared", 1), ("undeclared", 75)])
+async def test_other_agent_exits_do_not_end_the_worker(
+    tmp_path: Path, capability: str, status: int
+) -> None:
+    """Only the exit status an agent declared counts as idle: a crash, or an agent that
+    declared nothing, leaves the worker to its normal lifecycle."""
+    agent_path = tmp_path / "idle_leaving_acp_agent.py"
+    agent_path.write_text(_IDLE_LEAVING_ACP_AGENT)
+    left: list[bool] = []
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=shlex.join(
+                [
+                    sys.executable,
+                    str(agent_path),
+                    str(tmp_path / "prompts.jsonl"),
+                    str(tmp_path / "left"),
+                    str(status),
+                    capability,
+                ]
+            ),
+            name="Leaver",
+        ),
+        on_idle_exit=lambda: left.append(True),
+    )
+    try:
+        [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        await asyncio.sleep(0.5)
+    finally:
+        await ex.close()
+    assert left == []
+
+
+@pytest.mark.asyncio
+async def test_idle_exit_during_a_turn_does_not_end_the_worker(tmp_path: Path) -> None:
+    """The agent that leaves as a prompt arrives is started again by the turn itself, so
+    the worker stays for that turn."""
+    agent_path = tmp_path / "idle_leaving_acp_agent.py"
+    agent_path.write_text(_IDLE_LEAVING_ACP_AGENT)
+    left: list[bool] = []
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=shlex.join(
+                [
+                    sys.executable,
+                    str(agent_path),
+                    str(tmp_path / "prompts.jsonl"),
+                    str(tmp_path / "left"),
+                    "75",
+                    "declared",
+                ]
+            ),
+            name="Leaver",
+        ),
+        on_idle_exit=lambda: left.append(True),
+    )
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        await asyncio.sleep(0.5)
+    finally:
+        await ex.close()
+    assert any(isinstance(e, TurnComplete) for e in events), events
+    assert left == []
+
+
 # ---------------------------------------------------------------------------
 # Omnigent MCP bridge (session/new.mcpServers via the shared serve-mcp relay)
 # ---------------------------------------------------------------------------
@@ -3234,64 +3392,118 @@ def test_resolve_cwd_deleted_process_cwd_readlink_failure_still_raises() -> None
                 _resolve_cwd(None)
 
 
-def test_acp_executor_init_raises_on_deleted_explicit_cwd(tmp_path: Path) -> None:
-    """AcpExecutor.__init__ raises RuntimeError when an explicit cwd is missing."""
+_CWD_POLICY_CASES = [
+    pytest.param(None, False, id="no-policy"),
+    pytest.param(OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")), False, id="explicit-none"),
+    pytest.param(OSEnvSpec(), True, id="default-sandbox"),
+    pytest.param(
+        OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")), True, id="requested-sandbox"
+    ),
+]
+
+
+@pytest.mark.parametrize(("os_env", "sandbox_requested"), _CWD_POLICY_CASES)
+def test_acp_executor_init_raises_on_deleted_explicit_cwd(
+    tmp_path: Path, os_env: OSEnvSpec | None, sandbox_requested: bool
+) -> None:
+    """Missing cwd diagnostics are preserved as a cause when sandboxing is requested."""
     missing = str(tmp_path / "workspace")
-    with pytest.raises(RuntimeError, match="workspace"):
-        AcpExecutor(AcpAgentConfig(command="agent"), cwd=missing)
+    expected_error = HarnessSandboxValidationError if sandbox_requested else RuntimeError
+    with pytest.raises(expected_error, match="workspace") as failure:
+        AcpExecutor(AcpAgentConfig(command="agent"), cwd=missing, os_env=os_env)
+    diagnostic = failure.value.__cause__ if sandbox_requested else failure.value
+    assert type(diagnostic) is RuntimeError
+    assert str(diagnostic) == f"ACP executor working directory does not exist: {missing!r}"
+    if not sandbox_requested:
+        assert failure.value.__cause__ is None
+    else:
+        assert missing not in failure.value.client_message
+        assert failure.value.client_message == (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("os_env", "sandbox_requested"), _CWD_POLICY_CASES)
 async def test_start_process_guard_raises_clear_error_on_deleted_cwd(
-    tmp_path: Path,
+    tmp_path: Path, os_env: OSEnvSpec | None, sandbox_requested: bool
 ) -> None:
-    """Deleting the cwd after __init__ yields an ExecutorError naming the path.
-
-    Without the guard at the top of _start_process(), the error would be the raw
-    ``asyncio.create_subprocess_exec`` OS error ("[Errno 2] No such file or directory:
-    '/path'"), which lacks ACP-specific context. With the guard, the message says
-    "ACP executor working directory does not exist".
-    """
+    """Unconfined sessions retain ordinary workspace errors."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=str(workspace))
+    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=str(workspace), os_env=os_env)
     assert ex._cwd == str(workspace)
 
     # Simulate the workspace being deleted after the executor was constructed.
     workspace.rmdir()
 
     events = []
-    async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
-        events.append(ev)
-    await ex.close()
+    try:
+        with (
+            pytest.raises(HarnessSandboxValidationError)
+            if sandbox_requested
+            else contextlib.nullcontext()
+        ) as failure:
+            async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+                events.append(ev)
+    finally:
+        await ex.close()
 
-    assert events, "expected at least one ExecutorError event"
     error_events = [e for e in events if isinstance(e, ExecutorError)]
-    assert error_events, f"expected ExecutorError, got: {[type(e).__name__ for e in events]}"
-    msg = error_events[0].message
+    if failure is not None:
+        assert type(failure.value.__cause__) is RuntimeError
+        assert not error_events
+        assert str(workspace) not in failure.value.client_message
+        assert failure.value.client_message == (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        )
+        msg = str(failure.value.__cause__)
+    else:
+        assert error_events, f"expected ExecutorError, got: {[type(e).__name__ for e in events]}"
+        msg = error_events[0].message
     assert "working directory" in msg, f"expected 'working directory' in: {msg!r}"
     assert str(workspace) in msg, f"expected path in: {msg!r}"
 
 
 @pytest.mark.asyncio
-async def test_start_process_guard_deleted_process_cwd_relative_cwd() -> None:
-    """Relative cwd with deleted process cwd yields a clear 'Runner working directory' error."""
-    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=".")
+@pytest.mark.parametrize(("os_env", "sandbox_requested"), _CWD_POLICY_CASES)
+async def test_start_process_guard_deleted_process_cwd_relative_cwd(
+    os_env: OSEnvSpec | None,
+    sandbox_requested: bool,
+) -> None:
+    """An inherited deleted cwd preserves its diagnostic outside client error events."""
+    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=".", os_env=os_env)
 
     fnfe = FileNotFoundError(2, "No such file or directory")
-    with patch("omnigent.inner.acp_executor.os.getcwd", side_effect=fnfe):
-        with patch(
-            "omnigent.inner.acp_executor.os.readlink",
-            return_value="/workspace/project (deleted)",
-        ):
-            events = []
-            async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
-                events.append(ev)
-    await ex.close()
+    events = []
+    try:
+        with patch("omnigent.inner.acp_executor.os.getcwd", side_effect=fnfe):
+            with patch(
+                "omnigent.inner.acp_executor.os.readlink",
+                return_value="/workspace/project (deleted)",
+            ):
+                with (
+                    pytest.raises(HarnessSandboxValidationError)
+                    if sandbox_requested
+                    else contextlib.nullcontext()
+                ) as failure:
+                    async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+                        events.append(ev)
+    finally:
+        await ex.close()
 
     error_events = [e for e in events if isinstance(e, ExecutorError)]
-    assert error_events
-    msg = error_events[0].message
+    if failure is not None:
+        assert type(failure.value.__cause__) is RuntimeError
+        assert not error_events
+        assert "/workspace/project" not in failure.value.client_message
+        assert failure.value.client_message == (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        )
+        msg = str(failure.value.__cause__)
+    else:
+        assert error_events
+        msg = error_events[0].message
     assert "deleted" in msg, f"expected 'deleted' in: {msg!r}"
     assert "/workspace/project" in msg, f"expected path in: {msg!r}"
 
@@ -3418,9 +3630,11 @@ async def test_effort_rejection_surfaces_agent_message_before_prompt() -> None:
     assert ex._active_effort is None
 
 
+@pytest.mark.posix_only
 def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     """Each hop of the session-ended chain waits longer than the hop it wraps."""
     import importlib.util
+    from unittest import mock
 
     from omnigent.runner.app import _SESSION_ENDED_FORWARD_TIMEOUT_S
     from omnigent.server.session_ended import _SESSION_ENDED_TIMEOUT_S
@@ -3429,7 +3643,10 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     spec = importlib.util.spec_from_file_location("claude_cloud_acp_under_test", bridge_path)
     assert spec is not None and spec.loader is not None
     bridge = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge)
+    # Loading the bridge runs top-level code that calls os.environ.setdefault("USER", ...).
+    # Keep the environment clean for the rest of the test process.
+    with mock.patch.dict(os.environ):
+        spec.loader.exec_module(bridge)
 
     executor_wait = (
         acp_executor_module._SESSION_ENDED_TIMEOUT_SECONDS
@@ -3439,6 +3656,7 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     assert executor_wait < _SESSION_ENDED_FORWARD_TIMEOUT_S < _SESSION_ENDED_TIMEOUT_S
 
 
+@pytest.mark.posix_only
 @pytest.mark.asyncio
 async def test_unsupported_effort_refused_at_start_by_claude_cloud_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3500,3 +3718,254 @@ async def test_effort_resent_to_the_new_session_after_a_reset() -> None:
     await ex._apply_effort_override("new", "low")
 
     assert sessions == ["old", "new"]
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_usage_update_reconciles_without_double_count(tmp_path: Path) -> None:
+    """``claude_cloud_acp.UsageTracker`` emits incremental ``usage_update`` mid-turn,
+    and ``AcpExecutor`` forwards them as ``UsageDelta`` and reconciles with
+    ``result.usage`` so ``session_usage`` and ``user_daily_cost`` never double-count.
+    """
+    import importlib.util
+
+    from omnigent.inner.executor import UsageDelta
+    from omnigent.server.routes._sessions.orchestration import _accumulate_session_usage
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    bridge_path = Path(__file__).parents[2] / "integrations/claude-cloud-acp/claude_cloud_acp.py"
+    spec = importlib.util.spec_from_file_location("claude_cloud_acp_test_mod", bridge_path)
+    assert spec is not None and spec.loader is not None
+    bridge_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge_mod)
+
+    tracker = bridge_mod.UsageTracker()
+    tracker.begin_turn()
+    tracker.note({"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"})
+    assert tracker.take_live_update() is None
+
+    # Step 1: assistant message 1 initial snapshot, then updated snapshot with same id.
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 50,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 500,
+                },
+            },
+        }
+    )
+    upd1 = tracker.take_live_update()
+    assert upd1 is not None
+    assert upd1["sessionUpdate"] == "usage_update"
+    assert upd1["inputTokens"] == 1000
+    assert upd1["outputTokens"] == 50
+    assert upd1["cachedReadTokens"] == 4000
+    assert upd1["cachedWriteTokens"] == 500
+    assert upd1["model"] == "claude-sonnet-4-6"
+    assert upd1["costUsd"] > 0
+
+    # Same message id updates output_tokens from 50 -> 200: only delta (+150) emitted.
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 500,
+                },
+            },
+        }
+    )
+    upd2 = tracker.take_live_update()
+    assert upd2 is not None
+    assert "inputTokens" not in upd2
+    assert upd2["outputTokens"] == 150
+
+    # Step 2: second assistant message in the same multi-step turn.
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_2",
+                "usage": {
+                    "input_tokens": 1500,
+                    "output_tokens": 300,
+                    "cache_read_input_tokens": 5000,
+                    "cache_creation_input_tokens": 0,
+                },
+            },
+        }
+    )
+    upd3 = tracker.take_live_update()
+    assert upd3 is not None
+    assert upd3["inputTokens"] == 1500
+    assert upd3["outputTokens"] == 300
+    assert upd3["cachedReadTokens"] == 5000
+
+    # Final cloud result event with authoritative total_cost_usd.
+    tracker.note(
+        {
+            "type": "result",
+            "usage": {
+                "input_tokens": 2500,
+                "output_tokens": 500,
+                "cache_read_input_tokens": 9000,
+                "cache_creation_input_tokens": 500,
+            },
+            "total_cost_usd": 0.042,
+            "modelUsage": {"claude-sonnet-4-6": {"contextWindow": 200_000}},
+        }
+    )
+    final_acp_usage = tracker.take()
+    assert final_acp_usage is not None
+
+    # Now drive AcpExecutor.run_turn with those mid-turn usage_update notifications
+    # followed by the final session/prompt result.
+    ex = AcpExecutor(AcpAgentConfig(command="x", name="claude-cloud"))
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "acp-sess-1"
+    ex._system_prompt_sent = True
+
+    async def fake_send(payload: dict) -> None:
+        req_id = payload["id"]
+        for upd in (upd1, upd2, upd3):
+            await ex._queue.put(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "acp-sess-1", "update": upd},
+                }
+            )
+        await ex._queue.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "done"},
+                    },
+                },
+            }
+        )
+        ex._pending[req_id].set_result(
+            {"result": {"stopReason": "end_turn", "usage": final_acp_usage}}
+        )
+
+    ex._send = fake_send  # type: ignore[method-assign]
+
+    events = [e async for e in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    deltas = [e for e in events if isinstance(e, UsageDelta)]
+    turn = next(e for e in events if isinstance(e, TurnComplete))
+    assert len(deltas) == 3
+    assert all(events.index(d) < events.index(turn) for d in deltas)
+    assert turn.usage is not None
+    # All tokens were already reported mid-turn; only the authoritative cost true-up remains.
+    assert turn.usage["input_tokens"] == 0
+    assert turn.usage["output_tokens"] == 0
+    assert turn.usage["cache_read_input_tokens"] == 0
+    assert turn.usage["cache_creation_input_tokens"] == 0
+    assert turn.usage["cost_usd"] > 0
+
+    # Feed all UsageDeltas + TurnComplete.usage through the server's real chokepoint.
+    from datetime import UTC, datetime
+
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    db_uri = f"sqlite:///{tmp_path / 'acp_usage.db'}"
+    store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    conv = store.create_conversation()
+    perm_store.ensure_user("bob")
+    perm_store.grant("bob", conv.id, LEVEL_OWNER)
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    for delta_evt in deltas:
+        _accumulate_session_usage({"usage": delta_evt.usage}, conv.id, store)
+    _accumulate_session_usage({"usage": turn.usage}, conv.id, store)
+
+    saved = store.get_conversation(conv.id)
+    assert saved is not None and saved.session_usage is not None
+    assert saved.session_usage["input_tokens"] == 2500
+    assert saved.session_usage["output_tokens"] == 500
+    assert saved.session_usage["total_tokens"] == 3000
+    assert saved.session_usage["cache_read_input_tokens"] == 9000
+    assert saved.session_usage["cache_creation_input_tokens"] == 500
+    assert saved.session_usage["total_cost_usd"] == pytest.approx(0.042, rel=1e-6)
+    assert store.get_daily_cost("bob", today) == pytest.approx(0.042, rel=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_legacy_context_only_usage_update_unchanged() -> None:
+    """An ACP agent emitting legacy context-window-only ``usage_update`` (no token fields)
+    updates ``max_context_tokens()``, emits zero ``UsageDelta``s, and preserves full
+    ``result.usage`` on ``TurnComplete``.
+    """
+    from omnigent.inner.executor import UsageDelta
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", name="legacy-acp"))
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "acp-sess-legacy"
+    ex._system_prompt_sent = True
+
+    async def fake_send(payload: dict) -> None:
+        req_id = payload["id"]
+        await ex._queue.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-legacy",
+                    "update": {"sessionUpdate": "usage_update", "size": 200_000, "used": 12_000},
+                },
+            }
+        )
+        await ex._queue.put(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-legacy",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "hello"},
+                    },
+                },
+            }
+        )
+        ex._pending[req_id].set_result(
+            {
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 400,
+                        "outputTokens": 100,
+                        "totalTokens": 500,
+                        "cachedReadTokens": 1000,
+                    },
+                }
+            }
+        )
+
+    ex._send = fake_send  # type: ignore[method-assign]
+
+    events = [e async for e in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert ex.max_context_tokens() == 200_000
+    assert not [e for e in events if isinstance(e, UsageDelta)]
+    turn = next(e for e in events if isinstance(e, TurnComplete))
+    assert turn.usage == {
+        "input_tokens": 400,
+        "output_tokens": 100,
+        "total_tokens": 500,
+        "cache_read_input_tokens": 1000,
+    }

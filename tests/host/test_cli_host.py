@@ -514,6 +514,120 @@ def test_host_enable_keeps_running_host_when_wrapper_is_missing(
     assert "Cannot find 'wrapper'" in result.output
 
 
+@pytest.mark.parametrize(
+    ("service_kind", "plist_installed", "keep_runners", "expected_events"),
+    [
+        pytest.param(
+            "systemd_user",
+            False,
+            True,
+            ["terminate_process", "enable"],
+            id="linux-keep-runners-skips-wait-and-runner-stop",
+        ),
+        pytest.param(
+            "launchd",
+            True,
+            True,
+            ["enable"],
+            id="macos-keep-runners-lets-launchd-bootout-stop-host",
+        ),
+        pytest.param(
+            "launchd",
+            False,
+            True,
+            ["terminate_process", "enable"],
+            id="macos-keep-runners-first-install-stops-unmanaged-daemon-only",
+        ),
+        pytest.param(
+            "systemd_user",
+            False,
+            False,
+            ["wait", "terminate_process", "stop_runners", "enable"],
+            id="linux-stop-runners-preserves-wait-and-runner-stop",
+        ),
+        pytest.param(
+            "launchd",
+            True,
+            False,
+            ["wait", "terminate_process", "stop_runners", "enable"],
+            id="macos-stop-runners-preserves-existing-behavior",
+        ),
+    ],
+)
+def test_host_enable_keep_runners_on_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    service_kind: str,
+    plist_installed: bool,
+    keep_runners: bool,
+    expected_events: list[str],
+) -> None:
+    """``host enable`` respects ``host.keep_runners_on_restart`` on Linux and macOS."""
+    from omnigent.host.identity import host_config_path
+    from omnigent.host.service import HostService
+
+    config_path = host_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(f"host:\n  keep_runners_on_restart: {str(keep_runners).lower()}\n")
+
+    service_path = tmp_path / (
+        "ai.omnigent.host.plist" if service_kind == "launchd" else "omnigent-host.service"
+    )
+    if plist_installed:
+        service_path.write_bytes(b"installed")
+    host_service = HostService(
+        kind=service_kind,  # type: ignore[arg-type]
+        path=service_path,
+        label=service_path.name,
+        log_path=tmp_path / "service.log" if service_kind == "launchd" else None,
+    )
+
+    target = "https://server.example.com"
+    events: list[str] = []
+
+    def _wait(count_running: object, *, force_hint: str) -> None:
+        del count_running, force_hint
+        events.append("wait")
+
+    def _terminate_process(record: cli_module._HostDaemonRecord, *, force: bool) -> str:
+        assert record.target == target
+        assert force is False
+        events.append("terminate_process")
+        return cli_module._STOP_TERMINATED
+
+    def _stop_runners(record: cli_module._HostDaemonRecord, sessions: object = None) -> None:
+        del sessions
+        assert record.target == target
+        events.append("stop_runners")
+
+    def _enable(server_url: str | None, *, environment: dict[str, str]) -> HostService:
+        del environment
+        assert server_url == target
+        events.append("enable")
+        return host_service
+
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: target)
+    monkeypatch.setattr("omnigent.cli._ensure_databricks_server_auth", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", _record_for)
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda record: True)
+    monkeypatch.setattr("omnigent.cli._wait_for_running_sessions", _wait)
+    monkeypatch.setattr("omnigent.cli._terminate_daemon_process", _terminate_process)
+    monkeypatch.setattr("omnigent.cli._stop_daemon_runners", _stop_runners)
+    monkeypatch.setattr(
+        "omnigent.cli._build_host_daemon_env",
+        lambda *, server_url: {"HOME": str(tmp_path)},
+    )
+    monkeypatch.setattr(
+        "omnigent.host.service._service_for_current_platform", lambda: host_service
+    )
+    monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
+
+    result = CliRunner().invoke(cli, ["host", "enable", "--server", target])
+
+    assert result.exit_code == 0, result.output
+    assert events == expected_events
+
+
 def test_host_disable_subcommand_removes_user_service(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1064,21 +1178,41 @@ def test_host_background_spawns_detached_daemon(
     assert "server: http://127.0.0.1:6767" in result.output
 
 
+@pytest.mark.parametrize(
+    ("probe_result", "expected_error", "expected_terminated"),
+    [
+        pytest.param(
+            cli_module._HostHttpResult(status_code=200, body={"status": "offline"}),
+            "did not register with the server",
+            [],
+            id="server-answers-daemon-keeps-retrying",
+        ),
+        pytest.param(
+            cli_module._HostHttpResult(
+                status_code=0,
+                body="ConnectError: [Errno 111] Connection refused",
+                unreachable=True,
+            ),
+            "Could not reach the Omnigent server",
+            [4242],
+            id="server-unreachable-daemon-stopped",
+        ),
+    ],
+)
 def test_host_background_fails_when_daemon_never_registers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    probe_result: cli_module._HostHttpResult,
+    expected_error: str,
+    expected_terminated: list[int],
 ) -> None:
-    """A live PID without a registered channel must not be reported as started."""
-    _spawned, log_path = _patch_background_host_spawn(monkeypatch, tmp_path)
+    """A live PID without a registered channel is never reported as started; the
+    daemon is left running only while the server answers, and a rerun adopts it."""
+    spawned, log_path = _patch_background_host_spawn(monkeypatch, tmp_path)
     log_path.write_text("Host registration failed: database unavailable\n")
     monkeypatch.setattr("omnigent.cli._daemon_host_online", lambda record, **kwargs: False)
-    # The server answers (host row offline), so the failure is the generic
-    # registration timeout rather than the unreachable-server error.
     monkeypatch.setattr(
-        "omnigent.cli._daemon_host_status_probe",
-        lambda record, **kwargs: cli_module._HostHttpResult(
-            status_code=200, body={"status": "offline"}
-        ),
+        "omnigent.cli._daemon_host_status_probe", lambda record, **kwargs: probe_result
     )
     monkeypatch.setattr("omnigent.cli._BACKGROUND_HOST_REGISTRATION_GRACE_S", 0.0)
     monkeypatch.setattr(
@@ -1090,16 +1224,62 @@ def test_host_background_fails_when_daemon_never_registers(
         lambda record, *, force: terminated.append(record.pid),
     )
 
-    result = CliRunner().invoke(
-        cli,
-        ["host", "--background", "--server", "https://example.databricksapps.com"],
-    )
+    server_url = "https://example.com"
+
+    result = CliRunner().invoke(cli, ["host", "--background", "--server", server_url])
 
     assert result.exit_code != 0
-    assert "did not register with the server" in result.output
+    assert expected_error in result.output
     assert "database unavailable" in result.output
     assert "Started the host daemon" not in result.output
-    assert terminated == [4242]
+    assert terminated == expected_terminated
+    if not expected_terminated:
+        assert "still running (pid 4242)" in result.output
+        assert f"host stop --server {server_url}" in result.output
+        pending_rerun = CliRunner().invoke(cli, ["host", "--background", "--server", server_url])
+        assert pending_rerun.exit_code != 0, pending_rerun.output
+        assert "still running (pid 4242)" in pending_rerun.output
+        assert len(spawned) == 1, "a pending rerun must retain the existing daemon"
+        assert terminated == []
+        monkeypatch.setattr(
+            "omnigent.cli._daemon_host_status_probe",
+            lambda record, **kwargs: cli_module._HostHttpResult(
+                status_code=200, body={"status": "online"}
+            ),
+        )
+        rerun = CliRunner().invoke(cli, ["host", "--background", "--server", server_url])
+        assert rerun.exit_code == 0, rerun.output
+        assert "already running (pid 4242" in rerun.output
+        assert len(spawned) == 1, "the rerun must adopt the pending daemon"
+        assert terminated == []
+
+
+def test_local_host_background_keeps_pending_daemon_while_server_answers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local daemon whose server answers but whose host is not online yet is left running."""
+    _patch_background_host_spawn(monkeypatch, tmp_path)
+    monkeypatch.setattr("omnigent.cli._daemon_host_online", lambda record, **kwargs: False)
+    monkeypatch.setattr(
+        "omnigent.cli._daemon_host_status_probe",
+        lambda record, **kwargs: cli_module._HostHttpResult(
+            status_code=404, body={"detail": "host not found"}
+        ),
+    )
+    monkeypatch.setattr("omnigent.cli._BACKGROUND_HOST_REGISTRATION_GRACE_S", 0.0)
+    terminated: list[int] = []
+    monkeypatch.setattr(
+        "omnigent.cli._terminate_daemon",
+        lambda record, *, force: terminated.append(record.pid),
+    )
+
+    result = CliRunner().invoke(cli, ["host", "--background"])
+
+    assert result.exit_code != 0
+    assert "did not register with the server at http://127.0.0.1:6767" in result.output
+    assert "still running (pid 4242)" in result.output
+    assert terminated == []
 
 
 def test_host_background_does_not_block(

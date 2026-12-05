@@ -355,6 +355,7 @@ class ExecutorSpec:
         re-reading raw YAML.
     :param context_files: Pi context-file discovery override. None uses Pi's default.
     :param system_prompt_mode: Pi prompt delivery: append (default) or replace its base prompt.
+    :param settings: Claude Code settings for claude-native launches of this agent.
     """
 
     model: str | None = None
@@ -363,6 +364,7 @@ class ExecutorSpec:
     auth: object | None = None  # ApiKeyAuth | DatabricksAuth | None
     context_files: bool | None = None
     system_prompt_mode: str | None = None
+    settings: object | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +550,15 @@ class WritePathSpec:
             raise ValueError("write_paths.path must be a non-empty string")
         if not isinstance(self.copy_on_write, bool):
             raise ValueError("write_paths.copy_on_write must be a boolean")
+
+
+@dataclass(frozen=True)
+class HostWritePathSpec(WritePathSpec):
+    """A persistent write grant added by the host's ``runner.sandbox_grants``.
+
+    YAML cannot produce it: :attr:`OSEnvSandboxSpec.write_path_specs` tags the entries
+    listed in :attr:`OSEnvSandboxSpec.host_write_paths`.
+    """
 
 
 def parse_write_paths(raw: object) -> list[str | WritePathSpec] | None:
@@ -909,6 +920,9 @@ class OSEnvSandboxSpec:
     # through a user-systemd slice rather than the sandbox backend.
     resources: SandboxResourcesSpec | None = None
     tcp_egress: list[TcpEgressRoute] | None = None
+    # ``write_paths`` strings the runner added from the host's ``runner.sandbox_grants``.
+    # A field rather than an entry type so the marker survives JSON transport to harnesses.
+    host_write_paths: list[str] | None = None
 
     @property
     def requires_network_enforcement(self) -> bool:
@@ -917,8 +931,11 @@ class OSEnvSandboxSpec:
     @property
     def write_path_specs(self) -> list[WritePathSpec]:
         """Normalize shorthand and structured grants at the policy boundary."""
+        host_paths = set(self.host_write_paths or ())
         return [
-            WritePathSpec(entry) if isinstance(entry, str) else entry
+            (HostWritePathSpec(entry) if entry in host_paths else WritePathSpec(entry))
+            if isinstance(entry, str)
+            else entry
             for entry in parse_write_paths(self.write_paths) or []
         ]
 
@@ -1068,6 +1085,9 @@ class AgentDef:
     # datamodel has no spec.types dep); mapped to SharePolicy when
     # translated to an AgentSpec.
     agent_session_sharing: str = "none"
+    # Explicit opt-in enabling ``sys_session_resolve_elicitation`` for trusted
+    # coordinator agents. Defaults to False (fail closed).
+    agent_elicitation_resolution: bool = False
     os_env: OSEnvSpec | None = None
     model_egress: list[str] | None = None
     terminals: dict[str, TerminalEnvSpec] = field(default_factory=dict)

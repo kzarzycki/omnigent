@@ -30,7 +30,7 @@ import socket
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,7 +38,9 @@ from typing import Any
 import httpx
 
 from omnigent._platform import IS_WINDOWS
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.debug_logging import debug_event
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
@@ -179,6 +181,13 @@ def _resolve_harness_idle_timeout_s() -> float:
 # in-flight responses + close the FastAPI app cleanly; short
 # enough that a wedged subprocess doesn't block Omnigent shutdown.
 _RELEASE_GRACE_S = 5.0
+
+# A worker that decided to end itself (an idle exit) leaves a marker file named by this env var
+# before it signals itself. Until it is gone its socket is still open but it refuses new work, so
+# `get_client` waits for its exit and treats it as gone: one path for a message (the next worker
+# resumes) and for an archive (the idle-worker fallback).
+_HARNESS_ENDING_FILE_ENV = "OMNIGENT_HARNESS_ENDING_FILE"
+_ENDING_EXIT_WAIT_S = 15.0
 
 # Timeout for the per-conversation socket file to appear after
 # uvicorn boots inside the runner. Cold-start of an external SDK
@@ -493,6 +502,7 @@ class _SubprocessEntry:
         :data:`_LIVE_MODEL_CONFIG_HARNESSES` and explicitly curated ACP agents
         apply it in-process.
     :param acp_config: ACP startup options, excluding the live model selection.
+    :param os_env_config: Serialized OS policy installed when this worker started.
     """
 
     def __init__(
@@ -503,6 +513,7 @@ class _SubprocessEntry:
         harness: str,
         model: str | None = None,
         acp_config: dict[str, str] | None = None,
+        os_env_config: str | None = None,
     ) -> None:
         self.process = process
         self.client = client
@@ -510,7 +521,13 @@ class _SubprocessEntry:
         self.harness = harness
         self.model = model
         self.acp_config = acp_config or {}
+        self.os_env_config = os_env_config
         self.last_used_at: float = 0.0
+        self.ending_file: Path | None = None
+
+    def ending_file_exists(self) -> bool:
+        """Whether the worker has left its marker that it is ending itself."""
+        return self.ending_file is not None and self.ending_file.exists()
 
 
 def _model_env_key(harness: str) -> str:
@@ -539,6 +556,17 @@ def _acp_startup_config(env: dict[str, str] | None) -> dict[str, str]:
         for key, value in (env or {}).items()
         if key.startswith("HARNESS_ACP_") and key != "HARNESS_ACP_MODEL"
     }
+
+
+def _os_env_key(harness: str) -> str:
+    """Return the worker policy variable, including the shared ACP adapter prefix."""
+    harness = canonicalize_harness(harness) or harness
+    prefix = (
+        "ACP"
+        if harness in ACP_CLI_HARNESSES or harness.startswith("acp:")
+        else harness.upper().replace("-", "_")
+    )
+    return f"HARNESS_{prefix}_OS_ENV"
 
 
 def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
@@ -744,7 +772,7 @@ class HarnessProcessManager:
         Unix socket to appear, and constructs an
         :class:`httpx.AsyncClient` over it. Subsequent calls
         return the cached client. Model changes restart harnesses without live
-        switching support; changes to ACP startup options also require a restart.
+        switching support; changes to OS policies or ACP startup options also restart them.
 
         Crash detection: if the previously-spawned subprocess has
         exited (``returncode is not None``), or its Unix socket has
@@ -767,7 +795,9 @@ class HarnessProcessManager:
             "HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE": "<your-profile>"}``.
             Caller-supplied keys win on conflicts. ``None`` inherits
             ``os.environ`` minus the runner-auth secrets stripped by
-            ``_build_harness_spawn_env``. Used by AP's
+            ``_build_harness_spawn_env``. For a retained worker, ``None``
+            preserves its OS policy; an explicit mapping (including ``{}``)
+            compares the merged policy and replaces the worker if changed. Used by AP's
             workflow dispatch to thread per-spec executor config
             into the subprocess without polluting AP's own
             ``os.environ`` (which would race across concurrent
@@ -798,8 +828,34 @@ class HarnessProcessManager:
         # the hook must not fire. Carried into the hook so the runner can
         # identity-match the turn it is about to cancel.
         replaced_response_id: str | None = None
+
+        async def notify_replaced_turn() -> None:
+            # Notify only the displaced response after releasing the spawn lock;
+            # recovery may re-enter get_client to deliver its interrupt.
+            if (
+                respawn_reason is not None
+                and replaced_response_id is not None
+                and self._on_harness_respawn is not None
+            ):
+                # Recovery failures must preserve the original startup result
+                # and allow handing off a healthy replacement.
+                try:
+                    await self._on_harness_respawn(
+                        conversation_id, respawn_reason, replaced_response_id
+                    )
+                except Exception:  # best-effort recovery signal — never fail handoff
+                    _logger.error(
+                        "respawn resync hook failed for conversation %s (reason %s); "
+                        "harness acquisition proceeds, orphan backstop remains",
+                        conversation_id,
+                        respawn_reason,
+                        exc_info=True,
+                    )
+
         spawn_lock = await self._get_spawn_lock(conversation_id)
-        async with spawn_lock:
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(notify_replaced_turn)
+            await cleanup.enter_async_context(spawn_lock)
             # ``release`` / ``shutdown`` take this same lock, so a teardown
             # that started while we were waiting cannot race the spawn below.
             if self._shutting_down:
@@ -812,6 +868,19 @@ class HarnessProcessManager:
                     "while get_client waited"
                 )
             entry = self._entries.get(conversation_id)
+            if (
+                entry is not None
+                and entry.process.returncode is None
+                and entry.ending_file_exists()
+            ):
+                # The worker is in its shutdown window: still connected, but it will refuse
+                # what we send. Wait for it to go and respawn like for any exited worker.
+                _logger.info(
+                    "harness for conversation %s is ending; waiting for its exit",
+                    conversation_id,
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(entry.process.wait(), timeout=_ENDING_EXIT_WAIT_S)
             # "any" control callers may hold an established connection past the
             # unlink; don't kill the turn they're interrupting. Concrete-harness
             # (new-turn) callers reconnect via the pathname and own recovery.
@@ -872,6 +941,7 @@ class HarnessProcessManager:
                 # The retired process cannot emit its terminal stream edge.
                 self._in_flight_response_ids.pop(conversation_id, None)
                 entry = None
+            policy_key = _os_env_key(harness)
             if entry is not None and harness != "any" and entry.harness != harness:
                 # The harness is fixed at spawn time (it selects which runner
                 # module the subprocess loads), but the socket is keyed by
@@ -892,12 +962,19 @@ class HarnessProcessManager:
                     entry.harness,
                     harness,
                 )
-                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
-                await self._close_entry(entry)
-                self._in_flight_response_ids.pop(conversation_id, None)
-                entry = None
                 respawn_reason = "harness_respawn_agent_switch"
-            if (
+            elif (
+                entry is not None
+                and harness != "any"
+                and env is not None
+                and entry.os_env_config != env.get(policy_key, os.environ.get(policy_key))
+            ):
+                _logger.info(
+                    "OS environment policy changed for conversation %s; respawning",
+                    conversation_id,
+                )
+                respawn_reason = "harness_respawn_policy_change"
+            elif (
                 entry is not None
                 and harness == "acp"
                 and env is not None
@@ -907,12 +984,8 @@ class HarnessProcessManager:
                     "ACP startup config changed for conversation %s; respawning",
                     conversation_id,
                 )
-                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
-                await self._close_entry(entry)
-                self._in_flight_response_ids.pop(conversation_id, None)
-                entry = None
                 respawn_reason = "harness_respawn_agent_switch"
-            if entry is not None and not (
+            elif entry is not None and not (
                 harness in _LIVE_MODEL_CONFIG_HARNESSES
                 or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
             ):
@@ -928,11 +1001,13 @@ class HarnessProcessManager:
                         entry.model,
                         requested_model,
                     )
-                    replaced_response_id = self._in_flight_response_ids.get(conversation_id)
-                    await self._close_entry(entry)
-                    self._in_flight_response_ids.pop(conversation_id, None)
-                    entry = None
                     respawn_reason = "harness_respawn_model_switch"
+            if entry is not None and respawn_reason is not None:
+                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
+                self._entries.pop(conversation_id, None)
+                self._in_flight_response_ids.pop(conversation_id, None)
+                await self._close_entry(entry)
+                entry = None
             if entry is None:
                 if harness == "any":
                     raise NoLiveHarnessError(
@@ -965,40 +1040,7 @@ class HarnessProcessManager:
             # ``time.monotonic()`` is a single process-wide source
             # both code paths agree on.
             entry.last_used_at = time.monotonic()
-            client = entry.client
-        # Signal the runner OUTSIDE the spawn lock (the hook re-enters
-        # ``get_client(conv, "any")`` to forward the interrupt). Fire ONLY when
-        # the replaced process was actually mid-response — a respawn with no
-        # in-flight response strands no turn (the common between-turns ``/model``
-        # case, and the new-turn's-own-setup case where the caller has not marked
-        # in-flight yet), so firing there would cancel the very turn being
-        # started. The replaced response id is carried so the runner can
-        # identity-match the turn it cancels.
-        if (
-            respawn_reason is not None
-            and replaced_response_id is not None
-            and self._on_harness_respawn is not None
-        ):
-            # Best-effort: the respawn→resync signal is a recovery hint, not part
-            # of the client-handoff contract. A hook that raises (e.g. the
-            # runner's ``_resync_turn_state`` adapter throwing) must NOT fail the
-            # acquisition — a turn would then lose its client purely because a
-            # recovery signal errored. Catch broadly, log, and still return the
-            # freshly-spawned client. Logged (not swallowed silently) so the
-            # backstop watchdog path stays observable.
-            try:
-                await self._on_harness_respawn(
-                    conversation_id, respawn_reason, replaced_response_id
-                )
-            except Exception:  # best-effort recovery signal — never fail handoff
-                _logger.error(
-                    "respawn resync hook failed for conversation %s (reason %s); "
-                    "harness acquisition proceeds, orphan backstop remains",
-                    conversation_id,
-                    respawn_reason,
-                    exc_info=True,
-                )
-        return client
+            return entry.client
 
     async def forward_cancel(
         self,
@@ -1078,6 +1120,16 @@ class HarnessProcessManager:
             )
             return False
         return True
+
+    def worker_left(self, conversation_id: str, client: httpx.AsyncClient) -> bool:
+        """Whether the worker behind ``client`` is gone, replaced, or in its shutdown window."""
+        entry = self._entries.get(conversation_id)
+        return (
+            entry is None
+            or entry.client is not client
+            or entry.process.returncode is not None
+            or entry.ending_file_exists()
+        )
 
     def has_session(self, conversation_id: str) -> bool:
         """
@@ -1367,6 +1419,11 @@ class HarnessProcessManager:
             auth_token = secrets.token_urlsafe(32)
             effective_env[_HARNESS_AUTH_TOKEN_ENV] = auth_token
 
+        ending_file = self._instance_dir / f"conv-{conversation_id}.ending"
+        with contextlib.suppress(OSError):
+            ending_file.unlink()
+        effective_env[_HARNESS_ENDING_FILE_ENV] = str(ending_file)
+
         parent_pid = os.getpid()
 
         # Subprocess inherits AP's stdout/stderr per §Process
@@ -1439,7 +1496,7 @@ class HarnessProcessManager:
                 # liveness to the heartbeat path.
                 timeout=httpx.Timeout(5.0, read=None),
             )
-            return _SubprocessEntry(
+            spawned = _SubprocessEntry(
                 process=process,
                 client=client,
                 endpoint=endpoint,
@@ -1450,7 +1507,10 @@ class HarnessProcessManager:
                 # process env var, not re-read per turn.
                 model=(env or {}).get(_model_env_key(harness)),
                 acp_config=_acp_startup_config(env) if harness == "acp" else None,
+                os_env_config=effective_env.get(_os_env_key(harness)),
             )
+            spawned.ending_file = ending_file
+            return spawned
         except BaseException:
             # From spawn onward the process must have exactly one owner:
             # either it reaches the caller (who registers it in ``_entries``)
@@ -1677,6 +1737,93 @@ class HarnessProcessManager:
                         "conversation %s; will retry on a later pass",
                         conv_id,
                     )
+
+
+def _worker_left(manager: Any, conversation_id: str, client: Any) -> bool:
+    """Whether ``client``'s worker left; a manager without ``worker_left`` never says so."""
+    check = getattr(manager, "worker_left", None)
+    return bool(check(conversation_id, client)) if check is not None else False
+
+
+async def post_event(
+    manager: HarnessProcessManager,
+    conversation_id: str,
+    harness: str,
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    json: dict[str, Any],
+    timeout: float | None,
+    env: dict[str, str] | None = None,
+) -> httpx.Response:
+    """POST an event with a client got earlier, once more to a fresh worker if it left.
+
+    A worker can mark itself as ending (and exit) between the caller's ``get_client``
+    and this POST. The send is resent through ``get_client`` (which waits for the marked
+    worker to exit, then respawns or raises :class:`NoLiveHarnessError`) only when it was
+    demonstrably not delivered: the connection was never made (``httpx.ConnectError``),
+    or the worker answered an error while marked ending, gone or replaced (it refuses all
+    it is sent then). Any other failure, and any error from a worker still serving, may
+    follow a request the worker took, and is never resent.
+
+    :returns: The response of the first POST, or of the resend.
+    """
+    try:
+        resp = await client.post(url, json=json, timeout=timeout)
+    except httpx.ConnectError:
+        if not _worker_left(manager, conversation_id, client):
+            raise
+    except RuntimeError:
+        # A cleanup or reap closed the held client before the request was sent: httpx
+        # refuses a send on a closed client, so nothing was delivered.
+        if not client.is_closed:
+            raise
+    else:
+        if resp.status_code < 400 or not _worker_left(manager, conversation_id, client):
+            return resp
+    fresh = await manager.get_client(conversation_id, harness, env=env)
+    return await fresh.post(url, json=json, timeout=timeout)
+
+
+@contextlib.asynccontextmanager
+async def stream_event(
+    manager: HarnessProcessManager,
+    conversation_id: str,
+    harness: str,
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    json: dict[str, Any],
+    env: dict[str, str] | None = None,
+) -> AsyncIterator[httpx.Response]:
+    """Open a streaming POST like :func:`post_event`, resending once if undelivered.
+
+    Resends only before the stream is accepted (a ``ConnectError``, or an error status
+    (>= 400) from a worker that left); any status below 400 (a 200 stream, or a 204 for an
+    event the worker took) is accepted and nothing is resent.
+    """
+    for attempt in range(2):
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                resp = await stack.enter_async_context(
+                    client.stream("POST", url, json=json, timeout=None)
+                )
+            except httpx.ConnectError:
+                if attempt or not _worker_left(manager, conversation_id, client):
+                    raise
+            except RuntimeError:
+                # The held client was closed by a cleanup or reap before the send.
+                if attempt or not client.is_closed:
+                    raise
+            else:
+                if (
+                    resp.status_code < 400
+                    or attempt
+                    or not _worker_left(manager, conversation_id, client)
+                ):
+                    yield resp
+                    return
+        client = await manager.get_client(conversation_id, harness, env=env)
 
 
 async def sweep_orphaned_harness_processes(*, tmp_parent: Path | None = None) -> None:

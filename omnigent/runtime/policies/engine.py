@@ -21,9 +21,12 @@ from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
 from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runtime.policies.session_fence import FENCE_POLICY_NAME, session_fence_reason
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
+    FunctionPolicySpec,
     LabelDef,
+    Phase,
     PolicyAction,
     PolicySpec,
     StateUpdate,
@@ -125,7 +128,11 @@ class PolicyEngine:
         conversation_store: ConversationStore,
         root_conversation_id: str | None = None,
         llm_client: Any = None,
+        permission_mode: str | None = None,
+        scheduled_task_opt_in: tuple[str, ...] = (),
     ) -> None:
+        self.permission_mode = permission_mode
+        self.scheduled_task_opt_in = scheduled_task_opt_in
         self.policies = policies
         self.label_defs = label_defs
         self.ask_timeout = ask_timeout
@@ -348,6 +355,15 @@ class PolicyEngine:
             result here — callers receive ALLOW / ASK / DENY
             directly.
         """
+        if ctx.phase in (Phase.REQUEST, Phase.TOOL_CALL):
+            # A tripped burn-rate circuit breaker fences the whole spawn tree.
+            fence_reason = session_fence_reason(self._root_conversation_id)
+            if fence_reason is not None:
+                return PolicyResult(
+                    action=PolicyAction.DENY,
+                    reason=fence_reason,
+                    deciding_policies=[FENCE_POLICY_NAME],
+                )
         accumulated: dict[str, str] = {}
         accumulated_state: list[StateUpdate] = []
         ask_reasons: list[str] = []
@@ -371,6 +387,11 @@ class PolicyEngine:
         ctx = self._inject_llm_client(ctx)
         ctx = self._inject_conversation_id(ctx)
         ctx = self._inject_conversation_title(ctx)
+        ctx = replace(
+            ctx,
+            permission_mode=self.permission_mode,
+            scheduled_task_opt_in=self._scheduled_task_opt_in_for(ctx),
+        )
 
         for policy in self.policies:
             if not self._should_fire(policy.spec, ctx):
@@ -484,6 +505,31 @@ class PolicyEngine:
             deciding_policies=[deciding_policy],
             deciding_policy_workspace_id=deciding_policy_workspace_id,
         )
+
+    def _scheduled_task_opt_in_for(self, ctx: EvaluationContext) -> tuple[str, ...]:
+        """Collect scheduled-task tools opted in by firing ``allow_scheduled_task_tools`` specs."""
+        from omnigent.policies.builtins.safety import (
+            ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH,
+            SCHEDULED_TASK_APPROVAL_TOOLS,
+        )
+
+        opted_in: set[str] = set(self.scheduled_task_opt_in)
+        for policy in self.policies:
+            spec = policy.spec
+            if (
+                not isinstance(spec, FunctionPolicySpec)
+                or spec.function is None
+                or spec.function.path != ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH
+            ):
+                continue
+            if not self._should_fire(spec, ctx):
+                continue
+            raw_tools = (spec.function.arguments or {}).get("tools")
+            if isinstance(raw_tools, list):
+                for tool in raw_tools:
+                    if isinstance(tool, str) and tool in SCHEDULED_TASK_APPROVAL_TOOLS:
+                        opted_in.add(tool)
+        return tuple(sorted(opted_in))
 
     def _should_fire(
         self,

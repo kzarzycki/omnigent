@@ -291,13 +291,20 @@ describe.each([
   "scheduled_task_harness_settings",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
+  "scheduled_task_subhour_new_sandbox",
   "scheduled_task_trigger_headers",
   "scheduled_task_sandbox_workspaces",
   "scheduled_task_inbox",
   "scheduled_task_sharing",
   "scheduled_task_shared_with_me",
+  "scheduled_task_run_pull_requests",
   "proactive_agent_available",
   "session_create_workflow_id",
+  "scheduled_task_workflow_id",
+  "workflow_sharing",
+  "gadget_sharing",
+  "gadget_copy",
+  "gadget_templates",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -566,6 +573,41 @@ describe("custom agents settings capability", () => {
   );
 
   it.each([undefined, false, "true", true])(
+    "parses thinking_summaries strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ thinking_summaries: stored });
+      expect(parsed.thinking_summaries).toBe(stored === true);
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
+    "parses inbox_badge_setting strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ inbox_badge_setting: stored });
+      expect(parsed.inbox_badge_setting).toBe(stored === true);
+    },
+  );
+
+  it.each([
+    [undefined, "all"],
+    ["all", "all"],
+    ["approvals_only", "approvals_only"],
+    ["questions", "all"],
+    [7, "all"],
+  ])("parses inbox_badge_default %s as %s", async (stored, expected) => {
+    const parsed = await probe({ inbox_badge_default: stored });
+    expect(parsed.inbox_badge_default).toBe(expected);
+  });
+
+  it.each([undefined, false, "true", true])(
+    "parses circuit_breaker_available strictly: %s",
+    async (stored) => {
+      const parsed = await probe({ circuit_breaker_available: stored });
+      expect(parsed.circuit_breaker_available).toBe(stored === true);
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
     "requires explicit support for PR comment anchors: %s",
     async (supported) => {
       expect((await probe({ comment_anchor_metadata: supported })).comment_anchor_metadata).toBe(
@@ -668,10 +710,63 @@ describe("blocked models", () => {
     expect(withoutBlockedModels(rows, [])).toBe(rows);
   });
 
+  it("matches globs and honors allowed_models as the server does", async () => {
+    const { withoutBlockedModels } = await import("./capabilities");
+    const rows = [
+      { id: "claude-opus-4-1" },
+      { id: "Claude-Opus-5-1[1m]" },
+      { id: "claude-opus-5-7" },
+      { id: "gpt-5.2" },
+    ];
+    expect(withoutBlockedModels(rows, ["claude-*-4-*", "GPT-5*"], [])).toEqual([
+      { id: "Claude-Opus-5-1[1m]" },
+      { id: "claude-opus-5-7" },
+    ]);
+    expect(withoutBlockedModels(rows, [], ["claude-*-5-[0-4]*"])).toEqual([
+      { id: "Claude-Opus-5-1[1m]" },
+    ]);
+    // Blocked wins over allowed.
+    expect(withoutBlockedModels(rows, ["claude-opus-5-1"], ["claude-*"])).toEqual([
+      { id: "claude-opus-4-1" },
+      { id: "claude-opus-5-7" },
+    ]);
+  });
+
   it("parses blocked_models from the probe", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ blocked_models: ["opus", 1] }));
     const { resolveServerInfo, withoutBlockedModels } = await import("./capabilities");
     expect((await resolveServerInfo()).blocked_models).toEqual(["opus"]);
     expect(withoutBlockedModels([{ id: "opus" }, { id: "haiku" }])).toEqual([{ id: "haiku" }]);
+  });
+});
+
+describe("default permission modes", () => {
+  it("parses default_permission_modes and resolves model > harness > null", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        default_permission_modes: {
+          harnesses: { "antigravity-native": "skip", "claude-native": "acceptEdits" },
+          models: { "fixture-model-safe": "default", "fixture-model-opus": "bypassPermissions" },
+        },
+      }),
+    );
+    const { resolveDefaultPermissionMode, resolveServerInfo } = await import("./capabilities");
+    const resolved = await resolveServerInfo();
+    expect(resolved.default_permission_modes).toEqual({
+      harnesses: { "antigravity-native": "skip", "claude-native": "acceptEdits" },
+      models: { "fixture-model-safe": "default", "fixture-model-opus": "bypassPermissions" },
+    });
+    expect(resolveDefaultPermissionMode("antigravity-native")).toBe("skip");
+    expect(resolveDefaultPermissionMode("agy-native")).toBe("skip");
+    expect(resolveDefaultPermissionMode("antigravity-native", "fixture-model-safe")).toBe(
+      "default",
+    );
+    expect(resolveDefaultPermissionMode("claude-native", "Fixture-Model-Opus[1m]")).toBe(
+      "bypassPermissions",
+    );
+    expect(resolveDefaultPermissionMode("claude-native", "fixture-model-other")).toBe(
+      "acceptEdits",
+    );
+    expect(resolveDefaultPermissionMode("cursor-native", "fixture-model-other")).toBeNull();
   });
 });

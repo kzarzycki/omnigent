@@ -16,6 +16,8 @@
  */
 
 import { hostFetch } from "./host";
+import { canonicalNativeHarness } from "./nativeHarnessModes";
+import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -71,7 +73,6 @@ export type FeatureKey =
   | "usage_page"
   | "harness_install"
   | "canvas"
-  | "arca_shutdown_warnings"
   | "import_review"
   | "sidebar_grouping_ui"
   | "workspace_content_search"
@@ -79,12 +80,24 @@ export type FeatureKey =
   | "automations_v2"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
+  | "chat_composer_codemirror"
   | "session_orchestration"
   | "workflows"
   | "session_overview"
+  | "project_kanban"
   | "project_repository_creation"
   | "workspace_direct_access"
-  | "workspace_api_server_access";
+  | "workspace_api_server_access"
+  | "quick_pick_palette"
+  | "floating_composer"
+  | "workspace_sidebar_v2"
+  | "sidebar_saved_views"
+  | "floating_panes"
+  | "gadgets"
+  | "pull_requests_v2"
+  | "shared_session_updates_socket"
+  | "approval_broker"
+  | "burn_rate_circuit_breaker";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -98,10 +111,14 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 }
 
 /** Shape of the response from ``GET /v1/info``. */
+/** What the sidebar Inbox badge counts: everything unread, or only what waits on a decision. */
+export type InboxBadgeMode = "all" | "approvals_only";
+
 export interface ServerInfo {
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
+  session_nest_moves?: boolean;
   session_bundle_workspaces?: boolean;
   sibling_session_destinations?: SiblingSessionDestinations;
   accounts_enabled: boolean;
@@ -251,6 +268,7 @@ export interface ServerInfo {
    * backend (Electron, Firefox/Chromium).
    */
   dictation_available: boolean;
+  voice_conversation_available?: boolean;
   /**
    * True when the archive PATCH accepts ``delete_worktree``. Older servers
    * reject the unknown field, so the archive worktree prompt and setting are
@@ -274,6 +292,18 @@ export interface ServerInfo {
    */
   session_search_scope?: boolean;
   /**
+   * True when the server keeps the ``omnigent.muted`` label per viewer. Older
+   * servers would store it as a label every collaborator sees, so the client
+   * offers Mute only when this is set. Fails to ``false``.
+   */
+  session_mute?: boolean;
+  /**
+   * True when ``GET /v1/sessions/projects`` reports each project's ``muted``.
+   * Older servers drop it, so a saved project mute would never read back and
+   * the client offers Mute project only when this is set. Fails to ``false``.
+   */
+  project_mute?: boolean;
+  /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
    * Session control there. Fails to ``false``.
@@ -281,6 +311,11 @@ export interface ServerInfo {
   scheduled_task_session_modes?: boolean;
   /** Scheduled tasks accept `mcp_services`; older servers reject it. */
   scheduled_task_mcp_services?: boolean;
+  /**
+   * Scheduled tasks accept `workflow_id` and `workflow_details`, and the server writes
+   * the prompt that runs the workflow; older servers reject them.
+   */
+  scheduled_task_workflow_id?: boolean;
   /**
    * True when a session create (and so ``sys_session_create``) accepts
    * ``permission_mode``. Older servers ignore the field, so trigger templates
@@ -301,6 +336,8 @@ export interface ServerInfo {
   scheduled_task_source_sessions?: boolean;
   /** Connected hosts and continued sandboxes accept ten-minute schedules. */
   scheduled_task_subhour?: boolean;
+  /** A sandbox starting a new session each run also accepts ten-minute schedules. */
+  scheduled_task_subhour_new_sandbox?: boolean;
   /** Runs drop a trigger prompt's header line before dispatch, so the form can save one. */
   scheduled_task_trigger_headers?: boolean;
   /** Server default for new trigger templates, from 10 to 240 minutes. */
@@ -364,10 +401,41 @@ export interface ServerInfo {
    */
   workflows?: boolean;
   /**
+   * Owners can share saved workflows (``/v1/workflows/{id}/permissions``), and
+   * ``/v1/workflows/shared`` lists those shared with the viewer; absent on older
+   * servers (off).
+   */
+  workflow_sharing?: boolean;
+  /**
+   * The server keeps gadget grants (``/v1/gadgets/{id}/permissions``), so gadgets
+   * can be shared; absent on older servers and on stores without grants (off).
+   */
+  gadget_sharing?: boolean;
+  /** The server makes copies of gadgets (``/v1/gadgets/{id}/copy``); absent on older servers (off). */
+  gadget_copy?: boolean;
+  /** Gadgets can be shared as templates (``/v1/gadgets/templates``); absent on older servers (off). */
+  gadget_templates?: boolean;
+  /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
    */
   session_title_instructions?: boolean;
+  /**
+   * True when the server stores each user's thinking-summaries setting
+   * (``/v1/settings/thinking-summaries``); absent on older servers (off).
+   */
+  thinking_summaries?: boolean;
+  /**
+   * True when the server stores each user's sidebar Inbox badge choice
+   * (``/v1/settings/inbox-badge``); absent on older servers (off).
+   */
+  inbox_badge_setting?: boolean;
+  /**
+   * Server default for the sidebar Inbox badge when a user has not chosen: ``all``
+   * (upstream's count of everything unread) or ``approvals_only``. Absent or unknown
+   * values are ``all``.
+   */
+  inbox_badge_default?: InboxBadgeMode;
   /**
    * Which uploads Claude Code and Codex sessions receive as files. Null on
    * older servers, whose policy is the default extension list.
@@ -384,11 +452,25 @@ export interface ServerInfo {
   scheduled_task_sharing?: boolean;
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
+  /** Passkey-enforced approval broker, passkeys, and grants routes are active. */
+  approval_broker_available?: boolean;
+  /** The burn-rate circuit breaker's status, resume/stop and settings routes are active. */
+  circuit_breaker_available?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
    */
   scheduled_task_shared_with_me?: boolean;
+  /**
+   * True when `GET /v1/scheduled-tasks/{id}/run-pull-requests` lists each run's PRs;
+   * absent on older servers (off), including ones that store session PRs.
+   */
+  scheduled_task_run_pull_requests?: boolean;
+  /**
+   * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
+   * absent on older servers (off).
+   */
+  scheduled_task_clone?: boolean;
   /**
    * The deployment offers the proactive agent (Omni Advisor) to this caller;
    * whether it is on for them is at ``GET /v1/proactive-agent/settings``.
@@ -402,6 +484,8 @@ export interface ServerInfo {
   blocked_efforts?: string[];
   /** Model ids the server's ``blocked_models`` setting hides; absent on older servers. */
   blocked_models?: string[];
+  /** Model ids or globs ``allowed_models`` limits sessions to; empty or absent allows all. */
+  allowed_models?: string[];
   /** Operator branding, or null when the built-in identity should be used. */
   branding?: Branding | null;
   /**
@@ -411,6 +495,86 @@ export interface ServerInfo {
    * an older server, which means no restriction.
    */
   picker?: PickerCuration;
+  /** Per-harness and per-model default permission modes from server config. */
+  default_permission_modes?: DefaultPermissionModes;
+}
+
+/** Per-harness and per-model default permission modes from ``/v1/info``. */
+export interface DefaultPermissionModes {
+  harnesses: Record<string, string>;
+  models: Record<string, string>;
+}
+
+function parseStringRecord(raw: unknown): Record<string, string> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const k = key.trim();
+    if (k && typeof value === "string" && value.trim() !== "") {
+      result[k] = value.trim();
+    }
+  }
+  return result;
+}
+
+function parseDefaultPermissionModes(raw: unknown): DefaultPermissionModes | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  return {
+    harnesses: parseStringRecord(value.harnesses),
+    models: parseStringRecord(value.models),
+  };
+}
+
+const MODEL_VARIANT_SUFFIX = /\[[^[\]]*\]$/;
+
+function normalizePermissionModeAlias(harness: string, mode: string): string {
+  const lowered = mode.toLowerCase();
+  if (
+    harness === "antigravity-native" &&
+    (lowered === "bypass" || lowered === "bypasspermissions")
+  ) {
+    return "skip";
+  }
+  return mode;
+}
+
+/**
+ * Resolve the server-configured default permission mode for a harness and
+ * optional model: model default beats harness default, else null.
+ */
+export function resolveDefaultPermissionMode(
+  harness: string | null | undefined,
+  model?: string | null,
+  config: DefaultPermissionModes | null | undefined = cachedServerInfo?.default_permission_modes,
+): string | null {
+  if (!harness || !config) return null;
+  const canonical = canonicalNativeHarness(harness);
+  const trimmedModel = model?.trim() ?? "";
+  if (trimmedModel) {
+    const exact = trimmedModel.toLowerCase();
+    const base = exact.replace(MODEL_VARIANT_SUFFIX, "");
+    let matched: string | null = null;
+    for (const [configuredModel, configuredMode] of Object.entries(config.models)) {
+      if (configuredModel.trim().toLowerCase() === exact) {
+        matched = configuredMode;
+        break;
+      }
+    }
+    if (matched === null) {
+      for (const [configuredModel, configuredMode] of Object.entries(config.models)) {
+        if (configuredModel.trim().toLowerCase().replace(MODEL_VARIANT_SUFFIX, "") === base) {
+          matched = configuredMode;
+          break;
+        }
+      }
+    }
+    if (matched !== null) {
+      return normalizePermissionModeAlias(canonical, matched);
+    }
+  }
+  const harnessDefault = config.harnesses[canonical];
+  return harnessDefault ? normalizePermissionModeAlias(canonical, harnessDefault) : null;
 }
 
 /** The deployment's New Chat picker curation, as reported by ``/v1/info``. */
@@ -556,12 +720,16 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   archive_worktree_cleanup: false,
   automations_enabled: true,
   session_search_scope: false,
+  session_mute: false,
+  project_mute: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
   scheduled_task_mcp_services: false,
+  scheduled_task_workflow_id: false,
   scheduled_task_source_sessions: false,
   scheduled_task_subhour: false,
+  scheduled_task_subhour_new_sandbox: false,
   scheduled_task_trigger_headers: false,
   scheduled_task_sandbox_workspaces: false,
   request_managed_sandbox_host_id: false,
@@ -603,7 +771,15 @@ function parseFeatures(raw: unknown, harnessInstallEnabled: boolean): FeatureVal
 
 /** Return whether a known release feature is enabled; missing/loading is off. */
 export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureKey): boolean {
-  return info !== "loading" && info.features?.[feature] === true;
+  if (info === "loading") return false;
+  if (info.features && Object.hasOwn(info.features, feature)) {
+    const overrides = readUiFeatureOverrides();
+    if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
+      const override = overrides[feature];
+      if (override !== undefined) return override;
+    }
+  }
+  return info.features?.[feature] === true;
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
@@ -614,11 +790,28 @@ export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   );
 }
 
-/** Whether the Admin > General page has a setting to show: nested agents or Omni Advisor. */
+/**
+ * Whether an admin can set up the burn-rate circuit breaker here: the release feature is on, or
+ * the server already runs the breaker. The breaker is off until an admin picks a mode, so the
+ * feature alone is what offers the setting.
+ */
+export function circuitBreakerAdminAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "burn_rate_circuit_breaker") ||
+    (info !== "loading" && info.circuit_breaker_available === true)
+  );
+}
+
+/**
+ * Whether the Admin > General page has a setting to show: nested agents, Omni Advisor or the
+ * circuit breaker.
+ */
 export function adminGeneralSettingsAvailable(info: ServerInfo | "loading"): boolean {
   return (
     info !== "loading" &&
-    (info.sibling_sessions === true || info.proactive_agent_available === true)
+    (info.sibling_sessions === true ||
+      info.proactive_agent_available === true ||
+      circuitBreakerAdminAvailable(info))
   );
 }
 
@@ -699,6 +892,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
         const harnessInstallEnabled = data.harness_install_enabled === true;
         cachedServerInfo = {
           sibling_sessions: data.sibling_sessions === true,
+          session_nest_moves: data.session_nest_moves === true,
           sibling_session_destinations: parseSiblingSessionDestinations(
             data.sibling_session_destinations,
           ),
@@ -742,16 +936,21 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
             : [],
           dictation_available: data.dictation_available === true,
+          voice_conversation_available: data.voice_conversation_available === true,
           scheduled_task_worktrees: data.scheduled_task_worktrees === true,
           archive_worktree_cleanup: data.archive_worktree_cleanup === true,
           automations_enabled: data.automations_enabled !== false,
           session_search_scope: data.session_search_scope === true,
+          session_mute: data.session_mute === true,
+          project_mute: data.project_mute === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
           scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
+          scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
           scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
           scheduled_task_subhour: data.scheduled_task_subhour === true,
+          scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
           scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
           session_message_max_chars:
             typeof data.session_message_max_chars === "number" &&
@@ -781,7 +980,15 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_pull_requests: data.session_pull_requests === true,
           session_journal: data.session_journal === true,
           workflows: data.workflows === true,
+          workflow_sharing: data.workflow_sharing === true,
+          gadget_sharing: data.gadget_sharing === true,
+          gadget_copy: data.gadget_copy === true,
+          gadget_templates: data.gadget_templates === true,
           session_title_instructions: data.session_title_instructions === true,
+          thinking_summaries: data.thinking_summaries === true,
+          inbox_badge_setting: data.inbox_badge_setting === true,
+          inbox_badge_default:
+            data.inbox_badge_default === "approvals_only" ? "approvals_only" : "all",
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,
           filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
@@ -789,7 +996,11 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           scheduled_task_inbox: data.scheduled_task_inbox === true,
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
+          approval_broker_available: data.approval_broker_available === true,
+          circuit_breaker_available: data.circuit_breaker_available === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
+          scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          scheduled_task_clone: data.scheduled_task_clone === true,
           proactive_agent_available: data.proactive_agent_available === true,
           scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
           scheduled_task_approval_skipping_modes:
@@ -800,8 +1011,12 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           blocked_models: Array.isArray(data.blocked_models)
             ? data.blocked_models.filter((m): m is string => typeof m === "string")
             : [],
+          allowed_models: Array.isArray(data.allowed_models)
+            ? data.allowed_models.filter((m): m is string => typeof m === "string")
+            : [],
           branding: parseBranding(data.branding),
           picker: parsePicker(data.picker),
+          default_permission_modes: parseDefaultPermissionModes(data.default_permission_modes),
         };
         return cachedServerInfo;
       }
@@ -841,6 +1056,44 @@ export function setCachedServerInfoForTests(info: ServerInfo | null): void {
  *     ``blocked_efforts``, which the app resolves before its first render.
  * :returns: *levels* without the blocked entries, or *levels* itself when none are.
  */
+/** An entry with `*` or `?` is a glob; the server matches it with `fnmatchcase`. */
+function isGlob(entry: string): boolean {
+  return entry.includes("*") || entry.includes("?");
+}
+
+/** A server entry as stored: a glob keeps its trailing `[...]`, an exact id loses a variant suffix. */
+function blockEntry(entry: string): string {
+  return isGlob(entry.trim()) ? entry.trim().toLowerCase() : blockKey(entry);
+}
+
+function globToRegExp(glob: string): RegExp {
+  let source = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*") source += ".*";
+    else if (ch === "?") source += ".";
+    else if (ch === "[") {
+      const end = glob.indexOf("]", i + 2);
+      if (end === -1) {
+        source += "\\[";
+      } else {
+        let body = glob.slice(i + 1, end);
+        const negate = body.startsWith("!");
+        if (negate) body = body.slice(1);
+        source += `[${negate ? "^" : ""}${body.replace(/[\\\]^]/g, "\\$&")}]`;
+        i = end;
+      }
+    } else source += ch.replace(/[.+^$(){}|\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`, "s");
+}
+
+function entryMatches(entry: string, base: string, full: string): boolean {
+  if (!isGlob(entry)) return entry === base || entry === full;
+  const re = globToRegExp(entry);
+  return re.test(base) || re.test(full);
+}
+
 /** A model id compared as the server does: no case, no ``[1m]``-style variant suffix. */
 function blockKey(model: string): string {
   return model
@@ -860,10 +1113,19 @@ function blockKey(model: string): string {
 export function withoutBlockedModels<T extends { id: string }>(
   models: readonly T[],
   blocked: readonly string[] = cachedServerInfo?.blocked_models ?? [],
+  allowed: readonly string[] = cachedServerInfo?.allowed_models ?? [],
 ): readonly T[] {
-  if (blocked.length === 0) return models;
-  const hidden = new Set(blocked.map(blockKey));
-  return models.filter((model) => !hidden.has(blockKey(model.id)));
+  if (blocked.length === 0 && allowed.length === 0) return models;
+  const blockedKeys = blocked.map(blockEntry);
+  const allowedKeys = allowed.map(blockEntry);
+  return models.filter((model) => {
+    const key = blockKey(model.id);
+    const full = model.id.trim().toLowerCase();
+    const matches = (entries: readonly string[]) =>
+      entries.some((entry) => entryMatches(entry, key, full));
+    if (matches(blockedKeys)) return false;
+    return allowedKeys.length === 0 || matches(allowedKeys);
+  });
 }
 
 export function withoutBlockedEfforts<T extends string | { value: string }>(

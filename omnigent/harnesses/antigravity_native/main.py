@@ -106,6 +106,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_bridge_state,
     seed_isolated_agy_home,
     update_conversation_id,
+    write_agent_instructions,
     write_bridge_state,
     write_mcp_config,
     write_tmux_target,
@@ -151,6 +152,7 @@ from omnigent.native.native_terminal import (
 from omnigent.native.native_terminal import (
     terminal_attach_url as _attach_url,
 )
+from omnigent.spec.tar_utils import ExtractionError
 
 _logger = logging.getLogger(__name__)
 
@@ -206,6 +208,7 @@ class PreparedAntigravityTerminal:
     tmux_socket: Path | None
     tmux_target: str | None
     reattached: bool
+    resume: bool = False
 
 
 def run_antigravity_native(
@@ -703,6 +706,7 @@ async def _prepare_antigravity_terminal(
         tmux_socket=launched.tmux_socket,
         tmux_target=launched.tmux_target,
         reattached=False,
+        resume=resume,
     )
 
 
@@ -917,7 +921,72 @@ async def _prepare_antigravity_terminal_via_daemon(
         tmux_socket=launched.tmux_socket,
         tmux_target=launched.tmux_target,
         reattached=False,
+        resume=resume,
     )
+
+
+async def _write_cli_startup_instructions(
+    client: httpx.AsyncClient, session_id: str, bridge_dir: Path
+) -> None:
+    """Resolve the session's authored startup text for a CLI fallback launch."""
+    from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
+    from omnigent.runner.native.orchestration import (
+        _native_startup_instructions,
+        _native_startup_instructions_from_spec,
+        _resolve_sub_agent_spec_entry,
+    )
+
+    try:
+        snapshot = await _fetch_antigravity_session(client, session_id)
+        agent_id = snapshot.get("agent_id")
+        with TemporaryDirectory(prefix="omnigent-agy-instructions-") as tmp_dir:
+            entry = (
+                await _resolve_agent_spec_from_server(
+                    client, _AgentSpecCache(Path(tmp_dir)), agent_id, session_id=session_id
+                )
+                if isinstance(agent_id, str) and agent_id
+                else None
+            )
+            sub_agent_name = snapshot.get("sub_agent_name")
+            if entry is not None and isinstance(sub_agent_name, str) and sub_agent_name:
+                entry = _resolve_sub_agent_spec_entry(entry, sub_agent_name)
+            instructions = await _native_startup_instructions(
+                entry, client, session_id, workspace=Path.cwd().resolve()
+            )
+    except (
+        httpx.HTTPError,
+        RuntimeError,
+        click.ClickException,
+        OSError,
+        ValueError,
+        ExtractionError,
+        OmnigentError,
+        yaml.YAMLError,
+    ) as error:
+        _logger.warning(
+            "Could not resolve Antigravity startup instructions (%s)",
+            type(error).__name__,
+            extra={"session_id": session_id},
+        )
+        click.echo(
+            "Warning: Could not load your agent's startup instructions. "
+            "Continuing with framework guidance; retry the launch to apply your instructions.",
+            err=True,
+        )
+        instructions = _native_startup_instructions_from_spec(None)
+    try:
+        await asyncio.to_thread(write_agent_instructions, bridge_dir, instructions)
+    except (OSError, ValueError) as error:
+        _logger.warning(
+            "Could not write Antigravity startup instructions (%s)",
+            type(error).__name__,
+            extra={"session_id": session_id},
+        )
+        click.echo(
+            "Warning: Could not refresh Antigravity startup instructions. "
+            "Continuing; the agent may be missing its configured guidance.",
+            err=True,
+        )
 
 
 async def _launch_and_record(
@@ -990,6 +1059,8 @@ async def _launch_and_record(
     # ``seed_isolated_agy_home`` — in the isolated dir agy actually reads under
     # ``--gemini_dir``. Seeding the real ``~/.gemini`` marker as well would write
     # the user's tree for a file this launch never reads.
+    from omnigent.autocompact import resolve_effective_autocompact_tokens
+
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=conversation_id if resume else None,
@@ -999,6 +1070,7 @@ async def _launch_and_record(
         headless=headless,
         extra_args=antigravity_args,
         log_dir=bridge_dir,
+        autocompact_tokens=resolve_effective_autocompact_tokens(session_id=session_id),
     )
     # Scope agy to a per-session isolated Gemini dir, exactly as the runner-owned
     # launch does. agy has no --mcp-config flag and ignores every ANTIGRAVITY_* env
@@ -1016,6 +1088,7 @@ async def _launch_and_record(
             trusted_workspace=Path.cwd().resolve(),
         ),
     }
+    await _write_cli_startup_instructions(client, session_id, bridge_dir)
     # agy's feedback survey shares its "esc to cancel" footer with the running-turn
     # marker, so a web turn injected into this CLI-launched session while the survey
     # is up would be silently lost (#1494). Disable it in the isolated dir agy reads
@@ -1132,6 +1205,7 @@ async def _attach_terminal(
                 auth=None,
                 session_id=prepared.session_id,
                 bridge_dir=prepared.bridge_dir,
+                resume=prepared.resume,
             ),
             name="antigravity-native-rpc-reader",
         )

@@ -46,7 +46,14 @@ fi
 warm_up() {
   [ -n "$repo" ] || { echo "uv warm-up skipped: no omnigent checkout under /home/user" >> "$log"; return; }
   local started=$SECONDS rc=0
-  (cd "$repo" && OMNIGENT_SKIP_WEB_UI=true timeout -k 10 "$warm_up_seconds" \
+  # uv.toml's link-mode = "copy" only applies to what uv installs from now on: a venv built before
+  # it holds hard-linked files, which the Claude sandbox's trusted-runtime check refuses ("mutable
+  # hard-link alias"), so rebuild such a venv as copies.
+  if [ -d "$repo/.venv/lib" ] && [ -n "$(find "$repo/.venv/lib" -type f -links +1 -print -quit 2>/dev/null)" ]; then
+    rm -rf "$repo/.venv"
+    echo "rebuilt a hard-linked .venv as copies" >> "$log"
+  fi
+  (cd "$repo" && UV_LINK_MODE=copy OMNIGENT_SKIP_WEB_UI=true timeout -k 10 "$warm_up_seconds" \
     uv sync --locked --extra all --group test --group lint) >/dev/null 2>&1 || rc=$?
   case $rc in
     0) echo "uv warm-up done in $((SECONDS - started)) s" >> "$log" ;;
@@ -59,8 +66,25 @@ warm_up &
 { $sudo apt-get update -qq && $sudo apt-get install -y -qq bubblewrap openssh-client >/dev/null; } \
   || echo "apt-get failed" >> "$log"
 uv tool install -q pre-commit || echo "uv tool install pre-commit failed" >> "$log"
+# the git hooks (.pre-commit-config.yaml's pre-commit and pre-push types), so a cloud session's commits run them
+[ -n "$repo" ] && { (cd "$repo" && pre-commit install >/dev/null 2>&1) || echo "pre-commit install failed" >> "$log"; }
 # from npm: the mise.run installer left no mise in the cloud image
 command -v mise >/dev/null || npm install -g -s @jdxcode/mise || echo "npm install mise failed" >> "$log"
+# gh-quota's logging shim ahead of the image's gh, so every session logs its gh calls by caller: the pack's two
+# files at a pinned commit (github-v0.1.1; move the commit and both sums together), checked against their sums.
+# `install` wants ~/.local/bin ahead of /usr/local/bin, as session shells have it.
+ghq=c08d02c488c50fc5aa6dce31b59471e7cb41a6ae
+ghq_src=${CLOUD_SETUP_GH_QUOTA:-https://raw.githubusercontent.com/kzarzycki/agent-skills/$ghq/github/skills/gh-quota/scripts}
+gh_quota() {
+  local d="$HOME/.local/share/gh-quota" t f; t=$(mktemp -d)
+  for f in gh gh_quota.py; do curl -fsSL -o "$t/$f" "$ghq_src/$f" || return 1; done
+  (cd "$t" && sha256sum -c -) <<'EOF' || return 1
+31c9eeae51cf1fc772ccdea078384e6219d2d67f608e86d771a7de8130ff2a65  gh
+2f2b0d4b5adb627ef3087765e76cbe411cd19ffdb6e099a76dd8af2d8ae16417  gh_quota.py
+EOF
+  mkdir -p "$d" && cp "$t/gh" "$t/gh_quota.py" "$d/" && PATH="$HOME/.local/bin:$PATH" python3 "$d/gh_quota.py" install
+}
+gh_quota >/dev/null 2>&1 || echo "gh-quota shim install failed" >> "$log"
 wait
 missing=""
 uv_ok || missing=" uv"

@@ -51,8 +51,14 @@ from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.debug_logging import current_session_id_scope
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
 from omnigent.host_sleep import HostSleepWatch
+from omnigent.inner.egress.ask_owner import (
+    DEFAULT_EGRESS_HOLD_SECONDS,
+    HOLD_TIMEOUT_REASON,
+    AskDecision,
+)
 from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
@@ -67,6 +73,7 @@ from omnigent.server.schemas import (
     CompletedEvent,
     CreatedEvent,
     CreateResponseRequest,
+    EgressAskOwnerRequestEvent,
     ElicitationRequestEvent,
     ElicitationRequestParams,
     ElicitationResolvedEvent,
@@ -108,6 +115,11 @@ _HEARTBEAT_INTERVAL_S = 15.0
 # (which has its own SIGKILL escalation at
 # ``_RELEASE_GRACE_S = 5.0`` in process_manager.py).
 _SHUTDOWN_GRACE_S = 4.5
+
+# Timeout grace added to the runner's egress hold budget so the runner's
+# broker hold finishes first and delivers a decision before the harness times out.
+_EGRESS_ASK_RELAY_GRACE_S = 5.0
+_EGRESS_ASK_TIMEOUT_S = DEFAULT_EGRESS_HOLD_SECONDS + _EGRESS_ASK_RELAY_GRACE_S
 
 # Timeout for the policy evaluation round-trip (harness → runner →
 # Omnigent server → runner → harness). Held at one day (86400s) — matching
@@ -338,9 +350,12 @@ class SessionEndedEvent(BaseModel):
     so a harness whose agent holds state outside the runner may end it.
 
     :param type: Event discriminator; always ``"session_ended"``.
+    :param remote_session_id: Optional external/cloud session id known to the server,
+        e.g. ``"session_01..."``, forwarded so the bridge can end it even after an idle exit.
     """
 
     type: Literal["session_ended"]
+    remote_session_id: str | None = None
 
 
 class ToolResultEvent(BaseModel):
@@ -438,6 +453,19 @@ class PolicyVerdictEvent(BaseModel):
     data: dict[str, Any] | None = None
 
 
+class EgressAskOwnerDecisionEvent(BaseModel):
+    """Downward ``egress_ask_owner_decision`` event — deliver an egress approval result.
+
+    Resolves the parked Future on whichever in-flight turn has a matching
+    ``request_id``. Stale ids silently no-op.
+    """
+
+    type: Literal["egress_ask_owner_decision"]
+    request_id: str
+    allowed: bool
+    reason: str = ""
+
+
 # Discriminated union of every downward event the harness accepts on
 # ``POST /v1/sessions/{conversation_id}/events``. FastAPI / Pydantic
 # v2 dispatches by the ``type`` field at request-validation time;
@@ -449,7 +477,8 @@ InboundEventRequest = Annotated[
     | SessionEndedEvent
     | ToolResultEvent
     | ApprovalEvent
-    | PolicyVerdictEvent,
+    | PolicyVerdictEvent
+    | EgressAskOwnerDecisionEvent,
     Field(discriminator="type"),
 ]
 
@@ -517,6 +546,9 @@ class TurnContext:
         # Populated by ``evaluate_policy``; resolved by the
         # ``policy_verdict`` /events handler.
         self._pending_policy_evaluations: dict[str, asyncio.Future[PolicyVerdictPayload]] = {}
+        # ``request_id`` → Future[AskDecision], populated by ``ask_egress_owner``
+        # and resolved by the ``egress_ask_owner_decision`` /events handler.
+        self._pending_egress_asks: dict[str, asyncio.Future[AskDecision]] = {}
         # In-band injections (steering, async completions) the
         # scaffold's ``message`` /events handler pushes here when
         # ``previous_response_id`` matches this turn. Subclass
@@ -847,6 +879,55 @@ class TurnContext:
         future.set_result(verdict)
         return True
 
+    async def ask_egress_owner(
+        self,
+        request_id: str,
+        method: str,
+        host: str,
+        path: str,
+        *,
+        timeout_seconds: float = _EGRESS_ASK_TIMEOUT_S,
+    ) -> AskDecision:
+        """Emit an egress ask-owner request and park until the runner replies.
+
+        Fails closed on timeout. Always cleans up pending state.
+        """
+        future: asyncio.Future[AskDecision] = asyncio.get_running_loop().create_future()
+        self._pending_egress_asks[request_id] = future
+        self._pending_human_waits += 1
+        _logger.info("Egress ask-owner %s requested (%s %s%s)", request_id, method, host, path)
+        self.emit(
+            EgressAskOwnerRequestEvent(
+                type="egress_ask_owner.requested",
+                request_id=request_id,
+                method=method,
+                host=host,
+                path=path,
+            )
+        )
+        try:
+            decision = await asyncio.wait_for(future, timeout=timeout_seconds)
+            _logger.info("Egress ask-owner %s resolved: allowed=%s", request_id, decision.allowed)
+            return decision
+        except TimeoutError:
+            _logger.warning(
+                "Egress ask-owner %s timed out after %.1fs; failing closed",
+                request_id,
+                timeout_seconds,
+            )
+            return AskDecision(False, HOLD_TIMEOUT_REASON)
+        finally:
+            self._pending_egress_asks.pop(request_id, None)
+            self._pending_human_waits -= 1
+
+    def _complete_egress_ask(self, request_id: str, decision: AskDecision) -> bool:
+        """Internal: resolve a pending egress ask-owner Future."""
+        future = self._pending_egress_asks.get(request_id)
+        if future is None or future.done():
+            return False
+        future.set_result(decision)
+        return True
+
     def _push_injection(self, request: CreateResponseRequest) -> None:
         """
         Internal: push an injection request onto the queue.
@@ -874,6 +955,9 @@ class TurnContext:
         for policy_future in self._pending_policy_evaluations.values():
             if not policy_future.done():
                 policy_future.cancel()
+        for egress_future in self._pending_egress_asks.values():
+            if not egress_future.done():
+                egress_future.cancel()
 
 
 # Long enough for a harness's reason, short enough for one row of the /mcp panel.
@@ -980,7 +1064,7 @@ class HarnessApp:
         # shutdown started.
         self._shutting_down = asyncio.Event()
 
-    async def on_session_ended(self) -> None:
+    async def on_session_ended(self, *, remote_session_id: str | None = None) -> None:
         """
         Subclass hook for a ``session_ended`` event; the base implementation is a no-op.
         """
@@ -1429,7 +1513,16 @@ class HarnessApp:
         if isinstance(body, InterruptEvent):
             return await self._handle_interrupt_event()
         if isinstance(body, SessionEndedEvent):
-            await self.on_session_ended()
+            with current_session_id_scope(conversation_id):
+                try:
+                    await self.on_session_ended(remote_session_id=body.remote_session_id)
+                except OmnigentError:
+                    raise
+                except Exception as exc:
+                    raise OmnigentError(
+                        str(exc) or "session-ended notice failed",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    ) from exc
             return Response(status_code=204)
         if isinstance(body, ToolResultEvent):
             return await self._handle_tool_result_event(body)
@@ -1439,6 +1532,8 @@ class HarnessApp:
             )
         if isinstance(body, PolicyVerdictEvent):
             return await self._handle_policy_verdict_event(body)
+        if isinstance(body, EgressAskOwnerDecisionEvent):
+            return await self._handle_egress_ask_owner_decision_event(body)
         # Pydantic's discriminated-union validator should reject
         # unknown variants before we reach this branch; if it ever
         # falls through, fail loud rather than silently no-op.
@@ -1519,6 +1614,22 @@ class HarnessApp:
             _logger.warning(
                 "Policy verdict %s matched no pending evaluation (%d in-flight turns)",
                 body.evaluation_id,
+                len(self._in_flight),
+            )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    async def _handle_egress_ask_owner_decision_event(
+        self, body: EgressAskOwnerDecisionEvent
+    ) -> Response:
+        """Apply an :class:`EgressAskOwnerDecisionEvent` to the matching parked turn."""
+        decision = AskDecision(allowed=body.allowed, reason=body.reason)
+        for ctx in self._in_flight.values():
+            if ctx._complete_egress_ask(body.request_id, decision):
+                break
+        else:
+            _logger.debug(
+                "Egress ask-owner decision %s matched no pending request (%d in-flight turns)",
+                body.request_id,
                 len(self._in_flight),
             )
         return Response(status_code=status.HTTP_204_NO_CONTENT)

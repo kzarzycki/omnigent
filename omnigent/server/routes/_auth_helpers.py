@@ -33,9 +33,11 @@ from omnigent.server.auth import (
     AuthProvider,
     effective_admin,
     local_single_user_enabled,
+    session_admin,
 )
 from omnigent.server.permissions import (
     check_session_access,
+    conversation_parent_id,
     resolved_allows,
     resolved_level,
 )
@@ -43,6 +45,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 _LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
+_UNSET = object()
 
 
 def _require_persisted_session_id(conversation_id: str) -> None:
@@ -64,6 +67,35 @@ def get_user_id(
     if auth_provider is None:
         return None
     return auth_provider.get_user_id(request)
+
+
+def require_human_caller(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    *,
+    action: str,
+) -> None:
+    """Refuse a request an agent's runner made, so only the signed-in person can do ``action``.
+
+    A runaway agent holds its runner's credentials: a bearer minted for the runner (which
+    signs in as the session owner), and the tunnel-token and source-session headers it adds
+    to its own calls. None of them may lift a circuit-breaker fence, snooze it or loosen its
+    limits.
+
+    :param request: The incoming request.
+    :param auth_provider: The server's auth provider; ``None`` when auth is off.
+    :param action: What the caller tried, e.g. ``"Resuming a fenced session"``.
+    :raises OmnigentError: 403 when the request carries a runner credential.
+    """
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    if request_from_agent(request) or (
+        auth_provider is not None and auth_provider.is_runner_credential(request)
+    ):
+        raise OmnigentError(
+            f"{action} is reserved for the session's owner; an agent's runner cannot do it",
+            code=ErrorCode.FORBIDDEN,
+        )
 
 
 def attribution_user(user_id: str | None) -> str | None:
@@ -88,6 +120,7 @@ def is_session_owner(
     *,
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
+    known_user_grant_level: int | object | None = _UNSET,
 ) -> bool:
     """Whether *user_id* holds the owner grant on *conversation*'s root session.
 
@@ -99,12 +132,16 @@ def is_session_owner(
     :param conversation: The session to check, e.g. a side chat's parent.
     :param auth_provider: The server's auth provider, ``None`` when auth is off.
     :param permission_store: Store for grant lookups, or ``None``.
+    :param known_user_grant_level: Direct grant level already resolved for
+        ``(user_id, conversation.id)`` when ``conversation`` is a root session.
     :returns: ``True`` for the owner of the session's root.
     """
     if auth_provider is None or permission_store is None:
         return True
     if user_id is None:
         return False
+    if known_user_grant_level is not _UNSET and conversation.parent_conversation_id is None:
+        return isinstance(known_user_grant_level, int) and known_user_grant_level >= LEVEL_OWNER
     grant = permission_store.get(user_id, conversation.root_conversation_id)
     return grant is not None and grant.level >= LEVEL_OWNER
 
@@ -286,6 +323,8 @@ class SessionAccess:
 
     level: int | None
     conversation: Conversation | None
+    user_grant_level: int | None = None
+    conversation_verified: bool = False
 
 
 def require_access_and_level_sync(
@@ -294,6 +333,8 @@ def require_access_and_level_sync(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    load_conversation: bool = True,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
 
@@ -319,8 +360,11 @@ def require_access_and_level_sync(
         3=manage, 4=owner).
     :param permission_store: Permission store, or ``None`` to skip auth.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param load_conversation: When ``False``, non-admin callers verify
+        existence and parent delegation via a single PK lookup without loading
+        metadata or labels (``SessionAccess.conversation`` stays ``None``).
     :returns: A :class:`SessionAccess` with the level and (for non-admin
-        callers) the fetched conversation.
+        callers when ``load_conversation=True``) the fetched conversation.
     :raises OmnigentError: 401 unauthenticated, 403 insufficient level,
         404 no access at all / conversation not found.
     """
@@ -348,17 +392,32 @@ def require_access_and_level_sync(
         # check_session_access's admin short-circuit, which never reads the
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
-        if effective_admin(access.is_admin):
-            return SessionAccess(level=level, conversation=None)
-
-        conv = conversation_store.get_conversation(conversation_id)
-        if conv is None:
-            raise OmnigentError(
-                "Conversation not found",
-                code=ErrorCode.NOT_FOUND,
+        if session_admin(access.is_admin):
+            return SessionAccess(
+                level=level,
+                conversation=None,
+                user_grant_level=access.user_grant_level,
+                conversation_verified=False,
             )
 
-        if conv.parent_conversation_id is None:
+        conv: Conversation | None = None
+        if load_conversation:
+            conv = conversation_store.get_conversation(conversation_id)
+            if conv is None:
+                raise OmnigentError(
+                    "Conversation not found",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            parent_id = conv.parent_conversation_id
+        else:
+            exists, parent_id = conversation_parent_id(conversation_store, conversation_id)
+            if not exists:
+                raise OmnigentError(
+                    "Conversation not found",
+                    code=ErrorCode.NOT_FOUND,
+                )
+
+        if parent_id is None:
             # Top-level session: the access-governing grant lives on this same
             # conversation, so reuse the rows already fetched — no extra reads.
             allowed = resolved_allows(access, required_level)
@@ -368,21 +427,26 @@ def require_access_and_level_sync(
             # and the parent's grants are a different conversation's rows.
             allowed = check_session_access(
                 user_id,
-                conv.parent_conversation_id,
+                parent_id,
                 required_level,
                 permission_store,
                 conversation_store,
             )
         if allowed:
-            return SessionAccess(level=level, conversation=conv)
+            return SessionAccess(
+                level=level,
+                conversation=conv,
+                user_grant_level=access.user_grant_level,
+                conversation_verified=True,
+            )
 
         # Denied — distinguish "has some access but not enough" (403) from
         # "no access at all" (404, to avoid leaking session existence).
-        if conv.parent_conversation_id is None:
+        if parent_id is None:
             has_any = resolved_allows(access, 1)
         else:
             has_any = check_session_access(
-                user_id, conv.parent_conversation_id, 1, permission_store, conversation_store
+                user_id, parent_id, 1, permission_store, conversation_store
             )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))

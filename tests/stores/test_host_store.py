@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
 from sqlalchemy import event, insert, update
@@ -14,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import SqlHost, SqlUser, current_workspace_id, workspace_scope
+from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine, now_epoch, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -1065,6 +1068,101 @@ def test_online_host_ids_empty_input_skips_query(host_store: HostStore) -> None:
     assert host_store.online_host_ids([]) == set()
 
 
+def test_online_host_ids_caches_and_invalidates_on_disconnect_and_staleness(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``online_host_ids`` caches per host, invalidates on mutations, and enforces TTL."""
+    from sqlalchemy import event
+
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.stores import host_store as host_store_module
+
+    mono = [100.0]
+    epoch = [now_epoch()]
+    host_store._online_cache_clock = lambda: mono[0]
+    monkeypatch.setattr(host_store_module, "now_epoch", lambda: epoch[0])
+
+    h1 = "2fd786c75c03cfbbec099a6820c08b62"
+    h2 = "1b82e794a2b66c37d902e663a89e0d91"
+    h_bob = "9c3a7e12d4b84a129901f23456789abc"
+    host_store.upsert_on_connect(h1, "host-one", "alice@example.com")
+    host_store.upsert_on_connect(h2, "host-two", "alice@example.com")
+
+    selects: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if statement.lstrip().lower().startswith("select"):
+            selects.append(statement)
+
+    event.listen(host_store._engine, "before_cursor_execute", record)
+    try:
+        # First call populates cache for h1.
+        assert host_store.online_host_ids([h1]) == {h1}
+        assert len(selects) == 1
+
+        # Repeated call hits cache (0 DB queries).
+        assert host_store.online_host_ids([h1]) == {h1}
+        assert len(selects) == 1
+
+        # Partial miss queries only h2, then both are cached.
+        assert host_store.online_host_ids([h1, h2]) == {h1, h2}
+        assert len(selects) == 2
+        assert host_store.online_host_ids([h1, h2]) == {h1, h2}
+        assert len(selects) == 2
+
+        # Disconnect invalidates h1 immediately without waiting for cache TTL.
+        host_store.set_offline(h1)
+        selects.clear()
+        assert host_store.online_host_ids([h1, h2]) == {h2}
+        assert len(selects) == 1
+
+        # Reconnecting a cached-offline host invalidates immediately via upsert_on_connect.
+        host_store.upsert_on_connect(h1, "host-one", "alice@example.com")
+        selects.clear()
+        assert host_store.online_host_ids([h1]) == {h1}
+        assert len(selects) == 1
+
+        # Deleting a cached-online host invalidates immediately via delete_host.
+        host_store.delete_host(h1)
+        selects.clear()
+        assert host_store.online_host_ids([h1]) == set()
+        assert len(selects) == 1
+
+        # Even while cached within TTL, crossing HOST_LIVENESS_TTL_S flips h2 offline.
+        epoch[0] += HOST_LIVENESS_TTL_S + 1
+        assert host_store.online_host_ids([h2]) == set()
+        assert len(selects) == 1
+
+        # Re-heartbeating invalidates and brings h2 back online immediately.
+        host_store.heartbeat(h2)
+        selects.clear()
+        assert host_store.online_host_ids([h2]) == {h2}
+        assert len(selects) == 1
+
+        # Advancing monotonic clock past TTL forces a fresh DB read.
+        mono[0] += host_store._online_cache_ttl_s + 1.0
+        assert host_store.online_host_ids([h2]) == {h2}
+        assert len(selects) == 2
+
+        # SqlAlchemyAccountStore.delete_user invalidates cached hosts via shared engine.
+        accounts = SqlAlchemyAccountStore(db_uri)
+        accounts.create_user_with_password("admin@example.com", "pw-hash", is_admin=True)
+        accounts.create_user_with_password("bob@example.com", "pw-hash", is_admin=False)
+        host_store.upsert_on_connect(h_bob, "host-bob", "bob@example.com")
+        assert host_store.online_host_ids([h_bob]) == {h_bob}
+        selects.clear()
+        assert host_store.online_host_ids([h_bob]) == {h_bob}
+        assert len(selects) == 0
+        assert accounts.delete_user("bob@example.com") is True
+        selects.clear()
+        assert host_store.online_host_ids([h_bob]) == set()
+        assert len(selects) == 1
+    finally:
+        event.remove(host_store._engine, "before_cursor_execute", record)
+
+
 def test_host_is_live_boundary_is_inclusive() -> None:
     """
     Verify the freshness boundary at exactly the TTL counts as live.
@@ -2002,6 +2100,71 @@ def test_managed_sandbox_reaper_pages_and_compare_clear_span_workspaces(
     assert [(workspace_id, host.host_id) for workspace_id, host in remaining] == [(22, host_22)]
 
 
+@pytest.mark.parametrize(
+    ("slot", "index_name"),
+    [
+        ("sandbox_id", "ix_hosts_sandbox_scan"),
+        ("terminating_sandbox_id", "ix_hosts_terminating_sandbox_scan"),
+    ],
+)
+def test_managed_sandbox_reaper_mysql_deep_page_seeks_to_the_cursor(
+    db_uri: str, slot: str, index_name: str
+) -> None:
+    """On MySQL a reaper page deep in either sandbox-id slot examines O(limit) rows."""
+    store = HostStore(db_uri)
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    list_page = (
+        store.list_current_managed_sandbox_hosts_page
+        if slot == "sandbox_id"
+        else store.list_terminating_managed_sandbox_hosts_page
+    )
+    now = now_epoch()
+    # Six hosts share each sandbox ID, two per workspace, so the deep page starts inside
+    # an equal (sandbox ID, workspace) prefix and then crosses workspaces and sandbox IDs.
+    rows = [
+        {
+            "workspace_id": 1 + index % 6 // 2,
+            "host_id": uuid.UUID(int=index + 1).hex,
+            "user_id": "alice@example.com",
+            "name": f"managed-{index}",
+            "status": encode_host_status("offline"),
+            "created_at": now,
+            "updated_at": now,
+            "sandbox_provider": "modal",
+            slot: f"sb-{index // 6:04d}",
+        }
+        for index in range(600)
+    ]
+    with store._engine.begin() as connection:
+        connection.execute(insert(SqlHost), rows)
+        connection.exec_driver_sql("ANALYZE TABLE hosts").all()
+    keys = sorted((row[slot], row["workspace_id"], row["host_id"]) for row in rows)
+    workspace_id, last = list_page(after=None, limit=499)[-1]
+    cursor = (getattr(last, slot), workspace_id, last.host_id)
+    assert cursor == keys[498]
+    plans: list[str] = []
+
+    def explain(conn: Any, _cursor: object, statement: str, params: object, *_: object) -> None:
+        if statement.startswith("SELECT hosts.") and "LIMIT" in statement:
+            plans.append(conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, params).scalar_one())
+
+    event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        page = list_page(after=cursor, limit=50)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", explain)
+
+    walked = [(getattr(host, slot), workspace, host.host_id) for workspace, host in page]
+    assert walked == keys[499:549]
+    assert len(plans) == 1
+    assert f"Index range scan on hosts using {index_name}" in plans[0], plans[0]
+    examined = [
+        float(value) for value in re.findall(r"actual time=[^)]*? rows=([\d.]+)", plans[0])
+    ]
+    assert examined and max(examined) <= 51, plans[0]
+
+
 def test_detach_and_resume_rearm_are_atomic_competitors(db_uri: str) -> None:
     store = HostStore(db_uri)
     host_id = "2bc4d1fa28934f579ae62b6d40b23e53"
@@ -2438,3 +2601,106 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_external_host_token_mint_rotate_revoke_and_isolation(db_uri: str) -> None:
+    """External host tokens are non-expiring, host-scoped, revocable, and isolated."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    store = HostStore(db_uri)
+    host_id = "11111111222233334444555566667777"
+    other_host_id = "8888888899990000aaaabbbbccccdddd"
+
+    # Minting pre-registers an offline external host with no expiry.
+    created = store.set_host_token(host_id, "alice@example.com", "tok-v1", name="build-box")
+    assert created.host_id == host_id
+    assert created.user_id == "alice@example.com"
+    assert created.sandbox_id is None
+    assert created.sandbox_provider is None
+
+    # Tunnel resolution succeeds for the exact host_id and fails for another host_id.
+    resolved = store.resolve_tunnel_token(host_id, "tok-v1")
+    assert resolved is not None
+    assert resolved.user_id == "alice@example.com"
+    assert store.resolve_tunnel_token(other_host_id, "tok-v1") is None
+    assert store.resolve_tunnel_token(host_id, "wrong-token") is None
+
+    # Managed-sandbox launch-token resolver MUST reject external host tokens.
+    assert store.resolve_launch_token(host_id, "tok-v1") is None
+
+    # Revalidates atomically on connect.
+    connected = store.upsert_on_connect(
+        host_id=host_id,
+        name="build-box",
+        user_id="alice@example.com",
+        managed_token="tok-v1",
+    )
+    assert connected.status == "online"
+
+    # Heartbeat advances updated_at for an active external host token.
+    future_ts = connected.updated_at + 120
+    store.heartbeat(host_id, managed_token="tok-v1", observed_at=future_ts)
+    refreshed = store.get_host(host_id)
+    assert refreshed is not None and refreshed.updated_at == future_ts
+
+    # Rotation atomically invalidates the previous token.
+    store.set_host_token(host_id, "alice@example.com", "tok-v2")
+    assert store.resolve_tunnel_token(host_id, "tok-v1") is None
+    assert store.resolve_tunnel_token(host_id, "tok-v2") is not None
+
+    # Another user cannot rotate or revoke the token.
+    with pytest.raises(OmnigentError) as exc_info:
+        store.set_host_token(host_id, "bob@example.com", "hijack")
+    assert exc_info.value.code is ErrorCode.FORBIDDEN
+    with pytest.raises(OmnigentError) as exc_info:
+        store.revoke_host_token(host_id, "bob@example.com")
+    assert exc_info.value.code is ErrorCode.FORBIDDEN
+
+    # Revocation clears the token immediately and stops heartbeats.
+    assert store.revoke_host_token(host_id, "alice@example.com") is True
+    assert store.resolve_tunnel_token(host_id, "tok-v2") is None
+    before_revoked_hb = store.get_host(host_id)
+    assert before_revoked_hb is not None
+    store.heartbeat(host_id, managed_token="tok-v2", observed_at=future_ts + 120)
+    after_revoke = store.get_host(host_id)
+    assert after_revoke is not None and after_revoke.updated_at == before_revoked_hb.updated_at
+    with pytest.raises(ValueError, match="no longer valid"):
+        store.upsert_on_connect(
+            host_id=host_id,
+            name="build-box",
+            user_id="alice@example.com",
+            managed_token="tok-v2",
+        )
+
+    # Managed sandbox hosts cannot be overwritten or revoked via external host token APIs.
+    sandbox_host_id = "abcdef0123456789abcdef0123456789"
+    store.register_managed_host(
+        host_id=sandbox_host_id,
+        name="sandbox-1",
+        user_id="alice@example.com",
+        token="sandbox-tok",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now_epoch() + 3600,
+    )
+    with pytest.raises(OmnigentError) as exc_info:
+        store.set_host_token(sandbox_host_id, "alice@example.com", "override")
+    assert exc_info.value.code is ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError) as exc_info:
+        store.revoke_host_token(sandbox_host_id, "alice@example.com")
+    assert exc_info.value.code is ErrorCode.CONFLICT
+    assert store.resolve_launch_token(sandbox_host_id, "sandbox-tok") is not None
+
+    # A reaped managed sandbox row (sandbox_id cleared, sandbox_provider still set)
+    # must be rejected by resolve_tunnel_token just like resolve_launch_token.
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlHost
+
+    with store._session("test_reap_sandbox_id") as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == sandbox_host_id).values(sandbox_id=None)
+        )
+        session.commit()
+    assert store.resolve_launch_token(sandbox_host_id, "sandbox-tok") is None
+    assert store.resolve_tunnel_token(sandbox_host_id, "sandbox-tok") is None

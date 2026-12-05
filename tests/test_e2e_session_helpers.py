@@ -544,6 +544,7 @@ def _sized_json_response_body(size_bytes: int, character: str) -> str:
         ],
     ],
 )
+@pytest.mark.usefixtures("default_recursion_limit")
 def test_redacted_response_text_omits_unsafe_bodies(
     body: str, expected_bytes: int | None, omitted: bool
 ) -> None:

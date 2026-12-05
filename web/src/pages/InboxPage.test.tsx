@@ -25,12 +25,21 @@ import {
   MARKDOWN_QUESTION_PAYLOAD,
 } from "@/test/markdownQuestionFixture";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
+import type * as InboxPaletteCommandsModule from "./inboxPaletteCommands";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import {
+  chooseSettingValue,
+  expectSetting,
+  registeredPaletteCommands,
+} from "@/test/paletteCommands";
 import type { ComponentProps } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
+import { resumeTrip, stopTrip, type CircuitBreakerCardData } from "@/lib/circuitBreakerApi";
 import type { Suggestion } from "@/lib/proactiveInbox";
+import * as proactiveInboxApi from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
@@ -52,6 +61,7 @@ import {
   resetReadStateForTests,
   seedReadState,
 } from "@/hooks/useUnseenConversations";
+import { getSeenCommentIds } from "@/hooks/useSeenComments";
 
 // Keep real controls for native delivery and directory grants.
 vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
@@ -91,7 +101,20 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
   useConversations: vi.fn(),
 }));
 vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
+// Counts renders of the Inbox's ⌘K commands, which render nothing themselves.
+const inboxPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
+vi.mock("./inboxPaletteCommands", async (importOriginal) => {
+  const original = await importOriginal<typeof InboxPaletteCommandsModule>();
+  return {
+    ...original,
+    InboxPaletteCommands: (props: Parameters<typeof original.InboxPaletteCommands>[0]) => {
+      inboxPaletteCommands.renders += 1;
+      return original.InboxPaletteCommands(props);
+    },
+  };
+});
 vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
+vi.mock("@/lib/circuitBreakerApi", () => ({ resumeTrip: vi.fn(), stopTrip: vi.fn() }));
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
 const advisor = vi.hoisted(() => ({
@@ -113,6 +136,10 @@ vi.mock("@/hooks/useProactiveAgentSettings", () => ({
   }),
 }));
 vi.mock("@/hooks/useCommentInbox", () => ({ useCommentInbox: vi.fn() }));
+vi.mock("@/lib/proactiveInbox", async (importActual) => ({
+  ...(await importActual<typeof proactiveInboxApi>()),
+  listSuggestions: vi.fn(),
+}));
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
@@ -185,13 +212,17 @@ function commentInboxStub(overrides: Partial<CommentInbox> = {}): CommentInbox {
 function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   taskDetailsEnabled = false,
+  features: Record<string, boolean> = {},
 ) {
   // Fresh client per render so cached queries never leak between tests. A
   // fresh element per render too: React skips an identical element object.
   const tree = () => (
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider
-        info={{ ...FALLBACK_SERVER_INFO, features: { automations_v2: taskDetailsEnabled } }}
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { automations_v2: taskDetailsEnabled, ...features },
+        }}
       >
         <SidebarDataProvider>
           <MemoryRouter>
@@ -271,7 +302,7 @@ beforeEach(() => {
   vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(proactiveInboxStub());
   vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
   vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(commentInboxStub());
-  vi.mocked(sessionsApi.getSession).mockResolvedValue({
+  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
     pendingElicitations: [],
   } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
   vi.mocked(sessionsApi.approve).mockResolvedValue(
@@ -328,7 +359,7 @@ describe("InboxPage question cards", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([conversation()]),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("question_md", "Pick a path", {
           policy_name: "sys_ask_user_question",
@@ -389,7 +420,7 @@ describe("InboxPage approval items", () => {
     // elicitation becomes a card; the first card is expanded by default.
     const row = conversation({ id: "sess_1", title: "My Session" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this dangerous op?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -412,7 +443,7 @@ describe("InboxPage approval items", () => {
     renderPage();
 
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
-    expect(sessionsApi.getSession).not.toHaveBeenCalled();
+    expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
   });
 
   it("collapses an item when its toggle is clicked and hides the card", async () => {
@@ -420,7 +451,7 @@ describe("InboxPage approval items", () => {
     // (otherwise-default-expanded) first item so its ApprovalCard unmounts.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Claude wants to call **Bash**")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -440,7 +471,7 @@ describe("InboxPage approval items", () => {
   it("keeps a question card's answers when its row is collapsed and reopened", async () => {
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_question", "Claude has questions", {
           ask_user_question: { questions: draftQuestions },
@@ -467,7 +498,7 @@ describe("InboxPage approval items", () => {
     const message = "Agent wants to call sys_os_shell('ls **/vendor/**'). Approve?";
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", message)],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -485,7 +516,7 @@ describe("InboxPage approval items", () => {
     // verdict through `approve()` to the resolve-target session.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     saveAskUserQuestionDraft("eli_1", draftSignature, unsentDraft);
@@ -507,7 +538,7 @@ describe("InboxPage approval items", () => {
     // until the server drops the prompt, so the session must not also read as unread.
     const row = unreadConversation({ pending_elicitations_count: 1 });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     vi.mocked(sessionsApi.approve).mockReturnValue(new Promise(() => {}));
@@ -524,7 +555,7 @@ describe("InboxPage approval items", () => {
   it("offers auto mode from a snapshot and sends the choice to the owning session", async () => {
     const row = conversation({ id: "parent" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_auto", "Claude needs permission", {
           target_session_id: "child",
@@ -548,7 +579,7 @@ describe("InboxPage approval items", () => {
     const row = conversation({ id: "sess_directory" });
     const directories = ["/worktrees/branch", "/mount/real-branch"];
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_directory", "Claude wants to call **Edit**", {
           permission_directories: directories,
@@ -599,7 +630,7 @@ describe("InboxPage approval items", () => {
       title: "Linked session",
       status: "idle",
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_q", "Question", {
           ask_user_question: {
@@ -630,7 +661,7 @@ describe("InboxPage approval items", () => {
     // returns to pending and the user can retry.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     vi.mocked(sessionsApi.approve).mockRejectedValue(new Error("nope"));
@@ -653,7 +684,7 @@ describe("InboxPage approval items", () => {
     // approve button reappears.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     const queryClient = new QueryClient({
@@ -678,7 +709,7 @@ describe("InboxPage approval items", () => {
     // Simulate a snapshot refresh that still lists the same elicitation
     // (hook retry re-parked it). Update the row's updated_at so the
     // query key changes, which triggers a refetch with fresh data.
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     const updatedRow = conversation({ id: "sess_1", updated_at: 1_700_000_001 });
@@ -709,7 +740,7 @@ describe("InboxPage approval items", () => {
     const snapshot = {
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
-    vi.mocked(sessionsApi.getSession).mockResolvedValue(snapshot);
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue(snapshot);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const tree = () => (
       <QueryClientProvider client={queryClient}>
@@ -727,7 +758,7 @@ describe("InboxPage approval items", () => {
     scroller.scrollTop = 120;
 
     let settle!: (value: typeof snapshot) => void;
-    vi.mocked(sessionsApi.getSession).mockReturnValue(
+    vi.mocked(sessionsApi.getSessionSlim).mockReturnValue(
       new Promise((resolve) => {
         settle = resolve;
       }),
@@ -736,7 +767,7 @@ describe("InboxPage approval items", () => {
       conversationsStub([conversation({ id: "sess_1", updated_at: 1_700_000_001 })]),
     );
     rerender(tree());
-    await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2));
 
     // Loading: the placeholder keeps the card.
     expect(screen.getByTestId("approval-card")).toBe(card);
@@ -764,7 +795,7 @@ describe("InboxPage approval items", () => {
     // not be read as fresh server data that clears the optimistic verdict.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -783,14 +814,65 @@ describe("InboxPage approval items", () => {
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded"),
     );
 
-    vi.mocked(sessionsApi.getSession).mockReturnValue(new Promise(() => {}));
+    vi.mocked(sessionsApi.getSessionSlim).mockReturnValue(new Promise(() => {}));
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([conversation({ id: "sess_1", updated_at: 1_700_000_001 })]),
     );
     rerender(tree());
-    await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2));
 
     expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded");
+  });
+
+  it("keeps card order and the expanded card when a lower session's updated_at ticks past the top", async () => {
+    // WHY: background activity bumps a session row's updated_at; the card the
+    // viewer is reading must not move or collapse because another one got newer.
+    const rowB = conversation({ id: "sess_b", updated_at: 1_700_000_200 });
+    const rowA = conversation({ id: "sess_a", updated_at: 1_700_000_100 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([rowB, rowA]));
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
+      async (id) =>
+        ({
+          pendingElicitations: [rawElicitation(`eli_${id}`, `Approve ${id}?`)],
+        }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>,
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = () => (
+      <QueryClientProvider client={queryClient}>
+        <SidebarDataProvider>
+          <MemoryRouter>
+            <InboxPage />
+          </MemoryRouter>
+        </SidebarDataProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree());
+    await screen.findByText("Approve sess_b?");
+    await screen.findByText("Approve sess_a?");
+    const order = () =>
+      screen
+        .getAllByTestId("inbox-item")
+        .map((el) => [
+          el.textContent?.includes("Approve sess_b?") ? "b" : "a",
+          el.getAttribute("data-expanded"),
+        ]);
+    expect(order()).toEqual([
+      ["b", "true"],
+      ["a", "false"],
+    ]);
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([rowB, { ...rowA, updated_at: 1_700_000_300 }]),
+    );
+    rerender(tree());
+
+    await waitFor(() =>
+      expect(vi.mocked(sessionsApi.getSessionSlim).mock.calls.length).toBeGreaterThan(2),
+    );
+    expect(order()).toEqual([
+      ["b", "true"],
+      ["a", "false"],
+    ]);
   });
 
   it("reconciles a re-parked prompt while another session's snapshot is loading", async () => {
@@ -799,7 +881,7 @@ describe("InboxPage approval items", () => {
     const rowA = conversation({ id: "sess_a", updated_at: 1_700_000_010 });
     const rowB = conversation({ id: "sess_b", updated_at: 1_700_000_000 });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([rowA, rowB]));
-    vi.mocked(sessionsApi.getSession).mockImplementation(
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
       async (id) =>
         ({
           pendingElicitations: [rawElicitation(`eli_${id}`, `Approve ${id}?`)],
@@ -823,7 +905,7 @@ describe("InboxPage approval items", () => {
     );
 
     // A's snapshot refreshes (still pending: re-parked) while B's stays in flight.
-    vi.mocked(sessionsApi.getSession).mockImplementation((id) =>
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation((id) =>
       id === "sess_b"
         ? new Promise(() => {})
         : (Promise.resolve({
@@ -850,7 +932,7 @@ describe("InboxPage approval items", () => {
     });
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -879,7 +961,7 @@ describe("InboxPage approval items", () => {
     // must target that session, not the row it surfaced under.
     const row = conversation({ id: "parent" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
       ],
@@ -899,7 +981,7 @@ describe("InboxPage approval items", () => {
     // not read as coming from a sub-agent.
     const row = conversation({ id: "parent" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_own", "Own approval?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -1445,10 +1527,10 @@ describe("InboxPage replies", () => {
     await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
   });
 
-  it("never sends on Enter with a touch pointer", async () => {
+  it("never sends on Enter in the mobile layout", async () => {
     const realMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({
-      matches: query === "(pointer: coarse)",
+      matches: query.includes("max-width"),
       media: query,
       onchange: null,
       addListener: () => {},
@@ -1545,6 +1627,50 @@ describe("InboxPage replies", () => {
     expect(box).toHaveValue("Ship it");
     expect(send).toBeDisabled();
     expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a sending reply's row and draft to Mark all as read, so a refusal can hand it back", async () => {
+    // WHY: the bulk action must not drop text whose POST may still fail.
+    const row = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({
+        items: [
+          {
+            row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
+            comment: {
+              id: "cm_1",
+              path: "src/app.ts",
+              body: "Please reconsider this line.",
+              created_by: "alice",
+              created_at: 1_700_000_000,
+              updated_at: 1_700_000_000_000,
+              status: "draft",
+            } as CommentInbox["items"][number]["comment"],
+          },
+        ],
+      }),
+    );
+    let refuse: (error: Error) => void = () => {};
+    vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      }),
+    );
+    renderPage();
+
+    await screen.findByTestId("inbox-unread");
+    const item = expandUnread();
+    const box = await typeAndSend(item, "Ship it");
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    expect(getSeenCommentIds().has("cm_1")).toBe(true);
+    expect(screen.getByTestId("inbox-unread")).toBe(item);
+    expect(box).toHaveValue("Ship it");
+    await act(async () => refuse(new Error("Policy denied the message.")));
+    expect(await within(item).findByRole("alert")).toHaveTextContent("Policy denied the message.");
+    expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue("Ship it");
+    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
   });
 
   it("keeps the draft and the row when the reply is refused", async () => {
@@ -1762,7 +1888,7 @@ describe("InboxPage recency groups", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([approvalRow, unreadRow]),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -1789,7 +1915,7 @@ describe("InboxPage filter tabs", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([approvalRow, unreadRow]),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -1812,6 +1938,8 @@ describe("InboxPage filter tabs", () => {
       "Awaiting response",
       "Unread",
       "All",
+      // Omni Advisor is on by default in these tests, so its tab follows the standard three.
+      "Omni Advisor",
     ]);
   });
 
@@ -1849,7 +1977,7 @@ describe("InboxPage filter tabs", () => {
         }),
       ]),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
@@ -1909,7 +2037,7 @@ it.each(
     const row = conversation();
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     let delivery = { state: "ready", attempt: "first", action: "accept" };
-    vi.mocked(sessionsApi.getSession).mockImplementation(
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
       async () =>
         ({
           pendingElicitations: [
@@ -1976,7 +2104,7 @@ it("recovers a native request after an empty snapshot without reloading", async 
     }),
   ];
   let pendingElicitations = pending;
-  vi.mocked(sessionsApi.getSession).mockImplementation(
+  vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
     async () =>
       ({ pendingElicitations }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>,
   );
@@ -1985,7 +2113,7 @@ it("recovers a native request after an empty snapshot without reloading", async 
   });
   const poll = () =>
     act(async () => {
-      await vi.advanceTimersByTimeAsync(1001);
+      await vi.advanceTimersByTimeAsync(2001);
     });
   try {
     await act(async () => {
@@ -1993,6 +2121,16 @@ it("recovers a native request after an empty snapshot without reloading", async 
     });
     await poll();
     expect(screen.getByRole("button", { name: "Retry sending approval" })).toBeVisible();
+    // The snapshot is re-read every 2 s, not every second.
+    const reads = vi.mocked(sessionsApi.getSessionSlim).mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(reads);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(reads + 1);
     pendingElicitations = [];
     await poll();
     expect(
@@ -2091,6 +2229,7 @@ describe("agent suggestions", () => {
         { label: "Check metrics", prompt: "Check the flag's metrics" },
       ],
       media: [],
+      topic: "rampup-flag",
       sourceSessionId: "sess_src",
       agentId: "agent_advisor",
       status: "unread",
@@ -2105,6 +2244,10 @@ describe("agent suggestions", () => {
   }
 
   it("summarizes listed suggestions, so one read suggestion is counted like it is shown", () => {
+    // The header summary only shows while an approval is pending, so keep one pending.
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([conversation({ id: "sess_approval", pending_elicitations_count: 1 })]),
+    );
     stub({ items: [suggestion({ status: "read" })], unreadCount: 0 });
     renderPage();
     expect(screen.getByText(/1 suggestion\b/)).toBeInTheDocument();
@@ -2423,5 +2566,451 @@ describe("agent suggestions", () => {
 
     selectTab("Awaiting response");
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+});
+
+describe("circuit breaker alerts", () => {
+  const breakerCard: CircuitBreakerCardData = {
+    trip_id: "sess_root",
+    stage: "interrupted",
+    scope: "session",
+    signal: "usd",
+    mode: "enforce",
+    summary: "$6.20 in 10m > $5.00",
+    value: 6.2,
+    threshold: 5,
+    window_seconds: 600,
+    session_title: "Refactor billing",
+    harness: "claude-code",
+    model: null,
+    host: null,
+    contributors: [],
+    tool_calls: [{ tool: "Bash", args: "pytest -x", status: "error" }],
+  };
+
+  function breakerItem(overrides: Partial<Suggestion> = {}): Suggestion {
+    return {
+      id: "sug_breaker",
+      kind: "info",
+      title: "Burn-rate breaker fenced Refactor billing",
+      bodyMd: "$6.20 in 10m > $5.00",
+      links: [],
+      actions: [],
+      media: [{ type: "circuit_breaker", circuit_breaker: breakerCard }],
+      topic: "circuit-breaker",
+      sourceSessionId: "sess_root",
+      agentId: "",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+      ...overrides,
+    };
+  }
+
+  function showBreaker(update = vi.fn().mockResolvedValue(true), item = breakerItem()) {
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [item], unreadCount: 1, update }),
+    );
+    renderPage();
+    return update;
+  }
+
+  it("labels the item Circuit breaker, not a suggestion, and expands to the card", () => {
+    const update = showBreaker();
+
+    const row = screen.getByRole("button", {
+      name: "Circuit breaker: Burn-rate breaker fenced Refactor billing",
+    });
+    expect(screen.getByTestId("inbox-suggestion")).toHaveAttribute("data-kind", "circuit-breaker");
+    expect(screen.queryByText("For your information")).toBeNull();
+    expect(screen.queryByTestId("circuit-breaker-card")).toBeNull();
+
+    fireEvent.click(row);
+
+    // Unread, expand and the card all still work.
+    expect(update).toHaveBeenCalledWith("sug_breaker", { status: "read" });
+    expect(screen.getByTestId("circuit-breaker-stage")).toHaveTextContent("Interrupted & fenced");
+    expect(screen.getByRole("button", { name: "Hard Stop Now" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Refactor billing" })).toHaveAttribute(
+      "href",
+      "/c/sess_root",
+    );
+    expect(screen.queryByTestId("inbox-suggestion-origin")).toBeNull();
+    expect(screen.getByRole("button", { name: /Dismiss/ })).toBeInTheDocument();
+  });
+
+  it("recognizes the alert by its topic when the block cannot be drawn", () => {
+    showBreaker(
+      undefined,
+      breakerItem({ media: [{ type: "circuit_breaker", circuit_breaker: 7 }] }),
+    );
+
+    expect(
+      screen.getByRole("button", { name: /^Circuit breaker: Burn-rate breaker fenced/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+    expect(screen.queryByTestId("circuit-breaker-card")).toBeNull();
+  });
+
+  it("resolves the item as already done after a resume", async () => {
+    vi.mocked(resumeTrip).mockResolvedValue({
+      trip_id: "sess_root",
+      lifted: true,
+      snoozed_until: 1_700_001_800,
+    });
+    const update = showBreaker();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+
+    fireEvent.click(screen.getByRole("button", { name: "30m" }));
+
+    await waitFor(() => expect(resumeTrip).toHaveBeenCalledWith("sess_root", "30m"));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("sug_breaker", { resolution: "already_done" }),
+    );
+  });
+
+  it("resolves the item as already done after a hard stop", async () => {
+    vi.mocked(stopTrip).mockResolvedValue({
+      trip_id: "sess_root",
+      lifted: false,
+      snoozed_until: null,
+    });
+    const update = showBreaker();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Hard Stop Now" }));
+
+    await waitFor(() => expect(stopTrip).toHaveBeenCalledWith("sess_root"));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("sug_breaker", { resolution: "already_done" }),
+    );
+  });
+
+  it("leaves the item open when the resume fails", async () => {
+    vi.mocked(resumeTrip).mockRejectedValue(new Error("Only the owner can resume"));
+    const update = showBreaker();
+    fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
+    update.mockClear();
+
+    fireEvent.click(screen.getByRole("button", { name: "2h" }));
+
+    expect(await screen.findByText("Only the owner can resume")).toBeInTheDocument();
+    expect(update).not.toHaveBeenCalledWith("sug_breaker", { resolution: "already_done" });
+  });
+});
+
+describe("InboxPage mark all as read", () => {
+  function suggestionItem(overrides: Partial<Suggestion>): Suggestion {
+    return {
+      id: "sug_unread",
+      kind: "followup",
+      topic: "rampup-flag",
+      title: "Ramp up the flag",
+      bodyMd: "",
+      links: [],
+      actions: [],
+      media: [],
+      sourceSessionId: "sess_src",
+      agentId: "agent_advisor",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+      ...overrides,
+    };
+  }
+
+  it("clears every unread kind in one click and leaves approvals for an answer", async () => {
+    // WHY: each kind keeps its own read state; one click must reach all of them.
+    const unread = unreadConversation();
+    const approval = conversation({ id: "sess_approval", title: "Approval Session" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unread, approval]),
+    );
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Run the migration?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({
+        items: [
+          {
+            row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
+            comment: {
+              id: "cm_1",
+              path: "src/app.ts",
+              body: "Please reconsider this line.",
+              created_by: "alice",
+              created_at: 1_700_000_000,
+              updated_at: 1_700_000_000_000,
+              status: "draft",
+            } as CommentInbox["items"][number]["comment"],
+          },
+        ],
+      }),
+    );
+    const markRead = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        markRead,
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
+    );
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({}), suggestionItem({ id: "sug_read", status: "read" })],
+        unreadCount: 1,
+        update,
+      }),
+    );
+    renderPage();
+    await screen.findByTestId("inbox-unread");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+    expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(false);
+    expect(getSeenCommentIds().has("cm_1")).toBe(true);
+    expect(markRead).toHaveBeenCalledWith("run");
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+  });
+
+  it("on the advisor tab marks only that agent's unread suggestions", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [
+          suggestionItem({ id: "sug_advisor" }),
+          suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
+        ],
+        unreadCount: 2,
+        update,
+      }),
+    );
+    renderPage();
+    selectTab("Omni Advisor");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_advisor", { status: "read" }, expect.anything());
+  });
+
+  it("reaches unread suggestions past the loaded pages", async () => {
+    // WHY: the header's unread total counts suggestions no page has loaded yet.
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({ id: "sug_read", status: "read" })],
+        unreadCount: 2,
+        hasNextPage: true,
+        update,
+      }),
+    );
+    vi.mocked(proactiveInboxApi.listSuggestions)
+      .mockResolvedValueOnce({
+        data: [suggestionItem({ id: "sug_older" })],
+        nextCursor: "cursor_1",
+        unreadCount: 2,
+        unreadCountCapped: false,
+      })
+      .mockResolvedValueOnce({
+        data: [suggestionItem({ id: "sug_oldest" })],
+        nextCursor: null,
+        unreadCount: 2,
+        unreadCountCapped: false,
+      });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(1, null, ["unread"]);
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(2, "cursor_1", ["unread"]);
+    expect(update).toHaveBeenCalledWith("sug_older", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_oldest", { status: "read" }, expect.anything());
+  });
+
+  it("reports failed suggestions in one toast", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn((_id: string, _change: unknown, options?: { onError?: () => void }) => {
+      options?.onError?.();
+      return Promise.resolve(false);
+    });
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: ["sug_a", "sug_b", "sug_c"].map((id) => suggestionItem({ id })),
+        unreadCount: 3,
+        update,
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual(["Couldn’t mark 3 suggestions as read. Try again."]),
+    );
+    expect(update).toHaveBeenCalledTimes(3);
+  });
+
+  it("still marks the loaded suggestions when listing the rest fails", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({})],
+        unreadCount: 5,
+        hasNextPage: true,
+        update,
+      }),
+    );
+    vi.mocked(proactiveInboxApi.listSuggestions).mockRejectedValueOnce(new Error("offline"));
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Couldn’t load every unread suggestion, so some are still unread. Try again.",
+      ]),
+    );
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+  });
+
+  it("is offered only while the tab lists something unread", async () => {
+    renderPage();
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    cleanup();
+
+    const unread = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([unread]));
+    renderPage();
+    await screen.findByTestId("inbox-unread");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+    selectTab("Awaiting response");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+  });
+
+  it("stays off Awaiting response while an earlier click is still marking", async () => {
+    // WHY: tabs stay switchable mid-run, and the pending run must not carry the button over.
+    let settle: (accepted: boolean) => void = () => {};
+    const update = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settle = resolve;
+        }),
+    );
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [suggestionItem({})], unreadCount: 1, update }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    expect(update).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeDisabled();
+    selectTab("Awaiting response");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+
+    await act(async () => settle(true));
+    selectTab("All");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeEnabled();
+  });
+});
+
+describe("the Inbox in ⌘K", () => {
+  /** Markup without React's generated ids, which count every `useId` call in the tree. */
+  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+  const command = (label: string) =>
+    registeredPaletteCommands().find((candidate) => candidate.label === label);
+
+  beforeEach(() => {
+    inboxPaletteCommands.renders = 0;
+  });
+  afterEach(() => usePaletteCommandsStore.setState({ groups: {} }));
+
+  it("mounts nothing with quick_pick_palette off, and the page renders the same", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    const off = renderPage(undefined, false, { quick_pick_palette: false });
+    await screen.findByTestId("inbox-unread");
+    const withoutCommands = markup(off.container);
+    expect(inboxPaletteCommands.renders).toBe(0);
+    expect(registeredPaletteCommands()).toEqual([]);
+    off.unmount();
+
+    // The commands render nothing themselves, so turning the flag on changes no markup.
+    const on = renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-unread");
+    expect(inboxPaletteCommands.renders).toBeGreaterThan(0);
+    expect(markup(on.container)).toBe(withoutCommands);
+  });
+
+  it("marks an unread card read and switches the tab from ⌘K, as the card and tabs do", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-unread");
+
+    act(() => command("Mark “Unread Session” as read")!.run());
+    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+
+    const filter = expectSetting(registeredPaletteCommands(), "Inbox filter", { current: "All" });
+    await act(async () => chooseSettingValue(filter, "Unread"));
+    expect(screen.getByRole("tab", { name: "Unread" })).toHaveAttribute("aria-selected", "true");
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("unread");
+  });
+
+  it("expands a collapsed unread card and focuses its reply field from ⌘K's Reply", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    const item = await screen.findByTestId("inbox-unread");
+    expect(within(item).queryByRole("textbox", { name: /Reply to/ })).toBeNull();
+
+    act(() => command("Reply to “Unread Session”…")!.run());
+    const box = await within(item).findByRole<HTMLTextAreaElement>("textbox", {
+      name: /Reply to/,
+    });
+    await waitFor(() => expect(box).toHaveFocus());
+    // Replying from ⌘K leaves the card unread until the reply sends.
+    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
+
+    // Asked again on the open card, it comes back to the draft with the caret after it.
+    fireEvent.change(box, { target: { value: "Check the parser" } });
+    act(() => box.blur());
+    act(() => command("Reply to “Unread Session”…")!.run());
+    await waitFor(() => expect(box).toHaveFocus());
+    expect([box.selectionStart, box.selectionEnd]).toEqual([16, 16]);
+  });
+
+  it("offers no Reply on a card the viewer can't edit", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation({ permission_level: 1 })]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-unread");
+    expect(command("Open “Unread Session”")).toBeDefined();
+    expect(command("Reply to “Unread Session”…")).toBeUndefined();
   });
 });

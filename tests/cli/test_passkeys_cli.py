@@ -1,0 +1,28 @@
+"""Unit tests for the ``omnigent passkeys enroll-code`` CLI helper."""
+
+from __future__ import annotations
+
+from click.testing import CliRunner
+
+from omnigent.cli_passkeys import passkeys_group
+from omnigent.stores.approval_store import SqlAlchemyApprovalStore
+
+
+def test_passkeys_enroll_code_mints_redeemable_single_use_code(tmp_path) -> None:
+    db_uri = f"sqlite:///{tmp_path / 'cli_passkeys.db'}"
+    runner = CliRunner()
+    result = runner.invoke(
+        passkeys_group,
+        ["enroll-code", "--user", "alice@example.test", "--ttl", "300", "--database-uri", db_uri],
+    )
+    assert result.exit_code == 0, result.output
+    code_line = next(line for line in result.output.splitlines() if line.startswith("Code:"))
+    code = code_line.split(":", 1)[1].strip()
+    assert len(code) >= 24
+
+    store = SqlAlchemyApprovalStore(db_uri)
+    # Wrong user cannot redeem.
+    assert store.redeem_enrolment_code("bob@example.test", code) is False
+    # Right user redeems once; second attempt fails.
+    assert store.redeem_enrolment_code("alice@example.test", code) is True
+    assert store.redeem_enrolment_code("alice@example.test", code) is False

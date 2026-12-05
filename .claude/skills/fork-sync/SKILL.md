@@ -16,7 +16,7 @@ task installs the new `origin/mine` head and restarts its host or server when id
 
 - **Repo:** the fork checkout the run starts in — a Claude cloud session's
   clone or a local checkout. Every git command below runs at its top level.
-- **Scripts:** `setup.sh`, `gate.py` and `sync-fork.sh` sit next to this file:
+- **Scripts:** `setup.sh`, `gate.py`, `sync-fork.sh` and `sync-pr.sh` sit next to this file:
   `DIR=.claude/skills/fork-sync`. Run them from the top level. `bash "$DIR/test.sh"` checks the gate, sync-fork.sh's
   guard and its merge-PR flow.
 - **No secrets and no signing key:** GitHub is the trust anchor, so the sync commits
@@ -105,7 +105,10 @@ targets (default `mine`; a scratch branch for a dry run). In order:
 2. `git fetch upstream`, `git fetch origin mine`.
 3. Fast-forward `main` to `upstream/main`, push to `origin`.
 4. An open `sync/*` PR against `mine` stops the run: exit 1,
-   `VERDICT: HOLD sync PR #N not landed yet`. Two syncs never stack.
+   `VERDICT: HOLD sync PR #N not landed yet (queued|not queued, head … committed Nh ago)`
+   from `sync-pr.sh status`. Two syncs never stack. Past 24 h (`SYNC_STALL_HOURS`) the
+   line ends `STALLED` and the PR gets one comment per head naming the next step, so a
+   stuck PR is flagged, not silent.
 5. Make `sync/<first 12 chars of TARGET>` from `origin/mine` and merge `TARGET` into
    it with `--no-ff`. Nothing landed in `origin/mine` can be lost: the branch starts
    there. Nothing is rebased or force-pushed.
@@ -121,8 +124,9 @@ reads the audit and the conflict resolutions, then `check merge`, **as a merge
 commit, never a squash**. A squash drops upstream's history from `mine`, and the
 next sync would meet every upstream change again.
 
-The branch and remote names are variables at the top of `sync-fork.sh`; renaming
-one in the fork means editing them there.
+The branch and remote names are variables at the top of `sync-fork.sh`, and `sync-pr.sh`
+uses the same `origin`, `mine` (`SYNC_BASE`) and `upstream`; renaming one in the fork means
+editing both.
 
 ## When the merge conflicts
 
@@ -164,6 +168,25 @@ git merge --abort
 git checkout "$START" && git branch -D "sync/${NEW:0:12}"
 git stash list -n1 | grep -q 'sync-fork autostash' && git stash pop
 ```
+
+## Looking after an open sync PR
+
+`sync-pr.sh status|refresh|requeue PR` (status uses REST only, so a cloud session can run it):
+
+- **Queued** means Mergify holds the PR: `loop:queued`, no `loop:dequeued`, and `land` green
+  on the head. A push drops `land` but leaves the label, so the label alone is not enough.
+- **`refresh`** merges `origin/mine` into the PR's branch and pushes it, and refuses
+  while the PR carries `loop:queued` (a push drops the `land` status and Mergify's queue
+  entry, and nothing queues it again). Take the label off on purpose first. On a conflict it
+  stops; resolve, `git commit`, rerun: the local merge is kept and pushed. A refresh also
+  voids the go on the old head, so the PR needs a new go.
+- **`requeue`** runs on the landing host (it needs `approvals.py`, which a cloud
+  session cannot reach), from a checkout of the PR's head: it runs `check merge` (every
+  proof the PR's risk needs, the go on that head included) and then `land <pr> --only` (so no other PR is landed with it). No go yet → exit 1, nothing queued. Already
+  queued (as defined above) → no-op; a stale label with no `land` on the head is requeued.
+- Without a caller, nothing requeues a PR after the go. The daily task's cloud
+  session only reports `status`; whatever runs on the landing host (the chief of staff's
+  loop or a host-side scheduled task) must call `requeue` for each open sync PR.
 
 ## Clearing a HOLD
 

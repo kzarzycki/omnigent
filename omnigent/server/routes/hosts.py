@@ -30,7 +30,6 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, Field
 
 from omnigent.db.utils import now_epoch
@@ -47,8 +46,11 @@ from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
+    CAP_SELF_UPDATE,
+    CAP_TEXT_FILE_RANGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_RESOURCES_INTERVAL_S,
     WORKSPACE_MISSING_ERROR_CODE,
@@ -64,12 +66,17 @@ from omnigent.host.frames import (
     HostListDirFrame,
     HostRefreshHarnessesFrame,
     HostStoreSecretFrame,
+    HostUpdateFrame,
     classify_launch_refusal,
     encode_host_frame,
     optional_str_bool_map,
     workspace_missing_message,
 )
-from omnigent.host.text_file import is_credential_path
+from omnigent.host.text_file import (
+    HostTextFileError,
+    is_credential_path,
+    validate_text_file_range,
+)
 from omnigent.onboarding.harness_install import (
     ui_credential_configurable_harnesses,
     ui_install_key,
@@ -77,7 +84,7 @@ from omnigent.onboarding.harness_install import (
 )
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -86,6 +93,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
 )
 from omnigent.server.harness_telemetry import harness_telemetry_launch
+from omnigent.server.host_changelog import changes_for_host, same_commit
 from omnigent.server.host_registry import (
     HarnessLoginState,
     HostConnection,
@@ -108,6 +116,7 @@ from omnigent.server.routes._host_launch import (
     resolve_host_launch,
     resolve_launch_timeout_s,
 )
+from omnigent.server.routes._host_min_build import min_build_notice, release_tuple
 from omnigent.server.routes._machine_start import (
     machine_access_for,
     require_machine_agent_allowed,
@@ -194,44 +203,75 @@ _host_absent_error = host_absent_error
 _HARNESS_SETUP_MIN_HOST_VERSION = (0, 7, 0)
 
 
-def _release_tuple(version: str) -> tuple[int, int, int] | None:
-    """Parse the release component of a reported version, PEP 440 style.
-
-    Handles every shape omnigent has shipped — ``"0.6.0"``, ``"0.6.0rc1"``,
-    ``"0.13.0.dev0"`` — so a prerelease of an old daemon is still judged
-    against the floor rather than falling through as unparseable.
-
-    :param version: Hello-reported version.
-    :returns: The release tuple padded to ``(major, minor, patch)``, or
-        ``None`` when the version isn't PEP 440 at all.
-    """
-    try:
-        release = Version(version).release
-    except InvalidVersion:
-        return None
-    padded = (*release, 0, 0, 0)[:3]
-    return (padded[0], padded[1], padded[2])
-
-
 # Deploy settings for the host update banner: the commit hosts should run (the
 # server image has no git, so only the deploy knows it) and the command that
 # updates a host. A fork's builds all share one version, so only the commit says
 # a host is behind, and only the deploy knows its team's updater.
 _DEPLOY_COMMIT_ENV = "OMNIGENT_DEPLOY_COMMIT"
 _DEPLOY_UPDATE_COMMAND_ENV = "OMNIGENT_DEPLOY_UPDATE_COMMAND"
-# Shortest commit prefix trusted to name one commit (git's own default abbreviation).
-_MIN_COMMIT_PREFIX = 7
 
 
-def _same_commit(left: str, right: str) -> bool:
-    """Whether two commit ids, either possibly abbreviated, name the same commit."""
-    left, right = left.lower(), right.lower()
-    if min(len(left), len(right)) < _MIN_COMMIT_PREFIX:
-        return False
-    return left.startswith(right) or right.startswith(left)
+# An "Update now" that has not reported back after this long is dropped: the
+# updater restarted the host and the restart did not land on the target.
+_UPDATE_PROGRESS_TTL_S = 900.0
 
 
-def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
+def _public_update_progress(
+    progress: dict[str, Any] | None, target: str, now: float
+) -> dict[str, Any] | None:
+    """The part of a host's "Update now" progress the banner may show.
+
+    :param progress: The registry's record, ``None`` when never clicked.
+    :param target: The commit the host should run now; progress for another
+        target is from an earlier round and is dropped.
+    :param now: Epoch seconds.
+    :returns: ``{"state", "message", "exit_code"}``, or ``None``.
+    """
+    if progress is None or progress.get("target") != target:
+        return None
+    if progress.get("state") == "updating" and now - float(progress.get("at", 0)) > (
+        _UPDATE_PROGRESS_TTL_S
+    ):
+        return None
+    return {
+        "state": progress.get("state"),
+        "message": progress.get("message") or "",
+        "exit_code": progress.get("exit_code"),
+    }
+
+
+def _settle_update_progress(
+    host_registry: HostRegistry, host_id: str, conn: HostConnection | None
+) -> None:
+    """Close out an "Update now" the host's reconnect has answered.
+
+    A host on the target build needs no record. A host that reconnected after the
+    click and still runs another build was restarted by an updater that did not
+    land on the target: the banner says so instead of showing "Updating" forever.
+    """
+    progress = host_registry.update_progress(host_id)
+    if progress is None or conn is None:
+        return
+    update = _host_update(conn.hello)
+    if update is None:
+        host_registry.clear_update_progress(host_id)
+    elif progress.get("state") == "updating" and conn.connected_at > float(progress.get("at", 0)):
+        host_registry.record_update_progress(
+            host_id,
+            {
+                **progress,
+                "state": "failed",
+                "message": f"The host restarted but still runs {update['current']}.",
+                "at": time.time(),
+            },
+        )
+
+
+def _host_update(
+    hello: HostHelloFrame | None,
+    progress: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
     """Describe the update a connected host needs, or ``None`` when it needs none.
 
     A host on another commit than ``OMNIGENT_DEPLOY_COMMIT`` is outdated, and so
@@ -239,18 +279,80 @@ def _host_update(hello: HostHelloFrame | None) -> dict[str, str | None] | None:
     ``None`` for a host not connected here, or when the deploy sets no commit.
 
     :param hello: The host's connect hello, ``None`` when not connected here.
-    :returns: ``{"current": ..., "target": ..., "command": ...}`` — the short
-        commit the host runs and should run, and the deploy's update command
-        (``None`` when it sets none) — or ``None``.
+    :param progress: The registry's "Update now" record for this host, if any.
+    :param now: Epoch seconds; defaults to the clock.
+    :returns: ``{"current": ..., "target": ..., "command": ..., "can_update": ...,
+        "keeps_runners": ..., "progress": ...}`` — the short commit the host runs and
+        should run, the deploy's update command (``None`` when it sets none), whether
+        the host's owner configured an updater the banner may trigger, whether its
+        runners survive a restart, and how the last click
+        went (``None`` before one), plus ``changes`` (features and fixes between
+        the two builds) when the deploy bakes a changelog — or ``None``.
     """
-    target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
-    if hello is None or not target_commit:
+    if hello is None:
         return None
-    if hello.commit and _same_commit(hello.commit, target_commit):
-        return None
-    current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
     command = (os.environ.get(_DEPLOY_UPDATE_COMMAND_ENV) or "").strip() or None
-    return {"current": current, "target": target_commit[:9], "command": command}
+    # A host below the minimum build gets the banner whatever its commit: the
+    # minimum says when the update stops being optional.
+    minimum = min_build_notice(hello)
+    target_commit = (os.environ.get(_DEPLOY_COMMIT_ENV) or "").strip()
+    can_update = CAP_SELF_UPDATE in hello.capabilities
+    if target_commit and not (hello.commit and same_commit(hello.commit, target_commit)):
+        current = hello.commit[:9] if hello.commit else f"{hello.version} (unknown commit)"
+        update: dict[str, Any] = {
+            "current": current,
+            "target": target_commit[:9],
+            "command": command,
+        }
+        target_version = str(minimum["minimum"]) if minimum is not None else None
+        changes = changes_for_host(hello.commit, hello.version, target_commit, target_version)
+        if changes:
+            update["changes"] = changes
+    elif minimum is not None:
+        target_commit = str(minimum["minimum"])
+        update = {"current": hello.version, "target": target_commit, "command": command}
+        changes = changes_for_host(None, hello.version, None, target_commit)
+        if changes:
+            update["changes"] = changes
+    else:
+        return None
+    update["can_update"] = can_update
+    update["keeps_runners"] = CAP_KEEPS_RUNNERS_ON_RESTART in hello.capabilities
+    update["progress"] = _public_update_progress(
+        progress, str(update["target"]), time.time() if now is None else now
+    )
+    if minimum is not None:
+        update.update(minimum)
+    return update
+
+
+def _host_policy_summary(
+    host: Host,
+    orchestration_hosts: Any,
+    scripted_host_policy: Any,
+) -> dict[str, Any]:
+    """Summarize server-configured orchestration and placement policy for one host."""
+    orchestration_only = bool(orchestration_hosts is not None and orchestration_hosts.marks(host))
+    orchestration_allowed_agents = (
+        sorted(orchestration_hosts.allowed_agents) if orchestration_only else []
+    )
+    if scripted_host_policy is None:
+        placement_policy: dict[str, Any] = {"configured": False, "allowed_agents": []}
+    else:
+        allowed_agents = sorted(
+            {
+                agent
+                for rule in scripted_host_policy.rules
+                if rule.host == host.host_id
+                for agent in rule.agents
+            }
+        )
+        placement_policy = {"configured": True, "allowed_agents": allowed_agents}
+    return {
+        "orchestration_only": orchestration_only,
+        "orchestration_allowed_agents": orchestration_allowed_agents,
+        "placement_policy": placement_policy,
+    }
 
 
 def _host_resources(conn: HostConnection | None, now: float) -> dict[str, Any] | None:
@@ -283,7 +385,7 @@ def _require_harness_setup_support(host_conn: HostConnection, action: str) -> No
     :raises HTTPException: 409 with an update-the-host hint when too old.
     """
     hello = host_conn.hello
-    release = _release_tuple(hello.version)
+    release = release_tuple(hello.version)
     if release is None or release >= _HARNESS_SETUP_MIN_HOST_VERSION:
         return
     raise HTTPException(
@@ -878,6 +980,16 @@ class StoreHarnessCredentialRequest(BaseModel):
     env_var: str | None = None
 
 
+class HostPatchRequest(BaseModel):
+    """Request body for ``PATCH /v1/hosts/{host_id}``.
+
+    :param default_agent: Optional per-host default agent name or id
+        (e.g. ``"claude-cloud"``), or ``None`` / empty string to clear.
+    """
+
+    default_agent: str | None = Field(default=None, max_length=128)
+
+
 class HostModelOptionsResponse(BaseModel):
     """Pre-launch model choices resolved by a host harness.
 
@@ -985,6 +1097,12 @@ async def _resolve_agent_harness(
     return canonicalize_harness(loaded.spec.executor.harness_kind)
 
 
+class _CreateHostTokenRequest(BaseModel):
+    """Optional body for ``POST /v1/hosts/{host_id}/token``."""
+
+    name: str | None = Field(default=None, max_length=64)
+
+
 def create_hosts_router(
     host_registry: HostRegistry,
     host_store: HostStore,
@@ -1057,19 +1175,81 @@ def create_hosts_router(
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     def _reported_build(host_id: str) -> dict[str, Any]:
-        """Version, commit, update target and resources from the live connection.
+        """Version, commit, home_dir, update target and resources from the live connection.
 
         Each is ``None`` when the host is not connected to this replica.
         """
         conn = host_registry.get(host_id)
         hello = conn.hello if conn is not None else None
+        _settle_update_progress(host_registry, host_id, conn)
         return {
+            "home_dir": hello.home_dir if hello else None,
             "version": hello.version if hello else None,
             "commit": hello.commit if hello else None,
             "stale_adopted_runners": hello.stale_adopted_runners if hello else None,
-            "update": _host_update(hello),
+            "update": _host_update(hello, host_registry.update_progress(host_id)),
             "resources": _host_resources(conn, time.time()),
         }
+
+    async def _running_sessions_counts(
+        hosts: list[Host],
+        user_id: str | None,
+    ) -> dict[str, int]:
+        """Count the owner's non-archived running sessions per host."""
+        counts = {host.host_id: 0 for host in hosts}
+        if not hosts:
+            return counts
+        from omnigent.server.routes._sessions.common import _session_status_cache
+        from omnigent.server.routes._sessions.helpers import _session_status_from_cache
+
+        cached_running = [
+            sid
+            for sid, status in _session_status_cache.items()
+            if status in ("running", "waiting")
+        ]
+        candidates = await asyncio.to_thread(
+            conversation_store.list_unarchived_host_running_sessions,
+            [host.host_id for host in hosts],
+            extra_session_ids=cached_running,
+        )
+        running = [
+            (session_id, root_id, host_id)
+            for session_id, root_id, host_id, db_status in candidates
+            if _session_status_from_cache(session_id, db_status) == "running"
+        ]
+        if not running:
+            return counts
+        if permission_store is not None and user_id is not None:
+            perm_ids = list(
+                dict.fromkeys(
+                    cid
+                    for session_id, root_id, _host_id in running
+                    for cid in (session_id, root_id)
+                )
+            )
+            grants_by_session = await asyncio.to_thread(
+                permission_store.list_for_sessions,
+                perm_ids,
+                user_id=user_id,
+            )
+
+            def _is_owner(session_id: str, root_id: str) -> bool:
+                grants = grants_by_session.get(session_id, []) + (
+                    grants_by_session.get(root_id, []) if root_id != session_id else []
+                )
+                return any(
+                    grant.level == LEVEL_OWNER and grant.user_id == user_id for grant in grants
+                )
+
+            running = [
+                (session_id, root_id, host_id)
+                for session_id, root_id, host_id in running
+                if _is_owner(session_id, root_id)
+            ]
+        for _session_id, _root_id, host_id in running:
+            if host_id in counts:
+                counts[host_id] += 1
+        return counts
 
     @router.get("/hosts")
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
@@ -1099,6 +1279,9 @@ def create_hosts_router(
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
+        orchestration_hosts = getattr(request.app.state, "orchestration_hosts", None)
+        scripted_host_policy = getattr(request.app.state, "scripted_host_policy", None)
+        running_counts = await _running_sessions_counts(hosts, user_id)
         result: list[dict[str, Any]] = []
         for host in hosts:
             # Status comes from the DB, not host_registry. The registry
@@ -1123,12 +1306,18 @@ def create_hosts_router(
                 # user-connectable machines.
                 "sandbox_provider": host.sandbox_provider,
                 "configured_harnesses": host.configured_harnesses,
+                "default_agent": host.default_agent,
                 # Held in memory from the host's connect handshake, not the
                 # hosts row. ``None`` means this replica has no report yet —
                 # emitted as-is so a client can tell "unknown" from "not
                 # gateway-backed".
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
+                # Tags for what the machine has (``os:macos``, ``tool:xcode``);
+                # ``None`` is "no report on this replica", not "has nothing".
+                "capabilities": host_registry.host_capabilities(host.host_id),
+                "running_sessions_count": running_counts.get(host.host_id, 0),
+                **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
                 **_reported_build(host.host_id),
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
@@ -1182,6 +1371,9 @@ def create_hosts_router(
         # list_hosts above for the full rationale.
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
+        orchestration_hosts = getattr(request.app.state, "orchestration_hosts", None)
+        scripted_host_policy = getattr(request.app.state, "scripted_host_policy", None)
+        running_counts = await _running_sessions_counts([host], user_id)
         result: dict[str, Any] = {
             "host_id": host.host_id,
             "name": host.name,
@@ -1191,10 +1383,14 @@ def create_hosts_router(
             # server-managed sandbox host (e.g. "modal").
             "sandbox_provider": host.sandbox_provider,
             "configured_harnesses": host.configured_harnesses,
+            "default_agent": host.default_agent,
             # Same semantics as list_hosts: reported on connect and held in
             # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
+            "capabilities": host_registry.host_capabilities(host.host_id),
+            "running_sessions_count": running_counts.get(host.host_id, 0),
+            **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
             **_reported_build(host.host_id),
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
@@ -1232,6 +1428,43 @@ def create_hosts_router(
                 result["sandbox_profile"] = None
                 result["sandbox_profile_error"] = exc.detail
         return result
+
+    @router.patch("/hosts/{host_id}")
+    async def patch_host(
+        request: Request,
+        host_id: str,
+        body: HostPatchRequest,
+    ) -> dict[str, Any]:
+        """Update owner-configurable settings on a host (currently ``default_agent``).
+
+        Only the host's owner may update it.
+        """
+        user_id = require_user(request, auth_provider)
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail="host not found")
+        if user_id is not None and host.user_id != user_id:
+            raise HTTPException(status_code=403, detail="not your host")
+
+        updated = host
+        if "default_agent" in body.model_fields_set:
+            normalized = (
+                body.default_agent.strip()
+                if isinstance(body.default_agent, str) and body.default_agent.strip()
+                else None
+            )
+            saved = await asyncio.to_thread(host_store.set_default_agent, host.host_id, normalized)
+            if saved is None:
+                raise HTTPException(status_code=404, detail="host not found")
+            updated = saved
+
+        return {
+            "host_id": updated.host_id,
+            "name": updated.name,
+            "owner": updated.user_id,
+            "status": "online" if host_is_live(updated) else "offline",
+            "default_agent": updated.default_agent,
+        }
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(
@@ -1495,6 +1728,11 @@ def create_hosts_router(
             elif host_profile is None:
                 await asyncio.to_thread(conversation_store.clear_host_binding, body.session_id)
             try:
+                from omnigent.server.routes._sessions.helpers import restore_seed_origin
+
+                await asyncio.to_thread(
+                    restore_seed_origin, conversation_store, body.session_id, target.conv.labels
+                )
                 if worktree is not None or (body.git is not None and body.git.existing_worktree):
                     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 
@@ -1690,6 +1928,28 @@ def create_hosts_router(
                     await asyncio.to_thread(
                         _drop_claude_launch_args_from_another_host, conversation_store, bound
                     )
+                from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+
+                # A fork's first bind has no previous host to name; its origin is its
+                # source's binding, which the seed reads through the fork label.
+                is_fork_first_bind = (
+                    target.conv.host_id is None and FORK_SOURCE_LABEL_KEY in target.conv.labels
+                )
+                if not is_fork_first_bind and (
+                    target.conv.host_id != host_id or target.conv.workspace != workspace
+                ):
+                    from omnigent.server.routes._sessions.helpers import stamp_seed_origin
+
+                    # Stamped after the rebind lands, so a failed one leaves no stamp.
+                    # ponytail: only the latest previous binding is kept, so a
+                    # session moved twice names the intermediate host.
+                    await asyncio.to_thread(
+                        stamp_seed_origin,
+                        conversation_store,
+                        body.session_id,
+                        target.conv.host_id,
+                        target.conv.workspace,
+                    )
 
             persist_task = asyncio.create_task(persist_binding())
             try:
@@ -1720,6 +1980,7 @@ def create_hosts_router(
                 stage="runner_launch",
             ),
         )
+        thinking_summaries = await asyncio.to_thread(host_registry.thinking_summaries, target.conv)
         request_id = secrets.token_hex(8)
         future: asyncio.Future[HostLaunchResult] = asyncio.get_running_loop().create_future()
         conn.pending_launches[request_id] = future
@@ -1732,6 +1993,8 @@ def create_hosts_router(
                 session_id=body.session_id,
                 harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
+                thinking_summaries=thinking_summaries,
+                autocompact_tokens=getattr(host_registry, "autocompact_tokens", None),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
                     if target.conv.inference_snapshot
@@ -1991,22 +2254,30 @@ def create_hosts_router(
         request: Request,
         host_id: str,
         path: str,
+        offset: int | None = Query(default=None),
+        limit: int | None = Query(default=None),
     ) -> dict[str, Any]:
         """
-        Read one small UTF-8 text file on a host, with no live session.
+        Read one UTF-8 text file on a host, whole or in byte ranges, with no live session.
 
         Owner-scoped like the directory listing and reaches the host over
         the same tunnel (``host.fs_request``, op ``read_text_file``). Takes
-        the listing's path rules: absolute or ``~``-prefixed.
+        the listing's path rules: absolute or ``~``-prefixed. With
+        ``offset`` or ``limit`` it returns one range of at most 64 KiB,
+        ended at a whole character; follow ``next_offset`` for the rest.
 
         :param request: FastAPI request (for auth).
         :param host_id: Host identifier.
         :param path: Absolute or tilde-prefixed file path.
+        :param offset: First byte of a range, e.g. a previous ``next_offset``.
+        :param limit: Most bytes in a range, cut down to 64 KiB.
         :returns: ``{"object": "file", "path": <absolute path>, "size":
-            <bytes>, "content": <text>}``.
+            <bytes>, "content": <text>}``; a range adds ``offset``,
+            ``length``, ``next_offset`` and ``mtime_ns``.
         :raises HTTPException: 404 (host or file missing), 403 (not owner or
-            credential path), 400 (directory, non-UTF-8, bad path), 413
-            (over 64 KiB), 503 (host offline), 504 (timeout), 502 (host I/O).
+            credential path), 400 (directory, non-UTF-8, bad path or range),
+            413 (over 64 KiB without a range), 409 (host predates ranges),
+            503 (host offline), 504 (timeout), 502 (host I/O).
         """
         user_id = require_user(request, auth_provider)
         host = await asyncio.to_thread(host_store.get_host, host_id)
@@ -2019,6 +2290,14 @@ def create_hosts_router(
         _require_host_directory_path(path)
         if is_credential_path(path):
             raise HTTPException(status_code=403, detail="credential files cannot be read")
+        ranged = offset is not None or limit is not None
+        if ranged:
+            try:
+                offset, limit = validate_text_file_range(offset, limit)
+            except HostTextFileError as exc:
+                raise HTTPException(
+                    status_code=exc.status, detail=f"{exc.code}: {exc.message}"
+                ) from exc
 
         conn = host_registry.get(host.host_id)
         if conn is None:
@@ -2026,6 +2305,12 @@ def create_hosts_router(
             if isinstance(absent, WrongReplicaError):
                 raise absent
             raise HTTPException(status_code=503, detail="host is offline")
+        if ranged and CAP_TEXT_FILE_RANGES not in conn.hello.capabilities:
+            # An older host would drop the range and answer from byte 0.
+            raise HTTPException(
+                status_code=409,
+                detail="host_upgrade_required: update this host to read files in parts",
+            )
 
         try:
             return await read_workspace_from_host(
@@ -2034,7 +2319,7 @@ def create_hosts_router(
                 op="read_text_file",
                 workspace=path,
                 session_id="",
-                params={},
+                params={"offset": offset, "limit": limit} if ranged else {},
             )
         except HostFsError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.message) from exc
@@ -2179,6 +2464,67 @@ def create_hosts_router(
             "object": "repository",
             "path": result.get("path"),
         }
+
+    @router.post("/hosts/{host_id}/update", status_code=202)
+    async def update_host(request: Request, host_id: str) -> dict[str, Any]:
+        """Ask a host to run the updater its owner configured, aimed at the target build.
+
+        Only the host's owner may ask. The server sends the host only the target
+        commit (never a command); the host runs its own configured updater and the
+        outcome shows in ``GET /v1/hosts`` under ``update.progress``.
+        """
+        host, conn = await _connected_owned_host(
+            request=request,
+            host_id=host_id,
+            auth_provider=auth_provider,
+            host_registry=host_registry,
+            host_store=host_store,
+        )
+        # A reconnect on a build that missed the target closes out the previous click.
+        _settle_update_progress(host_registry, host.host_id, conn)
+        update = _host_update(conn.hello, host_registry.update_progress(host.host_id))
+        if update is None:
+            raise HTTPException(status_code=409, detail="host already runs the target build")
+        if not update["can_update"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"host '{conn.hello.name}' has no updater configured; "
+                    "run the update command on it"
+                ),
+            )
+        if update["progress"] is not None and update["progress"]["state"] == "updating":
+            raise HTTPException(
+                status_code=409, detail="an update is already running on this host"
+            )
+        target = str(update["target"])  # display / progress matching
+        deploy_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
+        # The full commit when the target is the deploy's; else the minimum version.
+        frame_target = deploy_commit if deploy_commit and target == deploy_commit[:9] else target
+        request_id = secrets.token_hex(8)
+        host_registry.record_update_progress(
+            host.host_id,
+            {
+                "state": "updating",
+                "target": target,
+                "request_id": request_id,
+                "message": "",
+                "exit_code": None,
+                "error": None,
+                "at": time.time(),
+            },
+        )
+        try:
+            host_registry.send_text(
+                conn,
+                encode_host_frame(HostUpdateFrame(request_id=request_id, target=frame_target)),
+            )
+        except ConnectionError as exc:
+            host_registry.clear_update_progress(host.host_id)
+            raise HTTPException(
+                status_code=502, detail=f"host '{host.host_id}' connection lost"
+            ) from exc
+        return {"object": "host_update", "state": "updating", "target": target}
 
     @router.post("/hosts/{host_id}/harnesses/refresh")
     async def refresh_host_harnesses(
@@ -2817,7 +3163,7 @@ def create_hosts_router(
         from omnigent.server.routes._host_worktree import (
             WorktreeHostUnavailableError,
             WorktreeProxyError,
-            list_worktrees_on_host,
+            list_worktrees_with_metadata_on_host,
         )
 
         # require_user: unauthenticated callers 401 instead of slipping
@@ -2840,7 +3186,7 @@ def create_hosts_router(
             raise _host_absent_error(host)
 
         try:
-            worktrees = await list_worktrees_on_host(
+            listed = await list_worktrees_with_metadata_on_host(
                 host_registry=host_registry,
                 host_conn=conn,
                 repo_path=path,
@@ -2852,6 +3198,165 @@ def create_hosts_router(
             # treats this as "no worktrees here".
             raise HTTPException(status_code=400, detail=exc.message) from exc
 
-        return {"object": "list", "data": worktrees}
+        return {"object": "list", "data": listed.worktrees, "origin_url": listed.origin_url}
+
+    @router.post("/hosts/{host_id}/token")
+    async def create_host_token(
+        request: Request,
+        host_id: str,
+        body: _CreateHostTokenRequest | None = None,
+    ) -> JSONResponse:
+        """Mint or rotate a non-expiring per-host token for an external host.
+
+        Scoped strictly to ``/v1/hosts/{host_id}/tunnel`` and bound-session
+        agent bundle fetches; never grants user/admin APIs or managed-sandbox
+        credential brokering.
+        """
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        token = secrets.token_urlsafe(32)
+        name = body.name.strip() if body is not None and body.name else None
+        try:
+            host = await asyncio.to_thread(
+                host_store.set_host_token,
+                canonical_id,
+                owner,
+                token,
+                name=name,
+            )
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "host_id": host.host_id,
+                "token": token,
+                "expires_at": None,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @router.delete("/hosts/{host_id}/token")
+    async def delete_host_token(request: Request, host_id: str) -> dict[str, Any]:
+        """Revoke an external host's per-host token and disconnect its tunnel."""
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        try:
+            await asyncio.to_thread(host_store.revoke_host_token, canonical_id, owner)
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        conn = host_registry.get(canonical_id)
+        if conn is not None and conn.authenticated_with_host_token:
+            conn.retirement_reason = "token_revoked"
+            conn.close_requested_code = 4004
+            conn.close_requested_reason = "host token revoked"
+            with contextlib.suppress(asyncio.QueueFull):
+                conn.outbound_queue.put_nowait(None)
+            close_ws: Any = getattr(conn.ws, "close", None)
+            if close_ws is not None:
+                with contextlib.suppress(Exception):
+                    await close_ws(code=4004, reason="host token revoked")
+
+        return {"host_id": canonical_id, "revoked": True}
+
+    @router.post("/hosts/{host_id}/osudo-token")
+    async def create_osudo_token(
+        request: Request,
+        host_id: str,
+        body: _CreateHostTokenRequest | None = None,
+    ) -> JSONResponse:
+        """Mint or rotate a dedicated least-privilege ``osudo`` token for a host.
+
+        Stored separately from ``hosts.token_hash`` so installing or rotating
+        ``omnigent-sudo-gate`` never disturbs the host tunnel connection.
+        """
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        token = secrets.token_urlsafe(32)
+        name = body.name.strip() if body is not None and body.name else None
+        try:
+            host = await asyncio.to_thread(
+                host_store.set_osudo_token,
+                canonical_id,
+                owner,
+                token,
+                name=name,
+            )
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "host_id": host.host_id,
+                "token": token,
+                "expires_at": None,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @router.delete("/hosts/{host_id}/osudo-token")
+    async def delete_osudo_token(request: Request, host_id: str) -> dict[str, Any]:
+        """Revoke a host's dedicated ``osudo`` token without disturbing its tunnel."""
+        from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            canonical_id = uuid_to_bytes(host_id).hex()
+        except InvalidUuidError as exc:
+            raise HTTPException(status_code=400, detail="invalid host_id") from exc
+
+        try:
+            await asyncio.to_thread(host_store.revoke_osudo_token, canonical_id, owner)
+        except OmnigentError as exc:
+            status = {
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.CONFLICT: 409,
+                ErrorCode.UNAUTHORIZED: 401,
+            }.get(exc.code, 400)
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+
+        return {"host_id": canonical_id, "revoked": True}
 
     return router

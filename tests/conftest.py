@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
+import warnings
 from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -32,6 +36,7 @@ for _name in list(os.environ):
     if _name.startswith(("OMNIGENT_RUNNER_", "OMNIGENT_TERMINAL_")) or _name in (
         "OMNIGENT_PROCESS_LOG_FILE",
         "OMNIGENT_HARNESS_TMP_PARENT",
+        "OMNIGENT_HARNESS_TELEMETRY",
         "OMNIGENT_USER_ID",
     ):
         del os.environ[_name]
@@ -390,6 +395,110 @@ def pytest_addoption(parser):
     )
 
 
+# Opt-in suites whose session-scoped fixtures keep servers alive across modules;
+# a per-module reap would kill them, so the session-end reaper handles these.
+_SHARED_SERVER_SUITES = frozenset({"e2e", "e2e_ui", "e2e_live", "browser_ui", "integration"})
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _reap_module_leaked_processes(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+    """Kill the Omnigent processes a test module leaves behind, and name the module.
+
+    Detached daemons, servers and zygotes hold ~150 MB each; across a whole-suite
+    run they pile up until the runner starves. Reaping per module keeps memory flat;
+    the warning lists what leaked so the module's tests can clean up after themselves.
+    """
+    from omnigent.testing.process_reaper import (
+        find_leaked_omnigent_processes,
+        reap_leaked_omnigent_processes,
+    )
+
+    relative_parts = request.path.relative_to(request.config.rootpath).parts
+    if len(relative_parts) > 1 and relative_parts[1] in _SHARED_SERVER_SUITES:
+        yield
+        return
+
+    before = frozenset(
+        proc.pid
+        for proc in find_leaked_omnigent_processes(_TEST_OMNIGENT_DATA_DIR, detached_only=True)
+    )
+    yield
+    reaped, survivors = reap_leaked_omnigent_processes(
+        _TEST_OMNIGENT_DATA_DIR, exclude_pids=before, detached_only=True
+    )
+    if reaped or survivors:
+        listing = "; ".join(cmd[:120] for cmd in [*reaped, *survivors])
+        warnings.warn(
+            f"{request.node.nodeid} leaked {len(reaped) + len(survivors)} process(es) "
+            f"({len(survivors)} survived SIGKILL): {listing}",
+            stacklevel=1,
+        )
+
+
+_SQLITE_STORE_MODULES = (
+    "omnigent.stores.user_settings_store",
+    "omnigent.server.workflows",
+    "omnigent.server.session_journal",
+    "omnigent.server.session_pull_requests",
+)
+
+
+def _evict_sqlite_entries_added_since(
+    engine_cache: dict[str, Any],
+    engine_lock: threading.Lock,
+    engines_before: frozenset[str],
+    store_dicts: list[dict[str, Any]],
+    stores_before: list[frozenset[str]],
+) -> None:
+    """Drop the SQLite stores and engines added since the snapshots; dispose the engines.
+
+    Entries that were in a snapshot, and entries whose URI is not ``sqlite…``, are kept.
+    """
+
+    def _is_sqlite(key: object) -> bool:
+        # A store keyed by (uri, option) names its URI first.
+        uri = key[0] if isinstance(key, tuple) else key
+        return isinstance(uri, str) and uri.startswith("sqlite")
+
+    for stores, known in zip(store_dicts, stores_before, strict=True):
+        for key in [k for k in stores if k not in known and _is_sqlite(k)]:
+            stores.pop(key, None)
+    with engine_lock:
+        created = [
+            uri for uri in engine_cache if uri not in engines_before and uri.startswith("sqlite")
+        ]
+        engines = [engine_cache.pop(uri) for uri in created]
+    for engine in engines:
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _dispose_sqlite_engines_created_by_test() -> Generator[None, None, None]:
+    """Dispose the SQLite engines a test left in the process-wide engine cache.
+
+    ``get_or_create_engine`` caches one engine per database URI for the life of the
+    process. A test that builds its own app or store on a fresh ``tmp_path`` database
+    (not through ``db_uri``, which cleans up after itself) leaves that engine cached, and
+    with it the engine's compiled-statement cache (~20 MB). A server-suite worker grew from
+    ~0.4 GB to ~4 GB over a run (tracking issue #790). Entries added during the test are
+    dropped and disposed here; engines that existed before it, and non-SQLite ones, stay.
+    """
+    import importlib
+
+    from omnigent.db import utils as db_utils
+
+    # Server modules that memoise a store per database URI in a module-level ``_stores``
+    # dict; each store holds its engine, so a cached store keeps the engine alive too.
+    store_dicts = [importlib.import_module(name)._stores for name in _SQLITE_STORE_MODULES]
+    with db_utils._engine_lock:
+        before = frozenset(db_utils._engine_cache)
+    stores_before = [frozenset(d) for d in store_dicts]
+    yield
+    _evict_sqlite_entries_added_since(
+        db_utils._engine_cache, db_utils._engine_lock, before, store_dicts, stores_before
+    )
+
+
 @pytest.fixture(autouse=True)
 def _isolated_gh_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
@@ -404,6 +513,15 @@ def _isolated_gh_config(
 
 
 @pytest.fixture(autouse=True)
+def _isolated_global_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give each test its own user config home, so a config written by one test
+    (``omnigent setup``, ``_save_global_config``) never reaches a later one. It
+    stays under the suite's data dir, which ``test_suite_isolation`` checks."""
+    home = tempfile.mkdtemp(prefix="config-home-", dir=_TEST_OMNIGENT_DATA_DIR)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", home)
+
+
+@pytest.fixture(autouse=True)
 def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep tests off the network: the host's workspace probe answers "unknown".
 
@@ -415,6 +533,17 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "omnigent.host.daemon_lifecycle.probe_workspace_id", lambda url, **_kwargs: None
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_real_child_subreaper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host-loop tests from marking the pytest worker as a subreaper.
+
+    ``HostProcess.run()`` calls ``prctl(PR_SET_CHILD_SUBREAPER, 1)``, which
+    persists for the xdist worker's lifetime and causes orphaned grandchildren
+    from later tests (such as tmux relays) to reparent here as unreaped zombies.
+    """
+    monkeypatch.setattr("omnigent.host.connect._install_child_subreaper", lambda: False)
 
 
 @pytest.fixture(autouse=True)
@@ -439,6 +568,33 @@ def _ignore_ambient_claude_launch_env(monkeypatch: pytest.MonkeyPatch) -> None:
         *claude_native_main._CLAUDE_TRANSPORT_FLAGS,
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _forget_gadget_grants() -> Generator[None, None, None]:
+    """Forget the in-memory gadget grants after each test that used them.
+
+    They are kept per database URI, and a shared test database keeps its URI while its
+    tables are emptied between tests.
+    """
+    yield
+    grant_store = sys.modules.get("tests.gadgets.grant_store")
+    if grant_store is not None:
+        grant_store.reset_gadget_grants()
+
+
+@pytest.fixture
+def default_recursion_limit() -> Generator[None, None, None]:
+    """Pin the default recursion limit for tests that depend on deep JSON being rejected.
+
+    celpy raises the process limit and leaves it raised for later tests.
+    """
+    previous_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(previous_limit)
 
 
 @pytest.fixture
@@ -607,6 +763,8 @@ def _isolate_claude_managed_settings(
     would otherwise add a phantom Claude credential to every detection assertion.
     ``claude_native`` resolves this same tuple at call time, so neutralizing it
     here covers its Smart-Routing gateway check and managed model overrides too.
+    MDM plist discovery is isolated as well, so containment tests never inspect
+    the host's real managed credentials.
 
     ``autouse=True`` because the alternative leaves us one missed test away from
     host-dependent failures that reproduce only on configured machines. Tests
@@ -621,6 +779,9 @@ def _isolate_claude_managed_settings(
     if "claude_managed_settings" in request.fixturenames:
         return
     monkeypatch.setattr("omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
+    monkeypatch.setattr(
+        "omnigent.inner.claude_model_access._claude_managed_preferences_paths", lambda: ()
+    )
 
 
 @pytest.fixture()
@@ -921,3 +1082,39 @@ def lowered_idle_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(terminal_module, "_IDLE_POLL_INTERVAL_SECONDS", 0.1)
     monkeypatch.setattr(terminal_module, "_IDLE_MARKER_SUBSTRINGS", [])
     monkeypatch.setattr(terminal_module, "_IDLE_MARKER_THRESHOLD_SECONDS", 0.4)
+
+
+@pytest.fixture(autouse=True)
+def _restore_package_logger_state() -> Generator[None, None, None]:
+    """Undo a test's changes to the package loggers and the runner id log context.
+
+    ``setup_cli_logging`` sets ``omnigent.propagate = False``; left behind on an xdist
+    worker it hides every later ``omnigent.*`` record from ``caplog``. A runner id set
+    by one test would otherwise show up in later tests' log rows, and a tracing switch
+    left on makes later adapter turns build trace contexts.
+    """
+    names = ("omnigent", "omnigent_ui_sdk")
+    saved = [
+        (logging.getLogger(n), logging.getLogger(n).propagate, logging.getLogger(n).level)
+        for n in names
+    ]
+    handlers = {logger: list(logger.handlers) for logger, _, _ in saved}
+    tracing_enabled = getattr(sys.modules.get("omnigent.inner.tracing"), "_tracing_enabled", False)
+    runner_id_env = os.environ.get("OMNIGENT_RUNNER_ID")
+    yield
+    # The runner entrypoint writes its id straight into the environment.
+    if runner_id_env is None:
+        os.environ.pop("OMNIGENT_RUNNER_ID", None)
+    else:
+        os.environ["OMNIGENT_RUNNER_ID"] = runner_id_env
+    tracing = sys.modules.get("omnigent.inner.tracing")
+    if tracing is not None:
+        tracing._tracing_enabled = tracing_enabled
+    for logger, propagate, level in saved:
+        logger.propagate = propagate
+        logger.setLevel(level)
+        logger.handlers[:] = handlers[logger]
+    debug_logging = sys.modules.get("omnigent.debug_logging")
+    if debug_logging is not None:
+        debug_logging.set_current_runner_id(None)
+        debug_logging.set_current_session_id(None)

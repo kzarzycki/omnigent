@@ -433,14 +433,26 @@ _SHARDED_HOST_ID = "c1b2c3d4e5f61234567890abcdef0123"
 
 
 @pytest.mark.parametrize(
-    ("host_state", "status"),
-    [("on_other_replica", 400), ("on_this_replica", 200), ("offline", 200)],
+    ("target", "host_state", "status"),
+    [
+        *(
+            (target, host_state, status)
+            for target in ("host_bound", "inherited_host")
+            for host_state, status in (
+                ("on_other_replica", 400),
+                ("on_this_replica", 200),
+                ("offline", 200),
+            )
+        ),
+        ("rebound_child", "on_other_replica", 200),
+    ],
 )
 async def test_sharded_archive_requires_the_host_replica(
     client: httpx.AsyncClient,
     app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    target: str,
     host_state: str,
     status: int,
 ) -> None:
@@ -450,14 +462,33 @@ async def test_sharded_archive_requires_the_host_replica(
     The teardown reaches the host-launched runner over the host's tunnel. On a
     replica without it, committing ``archived`` would hide a session whose
     runner keeps running, so a live host elsewhere gets ``wrong_replica``
-    (the client re-addresses with the slice key) and the session is untouched.
-    An offline host has no runner to stop, so its archive still succeeds.
+    naming the host's slice key, and the session is untouched. A sub-agent
+    with no host of its own runs on its parent's, so it is routed the same way,
+    unless it was rebound to another runner. An offline host has no runner to
+    stop, so its archive still succeeds.
     """
-    session = await create_test_session(client, name=f"archive-sharded-{host_state}")
-    session_id = session["id"]
+    session = await create_test_session(client, name=f"archive-sharded-{host_state}-{target}")
+    parent_id = session["id"]
+    runner_id = "d1b2c3d4e5f61234567890abcdef0123"
     conv_store = SqlAlchemyConversationStore(db_uri)
-    conv_store.set_host_id(session_id, _SHARDED_HOST_ID, workspace="/tmp/archive-ws")
-    conv_store.set_runner_id(session_id, "d1b2c3d4e5f61234567890abcdef0123")
+    conv_store.set_host_id(parent_id, _SHARDED_HOST_ID, workspace="/tmp/archive-ws")
+    conv_store.set_runner_id(parent_id, runner_id)
+    session_id = parent_id
+    if target != "host_bound":
+        parent = conv_store.get_conversation(parent_id)
+        assert parent is not None
+        child = conv_store.create_conversation(
+            kind="sub_agent",
+            title="worker",
+            parent_conversation_id=parent_id,
+            agent_id=parent.agent_id,
+            runner_id=runner_id
+            if target == "inherited_host"
+            else "e1b2c3d4e5f61234567890abcdef0123",
+            sub_agent_name="worker",
+        )
+        assert child.host_id is None
+        session_id = child.id
     host_store = HostStore(db_uri)
     host_store.upsert_on_connect(_SHARDED_HOST_ID, "archive-host", "local")
     if host_state == "offline":
@@ -472,12 +503,12 @@ async def test_sharded_archive_requires_the_host_replica(
     )
 
     mock_teardown = AsyncMock(return_value=True)
+    mock_stop = AsyncMock(return_value=True)
+    _sessions_common._session_status_cache[session_id] = "running"
     try:
         with (
             local_tunnel,
-            patch.object(
-                _sessions_orchestration, "_stop_session_via_runner", AsyncMock(return_value=True)
-            ),
+            patch.object(_sessions_orchestration, "_stop_session_via_runner", mock_stop),
             patch.object(_sessions_facade, "_stop_session_host_runner", mock_teardown),
         ):
             resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
@@ -485,11 +516,19 @@ async def test_sharded_archive_requires_the_host_replica(
         assert resp.status_code == status, resp.text
         archived = (await client.get(f"/v1/sessions/{session_id}")).json()["archived"]
         if status == 400:
-            assert resp.json()["error"]["code"] == "wrong_replica"
+            error = resp.json()["error"]
+            assert error["code"] == "wrong_replica"
+            assert error["slice_key"] == _SHARDED_HOST_ID
             assert archived is False
+            mock_stop.assert_not_awaited()
             mock_teardown.assert_not_awaited()
         else:
             assert archived is True
+            assert session_id in [call.args[0] for call in mock_stop.await_args_list]
+        if target != "host_bound":
+            # Archiving the sub-agent leaves its parent and the parent's runner alone.
+            assert (await client.get(f"/v1/sessions/{parent_id}")).json()["archived"] is False
+            mock_teardown.assert_not_awaited()
     finally:
         _sessions_common._session_status_cache.pop(session_id, None)
         _sessions_common._intentional_stop_sessions.pop(session_id, None)
@@ -753,6 +792,8 @@ async def test_archive_stop_skips_when_read_never_succeeds(
     session = await create_test_session(client, name="archive-stop-read-outage")
     session_id = session["id"]
     await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    # Finish setup's detached stop before observing the retry loop.
+    await _drain_detached_stops()
 
     conv_store = SqlAlchemyConversationStore(db_uri)
     mock_stop = AsyncMock(return_value=True)
@@ -932,3 +973,251 @@ async def test_archive_passes_the_servers_sandbox_config_to_the_teardown(
     conv, passed_host_store, _conversations, passed_config = call.args
     assert conv.id == session["id"] and conv.archived is True
     assert passed_host_store is host_store and passed_config is sandbox_config
+
+
+async def test_claude_cloud_archive_calls_remote_stop_before_committing(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archiving a claude-cloud session posts session_ended with its remote cloud id."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    session = await create_test_session(client, name="cloud-archive-ok")
+    session_id = session["id"]
+    app.state.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": "cloud session: https://claude.ai/code/session_01CloudCloseOk1\n\ndone",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    posts: list[tuple[str, dict[str, object]]] = []
+
+    class _OnlineRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            posts.append((url, json))
+            return httpx.Response(204)
+
+    async def get_runner(*_args: object, **_kwargs: object) -> _OnlineRunner:
+        return _OnlineRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["archived"] is True
+    assert posts == [
+        (
+            f"/v1/sessions/{session_id}/events",
+            {
+                "type": "session_ended",
+                "remote_session_id": "session_01CloudCloseOk1",
+                "require_stop": True,
+            },
+        )
+    ]
+
+
+async def test_archive_succeeds_when_the_agent_bundle_is_unreadable(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable spec bundle must not block archiving: the remote stop is skipped."""
+    session = await create_test_session(client, name="archive-unreadable-bundle")
+    session_id = session["id"]
+
+    real_resolve = _sessions_facade._resolve_harness
+    calls = {"n": 0}
+
+    def _boom(*a: object, **k: object) -> str | None:
+        # Only the archive path's lookup fails; later snapshot lookups behave normally.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("agent bundle unreadable")
+        return real_resolve(*a, **k)
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", _boom)
+
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["archived"] is True
+
+
+@pytest.mark.parametrize("failure_mode", ["runner_offline", "api_error"])
+async def test_claude_cloud_archive_fails_naming_remote_session_when_stop_fails(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Archive/close must fail naming the remote session and not archive when remote stop fails."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    session = await create_test_session(client, name=f"cloud-archive-{failure_mode}")
+    session_id = session["id"]
+    remote_id = "session_01CloudFailStop9"
+    app.state.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": f"cloud session: https://claude.ai/code/{remote_id}\n\nworking",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    class _FailingRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            return httpx.Response(
+                502,
+                json={"detail": f"archiving cloud session {remote_id}: HTTP 500"},
+            )
+
+    async def get_runner(*_args: object, **_kwargs: object) -> object | None:
+        return None if failure_mode == "runner_offline" else _FailingRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"title": "closed-title", "labels": {"omnigent.closed": "true"}, "archived": True},
+    )
+    assert resp.status_code == 503, resp.text
+    assert remote_id in resp.text
+    # Session must remain unarchived and unclosed so callers (reap, sys_session_close) retry.
+    conv = app.state.conversation_store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.archived is False
+    assert conv.labels.get("omnigent.closed") is None
+
+
+def _append_cloud_marker(app: FastAPI, session_id: str, remote_id: str) -> None:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    app.state.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": f"cloud session: https://claude.ai/code/{remote_id}\n\nworking",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+
+async def test_claude_cloud_delete_calls_remote_stop_before_deleting(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DELETE of a claude-cloud session posts session_ended with its remote id, then deletes."""
+    session = await create_test_session(client, name="cloud-delete-ok")
+    session_id = session["id"]
+    remote_id = "session_01CloudDeleteOk1"
+    _append_cloud_marker(app, session_id, remote_id)
+
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    class _OnlineRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            # The row must still exist while the remote stop is in flight.
+            assert app.state.conversation_store.get_conversation(session_id) is not None
+            calls.append(("post", url, json))
+            return httpx.Response(204)
+
+        async def delete(self, url: str, *, timeout: float) -> httpx.Response:
+            calls.append(("delete", url, None))
+            return httpx.Response(204)
+
+    async def get_runner(*_args: object, **_kwargs: object) -> _OnlineRunner:
+        return _OnlineRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+    assert resp.status_code == 200, resp.text
+    assert calls[0] == (
+        "post",
+        f"/v1/sessions/{session_id}/events",
+        {"type": "session_ended", "remote_session_id": remote_id, "require_stop": True},
+    )
+    assert app.state.conversation_store.get_conversation(session_id) is None
+
+
+@pytest.mark.parametrize("failure_mode", ["runner_offline", "api_error"])
+async def test_claude_cloud_delete_fails_naming_remote_session_when_stop_fails(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """DELETE must fail loud naming the remote session and keep the row when remote stop fails."""
+    session = await create_test_session(client, name=f"cloud-delete-{failure_mode}")
+    session_id = session["id"]
+    remote_id = "session_01CloudDeleteFail9"
+    _append_cloud_marker(app, session_id, remote_id)
+
+    class _FailingRunner:
+        async def post(
+            self, url: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            return httpx.Response(
+                502,
+                json={"detail": f"archiving cloud session {remote_id}: HTTP 500"},
+            )
+
+        async def delete(self, url: str, *, timeout: float) -> httpx.Response:
+            return httpx.Response(204)
+
+    async def get_runner(*_args: object, **_kwargs: object) -> object | None:
+        return None if failure_mode == "runner_offline" else _FailingRunner()
+
+    monkeypatch.setattr(_sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(_sessions_facade, "_get_runner_client", get_runner)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+    assert resp.status_code == 503, resp.text
+    assert remote_id in resp.text
+    assert app.state.conversation_store.get_conversation(session_id) is not None

@@ -8,6 +8,7 @@
 .venv/
 build/
 dist/
+/*.whl
 !examples/extensions/hello-page/src/omnigent_hello_extension/dist/
 !examples/extensions/hello-page/src/omnigent_hello_extension/dist/extension.js
 !examples/extensions/hello-page/src/omnigent_hello_extension/dist/extension.css
@@ -45,6 +46,13 @@ omnigent/_build_info.py
 !.claude/
 .claude/*
 !.claude/skills/
+# APM-deployed loop pack (see apm.yml).
+!.claude/settings.json
+!.claude/apm-hooks.json
+!.claude/hooks/
+!.agents/
+!.agents/**/.claude-plugin/
+# .claude/skills/gatekeeper is a symlink because the pack's installed() lookup doesn't find APM's plugin layout.
 
 # Exception: track .oss-scanner/ (OSS Scanner config) despite the .*/ rule above.
 !.oss-scanner/
@@ -105,3 +113,9 @@ deploy/databricks/.databricks/
 web/package-lock.json
 # Generated demo recordings belong in PR evidence or artifacts, not Git.
 recordings/
+
+# Agent loop reports and logs, never committed
+tmp/loop/
+
+# APM dependencies
+apm_modules/

@@ -224,8 +224,9 @@ export const NATIVE_CODING_AGENTS = [
     sortRank: 45,
     // agy's only pre-emptive control is the all-or-nothing
     // `--dangerously-skip-permissions`, so it gets a two-value toggle rather
-    // than Claude's graded permissionMode selector.
-    capabilities: ["skipPermissions"],
+    // than Claude's graded permissionMode selector. Model + effort pickers
+    // populate from the host's grouped `agy models` catalog.
+    capabilities: ["skipPermissions", "modelPicker"],
   },
   {
     key: "goose",
@@ -238,7 +239,7 @@ export const NATIVE_CODING_AGENTS = [
   },
   {
     // qwen has no brand glyph yet, so it falls back to the generic bot icon
-    // (see AgentCard.iconForAgent / SubagentsPanel) — the `iconKind: "qwen"`
+    // (see agentIcon.iconForAgent / SubagentsPanel) — the `iconKind: "qwen"`
     // intentionally matches no icon branch. Auth/approval surface in the
     // embedded terminal, so no capability flags are declared here.
     key: "qwen",
@@ -260,7 +261,7 @@ export const NATIVE_CODING_AGENTS = [
   },
   {
     // hermes has no brand glyph yet, so it falls back to the generic bot icon
-    // (see AgentCard.iconForAgent / SubagentsPanel) — the `iconKind: "hermes"`
+    // (see agentIcon.iconForAgent / SubagentsPanel) — the `iconKind: "hermes"`
     // intentionally matches no icon branch. Auth/approval surface in the
     // embedded terminal, so no capability flags are declared here.
     key: "hermes",

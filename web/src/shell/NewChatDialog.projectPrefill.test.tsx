@@ -38,6 +38,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
+import { writeLastAgentId } from "@/lib/agentPreferences";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
 import { fetchSandboxProfiles } from "@/lib/sandboxProfilesApi";
@@ -1773,5 +1774,138 @@ describe("NewChatLandingScreen project repository prefill", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
     const body = await submitAndReadBody();
     expect(body.workspaces).toEqual([]);
+  });
+});
+
+describe("host default agent priority", () => {
+  const CLAUDE_CLOUD: AvailableAgent = {
+    id: "ag_claude_cloud",
+    name: "claude-cloud",
+    display_name: "Claude Cloud",
+    description: null,
+    harness: "acp:claude-cloud",
+    acpHarness: true,
+    skills: [],
+  };
+
+  function setHostDefaultFixtures(targetHost: Host) {
+    vi.mocked(useHosts).mockReturnValue({
+      data: [targetHost],
+      isLoading: false,
+    } as ReturnType<typeof useHosts>);
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [
+        {
+          id: "ag_claude",
+          name: "claude-native-ui",
+          display_name: "Claude Code",
+          description: null,
+          harness: "claude-native",
+          skills: [],
+        },
+        CLAUDE_CLOUD,
+        {
+          id: "ag_codex",
+          name: "codex-native-ui",
+          display_name: "Codex",
+          description: null,
+          harness: "codex-native",
+          skills: [],
+        },
+      ],
+      isLoading: false,
+      isPlaceholderData: false,
+      isError: false,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+  }
+
+  it("preselects the host default agent over the browser's last-used agent when no project agent is saved", async () => {
+    searchParams = new URLSearchParams("");
+    writeLastAgentId("ag_claude");
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify({ host_bridge: [REPO] }));
+    setHostDefaultFixtures({
+      host_id: "host_bridge",
+      name: "bridge-1",
+      owner: "alice",
+      status: "online",
+      default_agent: "claude-cloud",
+      configured_harnesses: { "claude-native": true, "codex-native": true },
+    });
+    renderLanding();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Claude Cloud"),
+    );
+  });
+
+  it("lets a project's saved agent win over the host default agent", async () => {
+    searchParams = new URLSearchParams("project=Alpha");
+    setProjectConfig({ host_id: "host_bridge", workspace: REPO, agent_id: "ag_codex" });
+    setHostDefaultFixtures({
+      host_id: "host_bridge",
+      name: "bridge-1",
+      owner: "alice",
+      status: "online",
+      default_agent: "claude-cloud",
+      configured_harnesses: { "claude-native": true, "codex-native": true },
+    });
+    renderLanding();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Codex/),
+    );
+  });
+
+  it("falls back gracefully and explains why when the host default agent is unavailable", async () => {
+    searchParams = new URLSearchParams("");
+    writeLastAgentId("ag_codex");
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify({ host_bridge: [REPO] }));
+    setHostDefaultFixtures({
+      host_id: "host_bridge",
+      name: "bridge-1",
+      owner: "alice",
+      status: "online",
+      default_agent: "claude",
+      configured_harnesses: { "claude-native": "binary-missing", "codex-native": true },
+    });
+    renderLanding();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-host-default-fallback")).toHaveTextContent(
+        /Harness is not installed/,
+      ),
+    );
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Codex/);
+  });
+
+  it("overrides the host default when the user explicitly picks the browser's last-used agent", async () => {
+    searchParams = new URLSearchParams("");
+    writeLastAgentId("ag_claude");
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify({ host_bridge: [REPO] }));
+    setHostDefaultFixtures({
+      host_id: "host_bridge",
+      name: "bridge-1",
+      owner: "alice",
+      status: "online",
+      default_agent: "claude-cloud",
+      configured_harnesses: { "claude-native": true, "codex-native": true },
+    });
+    renderLanding();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Claude Cloud"),
+    );
+
+    selectAgent("ag_claude");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        /Claude Code/,
+      ),
+    );
+
+    const body = await submitAndReadBody();
+    expect(body.agent_id).toBe("ag_claude");
   });
 });

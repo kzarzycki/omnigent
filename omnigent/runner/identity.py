@@ -54,6 +54,12 @@ RUNNER_LAUNCH_HARNESS_ENV_VAR = "OMNIGENT_RUNNER_LAUNCH_HARNESS"
 RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR = (
     "OMNIGENT_RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES"
 )
+# "1" when the session owner asks Claude and Codex for thinking summaries.
+# Absent when off, for CLI-local runners and from hosts that predate it.
+RUNNER_THINKING_SUMMARIES_ENV_VAR = "OMNIGENT_RUNNER_THINKING_SUMMARIES"
+# Positive integer auto-compaction token cap stamped by the host from the
+# server's launch frame. Absent when unset or from older hosts.
+RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR = "OMNIGENT_RUNNER_AUTOCOMPACT_TOKENS"
 # JSON-encoded ordered shell inventory discovered by the host daemon. The
 # runner uses this exact snapshot for native wrapper terminal declarations.
 RUNNER_INTERACTIVE_SHELLS_ENV_VAR = "OMNIGENT_RUNNER_INTERACTIVE_SHELLS"
@@ -123,6 +129,23 @@ def runner_mcp_disabled_servers_active_harnesses(
     from omnigent.mcp_disabled_servers import HARNESS_EXECUTORS
 
     return [harness for harness in HARNESS_EXECUTORS if harness in decoded]
+
+
+def runner_thinking_summaries(env: Mapping[str, str] | None = None) -> bool:
+    """Whether this runner's launch asked for thinking summaries; absent or malformed is off."""
+    source = os.environ if env is None else env
+    return source.get(RUNNER_THINKING_SUMMARIES_ENV_VAR) == "1"
+
+
+def runner_autocompact_tokens(env: Mapping[str, str] | None = None) -> int | None:
+    """Positive auto-compaction token cap stamped on this runner, or ``None`` when unset."""
+    from omnigent.autocompact import parse_autocompact_tokens
+
+    source = os.environ if env is None else env
+    return parse_autocompact_tokens(
+        source.get(RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR),
+        source=RUNNER_AUTOCOMPACT_TOKENS_ENV_VAR,
+    )
 
 
 def touch_connect_marker(env: Mapping[str, str] | None = None) -> None:

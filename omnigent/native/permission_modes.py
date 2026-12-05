@@ -68,6 +68,128 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
+# Modes of each harness from strictest to loosest. A request may name a mode only when it is
+# no looser than the agent's default. Positions are a fixed policy, not a measurement:
+# a mode that asks the user before acting ranks stricter than one that decides alone.
+PERMISSION_MODE_STRICTNESS: dict[str, tuple[str, ...]] = {
+    "claude-native": ("plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"),
+    "codex-native": (
+        "read-only",
+        "ask-for-approval",
+        "default",
+        "approve-for-me",
+        "full-access",
+        "bypass",
+    ),
+    "cursor-native": ("ask", "plan", "default", "auto-review", "yolo"),
+    "antigravity-native": ("default", "skip"),
+    "devin-native": ("normal", "accept-edits", "smart", "dangerous"),
+    "acp": ("auto", "bypassPermissions"),
+}
+
+# Launch args that stand for a mode whose table entry carries no args.
+_BYPASS_LAUNCH_ARGS: dict[str, tuple[tuple[str, ...], str]] = {
+    "codex-native": (("--dangerously-bypass-approvals-and-sandbox",), "bypass"),
+}
+
+
+def _canonical_mode(harness: str | None, mode: str | None) -> str | None:
+    """Map cross-harness ``bypassPermissions`` to ``antigravity-native``'s ``skip``."""
+    if harness == "antigravity-native" and mode == "bypassPermissions":
+        return "skip"
+    return mode
+
+
+def mode_for_launch_args(harness: str | None, args: list[str] | None) -> str | None:
+    """
+    Name the mode that *args* launch *harness* in, for comparing against a requested mode.
+
+    :param harness: Canonical harness, e.g. ``"codex-native"``.
+    :param args: Launch args derived for the session, or ``None`` for the harness's own stance.
+    :returns: The mode, or ``None`` when *args* match no mode of the harness.
+    """
+    modes = PERMISSION_LAUNCH_ARGS.get(harness or "")
+    if modes is None:
+        return None
+    if not args:
+        if "default" in modes:
+            return "default"
+        return next((name for name, mode_args in modes.items() if not mode_args), None)
+    bypass = _BYPASS_LAUNCH_ARGS.get(harness or "")
+    if bypass is not None and tuple(args) == bypass[0]:
+        return bypass[1]
+    return next((name for name, mode_args in modes.items() if mode_args == args), None)
+
+
+def launch_args_for_mode(harness: str | None, mode: str) -> list[str] | None:
+    """Launch args of *mode*, for a mode the agent's default has already allowed."""
+    resolved = _canonical_mode(harness, mode) or mode
+    bypass = _BYPASS_LAUNCH_ARGS.get(harness or "")
+    if bypass is not None and resolved == bypass[1]:
+        return list(bypass[0])
+    return list(PERMISSION_LAUNCH_ARGS.get(harness or "", {}).get(resolved, [])) or None
+
+
+def permission_mode_is_looser(harness: str | None, mode: str | None, default: str | None) -> bool:
+    """Whether *mode* ranks looser than *default* for *harness*; unknown modes never do."""
+    order = PERMISSION_MODE_STRICTNESS.get(harness or "", ())
+    resolved_mode = _canonical_mode(harness, mode)
+    resolved_default = _canonical_mode(harness, default)
+    return (
+        resolved_mode in order
+        and resolved_default in order
+        and order.index(resolved_mode) > order.index(resolved_default)
+    )
+
+
+def permission_mode_exceeds_default(
+    harness: str | None, mode: str | None, default: str | None
+) -> bool:
+    """Whether *mode* is looser than *default*, or skips approval when no default is declared."""
+    if mode is None:
+        return False
+    resolved_mode = _canonical_mode(harness, mode)
+    if default is None:
+        return resolved_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+    return permission_mode_is_looser(harness, resolved_mode, default)
+
+
+def check_permission_mode_not_looser(harness: str | None, mode: str, default: str | None) -> None:
+    """
+    Refuse *mode* when it is looser than the agent's *default*.
+
+    The agent's definition is the owner's word on how far it may skip approval; a mode a
+    session asks for is picked by an agent, and what it reads can steer that pick.
+
+    :param harness: Canonical harness of the new session.
+    :param mode: The mode the request names.
+    :param default: The agent's default mode, or ``None`` when its definition declares no
+        stance, which allows any mode that asks for approval.
+    :raises ValueError: *mode* is looser than the default, or not a mode of the harness.
+    """
+    order = PERMISSION_MODE_STRICTNESS.get(harness or "", ())
+    resolved_mode = _canonical_mode(harness, mode)
+    if resolved_mode not in order:
+        choices = [name for name in order if name not in APPROVAL_SKIPPING_PERMISSION_MODES]
+        supported = f"use one of {', '.join(map(repr, choices))}" if choices else "omit it"
+        raise ValueError(
+            f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; {supported}"
+        )
+    if default is None:
+        if resolved_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise ValueError(
+                f"permission_mode {mode!r} skips approval, but this agent's definition "
+                "declares no default that skips it; omit permission_mode or choose a mode "
+                "that asks for approval"
+            )
+        return
+    if permission_mode_is_looser(harness, resolved_mode, default):
+        raise ValueError(
+            f"permission_mode {mode!r} is looser than this agent's default {default!r}; "
+            "a request can only tighten the default, so omit it or choose a stricter mode"
+        )
+
+
 def created_session_launch_args(harness: str | None, mode: str) -> list[str] | None:
     """
     Launch args for a session created with ``permission_mode``, e.g. by ``sys_session_create``.
@@ -94,3 +216,70 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
             f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; {supported}"
         )
     return list(modes[mode]) or None
+
+
+# The shared meaning of each mode across harness vocabularies. Keep aligned with
+# ``PERMISSION_MODE_CONCEPTS`` in nativeHarnessModes.ts, which draws the mode icons.
+PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
+    "claude-native": {
+        "default": "manual",
+        "auto": "automatic",
+        "acceptEdits": "edit-automatic",
+        "plan": "read-only",
+        "dontAsk": "deny",
+        "bypassPermissions": "full-access",
+    },
+    "codex-native": {
+        "default": "manual",
+        "ask-for-approval": "manual",
+        "approve-for-me": "automatic",
+        "full-access": "full-access",
+        "read-only": "read-only",
+        "bypass": "full-access",
+    },
+    "cursor-native": {
+        "default": "manual",
+        "auto-review": "automatic",
+        "plan": "read-only",
+        "ask": "read-only",
+        "yolo": "full-access",
+    },
+    "antigravity-native": {"default": "manual", "skip": "full-access"},
+}
+
+# A child spawned to do work inherits these. A planning or read-only parent's
+# child would stop to ask before its first edit, so those modes stay with the parent.
+_INHERITED_PERMISSION_CONCEPTS: frozenset[str] = frozenset(
+    {"manual", "automatic", "edit-automatic"}
+)
+
+
+def inherited_permission_mode(
+    parent_harness: str, parent_mode: str, child_harness: str | None
+) -> str | None:
+    """
+    The mode a sub-agent inherits from its parent's live permission mode.
+
+    The same harness keeps the parent's mode. Another harness gets its one mode
+    with the same concept, e.g. Claude Code ``auto`` becomes Codex ``approve-for-me``.
+    Approval-skipping, planning and read-only modes, and a parent's harness
+    default, aren't inherited.
+
+    :param parent_harness: The parent's canonical harness, e.g. ``"claude-native"``.
+    :param parent_mode: The parent's current mode in that harness, e.g. ``"auto"``.
+    :param child_harness: The child's canonical harness, e.g. ``"codex-native"``.
+    :returns: A mode in the child's vocabulary, or ``None`` to keep its default.
+    """
+    if parent_mode == "default" or parent_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return None
+    concept = PERMISSION_MODE_CONCEPTS.get(parent_harness, {}).get(parent_mode)
+    if concept not in _INHERITED_PERMISSION_CONCEPTS:
+        return None
+    if child_harness == parent_harness:
+        return parent_mode
+    matches = [
+        mode
+        for mode, mode_concept in PERMISSION_MODE_CONCEPTS.get(child_harness or "", {}).items()
+        if mode_concept == concept and mode != "default"
+    ]
+    return matches[0] if len(matches) == 1 else None

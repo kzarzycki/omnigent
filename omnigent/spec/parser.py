@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -69,6 +69,7 @@ from omnigent.spec.types import (
     ToolsConfig,
 )
 from omnigent.spec.validator import _SKILL_NAME_MAX_LEN, _SKILL_NAME_PATTERN
+from omnigent.util.env_credentials import _ENV_REF_RE, env_names_with_omnigent_prefix
 
 _log = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ _STRUCTURED_EXECUTOR_CONFIG_KEYS: frozenset[str] = frozenset(
         "context_files",
         "disable_native_tools",
         "disallowed_tools",
+        "settings",
         "system_prompt_mode",
         "web_search",
     }
@@ -359,6 +361,14 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # granting named users; ``public`` also allows ``__public__``
     # anonymous read.
     agent_session_sharing = _parse_share_policy(raw.get("agent_session_sharing"))
+    raw_elicitation_resolution = raw.get("agent_elicitation_resolution", False)
+    if not isinstance(raw_elicitation_resolution, bool):
+        raise OmnigentError(
+            "top-level agent_elicitation_resolution: must be a boolean; "
+            f"got {raw_elicitation_resolution!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    agent_elicitation_resolution = raw_elicitation_resolution
 
     # Honor ``prompt:`` as the legacy alias for ``instructions:`` (per
     # ``_OMNIGENT_SYSTEM_PROMPT_KEYS``); ``instructions:`` wins if both set.
@@ -378,6 +388,11 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         builtins=tools_config.builtins,
         own_tool_names=_own_tool_names(root, local_tools, mcp_servers),
         agent_name=raw.get("name"),
+    )
+    tool_groups = resolve_file_tool_group(
+        tool_groups,
+        raw.get("tool_groups"),
+        builtins=tools_config.builtins,
     )
 
     return AgentSpec(
@@ -405,6 +420,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         spawn=spawn,
         tool_groups=tool_groups,
         agent_session_sharing=agent_session_sharing,
+        agent_elicitation_resolution=agent_elicitation_resolution,
     )
 
 
@@ -563,17 +579,18 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
     Parse the top-level ``tool_groups:`` block into a
     :class:`ToolGroupsConfig`.
 
-    Strict on purpose: the block exists to *remove* tools, so a typo'd
-    group name or a non-boolean value fails the load rather than
-    silently leaving every group registered. Shared by the native parser
-    and the omnigent-dialect adapter so both loaders reject the same input.
+    Strict on purpose: the block mostly exists to *remove* tools, so a
+    typo'd group name or a non-boolean value fails the load rather than
+    silently leaving every group registered (or ``files`` off). Shared by
+    the native parser and the omnigent-dialect adapter so both loaders
+    reject the same input.
 
     :param raw: The raw ``tool_groups:`` value, or ``None`` if absent.
-        Example: ``{"browser": False, "scheduled_tasks": False}``.
+        Example: ``{"browser": False, "files": True}``.
     :param spawn: The spec's top-level ``spawn:`` flag, needed to reject
         disabling agent discovery while ``sys_session_create`` is granted.
-    :returns: A populated :class:`ToolGroupsConfig`; every group on
-        when *raw* is ``None``.
+    :returns: A populated :class:`ToolGroupsConfig`; every group but
+        ``files`` on when *raw* is ``None``.
     :raises OmnigentError: If *raw* is not a mapping, names an unknown
         group, maps a group to a non-boolean, or disables
         ``agent_discovery`` while a tool that needs it stays enabled.
@@ -665,6 +682,44 @@ def resolve_memory_tool_group(
     if hindsight or clashes:
         return replace(tool_groups, memory=False)
     return tool_groups
+
+
+_REMOVED_FILE_TOOLS = frozenset({"upload_file", "list_files", "download_file"})
+
+
+def resolve_file_tool_group(
+    tool_groups: ToolGroupsConfig,
+    raw_tool_groups: object,
+    *,
+    builtins: Iterable[BuiltinToolConfig],
+) -> ToolGroupsConfig:
+    """
+    Keep the file tools off for an agent that still declares their removed names.
+
+    ``upload_file``, ``list_files`` and ``download_file`` became the opt-in
+    ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``. A policy
+    written for an old name does not match the new one, so an agent that still
+    lists an old name cannot turn the file tools on until those entries are
+    removed.
+
+    :param tool_groups: The parsed groups.
+    :param raw_tool_groups: The raw ``tool_groups:`` value, to tell an explicit
+        ``files: true`` from the default.
+    :param builtins: The spec's ``tools.builtins`` entries.
+    :returns: *tool_groups*, with ``files`` off when a removed name is declared.
+    :raises OmnigentError: If ``files: true`` is set alongside a removed name.
+    """
+    removed = sorted({b.name for b in builtins} & _REMOVED_FILE_TOOLS)
+    if not removed:
+        return tool_groups
+    if isinstance(raw_tool_groups, dict) and raw_tool_groups.get("files") is True:
+        raise OmnigentError(
+            f"tool_groups.files: true conflicts with the removed {', '.join(removed)} "
+            "builtins: remove them from tools.builtins, and rename any policy selector "
+            "that names them to the sys_ tool.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return replace(tool_groups, files=False)
 
 
 def _reject_orphaned_agent_id_tools(groups: ToolGroupsConfig, *, spawn: bool) -> None:
@@ -948,6 +1003,19 @@ def _parse_executor(
     )
 
 
+def _api_key_source_env_names(raw_key: str) -> tuple[str, ...]:
+    """Retain credential references before expanding a legacy API key."""
+    return tuple(
+        sorted(
+            {
+                name
+                for match in _ENV_REF_RE.finditer(raw_key)
+                for name in env_names_with_omnigent_prefix(match.group(1) or match.group(2))
+            }
+        )
+    )
+
+
 def _parse_executor_auth(
     raw: dict[str, object],
     *,
@@ -995,6 +1063,20 @@ def _parse_executor_auth(
                 "executor.auth.api_key is required when type is 'api_key'",
                 code=ErrorCode.INVALID_INPUT,
             )
+        source_env_names = set(_api_key_source_env_names(raw_key))
+        serialized_names = raw_auth.get("source_env_names", ())
+        if not isinstance(serialized_names, (list, tuple)):
+            raise OmnigentError(
+                "executor.auth.source_env_names must be a list of environment variable names",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        for name in serialized_names:
+            if not isinstance(name, str) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+                raise OmnigentError(
+                    "executor.auth.source_env_names must contain valid environment variable names",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            source_env_names.update(env_names_with_omnigent_prefix(name))
         api_key = expand_env_vars({"api_key": raw_key})["api_key"] if expand_env else raw_key
         raw_base_url = raw_auth.get("base_url")
         base_url: str | None = None
@@ -1005,7 +1087,9 @@ def _parse_executor_auth(
                 if expand_env
                 else raw_base_url_str
             )
-        return ApiKeyAuth(api_key=api_key, base_url=base_url)
+        return ApiKeyAuth(
+            api_key=api_key, base_url=base_url, source_env_names=tuple(sorted(source_env_names))
+        )
     if auth_type == "databricks":
         profile_val = str(raw_auth.get("profile") or "")
         if not profile_val:
@@ -2372,6 +2456,12 @@ def _parse_compaction(
     """
     if raw is None:
         return None
+    raw_autocompact = raw.get("autocompact_tokens")
+    autocompact_tokens = (
+        _parse_int_field(raw_autocompact, "compaction.autocompact_tokens")
+        if raw_autocompact is not None
+        else None
+    )
     return CompactionConfig(
         trigger_threshold=_parse_float_field(
             raw.get("trigger_threshold", 0.8),
@@ -2381,6 +2471,7 @@ def _parse_compaction(
             raw.get("recent_window", 5),
             "compaction.recent_window",
         ),
+        autocompact_tokens=autocompact_tokens,
     )
 
 
@@ -2915,6 +3006,28 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
     )
 
 
+#: The references :func:`os.path.expandvars` substitutes on POSIX.
+_EXPANDVARS_RE = re.compile(r"\$(\w+|\{[^}]*\})", re.ASCII)
+
+
+def _expand_once(key: str, value: str, lookup: Mapping[str, str]) -> str:
+    """Substitute *value*'s ``$VAR`` / ``${VAR}`` references from *lookup* in one pass.
+
+    Only the template is scanned: a substituted value is never expanded again or searched
+    for references, so a secret holding ``$`` stays intact and never reaches an error.
+
+    :raises OmnigentError: If the template references a variable *lookup* lacks.
+    """
+
+    def name(match: re.Match[str]) -> str:
+        return match[1][1:-1] if match[1].startswith("{") else match[1]
+
+    # A space, not nothing, so removing a resolved reference never forms a new one.
+    unresolved = _EXPANDVARS_RE.sub(lambda m: " " if name(m) in lookup else m[0], value)
+    check_unresolved_env_vars(key, unresolved)
+    return _EXPANDVARS_RE.sub(lambda m: lookup.get(name(m), m[0]), value)
+
+
 def expand_env_vars(
     mapping: dict[str, str],
 ) -> dict[str, str]:
@@ -2934,12 +3047,12 @@ def expand_env_vars(
     :raises OmnigentError: If a value contains an unresolved
         environment variable reference after expansion.
     """
-    result: dict[str, str] = {}
-    for key, value in mapping.items():
-        expanded = os.path.expandvars(value)
-        check_unresolved_env_vars(key, expanded)
-        result[key] = expanded
-    return result
+    from omnigent.host.mcp_secrets import resolved_values
+
+    # A variable the host withheld from this process still expands for an agent's
+    # own MCP headers: the host resolved it into the runner's private file.
+    lookup = {**resolved_values(), **os.environ}
+    return {key: _expand_once(key, value, lookup) for key, value in mapping.items()}
 
 
 # Matches $VAR or ${VAR} patterns that survived expansion.

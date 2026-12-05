@@ -55,18 +55,22 @@ Env vars read at startup:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import signal
+from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import AcpExtension, generic_acp_extension
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
-from omnigent.inner.os_env_serialization import decode_sandbox_spec
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
 _logger = logging.getLogger(__name__)
@@ -86,6 +90,7 @@ _ENV_CWD = "HARNESS_ACP_CWD"
 _ENV_OS_ENV = "HARNESS_ACP_OS_ENV"
 _ENV_ENV_PASSTHROUGH = "HARNESS_ACP_ENV_PASSTHROUGH"
 _ENV_PERMISSION_MODE = "HARNESS_ACP_PERMISSION_MODE"
+_ENV_SESSION_NEW_META = "HARNESS_ACP_SESSION_NEW_META"
 _DEFAULT_PERMISSION_MODE = "auto"
 
 
@@ -118,37 +123,19 @@ def _csv_names(env_name: str) -> tuple[str, ...]:
 
 
 def _resolve_os_env() -> OSEnvSpec:
-    """Resolve the inner-executor :class:`OSEnvSpec` from env config.
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
-    Decodes the JSON-encoded :data:`_ENV_OS_ENV`; falls back to
-    ``caller_process`` + ``sandbox=none`` when the var is missing or malformed.
-    """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env", _ENV_OS_ENV, exc
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                decode_sandbox_spec(sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
-    )
+
+def _parse_session_new_meta() -> dict[str, Any] | None:
+    """Parse optional JSON ``_meta`` payload for ``session/new``."""
+    raw = os.environ.get(_ENV_SESSION_NEW_META, "").strip()
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"{_ENV_SESSION_NEW_META} must be a JSON object")
+    return parsed or None
 
 
 def _build_acp_executor(extension: AcpExtension | None = None) -> Executor:
@@ -186,13 +173,30 @@ def _build_acp_executor(extension: AcpExtension | None = None) -> Executor:
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
         cancel_on_abandon=_env_enabled(_ENV_CANCEL_ON_ABANDON, default=True),
+        session_new_meta=_parse_session_new_meta(),
     )
     return AcpExecutor(
         config=config,
         cwd=cwd,
         os_env=_resolve_os_env(),
         extension=extension if extension is not None else generic_acp_extension(),
+        on_idle_exit=_end_this_worker,
     )
+
+
+def _end_this_worker() -> None:
+    """End this harness process, as a SIGTERM would, so an idle session holds no worker.
+
+    Called when an agent that declared an idle exit (the claude-cloud bridge) has left between
+    turns. The runner starts a worker again for the next message.
+    """
+    # Tell the process manager first: until this process is gone its socket is still open but
+    # it refuses new work, so the manager must wait for the exit instead of sending to it.
+    marker = os.environ.get("OMNIGENT_HARNESS_ENDING_FILE")
+    if marker:
+        with contextlib.suppress(OSError):
+            Path(marker).touch()
+    signal.raise_signal(signal.SIGTERM)
 
 
 def create_app(extension: AcpExtension | None = None) -> FastAPI:

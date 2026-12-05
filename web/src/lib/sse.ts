@@ -9,12 +9,13 @@ import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
 // reducer never seeing certain events, which the reducer's tests can't
 // catch — please add an SSE-parser test when you touch this.
 
-import { assistantMessagePhase } from "./conversationItems";
+import { assistantMessagePhase, terminalCommandSubmission } from "./conversationItems";
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { readTaskActivity } from "./taskActivity";
 import type {
   BrowserActionRequestEvent,
+  CircuitBreakerRecentToolCall,
   ClientTaskCancel,
   CompactionCompleted,
   CompactionFailed,
@@ -45,6 +46,7 @@ import type {
   SessionModelOptionsEvent,
   SessionCreatedEvent,
   SessionInputConsumedEvent,
+  SessionCircuitBreakerEvent,
   SessionInterruptedEvent,
   SessionPresenceEvent,
   SessionResource,
@@ -626,6 +628,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       }
       contextWindow = rawWindow;
     }
+    const rawCompaction = raw.compaction_window;
+    let compactionWindow: number | undefined;
+    if (rawCompaction !== undefined && rawCompaction !== null) {
+      if (
+        typeof rawCompaction !== "number" ||
+        !Number.isFinite(rawCompaction) ||
+        rawCompaction <= 0
+      ) {
+        return null;
+      }
+      compactionWindow = rawCompaction;
+    }
     // Cumulative session cost (USD). Present only on a priced session;
     // absent fields fall through so the store keeps the cached value.
     const rawCost = raw.total_cost_usd;
@@ -636,6 +650,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       }
       totalCostUsd = rawCost;
     }
+    const costHidden = raw.cost_hidden === true;
     // Per-model breakdown (cumulative subtree map). The server sends the full
     // merged map when it changes, so a present value replaces the cached map
     // wholesale. Absent → undefined (keep cached); a malformed entry/bucket
@@ -647,7 +662,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (
       contextTokens === undefined &&
       contextWindow === undefined &&
+      compactionWindow === undefined &&
       totalCostUsd === undefined &&
+      !costHidden &&
       usageByModel === undefined
     ) {
       return null;
@@ -657,7 +674,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       conversationId,
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(compactionWindow !== undefined ? { compactionWindow } : {}),
       ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+      ...(costHidden ? { costHidden } : {}),
       ...(usageByModel !== undefined ? { usageByModel } : {}),
     } satisfies SessionUsageEvent;
   }
@@ -1001,6 +1020,58 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_model_options",
       conversationId,
     } satisfies SessionModelOptionsEvent;
+  }
+  if (eventType === "session.circuit_breaker") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    const action = data.action;
+    if (
+      action !== "warn" &&
+      action !== "interrupt" &&
+      action !== "escalate_stop" &&
+      action !== "resume" &&
+      action !== "budget_grant" &&
+      action !== "budget_revoke"
+    ) {
+      return null;
+    }
+    const numberOrUndefined = (value: unknown) =>
+      typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    const value = numberOrUndefined(data.value);
+    const threshold = numberOrUndefined(data.threshold);
+    const windowSeconds = numberOrUndefined(data.window_seconds);
+    const targetSessionIds = Array.isArray(data.target_session_ids)
+      ? data.target_session_ids.filter((id): id is string => typeof id === "string")
+      : undefined;
+    const recentToolCalls = Array.isArray(data.recent_tool_calls)
+      ? data.recent_tool_calls.flatMap((raw): CircuitBreakerRecentToolCall[] => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+          const call = raw as Record<string, unknown>;
+          if (typeof call.tool !== "string" || !call.tool) return [];
+          return [
+            {
+              tool: call.tool,
+              isError: call.is_error === true,
+              ...(typeof call.args === "string" && call.args ? { args: call.args } : {}),
+            },
+          ];
+        })
+      : undefined;
+    return {
+      type: "session_circuit_breaker",
+      conversationId,
+      action,
+      scope: data.scope === "user" ? "user" : "session",
+      signal: typeof data.signal === "string" ? data.signal : "",
+      // The server defaults to enforce; only an explicit audit is observe-only.
+      mode: data.mode === "audit" ? "audit" : "enforce",
+      reason: typeof data.reason === "string" ? data.reason : "",
+      ...(value !== undefined ? { value } : {}),
+      ...(threshold !== undefined ? { threshold } : {}),
+      ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+      ...(targetSessionIds !== undefined ? { targetSessionIds } : {}),
+      ...(recentToolCalls !== undefined ? { recentToolCalls } : {}),
+    } satisfies SessionCircuitBreakerEvent;
   }
   if (eventType === "session.presence") {
     const conversationId = data.conversation_id;
@@ -1386,6 +1457,7 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
   if (itemType === "terminal_command") {
     return {
       type: "terminal_command",
+      submission: terminalCommandSubmission(rec.submission),
       kind: rec.kind === "output" ? "output" : "input",
       input: typeof rec.input === "string" ? rec.input : null,
       stdout: typeof rec.stdout === "string" ? rec.stdout : null,

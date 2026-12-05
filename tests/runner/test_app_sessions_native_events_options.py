@@ -598,6 +598,36 @@ async def test_events_compact_on_native_session_returns_503_when_bridge_not_read
 
 
 @pytest.mark.asyncio
+async def test_events_compact_with_instructions_types_them_after_the_slash_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claude-native compact carrying focus text types ``/compact <focus>`` on one line."""
+    commands: list[str] = []
+
+    def _fake_inject(bridge_dir: Any, *, command: str, **_: Any) -> None:
+        commands.append(command)
+
+    monkeypatch.setattr(claude_native_bridge, "inject_slash_command", _fake_inject)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+
+    async with _runner_client(app) as client:
+        session_id = "f70a14aaa23f51a5c4d915b9a29b0ce4"
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        focused = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "compact", "instructions": "keep the plan\nand the open bugs"},
+        )
+        plain = await client.post(f"/v1/sessions/{session_id}/events", json={"type": "compact"})
+
+    assert (focused.status_code, plain.status_code) == (200, 200)
+    assert commands == ["/compact keep the plan and the open bugs", "/compact"]
+
+
+@pytest.mark.asyncio
 async def test_events_compact_on_codex_native_types_settles_then_submits(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4267,6 +4297,100 @@ def _build_claude_sdk_compact_app(
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
     return app, pm, hc
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_session_cancels_its_pending_self_control_request() -> None:
+    """A sys_compact waiting for the turn boundary must not fire on a deleted session."""
+    from omnigent.runner import self_control
+
+    frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    app, _pm, _hc = _build_claude_sdk_compact_app(frames)
+    sid = "b7d4e5f60718293a4b5c6d7e8f901288"
+    other = "b7d4e5f60718293a4b5c6d7e8f901277"
+    ran: list[str] = []
+
+    async def _action() -> None:
+        ran.append("ran")
+
+    def _busy(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "running"})
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_busy), base_url="http://test"
+        ) as server:
+            for session in (sid, other):
+                self_control.schedule_after_turn(
+                    session, "compact", _action, server_client=server, poll_s=0.001
+                )
+            deleted = await client.delete(f"/v1/sessions/{sid}")
+            assert deleted.status_code < 300, deleted.text
+            pending = sorted(key[0] for key in self_control._pending)
+            self_control.cancel_for_session(other)
+
+    assert pending == [other]
+    assert ran == []
+
+
+@pytest.mark.asyncio
+async def test_events_compact_on_claude_sdk_with_instructions_dispatches_them_standalone() -> None:
+    """Focus text rides the synthesized ``/compact <focus>`` turn, which drains on its own."""
+    frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    app, _pm, hc = _build_claude_sdk_compact_app(frames)
+
+    sid = "b7d4e5f60718293a4b5c6d7e8f901299"
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "compact", "instructions": "keep the plan"},
+        )
+        for _ in range(100):
+            if hc.posted_bodies:
+                break
+            await asyncio.sleep(0.02)
+        assert resp.status_code == 200, resp.text
+        assert _body_carries_text(hc.posted_bodies[0], "/compact keep the plan")
+
+        # A buffered focused compact is not coalesced behind a later message.
+        hc.posted_bodies.clear()
+        app.state.session_message_buffers[sid] = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "/compact keep the plan"}],
+                "conversation_id": sid,
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "a follow-up message"}],
+                "conversation_id": sid,
+            },
+        ]
+        await app.state.check_and_start_next_turn(sid)
+        for _ in range(200):
+            if len(hc.posted_bodies) >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+    assert len(hc.posted_bodies) == 2
 
 
 @pytest.mark.asyncio

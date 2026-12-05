@@ -15,7 +15,11 @@ vi.mock("@/store/chatStore", () => ({
 
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useChatStore } from "@/store/chatStore";
-import { usePullRequestInfo, usePullRequestInfos } from "./usePullRequests";
+import {
+  usePullRequestInfo,
+  usePullRequestInfos,
+  useRefreshPullRequestInfo,
+} from "./usePullRequests";
 
 const onlineMock = vi.mocked(useSessionRunnerOnline);
 const hostOnlineMock = vi.mocked(useSessionHostOnline);
@@ -44,6 +48,11 @@ function pullRequestInfoResponse(info: Record<string, unknown> = {}): Response {
   } as unknown as Response;
 }
 
+function PullRequestRow({ id, prUrl }: { id: string; prUrl: string }) {
+  usePullRequestInfo(id, { poll: "list", prUrl });
+  return null;
+}
+
 function Probe({
   id,
   batch = false,
@@ -51,7 +60,7 @@ function Probe({
 }: {
   id: string | undefined;
   batch?: boolean;
-  poll?: "linked";
+  poll?: true | "linked";
 }) {
   usePullRequestInfo(id, { poll });
   usePullRequestInfos(id, batch ? ["https://github.com/org/repo/pull/1"] : []);
@@ -170,6 +179,151 @@ describe("usePullRequestInfo turn-end invalidate", () => {
       expect(fetchMock).toHaveBeenCalledTimes(4);
       await act(() => vi.advanceTimersByTimeAsync(90_000));
       expect(fetchMock).toHaveBeenCalledTimes(4);
+      // The composer's 30 s polls match the stale time, so each one reads GitHub fresh.
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("allow_cached"))).toBe(
+        false,
+      );
     },
   );
+
+  it("fetches each open PR once at turn end, joining in-flight fetches and skipping merged/closed PRs", async () => {
+    // N rows each register a turn-end invalidate; without dedupe this is N×N fetches.
+    const rowCount = 10;
+    const urls = Array.from(
+      { length: rowCount },
+      (_, i) => `https://github.com/org/repo/pull/${i}`,
+    );
+    const stateByUrl = new Map(
+      urls.map((url, i) => [url, i < 3 ? "MERGED" : i < 6 ? "CLOSED" : "OPEN"]),
+    );
+    const openCount = urls.filter((url) => stateByUrl.get(url) === "OPEN").length;
+    const respond = (input: string) => {
+      const prUrl = decodeURIComponent(String(input).split("pr_url=")[1] ?? "");
+      return pullRequestInfoResponse(
+        prUrl ? { pr: { url: prUrl, state: stateByUrl.get(prUrl) } } : {},
+      );
+    };
+    fetchMock.mockImplementation(async (input: string) => respond(input));
+    stubChatStore("conv_live", "running");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+    const tree = () => (
+      <QueryClientProvider client={qc}>
+        <Probe id="conv_live" />
+        {urls.map((url) => (
+          <PullRequestRow key={url} id="conv_live" prUrl={url} />
+        ))}
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(rowCount + 1));
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+
+    // Slow fetches: each stays in flight until released.
+    fetchMock.mockClear();
+    const release: (() => void)[] = [];
+    fetchMock.mockImplementation(
+      (input: string) =>
+        new Promise<Response>((resolve) => {
+          release.push(() => resolve(respond(input)));
+        }),
+    );
+    stubChatStore("conv_live", "idle");
+    rerender(tree());
+    // Per-PR reads run through a shared queue that allows 2 in flight at once; the rest wait.
+    const inFlightReads = 2;
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1 + inFlightReads));
+
+    // A second turn end while those fetches are in flight joins them, not restarts them.
+    stubChatStore("conv_live", "running");
+    rerender(tree());
+    stubChatStore("conv_live", "idle");
+    rerender(tree());
+    await waitFor(() => expect(qc.isFetching()).toBe(1 + openCount));
+    expect(fetchMock).toHaveBeenCalledTimes(1 + inFlightReads);
+
+    // Releasing in-flight reads lets the queued ones start; each open PR is still fetched once.
+    await waitFor(() => {
+      act(() => {
+        release.splice(0).forEach((resolveFetch) => resolveFetch());
+      });
+      expect(qc.isFetching()).toBe(0);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1 + openCount);
+  });
+});
+
+describe("PR info reads that may take the runner's previous answer", () => {
+  const allowsCached = (call: unknown[]) => String(call[0]).includes("allow_cached=true");
+
+  it("sends allow_cached only for the panel's interval polls, never a refresh or a reopen", async () => {
+    vi.useFakeTimers();
+    stubChatStore("conv_live", "idle");
+    // A tracking-capable host: the panel polls every 10 s.
+    fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (
+      <QueryClientProvider client={client}>
+        <Probe id="conv_live" poll />
+      </QueryClientProvider>
+    );
+    const first = render(tree);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    // Refresh, turn end and edits invalidate, then refetch.
+    await act(() => client.invalidateQueries({ queryKey: ["github-info", "conv_live"] }));
+    first.unmount();
+    await act(() => vi.advanceTimersByTimeAsync(32_000));
+    render(tree);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+
+    // Load, poll, Refresh, reopen 32 s later, poll.
+    expect(fetchMock.mock.calls.map(allowsCached)).toEqual([false, true, false, false, true]);
+  });
+
+  it("a user refresh within the poll's fresh window still reads GitHub fresh", async () => {
+    vi.useFakeTimers();
+    stubChatStore("conv_live", "idle");
+    fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let refresh: (() => Promise<unknown>) | undefined;
+    function RefreshProbe() {
+      usePullRequestInfo("conv_live", { poll: true });
+      refresh = useRefreshPullRequestInfo("conv_live");
+      return null;
+    }
+    render(
+      <QueryClientProvider client={client}>
+        <RefreshProbe />
+      </QueryClientProvider>,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    await act(() => refresh!());
+
+    // Load, poll, then the refresh 0 s after that poll.
+    expect(fetchMock.mock.calls.map(allowsCached)).toEqual([false, true, false]);
+  });
+
+  it("reads list rows fresh on every poll and after reopening", async () => {
+    vi.useFakeTimers();
+    stubChatStore("conv_live", "idle");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (
+      <QueryClientProvider client={client}>
+        <Probe id="conv_live" batch />
+      </QueryClientProvider>
+    );
+    const first = render(tree);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    first.unmount();
+    await act(() => vi.advanceTimersByTimeAsync(32_000));
+    render(tree);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+
+    const rows = fetchMock.mock.calls.filter(([url]) => String(url).includes("pr_url="));
+    // Load, the 30 s poll, reopen 32 s later.
+    expect(rows).toHaveLength(3);
+    expect(rows.some(allowsCached)).toBe(false);
+  });
 });

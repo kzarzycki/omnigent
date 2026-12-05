@@ -29,7 +29,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, conversation_parent_id
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -64,7 +64,7 @@ from omnigent.server.schemas import (
     SideChatSummary,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
@@ -73,7 +73,7 @@ _DEFAULT_DESCENDANT_DEPTH = 3
 _MAX_DESCENDANT_DEPTH = 10
 # ``?descendants=true`` reads at most this many sub-agents of one spawn tree;
 # a bigger tree gets the one-level listing instead, which clients walk.
-_SPAWN_TREE_READ_CAP = 2000
+_SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
 
@@ -169,6 +169,7 @@ def register_items_routes(
             conversation_store=conversation_store,
             liveness_lookup=liveness_lookup,
             host_store=getattr(request.app.state, "host_store", None),
+            host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
             may_settle=lambda _conv: True,
         )
 
@@ -214,11 +215,16 @@ def register_items_routes(
             # Authorization, the existence check and the page share one checkout.
             with shared_read_scope():
                 access = require_access_and_level_sync(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    load_conversation=False,
                 )
                 if (
-                    access.conversation is None
-                    and conversation_store.get_conversation(session_id) is None
+                    not access.conversation_verified
+                    and not conversation_parent_id(conversation_store, session_id)[0]
                 ):
                     raise _session_not_found()
                 return conversation_store.list_items(

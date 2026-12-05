@@ -19,7 +19,9 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_LONG_SESSION_MESSAGES,
+    CAP_SELF_UPDATE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_RESOURCES_INTERVAL_S,
     WORKSPACE_MISSING_ERROR_CODE,
@@ -27,6 +29,8 @@ from omnigent.host.frames import (
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
     HostResourcesFrame,
+    HostUpdateFrame,
+    HostUpdateResultFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -62,8 +66,11 @@ def _make_hello(
     capabilities: list[str] | None = None,
     commit: str | None = None,
     stale_adopted_runners: int = 0,
+    version: str = "0.1.0-test",
 ) -> str:
     """Encode a HostHelloFrame for tests.
+
+    :param version: Host version to report, e.g. ``"0.20.0"``.
 
     :param commit: Source-install commit to report, e.g. ``"abc123def"``.
     :param stale_adopted_runners: Adopted runners on another commit, e.g. ``2``.
@@ -79,7 +86,7 @@ def _make_hello(
     """
     return encode_host_frame(
         HostHelloFrame(
-            version="0.1.0-test",
+            version=version,
             frame_protocol_version=1,
             name=name,
             configured_harnesses=configured_harnesses,
@@ -167,6 +174,7 @@ async def _connect_host(
     capabilities: list[str] | None = None,
     commit: str | None = None,
     stale_adopted_runners: int = 0,
+    version: str = "0.1.0-test",
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -197,6 +205,7 @@ async def _connect_host(
                 capabilities,
                 commit,
                 stale_adopted_runners,
+                version,
             ),
         },
     )
@@ -220,6 +229,39 @@ async def test_list_hosts_empty(
         resp = await client.get("/v1/hosts")
     assert resp.status_code == 200
     assert resp.json()["hosts"] == []
+
+
+async def test_list_hosts_returns_capabilities(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """
+    A host's reported capability tags appear in list and get, malformed ones
+    dropped; a host that reported none shows null (unknown), not an empty list.
+    """
+    app, registry, host_store, _cs = host_api_app
+    for host_id, tags in (
+        ("c1c07bfb42f687d53af44f018adebee1", ["tool:xcode", "os:macos", "bad tag"]),
+        ("c2c07bfb42f687d53af44f018adebee2", None),
+    ):
+        host_store.upsert_on_connect(host_id, f"h-{host_id[:2]}", "local")
+        registry.register(
+            host_id,
+            type("FakeWS", (), {})(),
+            HostHelloFrame(
+                version="0.1.0", frame_protocol_version=1, name="h", host_capabilities=tags
+            ),
+            owner="local",
+        )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get("/v1/hosts")
+        one = await client.get("/v1/hosts/c1c07bfb42f687d53af44f018adebee1")
+
+    assert listed.status_code == 200, listed.text
+    by_id = {h["host_id"]: h for h in listed.json()["hosts"]}
+    assert by_id["c1c07bfb42f687d53af44f018adebee1"]["capabilities"] == ["os:macos", "tool:xcode"]
+    assert by_id["c2c07bfb42f687d53af44f018adebee2"]["capabilities"] is None
+    assert one.json()["capabilities"] == ["os:macos", "tool:xcode"]
 
 
 async def test_list_hosts_returns_connected_host(
@@ -628,7 +670,14 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             _TARGET_COMMIT,
             "update-host.sh",
             "1a2b3c4d5",
-            {"current": "1a2b3c4d5", "target": "c25ddceb8", "command": "update-host.sh"},
+            {
+                "current": "1a2b3c4d5",
+                "target": "c25ddceb8",
+                "command": "update-host.sh",
+                "can_update": False,
+                "keeps_runners": False,
+                "progress": None,
+            },
         ),
         # A host that reports no commit predates the build that reports one.
         (
@@ -639,6 +688,9 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
                 "current": "0.1.0-test (unknown commit)",
                 "target": "c25ddceb8",
                 "command": "update-host.sh",
+                "can_update": False,
+                "keeps_runners": False,
+                "progress": None,
             },
         ),
         # No update command set: the banner shows no command, never `omni upgrade`.
@@ -646,7 +698,14 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             _TARGET_COMMIT,
             None,
             "1a2b3c4d5",
-            {"current": "1a2b3c4d5", "target": "c25ddceb8", "command": None},
+            {
+                "current": "1a2b3c4d5",
+                "target": "c25ddceb8",
+                "command": None,
+                "can_update": False,
+                "keeps_runners": False,
+                "progress": None,
+            },
         ),
     ],
 )
@@ -656,7 +715,7 @@ async def test_hosts_api_reports_the_update_a_host_needs(
     target_commit: str | None,
     command: str | None,
     host_commit: str | None,
-    expected_update: dict[str, str | None] | None,
+    expected_update: dict[str, object] | None,
 ) -> None:
     """
     Verify both host endpoints report the update a host needs: a host on
@@ -682,6 +741,74 @@ async def test_hosts_api_reports_the_update_a_host_needs(
 
     for body in (listing.json()["hosts"][0], single.json()):
         assert body["update"] == expected_update
+
+
+@pytest.mark.parametrize("keeps_runners", [False, True])
+async def test_hosts_api_update_reports_whether_a_restart_keeps_runners(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    keeps_runners: bool,
+) -> None:
+    """
+    Verify ``update.keeps_runners`` follows the host's capability token.
+
+    The banner tells the person clicking "Update now" whether running sessions
+    survive the restart; a wrong value promises what the host won't do.
+    """
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(
+        app,
+        registry,
+        capabilities=[CAP_KEEPS_RUNNERS_ON_RESTART] if keeps_runners else [],
+        commit="1a2b3c4d5",
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listing = await client.get("/v1/hosts")
+        single = await client.get(f"/v1/hosts/{_HOST_ID}")
+    for body in (listing.json()["hosts"][0], single.json()):
+        assert body["update"]["keeps_runners"] is keeps_runners
+
+
+async def test_hosts_api_update_lists_what_changed_when_a_changelog_is_baked(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Verify ``update.changes`` holds the feat/fix commits between the host's
+    commit and the target, and is absent when the host's commit isn't covered.
+
+    The banner's "What's new" section keys on it; an uncovered host must look as
+    it did before the list existed.
+    """
+    changelog = tmp_path / "changelog.json"
+    changelog.write_text(
+        json.dumps(
+            {
+                "commits": [
+                    {"sha": _TARGET_COMMIT, "title": "feat(web): show it (#3)"},
+                    {"sha": "9999999aaaaaa", "title": "fix: mend it (#2)"},
+                    {"sha": "1a2b3c4d5aaaa", "title": "feat: already had it (#1)"},
+                ]
+            }
+        )
+    )
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry, commit="1a2b3c4d5")  # keep the tunnel open
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+    assert body["update"]["changes"] == {
+        "features": ["web: show it (#3)"],
+        "fixes": ["mend it (#2)"],
+    }
+
+    changelog.write_text(json.dumps({"commits": []}))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+    assert "changes" not in body["update"]
 
 
 async def test_hosts_api_gateway_inference_null_for_older_host(
@@ -1922,3 +2049,411 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
     assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
     # The callback owns the event; the tunnel must not log a session-less duplicate.
     assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+
+
+async def test_hosts_inventory_exposes_home_dir_policy_and_running_sessions_count(
+    db_uri: str,
+) -> None:
+    """GET /v1/hosts and GET /v1/hosts/{id} expose home_dir, policy, and owner-scoped counts."""
+    from omnigent.server.orchestration_hosts import OrchestrationHosts
+    from omnigent.server.scripted_host_policy import HostRule, ScriptedHostPolicy
+
+    registry = HostRegistry()
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    auth = _StubAuthProvider()
+
+    app = FastAPI()
+    host_a = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    host_b = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    host_bob = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+
+    app.state.orchestration_hosts = OrchestrationHosts(
+        hosts=frozenset({host_a}),
+        allowed_agents=frozenset({"lead", "coordinator"}),
+    )
+    app.state.scripted_host_policy = ScriptedHostPolicy(
+        rules=(
+            HostRule(host=host_a, agents=frozenset({"@cloud-bridge"})),
+            HostRule(host=host_b, agents=frozenset({"worker-b"})),
+            HostRule(host=host_b, agents=frozenset({"reviewer"})),
+        )
+    )
+    app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            permission_store=perm_store,
+        ),
+        prefix="/v1",
+    )
+
+    host_store.upsert_on_connect(host_a, "orch-box", "alice@example.com")
+    host_store.upsert_on_connect(host_b, "worker-box", "alice@example.com")
+    host_store.upsert_on_connect(host_bob, "bob-box", "bob@example.com")
+
+    registry.register(
+        host_a,
+        type("FakeWS", (), {})(),
+        HostHelloFrame(
+            version="0.2.0",
+            frame_protocol_version=1,
+            name="orch-box",
+            home_dir="/home/alice",
+        ),
+        owner="alice@example.com",
+    )
+    registry.register(
+        host_b,
+        type("FakeWS", (), {})(),
+        HostHelloFrame(
+            version="0.2.0",
+            frame_protocol_version=1,
+            name="worker-box",
+            home_dir=None,
+        ),
+        owner="alice@example.com",
+    )
+
+    perm_store.ensure_user("alice@example.com")
+    perm_store.ensure_user("bob@example.com")
+
+    # Running non-archived session owned by Alice on host_a -> counts.
+    s_running = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo")
+    conv_store.set_session_live_status(s_running.id, "running")
+    perm_store.grant("alice@example.com", s_running.id, LEVEL_OWNER)
+
+    # Waiting non-archived session owned by Alice on host_a -> counts as running.
+    s_waiting = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo2")
+    conv_store.set_session_live_status(s_waiting.id, "waiting")
+    perm_store.grant("alice@example.com", s_waiting.id, LEVEL_OWNER)
+
+    # Idle session owned by Alice on host_a -> does NOT count.
+    s_idle = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo3")
+    conv_store.set_session_live_status(s_idle.id, "idle")
+    perm_store.grant("alice@example.com", s_idle.id, LEVEL_OWNER)
+
+    # Archived running session owned by Alice on host_a -> does NOT count.
+    s_archived = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo4")
+    conv_store.set_session_live_status(s_archived.id, "running")
+    conv_store.update_conversation(s_archived.id, archived=True)
+    perm_store.grant("alice@example.com", s_archived.id, LEVEL_OWNER)
+
+    # Running session on host_a owned by Bob (not Alice) -> must NOT count for Alice.
+    s_bob = conv_store.create_conversation(host_id=host_a, workspace="/home/alice/repo5")
+    conv_store.set_session_live_status(s_bob.id, "running")
+    perm_store.grant("bob@example.com", s_bob.id, LEVEL_OWNER)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get("/v1/hosts", headers={"X-Test-User": "alice@example.com"})
+        one_a = await client.get(
+            f"/v1/hosts/{host_a}", headers={"X-Test-User": "alice@example.com"}
+        )
+        one_b = await client.get(
+            f"/v1/hosts/{host_b}", headers={"X-Test-User": "alice@example.com"}
+        )
+        forbidden = await client.get(
+            f"/v1/hosts/{host_bob}", headers={"X-Test-User": "alice@example.com"}
+        )
+
+    assert listed.status_code == 200, listed.text
+    by_id = {h["host_id"]: h for h in listed.json()["hosts"]}
+    assert set(by_id) == {host_a, host_b}
+    assert by_id[host_a]["home_dir"] == "/home/alice"
+    assert by_id[host_a]["running_sessions_count"] == 2
+    assert by_id[host_a]["orchestration_only"] is True
+    assert by_id[host_a]["orchestration_allowed_agents"] == ["coordinator", "lead"]
+    assert by_id[host_a]["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["@cloud-bridge"],
+    }
+
+    assert by_id[host_b]["home_dir"] is None
+    assert by_id[host_b]["running_sessions_count"] == 0
+    assert by_id[host_b]["orchestration_only"] is False
+    assert by_id[host_b]["orchestration_allowed_agents"] == []
+    assert by_id[host_b]["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["reviewer", "worker-b"],
+    }
+
+    assert one_a.status_code == 200
+    assert one_a.json()["home_dir"] == "/home/alice"
+    assert one_a.json()["running_sessions_count"] == 2
+    assert one_a.json()["orchestration_only"] is True
+    assert one_a.json()["orchestration_allowed_agents"] == ["coordinator", "lead"]
+    assert one_a.json()["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["@cloud-bridge"],
+    }
+
+    assert one_b.status_code == 200
+    assert one_b.json()["home_dir"] is None
+    assert one_b.json()["running_sessions_count"] == 0
+    assert one_b.json()["orchestration_only"] is False
+    assert one_b.json()["placement_policy"] == {
+        "configured": True,
+        "allowed_agents": ["reviewer", "worker-b"],
+    }
+
+    assert forbidden.status_code == 403
+
+
+async def test_hosts_inventory_unconfigured_policy_defaults(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Without server policy configured, orchestration_only=False and configured=False."""
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["orchestration_only"] is False
+    assert body["orchestration_allowed_agents"] == []
+    assert body["placement_policy"] == {"configured": False, "allowed_agents": []}
+    assert body["running_sessions_count"] == 0
+    assert body["home_dir"] is None
+
+
+_UPDATER_HOST_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+async def _updater_host_listing(app: FastAPI) -> dict[str, object]:
+    """The hosts listing's single host entry, as the banner reads it."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listing = await client.get("/v1/hosts")
+    return listing.json()["hosts"][0]
+
+
+async def _click_update(app: FastAPI, host_id: str = _UPDATER_HOST_ID, user: str | None = None):
+    """POST the banner's "Update now" for *host_id*."""
+    headers = {"x-test-user": user} if user else {}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        return await client.post(f"/v1/hosts/{host_id}/update", headers=headers)
+
+
+async def test_update_now_sends_only_the_target_and_reports_each_state(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A click sends the host only the server's target commit, the listing then
+    shows "updating", and the host's reported exit status and last lines show
+    in the same place; a failing updater shows its error.
+
+    The server never sends a command: a frame carrying anything but the target
+    would let the web UI run code on a laptop.
+    """
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    monkeypatch.setenv("OMNIGENT_DEPLOY_UPDATE_COMMAND", "update-host.sh")
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit="1a2b3c4d5"
+    )
+
+    clicked = await _click_update(app)
+    assert clicked.status_code == 202, clicked.text
+    sent = await comm.receive_output(timeout=budget(1.0))
+    frame = decode_host_frame(sent["text"])
+    assert isinstance(frame, HostUpdateFrame)
+    # The updater gets the full commit; only the banner's display is shortened.
+    assert frame.target == _TARGET_COMMIT
+    assert set(json.loads(sent["text"])) == {"kind", "request_id", "target"}
+    update = (await _updater_host_listing(app))["update"]
+    assert update["can_update"] is True
+    assert update["progress"] == {"state": "updating", "message": "", "exit_code": None}
+
+    # A second click while it runs is refused rather than starting a second updater.
+    assert (await _click_update(app)).status_code == 409
+
+    # The updater ended without updating: its message stays in the banner.
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostUpdateResultFrame(
+                    request_id=frame.request_id,
+                    status="finished",
+                    exit_code=0,
+                    output_tail="deferred: a session is mid-turn",
+                )
+            ),
+        }
+    )
+    for _ in range(100):
+        update = (await _updater_host_listing(app))["update"]
+        if update["progress"]["state"] != "updating":
+            break
+        await asyncio.sleep(0.01)
+    assert update["progress"] == {
+        "state": "finished",
+        "message": "deferred: a session is mid-turn",
+        "exit_code": 0,
+    }
+
+    # Another click starts a new round; a failing updater shows its error.
+    assert (await _click_update(app)).status_code == 202
+    retry = decode_host_frame((await comm.receive_output(timeout=budget(1.0)))["text"])
+    assert isinstance(retry, HostUpdateFrame)
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostUpdateResultFrame(
+                    request_id=retry.request_id,
+                    status="failed",
+                    exit_code=3,
+                    output_tail="signature check failed",
+                    error="the updater exited with status 3",
+                )
+            ),
+        }
+    )
+    for _ in range(100):
+        update = (await _updater_host_listing(app))["update"]
+        if update["progress"]["state"] != "updating":
+            break
+        await asyncio.sleep(0.01)
+    assert update["progress"] == {
+        "state": "failed",
+        "message": "signature check failed",
+        "exit_code": 3,
+    }
+
+
+async def test_update_now_targets_the_minimum_version_without_a_deploy_commit(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A host below ``OMNIGENT_MIN_HOST_VERSION`` with no deploy commit set is sent the
+    minimum version as its target, and its "updating" progress survives in the listing.
+
+    The banner offers "Update now" there; a click that sent an empty target or
+    dropped the progress would leave the host unaimed or the banner blank.
+    """
+    monkeypatch.delenv("OMNIGENT_DEPLOY_COMMIT", raising=False)
+    monkeypatch.setenv("OMNIGENT_MIN_HOST_VERSION", "0.24.0")
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(
+        app,
+        registry,
+        _UPDATER_HOST_ID,
+        capabilities=[CAP_SELF_UPDATE],
+        commit="1a2b3c4d5",
+        version="0.20.0",
+    )
+
+    clicked = await _click_update(app)
+    assert clicked.status_code == 202, clicked.text
+    assert clicked.json()["target"] == "0.24.0"
+    sent = await comm.receive_output(timeout=budget(1.0))
+    frame = decode_host_frame(sent["text"])
+    assert isinstance(frame, HostUpdateFrame)
+    assert frame.target == "0.24.0"
+    update = (await _updater_host_listing(app))["update"]
+    assert update["target"] == "0.24.0"
+    assert update["progress"] == {"state": "updating", "message": "", "exit_code": None}
+
+
+async def test_update_now_refused_without_updater_capability(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that did not advertise an updater is never sent an update frame."""
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(app, registry, _UPDATER_HOST_ID, commit="1a2b3c4d5")
+
+    response = await _click_update(app)
+
+    assert response.status_code == 409
+    assert "no updater" in response.text
+    assert registry.update_progress(_UPDATER_HOST_ID) is None
+
+
+async def test_update_now_refused_for_a_current_host(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host already on the target build has nothing to update."""
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    _comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit="c25ddceb8"
+    )
+
+    assert (await _click_update(app)).status_code == 409
+
+
+async def test_update_now_refused_on_another_users_host(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a host's owner can make it run its updater; nothing is sent otherwise."""
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, host_store, _cs = multi_user_app
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_error(request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    host_store.upsert_on_connect(_UPDATER_HOST_ID, "alice-laptop", "alice@test.com")
+    sent: list[str] = []
+    registry.register(
+        _UPDATER_HOST_ID,
+        type("FakeWS", (), {"send_text": lambda self, d: sent.append(d)})(),
+        HostHelloFrame(
+            version="0.1.0",
+            frame_protocol_version=1,
+            name="alice-laptop",
+            capabilities=[CAP_SELF_UPDATE],
+            commit="1a2b3c4d5",
+        ),
+        owner="alice@test.com",
+    )
+
+    refused = await _click_update(app, user="bob@test.com")
+    anonymous = await _click_update(app)
+
+    assert refused.status_code == 403
+    assert anonymous.status_code == 401
+    assert sent == []
+    assert registry.update_progress(_UPDATER_HOST_ID) is None
+
+
+@pytest.mark.parametrize("host_commit", ["1a2b3c4d5", "c25ddceb8"])
+async def test_update_progress_ends_when_host_reconnects(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    host_commit: str,
+) -> None:
+    """
+    An updater that restarts the host sends no result: the reconnect answers.
+    On the target build the record and the banner's data go away; on another
+    build the banner says the restart did not land on the target.
+    """
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    registry.record_update_progress(
+        _UPDATER_HOST_ID,
+        {"state": "updating", "target": "c25ddceb8", "request_id": "r1", "at": time.time() - 5},
+    )
+
+    _comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit=host_commit
+    )
+
+    update = (await _updater_host_listing(app))["update"]
+    if host_commit == "c25ddceb8":
+        assert update is None
+        assert registry.update_progress(_UPDATER_HOST_ID) is None
+    else:
+        assert update["progress"]["state"] == "failed"
+        assert "still runs 1a2b3c4d5" in update["progress"]["message"]

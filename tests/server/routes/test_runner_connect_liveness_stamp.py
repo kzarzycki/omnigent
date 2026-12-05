@@ -74,9 +74,11 @@ class _GatedStore:
         self._inner = inner
         self._gate = gate
 
-    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
+    def touch_runner_liveness(
+        self, runner_ids: list[str], now: int, *, force: bool = False
+    ) -> None:
         self._gate.wait(timeout=10)
-        self._inner.touch_runner_liveness(runner_ids, now)
+        self._inner.touch_runner_liveness(runner_ids, now, force=force)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -118,7 +120,10 @@ async def test_stamp_failure_is_logged_and_does_not_block_connect(
     _, runner_id = _seed_running_child(db_uri)
 
     class _FailingStore:
-        def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
+        def touch_runner_liveness(
+            self, runner_ids: list[str], now: int, *, force: bool = False
+        ) -> None:
+            del runner_ids, now, force
             raise RuntimeError("database unavailable")
 
     session_live_state.configure(_FailingStore())  # type: ignore[arg-type]

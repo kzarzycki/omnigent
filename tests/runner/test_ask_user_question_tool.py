@@ -7,10 +7,10 @@ import json
 import httpx
 import pytest
 
-from omnigent.harnesses.antigravity_native.bridge import _AGY_ENABLED_TOOLS
+from omnigent.harnesses.antigravity_native.bridge import _AGY_MCP_ALLOW_RULES
 from omnigent.harnesses.claude_native.bridge import augment_claude_args
 from omnigent.harnesses.codex_native.app_server import framework_approved_tools
-from omnigent.harnesses.cursor_native.bridge import _CURSOR_AUTO_APPROVE_TOOLS
+from omnigent.harnesses.cursor_native.bridge import build_mcp_config as build_cursor_mcp_config
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
 from omnigent.runtime.prompt import ASK_USER_QUESTION_INSTRUCTION
 from omnigent.spec.types import AgentSpec
@@ -39,8 +39,8 @@ def test_asking_and_reading_never_prompt_on_a_native_harness(
     monkeypatch: pytest.MonkeyPatch, tmp_path, tool: str
 ) -> None:
     assert tool in framework_approved_tools(routed_spawns=False)
-    assert tool in _CURSOR_AUTO_APPROVE_TOOLS
-    assert tool in _AGY_ENABLED_TOOLS
+    assert tool in build_cursor_mcp_config(tmp_path)["mcpServers"]["omnigent"]["autoApprove"]
+    assert f"mcp(omnigent/{tool})" in _AGY_MCP_ALLOW_RULES
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
     args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
@@ -142,6 +142,7 @@ async def test_resolving_a_descendants_card_posts_to_the_resolvers_route() -> No
     assert [(r.method, r.url.path) for r in requests] == [
         ("POST", "/v1/sessions/conv_1/questions/question_1/resolve")
     ]
+    assert requests[0].headers.get("X-Omnigent-Orchestration-Source") == "conv_1"
     assert json.loads(requests[0].content) == {"session_id": "conv_child", "action": "dismiss"}
 
 

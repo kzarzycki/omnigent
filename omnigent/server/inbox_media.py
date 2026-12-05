@@ -34,6 +34,70 @@ class ChartBlock(BaseModel):
         return {"type": self.type, "chart": self.chart.stored()}
 
 
+class BreakerToolCall(BaseModel):
+    """One of the last tool calls on a circuit-breaker card."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str
+    args: str = ""
+    status: Literal["ok", "error", "pending"] = "pending"
+
+
+class BreakerContributor(BaseModel):
+    """A session of a tripped spawn tree and what it burned in the window."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    title: str | None = None
+    usd: float = 0.0
+    weighted_tokens: float = 0.0
+
+
+class CircuitBreakerCard(BaseModel):
+    """What a burn-rate alert shows; see :mod:`omnigent.server.circuit_breaker_inbox`.
+
+    :param trip_id: The root session the breaker acted on; what the resume and stop routes take.
+    :param stage: ``"warning"``, ``"interrupted"`` (and fenced) or ``"stopped"`` (escalated).
+    :param summary: The observed level against the limit, e.g. ``"$6.20 in 10m > $5.00"``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    trip_id: str
+    stage: Literal["warning", "interrupted", "stopped"]
+    scope: Literal["session", "user"]
+    signal: str
+    mode: Literal["audit", "enforce"]
+    summary: str
+    value: float
+    threshold: float
+    window_seconds: float
+    session_title: str | None = None
+    harness: str | None = None
+    model: str | None = None
+    host: str | None = None
+    contributors: list[BreakerContributor] = []
+    tool_calls: list[BreakerToolCall] = []
+
+
+class CircuitBreakerBlock(BaseModel):
+    """A burn-rate alert, drawn with the Resume / Snooze and Hard Stop controls.
+
+    Only the server writes this block: an agent's own post accepts :data:`InboxMediaBlock`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["circuit_breaker"]
+    circuit_breaker: CircuitBreakerCard
+
+    def stored(self) -> dict[str, Any]:
+        """The block as stored and returned, using the wire field names."""
+        return {"type": self.type, "circuit_breaker": self.circuit_breaker.model_dump()}
+
+
 # The block types the server accepts. Add a type as a union member with a
 # ``type`` literal and annotate the union with ``Field(discriminator="type")``.
 InboxMediaBlock = ChartBlock

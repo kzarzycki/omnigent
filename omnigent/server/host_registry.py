@@ -56,11 +56,13 @@ from omnigent.host.frames import (
     encode_host_frame,
 )
 from omnigent.host.harness_startup import HarnessStartup
+from omnigent.host_capabilities import normalize_capability_tags
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
 from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
 
@@ -543,10 +545,14 @@ class HostConnection:
     # user machine reusing a managed host's id under ordinary login. Read by the
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
+    # True when this tunnel authenticated via X-Omnigent-Host-Token (either a
+    # managed sandbox launch token or an external persistent host token).
+    authenticated_with_host_token: bool = False
     # Latest load/memory report and its epoch-seconds receive time; ``None``
     # until the host reports (older hosts never do).
     resources: HostResourcesFrame | None = None
     resources_at: float | None = None
+    recovery_task: asyncio.Task[None] | None = None
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
     )
@@ -686,16 +692,98 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        # Where each host's "Update now" stands, kept across the reconnect an
+        # updater causes (that reconnect is how a successful update shows) and
+        # lost with the process.
+        self._update_progress: dict[str, dict[str, Any]] = {}
+        self._host_capabilities: dict[str, list[str]] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
         # Re-checks a machine-owned session before any runner launch; see
         # ``omnigent.server.routes._machine_start.MachineLaunchGuard``.
         self.machine_launch_guard: Callable[[Conversation], Awaitable[None]] | None = None
+        # Answers whether a session's owner asks for thinking summaries; set by
+        # the app when it has a settings store. ``None`` leaves launches as they were.
+        self.thinking_summaries_resolver: Callable[[Conversation], bool] | None = None
+        # Central auto-compaction token cap pushed to launched runners; ``None`` leaves
+        # every harness on its built-in default.
+        self.autocompact_tokens: int | None = None
+        # Refuses a local work session on an orchestration-only host; see
+        # ``omnigent.server.orchestration_hosts``.
+        self.orchestration_launch_guard: Callable[[Conversation, str], Awaitable[None]] | None = (
+            None
+        )
+        self.orchestration_host_check: Callable[[Host, Conversation], None] | None = None
 
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""
         return active_harnesses(self._mcp_disabled_servers, self._feature_flags) or None
+
+    def thinking_summaries(self, conv: Conversation) -> bool | None:
+        """Resolve a launch's ``thinking_summaries`` field; ``None`` omits it, as when off.
+
+        Reads the settings store, so async callers run it off the event loop.
+        """
+        resolver = self.thinking_summaries_resolver
+        if resolver is None:
+            return None
+        try:
+            enabled = resolver(conv)
+        except Exception:
+            # A settings read must not block the launch; it goes ahead as with the setting off.
+            _logger.warning(
+                "Could not read the thinking summaries setting for session %s",
+                conv.id,
+                exc_info=True,
+            )
+            return None
+        return True if enabled else None
+
+    def live_newer_duplicate(
+        self,
+        host_id: str,
+        hello: HostHelloFrame,
+        owner: str | None,
+        *,
+        max_silence_s: float,
+        workspace_id: int | None = None,
+    ) -> HostConnection | None:
+        """Return the live connection an older duplicate host must not replace.
+
+        ``register`` lets the newest connection win so a reconnecting host can
+        retire its own stale socket. A second, older host process sharing the
+        id (a forgotten daemon from an earlier install) would win each
+        reconnect too, so launches would flap onto a build that cannot run
+        current sessions.
+
+        :param host_id: Host identifier from the tunnel path, in any accepted
+            spelling (see :func:`_canonical_host_id`).
+        :param hello: The connecting host's hello frame.
+        :param owner: Authenticated owner of the connecting tunnel.
+        :param max_silence_s: How recently the registered connection must have
+            sent a frame to count as live, e.g. ``90.0``.
+        :param workspace_id: Tenant partition; defaults to
+            :func:`current_workspace_id`.
+        :returns: The registered connection when it belongs to the same owner,
+            sent a frame within ``max_silence_s``, and reports a strictly newer
+            PEP 440 version than ``hello``; otherwise ``None``, including when
+            either version does not parse.
+        """
+        from packaging.version import InvalidVersion, Version
+
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        with self._lock:
+            current = self._hosts.get((ws_id, _canonical_host_id(host_id)))
+            if current is None or current.owner != owner:
+                return None
+            if time.monotonic() - current.last_frame_monotonic > max_silence_s:
+                return None
+            try:
+                is_newer = Version(current.hello.version) > Version(hello.version)
+            except InvalidVersion:
+                return None
+            return current if is_newer else None
 
     def register(
         self,
@@ -705,6 +793,7 @@ class HostRegistry:
         owner: str | None,
         workspace_id: int | None = None,
         registered_with_managed_token: bool = False,
+        authenticated_with_host_token: bool = False,
     ) -> HostConnection:
         """Register a host connection (newest wins).
 
@@ -749,6 +838,7 @@ class HostRegistry:
             last_frame_at=now,
             last_frame_monotonic=time.monotonic(),
             registered_with_managed_token=registered_with_managed_token,
+            authenticated_with_host_token=authenticated_with_host_token,
         )
         with self._lock:
             key = (ws_id, host_id)
@@ -779,6 +869,12 @@ class HostRegistry:
                 )
             else:
                 self._interactive_shells.pop(host_id, None)
+            if hello.host_capabilities is not None:
+                self._host_capabilities[host_id] = normalize_capability_tags(
+                    hello.host_capabilities
+                )
+            else:
+                self._host_capabilities.pop(host_id, None)
         return conn
 
     def deregister(
@@ -810,6 +906,9 @@ class HostRegistry:
             if current is None or (conn is not None and current is not conn):
                 return False
             removed = self._hosts.pop(key)
+            # Offline hosts report no capabilities: readers must see "unknown",
+            # not the last connection's tags.
+            self._host_capabilities.pop(key[1], None)
         # Without this the route handler's loops keep running and its ping loop
         # keeps the host row online, even though the host is now unreachable.
         removed.retirement_reason = "deregistered"
@@ -969,6 +1068,37 @@ class HostRegistry:
         with self._lock:
             reported = self._gateway_inference.get(_canonical_host_id(host_id))
         return dict(reported) if reported is not None else None
+
+    def record_update_progress(self, host_id: str, progress: dict[str, Any]) -> None:
+        """Remember how a host's "Update now" is going.
+
+        :param host_id: Host identifier, in any accepted spelling.
+        :param progress: ``{"state": "updating" | "finished" | "failed", "target": ...,
+            "request_id": ..., "message": ..., "exit_code": ..., "at": <epoch s>}``.
+        """
+        with self._lock:
+            self._update_progress[_canonical_host_id(host_id)] = dict(progress)
+
+    def update_progress(self, host_id: str) -> dict[str, Any] | None:
+        """Return a copy of the host's last "Update now" progress, if any."""
+        with self._lock:
+            progress = self._update_progress.get(_canonical_host_id(host_id))
+        return dict(progress) if progress is not None else None
+
+    def clear_update_progress(self, host_id: str) -> None:
+        """Forget the host's "Update now" progress (it runs the target build)."""
+        with self._lock:
+            self._update_progress.pop(_canonical_host_id(host_id), None)
+
+    def host_capabilities(self, host_id: str) -> list[str] | None:
+        """Return the capability tags last reported by *host_id*.
+
+        ``None`` when this replica has no report (an older host, or the tunnel is
+        on another replica); readers treat that as "unknown", not "none".
+        """
+        with self._lock:
+            reported = self._host_capabilities.get(_canonical_host_id(host_id))
+        return list(reported) if reported is not None else None
 
     def interactive_shells(self, host_id: str) -> list[str] | None:
         """Return the ordered shell inventory last reported by *host_id*."""

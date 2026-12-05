@@ -469,6 +469,19 @@ async def test_info_includes_server_version(
     assert body["comment_anchor_metadata"] is True
 
 
+@pytest.mark.asyncio
+async def test_info_circuit_breaker_unavailable_without_breaker(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    ``GET /v1/info`` reports ``circuit_breaker_available: false`` when the burn-rate
+    breaker is not enabled, so Settings hides the Circuit Breaker group.
+    """
+    resp = await client.get("/v1/info")
+    assert resp.status_code == 200
+    assert resp.json()["circuit_breaker_available"] is False
+
+
 def _branding_png(color: tuple[int, int, int, int]) -> bytes:
     output = BytesIO()
     Image.new("RGBA", (2, 2), color).save(output, format="PNG")
@@ -568,7 +581,16 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             {},
             {},
             {
-                "extensions": [".db", ".docx", ".pptx", ".sqlite", ".sqlite3", ".xlsx", ".zip"],
+                "extensions": [
+                    ".db",
+                    ".docx",
+                    ".mp4",
+                    ".pptx",
+                    ".sqlite",
+                    ".sqlite3",
+                    ".xlsx",
+                    ".zip",
+                ],
                 "all_types": False,
             },
         ),
@@ -587,7 +609,16 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             {"filesystem_attachment_allowed_extensions": [".gz"]},
             {"filesystem_attachment_allowed_extensions": lambda: ["*"]},
             {
-                "extensions": [".db", ".docx", ".pptx", ".sqlite", ".sqlite3", ".xlsx", ".zip"],
+                "extensions": [
+                    ".db",
+                    ".docx",
+                    ".mp4",
+                    ".pptx",
+                    ".sqlite",
+                    ".sqlite3",
+                    ".xlsx",
+                    ".zip",
+                ],
                 "all_types": True,
             },
         ),
@@ -619,10 +650,18 @@ async def test_info_reports_the_filesystem_attachment_policy(
 @pytest.mark.parametrize(
     ("server_config", "expected"),
     [
-        ({}, {"blocked_efforts": [], "blocked_models": []}),
+        ({}, {"blocked_efforts": [], "blocked_models": [], "allowed_models": []}),
         (
-            {"blocked_efforts": ["MAX", "xhigh"], "blocked_models": ["Opus"]},
-            {"blocked_efforts": ["max", "xhigh"], "blocked_models": ["opus"]},
+            {
+                "blocked_efforts": ["MAX", "xhigh"],
+                "blocked_models": ["Opus", "GPT-5*"],
+                "allowed_models": ["Claude-*"],
+            },
+            {
+                "blocked_efforts": ["max", "xhigh"],
+                "blocked_models": ["gpt-5*", "opus"],
+                "allowed_models": ["claude-*"],
+            },
         ),
     ],
 )
@@ -741,6 +780,28 @@ async def test_branding_logo_route_serves_only_validated_asset_pre_auth(
     assert response.content == payload
     assert response.headers["content-type"].startswith("image/png")
     assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_the_configs_read_only_code_hosts_reach_the_session_routes(
+    db_uri: str, runtime_init: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    received: list[object] = []
+    real_router = server_app.create_sessions_router
+
+    def recording_router(*args: Any, **kwargs: Any) -> Any:
+        received.append(kwargs.get("read_only_code_hosts"))
+        return real_router(*args, **kwargs)
+
+    monkeypatch.setattr(server_app, "create_sessions_router", recording_router)
+
+    _build_branding_app(
+        db_uri,
+        tmp_path,
+        "read-only-hosts",
+        server_config={"read_only_code_hosts": [" *.Code.Example.com "]},
+    )
+
+    assert received == [("*.code.example.com",)]
 
 
 @pytest.mark.asyncio
@@ -1329,6 +1390,78 @@ async def test_wrong_replica_names_the_slice_key_that_reaches_the_host(
         assert error["message"].endswith(remedy), error["message"]
 
 
+@pytest.mark.asyncio
+async def test_single_replica_dropped_host_reports_offline_not_wrong_replica(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """
+    A single-replica server reports an ungracefully dropped host as offline.
+
+    When a host tunnel drops without ``set_offline``, its DB row stays online
+    and fresh until ``HOST_LIVENESS_TTL_S`` expires. With ``host_sharded=False``
+    (the single-replica default), neither ``POST /v1/sessions`` nor dispatching
+    to a session bound to that host may claim the host is on another replica.
+    """
+    from omnigent.server.app import create_app
+    from omnigent.server.routes._host_launch import configure_host_sharding
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import create_test_agent
+
+    host_store = HostStore(db_uri)
+    # Online and freshly seen in DB, but no tunnel is registered locally.
+    host_store.upsert_on_connect(_LIVE_HOST_ID, "devbox", "local")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    try:
+        app = create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=conv_store,
+            artifact_store=artifact_store,
+            host_store=host_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            agent = await create_test_agent(c)
+            create_resp = await c.post(
+                "/v1/sessions",
+                json={"agent_id": agent["id"], "host_id": _LIVE_HOST_ID, "workspace": "/work"},
+            )
+            fs_resp = await c.get(f"/v1/hosts/{_LIVE_HOST_ID}/filesystem")
+            conv = conv_store.create_conversation(
+                agent_id=agent["id"],
+                host_id=_LIVE_HOST_ID,
+                workspace="/work",
+                runner_id="runner_dropped",
+            )
+            stop_resp = await c.post(
+                f"/v1/sessions/{conv.id}/events",
+                json={"type": "stop_session"},
+            )
+    finally:
+        configure_host_sharding(False)
+
+    assert create_resp.status_code == 400, create_resp.text
+    create_err = create_resp.json()["error"]
+    assert create_err["code"] == "invalid_input"
+    assert "offline" in create_err["message"].lower()
+    assert "another replica" not in create_err["message"].lower()
+
+    assert fs_resp.status_code == 409, fs_resp.text
+    fs_err = fs_resp.json()["error"]
+    assert fs_err["code"] == "conflict"
+    assert "offline" in fs_err["message"].lower()
+    assert "another replica" not in fs_err["message"].lower()
+
+    assert stop_resp.status_code == 503, stop_resp.text
+    stop_err = stop_resp.json()["error"]
+    assert stop_err["code"] == "runner_unavailable"
+    assert "another replica" not in stop_err["message"].lower()
+
+
 @dataclass(frozen=True)
 class _SeedStores:
     """
@@ -1645,6 +1778,48 @@ def test_ensure_default_acp_agents_configured_agent_beats_same_slug_builtin(
     with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as tf:
         tf.extractall(dest, filter="data")
     assert load(dest).executor.config["harness"] == "acp:devin"
+
+
+def test_ensure_default_acp_agents_declares_configured_permission_mode(
+    seed_stores: _SeedStores, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A configured agent's ``permission_mode`` becomes its spec's declared default.
+
+    **What breaks if this fails**: the operator sets ``permission_mode`` on the
+    entry, but the seeded spec declares none, so a session asking for that mode
+    is refused as looser than the agent's default.
+    """
+    import io
+    import tarfile
+
+    from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.spec import load
+
+    entries = [
+        AcpAgentEntry(
+            slug="cloud", name="Cloud", command="cloud-bridge", permission_mode="bypassPermissions"
+        ),
+        AcpAgentEntry(slug="goose", name="Goose", command="goose acp"),
+    ]
+    monkeypatch.setattr("omnigent.onboarding.acp_auth.acp_agents", lambda *a, **k: entries)
+    monkeypatch.setattr("omnigent._platform.resolve_cli_binary", lambda _b, **k: None)
+
+    server_app._ensure_default_acp_agents(
+        seed_stores.agent_store, seed_stores.artifact_store, seed_stores.agent_cache
+    )
+
+    configs = {}
+    for name in ("cloud", "goose"):
+        seeded = seed_stores.agent_store.get_by_name(name)
+        assert seeded is not None
+        bundle = seed_stores.artifact_store.get(seeded.bundle_location)
+        assert bundle is not None
+        dest = tmp_path / name
+        with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as tf:
+            tf.extractall(dest, filter="data")
+        configs[name] = load(dest).executor.config
+    assert configs["cloud"]["permission_mode"] == "bypassPermissions"
+    assert configs["goose"] == {"harness": "acp:goose"}, "no mode leaves the bundle unchanged"
 
 
 def test_ensure_default_acp_agents_seeds_no_slug_rows_without_acp_config(
@@ -3096,6 +3271,73 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
         assert attrs["runner_id"] == runner_id
         assert attrs["init_trigger"] == "runner_connect"
         assert "server_commit_sha" in attrs
+
+
+@pytest.mark.asyncio
+async def test_on_runner_connect_rewrites_pending_count_written_by_another_replica(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconnect repairs the stored pending count even after this replica wrote the same value.
+
+    This replica stored 0, then another replica stored a prompt that this replica's
+    index does not hold. Skipping the repair because it repeats this replica's last
+    write leaves the session list counting a prompt nobody can answer. A stale child
+    on the same runner is repaired too, rather than holding back its parent's repair.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.server import session_live_state
+    from omnigent.server.routes import sessions as sessions_routes
+
+    app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
+    runner_id = "runner_pending_repair_test"
+    (session_id,) = _bind_sessions(db_uri, runner_id)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_session_live_status(session_id, "idle")
+
+    async def stored_count(conversation_id: str) -> int | None:
+        # One worker applies live-state writes in order, so this lands after them.
+        await asyncio.wrap_future(session_live_state.submit("test barrier", lambda: None))
+        conv = store.get_conversation(conversation_id)
+        assert conv is not None
+        return conv.pending_elicitation_count
+
+    session_live_state.persist_pending_count(session_id, 0)
+    assert await stored_count(session_id) == 0
+    store.set_pending_elicitation_count(session_id, 1)
+    parent = store.get_conversation(session_id)
+    assert parent is not None
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=parent.agent_id,
+        runner_id=runner_id,
+    )
+    store.set_pending_elicitation_count(child.id, 1)
+
+    connection = _attach_live_connection(app, monkeypatch, runner_id)
+    routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
+    app.state.runner_router.client_for_session_resources = lambda *_a, **_k: routed  # type: ignore[assignment]
+
+    async def _initialize(conv: Conversation, *_a: object, **_k: object) -> httpx.Response:
+        return httpx.Response(
+            201,
+            json={"session_init_protocol_version": 2, "terminal_ready": True},
+            request=httpx.Request("POST", "http://runner/v1/sessions"),
+        )
+
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(app.state.runner_session_initializer, "initialize", _initialize)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_relay_ready", _noop_async)
+
+    await captured["callback"](runner_id, connection)  # type: ignore[operator]
+
+    assert await stored_count(session_id) == 0
+    assert await stored_count(child.id) == 0
 
 
 @pytest.mark.asyncio

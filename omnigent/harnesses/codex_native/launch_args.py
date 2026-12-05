@@ -54,6 +54,7 @@ _LOGGABLE_CONFIG_KEYS = frozenset(
         "model",
         "model_provider",
         "model_reasoning_effort",
+        "model_reasoning_summary",
         "profile",
         "sandbox_mode",
     }
@@ -212,6 +213,24 @@ def canonical_codex_launch_args(args: Sequence[str]) -> list[str]:
             canonical.append(arg)
         index += 1
     return canonical
+
+
+def codex_config_overrides(args: Sequence[str]) -> list[str]:
+    """Read config assignments in argv order without interpreting other option values."""
+    overrides: list[str] = []
+    tokens = iter(canonical_codex_launch_args(args))
+    for token in tokens:
+        if token == "--":
+            break
+        if token in {"-c", "--config"}:
+            value = next(tokens, None)
+            if value is not None:
+                overrides.append(value)
+        elif token.startswith(("-c=", "--config=")):
+            overrides.append(token.partition("=")[2])
+        elif token in _CODEX_VALUE_FLAGS:
+            next(tokens, None)
+    return overrides
 
 
 def codex_config_profile(args: Sequence[str]) -> str | None:

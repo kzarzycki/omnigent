@@ -585,6 +585,14 @@ class ProxyMcpManager:
                         {"error": "Approval required but no elicitation in inputRequests"}
                     )
 
+                raw_timeout = result.get("ask_timeout")
+                timeout_seconds: float | None = (
+                    float(raw_timeout)
+                    if isinstance(raw_timeout, (int, float))
+                    and not isinstance(raw_timeout, bool)
+                    and raw_timeout > 0
+                    else None
+                )
                 publisher: _EventPublisher = (
                     self._publish_event
                     if self._publish_event is not None
@@ -595,6 +603,7 @@ class ProxyMcpManager:
                         elicitation_id=elicitation_id,
                         conversation_id=self._session_id,
                         publish_event=publisher,
+                        timeout_seconds=timeout_seconds,
                         retry_on_server_reconnect=True,
                     )
                 except pending_approvals.ServerReconnected:
@@ -604,6 +613,22 @@ class ProxyMcpManager:
                     request_id += 1
                     payload = _initial_payload()
                     continue
+
+                if verdict.timed_out:
+                    wait_note = (
+                        f" within {int(timeout_seconds)} seconds"
+                        if timeout_seconds is not None
+                        else ""
+                    )
+                    return json.dumps(
+                        {
+                            "error": (
+                                f"Approval timed out{wait_note}: tool {tool_name!r} was not "
+                                "approved in the Omnigent Inbox before the approval window "
+                                "expired."
+                            )
+                        }
+                    )
 
                 request_id += 1
                 payload = {

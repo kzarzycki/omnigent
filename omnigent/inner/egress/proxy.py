@@ -47,6 +47,7 @@ from omnigent.inner.credential_proxy import (
     CredentialRewriteRule,
     CredentialSourceUnavailable,
 )
+from omnigent.inner.egress.ask_owner import EgressAskOwner
 from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.rules import (
     EgressRule,
@@ -56,6 +57,22 @@ from omnigent.inner.egress.rules import (
 )
 
 logger = logging.getLogger(__name__)
+
+RequestBodyTransform = Callable[[str, str, int, str, bytes], bytes]
+
+
+@dataclass(frozen=True)
+class HostScopedRequestBodyTransform:
+    """Apply a trusted body transform only to one destination host."""
+
+    host: str
+    transform: RequestBodyTransform
+
+    def __call__(self, method: str, host: str, port: int, path: str, body: bytes) -> bytes:
+        if host.lower() != self.host.lower():
+            return body
+        return self.transform(method, host, port, path, body)
+
 
 _CONNECT_RESPONSE = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 _HTTP2_PREFACE_FIRST_LINE = b"PRI * HTTP/2.0\r\n"
@@ -269,6 +286,10 @@ class EgressProxy:
         KERN_PROCARGS2``. The header is stripped before forwarding
         upstream (``Proxy-Authorization`` is hop-by-hop per RFC 7235
         but be paranoid). ``None`` (the default) disables the check.
+    :param ask_owner: Optional :class:`~omnigent.inner.egress.ask_owner.EgressAskOwner`. When
+        set, an unlisted (DNS-safe, non-private, not credential-bound) host is TLS-intercepted
+        and each request no rule allows is held while the owner decides; without it an unlisted
+        request is answered ``403`` as before.
     :param credential_rewrites: Optional host-scoped real-credential
         rules. By default (swap-on-access) the proxy attaches the real
         credential to a bound-host request that carries no
@@ -289,8 +310,15 @@ class EgressProxy:
         block_private_destinations: bool = True,
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        request_body_transform: RequestBodyTransform | None = None,
+        ask_owner: EgressAskOwner | None = None,
     ) -> None:
         self._rules = rules
+        # With an ask-owner, a request no rule allows asks the owner instead of answering 403.
+        # The destination guard still runs first, so private, loopback and metadata hosts
+        # never reach a card.
+        self._ask_owner = ask_owner
+        self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
         # Build the upstream TLS verification context ONCE, at
         # construction time, from the configured bundle path. The
@@ -552,7 +580,7 @@ class EgressProxy:
             await self._send_forbidden(writer, "host contains forbidden character")
             return
 
-        if not check_host(self._rules, host):
+        if not check_host(self._rules, host) and not self._may_ask_owner_about(host):
             await self._send_forbidden(writer, f"Host {host!r} not allowed")
             return
 
@@ -675,23 +703,29 @@ class EgressProxy:
                             tls_writer, "HTTP/2 cannot use a credential rewrite rule"
                         )
                         return
+                    if not self._allows_http2_passthrough(host):
+                        await self._send_forbidden(
+                            tls_writer, "HTTP/2 cannot bypass request inspection"
+                        )
+                        return
                     logger.info("ALLOW-H2 https://%s/**", host)
                     await self._forward_http2(tls_reader, tls_writer, host, port, inner_first)
                     return
 
                 try:
-                    inner_method, inner_path = self._parse_inner_request_line(inner_first)
+                    inner_method, inner_path = self._parse_tunnel_request_line(host, inner_first)
                     inner_headers_raw = await self._read_headers(tls_reader)
-                    content_length = self._parse_inner_content_length(inner_headers_raw)
+                    content_length = self._parse_tunnel_content_length(host, inner_headers_raw)
                 except ValueError:
                     await self._send_forbidden(tls_writer, "malformed inner request")
                     return
 
                 if not check_request(self._rules, inner_method, host, inner_path):
-                    logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
-                    msg = f"{inner_method} https://{host}{inner_path} denied by policy"
-                    await self._send_forbidden(tls_writer, msg)
-                    return
+                    denial = await self._ask_owner_or_denial(inner_method, host, inner_path)
+                    if denial is not None:
+                        logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
+                        await self._send_forbidden(tls_writer, denial)
+                        return
 
                 logger.info("ALLOW %s https://%s%s", inner_method, host, inner_path)
 
@@ -764,6 +798,40 @@ class EgressProxy:
             except Exception:  # noqa: BLE001 — TLS close is best-effort
                 pass
 
+    def _may_ask_owner_about(self, host: str) -> bool:
+        """Whether an unlisted *host* may go on to TLS interception so the owner can be asked.
+
+        Credential-bound hosts stay hard denials: a card can't unlock them.
+        """
+        return self._ask_owner is not None and host.lower() not in self._cred_by_host
+
+    async def _ask_owner_or_denial(
+        self, method: str, host: str, path: str, *, port: int = 443, scheme: str = "https"
+    ) -> str | None:
+        """Decide a request no rule allows: ``None`` to let it through, else the 403 message.
+
+        With no ask-owner this is today's "denied by policy". Otherwise the destination guard
+        runs first (private, loopback and metadata hosts never raise a card), then the owner
+        is asked and the request held for the decision.
+        """
+        denied = f"{method} {scheme}://{host}{path} denied by policy"
+        if self._ask_owner is None or host.lower() in self._cred_by_host:
+            return denied
+        try:
+            await self._assert_destination_allowed(host, port)
+        except PermissionError as exc:
+            logger.warning("BLOCKED-DEST %s %s://%s%s - %s", method, scheme, host, path, exc)
+            return str(exc)
+        try:
+            decision = await self._ask_owner.ask(method, host, path)
+        except Exception:
+            logger.exception("egress ask-owner raised for %s %s%s", method, host, path)
+            return f"{denied}: approval unavailable"
+        if decision.allowed:
+            logger.info("ALLOW-ASKED %s %s://%s%s", method, scheme, host, path)
+            return None
+        return f"{denied}: {decision.reason}" if decision.reason else denied
+
     def _allows_unrestricted_host(self, host: str) -> bool:
         """Return whether one rule allows every method and path for *host*."""
         return any(rule.allows_all_requests_to(host) for rule in self._rules)
@@ -778,6 +846,16 @@ class EgressProxy:
 
     def _tls_connection_closed(self) -> None:
         """Notify a specialized relay when the inbound TLS tunnel ends."""
+
+    def _parse_tunnel_request_line(self, host: str, raw: bytes) -> tuple[str, str]:
+        """Parse a CONNECT request line using the relay's existing parser."""
+        del host
+        return self._parse_inner_request_line(raw)
+
+    def _parse_tunnel_content_length(self, host: str, headers_raw: bytes) -> int:
+        """Parse CONNECT body framing using the relay's existing parser."""
+        del host
+        return self._parse_inner_content_length(headers_raw)
 
     @staticmethod
     def _parse_inner_request_line(raw: bytes) -> tuple[str, str]:
@@ -798,7 +876,32 @@ class EgressProxy:
 
     def _allows_http2_passthrough(self, host: str) -> bool:
         """Return whether opaque HTTP/2 relay is safe for *host*."""
-        return self._allows_unrestricted_host(host) and host.lower() not in self._cred_by_host
+        return (
+            (
+                self._request_body_transform is None
+                or (
+                    isinstance(self._request_body_transform, HostScopedRequestBodyTransform)
+                    and host.lower() != self._request_body_transform.host.lower()
+                )
+            )
+            and self._allows_unrestricted_host(host)
+            and host.lower() not in self._cred_by_host
+        )
+
+    def _transform_request_body(
+        self, method: str, host: str, port: int, path: str, headers: bytes, body: bytes
+    ) -> tuple[bytes, bytes]:
+        """Apply a trusted compatibility patch after request policy checks."""
+        if self._request_body_transform is None:
+            return headers, body
+        transformed = self._request_body_transform(method, host, port, path, body)
+        if transformed == body:
+            return headers, body
+        message = _parse_http_headers(headers)
+        del message["Content-Length"]
+        del message["Transfer-Encoding"]
+        message["Content-Length"] = str(len(transformed))
+        return message.as_bytes(policy=email.policy.HTTP), transformed
 
     async def _forward_http2(
         self,
@@ -858,6 +961,9 @@ class EgressProxy:
         body: bytes,
     ) -> bool:
         """Open a real TLS connection to the target and relay."""
+        headers_raw, body = self._transform_request_body(
+            method, host, port, path, headers_raw, body
+        )
         try:
             pinned_ip = await self._assert_destination_allowed(host, port)
         except PermissionError as exc:
@@ -1005,9 +1111,11 @@ class EgressProxy:
             return
 
         if not check_request(self._rules, method, host, path):
-            logger.warning("BLOCKED %s http://%s%s", method, host, path)
-            await self._send_forbidden(writer, f"{method} http://{host}{path} denied by policy")
-            return
+            denial = await self._ask_owner_or_denial(method, host, path, port=port, scheme="http")
+            if denial is not None:
+                logger.warning("BLOCKED %s http://%s%s", method, host, path)
+                await self._send_forbidden(writer, denial)
+                return
 
         logger.info("ALLOW %s http://%s%s", method, host, path)
 
@@ -1036,6 +1144,10 @@ class EgressProxy:
         body = b""
         if content_length > 0:
             body = await asyncio.wait_for(reader.readexactly(content_length), timeout=30)
+
+        headers_raw, body = self._transform_request_body(
+            method, host, port, path, headers_raw, body
+        )
 
         relative_line = f"{method} {path} HTTP/1.1\r\n".encode("latin-1")
         rewrite = await self._rewrite_authorization_async(

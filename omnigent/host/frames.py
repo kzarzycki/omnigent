@@ -106,6 +106,18 @@ CAP_WORKSPACE_API = "workspace_api"
 # The host's runners accept session messages up to ``SESSION_MESSAGE_MAX_CHARS``
 # (32,000) instead of 8,000, so automations can send long instructions:
 CAP_LONG_SESSION_MESSAGES = "long_session_messages"
+# The host's ``read_text_file`` fs op honours ``offset``/``limit`` params (byte-range reads):
+CAP_TEXT_FILE_RANGES = "text_file_ranges"
+# The host's runners ship the ``import-memory`` framework skill, so the server may
+# list it; an older runner cannot load its content:
+CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# Added to the hello only on a host whose owner configured an updater
+# (`OMNIGENT_HOST_UPDATER`): the host can run it when asked to update.
+CAP_SELF_UPDATE = "self_update"
+# Added to the hello only on a host with ``host.keep_runners_on_restart`` set: its
+# runners keep serving while the daemon restarts (the service files it was
+# enabled with already leave them running).
+CAP_KEEPS_RUNNERS_ON_RESTART = "keeps_runners_on_restart"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -130,6 +142,8 @@ HOST_CAPABILITIES: list[str] = [
     CAP_HARNESS_TELEMETRY,
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
+    CAP_TEXT_FILE_RANGES,
+    CAP_MEMORY_IMPORT_SKILL,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -242,6 +256,7 @@ def classify_launch_refusal(
 class HostFrameKind(str, Enum):
     """All host frame kinds; the value is the JSON wire string."""
 
+    RECOVER_SESSIONS = "host.recover_sessions"
     HELLO = "host.hello"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
@@ -286,6 +301,8 @@ class HostFrameKind(str, Enum):
     STORE_SECRET_RESULT = "host.store_secret_result"
     DETECT_CREDENTIALS = "host.detect_credentials"
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
+    UPDATE = "host.update"
+    UPDATE_RESULT = "host.update_result"
     FS_REQUEST = "host.fs_request"
     FS_RESULT = "host.fs_result"
     WORKSPACE_CALL = "host.workspace_call"
@@ -346,6 +363,10 @@ class HostHelloFrame:
     :param interactive_shells: Ordered interactive shells installed on this
         machine, with its login shell first. ``None`` means an older host did
         not report an inventory.
+    :param host_capabilities: Namespaced tags for what this machine has, e.g.
+        ``["os:macos", "tool:xcode"]`` (see ``omnigent.host_capabilities``). Not
+        the build tokens in ``capabilities``. ``None`` means an older host did not
+        report any.
     :param capabilities: Optional build-capability tokens this host advertises
         (see ``HOST_CAPABILITIES`` / ``CAP_*``). Empty from an older host that
         predates a given capability, so the server treats absence as "not
@@ -362,6 +383,11 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param home_dir: Absolute home directory of the host daemon's OS user,
+        e.g. ``"/Users/corey"``. ``None`` from older hosts.
+    :param default_agent: Optional per-host default agent configured in
+        ``host.default_agent`` (e.g. ``"claude-cloud"``). ``None`` when unset
+        or from older hosts.
     """
 
     version: str
@@ -372,6 +398,7 @@ class HostHelloFrame:
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
     interactive_shells: list[str] | None = None
+    host_capabilities: list[str] | None = None
     telemetry_opt_out: bool = False
     installation_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
@@ -380,6 +407,16 @@ class HostHelloFrame:
     stale_adopted_runners: int = 0
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
+    recover_interrupted_sessions: bool = False
+    home_dir: str | None = None
+    default_agent: str | None = None
+
+
+@dataclass
+class HostRecoverSessionsFrame:
+    """Host requests reconciliation after its provider has restored local state."""
+
+    runners: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -477,6 +514,11 @@ class HostLaunchRunnerFrame:
     :param session_env_handoff_id: Opaque ID of the launching CLI's local
         forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
         no CLI handed values to this launch, as for a server-driven restart.
+    :param thinking_summaries: ``True`` when the session owner asks Claude and
+        Codex for thinking summaries. ``None`` (off, or an older server) omits
+        the field and launches as before.
+    :param autocompact_tokens: Optional positive integer auto-compaction token
+        cap from central server config. ``None`` leaves harness defaults untouched.
     """
 
     request_id: str
@@ -490,6 +532,9 @@ class HostLaunchRunnerFrame:
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     harness_telemetry: dict[str, Any] | None = None
     session_env_handoff_id: str | None = None
+    thinking_summaries: bool | None = None
+    recovery: bool = False
+    autocompact_tokens: int | None = None
 
 
 @dataclass
@@ -950,12 +995,17 @@ class HostListWorktreesResultFrame:
         Older hosts omit the optional metadata. ``None`` on failure.
     :param error: Error message when ``status`` is ``"failed"``, e.g.
         ``"not a git repository"``. ``None`` on success.
+    :param origin_url: Redacted ``origin`` remote URL of the repository,
+        e.g. ``"https://github.com/org/repo.git"`` or
+        ``"git@github.com:org/repo.git"``. ``None`` when no ``origin`` remote
+        exists or from older hosts.
     """
 
     request_id: str
     status: str
     worktrees: list[_JsonObject] | None = None
     error: str | None = None
+    origin_url: str | None = None
 
 
 @dataclass
@@ -1319,6 +1369,47 @@ class HostDetectCredentialsResultFrame:
 
 
 @dataclass
+class HostUpdateFrame:
+    """Server → host: run the updater the host's owner configured.
+
+    Carries only the build to aim for, never a command: the host runs the
+    program its owner set in `OMNIGENT_HOST_UPDATER` and passes it this target.
+
+    :param request_id: Correlates the result, e.g. ``"req_update_1"``.
+    :param target: Commit (or version) the host should update to, e.g.
+        ``"c25ddceb1"``.
+    """
+
+    request_id: str
+    target: str
+
+
+@dataclass
+class HostUpdateResultFrame:
+    """Host → server: how the updater ended.
+
+    Only a host that survives its updater sends this: an updater that restarts
+    the host drops the tunnel first, and the new connection's build is the answer.
+
+    :param request_id: Correlates to the :class:`HostUpdateFrame`.
+    :param status: ``"finished"`` when the updater exited 0 (it may have
+        declined to update, e.g. while a session is busy — its message says so),
+        ``"failed"`` for a non-zero exit, a timeout, or a failure to start it.
+    :param exit_code: The updater's exit status; ``None`` when it did not run to
+        an exit.
+    :param output_tail: The updater's last lines of output (stdout and stderr),
+        e.g. ``"deferred: a session is mid-turn"``.
+    :param error: Reason the updater could not run or finish, ``None`` otherwise.
+    """
+
+    request_id: str
+    status: str
+    exit_code: int | None = None
+    output_tail: str = ""
+    error: str | None = None
+
+
+@dataclass
 class HostFsRequestFrame:
     """Server → host: read-only workspace filesystem request.
 
@@ -1389,6 +1480,20 @@ class HostFsWriteFrame:
     params: _JsonObject = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class PullRequestVouch:
+    """The server's word for the pull request a call reads, from the PRs it stores.
+
+    :param server_tracked: The server stores the session's PRs and the call's PR is one of
+        them, so the host serves it even if it never recorded it.
+    :param default_pr_url: The PR a call that names none reads, e.g.
+        ``"https://github.com/example/app/pull/7"``.
+    """
+
+    server_tracked: bool = False
+    default_pr_url: str | None = None
+
+
 @dataclass
 class HostWorkspaceCallFrame:
     """Server → host: one workspace API call (``omnigent.api.workspace.v1alpha1``).
@@ -1397,12 +1502,21 @@ class HostWorkspaceCallFrame:
     :param workspace: The session's workspace on the host, chosen by the server.
     :param method: Method name, e.g. ``"ReadFile"``.
     :param request: The serialized request message.
+    :param session_id: The session the caller was authorized for, on pull request calls.
+        Only the server sets it; a host serves no pull request call without it.
+    :param vouch: The server's vouch for a pull request call's PR, or ``None`` when the
+        server stores none of the session's PRs yet, so the host's own record decides.
+    :param account_rights: Whether a review read may include what the host's account may do
+        and did. The server asks only for the session's owner; an older one never asks.
     """
 
     request_id: str
     workspace: str
     method: str
     request: bytes = b""
+    session_id: str | None = None
+    vouch: PullRequestVouch | None = None
+    account_rights: bool = False
 
 
 @dataclass
@@ -1414,6 +1528,8 @@ class HostWorkspaceReplyFrame:
     :param done: Whether this is the call's last frame.
     :param error_code: On a failed call's last frame, its Connect code, e.g. ``"not_found"``.
     :param error_message: The failure's message.
+    :param error_reason: A refused pull request call's machine-readable reason, e.g.
+        ``"comment_changed"``; ``None`` otherwise, and from hosts that send none.
     """
 
     request_id: str
@@ -1421,6 +1537,7 @@ class HostWorkspaceReplyFrame:
     done: bool = False
     error_code: str | None = None
     error_message: str | None = None
+    error_reason: str | None = None
 
 
 @dataclass
@@ -1749,7 +1866,8 @@ class HostImportLocalDoneFrame:
 
 
 HostFrame = (
-    HostHelloFrame
+    HostRecoverSessionsFrame
+    | HostHelloFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
     | HostResourcesFrame
@@ -1793,6 +1911,8 @@ HostFrame = (
     | HostStoreSecretResultFrame
     | HostDetectCredentialsFrame
     | HostDetectCredentialsResultFrame
+    | HostUpdateFrame
+    | HostUpdateResultFrame
     | HostFsRequestFrame
     | HostFsResultFrame
     | HostWorkspaceCallFrame
@@ -1890,6 +2010,13 @@ def encode_host_frame(frame: HostFrame) -> str:
     :returns: JSON string for the WebSocket text message.
     :raises TypeError: If ``frame`` is not a known host frame type.
     """
+    if isinstance(frame, HostRecoverSessionsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.RECOVER_SESSIONS.value,
+                "runners": list(frame.runners),
+            }
+        )
     if isinstance(frame, HostHelloFrame):
         return _encode_payload(
             {
@@ -1902,6 +2029,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "interactive_shells": frame.interactive_shells,
+                "host_capabilities": frame.host_capabilities,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
@@ -1910,6 +2038,9 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "stale_adopted_runners": frame.stale_adopted_runners,
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
+                "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                "home_dir": frame.home_dir,
+                "default_agent": frame.default_agent,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -1958,10 +2089,16 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.recovery:
+            payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         if frame.harness_telemetry is not None:
             payload["harness_telemetry"] = frame.harness_telemetry
+        if frame.thinking_summaries is not None:
+            payload["thinking_summaries"] = frame.thinking_summaries
+        if frame.autocompact_tokens is not None:
+            payload["autocompact_tokens"] = frame.autocompact_tokens
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -2152,6 +2289,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "worktrees": frame.worktrees,
                 "error": frame.error,
+                "origin_url": frame.origin_url,
             }
         )
     if isinstance(frame, HostCreateDirFrame):
@@ -2354,6 +2492,25 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
             }
         )
+    if isinstance(frame, HostUpdateFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.UPDATE.value,
+                "request_id": frame.request_id,
+                "target": frame.target,
+            }
+        )
+    if isinstance(frame, HostUpdateResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.UPDATE_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "exit_code": frame.exit_code,
+                "output_tail": frame.output_tail,
+                "error": frame.error,
+            }
+        )
     if isinstance(frame, HostDetectCredentialsResultFrame):
         return _encode_payload(
             {
@@ -2392,6 +2549,19 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace": frame.workspace,
                 "method": frame.method,
                 "request": base64.b64encode(frame.request).decode(),
+                # Older hosts ignore these keys, and serve no pull request call.
+                **({"session_id": frame.session_id} if frame.session_id is not None else {}),
+                **(
+                    {
+                        "vouch": {
+                            "server_tracked": frame.vouch.server_tracked,
+                            "default_pr_url": frame.vouch.default_pr_url,
+                        }
+                    }
+                    if frame.vouch is not None
+                    else {}
+                ),
+                **({"account_rights": True} if frame.account_rights else {}),
             }
         )
     if isinstance(frame, HostWorkspaceReplyFrame):
@@ -2405,6 +2575,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "done": frame.done,
                 "error_code": frame.error_code,
                 "error_message": frame.error_message,
+                **({"error_reason": frame.error_reason} if frame.error_reason else {}),
             }
         )
     if isinstance(frame, HostFsResultFrame):
@@ -2859,6 +3030,10 @@ def _decode_known_host_frame(
     :raises ValueError: If the kind is unexpectedly unhandled.
     """
     match kind:
+        case HostFrameKind.RECOVER_SESSIONS:
+            return HostRecoverSessionsFrame(
+                runners=_optional_str_list(msg, "runners"),
+            )
         case HostFrameKind.HELLO:
             return _decode_host_hello(msg)
         case HostFrameKind.CONNECTION_ERROR:
@@ -3006,6 +3181,13 @@ def _decode_known_host_frame(
             return HostDetectCredentialsFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.DETECT_CREDENTIALS_RESULT:
             return _decode_detect_credentials_result(msg)
+        case HostFrameKind.UPDATE:
+            return HostUpdateFrame(
+                request_id=_required_str(msg, "request_id"),
+                target=_required_str(msg, "target"),
+            )
+        case HostFrameKind.UPDATE_RESULT:
+            return _decode_update_result(msg)
         case HostFrameKind.FS_REQUEST:
             return _decode_fs_request(msg)
         case HostFrameKind.FS_RESULT:
@@ -3016,6 +3198,9 @@ def _decode_known_host_frame(
                 workspace=_required_str(msg, "workspace"),
                 method=_required_str(msg, "method"),
                 request=base64.b64decode(_optional_nullable_str(msg, "request") or ""),
+                session_id=_optional_nullable_str(msg, "session_id"),
+                vouch=_optional_pull_request_vouch(msg, "vouch"),
+                account_rights=_optional_bool(msg, "account_rights"),
             )
         case HostFrameKind.WORKSPACE_REPLY:
             message = _optional_nullable_str(msg, "message")
@@ -3025,6 +3210,7 @@ def _decode_known_host_frame(
                 done=_optional_bool(msg, "done"),
                 error_code=_optional_nullable_str(msg, "error_code"),
                 error_message=_optional_nullable_str(msg, "error_message"),
+                error_reason=_optional_nullable_str(msg, "error_reason"),
             )
         case HostFrameKind.FS_WRITE_REQUEST:
             return _decode_fs_write_request(msg)
@@ -3149,6 +3335,11 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
             if msg.get("interactive_shells") is not None
             else None
         ),
+        host_capabilities=(
+            _optional_str_list(msg, "host_capabilities")
+            if msg.get("host_capabilities") is not None
+            else None
+        ),
         telemetry_opt_out=bool(msg.get("telemetry_opt_out", False)),
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
@@ -3157,6 +3348,9 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         stale_adopted_runners=_optional_count(msg, "stale_adopted_runners"),
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
+        recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        home_dir=_optional_nullable_str(msg, "home_dir"),
+        default_agent=_optional_nullable_str(msg, "default_agent"),
     )
 
 
@@ -3205,8 +3399,16 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     harness_telemetry = msg.get("harness_telemetry")
     if harness_telemetry is not None and not isinstance(harness_telemetry, dict):
         raise ValueError("harness_telemetry must be an object or null")
+    autocompact_tokens = msg.get("autocompact_tokens")
+    if autocompact_tokens is not None and (
+        isinstance(autocompact_tokens, bool)
+        or not isinstance(autocompact_tokens, int)
+        or autocompact_tokens <= 0
+    ):
+        raise ValueError("autocompact_tokens must be a positive integer or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
+        recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
@@ -3226,6 +3428,10 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         ),
         harness_telemetry=harness_telemetry,
         session_env_handoff_id=_optional_nullable_str(msg, "session_env_handoff_id"),
+        thinking_summaries=(
+            _optional_bool(msg, "thinking_summaries") if "thinking_summaries" in msg else None
+        ),
+        autocompact_tokens=autocompact_tokens,
     )
 
 
@@ -3514,6 +3720,7 @@ def _decode_list_worktrees_result(
         status=_required_str(msg, "status"),
         worktrees=raw,
         error=_optional_nullable_str(msg, "error"),
+        origin_url=_optional_nullable_str(msg, "origin_url"),
     )
 
 
@@ -3678,6 +3885,28 @@ def _decode_detect_credentials_result(msg: _JsonObject) -> HostDetectCredentials
     return HostDetectCredentialsResultFrame(
         request_id=_required_str(msg, "request_id"),
         credentials=creds,
+    )
+
+
+def _decode_update_result(msg: _JsonObject) -> HostUpdateResultFrame:
+    """Decode a host.update_result frame.
+
+    A non-integer ``exit_code`` or non-string ``output_tail`` decodes to its
+    empty value, so a garbled payload cannot inject a field the UI would show.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.update_result frame.
+    """
+    exit_code = msg.get("exit_code")
+    output_tail = msg.get("output_tail")
+    return HostUpdateResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        exit_code=exit_code
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+        else None,
+        output_tail=output_tail if isinstance(output_tail, str) else "",
+        error=_optional_nullable_str(msg, "error"),
     )
 
 
@@ -4194,6 +4423,29 @@ def optional_str_bool_map(msg: _JsonObject, key: str) -> dict[str, bool] | None:
     if not isinstance(val, dict):
         return None
     return {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, bool)}
+
+
+def _optional_pull_request_vouch(msg: _JsonObject, key: str) -> PullRequestVouch | None:
+    """Return a workspace call's vouch, typed strictly: it decides which PRs ``gh`` reads.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, ``"vouch"``.
+    :returns: The vouch, or ``None`` when absent or null. Unknown keys are ignored.
+    :raises ValueError: If it isn't an object, ``server_tracked`` isn't a boolean, or
+        ``default_pr_url`` isn't a string or null.
+    """
+    val = msg.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, dict):
+        raise ValueError(f"frame field must be an object or null: {key!r}")
+    server_tracked = val.get("server_tracked", False)
+    if not isinstance(server_tracked, bool):
+        raise ValueError("frame field must be a boolean: 'vouch.server_tracked'")
+    default_pr_url = val.get("default_pr_url")
+    if default_pr_url is not None and not isinstance(default_pr_url, str):
+        raise ValueError("frame field must be a string or null: 'vouch.default_pr_url'")
+    return PullRequestVouch(server_tracked=server_tracked, default_pr_url=default_pr_url or None)
 
 
 def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:

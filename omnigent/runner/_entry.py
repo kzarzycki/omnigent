@@ -22,10 +22,10 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Generator
-from pathlib import Path
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import mkdtemp
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import psutil
@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from types import FrameType, TracebackType
 
     from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+    from omnigent.inner.datamodel import OSEnvSandboxSpec
     from omnigent.runner.native import ResolvedSpec
     from omnigent.runner.transports.ws_tunnel.serve import _ASGIApp
     from omnigent.spec.types import AgentSpec
@@ -64,6 +65,7 @@ _RUNNER_PREWARM_SPEC_PATH_ENV_VAR = "RUNNER_PREWARM_SPEC_PATH"
 _RUNNER_VERSION = VERSION
 _RUNNER_CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
 _DEFAULT_RUNNER_IDLE_TIMEOUT_S = 60 * 60
+_DEFAULT_RUNNER_IDLE_HOLD_MAX_S = 4 * 60 * 60
 _RUNNER_IDLE_MONITOR_MAX_POLL_INTERVAL_S = 60.0
 _AUTH_DISCOVERY_RETRY_INTERVAL_S = 5.0
 # The runner offloads short native-CLI/IPC ops via asyncio.to_thread. Python's
@@ -107,16 +109,57 @@ def _host_interactive_shells_from_env() -> list[str] | None:
 
 
 def _apply_host_interactive_shells(spec: AgentSpec) -> None:
-    """Replace a native wrapper's portable terminals with its host inventory."""
+    """Replace a native-harness agent's portable terminals with its host inventory."""
     from omnigent.native.native_coding_agents import (
-        native_coding_agent_for_agent_name,
+        native_coding_agent_for_spec,
         native_shell_terminal_specs,
     )
 
     shells = _host_interactive_shells_from_env()
-    if shells is None or native_coding_agent_for_agent_name(getattr(spec, "name", None)) is None:
+    if shells is None:
         return
-    spec.terminals = native_shell_terminal_specs(shells)
+    if native_coding_agent_for_spec(spec) is not None:
+        spec.terminals = native_shell_terminal_specs(shells)
+    # A sub-agent session resolves its own spec from the bundle, so it needs the same inventory.
+    for sub_agent in getattr(spec, "sub_agents", ()):
+        _apply_host_interactive_shells(sub_agent)
+
+
+def _apply_host_sandbox_grants(spec: AgentSpec) -> None:
+    """Add the host's ``runner.sandbox_grants`` to every sandbox the spec declares.
+
+    Environments without a sandbox stay unsandboxed, and a grant kind the host does
+    not list is left as authored (``None`` stays ``None``).
+    """
+    read_paths, write_paths = _load_runner_sandbox_grants_from_config()
+    if not read_paths and not write_paths:
+        return
+    for sandbox in _spec_sandboxes(spec):
+        # Sandboxes can be shared between environments, so skip paths already granted.
+        if read_paths:
+            current_reads = sandbox.read_paths or []
+            sandbox.read_paths = [
+                *current_reads,
+                *(path for path in read_paths if path not in current_reads),
+            ]
+        current_writes = {grant.path for grant in sandbox.write_path_specs}
+        added_writes = [path for path in write_paths if path not in current_writes]
+        if added_writes:
+            # Marked so an authored grant for the same resolved path keeps its mode.
+            sandbox.write_paths = [*(sandbox.write_paths or []), *added_writes]
+            sandbox.host_write_paths = [*(sandbox.host_write_paths or []), *added_writes]
+
+
+def _spec_sandboxes(spec: AgentSpec) -> Iterator[OSEnvSandboxSpec]:
+    """Yield the sandboxes of an agent, its terminals, and all nested agents."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    terminals = (spec.terminals or {}).values()
+    for environment in [spec.os_env, *(terminal.os_env for terminal in terminals)]:
+        if isinstance(environment, OSEnvSpec) and environment.sandbox is not None:
+            yield environment.sandbox
+    for sub_agent in spec.sub_agents:
+        yield from _spec_sandboxes(sub_agent)
 
 
 def _set_runner_auth_factory(factory: Callable[[], str | None] | None) -> None:
@@ -163,44 +206,103 @@ def _runner_config_path() -> Path:
     return Path.home() / ".omnigent" / "config.yaml"
 
 
-def _load_runner_idle_timeout_s_from_config() -> float:
-    """Load the runner inactivity timeout from config.
+def _runner_config_section() -> dict[str, object]:
+    """Return the ``runner`` mapping from the global config file.
 
-    Reads ``runner.idle_timeout_s`` from the global config file. Missing
-    config or missing key defaults to 1 hour. A value of ``0`` disables the
-    inactivity watchdog. Negative, boolean, or non-numeric values fail loud
-    during runner startup so the user does not get silently different
-    lifecycle behavior than requested.
-
-    :returns: Idle timeout in seconds, e.g. ``3600.0``. ``0.0`` disables
-        the watchdog.
-    :raises RuntimeError: If ``runner.idle_timeout_s`` is invalid.
+    :returns: The ``runner`` mapping, or ``{}`` when the file, a top-level
+        mapping, or the ``runner`` key is missing.
+    :raises RuntimeError: If the file cannot be read or parsed, or
+        ``runner`` is not a mapping.
     """
     import yaml
 
     path = _runner_config_path()
     if not path.exists():
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
+        return {}
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
         raise RuntimeError(f"failed to read runner config from {path}: {exc}") from exc
     if not isinstance(raw, dict):
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
+        return {}
     runner_cfg = raw.get("runner")
     if runner_cfg is None:
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
+        return {}
     if not isinstance(runner_cfg, dict):
         raise RuntimeError("runner config must be a mapping")
-    raw_timeout = runner_cfg.get("idle_timeout_s")
-    if raw_timeout is None:
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
-    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
-        raise RuntimeError("runner.idle_timeout_s must be a non-negative number of seconds")
-    timeout_s = float(raw_timeout)
-    if timeout_s < 0:
-        raise RuntimeError("runner.idle_timeout_s must be a non-negative number of seconds")
-    return timeout_s
+    return runner_cfg
+
+
+def _load_runner_seconds_setting(key: str, default_s: float) -> float:
+    """Load a non-negative ``runner.<key>`` duration from the global config.
+
+    Missing config or a missing key gives *default_s*. Negative, boolean, or
+    non-numeric values fail loud during runner startup so the user does not get
+    silently different lifecycle behavior than requested.
+
+    :param key: Key under ``runner``, e.g. ``"idle_timeout_s"``.
+    :param default_s: Value for a missing config or key, e.g. ``3600.0``.
+    :returns: The duration in seconds; ``0.0`` is how callers disable a feature.
+    :raises RuntimeError: If the config is unreadable or the value is invalid.
+    """
+    raw_value = _runner_config_section().get(key)
+    if raw_value is None:
+        return default_s
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        raise RuntimeError(f"runner.{key} must be a non-negative number of seconds")
+    value_s = float(raw_value)
+    if value_s < 0:
+        raise RuntimeError(f"runner.{key} must be a non-negative number of seconds")
+    return value_s
+
+
+def _load_runner_idle_timeout_s_from_config() -> float:
+    """Load the runner inactivity timeout from config.
+
+    Reads ``runner.idle_timeout_s``; defaults to 1 hour, ``0`` disables the
+    inactivity watchdog, and an invalid value raises (see
+    :func:`_load_runner_seconds_setting`).
+
+    :returns: Idle timeout in seconds, e.g. ``3600.0``.
+    :raises RuntimeError: If ``runner.idle_timeout_s`` is invalid.
+    """
+    return _load_runner_seconds_setting("idle_timeout_s", float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S))
+
+
+def _load_runner_idle_hold_max_s_from_config() -> float:
+    """Load how long an idle runner honours a soft active-work hold.
+
+    Reads ``runner.idle_hold_max_s``; defaults to 4 hours and ``0`` keeps the
+    unbounded hold. An invalid value raises (see
+    :func:`_load_runner_seconds_setting`).
+
+    :returns: Ceiling in seconds, e.g. ``14400.0``.
+    :raises RuntimeError: If ``runner.idle_hold_max_s`` is invalid.
+    """
+    return _load_runner_seconds_setting("idle_hold_max_s", float(_DEFAULT_RUNNER_IDLE_HOLD_MAX_S))
+
+
+def _runner_keeps_idle_session(session_ids: Iterable[str]) -> bool:
+    """Whether the host's stale-runner exclude list names one of *session_ids*.
+
+    Re-reads the host config on every call. An unreadable or invalid list keeps
+    the runner, so a config typo never reaps a session the owner protected.
+
+    :param session_ids: Sessions this runner serves.
+    :returns: ``True`` when a listed session is served or the list cannot be read.
+    """
+    from omnigent.host.identity import host_config_path, load_stale_runner_replacement
+
+    try:
+        excluded = load_stale_runner_replacement(host_config_path()).excluded_session_ids
+    except Exception:
+        _logger.warning(
+            "host.replace_stale_runners_exclude is unreadable; keeping the idle runner",
+            exc_info=True,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return True
+    return any(session_id in excluded for session_id in session_ids)
 
 
 def _runner_threadpool_max_workers() -> int:
@@ -228,28 +330,56 @@ def _runner_threadpool_max_workers() -> int:
             )
         return workers
 
-    import yaml
-
-    path = _runner_config_path()
-    if not path.exists():
-        return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
-        raise RuntimeError(f"failed to read runner config from {path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
-    runner_cfg = raw.get("runner")
-    if runner_cfg is None:
-        return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
-    if not isinstance(runner_cfg, dict):
-        raise RuntimeError("runner config must be a mapping")
-    raw_workers = runner_cfg.get("threadpool_max_workers")
+    raw_workers = _runner_config_section().get("threadpool_max_workers")
     if raw_workers is None:
         return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
     if isinstance(raw_workers, bool) or not isinstance(raw_workers, int) or raw_workers < 1:
         raise RuntimeError("runner.threadpool_max_workers must be a positive integer")
     return raw_workers
+
+
+def _load_runner_sandbox_grants_from_config() -> tuple[list[str], list[str]]:
+    """Load the host's extra sandbox grants from ``runner.sandbox_grants``.
+
+    Uploaded bundles cannot grant host paths, so the trusted host lists them in its
+    own config instead. Every entry must be an absolute path; ``~`` is rejected, and
+    on Windows the path needs a drive or UNC share.
+
+    :returns: ``(read_paths, write_paths)``, each deduplicated in config order and
+        empty when not configured, e.g. ``(["/srv/example/repo/.git"], [])``.
+    :raises RuntimeError: If ``runner.sandbox_grants`` is not a mapping, has an
+        unknown key, or a field is not a list of absolute path strings.
+    """
+    raw_grants = _runner_config_section().get("sandbox_grants")
+    if raw_grants is None:
+        return [], []
+    if not isinstance(raw_grants, dict):
+        raise RuntimeError("runner.sandbox_grants must be a mapping")
+    for key in raw_grants:
+        if key not in ("read_paths", "write_paths"):
+            raise RuntimeError(
+                f"runner.sandbox_grants.{key} is not supported; expected read_paths or write_paths"
+            )
+    return (
+        _runner_sandbox_grant_paths("read_paths", raw_grants.get("read_paths")),
+        _runner_sandbox_grant_paths("write_paths", raw_grants.get("write_paths")),
+    )
+
+
+def _runner_sandbox_grant_paths(field: str, raw_paths: object) -> list[str]:
+    """Validate one ``runner.sandbox_grants`` field as a list of absolute paths."""
+    if raw_paths is None:
+        return []
+    if not isinstance(raw_paths, list):
+        raise RuntimeError(f"runner.sandbox_grants.{field} must be a list of absolute paths")
+    # On Windows, Python 3.12's os.path.isabs also accepts drive-less paths like \data.
+    host_path_type = PureWindowsPath if IS_WINDOWS else PurePosixPath
+    for path in raw_paths:
+        if not isinstance(path, str) or not host_path_type(path).is_absolute():
+            raise RuntimeError(
+                f"runner.sandbox_grants.{field} entries must be absolute paths; got {path!r}"
+            )
+    return list(dict.fromkeys(raw_paths))
 
 
 def _runner_last_activity(
@@ -276,6 +406,88 @@ def _runner_last_activity(
     )
 
 
+def _app_active_work_hold(app: FastAPI, event_dispatcher: Any) -> str | None:
+    """Name what keeps the runner busy, or ``None`` when it is idle.
+
+    :param app: Runner app whose ``state.active_work_hold`` names its own holds.
+    :param event_dispatcher: Dispatcher whose undelivered batches hold the runner.
+    :returns: A hold name, e.g. ``"turn"`` or ``"pane_output"``.
+    """
+    if event_dispatcher.has_pending:
+        return "event_dispatch"
+    hold_callback = getattr(app.state, "active_work_hold", None)
+    if callable(hold_callback):
+        return cast("str | None", hold_callback())
+    callback = getattr(app.state, "has_active_work", None)
+    return "active_work" if callable(callback) and callback() else None
+
+
+def _app_keeps_idle_runner(app: FastAPI) -> bool:
+    """Whether an attached client or the host's exclude list keeps this runner up.
+
+    Blocking (tmux probe and a config read); run off the event loop.
+
+    :param app: Runner app exposing the pane and session probes on its state.
+    :returns: ``True`` to keep the runner past the soft-hold ceiling.
+    """
+    attached = getattr(app.state, "native_pane_has_attached_client", None)
+    if callable(attached) and attached():
+        return True
+    served = getattr(app.state, "served_session_ids", None)
+    session_ids = set(cast("Iterable[str]", served())) if callable(served) else set()
+    primary = runner_primary_session_id()
+    if primary:
+        session_ids.add(primary)
+    return _runner_keeps_idle_session(session_ids)
+
+
+def _start_idle_monitor(
+    *,
+    app: FastAPI,
+    event_dispatcher: Any,
+    idle_timeout_s: float,
+    idle_hold_max_s: float,
+    get_last_activity: Callable[[], float],
+    get_work_progress: Callable[[], float | None],
+    request_shutdown: Callable[[], None],
+    name: str,
+    poll_interval_s: float | None = None,
+) -> asyncio.Task[None]:
+    """Start the idle monitor wired to the runner app's holds and owner probes.
+
+    :param app: Runner app.
+    :param event_dispatcher: Runner event dispatcher.
+    :param idle_timeout_s: ``runner.idle_timeout_s``.
+    :param idle_hold_max_s: ``runner.idle_hold_max_s``.
+    :param get_last_activity: Newest real activity time (loop clock).
+    :param get_work_progress: Newest work-progress time (loop clock) or ``None``.
+    :param request_shutdown: Graceful shutdown request.
+    :param name: Task name.
+    :param poll_interval_s: Test override for the monitor cadence.
+    :returns: The running monitor task.
+    """
+    from omnigent.runner.app import SOFT_ACTIVE_WORK_HOLDS
+
+    def _hold() -> str | None:
+        return _app_active_work_hold(app, event_dispatcher)
+
+    return asyncio.create_task(
+        _run_inactivity_monitor(
+            idle_timeout_s=idle_timeout_s,
+            get_last_activity=get_last_activity,
+            has_active_work=lambda: _hold() is not None,
+            request_shutdown=request_shutdown,
+            poll_interval_s=poll_interval_s,
+            get_hold=_hold,
+            soft_holds=SOFT_ACTIVE_WORK_HOLDS,
+            idle_hold_max_s=idle_hold_max_s,
+            get_work_progress=get_work_progress,
+            keeps_runner=lambda: _app_keeps_idle_runner(app),
+        ),
+        name=name,
+    )
+
+
 async def _run_inactivity_monitor(
     *,
     idle_timeout_s: float,
@@ -283,6 +495,11 @@ async def _run_inactivity_monitor(
     has_active_work: Callable[[], bool],
     request_shutdown: Callable[[], None],
     poll_interval_s: float | None = None,
+    get_hold: Callable[[], str | None] | None = None,
+    soft_holds: frozenset[str] = frozenset(),
+    idle_hold_max_s: float = 0.0,
+    get_work_progress: Callable[[], float | None] | None = None,
+    keeps_runner: Callable[[], bool] | None = None,
 ) -> None:
     """Request runner shutdown after the configured idle window expires.
 
@@ -290,6 +507,10 @@ async def _run_inactivity_monitor(
     ``idle_timeout_s`` and no agent work is active. If the timeout expires
     while an agent turn is running, the monitor keeps waiting and exits soon
     after the active work clears unless new activity resets the timer.
+
+    A *soft* hold (an inferred signal that can outlive the work) is honoured
+    only until no work progress was seen for ``idle_hold_max_s``; hard holds
+    always keep the runner.
 
     :param idle_timeout_s: Idle window in seconds, e.g. ``3600.0``. ``0``
         disables the monitor.
@@ -301,20 +522,72 @@ async def _run_inactivity_monitor(
     :param poll_interval_s: Optional test override for the monitor cadence,
         e.g. ``0.01``. ``None`` derives a bounded production cadence from
         ``idle_timeout_s``.
+    :param get_hold: Callback naming the active hold, e.g. ``"pane_output"``,
+        or ``None`` when idle. ``None`` derives it from *has_active_work*.
+    :param soft_holds: Hold names the ceiling applies to.
+    :param idle_hold_max_s: Progress-free seconds after which a soft hold is no
+        longer honoured. ``0`` keeps the unbounded hold.
+    :param get_work_progress: Callback returning the newest work-progress time
+        (event loop clock) or ``None`` if none yet; the monitor's start stands in.
+    :param keeps_runner: Blocking callback, ``True`` when an attached client or the
+        host's exclude list keeps the runner. Run off the event loop.
     :returns: None.
     """
     if idle_timeout_s <= 0:
         return
     loop = asyncio.get_running_loop()
+    started_at = loop.time()
     if poll_interval_s is None:
         poll_interval_s = min(
             _RUNNER_IDLE_MONITOR_MAX_POLL_INTERVAL_S,
             max(1.0, idle_timeout_s / 30.0),
         )
+    logged_hold: str | None = None
+
+    def _progress_free_s() -> float:
+        progress_at = get_work_progress() if get_work_progress is not None else None
+        return loop.time() - max(progress_at or started_at, started_at)
+
+    def _current_hold() -> str | None:
+        if get_hold is not None:
+            return get_hold()
+        return "active_work" if has_active_work() else None
+
     while True:
         elapsed_s = loop.time() - get_last_activity()
         if elapsed_s >= idle_timeout_s:
-            if has_active_work():
+            hold = _current_hold()
+            if hold is not None:
+                if hold != logged_hold:
+                    logged_hold = hold
+                    _logger.info(
+                        "idle runner kept up by %s hold after %.1fs idle",
+                        hold,
+                        elapsed_s,
+                        extra={"session_id": runner_primary_session_id()},
+                    )
+                if hold in soft_holds and idle_hold_max_s > 0:
+                    stale_s = _progress_free_s()
+                    if stale_s >= idle_hold_max_s and not (
+                        keeps_runner is not None and await asyncio.to_thread(keeps_runner)
+                    ):
+                        # The probe ran off the loop: work may have started meanwhile.
+                        stale_s = _progress_free_s()
+                        if (
+                            stale_s >= idle_hold_max_s
+                            and loop.time() - get_last_activity() >= idle_timeout_s
+                            and _current_hold() in soft_holds
+                        ):
+                            _logger.info(
+                                "runner idle timeout reached with only the %s hold and no work "
+                                "progress for %.1fs (ceiling %.1fs); shutting down",
+                                hold,
+                                stale_s,
+                                idle_hold_max_s,
+                                extra={"session_id": runner_primary_session_id()},
+                            )
+                            request_shutdown()
+                            return
                 await asyncio.sleep(poll_interval_s)
                 continue
             _logger.info(
@@ -1580,6 +1853,10 @@ _SPEC_FETCH_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
 _SPEC_FETCH_MAX_RETRY_AFTER_S = 2.0
 
 
+class AgentSpecFetchError(RuntimeError):
+    """The session's agent bundle could not be retrieved after a transient failure."""
+
+
 class _AgentSpecCache:
     """Serialize worker-owned bundle loading and shutdown for one runner."""
 
@@ -1658,6 +1935,15 @@ def _load_agent_spec_bundle(
     spec_cache_root: Path, resp: httpx.Response, agent_id: str
 ) -> ResolvedSpec:
     """Extract and load a fresh bundle while the runner's worker lock is held."""
+    from omnigent.acp_cloud_environment import (
+        CLOUD_ENVIRONMENT_HEADER,
+        CLOUD_REF_HEADER,
+        CLOUD_REMOTE_URL_HEADER,
+        validate_cloud_environment_id,
+        validate_cloud_ref,
+        validate_cloud_remote_url,
+        with_cloud_source,
+    )
     from omnigent.acp_permission_mode import (
         ACP_PERMISSION_MODE_HEADER,
         ACP_PERMISSION_MODES,
@@ -1665,7 +1951,9 @@ def _load_agent_spec_bundle(
     )
     from omnigent.automations_availability import (
         AUTOMATIONS_HEADER,
+        GADGETS_HEADER,
         USER_INBOX_HEADER,
+        without_gadget_tools,
         without_scheduled_task_tools,
         without_user_inbox_tools,
     )
@@ -1711,6 +1999,9 @@ def _load_agent_spec_bundle(
         # tools need the server to turn them on.
         if resp.headers.get(USER_INBOX_HEADER) != "1":
             spec = without_user_inbox_tools(spec)
+        # Only a server with gadgets on sends "1"; older ones send nothing.
+        if resp.headers.get(GADGETS_HEADER) != "1":
+            spec = without_gadget_tools(spec)
         if resp.headers.get(MEMORY_HEADER) != "1":
             spec = without_memory_tools(spec)
         elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
@@ -1718,7 +2009,37 @@ def _load_agent_spec_bundle(
         session_mode = resp.headers.get(ACP_PERMISSION_MODE_HEADER)
         if session_mode in ACP_PERMISSION_MODES:
             spec = with_acp_permission_mode(spec, session_mode)
+        cloud_environment = resp.headers.get(CLOUD_ENVIRONMENT_HEADER)
+        cloud_remote_url = resp.headers.get(CLOUD_REMOTE_URL_HEADER)
+        cloud_ref = resp.headers.get(CLOUD_REF_HEADER)
+        validated_env: str | None = None
+        validated_remote: str | None = None
+        validated_ref: str | None = None
+        if cloud_environment:
+            try:
+                validated_env = validate_cloud_environment_id(cloud_environment)
+            except ValueError:
+                _logger.warning("ignoring a malformed cloud environment id")
+        if cloud_remote_url:
+            try:
+                validated_remote = validate_cloud_remote_url(cloud_remote_url)
+            except ValueError:
+                _logger.warning("ignoring a malformed cloud remote URL")
+        if cloud_ref:
+            try:
+                validated_ref = validate_cloud_ref(cloud_ref)
+            except ValueError:
+                _logger.warning("ignoring a malformed cloud ref")
+        if validated_env or validated_remote or validated_ref:
+            spec = with_cloud_source(
+                spec,
+                environment_id=validated_env,
+                remote_url=validated_remote,
+                cloud_ref=validated_ref,
+            )
         _apply_host_interactive_shells(spec)
+        # After the shells hook so replaced native-wrapper terminals get the grants too.
+        _apply_host_sandbox_grants(spec)
     except Exception:
         shutil.rmtree(dest, ignore_errors=True)
         raise
@@ -1746,9 +2067,13 @@ async def _resolve_agent_spec_from_server(
     :returns: The parsed :class:`AgentSpec` plus its extracted bundle
         directory, or ``None`` when the server returns 404 for the
         requested agent.
-    :raises RuntimeError: If the server returns a non-200 status
-        other than 404, including a 429 that outlasts the retries.
+    :raises AgentSpecFetchError: For transport errors, 5xx responses or exhausted throttling.
+    :raises RuntimeError: For other non-200 responses except 404.
     """
+    from omnigent.automations_availability import (
+        ACCEPTED_TOOL_GROUPS_HEADER,
+        NEGOTIATED_TOOL_GROUPS,
+    )
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
     from omnigent.native.native_terminal import request_with_429_retry
 
@@ -1762,11 +2087,23 @@ async def _resolve_agent_spec_from_server(
     path = f"/v1/sessions/{session_id}/agent/contents"
     # Every runner re-initializes its sessions when the server restarts, and the
     # resulting burst gets throttled; a failed fetch here fails the session's init.
-    resp = await request_with_429_retry(
-        lambda: server_client.get(path, headers={MCP_SELECTION_HEADER: "1"}),
-        delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
-        max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
-    )
+    try:
+        resp = await request_with_429_retry(
+            lambda: server_client.get(
+                path,
+                headers={
+                    MCP_SELECTION_HEADER: "1",
+                    # This runner parses every group, so the bundle comes as written.
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+            ),
+            delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
+            max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
+        )
+    except httpx.TransportError as error:
+        raise AgentSpecFetchError(
+            f"spec_resolver: GET {path} failed ({type(error).__name__})"
+        ) from error
     if resp.status_code == 404:
         _logger.info(
             "spec_resolver: GET %s returned 404 for missing agent",
@@ -1775,7 +2112,10 @@ async def _resolve_agent_spec_from_server(
         )
         return None
     if resp.status_code != 200:
-        raise RuntimeError(f"spec_resolver: GET {path} failed with HTTP {resp.status_code}")
+        message = f"spec_resolver: GET {path} failed with HTTP {resp.status_code}"
+        if resp.is_server_error or resp.status_code == 429:
+            raise AgentSpecFetchError(message)
+        raise RuntimeError(message)
     return await spec_cache.resolve(resp, agent_id)
 
 
@@ -1853,7 +2193,7 @@ def create_app(
             # the multipart routes (POST /v1/sessions bundle create, file upload
             # — both reached from tool_dispatch over this client) requires a
             # trusted Origin; the runner sends none otherwise, so the sentinel is
-            # what lets sys_session_create / sys_upload_file through. The factory
+            # what lets sys_session_create / sys_files_upload through. The factory
             # folds the routing/slice-key headers in on top; we pass only the
             # runner's tunnel-binding token (when present) alongside the Origin.
             headers={
@@ -2136,6 +2476,25 @@ def _handle_loop_exception(
         _logger.error("asyncio reported an unhandled failure", extra=extra)
 
 
+def _on_tunnel_reconnect(
+    catch_up_scan: Callable[[], Awaitable[None]] | None,
+) -> Callable[[], Awaitable[None]]:
+    """Return the tunnel's reconnect callback: drop PR panel reads, then run *catch_up_scan*.
+
+    While this runner was offline the host served the session's PR panel edits,
+    which this process's cached reads predate.
+    """
+
+    async def reconnected() -> None:
+        from omnigent.runner import pr_resource
+
+        pr_resource.drop_panel_reads()
+        if catch_up_scan is not None:
+            await catch_up_scan()
+
+    return reconnected
+
+
 async def _run_tunnel_from_env() -> None:
     """Run the runner as a WebSocket tunnel client.
 
@@ -2198,6 +2557,7 @@ async def _run_tunnel_from_env() -> None:
     event_dispatcher = RunnerEventDispatcher()
     app.state.runner_event_dispatcher = event_dispatcher
     idle_timeout_s = _load_runner_idle_timeout_s_from_config()
+    idle_hold_max_s = _load_runner_idle_hold_max_s_from_config()
     # starlette 1.x removed Router.startup/shutdown; drive the lifespan manually.
     _lifespan_cm = app.router.lifespan_context(app)
     await _lifespan_cm.__aenter__()
@@ -2360,7 +2720,7 @@ async def _run_tunnel_from_env() -> None:
             tunnel_token=binding_token,
             auth_token_factory=auth_token_factory,
             event_dispatcher=event_dispatcher,
-            on_reconnect=getattr(app.state, "catch_up_scan", None),
+            on_reconnect=_on_tunnel_reconnect(getattr(app.state, "catch_up_scan", None)),
             on_activity=_mark_activity,
             report_keep_warm=lambda: sandbox_busy.keep_warm(keep_warm_grace_s),
             shutdown_event=tunnel_shutdown_event,
@@ -2392,13 +2752,14 @@ async def _run_tunnel_from_env() -> None:
             _record_exit_reason("idle timeout reached")
             tunnel_shutdown_event.set()
 
-        idle_task = asyncio.create_task(
-            _run_inactivity_monitor(
-                idle_timeout_s=idle_timeout_s,
-                get_last_activity=_last_activity,
-                has_active_work=_has_active_work,
-                request_shutdown=_request_idle_shutdown,
-            ),
+        idle_task = _start_idle_monitor(
+            app=app,
+            event_dispatcher=event_dispatcher,
+            idle_timeout_s=idle_timeout_s,
+            idle_hold_max_s=idle_hold_max_s,
+            get_last_activity=_last_activity,
+            get_work_progress=_last_work_progress,
+            request_shutdown=_request_idle_shutdown,
             name=f"runner-idle-monitor:{runner_id}",
         )
     if parent_pid is not None:

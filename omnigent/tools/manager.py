@@ -13,7 +13,6 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
-from omnigent.runtime import get_caps
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -34,6 +33,7 @@ from omnigent.tools.builtins import (
     SysAskUserQuestionTool,
     SysCallAsyncTool,
     SysCancelAsyncTool,
+    SysCompactTool,
     SysListModelsTool,
     SysProjectListTool,
     SysProjectUpdateTool,
@@ -178,6 +178,7 @@ class ToolManager:
         self._register_skill_tools()
         self._register_builtin_tools()
         self._register_sub_agent_tools()
+        self._register_host_tools()
         self._register_session_tools()
         self._register_agent_mgmt_tools()
         self._register_project_tools()
@@ -208,11 +209,13 @@ class ToolManager:
         # The framework-owned groups below register without the spec
         # opting in; a spec drops one it cannot use via ``tool_groups:``.
         self._register_comment_tools()
+        self._register_file_tools()
         self._register_policy_tools()
         self._register_scheduled_task_tools()
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_gadget_tools()
         self._register_browser_tools()
 
     def _register_policy_tools(self) -> None:
@@ -266,6 +269,15 @@ class ToolManager:
         from omnigent.tools.builtins.journal import JOURNAL_TOOLS
 
         for tool_class in JOURNAL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_gadget_tools(self) -> None:
+        """Register the runner-dispatched gadget tools when enabled."""
+        if not self._spec.tool_groups.gadgets:
+            return
+        from omnigent.tools.builtins.gadgets import GADGET_TOOLS
+
+        for tool_class in GADGET_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:
@@ -392,9 +404,9 @@ class ToolManager:
 
         Most tools are looked up in the built-in registry and
         instantiated with spec-level config. Some (``web_search``,
-        ``web_fetch``, ``upload_file``) need runtime context the
-        registry doesn't have and are dispatched through
-        :meth:`_create_builtin` instead.
+        ``web_fetch``) need runtime context the registry doesn't
+        have and are dispatched through :meth:`_create_builtin`
+        instead.
         """
         for entry in self._spec.tools.builtins:
             tool = self._create_builtin(entry.name, entry.config)
@@ -402,11 +414,12 @@ class ToolManager:
                 _logger.warning(
                     "Unknown built-in tool %r — skipping. "
                     "Available: web_search, web_read, web_fetch, "
-                    "upload_file, list_files, download_file, "
                     "search_conversations, export_agent. "
                     "Note: list_comments and update_comment are "
-                    "framework-owned and auto-registered; they cannot "
-                    "be declared in the spec. "
+                    "framework-owned and auto-registered, and "
+                    "sys_files_upload, sys_files_list and "
+                    "sys_files_download come from tool_groups.files: true; "
+                    "none of them can be declared in the spec. "
                     "(Interactive shells now go through the "
                     "spec-level `terminals:` block + sys_terminal_*; "
                     "one-shot shells use sys_os_shell.)",
@@ -431,10 +444,6 @@ class ToolManager:
             return self._create_web_search(config)
         if name == "web_fetch":
             return self._create_web_fetch()
-        if name == "upload_file":
-            from omnigent.tools.builtins.upload_file import UploadFileTool
-
-            return UploadFileTool()
         return get_builtin_tool(name, config=config)
 
     def _create_web_search(self, config: dict[str, str] | None) -> Tool:
@@ -524,6 +533,10 @@ class ToolManager:
         (Cancellation uses the unified ``sys_cancel_task``; inspection
         is via inbox auto-delivery.)
         """
+        from omnigent.tools.builtins.session_control import (
+            SysSessionResolveElicitationTool,
+            SysSessionStopTool,
+        )
         from omnigent.tools.builtins.session_message import (
             SysSessionMessageTool,
             peer_session_messaging_enabled,
@@ -531,6 +544,11 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+        self._tools[SysSessionStopTool.name()] = SysSessionStopTool()
+        if self._spec.agent_elicitation_resolution:
+            self._tools[SysSessionResolveElicitationTool.name()] = (
+                SysSessionResolveElicitationTool()
+            )
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
@@ -565,9 +583,9 @@ class ToolManager:
         # Advise-models is capability-gated: expose it only when some router can
         # answer. Hiding the tool prevents agents from probing router_on via a
         # no-op call when routing is disabled.
-        from omnigent.server.routing_backend import routing_available
+        from omnigent.runtime import routing_stamp
 
-        if routing_available(get_caps()):
+        if routing_stamp():
             self._tools[SysAdviseModelsTool.name()] = SysAdviseModelsTool()
 
         # create: spawning OUTSIDE the declared list (existing agents
@@ -576,6 +594,13 @@ class ToolManager:
         # alone only permits the specified sub-agent types.
         if self._spec.spawn:
             self._tools[SysSessionCreateTool.name()] = SysSessionCreateTool()
+
+    def _register_host_tools(self) -> None:
+        """Register always-on read-only host discovery and file-read tools."""
+        from omnigent.tools.builtins.hosts import HOST_TOOLS
+
+        for tool_class in HOST_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
 
     def _register_session_tools(self) -> None:
         """Register framework-owned tools for the current session."""
@@ -588,6 +613,7 @@ class ToolManager:
             SysReadAnswerTool(),
             SysResolveQuestionTool(),
             SysSessionKeepTool(),
+            SysCompactTool(),
             SysSessionSubscribeTool(),
             SysSessionUnsubscribeTool(),
             SysSessionSubscriptionsTool(),
@@ -668,6 +694,25 @@ class ToolManager:
             return
         self._tools[ListCommentsTool.name()] = ListCommentsTool()
         self._tools[UpdateCommentTool.name()] = UpdateCommentTool()
+
+    def _register_file_tools(self) -> None:
+        """
+        Register ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``.
+
+        Off by default: an agent opts in with ``tool_groups.files: true`` to
+        share workspace files with the user and read the session's files. The
+        runner dispatches them through the server's session-scoped
+        ``/v1/sessions/{id}/resources/files`` routes, and uploads only read
+        files inside the session workspace.
+        """
+        if not self._spec.tool_groups.files:
+            return
+        from omnigent.tools.builtins.download_file import DownloadFileTool
+        from omnigent.tools.builtins.list_files import ListFilesTool
+        from omnigent.tools.builtins.upload_file import UploadFileTool
+
+        for tool in (UploadFileTool(), ListFilesTool(), DownloadFileTool()):
+            self._tools[tool.name()] = tool
 
     def _register_browser_tools(self) -> None:
         """

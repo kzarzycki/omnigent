@@ -297,6 +297,10 @@ _AGY_ELICITATION_RETRY_MAX_BACKOFF_SECONDS = 30.0
 # elicitation long-poll, which sets its own per-request timeout above).
 _READER_CLIENT_TIMEOUT_SECONDS = 30.0
 
+# Recent persisted items fetched on resume to locate the pre-restart watermark
+# without replaying thousands of historical steps over HTTP.
+_RESUME_SEED_ITEMS_LIMIT = 200
+
 
 def _model_usage_from_step(step: dict[str, object]) -> dict[str, object] | None:
     """
@@ -655,6 +659,32 @@ async def _sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _unindexed_step_discriminator(step: dict[str, object]) -> str | None:
+    """
+    Build a dedup discriminator for a non-USER_INPUT step lacking ``stepIndex``.
+
+    Non-USER_INPUT steps share the turn's ``executionId`` with ``USER_INPUT``,
+    so a bare ``executionId`` would collide with ``USER_INPUT`` in ``state.seen``
+    and drop the turn's tool calls and assistant reply.
+    """
+    parts: list[str] = []
+    step_type = step.get("type")
+    if isinstance(step_type, str) and step_type:
+        parts.append(step_type)
+    metadata = step.get("metadata")
+    if isinstance(metadata, dict):
+        for field_name in ("executionId", "createdAt"):
+            value = metadata.get(field_name)
+            if isinstance(value, str) and value:
+                parts.append(value)
+    planner = step.get("plannerResponse")
+    if isinstance(planner, dict):
+        message_id = planner.get("messageId")
+        if isinstance(message_id, str) and message_id:
+            parts.append(message_id)
+    return "|".join(parts) if parts else None
+
+
 def _step_key(step: dict[str, object]) -> _StepKey:
     """
     Build the within-run dedup key for one RPC step.
@@ -671,13 +701,31 @@ def _step_key(step: dict[str, object]) -> _StepKey:
         step that lacks one.
     """
     idx = _step_index(step)
-    # A step WITH a step_index keeps its (trajectory_id, step_index) identity
-    # (discriminator None) — unchanged dedup. A step withOUT one (USER_INPUT)
-    # would otherwise collide on (trajectory_id, None) across every turn and be
-    # silently de-duped after turn 1, dropping per-turn status + model-change;
-    # fold a per-turn-unique discriminator so each turn keys distinctly.
-    discriminator = None if idx is not None else _execution_discriminator(step)
-    return (_trajectory_id(step), idx, discriminator)
+    if idx is not None:
+        return (_trajectory_id(step), idx, None)
+    # USER_INPUT keeps its bare executionId/createdAt discriminator for
+    # backwards-compatible source_id stability; non-USER_INPUT steps without a
+    # stepIndex include step type + timestamp/messageId so they never collide
+    # with the turn's USER_INPUT key.
+    if step.get("type") == _TYPE_USER_INPUT:
+        discriminator = _execution_discriminator(step)
+    else:
+        discriminator = _unindexed_step_discriminator(step)
+    return (_trajectory_id(step), None, discriminator)
+
+
+def _step_source_id(cascade_id: str, step: dict[str, object], item_type: object) -> str:
+    """Build the deterministic server dedup ``source_id`` for one mapped item."""
+    identity = json.dumps([cascade_id, _step_key(step), item_type])
+    return "agy:" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _external_item_stable_id(session_id: str, source_id: str) -> str:
+    """Mirror the server's UUIDv5 item id derivation for a ``source_id``."""
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"omnigent-external-item:{session_id}:{source_id.strip()}",
+    ).hex
 
 
 def _is_user_turn_step(step: dict[str, object]) -> bool:
@@ -797,22 +845,24 @@ async def _post_event(
     client: httpx.AsyncClient,
     session_id: str,
     event: OutboundEvent,
-) -> None:
+) -> bool:
     """
     POST one mapped event with the shared bounded-retry delivery loop.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: The mapped event to deliver.
-    :returns: None. Delivery failures are logged inside the retry loop; an
-        ambiguous conversation-item failure is intentionally not retried (a
-        re-post would duplicate the item).
+    :returns: Whether the server accepted the event (a sub-400 response, or a
+        status edge handed to the sub-agent retry queue). Delivery failures are
+        logged inside the retry loop; an ambiguous conversation-item failure is
+        intentionally not retried (a re-post would duplicate the item). Callers
+        that cannot afford a lost edge (the turn-close IDLE) read the flag.
     """
     url = f"/v1/sessions/{url_component(session_id)}/events"
     payload: dict[str, object] = {"type": event.event_type, "data": event.data}
     status_retry = _status_retry.get() if event.event_type == "external_session_status" else None
 
-    async def _post_once() -> None:
+    async def _post_once() -> bool:
         response = await post_session_event_with_retry(
             client=client,
             url=url,
@@ -826,12 +876,13 @@ async def _post_event(
         )
         if status_retry is not None:
             raise_for_subagent_delivery_not_confirmed(response)
+        return response is not None and response.status_code < 400
 
     if status_retry is None:
-        await _post_once()
-    else:
-        # A refused parent delivery retries in the background.
-        await status_retry.send(session_id, _post_once)
+        return await _post_once()
+    # A refused parent delivery retries in the background.
+    await status_retry.send(session_id, _post_once)
+    return True
 
 
 def _resolve_cascade_id(bridge_dir: Path) -> str | None:
@@ -1120,7 +1171,9 @@ async def _watch_for_rotation(
         if on_quiescent is not None:
             if _cascade_is_idle(summaries, bound_cascade_id):
                 idle_ticks += 1
-                if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
+                # ``>=``, not ``==``: a close whose edge was not delivered is
+                # retried every tick while agy stays idle (a no-op once closed).
+                if idle_ticks >= _QUIESCENT_TICKS_TO_CLOSE:
                     await on_quiescent()
             else:
                 idle_ticks = 0
@@ -1137,6 +1190,42 @@ async def _watch_for_rotation(
         return
 
 
+async def _close_stranded_turn(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    cascade_id: str,
+    state: _ReaderState,
+) -> None:
+    """
+    Turn-close BACKSTOP body: post IDLE for a turn agy reports finished.
+
+    The step-based close (``_is_turn_close_step``) is the fast path; this fires
+    only when agy itself has reported the cascade idle and Omnigent still
+    believes a turn is open — the close was missed, or its edge never reached the
+    server. Reconciliation rather than edge detection, so a missed/unknown/
+    reordered step costs one detector interval instead of stranding the session.
+    The turn stays open when the edge is not delivered, so the next quiescent
+    tick retries.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id to mirror into.
+    :param cascade_id: agy cascade id the reader is bound to (for the log line).
+    :param state: Per-run shared trackers; ``turn_active`` is cleared on delivery.
+    :returns: None.
+    """
+    if not state.turn_active:
+        return
+    _logger.info(
+        "agy reader closing a turn agy reports finished but Omnigent still had "
+        "open (step-based close was missed or its edge was not delivered): "
+        "session=%s cascade=%s",
+        session_id,
+        cascade_id,
+    )
+    state.turn_active = not await _post_event(client, session_id, _status_event(_STATUS_IDLE))
+
+
 async def supervise_reader(
     bridge_dir: Path,
     session_id: str,
@@ -1148,6 +1237,7 @@ async def supervise_reader(
     detect_rotation_interval_s: float = _DEFAULT_ROTATION_INTERVAL_S,
     skip_cascade_ids: frozenset[str] = frozenset(),
     committed_steps_out: list[int] | None = None,
+    resume: bool = False,
 ) -> str | None:
     """
     Poll agy's RPC for trajectory steps and mirror them into the Omnigent session.
@@ -1237,6 +1327,7 @@ async def supervise_reader(
         seen=set(),
         interacted=set(),
         port=port,
+        resume_watermark_pending=resume,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1269,21 +1360,9 @@ async def supervise_reader(
                 body_holder[0].cancel()
 
     async def _close_turn_if_stranded() -> None:
-        # Turn-close BACKSTOP. The step-based close (``_is_turn_close_step``) is the
-        # fast path; this fires only when agy itself has reported the cascade idle
-        # and Omnigent still believes a turn is open — i.e. the close was missed.
-        # Reconciliation rather than edge detection, so a missed/unknown/reordered
-        # step costs one detector interval instead of stranding the session.
-        if not state.turn_active:
-            return
-        state.turn_active = False
-        _logger.info(
-            "agy reader closing a turn agy reports finished but Omnigent still had "
-            "open (step-based close was missed): session=%s cascade=%s",
-            session_id,
-            cascade_id,
+        await _close_stranded_turn(
+            client=client, session_id=session_id, cascade_id=cascade_id, state=state
         )
-        await _post_event(client, session_id, _status_event(_STATUS_IDLE))
 
     def _body_should_stop() -> bool:
         # The reader body stops either on the caller's stop OR once a rotation was
@@ -1502,6 +1581,185 @@ class _ReaderState:
     surfaced_elicitations: dict[_StepKey, str] = field(default_factory=dict)
     interaction_rescans: set[asyncio.Task[None]] = field(default_factory=set)
     subagent_mirrors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    resume_watermark_pending: bool = False
+    seeded_subagents: set[str] = field(default_factory=set)
+
+
+async def _fetch_persisted_item_watermarks(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> tuple[set[str], set[str]]:
+    """
+    Fetch recently persisted item ids and ``response_id``s for resume seeding.
+
+    One descending page is enough to locate the latest already-mirrored agy step
+    so a restarted reader skips historical replay without dropping unmirrored
+    trailing steps. Fails open to empty sets on transport or HTTP errors.
+    """
+    try:
+        response = await client.get(
+            f"/v1/sessions/{url_component(session_id)}/items",
+            params={"order": "desc", "limit": _RESUME_SEED_ITEMS_LIMIT},
+        )
+    except httpx.HTTPError as exc:
+        _logger.warning(
+            "agy reader resume watermark fetch failed; falling back to full replay: "
+            "session=%s error=%r",
+            session_id,
+            exc,
+        )
+        return set(), set()
+    if response.status_code >= 400:
+        _logger.warning(
+            "agy reader resume watermark fetch returned HTTP %s; falling back to full replay: "
+            "session=%s",
+            response.status_code,
+            session_id,
+        )
+        return set(), set()
+    try:
+        body = response.json()
+    except ValueError as exc:
+        _logger.warning(
+            "agy reader resume watermark fetch returned non-JSON; falling back to full replay: "
+            "session=%s error=%r",
+            session_id,
+            exc,
+        )
+        return set(), set()
+    raw_items = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(raw_items, list):
+        return set(), set()
+    persisted_ids: set[str] = set()
+    persisted_response_ids: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id:
+            persisted_ids.add(item_id)
+        response_id = item.get("response_id")
+        if isinstance(response_id, str) and response_id:
+            persisted_response_ids.add(response_id)
+    return persisted_ids, persisted_response_ids
+
+
+def _step_matches_persisted_items(
+    step: dict[str, object],
+    *,
+    session_id: str,
+    cascade_id: str,
+    persisted_ids: set[str],
+    persisted_response_ids: set[str],
+) -> bool:
+    """Return whether any mapped item from *step* is already persisted in Omnigent."""
+    # Unindexed steps fall back to response_id ``agy_<cascade_id>_0``; only
+    # consult response_id when the step has a real index so unindexed turns
+    # cannot collide with earlier persisted steps.
+    has_step_index = _step_index(step) is not None
+    for event in map_step_to_events(step, conversation_id=cascade_id):
+        source_id = _step_source_id(cascade_id, step, event.data["item_type"])
+        if _external_item_stable_id(session_id, source_id) in persisted_ids:
+            return True
+        if has_step_index:
+            response_id = event.data.get("response_id")
+            if isinstance(response_id, str) and response_id in persisted_response_ids:
+                return True
+    return False
+
+
+def _accumulate_step_usage(
+    step: dict[str, object], state: _ReaderState
+) -> dict[str, object] | None:
+    """Add one settled planner step's usage into *state* and return the per-call dict."""
+    per_call = _model_usage_from_step(step)
+    if not per_call:
+        return None
+    for key, attr in (
+        ("cumulative_input_tokens", "cumulative_input_tokens"),
+        ("cumulative_output_tokens", "cumulative_output_tokens"),
+        ("cumulative_cache_read_input_tokens", "cumulative_cache_read_input_tokens"),
+    ):
+        val = per_call.get(key, 0)
+        if isinstance(val, int) and val > 0:
+            setattr(state, attr, getattr(state, attr) + val)
+    return per_call
+
+
+async def _seed_resume_state_from_snapshot(
+    steps: list[dict[str, object]],
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    cascade_id: str,
+    state: _ReaderState,
+) -> list[dict[str, object]]:
+    """
+    Seed ``state`` from already-persisted historical steps on the first resumed snapshot.
+
+    Replaying 1,500+ historical steps sequentially over HTTP blocks live frame
+    reads for minutes while historical USER_INPUT steps repeatedly trip
+    ``_close_stranded_turn``. Querying the tail of persisted items once lets us
+    fast-forward ``state.seen``, token totals, model baseline, and historical
+    sub-agent guards up to the last persisted step while still mirroring any
+    unmirrored trailing steps or in-progress steps.
+    """
+    state.resume_watermark_pending = False
+    persisted_ids, persisted_response_ids = await _fetch_persisted_item_watermarks(
+        client, session_id
+    )
+    if not persisted_ids and not persisted_response_ids:
+        return steps
+
+    watermark: int | None = None
+    for pos in range(len(steps) - 1, -1, -1):
+        step = steps[pos]
+        if not isinstance(step, dict) or not _is_settled(step):
+            continue
+        if _step_matches_persisted_items(
+            step,
+            session_id=session_id,
+            cascade_id=cascade_id,
+            persisted_ids=persisted_ids,
+            persisted_response_ids=persisted_response_ids,
+        ):
+            watermark = pos
+            break
+
+    if watermark is None:
+        return steps
+
+    unsettled_before_watermark: list[dict[str, object]] = []
+    seeded_count = 0
+    seeded_turn_active = False
+    for step in steps[: watermark + 1]:
+        if not isinstance(step, dict):
+            continue
+        if not _is_settled(step):
+            unsettled_before_watermark.append(step)
+            continue
+        state.seen.add(_step_key(step))
+        seeded_count += 1
+        _accumulate_step_usage(step, state)
+        if _is_user_turn_step(step):
+            seeded_turn_active = True
+            model_enum = _requested_model_enum_from_step(step)
+            if model_enum is not None:
+                state.posted_model_enum = model_enum
+        elif _is_turn_close_step(step):
+            seeded_turn_active = False
+        for _spec, child_cascade_id in _subagent_pairs(step):
+            state.seeded_subagents.add(child_cascade_id)
+
+    state.turn_active = seeded_turn_active
+    _logger.info(
+        "agy reader seeded resume watermark: session=%s cascade=%s seeded_steps=%d total_steps=%d",
+        session_id,
+        cascade_id,
+        seeded_count,
+        len(steps),
+    )
+    return [*unsettled_before_watermark, *steps[watermark + 1 :]]
 
 
 async def _poll_loop(
@@ -1563,6 +1821,15 @@ async def _poll_loop(
             )
             await _sleep(poll_interval_s)
             continue
+
+        if state.resume_watermark_pending and steps:
+            steps = await _seed_resume_state_from_snapshot(
+                steps,
+                client=client,
+                session_id=session_id,
+                cascade_id=cascade_id,
+                state=state,
+            )
 
         for step in steps:
             await _process_committed_step(
@@ -1639,7 +1906,16 @@ async def _stream_loop(
             # which lists every live root cascade); on detection ``supervise_reader``
             # flips this loop's ``stop`` and returns the new cascade id so
             # :func:`run_reader_with_bridge` rotates the Omnigent session + rebinds.
-            for step in _frame_steps(frame):
+            steps = _frame_steps(frame)
+            if state.resume_watermark_pending and steps:
+                steps = await _seed_resume_state_from_snapshot(
+                    steps,
+                    client=client,
+                    session_id=session_id,
+                    cascade_id=cascade_id,
+                    state=state,
+                )
+            for step in steps:
                 await _process_stream_step(
                     step,
                     client=client,
@@ -1655,14 +1931,32 @@ async def _stream_loop(
             await _sleep(_STREAM_REENTRY_BACKOFF_S)
 
 
+def _step_with_fallback_index(
+    step: dict[str, object],
+    fallback_index: int,
+) -> dict[str, object]:
+    """Attach ``stepsUpdate.indices[i]`` when a non-USER_INPUT step lacks ``stepIndex``."""
+    if step.get("type") == _TYPE_USER_INPUT or _step_index(step) is not None:
+        return step
+    raw_metadata = step.get("metadata")
+    metadata: dict[str, object] = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    raw_traj = metadata.get("sourceTrajectoryStepInfo")
+    traj_info: dict[str, object] = dict(raw_traj) if isinstance(raw_traj, dict) else {}
+    traj_info["stepIndex"] = fallback_index
+    metadata["sourceTrajectoryStepInfo"] = traj_info
+    return {**step, "metadata": metadata}
+
+
 def _frame_steps(frame: dict[str, object]) -> list[dict[str, object]]:
     """
     Extract the trajectory steps from one ``StreamAgentStateUpdates`` frame.
 
     The steps live at ``mainTrajectoryUpdate.stepsUpdate.steps[]`` (design
-    §10.2). A frame without that path (e.g. a non-trajectory update) yields no
-    steps. Only dict entries are returned so a malformed step never crashes the
-    loop.
+    §10.2). When the sibling ``stepsUpdate.indices[]`` array is present, any
+    non-USER_INPUT step missing ``sourceTrajectoryStepInfo.stepIndex`` inherits
+    its positional index from ``indices[]`` so delta tracking and dedup stay
+    anchored to the real trajectory slot. Only dict entries are returned so a
+    malformed step never crashes the loop.
 
     :param frame: One parsed DATA-frame ``update`` dict from the stream.
     :returns: The frame's step dicts (possibly empty).
@@ -1676,7 +1970,20 @@ def _frame_steps(frame: dict[str, object]) -> list[dict[str, object]]:
     steps = steps_update.get("steps")
     if not isinstance(steps, list):
         return []
-    return [step for step in steps if isinstance(step, dict)]
+    raw_indices = steps_update.get("indices")
+    indices = raw_indices if isinstance(raw_indices, list) else None
+    result: list[dict[str, object]] = []
+    for pos, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        if indices is not None and pos < len(indices):
+            idx = indices[pos]
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                step = _step_with_fallback_index(step, idx)
+            elif isinstance(idx, str) and idx.isdigit():
+                step = _step_with_fallback_index(step, int(idx))
+        result.append(step)
+    return result
 
 
 async def _process_committed_step(
@@ -2064,7 +2371,10 @@ async def _maybe_mirror_subagents(
         return
     tool_call_id = _tool_call_id(step, cascade_id)
     for spec, child_cascade_id in pairs:
-        if child_cascade_id in state.subagent_mirrors:
+        if (
+            child_cascade_id in state.subagent_mirrors
+            or child_cascade_id in state.seeded_subagents
+        ):
             continue
         child_session_id = await _register_subagent_child(
             client=client,
@@ -2496,18 +2806,20 @@ async def _emit_step(
     for event in map_step_to_events(step, conversation_id=cascade_id):
         # The server deduplicates replayed items across reader/process restarts.
         # Include item type so a tool call and its result remain separate items.
-        identity = json.dumps([cascade_id, _step_key(step), event.data["item_type"]])
-        event.data["source_id"] = "agy:" + hashlib.sha256(identity.encode()).hexdigest()
+        event.data["source_id"] = _step_source_id(cascade_id, step, event.data["item_type"])
         await _post_event(client, session_id, event)
 
     if _is_turn_close_step(step) and turn_active:
-        turn_active = False
         # An ERROR planner closes the turn as FAILED, not a clean idle: a model /
         # safety-policy / rate-limit / provider-overload error must surface as a
         # failed turn (alongside the error item the mapper now emits), not a
         # silent empty success that looks identical to a normal reply (#6).
         close_status = _STATUS_FAILED if _step_is_error_planner(step) else _STATUS_IDLE
-        await _post_event(client, session_id, _status_event(close_status))
+        # A closing edge the server never received leaves the session ``running``
+        # for good: the turn is over in agy, so nothing else would post it. Keep
+        # the turn open on a failed delivery and the idle backstop
+        # (``_close_turn_if_stranded``) re-posts it on the next quiescent tick.
+        turn_active = not await _post_event(client, session_id, _status_event(close_status))
 
     return turn_active
 
@@ -2837,21 +3149,10 @@ async def _maybe_emit_session_usage(
     :param state: Per-run trackers (accumulators + port + model_catalog).
     :returns: None.
     """
-    per_call = _model_usage_from_step(step)
+    # Accumulate per-call values into running session totals (SET semantics).
+    per_call = _accumulate_step_usage(step, state)
     if not per_call:
         return
-
-    def _int_field(d: dict[str, object], key: str) -> int:
-        """Return ``d[key]`` as an int, or 0 when absent / not an int."""
-        val = d.get(key, 0)
-        return val if isinstance(val, int) else 0
-
-    # Accumulate per-call values into running session totals (SET semantics).
-    state.cumulative_input_tokens += _int_field(per_call, "cumulative_input_tokens")
-    state.cumulative_output_tokens += _int_field(per_call, "cumulative_output_tokens")
-    state.cumulative_cache_read_input_tokens += _int_field(
-        per_call, "cumulative_cache_read_input_tokens"
-    )
     # Resolve the raw model enum to a displayName if the catalog is available.
     model_enum = per_call.get("model")
     display_name: str | None = None
@@ -2868,6 +3169,12 @@ async def _maybe_emit_session_usage(
         payload["cumulative_cache_read_input_tokens"] = state.cumulative_cache_read_input_tokens
     if display_name is not None:
         payload["model"] = display_name
+    # This planner call's prompt size is the live context fill (agy bills each
+    # call for the whole history), unlike the running totals above. The server
+    # sizes the window from the model, so the Web UI shows the context ring.
+    call_input = per_call.get("cumulative_input_tokens")
+    if isinstance(call_input, int) and call_input > 0:
+        payload["context_tokens"] = call_input
     if not payload:
         return
     step_idx = _step_index(step) or 0
@@ -3430,6 +3737,7 @@ async def run_reader_with_bridge(
     auth: httpx.Auth | None,
     session_id: str,
     bridge_dir: Path,
+    resume: bool = False,
 ) -> None:
     """
     Run the agy RPC streaming reader + interaction bridge for one session.
@@ -3473,6 +3781,8 @@ async def run_reader_with_bridge(
     :param session_id: Omnigent conversation id to mirror into, e.g.
         ``"conv_abc123"``.
     :param bridge_dir: Native Antigravity bridge directory for this session.
+    :param resume: ``True`` when binding to an existing resumed cascade so the
+        initial snapshot seeds its watermark from persisted session items.
     :returns: None. Runs until cancelled.
     """
     # Lazy import: the interaction bridge pulls server-route handlers; keeping it
@@ -3531,6 +3841,7 @@ async def run_reader_with_bridge(
         # Cascades a prior rotation attempt failed to bind — the detector skips them
         # so a persistent rotation failure does not hot-loop detect→fail→detect.
         failed_rotations: set[str] = set()
+        resume_initial_run = resume
         while True:
             committed_steps_out: list[int] = []
             new_cascade_id = await supervise_reader(
@@ -3540,7 +3851,9 @@ async def run_reader_with_bridge(
                 on_pending_interaction=_on_pending,
                 skip_cascade_ids=frozenset(failed_rotations),
                 committed_steps_out=committed_steps_out,
+                resume=resume_initial_run,
             )
+            resume_initial_run = False
             if new_cascade_id is None:
                 # The reader body ended on its own (cancelled / bounded stop): done.
                 return

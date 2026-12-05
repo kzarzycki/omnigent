@@ -10,6 +10,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -39,6 +40,7 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.terminals import TerminalRegistry
+from tests._helpers.providers import isolate_provider_resolution
 from tests.budgets import budget
 from tests.runner.conftest import (
     _build_app_for_spec,
@@ -124,6 +126,51 @@ class _RecordingCodexAppServerClient:
         :returns: None.
         """
         self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_events_policy_change_closes_native_allow_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    harness: str,
+) -> None:
+    """A forwarded ``policy_change`` closes the bridge's no-policy ALLOW window.
+
+    The server sends it when a session policy is added, changed or removed, so
+    native hooks stop reusing an ALLOW that predates the change.
+    """
+    import time as _time
+
+    from omnigent.native import policy_allow_cache
+
+    conv_id = "6a0d7e1c2b3f4a5d9e8f7a6b5c4d3e2f"
+    bridge_module = claude_native_bridge if harness == "claude-native" else codex_native_bridge
+    monkeypatch.setattr(bridge_module, "_BRIDGE_ROOT", tmp_path / "bridge")
+    # Without a bridge-id label both harnesses key the bridge by session id.
+    bridge_dir = bridge_module.bridge_dir_for_bridge_id(conv_id)
+    bridge_dir.mkdir(parents=True)
+    cache_file = bridge_dir / "policy_allow_until"
+
+    app, _ = await _build_app_for_spec(_harness_spec(harness))
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        # Open the window once the session exists: setting a bridge up resets it.
+        policy_allow_cache.record(
+            bridge_dir,
+            policy_allow_cache.generation(bridge_dir),
+            {"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0},
+            _time.time(),
+        )
+        assert int(cache_file.read_text().split()[0]) > _time.time()
+        resp = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": "policy_change"})
+
+    assert resp.status_code == 204, resp.text
+    assert int(cache_file.read_text().split()[0]) == 0
 
 
 @pytest.mark.asyncio
@@ -1899,13 +1946,20 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
         launch_resolver.assert_not_called()
     else:
         assert launch_resolver.call_count == 2
-        launch_resolver.assert_called_with(model=None, spec=spec)
+        # Native-harness sessions get a default caller_process os_env on top of the
+        # resolved spec; everything else must pass through unchanged.
+        launch_spec = launch_resolver.call_args.kwargs["spec"]
+        assert launch_resolver.call_args.kwargs["model"] is None
+        assert launch_spec.os_env is not None
+        assert launch_spec.os_env.type == "caller_process"
+        assert replace(launch_spec, os_env=None) == spec
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("empty", [False, True])
 async def test_claude_native_model_options_use_session_launch_catalog(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     empty: bool,
 ) -> None:
     """The session listing is the launch catalog from one cached Claude config.
@@ -1917,6 +1971,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
     )
@@ -2024,7 +2079,12 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     assert second.json() == expected
     # Auto-create and both UI reads shared one launch-time live query, and
     # the store's fingerprint cache kept the probe to a single boot.
-    assert resolved_specs == [claude_spec]
+    # Native-harness sessions get a default caller_process os_env on top of the
+    # resolved spec; everything else must pass through unchanged.
+    assert len(resolved_specs) == 1
+    assert resolved_specs[0].os_env is not None
+    assert resolved_specs[0].os_env.type == "caller_process"
+    assert replace(resolved_specs[0], os_env=None) == claude_spec
     assert probe_calls == [1]
 
 
@@ -2123,6 +2183,7 @@ async def test_claude_native_model_options_refresh_the_bridge_vocabulary(
 @pytest.mark.asyncio
 async def test_claude_native_model_options_serves_probe_rows_after_pending(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """A slow probe answers 503-pending, then the probed rows, then the cache.
 
@@ -2135,6 +2196,7 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
     )
@@ -3328,6 +3390,152 @@ async def test_events_interrupt_on_codex_native_without_turn_or_mcp_is_noop(
         )
 
     assert int_resp.status_code == 204, int_resp.text
+
+
+@pytest.mark.parametrize("stop_event", ["interrupt", "stop_session"])
+@pytest.mark.parametrize(
+    "codex_state", ["no-thread", "idle-thread", "mcp-starting", "accepted-in-flight-labelled"]
+)
+@pytest.mark.asyncio
+async def test_events_interrupt_on_codex_native_before_its_thread_cancels_the_held_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    codex_state: str,
+    stop_event: str,
+) -> None:
+    """
+    Stop reaches the runner's turn while its message is not yet in Codex.
+
+    Before Codex has a thread, or once it has one but no turn yet (the thread
+    started while the message was still waiting to be submitted, possibly with
+    its MCP servers still starting), there is no Codex turn to interrupt: the
+    message is in the runner's own turn. Stop must interrupt and cancel that
+    turn, or the message would still be sent; a pending MCP startup is still
+    stopped as before. The runner then closes the turn's ``running`` edge itself,
+    unless Codex accepted the message while the Stop raced its submission: that
+    turn, recorded in the session's own (here CLI-labelled) bridge, keeps its own
+    status.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.runner import app as runner_app_module
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = "7a4e2c9b1d3f4e6a8c0b2d4f6a8c0e1b"
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    accepted_in_flight = codex_state == "accepted-in-flight-labelled"
+    bridge_id = "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f" if accepted_in_flight else conv_id
+    if accepted_in_flight:
+
+        async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
+            del server_client, session_id
+            return {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id}
+
+        monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(bridge_id)
+    idle_thread = codex_native_bridge.CodexNativeBridgeState(
+        session_id=conv_id,
+        socket_path="ws://127.0.0.1:43214",
+        thread_id="thread_codex_started",
+        codex_home=str(tmp_path / "codex-home"),
+        active_turn_id=None,
+    )
+
+    async def _fail_launch_config(**kwargs: Any) -> None:
+        """Keep Codex from starting, so the session has no bridge state."""
+        del kwargs
+        raise RuntimeError("launch config disabled in test")
+
+    monkeypatch.setattr(runner_app_module, "_codex_native_launch_config", _fail_launch_config)
+    app_server = _RecordingCodexAppServerClient(
+        transport="ws://127.0.0.1:43214", client_name="omnigent-codex-native-runner"
+    )
+    monkeypatch.setattr(
+        codex_native_app_server, "client_for_transport", lambda transport, **_: app_server
+    )
+
+    class _HarnessEndingOnInterrupt(_BlockingHarnessClient):
+        """Hold the turn's stream open until interrupted, then end it cancelled."""
+
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            response = await super().post(url, json=json, timeout=timeout)
+            if json == {"type": "interrupt"}:
+                if accepted_in_flight:
+                    # The submission the Stop raced completes: Codex's turn is recorded.
+                    codex_native_bridge.write_bridge_state(
+                        bridge_dir, replace(idle_thread, active_turn_id="turn_accepted")
+                    )
+                self._gate.set()
+            return response
+
+    harness = _HarnessEndingOnInterrupt(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_held"}}),
+            _sse({"type": "response.cancelled", "response": {"id": "resp_held"}}),
+        ],
+        asyncio.Event(),
+    )
+    codex_native_spec = _harness_spec("codex-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return codex_native_spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        queue = _session_event_queues_ref.get(conv_id)
+        _drain_session_event_queue(queue)
+        if codex_state != "no-thread":
+            codex_native_bridge.write_bridge_state(bridge_dir, idle_thread)
+        if codex_state == "mcp-starting":
+            codex_native_bridge.update_mcp_server_startup(
+                bridge_dir, "storage-console", "starting"
+            )
+
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": stop_event})
+        assert stopped.status_code == 204, stopped.text
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5)
+        events = _drain_session_event_queue(queue)
+
+    # The harness was told to stop the held turn, which ended cancelled, and the Stop settled.
+    assert {"type": "interrupt"} in harness.patched_events
+    assert turn.done()
+    assert conv_id not in app.state.interrupted_sessions
+    # With no Codex turn, nothing else closes the turn's ``running`` edge, so the runner does.
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert statuses == ([] if accepted_in_flight else ["idle"]), events
+    if codex_state == "mcp-starting":
+        # The MCP startup is still stopped: its servers cancelled and the startup interrupt sent.
+        assert codex_native_bridge.read_mcp_startup(bridge_dir) == {
+            "storage-console": {"status": "cancelled", "error": None}
+        }
+        assert app_server.requests == [
+            ("turn/interrupt", {"threadId": "thread_codex_started", "turnId": ""})
+        ]
+    else:
+        assert app_server.requests == []
 
 
 class _StaleTurnCodexAppServerClient(_RecordingCodexAppServerClient):

@@ -20,6 +20,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import click
@@ -43,6 +44,9 @@ from omnigent.host.connect import (
     _runner_exit_error,
     _RunnerHandle,
     run_host_process,
+)
+from omnigent.host.connect import (
+    _install_child_subreaper as _REAL_INSTALL_CHILD_SUBREAPER,
 )
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
@@ -108,6 +112,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostUpdateFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -126,6 +131,7 @@ from omnigent.host.runner_registry import (
 )
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import session_env_handoff
+from omnigent.host.text_file import MAX_TEXT_FILE_BYTES
 from omnigent.native.owner_claim import current_boot_id
 from omnigent.onboarding import harness_install
 from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
@@ -652,6 +658,65 @@ async def test_handle_model_options_claude_probe_failure_is_failed(
     _cleanup_host(host)
 
 
+@pytest.mark.parametrize(("blocked", "refused"), [("fixture-model", True), ("other-model", False)])
+async def test_split_deploy_start_checks_the_hosts_acp_default_model(
+    monkeypatch: pytest.MonkeyPatch, blocked: str, refused: bool
+) -> None:
+    """The server has no ``acp.agents``; the host's configured model decides the start."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server import model_block_list
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    host = _make_host_process()
+    host_config: dict[str, object] = {
+        "acp": {
+            "agents": [{"name": "Fixture", "command": "fixture-acp", "model": "fixture-model"}]
+        }
+    }
+    monkeypatch.setattr("omnigent.onboarding.acp_auth.load_config", lambda: host_config)
+    # The server process reads its own (empty) config.
+    monkeypatch.setattr("omnigent.models.model_catalog._acp_launch_model", lambda _spec: None)
+
+    async def _ask_host(**kwargs: Any) -> dict[str, Any]:
+        frame = HostModelOptionsFrame(request_id="req_acp", harness=kwargs["harness"])
+        result = await host._handle_model_options(frame)
+        return {"status": result.status, "models": result.models}
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_model_options.request_host_model_options", _ask_host
+    )
+    monkeypatch.setattr(
+        model_block_list,
+        "_current",
+        model_block_list.parse_model_block_list({"blocked_models": [blocked]}),
+    )
+
+    class _Registry:
+        def get(self, _host_id: str) -> object:
+            return object()
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="acp-fixture",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:fixture"}),
+    )
+    start = model_block_list.refuse_blocked_start_defaults(
+        host_registry=_Registry(),
+        host_id="host_fixture",
+        harness="acp",
+        spec=spec,
+        inference_snapshot=None,
+        model_override=None,
+        reasoning_effort=None,
+    )
+    if refused:
+        with pytest.raises(OmnigentError, match="'fixture-model' is blocked"):
+            await start
+    else:
+        await start
+    _cleanup_host(host)
+
+
 async def test_handle_model_options_uses_host_pi_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1155,6 +1220,18 @@ async def test_handle_launch_recreates_missing_workspace(
     assert str(workspace) in caplog.text, "the host should log which directory it recreated"
 
     _cleanup_host(host)
+
+
+async def test_recovery_launch_requires_restored_workspace(tmp_path: Path) -> None:
+    host = _make_host_process()
+    workspace = tmp_path / "missing"
+    frame = HostLaunchRunnerFrame(
+        request_id="recover", binding_token="token", workspace=str(workspace), recovery=True
+    )
+    result = await host._handle_launch(frame)
+    assert result.status == "failed"
+    assert result.error_code == "workspace_missing"
+    assert not workspace.exists()
 
 
 async def test_handle_launch_refuses_when_workspace_parent_missing(
@@ -2268,6 +2345,115 @@ async def test_hello_readiness_follows_upgrade_capability_header(
             _cleanup_host(host)
 
     assert hello["configured_harnesses"] == {"devin-native": expected_native, "claude-sdk": True}
+
+
+@pytest.mark.parametrize(
+    "keeps_runners", [None, False, True], ids=["default", "stops-runners", "keeps-runners"]
+)
+@pytest.mark.parametrize("configured", [False, True], ids=["no-updater", "updater"])
+async def test_hello_advertises_update_capabilities_from_the_host_setup(
+    monkeypatch: pytest.MonkeyPatch, configured: bool, keeps_runners: bool | None
+) -> None:
+    """
+    The banner offers "Update now" only for a host whose owner set up an updater,
+    and says running sessions survive only for a host set to keep its runners.
+    """
+    from websockets.asyncio.server import serve
+
+    if configured:
+        monkeypatch.setenv("OMNIGENT_HOST_UPDATER", "/usr/local/bin/update-host.sh")
+    else:
+        monkeypatch.delenv("OMNIGENT_HOST_UPDATER", raising=False)
+    received: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def _handler(ws: object) -> None:
+        received.set_result(await ws.recv())  # type: ignore[attr-defined]
+        await ws.wait_closed()  # type: ignore[attr-defined]
+
+    async with serve(_handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        host = HostProcess(
+            identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+            server_url=f"http://127.0.0.1:{port}",
+            **({} if keeps_runners is None else {"keep_runners_on_restart": keeps_runners}),
+        )
+        monkeypatch.setattr(host, "_build_connect_headers", dict)
+        monkeypatch.setattr(host, "_initialize_capabilities", AsyncMock())
+        monkeypatch.setattr(host, "_ensure_owner_user_id", AsyncMock())
+        connect_task = asyncio.create_task(host._connect_and_serve())
+        try:
+            hello = json.loads(await asyncio.wait_for(received, timeout=5.0))
+        finally:
+            connect_task.cancel()
+            with contextlib.suppress(BaseException):
+                await connect_task
+            _cleanup_host(host)
+
+    assert ("self_update" in hello["capabilities"]) is configured
+    assert ("keeps_runners_on_restart" in hello["capabilities"]) is bool(keeps_runners)
+
+
+async def test_update_frame_runs_the_updater_and_replies_on_the_tunnel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A host.update request runs the owner's updater with the target and answers."""
+    script = tmp_path / "update-host.sh"
+    script.write_text('#!/bin/sh\necho "deferred: busy ($1)"\n', encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_HOST_UPDATER", str(script))
+    host = _make_host_process()
+    ws = _RecordingWS()
+
+    await host._dispatch_host_frame(ws, HostUpdateFrame(request_id="u1", target="c25ddceb8"))  # type: ignore[arg-type]
+
+    reply = json.loads(ws.sent[0])
+    assert reply["kind"] == "host.update_result"
+    assert reply["request_id"] == "u1"
+    assert reply["status"] == "finished"
+    assert reply["exit_code"] == 0
+    assert reply["output_tail"] == "deferred: busy (c25ddceb8)"
+    _cleanup_host(host)
+
+
+async def test_update_frame_keeps_the_orphan_reaper_off_the_updater(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The reaper sweeping mid-update must not steal the updater's exit status.
+
+    Without ``_host_subprocess_op`` around the updater, a sweep that lands after
+    the updater exits but before asyncio collects it reaps it, and the result
+    comes back as exit 255 instead of the true status.
+    """
+    script = tmp_path / "update-host.sh"
+    script.write_text("#!/bin/sh\nsleep 0.3\nexit 3\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_HOST_UPDATER", str(script))
+    host = _make_host_process()
+    ws = _RecordingWS()
+    sweeping = True
+    swept_during_op = 0
+
+    async def sweep() -> None:
+        nonlocal swept_during_op
+        while sweeping:
+            if host._owned_subprocess_ops > 0:
+                swept_during_op += 1
+            host._reap_orphans_once()
+            await asyncio.sleep(0.005)
+
+    sweeper = asyncio.create_task(sweep())
+    try:
+        await host._dispatch_host_frame(ws, HostUpdateFrame(request_id="u1", target="c25ddceb8"))  # type: ignore[arg-type]
+    finally:
+        sweeping = False
+        await sweeper
+
+    reply = json.loads(ws.sent[0])
+    assert swept_during_op > 0, "the reaper never ran while the updater was in flight"
+    assert reply["status"] == "failed"
+    assert reply["exit_code"] == 3
+    assert host._owned_subprocess_ops == 0
+    _cleanup_host(host)
 
 
 async def test_live_host_refreshes_harness_readiness_without_reconnect(
@@ -3581,6 +3767,8 @@ async def test_fast_capability_discovery_is_included_in_hello(
         host._capabilities_initialized = True
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    # The resources loop's frame would race the cancel on a busy machine.
+    monkeypatch.setattr("omnigent.host.connect.sample_host_resources", lambda: None)
     tunnel = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
     try:
@@ -5882,14 +6070,26 @@ def test_install_child_subreaper_is_safe_to_call() -> None:
     ``True`` on Linux where ``prctl`` set the bit; ``False`` on non-Linux or
     when ``prctl`` is unavailable — both are acceptable, non-fatal outcomes.
     """
-    import sys
+    import ctypes
 
-    from omnigent.host.connect import _install_child_subreaper
+    libc: ctypes.CDLL | None = None
+    previous = ctypes.c_int(0)
+    restore_subreaper = False
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, AttributeError):
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            # PR_GET_CHILD_SUBREAPER = 37; restore so the pytest worker does not
+            # keep adopting orphaned grandchildren from later tests as zombies.
+            restore_subreaper = libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
 
-    result = _install_child_subreaper()
-    assert isinstance(result, bool)
-    if sys.platform != "linux":
-        assert result is False
+    try:
+        result = _REAL_INSTALL_CHILD_SUBREAPER()
+        assert isinstance(result, bool)
+        if sys.platform != "linux":
+            assert result is False
+    finally:
+        if restore_subreaper and libc is not None:
+            libc.prctl(36, previous.value, 0, 0, 0)
 
 
 def test_host_spawned_runner_has_parent_pid_env(
@@ -7005,13 +7205,157 @@ async def test_dispatch_clone_repository_keeps_orphan_reaper_paused(
 # ── host.fs_request read_text_file op ───────────────────
 
 
-def _read_text_file(host: HostProcess, path: str) -> HostFsResultFrame:
-    """Run a ``read_text_file`` fs request for ``path`` through the host handler."""
+def _read_text_file(
+    host: HostProcess, path: str, params: dict[str, Any] | None = None
+) -> HostFsResultFrame:
+    """Run a ``read_text_file`` fs request for ``path`` (and range ``params``) on the host."""
     return host._handle_fs_request(
         HostFsRequestFrame(
-            request_id="rt1", op="read_text_file", workspace=path, session_id="", params={}
+            request_id="rt1",
+            op="read_text_file",
+            workspace=path,
+            session_id="",
+            params=params or {},
         )
     )
+
+
+def _range_page(host: HostProcess, path: Path, offset: int, limit: int | None) -> dict[str, Any]:
+    """Read one range of ``path`` and return its payload, asserting the read succeeded."""
+    params: dict[str, Any] = {"offset": offset}
+    if limit is not None:
+        params["limit"] = limit
+    result = _read_text_file(host, str(path), params)
+    assert result.status == "ok", result.error
+    assert result.payload is not None
+    return result.payload
+
+
+def _read_all_ranges(host: HostProcess, path: Path, limit: int | None) -> list[dict[str, Any]]:
+    """Follow ``next_offset`` from byte 0 until the end of ``path``."""
+    pages = [_range_page(host, path, 0, limit)]
+    while pages[-1]["next_offset"] is not None:
+        pages.append(_range_page(host, path, pages[-1]["next_offset"], limit))
+    return pages
+
+
+def _large_text_with_emoji_on_boundary() -> bytes:
+    """About 200 KB of UTF-8 with a 4-byte emoji straddling the 64 KiB mark."""
+    emoji = "\N{GRINNING FACE}".encode()
+    head = b"a" * (MAX_TEXT_FILE_BYTES - 2)
+    return head + emoji + "zażółć ".encode() * 2000 + b"b" * 120_000
+
+
+@pytest.mark.parametrize("limit", [None, MAX_TEXT_FILE_BYTES, 10 * MAX_TEXT_FILE_BYTES, 1000])
+def test_read_text_file_ranges_join_to_the_whole_file(tmp_path: Path, limit: int | None) -> None:
+    """Pages split at whole characters, each at most 64 KiB, join to the file's bytes."""
+    data = _large_text_with_emoji_on_boundary()
+    target = tmp_path / "report.md"
+    target.write_bytes(data)
+
+    pages = _read_all_ranges(_make_host_process(), target, limit)
+
+    page_limit = min(limit or MAX_TEXT_FILE_BYTES, MAX_TEXT_FILE_BYTES)
+    assert len(pages) > 1
+    assert all(page["size"] == len(data) for page in pages)
+    assert all(0 < page["length"] <= page_limit for page in pages)
+    assert all(len(page["content"].encode()) == page["length"] for page in pages)
+    assert [page["offset"] for page in pages[1:]] == [page["next_offset"] for page in pages[:-1]]
+    assert pages[-1]["next_offset"] is None
+    assert "".join(page["content"] for page in pages).encode() == data
+    assert pages[0]["mtime_ns"] == target.stat().st_mtime_ns
+
+
+def test_read_text_file_range_never_returns_less_than_one_character(tmp_path: Path) -> None:
+    """A limit narrower than the character at offset returns that one character."""
+    target = tmp_path / "emoji.txt"
+    target.write_text("\N{GRINNING FACE}x", encoding="utf-8")
+
+    page = _range_page(_make_host_process(), target, 0, 1)
+
+    assert (page["content"], page["length"], page["next_offset"]) == ("\N{GRINNING FACE}", 4, 4)
+
+
+@pytest.mark.parametrize("offset", [5, 6])
+def test_read_text_file_range_at_or_past_the_end_is_empty(tmp_path: Path, offset: int) -> None:
+    """An offset at or past the end returns no content and no next offset."""
+    target = tmp_path / "short.txt"
+    target.write_text("hello", encoding="utf-8")
+
+    page = _range_page(_make_host_process(), target, offset, None)
+
+    assert (page["content"], page["length"], page["next_offset"], page["size"]) == ("", 0, None, 5)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"offset": -1}, {"limit": 0}, {"offset": 0, "limit": -5}, {"offset": "1"}, {"limit": True}],
+)
+def test_read_text_file_invalid_range_is_400(tmp_path: Path, params: dict[str, Any]) -> None:
+    """A negative offset, a limit below 1 or a non-integer is a 400 ``invalid_range``."""
+    target = tmp_path / "note.txt"
+    target.write_text("hello", encoding="utf-8")
+
+    result = _read_text_file(_make_host_process(), str(target), params)
+
+    assert (result.status, result.error_status, result.error_code) == (
+        "error",
+        400,
+        "invalid_range",
+    )
+
+
+def test_read_text_file_range_inside_a_character_is_not_utf8(tmp_path: Path) -> None:
+    """An offset that lands inside a multi-byte character is a 400 ``not_utf8``."""
+    target = tmp_path / "note.txt"
+    target.write_text("ż", encoding="utf-8")
+
+    result = _read_text_file(_make_host_process(), str(target), {"offset": 1})
+
+    assert (result.status, result.error_status, result.error_code) == ("error", 400, "not_utf8")
+    assert result.error == "offset is inside a UTF-8 character"
+
+
+def test_read_text_file_range_reads_at_most_limit_plus_three_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A range seeks and reads its slice instead of the whole file."""
+    import builtins
+
+    from omnigent.host import text_file
+
+    target = tmp_path / "big.txt"
+    target.write_bytes(b"a" * (3 * MAX_TEXT_FILE_BYTES))
+    read_sizes: list[int] = []
+    real_open = builtins.open
+
+    def counting_open(*args: Any, **kwargs: Any) -> Any:
+        handle = real_open(*args, **kwargs)
+        real_read = handle.read
+
+        def read(size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return real_read(size)
+
+        handle.read = read
+        return handle
+
+    monkeypatch.setattr(text_file, "open", counting_open, raising=False)
+
+    page = _range_page(_make_host_process(), target, MAX_TEXT_FILE_BYTES, 100)
+
+    assert page["length"] == 100
+    assert read_sizes and all(0 <= size <= 103 for size in read_sizes)
+
+
+def test_read_text_file_range_over_non_utf8_is_400(tmp_path: Path) -> None:
+    """Bytes that are not valid UTF-8 are still a 400 ``not_utf8`` with a range."""
+    target = tmp_path / "binary.bin"
+    target.write_bytes(b"ok\xff\xfe\x00bad")
+
+    result = _read_text_file(_make_host_process(), str(target), {"offset": 0})
+
+    assert (result.status, result.error_status, result.error_code) == ("error", 400, "not_utf8")
 
 
 def test_read_text_file_returns_content_and_resolved_path(tmp_path: Path) -> None:
@@ -7038,9 +7382,10 @@ def test_read_text_file_missing_is_404(tmp_path: Path) -> None:
     assert (result.status, result.error_status) == ("error", 404)
 
 
-def test_read_text_file_directory_is_400(tmp_path: Path) -> None:
-    """A directory is a 400 that points at the listing route."""
-    result = _read_text_file(_make_host_process(), str(tmp_path))
+@pytest.mark.parametrize("params", [{}, {"offset": 0}])
+def test_read_text_file_directory_is_400(tmp_path: Path, params: dict[str, Any]) -> None:
+    """A directory is a 400 that points at the listing route, ranged or not."""
+    result = _read_text_file(_make_host_process(), str(tmp_path), params)
 
     assert (result.status, result.error_status) == ("error", 400)
     assert "/filesystem" in (result.error or "")
@@ -7057,6 +7402,7 @@ def test_read_text_file_over_limit_is_413(tmp_path: Path) -> None:
     assert _read_text_file(host, str(at_limit)).status == "ok"
     result = _read_text_file(host, str(over))
     assert (result.status, result.error_status) == ("error", 413)
+    assert "use offset/limit" in (result.error or "")
 
 
 def test_read_text_file_non_utf8_is_400(tmp_path: Path) -> None:
@@ -7082,35 +7428,42 @@ def test_read_text_file_non_utf8_is_400(tmp_path: Path) -> None:
         ".SSH/id_rsa",
     ],
 )
-def test_read_text_file_refuses_credential_paths(tmp_path: Path, relative: str) -> None:
-    """Credential basenames and anything under a .ssh directory are a 403."""
+@pytest.mark.parametrize("params", [{}, {"offset": 0, "limit": 10}])
+def test_read_text_file_refuses_credential_paths(
+    tmp_path: Path, relative: str, params: dict[str, Any]
+) -> None:
+    """Credential basenames and anything under a .ssh directory are a 403, ranged or not."""
     target = tmp_path / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("secret", encoding="utf-8")
 
-    result = _read_text_file(_make_host_process(), str(target))
+    result = _read_text_file(_make_host_process(), str(target), params)
 
     assert (result.status, result.error_status) == ("error", 403)
 
 
-def test_read_text_file_refuses_symlink_to_credential_file(tmp_path: Path) -> None:
-    """A symlink under an innocent name cannot reach a credential file."""
+@pytest.mark.parametrize("params", [{}, {"offset": 0}])
+def test_read_text_file_refuses_symlink_to_credential_file(
+    tmp_path: Path, params: dict[str, Any]
+) -> None:
+    """A symlink under an innocent name cannot reach a credential file, ranged or not."""
     secret = tmp_path / ".credentials.json"
     secret.write_text("secret", encoding="utf-8")
     link = tmp_path / "notes.txt"
     link.symlink_to(secret)
 
-    result = _read_text_file(_make_host_process(), str(link))
+    result = _read_text_file(_make_host_process(), str(link), params)
 
     assert (result.status, result.error_status) == ("error", 403)
 
 
-def test_read_text_file_refuses_non_regular_file(tmp_path: Path) -> None:
-    """A FIFO is a 400 and never blocks on open."""
+@pytest.mark.parametrize("params", [{}, {"limit": 10}])
+def test_read_text_file_refuses_non_regular_file(tmp_path: Path, params: dict[str, Any]) -> None:
+    """A FIFO is a 400 and never blocks on open, ranged or not."""
     fifo = tmp_path / "pipe"
     os.mkfifo(fifo)
 
-    result = _read_text_file(_make_host_process(), str(fifo))
+    result = _read_text_file(_make_host_process(), str(fifo), params)
 
     assert (result.status, result.error_status) == ("error", 400)
 
@@ -11649,8 +12002,13 @@ def test_post_connect_auth_rejection_escalates_without_going_fatal(
     network hint to a re-auth prompt that names ``omnigent login`` — so a
     permanently-rejected credential surfaces instead of looping silently.
     """
-    from omnigent.host.connect import _AUTH_REJECT_ESCALATE_ATTEMPTS
+    from omnigent.host.connect import (
+        _AUTH_REJECT_ALERT_ATTEMPTS,
+        _AUTH_REJECT_ESCALATE_ATTEMPTS,
+        _auth_rejected_state_path,
+    )
 
+    _auth_rejected_state_path().unlink(missing_ok=True)
     host = _make_host_process()
     host._ever_connected = True
 
@@ -11660,11 +12018,24 @@ def test_post_connect_auth_rejection_escalates_without_going_fatal(
     assert "network dropped" in first
     assert "omnigent login" not in first
 
-    # Streak climbs toward — but not to — the escalation threshold: stays quiet
+    # Below the alert threshold the host stays quiet and publishes nothing,
     # so a brief VPN outage never raises a false re-auth alarm.
-    for _ in range(2, _AUTH_REJECT_ESCALATE_ATTEMPTS):
+    for _ in range(2, _AUTH_REJECT_ALERT_ATTEMPTS):
         assert host._classify_http_status(403) is None
     assert "omnigent login" not in capsys.readouterr().err
+    assert not _auth_rejected_state_path().exists()
+
+    # A few rejections in a row: one clear error naming the fix, and a state
+    # file a supervisor can read. Still retryable.
+    assert host._classify_http_status(403) is None
+    alert = capsys.readouterr().err
+    assert "omnigent login http://localhost:8000" in alert
+    state = json.loads(_auth_rejected_state_path().read_text())
+    assert state["streak"] == _AUTH_REJECT_ALERT_ATTEMPTS
+    assert "omnigent login" in state["fix"]
+    for _ in range(_AUTH_REJECT_ALERT_ATTEMPTS + 1, _AUTH_REJECT_ESCALATE_ATTEMPTS):
+        assert host._classify_http_status(403) is None
+    capsys.readouterr()
 
     # Crossing the threshold escalates — names the real remedy — and is STILL
     # retryable (no fatal error, so a recoverable daemon is never killed).
@@ -11673,6 +12044,231 @@ def test_post_connect_auth_rejection_escalates_without_going_fatal(
     assert "omnigent login http://localhost:8000" in escalated
     assert "no longer a transient network blip" in escalated
     assert host._auth_retry_streak == _AUTH_REJECT_ESCALATE_ATTEMPTS
+
+
+def test_dead_login_reports_on_first_attempt_without_vpn_wording(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When token refresh was refused (400/401), a tunnel 403 reports a dead login
+    on the first attempt — not a VPN/network issue, and without asking for a restart.
+    """
+    import httpx
+
+    from omnigent.cli_auth import refresh_stored_token, store_token
+    from omnigent.host.connect import _auth_rejected_state_path
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    server_url = "http://localhost:8000"
+    store_token(
+        server_url,
+        token="expired-tok",
+        user_id="alice@example.com",
+        expires_at=time.time() - 60,
+        refresh_token="revoked-rt",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **_kw: httpx.Response(400, request=httpx.Request("POST", url)),
+    )
+    assert refresh_stored_token(server_url) is None
+
+    # Established host: logs one dead-login error on attempt 1, never blames VPN/network.
+    host = _make_host_process()
+    host._ever_connected = True
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        assert host._classify_http_status(403) is None
+    assert host._dead_login is True
+    first_err = capsys.readouterr().err
+    assert f"omnigent login {server_url}" in first_err
+    assert "no longer valid" in first_err
+    assert "restart" not in first_err.lower()
+    assert "vpn" not in first_err.lower()
+    assert "network" not in first_err.lower()
+    assert not any("check your VPN/network" in r.message for r in caplog.records)
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    state = json.loads(_auth_rejected_state_path().read_text())
+    assert state["streak"] == 1
+    assert f"omnigent login {server_url}" in state["fix"]
+
+    # Second attempt stays quiet (no duplicate error, no VPN wording).
+    caplog.clear()
+    assert host._classify_http_status(403) is None
+    assert capsys.readouterr().err == ""
+    assert not caplog.records
+
+    # Never-connected host fails immediately with the dead-login message (no restart).
+    fresh_host = _make_host_process()
+    fatal = fresh_host._classify_http_status(403)
+    assert isinstance(fatal, HostConnectError)
+    assert f"omnigent login {server_url}" in str(fatal)
+    assert "no longer valid" in str(fatal)
+    assert "restart" not in str(fatal).lower()
+
+
+async def test_dead_login_slow_retry_and_recovery_after_new_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """In dead-login state the host drops to ~60s retries, keeps runners alive,
+    and reconnects automatically once a new login lands without a restart.
+    """
+    import httpx
+    import websockets.asyncio.client as ws_client
+
+    from omnigent.cli_auth import store_token
+    from omnigent.host.connect import _DEAD_LOGIN_RECONNECT_S, _auth_rejected_state_path
+    from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    server_url = "https://omnigent.example.com"
+    store_token(
+        server_url,
+        token="expired-tok",
+        user_id="alice@example.com",
+        expires_at=time.time() - 60,
+        refresh_token="revoked-rt",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **_kw: httpx.Response(400, request=httpx.Request("POST", url)),
+    )
+    monkeypatch.setattr(_ReusedDatabricksTokenSource, "current_token", lambda self: None)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
+
+    host = _host(server_url)
+    host._ever_connected = True
+    runner_proc = Mock()
+    runner_proc.pid = 999999
+    runner_proc.poll.return_value = None
+    host._runners["runner_alive"] = _RunnerHandle(
+        proc=runner_proc, log_path=tmp_path / "runner.log"
+    )
+
+    observed_waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(coro, timeout=None):
+        if timeout == _DEAD_LOGIN_RECONNECT_S:
+            observed_waits.append(timeout)
+            if len(observed_waits) == 2:
+                # Simulate `omnigent login` landing before the next retry.
+                store_token(
+                    server_url,
+                    token="fresh-login-tok",
+                    user_id="alice@example.com",
+                    expires_at=time.time() + 3600,
+                    refresh_token="fresh-rt",
+                )
+            coro.close()
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", _fast_wait_for)
+
+    recovered_runner_alive = False
+    spy = _ConnectSpy([_invalid_status(403), _invalid_status(403), None, asyncio.CancelledError()])
+    monkeypatch.setattr(ws_client, "connect", spy)
+
+    async def _cancel_on_recovered_recv(self):
+        nonlocal recovered_runner_alive
+        recovered_runner_alive = (
+            "runner_alive" in host._runners and runner_proc.terminate.call_count == 0
+        )
+        raise asyncio.CancelledError
+
+    with (
+        caplog.at_level(logging.WARNING, logger="omnigent.host.connect"),
+        patch.object(_DroppedTunnel, "recv", _cancel_on_recovered_recv),
+    ):
+        await host.run()
+
+    assert observed_waits == [_DEAD_LOGIN_RECONNECT_S, _DEAD_LOGIN_RECONNECT_S]
+    assert spy.call_count == 3
+    # Attempt 3 carried the newly stored token and cleared the dead-login state.
+    third_headers = spy.calls[2]["additional_headers"]
+    assert isinstance(third_headers, dict)
+    assert third_headers.get("Authorization") == "Bearer fresh-login-tok"
+    assert host._dead_login is False
+    assert not _auth_rejected_state_path().exists()
+    assert recovered_runner_alive is True
+    assert not any("check your VPN/network" in r.message for r in caplog.records)
+
+
+async def test_403_with_working_refresh_keeps_network_wording_and_normal_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 403 while refresh succeeds keeps VPN/network wording and the 3-second cap."""
+    import httpx
+    import websockets.asyncio.client as ws_client
+
+    from omnigent.cli_auth import store_token
+    from omnigent.host.connect import _RECONNECT_CAP_S
+    from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    server_url = "https://omnigent.example.com"
+    store_token(
+        server_url,
+        token="expired-tok",
+        user_id="alice@example.com",
+        expires_at=time.time() - 60,
+        refresh_token="valid-rt",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **_kw: httpx.Response(
+            200,
+            json={"access_token": "renewed-tok", "expires_in": 3600},
+            request=httpx.Request("POST", url),
+        ),
+    )
+    monkeypatch.setattr(_ReusedDatabricksTokenSource, "current_token", lambda self: None)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
+
+    host = _host(server_url)
+    host._ever_connected = True
+
+    observed_waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(coro, timeout=None):
+        if getattr(coro, "__qualname__", "") == "Event.wait" and timeout is not None:
+            observed_waits.append(timeout)
+            coro.close()
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", _fast_wait_for)
+
+    spy = _ConnectSpy(
+        [
+            _invalid_status(403),
+            _invalid_status(403),
+            _invalid_status(403),
+            asyncio.CancelledError(),
+        ]
+    )
+    monkeypatch.setattr(ws_client, "connect", spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await host.run()
+
+    assert len(observed_waits) == 3
+    assert all(w <= _RECONNECT_CAP_S for w in observed_waits)
+    assert host._dead_login is False
+    assert any("Retrying — check your VPN/network." in r.message for r in caplog.records)
 
 
 async def test_launch_harness_probe_runs_off_the_event_loop(
@@ -12752,6 +13348,8 @@ async def test_github_pr_update_reports_lock_contention_on_host(
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(github_resource, "_pr_json", lambda *_a, **_kw: {"number": 42})
     monkeypatch.setattr(github_resource, "_reference_info", lambda *_a: {"pr": {"number": 42}})
+    # The listing's titles must not reach a real gh.
+    monkeypatch.setattr(github_resource, "_pr_titles_before", lambda *_a: {})
     url = "https://github.com/example/one/pull/42"
     registry = SessionPrRegistry("session")
     registry.record(
@@ -13649,6 +14247,46 @@ async def test_host_reports_mcp_storage_failure_without_overwriting(tmp_path, mo
     assert path.read_text() == stored
 
 
+@pytest.mark.parametrize(("thinking_summaries", "expected"), [(None, False), (True, True)])
+async def test_thinking_summaries_launch_frame_to_runner_environment(thinking_summaries, expected):
+    from omnigent.runner.identity import (
+        RUNNER_THINKING_SUMMARIES_ENV_VAR,
+        runner_thinking_summaries,
+    )
+
+    frame = decode_host_frame(
+        encode_host_frame(
+            HostLaunchRunnerFrame(
+                "launch", "binding", "/repo", thinking_summaries=thinking_summaries
+            )
+        )
+    )
+    env = _build_runner_env(
+        # The host's own environment never turns it on.
+        {RUNNER_THINKING_SUMMARIES_ENV_VAR: "1"},
+        server_url="http://localhost",
+        runner_id="runner",
+        binding_token="binding",
+        workspace="/repo",
+        parent_pid=1,
+        thinking_summaries=frame.thinking_summaries,
+        session_env={RUNNER_THINKING_SUMMARIES_ENV_VAR: "1"},
+    )
+    assert runner_thinking_summaries(env) is expected
+    assert (RUNNER_THINKING_SUMMARIES_ENV_VAR in env) is expected
+
+
+@pytest.mark.parametrize("raw", ["0", "true", ""])
+async def test_runner_thinking_summaries_reads_only_the_host_stamp(raw):
+    from omnigent.runner.identity import (
+        RUNNER_THINKING_SUMMARIES_ENV_VAR,
+        runner_thinking_summaries,
+    )
+
+    assert runner_thinking_summaries({}) is False
+    assert runner_thinking_summaries({RUNNER_THINKING_SUMMARIES_ENV_VAR: raw}) is False
+
+
 @pytest.mark.parametrize("activation", [None, [], ["claude"], ["codex"], ["claude", "codex"]])
 async def test_mcp_activation_launch_frame_to_runner_environment(activation):
     from omnigent.runner.identity import (
@@ -13679,3 +14317,39 @@ async def test_mcp_activation_launch_frame_to_runner_environment(activation):
     assert (RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR in env) is (
         activation is not None
     )
+
+
+async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.frames import HostRecoverSessionsFrame
+
+    host = _make_host_process()
+    sent = []
+    first, second = asyncio.Event(), asyncio.Event()
+    inventory = ["surviving"]
+
+    async def send(ws: object, payload: str) -> None:
+        sent.append(decode_host_frame(payload))
+        (first if len(sent) == 1 else second).set()
+
+    monkeypatch.setattr(host, "_send_text", send)
+    monkeypatch.setattr(host, "_alive_runner_ids", lambda: list(inventory))
+    monkeypatch.setattr("omnigent.session_recovery.RECOVERY_RETRY_S", 0)
+    host._recover_interrupted_sessions = False
+    await host._session_recovery_loop(None)
+    assert sent == []
+    host._recover_interrupted_sessions = True
+    task = asyncio.create_task(host._session_recovery_loop(None))
+    try:
+        await asyncio.wait_for(first.wait(), timeout=2)
+        inventory.clear()
+        await asyncio.wait_for(second.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _cleanup_host(host)
+    assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
+    assert sent[0].runners == ["surviving"]
+    assert sent[-1].runners == []

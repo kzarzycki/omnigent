@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import click
 
 from omnigent._platform import stable_user_id
+from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -44,40 +45,30 @@ _HOOKS_CONFIG_FILE = "hooks.json"
 #: Module invoked by Omnigent's usage ``stop`` hook; marks entries we own.
 _USAGE_HOOK_MODULE = "omnigent.harnesses.cursor_native.usage"
 _MCP_SERVER_NAME = "omnigent"
-_CURSOR_AUTO_APPROVE_TOOLS = [
-    "list_comments",
-    "sys_add_policy",
-    "sys_agent_download",
-    "sys_agent_get",
-    "sys_agent_list",
-    "sys_ask_user_question",
-    "sys_call_async",
-    "sys_cancel_async",
-    "sys_cancel_task",
-    "sys_list_models",
-    "sys_os_edit",
-    "sys_os_read",
-    "sys_os_shell",
-    "sys_os_write",
-    "sys_policy_registry",
-    "sys_project_list",
-    "sys_project_update",
-    "sys_read_answer",
-    "sys_resolve_question",
-    "sys_session_close",
-    "sys_session_create",
-    "sys_session_get_history",
-    "sys_session_get_info",
-    "sys_session_list",
-    "sys_session_send",
-    "sys_session_update",
-    "sys_terminal_close",
-    "sys_terminal_launch",
-    "sys_terminal_list",
-    "sys_terminal_read",
-    "sys_terminal_send",
-    "update_comment",
-]
+#: Relay tools Cursor withholds from ``autoApprove`` / CLI allowlists, mapped
+#: to each exclusion's reason. All other relay tools remain governed by
+#: Omnigent's server-side TOOL_CALL policy and elicitation gate.
+CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "sys_files_download": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "sys_files_list": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "sys_files_upload": (
+        "Session file tools read workspace files into the file store; prompt before use."
+    ),
+    "memory_delete": "Destructive long-term memory deletion requires explicit approval.",
+    "sys_scheduled_task_delete": "Destructive scheduled-task deletion requires explicit approval.",
+    "sys_session_resolve_elicitation": (
+        "Resolves another session's approval prompt; requires explicit approval."
+    ),
+    "sys_session_share": "Changes session access permissions; requires explicit approval.",
+    **dict.fromkeys(
+        sorted(GADGET_TOOL_NAMES),
+        "Gadget tools create, edit and publish gadgets; prompt before use.",
+    ),
+}
 _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2
@@ -295,6 +286,8 @@ def build_mcp_config(
     hidden in-terminal approval prompt blocking the call before Omnigent ever
     sees it, while preserving Omnigent's own policy/elicitation gate.
     """
+    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
+
     python = python_executable or sys.executable
     return {
         "mcpServers": {
@@ -308,7 +301,9 @@ def build_mcp_config(
                     "--bridge-dir",
                     str(bridge_dir),
                 ],
-                "autoApprove": list(_CURSOR_AUTO_APPROVE_TOOLS),
+                "autoApprove": list(
+                    native_relay_auto_approve_tools(exclude=CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS)
+                ),
                 "env": {
                     "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                 },
@@ -536,8 +531,10 @@ def allow_mcp_tools_in_cli_config() -> None:
     allow = permissions.setdefault("allow", [])
     if not isinstance(allow, list):
         return
+    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
+
     existing = {item for item in allow if isinstance(item, str)}
-    for tool_name in _CURSOR_AUTO_APPROVE_TOOLS:
+    for tool_name in native_relay_auto_approve_tools(exclude=CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS):
         entry = f"Mcp({_MCP_SERVER_NAME}:{tool_name})"
         if entry not in existing:
             allow.append(entry)
@@ -952,8 +949,12 @@ def _live_cursor_model_options() -> list[CursorModelOption]:
 
 
 def _picker_highlighted_row(pane: str) -> str | None:
-    """Return the text of Cursor's currently highlighted picker row."""
-    for line in pane.splitlines():
+    """Return Cursor's highlighted picker row, skipping the ``→ /model <id>`` composer line."""
+    lines = pane.splitlines()
+    header_indexes = [index for index, line in enumerate(lines) if _PICKER_MATCH_MARKER in line]
+    if not header_indexes:
+        return None
+    for line in lines[header_indexes[-1] + 1 :]:
         stripped = line.strip()
         if stripped.startswith("→"):
             return stripped.removeprefix("→").strip()

@@ -178,11 +178,12 @@ def validate_omnigent_executor(
     :param spec: The agent spec to check.
     :param result: Accumulator for any validation errors found.
     """
-    if spec.compaction is not None:
+    if spec.compaction is not None and not spec.compaction.is_autocompact_tokens_only():
         result.add(
             "compaction",
             f"not supported when executor.type is {OMNIGENT_EXECUTOR_TYPE!r}"
-            " — harness manages context internally",
+            " — harness manages context internally"
+            " (only compaction.autocompact_tokens is allowed)",
         )
     harness = spec.executor.config.get("harness")
     if "context_files" in spec.executor.config:
@@ -192,6 +193,9 @@ def validate_omnigent_executor(
             result.add(
                 "executor.config.context_files", "only supported with harness 'pi' or 'pi-native'"
             )
+    if "settings" in spec.executor.config and harness == "claude-native":
+        if not isinstance(spec.executor.config["settings"], dict):
+            result.add("executor.config.settings", "must be a mapping of Claude Code settings")
     if "system_prompt_mode" in spec.executor.config:
         if spec.executor.config["system_prompt_mode"] not in ("append", "replace"):
             result.add("executor.config.system_prompt_mode", "must be 'append' or 'replace'")

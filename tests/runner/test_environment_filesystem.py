@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -23,6 +25,7 @@ from fastapi import FastAPI
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID
 from omnigent.entities.environment_filesystem import (
     DirectoryNotEmpty,
+    FilesystemEntry,
     FilesystemPathNotFound,
     InvalidPath,
     PathUnreachable,
@@ -34,7 +37,29 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.environment_filesystem import CallerProcessFilesystem, search_indexed_paths
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.filesystem_registry import GitFilesystemRegistry
+from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.workspace_file_search import walk_search
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
+
+
+@pytest.fixture(autouse=True)
+def _close_created_os_environments(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Close every OS environment (and its helper process) a test creates."""
+    created: list[Any] = []
+    create_os_environment_untracked = create_os_environment
+
+    def create_and_track(*args: Any, **kwargs: Any) -> Any:
+        os_env = create_os_environment_untracked(*args, **kwargs)
+        created.append(os_env)
+        return os_env
+
+    monkeypatch.setattr(sys.modules[__name__], "create_os_environment", create_and_track)
+    yield
+    for os_env in created:
+        if os_env is not None:
+            os_env.close()
 
 
 @pytest.fixture
@@ -1798,6 +1823,232 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     assert "Repository 'broken'" in response.json()["error"]["message"]
 
 
+# ── Concurrent /changes listings ─────────────────────────────────────────────
+
+
+def _changed_repository(root: Path) -> None:
+    """Create a repository at *root* whose committed ``same.txt`` is modified."""
+    root.mkdir()
+    (root / "same.txt").write_text("original\n")
+    for argv in (["init"], ["add", "."], ["commit", "-m", "initial"]):
+        subprocess.run(["git", *argv], cwd=root, env=_git_env(), check=True, capture_output=True)
+    (root / "same.txt").write_text("changed\n")
+
+
+def _observe_listing_arrivals(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record each /changes listing as it joins or starts a shared scan."""
+    from omnigent.util.fresh_call_coalescer import FreshCallCoalescer
+
+    arrivals: list[object] = []
+    coalesced_run = FreshCallCoalescer.run
+
+    async def observed_run(self: Any, key: Any, call: Any) -> Any:
+        arrivals.append(key)
+        return await coalesced_run(self, key, call)
+
+    monkeypatch.setattr(FreshCallCoalescer, "run", observed_run)
+    return arrivals
+
+
+async def test_concurrent_listings_for_two_sessions_each_see_only_their_own_edits(
+    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sessions sharing one workspace never wait on, or read, each other's listing.
+
+    Both sessions here use the runner's non-Git registry, which answers per
+    session; a listing for one must not be served by, or queue behind, the other's.
+    """
+    from omnigent.runtime.filesystem_registry import MultiRepositoryFilesystemRegistry
+
+    fs_registry = app.state.filesystem_registry
+    fs_registry.record_change("hello.txt", "modified", "conv_test")
+    fs_registry.record_change("src/main.py", "modified", "conv_other")
+    first_listing = threading.Event()
+    release = threading.Event()
+    list_changed_files = MultiRepositoryFilesystemRegistry.list_changed_files
+
+    def held_first_listing(self: Any, conversation_id: str, *, limit: int) -> Any:
+        if not first_listing.is_set():
+            first_listing.set()
+            release.wait(budget(10))
+        return list_changed_files(self, conversation_id, limit=limit)
+
+    monkeypatch.setattr(
+        MultiRepositoryFilesystemRegistry, "list_changed_files", held_first_listing
+    )
+    path = f"resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    held = asyncio.create_task(client.get(f"/v1/sessions/conv_test/{path}"))
+    try:
+        await poll_until_async(first_listing.is_set, timeout_s=budget(5))
+        other = await asyncio.wait_for(
+            client.get(f"/v1/sessions/conv_other/{path}"), timeout=budget(5)
+        )
+        assert not held.done()
+    finally:
+        release.set()
+    assert other.status_code == 200, other.text
+    assert [entry["path"] for entry in other.json()["data"]] == ["src/main.py"]
+    response = await held
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["hello.txt"]
+
+
+async def test_a_missing_environment_still_404s_while_the_default_one_scans(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """An unknown environment answers 404 at once, even mid-scan for its session."""
+    _changed_repository(workspace / "alpha")
+    environment = registry._primary_envs["conv_test"]
+    request.addfinalizer(environment.close)
+    run_git = environment.run_git
+    status_started = threading.Event()
+    release = threading.Event()
+
+    def held_first_status(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status" and not status_started.is_set():
+            status_started.set()
+            release.wait(budget(10))
+        return run_git(argv, cwd, timeout)
+
+    monkeypatch.setattr(environment, "run_git", held_first_status)
+    base = "/v1/sessions/conv_test/resources/environments"
+    listing = asyncio.create_task(client.get(f"{base}/{DEFAULT_ENVIRONMENT_ID}/changes"))
+    try:
+        await poll_until_async(status_started.is_set, timeout_s=budget(5))
+        missing = await asyncio.wait_for(
+            client.get(f"{base}/missing-terminal/changes"), timeout=budget(5)
+        )
+        assert not listing.done()
+    finally:
+        release.set()
+    assert missing.status_code == 404, missing.text
+    assert missing.json()["error"]["code"] == "not_found"
+    response = await listing
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
+
+
+async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listing_rescans(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """A scan's Git failure reaches each listing sharing it, and is not reused afterwards."""
+    _changed_repository(workspace / "alpha")
+    environment = registry._primary_envs["conv_test"]
+    request.addfinalizer(environment.close)
+    run_git = environment.run_git
+    status_started = threading.Event()
+    release = threading.Event()
+
+    def held_first_status(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status" and not status_started.is_set():
+            status_started.set()
+            release.wait(budget(10))
+        return run_git(argv, cwd, timeout)
+
+    monkeypatch.setattr(environment, "run_git", held_first_status)
+    arrivals = _observe_listing_arrivals(monkeypatch)
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    first = asyncio.create_task(client.get(path))
+    late: list[asyncio.Task[httpx.Response]] = []
+    try:
+        await poll_until_async(status_started.is_set, timeout_s=budget(5))
+        # Breaks the next scan; the running one already chose its repositories.
+        (workspace / "broken" / ".git").mkdir(parents=True)
+        late = [asyncio.create_task(client.get(path)) for _ in range(3)]
+        await poll_until_async(lambda: len(arrivals) == 4, timeout_s=budget(5))
+    finally:
+        release.set()
+
+    first_response = await first
+    assert first_response.status_code == 200, first_response.text
+    assert [entry["path"] for entry in first_response.json()["data"]] == ["alpha/same.txt"]
+    for response in await asyncio.gather(*late):
+        assert response.status_code == 500, response.text
+        assert response.json()["error"]["code"] == "git_status_failed"
+        assert "Repository 'broken'" in response.json()["error"]["message"]
+
+    shutil.rmtree(workspace / "broken")
+    response = await client.get(path)
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
+
+
+class _SteppedClock:
+    """Stands in for a module's ``time``; ``monotonic`` runs ``offset`` seconds ahead."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """The eight-second multi-repository budget starts when a scan starts, not on arrival.
+
+    A listing that waits out a slow scan must not fail with the budget already spent.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    _changed_repository(workspace / "alpha")
+    clock = _SteppedClock()
+    monkeypatch.setattr(filesystem_registry_mod, "time", clock)
+    environment = registry._primary_envs["conv_test"]
+    request.addfinalizer(environment.close)
+    run_git = environment.run_git
+    diff_started = threading.Event()
+    release = threading.Event()
+
+    def long_first_diff(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = run_git(argv, cwd, timeout)
+        if argv[0] == "diff" and not diff_started.is_set():
+            diff_started.set()
+            release.wait(budget(10))
+            # The first scan's last Git call outlasts any budget set while it ran.
+            clock.offset += 9
+        return result
+
+    monkeypatch.setattr(environment, "run_git", long_first_diff)
+    arrivals = _observe_listing_arrivals(monkeypatch)
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    first = asyncio.create_task(client.get(path))
+    queued: asyncio.Task[httpx.Response] | None = None
+    try:
+        await poll_until_async(diff_started.is_set, timeout_s=budget(5))
+        queued = asyncio.create_task(client.get(path))
+        await poll_until_async(lambda: len(arrivals) == 2, timeout_s=budget(5))
+    finally:
+        release.set()
+
+    assert queued is not None
+    for response in await asyncio.gather(first, queued):
+        assert response.status_code == 200, response.text
+        assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
+
+
 # ── _require_os_env guard: all Phase-3 endpoints ────────────────────────────
 
 
@@ -1857,10 +2108,10 @@ async def test_filesystem_endpoints_return_404_when_spec_has_no_os_env(
         assert request.url.path == "/v1/sessions/conv_test"
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "ag_no_env"})
 
-    async def _resolver(agent_id: str, session_id: str | None = None) -> object:
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         """Return a spec with no os_env for the agent under test."""
         assert agent_id == "ag_no_env"
-        return SimpleNamespace(os_env=None)
+        return AgentSpec(spec_version=1, name="no-env", executor=ExecutorSpec(), os_env=None)
 
     server_client = httpx.AsyncClient(
         transport=httpx.MockTransport(_session_handler),
@@ -1891,6 +2142,131 @@ async def test_filesystem_endpoints_return_404_when_spec_has_no_os_env(
     assert "no os_env" in resp.json().get("detail", ""), (
         f"Expected 'no os_env' in detail, got: {resp.json()}"
     )
+
+
+@pytest.mark.asyncio
+async def test_native_harness_agent_without_declared_os_env_serves_workspace_files(
+    workspace: Path,
+) -> None:
+    """Custom native-harness agents (e.g. code-mode on claude-native) omit
+    ``os_env`` in YAML yet run directly in the session workspace, so the
+    session file API must serve their workspace files instead of 404ing.
+    """
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_codemode"
+        return httpx.Response(
+            200,
+            json={
+                "id": "conv_codemode",
+                "agent_id": "ag_codemode",
+                "workspace": str(workspace),
+            },
+        )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        assert agent_id == "ag_codemode"
+        return AgentSpec(
+            spec_version=1,
+            name="code-mode",
+            executor=ExecutorSpec(
+                type="omnigent",
+                config={
+                    "harness": "claude-native",
+                    "settings": {"env": {"CODE_MODE_GUIDE": "system"}},
+                },
+            ),
+            os_env=None,
+        )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    reg = SessionResourceRegistry(runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=reg,
+        runner_workspace=workspace,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    base = f"/v1/sessions/conv_codemode/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    try:
+        async with (
+            server_client,
+            httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+        ):
+            file_resp = await client.get(f"{base}/filesystem/hello.txt")
+            assert file_resp.status_code == 200, file_resp.text
+            assert file_resp.json()["content"] == "hello world"
+
+            root_resp = await client.get(f"{base}/filesystem")
+            assert root_resp.status_code == 200, root_resp.text
+            entry_names = {entry["name"] for entry in root_resp.json()["data"]}
+            assert "hello.txt" in entry_names
+
+            env_resp = await client.get(base)
+            assert env_resp.status_code == 200, env_resp.text
+            metadata = env_resp.json()["metadata"]
+            assert metadata["root"] == str(workspace.resolve())
+            assert metadata["reachable"]["unconfined"] is True
+    finally:
+        await reg.cleanup_session("conv_codemode")
+
+
+@pytest.mark.asyncio
+async def test_portable_agent_with_native_harness_override_serves_workspace_files(
+    workspace: Path,
+) -> None:
+    """A portable spec with no declared harness or ``os_env`` serves workspace
+    files when the session runs on a native harness override.
+    """
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_portable"
+        return httpx.Response(
+            200,
+            json={
+                "id": "conv_portable",
+                "agent_id": "ag_portable",
+                "harness": "claude-native",
+                "workspace": str(workspace),
+            },
+        )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        assert agent_id == "ag_portable"
+        return AgentSpec(
+            spec_version=1,
+            name="portable",
+            executor=ExecutorSpec(type="omnigent", config={}),
+            os_env=None,
+        )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    reg = SessionResourceRegistry(runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=reg,
+        runner_workspace=workspace,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    base = f"/v1/sessions/conv_portable/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    try:
+        async with (
+            server_client,
+            httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+        ):
+            file_resp = await client.get(f"{base}/filesystem/hello.txt")
+            assert file_resp.status_code == 200, file_resp.text
+            assert file_resp.json()["content"] == "hello world"
+    finally:
+        await reg.cleanup_session("conv_portable")
 
 
 # ── diff endpoint ────────────────────────────────────────────────────────────
@@ -2232,6 +2608,41 @@ async def test_content_search_live_workspace(
     assert not (workspace / "injected").exists()
 
 
+@pytest.mark.parametrize(
+    "case",
+    json.loads(
+        (
+            Path(__file__).resolve().parents[2] / "web/src/lib/__fixtures__/globLists.json"
+        ).read_text(encoding="utf-8")
+    )["cases"],
+    ids=lambda case: repr(case["raw"]),
+)
+def test_split_glob_list_matches_the_web_client(case: dict[str, Any]) -> None:
+    """The web client splits globs for the workspace API as REST does here."""
+    from omnigent.runner.environment_filesystem import split_glob_list
+
+    assert split_glob_list(case["raw"]) == case["patterns"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    json.loads(
+        (
+            Path(__file__).resolve().parents[2] / "web/src/lib/__fixtures__/globMatches.json"
+        ).read_text(encoding="utf-8")
+    )["cases"],
+    ids=lambda case: f"{case['pattern']} {case['path']}",
+)
+def test_glob_to_regex_matches_the_web_client(case: dict[str, Any]) -> None:
+    """The web Files tree reads a glob alone as this search does with a name."""
+    import re
+
+    from omnigent.runner.environment_filesystem import _glob_to_regex
+
+    regex = re.compile(_glob_to_regex(case["pattern"]), re.IGNORECASE)
+    assert bool(regex.match(case["path"])) is case["matches"]
+
+
 # The web panel's Whole word cases, shared with its unit test, run through real ripgrep.
 _WHOLE_WORD_FIXTURE = json.loads(
     (
@@ -2318,10 +2729,28 @@ async def test_content_search_limits_errors_and_hidden_files(
     assert len(match["text"]) <= 402
 
 
+@pytest.mark.asyncio
+async def test_content_search_keeps_matches_with_unicode_line_separators(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """Minified bundles hold U+2028, U+2029 and U+0085, which Python also reads as line breaks."""
+    text = 'var s = "a\u2028b\u2029c\u0085d";'
+    (workspace / "bundle.js").write_text(text + "\n", encoding="utf-8")
+
+    response = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/content-search",
+        params={"q": "var s"},
+    )
+
+    result = response.json()
+    assert "error" not in result, result
+    assert [match["text"] for match in result["matches"]] == [text]
+
+
 @pytest.mark.parametrize("mode", ["missing", "timeout", "long-line"])
 def test_content_search_process_boundaries(tmp_path: Path, mode: str) -> None:
     """Exercise the sandbox script with controlled executables and a bounded timeout."""
-    from omnigent.runner.content_search import _SEARCH_SCRIPT
+    from omnigent.workspace_content_search import _SEARCH_SCRIPT, collect_records
 
     if mode != "missing":
         executable = tmp_path / "rg"
@@ -2334,6 +2763,7 @@ def test_content_search_process_boundaries(tmp_path: Path, mode: str) -> None:
         executable.chmod(0o755)
     parameters = (
         "query = 'needle'\ncase_sensitive = False\nregex = False\nlimit = 2\nglob_args = []\n"
+        "extra_args = []\nsearch_paths = ['.']\ntime_limit = 15.0\n"
     )
     timer = ""
     if mode == "timeout":
@@ -2354,7 +2784,7 @@ def test_content_search_process_boundaries(tmp_path: Path, mode: str) -> None:
         timeout=5,
         check=True,
     )
-    result = json.loads(completed.stdout)
+    result = collect_records(completed.stdout.splitlines())
     if mode == "missing":
         assert "Install ripgrep" in result["error"]
     elif mode == "timeout":
@@ -3400,6 +3830,51 @@ def test_search_indexed_paths_never_describes_a_symlink(tmp_path: Path) -> None:
     entries = search_indexed_paths(root, ["b-link", "a/b.txt", "b-docs", "real/b.md"], "b")
 
     assert [(e.path, e.type, e.bytes) for e in entries] == [("real/b.md", "file", 2)]
+
+
+def test_search_indexed_paths_hands_leaf_symlinks_to_describe_link(tmp_path: Path) -> None:
+    """A leaf link goes to the caller's describer with its own lstat; a path
+    beneath a symlinked parent is still never described."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.txt").write_text("12345")
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "b-link").symlink_to(outside / "b.txt")
+    (root / "a").symlink_to(outside)
+    seen: list[tuple[str, bool]] = []
+
+    def describe(path: str, own: os.stat_result) -> FilesystemEntry:
+        seen.append((path, stat.S_ISLNK(own.st_mode)))
+        return FilesystemEntry(id=path, name=path, path=path, type="file")
+
+    entries = search_indexed_paths(root, ["b-link", "a/b.txt"], "b", describe_link=describe)
+
+    assert seen == [("b-link", True)]
+    assert [e.path for e in entries] == ["b-link"]
+
+
+def test_walk_search_hands_symlinks_to_describe_link(tmp_path: Path) -> None:
+    """Links to files and to directories go to the describer; real entries don't."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.txt").write_text("12345")
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "b-file").symlink_to(outside / "b.txt")
+    (root / "b-dir").symlink_to(outside)
+    (root / "b.md").write_text("md")
+    seen: list[str] = []
+
+    def describe(path: str, own: os.stat_result) -> FilesystemEntry:
+        assert stat.S_ISLNK(own.st_mode)
+        seen.append(path)
+        return FilesystemEntry(id=path, name=path, path=path, type="file")
+
+    entries, _ = walk_search(root, "b", [], [], 10, budget=100, describe_link=describe)
+
+    assert sorted(seen) == ["b-dir", "b-file"]
+    assert {e.path: e.bytes for e in entries} == {"b-dir": None, "b-file": None, "b.md": 2}
 
 
 @pytest.mark.asyncio

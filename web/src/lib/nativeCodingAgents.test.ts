@@ -78,11 +78,14 @@ describe("nativeCodingAgentForHarness", () => {
   // agy's only pre-emptive control is the all-or-nothing bypass, so it must
   // declare `skipPermissions` and NOT Claude's graded `permissionMode` — the
   // latter would emit `--permission-mode <mode>`, a flag agy does not accept.
-  it("gives antigravity-native the skipPermissions capability, not permissionMode", () => {
+  it("gives antigravity-native skipPermissions and modelPicker, not permissionMode", () => {
     const agy = nativeCodingAgentForHarness("antigravity-native");
-    expect(agy?.capabilities).toEqual(["skipPermissions"]);
+    expect(agy?.capabilities).toEqual(["skipPermissions", "modelPicker"]);
     expect(
       nativeAgentHasCapability({ name: "antigravity-native-ui", harness: null }, "skipPermissions"),
+    ).toBe(true);
+    expect(
+      nativeAgentHasCapability({ name: "antigravity-native-ui", harness: null }, "modelPicker"),
     ).toBe(true);
     expect(
       nativeAgentHasCapability({ name: "antigravity-native-ui", harness: null }, "permissionMode"),

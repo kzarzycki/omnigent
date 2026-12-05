@@ -85,7 +85,11 @@ def test_pi_incomplete_cost_does_not_become_a_resume_baseline(
         )
 
 
-def test_subagent_cost_estimates_stay_display_only(db_uri: str) -> None:
+@pytest.mark.parametrize("hide_cost", [False, True])
+def test_subagent_cost_estimates_stay_display_only(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, hide_cost: bool
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HIDE_COST", "1" if hide_cost else "0")
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation(title="claude", agent_id=_AGENT_ID)
     child = store.create_conversation(
@@ -105,11 +109,31 @@ def test_subagent_cost_estimates_stay_display_only(db_uri: str) -> None:
     assert usage["subagent_costs_usd"] == {child.id: 0.4, _OTHER_CHILD: 0.1}
     # The parent's bill already includes the child's spend; nothing adds it again.
     assert usage["total_cost_usd"] == 1.0
+    assert usage["policy_cost_usd"] == 1.2
     assert load_session_usage(parent.id, store)["total_cost_usd"] == 1.0
     tree = store.list_spawn_tree_usage(parent.id, limit=10).data
     costs = {cost.id: cost for cost in _agent_costs(tree, parent.id)}
-    assert (costs[parent.id].cost_usd, costs[parent.id].estimated_cost_usd) == (1.0, None)
-    assert (costs[child.id].cost_usd, costs[child.id].estimated_cost_usd) == (None, 0.4)
+    assert (costs[parent.id].cost_usd, costs[parent.id].estimated_cost_usd) == (
+        None if hide_cost else 1.0,
+        None,
+    )
+    assert (costs[child.id].cost_usd, costs[child.id].estimated_cost_usd) == (
+        None,
+        None if hide_cost else 0.4,
+    )
+
+    _persist_native_cumulative_usage(child.id, {"cumulative_cost_usd": 0.3}, store)
+    tree = store.list_spawn_tree_usage(parent.id, limit=10).data
+    costs = {cost.id: cost for cost in _agent_costs(tree, parent.id)}
+    assert (costs[child.id].cost_usd, costs[child.id].estimated_cost_usd) == (
+        None if hide_cost else 0.3,
+        None,
+    )
+    assert _usage(store, parent.id) == usage
+    assert _usage(store, child.id)["total_cost_usd"] == 0.3
+    totals = load_session_usage(parent.id, store)
+    assert totals["total_cost_usd"] == 1.3
+    assert totals["policy_cost_usd"] == 1.5
 
 
 @pytest.mark.parametrize(
@@ -1019,6 +1043,7 @@ def test_usage_metrics_carry_harness_host_agent_project_role_pr_and_user(
             "omnigent.role": "verifier",
             "omnigent.pr": "123",
             "omnigent.user": "alice",
+            "omnigent.repo": "",
         }
     ]
     assert child.root_conversation_id == conv.id
@@ -1044,6 +1069,91 @@ def test_usage_metrics_for_session_without_host_or_project(
     assert cost[0]["omnigent.role"] == "other"
     assert cost[0]["omnigent.pr"] == ""
     assert cost[0]["omnigent.user"] == "unknown"
+    assert cost[0]["omnigent.repo"] == ""
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        ({"omni.repo": "o/r", "omnigent.sandbox.repo.0": "https://github.com/x/y.git"}, "o/r"),
+        ({"omnigent.sandbox.repo.0": "https://github.com/x/y.git#main"}, "x/y"),
+        ({"omnigent.sandbox.repo.0": "git@github.com:x/y.git"}, "x/y"),
+        ({"omnigent.sandbox.repo": "https://github.com/x/y https://github.com/p/q"}, "x/y"),
+        ({"omnigent.sandbox.repo.0": "/work/local"}, ""),
+        ({"omnigent.sandbox.repo.0": "work/local"}, ""),
+        ({}, ""),
+    ],
+)
+def test_usage_metrics_repo_from_label_else_workspace(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, labels: dict, expected: str
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="codex-native")
+    if labels:
+        store.set_labels(conv.id, labels)
+    for name in ("_host_store", "_agent_store", "_project_store", "_conversation_store"):
+        monkeypatch.setattr(_globals, name, None)
+
+    cost = _usage_series(monkeypatch, store, conv.id)[usage_metrics.COST_METRIC_NAME]
+
+    assert cost[0]["omnigent.repo"] == expected
+
+
+def test_codex_reasoning_tokens_are_a_subset_of_output_with_repo_and_harness(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda *a, **kw: ModelPricing(input_per_token=1e-6, output_per_token=2e-6),
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="codex-native")
+    store.set_labels(conv.id, {"omni.repo": "o/r"})
+    for name in ("_host_store", "_agent_store", "_project_store", "_conversation_store"):
+        monkeypatch.setattr(_globals, name, None)
+    reader = InMemoryMetricReader()
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(
+        usage_metrics.otel_metrics, "get_meter", MeterProvider(metric_readers=[reader]).get_meter
+    )
+    usage_metrics._instruments.cache_clear()
+    try:
+        report = {
+            "cumulative_input_tokens": 1000,
+            "cumulative_output_tokens": 250,
+            "cumulative_reasoning_output_tokens": 90,
+            "model": "gpt-5.5",
+        }
+        _persist_native_cumulative_usage(conv.id, report, store)
+        # A cumulative repeat adds nothing; growth adds only the difference.
+        _persist_native_cumulative_usage(conv.id, report, store)
+        _persist_native_cumulative_usage(
+            conv.id,
+            {**report, "cumulative_output_tokens": 300, "cumulative_reasoning_output_tokens": 100},
+            store,
+        )
+        data = reader.get_metrics_data()
+    finally:
+        usage_metrics._instruments.cache_clear()
+
+    assert data is not None
+    points = {
+        p.attributes["token.type"]: (dict(p.attributes), p.value)
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == usage_metrics.TOKENS_METRIC_NAME
+        for p in metric.data.data_points
+    }
+    attrs, reasoning = points["reasoning"]
+    assert reasoning == 100
+    assert attrs["omnigent.repo"] == "o/r"
+    assert attrs["omnigent.harness"] == "codex-native"
+    assert points["output"][1] == 300  # output stays as reported, reasoning included
+    usage = _usage(store, conv.id)
+    assert usage["reasoning_output_tokens"] == 100
+    assert usage["by_model"]["gpt-5.5"]["reasoning_output_tokens"] == 100
+    assert usage["total_tokens"] == 1300  # totals unchanged by reasoning
 
 
 def test_usage_metrics_record_no_point_for_a_session_the_harness_telemetry_setting_excludes(
@@ -1102,3 +1212,58 @@ def test_usage_metrics_follow_the_hosts_answer_for_a_repository_excluded_session
     assert points(excluded.id) == []
     assert points(unknown.id) == []  # no answer yet: skipped, as the host fails closed
     assert len(points(allowed.id)) == 1
+
+
+_AGY_TURN = {
+    "cumulative_input_tokens": 1000,
+    "cumulative_output_tokens": 100,
+    "cumulative_cache_read_input_tokens": 200,
+}
+
+
+def _gemini_catalog_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price only the catalog id ``gemini-2.5-flash`` (the suite disables live lookup)."""
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: (
+            ModelPricing(input_per_token=3e-7, output_per_token=2.5e-6)
+            if model == "gemini-2.5-flash"
+            else None
+        ),
+    )
+
+
+def test_antigravity_known_gemini_model_records_model_and_cost(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A priced Gemini display name records its model and a non-zero cost."""
+    _gemini_catalog_only(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="agy-priced", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(conv.id, {**_AGY_TURN, "model": "Gemini 2.5 Flash"}, store)
+    usage = _usage(store, conv.id)
+    assert usage["total_cost_usd"] > 0
+    assert usage["by_model"]["Gemini 2.5 Flash"]["total_cost_usd"] == pytest.approx(
+        usage["total_cost_usd"]
+    )
+    assert usage["by_model"]["Gemini 2.5 Flash"]["output_tokens"] == 100
+
+
+def test_antigravity_unpriced_model_records_tokens_and_no_cost(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unpriced model keeps its tokens; cost stays absent, so /v1/usage reads null."""
+    _gemini_catalog_only(monkeypatch)
+    from omnigent.server.routes.usage import _session_cost, _session_models
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="agy-unpriced", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(
+        conv.id, {**_AGY_TURN, "model": "Gemini 99 Imaginary (High)"}, store
+    )
+    usage = _usage(store, conv.id)
+    assert "total_cost_usd" not in usage
+    assert usage["output_tokens"] == 100
+    assert usage["by_model"]["Gemini 99 Imaginary (High)"]["output_tokens"] == 100
+    assert _session_cost(usage) is None
+    assert _session_models(usage) == {"Gemini 99 Imaginary (High)": None}

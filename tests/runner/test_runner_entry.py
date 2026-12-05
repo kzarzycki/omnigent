@@ -27,6 +27,13 @@ import httpx
 import pytest
 
 from omnigent.errors import OmnigentError
+from omnigent.inner.datamodel import (
+    HostWritePathSpec,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+    TerminalEnvSpec,
+    WritePathSpec,
+)
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.native import native_terminal
 from omnigent.policies.registry import (
@@ -38,15 +45,21 @@ from omnigent.runner import subagent_work
 from omnigent.runner._entry import (
     _DEFAULT_RUNNER_IDLE_TIMEOUT_S,
     _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS,
+    AgentSpecFetchError,
     _agent_cache_dest,
     _AgentSpecCache,
+    _app_active_work_hold,
+    _app_keeps_idle_runner,
     _apply_host_interactive_shells,
+    _apply_host_sandbox_grants,
     _host_interactive_shells_from_env,
     _ignore_finish_work_signal_until_handled,
     _InitialAuthTokenFactory,
     _install_crash_logging,
     _install_signal_handlers,
+    _load_runner_idle_hold_max_s_from_config,
     _load_runner_idle_timeout_s_from_config,
+    _load_runner_sandbox_grants_from_config,
     _make_auth_token_factory,
     _make_managed_mint_factory,
     _ManagedMintTokenFactory,
@@ -57,6 +70,7 @@ from omnigent.runner._entry import (
     _resolve_agent_spec_from_server,
     _run_inactivity_monitor,
     _run_parent_death_killer,
+    _runner_keeps_idle_session,
     _runner_last_activity,
     _runner_parent_pid_from_env,
     _runner_threadpool_max_workers,
@@ -65,6 +79,7 @@ from omnigent.runner._entry import (
     _RunnerDatabricksAuth,
     _server_url_from_env,
     _SessionSpecWorkdirs,
+    _start_idle_monitor,
     _work_still_active,
     main,
 )
@@ -88,7 +103,9 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     RunnerTunnelAuthRejectedError,
 )
 from omnigent.spec.tar_utils import ExtractionError
+from omnigent.spec.types import AgentSpec
 from omnigent.util import event_loop_watchdog as watchdog
+from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests.budgets import budget
 from tests.runner.helpers import make_test_terminal_instance
@@ -115,23 +132,130 @@ def test_host_interactive_shells_from_env_normalizes_inventory(
 def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Custom agent terminals remain authored while native fallbacks change."""
+    """Only agents on a native harness get host shells; others keep authored terminals."""
     from types import SimpleNamespace
 
-    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
-
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
-    native = SimpleNamespace(name=CLAUDE_NATIVE_AGENT_NAME, terminals={"bash": object()})
+    native = SimpleNamespace(
+        name="custom-native",
+        executor=SimpleNamespace(harness_kind="claude-native"),
+        terminals={"bash": object()},
+    )
     custom_terminal = object()
-    custom = SimpleNamespace(name="custom", terminals={"project": custom_terminal})
+    custom = SimpleNamespace(
+        name="claude-native-ui",
+        executor=SimpleNamespace(harness_kind="claude-sdk"),
+        terminals={"project": custom_terminal},
+    )
+
+    nested = SimpleNamespace(
+        name="coder",
+        executor=SimpleNamespace(harness_kind="claude-native"),
+        terminals={},
+    )
+    sdk_parent = SimpleNamespace(
+        name="lead",
+        executor=SimpleNamespace(harness_kind="claude-sdk"),
+        terminals={},
+        sub_agents=[nested],
+    )
 
     _apply_host_interactive_shells(native)
     _apply_host_interactive_shells(custom)
+    _apply_host_interactive_shells(sdk_parent)
+
+    # A native sub-agent under a non-native parent gets the inventory; the parent does not.
+    assert list(nested.terminals) == ["zsh", "bash"]
+    assert sdk_parent.terminals == {}
 
     assert list(native.terminals) == ["zsh", "bash"]
     assert native.terminals["zsh"].command is not None
     assert native.terminals["zsh"].command.endswith("zsh")
     assert custom.terminals == {"project": custom_terminal}
+
+
+def test_apply_host_sandbox_grants_extends_every_declared_sandbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Host grants reach the agent, its terminals, and nested agents, each path once."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "runner:\n"
+        "  sandbox_grants:\n"
+        "    read_paths: [/srv/example/repo/.git]\n"
+        "    write_paths: [/srv/example/cache, /srv/example/tmp]\n",
+        encoding="utf-8",
+    )
+    shared = OSEnvSandboxSpec(
+        read_paths=["docs"],
+        write_paths=[WritePathSpec("/srv/example/cache", copy_on_write=True)],
+    )
+    nested = OSEnvSandboxSpec(type="none")
+    spec = AgentSpec(
+        spec_version=1,
+        os_env=OSEnvSpec(sandbox=shared),
+        terminals={
+            "shell": TerminalEnvSpec(os_env=OSEnvSpec(sandbox=shared)),
+            "inherited": TerminalEnvSpec(os_env="inherit"),
+            "unsandboxed": TerminalEnvSpec(os_env=OSEnvSpec()),
+        },
+        sub_agents=[
+            AgentSpec(
+                spec_version=1,
+                sub_agents=[
+                    AgentSpec(
+                        spec_version=1,
+                        terminals={"shell": TerminalEnvSpec(os_env=OSEnvSpec(sandbox=nested))},
+                    )
+                ],
+            )
+        ],
+    )
+
+    _apply_host_sandbox_grants(spec)
+
+    assert shared.read_paths == ["docs", "/srv/example/repo/.git"]
+    assert shared.write_path_specs == [
+        WritePathSpec("/srv/example/cache", copy_on_write=True),
+        HostWritePathSpec("/srv/example/tmp"),
+    ]
+    assert shared.host_write_paths == ["/srv/example/tmp"]
+    assert nested == OSEnvSandboxSpec(
+        type="none",
+        read_paths=["/srv/example/repo/.git"],
+        write_paths=["/srv/example/cache", "/srv/example/tmp"],
+        host_write_paths=["/srv/example/cache", "/srv/example/tmp"],
+    )
+    assert spec.terminals is not None
+    assert spec.terminals["inherited"].os_env == "inherit"
+    assert spec.terminals["unsandboxed"].os_env == OSEnvSpec()
+    assert spec.sub_agents[0].os_env is None
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        ("read_paths", {"read_paths": ["/srv/example/repo"]}),
+        (
+            "write_paths",
+            {"write_paths": ["/srv/example/repo"], "host_write_paths": ["/srv/example/repo"]},
+        ),
+    ],
+)
+def test_apply_host_sandbox_grants_leaves_unlisted_grant_kind_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str, expected: dict[str, list[str]]
+) -> None:
+    """A grant kind the host does not list keeps its authored ``None``."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"runner:\n  sandbox_grants:\n    {field}: [/srv/example/repo]\n",
+        encoding="utf-8",
+    )
+    sandbox = OSEnvSandboxSpec()
+
+    _apply_host_sandbox_grants(AgentSpec(spec_version=1, os_env=OSEnvSpec(sandbox=sandbox)))
+
+    assert sandbox == OSEnvSandboxSpec(**expected)
 
 
 class _TrackingTerminalRegistry:
@@ -2330,6 +2454,140 @@ def test_runner_threadpool_rejects_invalid_env(
         _runner_threadpool_max_workers()
 
 
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        pytest.param(None, id="no-config"),
+        pytest.param("runner:\n  idle_timeout_s: 5\n", id="no-sandbox-grants"),
+        pytest.param("runner:\n  sandbox_grants:\n", id="empty-sandbox-grants"),
+    ],
+)
+def test_load_runner_sandbox_grants_defaults_to_no_grants(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_text: str | None
+) -> None:
+    """Hosts without ``runner.sandbox_grants`` grant nothing extra."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    if config_text is not None:
+        (tmp_path / "config.yaml").write_text(config_text, encoding="utf-8")
+
+    assert _load_runner_sandbox_grants_from_config() == ([], [])
+
+
+def test_load_runner_sandbox_grants_reads_absolute_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Configured grants keep their order and drop repeated entries."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "runner:\n"
+        "  sandbox_grants:\n"
+        "    read_paths: [/srv/example/repo/.git, /srv/example/config, /srv/example/repo/.git]\n"
+        "    write_paths: [/srv/example/cache]\n",
+        encoding="utf-8",
+    )
+
+    assert _load_runner_sandbox_grants_from_config() == (
+        ["/srv/example/repo/.git", "/srv/example/config"],
+        ["/srv/example/cache"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("grants_yaml", "message"),
+    [
+        pytest.param(" [/srv/example]", "runner.sandbox_grants must be a mapping", id="list"),
+        pytest.param(
+            "\n    write_files: [/srv/example/file]",
+            "runner.sandbox_grants.write_files is not supported",
+            id="unknown-key",
+        ),
+        pytest.param(
+            "\n    read_paths: /srv/example",
+            "runner.sandbox_grants.read_paths must be a list",
+            id="not-a-list",
+        ),
+        pytest.param(
+            "\n    read_paths: [relative/dir]",
+            "runner.sandbox_grants.read_paths entries must be absolute paths",
+            id="relative",
+        ),
+        pytest.param(
+            "\n    write_paths: ['~/cache']",
+            "runner.sandbox_grants.write_paths entries must be absolute paths",
+            id="home",
+        ),
+        pytest.param(
+            "\n    read_paths: ['']",
+            "runner.sandbox_grants.read_paths entries must be absolute paths",
+            id="empty",
+        ),
+        pytest.param(
+            "\n    read_paths: [42]",
+            "runner.sandbox_grants.read_paths entries must be absolute paths",
+            id="non-string",
+        ),
+        pytest.param(
+            "\n    write_paths: [{path: /srv/example/cache, copy_on_write: true}]",
+            "runner.sandbox_grants.write_paths entries must be absolute paths",
+            id="copy-on-write",
+        ),
+    ],
+)
+def test_load_runner_sandbox_grants_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, grants_yaml: str, message: str
+) -> None:
+    """Invalid host sandbox grants fail loud and name the offending field."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"runner:\n  sandbox_grants:{grants_yaml}\n", encoding="utf-8"
+    )
+
+    with pytest.raises(RuntimeError, match=message):
+        _load_runner_sandbox_grants_from_config()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(r"\srv\example\cache", id="no-drive"),
+        pytest.param(r"\cache\..\data", id="no-drive-parent"),
+        pytest.param(r"C:cache", id="drive-relative"),
+    ],
+)
+def test_load_runner_sandbox_grants_rejects_windows_paths_without_drive_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str
+) -> None:
+    """On Windows a grant must start at a drive root or UNC share, not just a backslash."""
+    monkeypatch.setattr("omnigent.runner._entry.IS_WINDOWS", True)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"runner:\n  sandbox_grants:\n    write_paths: ['{path}']\n", encoding="utf-8"
+    )
+
+    with pytest.raises(RuntimeError, match="write_paths entries must be absolute paths"):
+        _load_runner_sandbox_grants_from_config()
+
+
+def test_load_runner_sandbox_grants_reads_windows_drive_and_unc_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fully qualified Windows drive and UNC paths are valid host grants."""
+    monkeypatch.setattr("omnigent.runner._entry.IS_WINDOWS", True)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "runner:\n"
+        "  sandbox_grants:\n"
+        "    read_paths: ['C:\\srv\\example\\repo\\.git']\n"
+        "    write_paths: ['\\\\example-host\\share\\cache']\n",
+        encoding="utf-8",
+    )
+
+    assert _load_runner_sandbox_grants_from_config() == (
+        [r"C:\srv\example\repo\.git"],
+        [r"\\example-host\share\cache"],
+    )
+
+
 @pytest.mark.asyncio
 async def test_inactivity_monitor_requests_shutdown_when_idle() -> None:
     """Expired idle timeout requests graceful runner shutdown.
@@ -2351,6 +2609,408 @@ async def test_inactivity_monitor_requests_shutdown_when_idle() -> None:
     )
 
     assert shutdowns == ["shutdown"]
+
+
+_SOFT_HOLDS = frozenset({"background_agents", "pane_output", "native_turn_in_flight"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hold", "fresh_progress", "keeps_runner", "reaped"),
+    [
+        pytest.param("background_agents", False, False, True, id="stale-background-agents"),
+        pytest.param("pane_output", False, False, True, id="stale-pane-output"),
+        pytest.param("native_turn_in_flight", False, False, True, id="stale-native-turn"),
+        pytest.param("pane_output", True, False, False, id="fresh-progress"),
+        pytest.param("turn", False, False, False, id="hard-turn"),
+        pytest.param("human_wait", False, False, False, id="hard-human-wait"),
+        pytest.param("pane_output", False, True, False, id="excluded-or-attached"),
+    ],
+)
+async def test_inactivity_monitor_bounds_a_soft_hold_without_work_progress(
+    hold: str, fresh_progress: bool, keeps_runner: bool, reaped: bool
+) -> None:
+    """Only a soft hold with no work progress for the ceiling lets an idle runner go.
+
+    :param hold: Hold name the runner reports while idle.
+    :param fresh_progress: Whether work progress keeps arriving.
+    :param keeps_runner: Whether an attached client or the exclude list keeps it.
+    :param reaped: Whether the monitor requests shutdown.
+    :returns: None.
+    """
+    loop = asyncio.get_running_loop()
+    shutdowns: list[str] = []
+    task = asyncio.create_task(
+        _run_inactivity_monitor(
+            idle_timeout_s=0.01,
+            get_last_activity=lambda: loop.time() - 1.0,
+            has_active_work=lambda: True,
+            request_shutdown=lambda: shutdowns.append("shutdown"),
+            poll_interval_s=0.005,
+            get_hold=lambda: hold,
+            soft_holds=_SOFT_HOLDS,
+            idle_hold_max_s=0.05,
+            get_work_progress=(lambda: loop.time()) if fresh_progress else (lambda: None),
+            keeps_runner=lambda: keeps_runner,
+        )
+    )
+    if reaped:
+        await asyncio.wait_for(task, timeout=1.0)
+        assert shutdowns == ["shutdown"]
+        return
+    await asyncio.sleep(0.2)
+    assert shutdowns == []
+    assert not task.done()
+    task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_inactivity_monitor_keeps_a_soft_hold_when_the_ceiling_is_zero() -> None:
+    """``idle_hold_max_s: 0`` keeps the unbounded hold.
+
+    :returns: None.
+    """
+    loop = asyncio.get_running_loop()
+    shutdowns: list[str] = []
+    task = asyncio.create_task(
+        _run_inactivity_monitor(
+            idle_timeout_s=0.01,
+            get_last_activity=lambda: loop.time() - 1.0,
+            has_active_work=lambda: True,
+            request_shutdown=lambda: shutdowns.append("shutdown"),
+            poll_interval_s=0.005,
+            get_hold=lambda: "pane_output",
+            soft_holds=_SOFT_HOLDS,
+            idle_hold_max_s=0.0,
+            get_work_progress=lambda: None,
+        )
+    )
+    await asyncio.sleep(0.1)
+    assert shutdowns == []
+    task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_inactivity_monitor_logs_the_hold_once_and_the_reap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The monitor names the hold once while it holds, then again when it reaps.
+
+    :param caplog: Pytest log capture fixture.
+    :returns: None.
+    """
+    loop = asyncio.get_running_loop()
+    caplog.set_level("INFO", logger="omnigent.runner._entry")
+    await asyncio.wait_for(
+        _run_inactivity_monitor(
+            idle_timeout_s=0.01,
+            get_last_activity=lambda: loop.time() - 1.0,
+            has_active_work=lambda: True,
+            request_shutdown=lambda: None,
+            poll_interval_s=0.005,
+            get_hold=lambda: "pane_output",
+            soft_holds=_SOFT_HOLDS,
+            idle_hold_max_s=0.05,
+            get_work_progress=lambda: None,
+        ),
+        timeout=1.0,
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("kept up by pane_output hold" in message for message in messages) == 1
+    assert sum("only the pane_output hold" in message for message in messages) == 1
+
+
+def test_idle_hold_max_defaults_to_four_hours_and_zero_disables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``runner.idle_hold_max_s`` defaults to 4 h, ``0`` disables, and a negative value fails.
+
+    :param monkeypatch: Pytest environment patch fixture.
+    :param tmp_path: Isolated config home.
+    :returns: None.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    assert _load_runner_idle_hold_max_s_from_config() == 4 * 60 * 60
+    config = tmp_path / "config.yaml"
+    config.write_text("runner:\n  idle_hold_max_s: 0\n", encoding="utf-8")
+    assert _load_runner_idle_hold_max_s_from_config() == 0.0
+    config.write_text("runner:\n  idle_hold_max_s: 90\n", encoding="utf-8")
+    assert _load_runner_idle_hold_max_s_from_config() == 90.0
+    for bad in ("-1", "true", "soon"):
+        config.write_text(f"runner:\n  idle_hold_max_s: {bad}\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match=r"runner\.idle_hold_max_s"):
+            _load_runner_idle_hold_max_s_from_config()
+
+
+def test_exclude_list_keeps_a_listed_session_and_an_unreadable_list_keeps_all(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The host exclude list is re-read per call; a listed or unreadable one keeps the runner.
+
+    :param monkeypatch: Pytest environment patch fixture.
+    :param tmp_path: Isolated config home.
+    :returns: None.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    assert _runner_keeps_idle_session(["conv_a"]) is False
+    config.write_text("host:\n  replace_stale_runners_exclude: [conv_keep]\n", encoding="utf-8")
+    assert _runner_keeps_idle_session(["conv_a", "conv_keep"]) is True
+    assert _runner_keeps_idle_session(["conv_a"]) is False
+    config.write_text("host:\n  replace_stale_runners_exclude: conv_keep\n", encoding="utf-8")
+    assert _runner_keeps_idle_session(["conv_a"]) is True
+    config.write_text("host: [unterminated\n", encoding="utf-8")
+    assert _runner_keeps_idle_session(["conv_a"]) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["hold", "activity", "progress"])
+async def test_inactivity_monitor_rechecks_work_after_the_off_loop_keep_probe(
+    changed: str,
+) -> None:
+    """Work that starts while the keep probe runs is not reaped, whichever signal shows it.
+
+    Each case changes one signal during the first probe; later probes keep the
+    runner, so only the recheck after that first probe can request a shutdown.
+
+    :param changed: The one signal the probe changes, e.g. ``"hold"``.
+    :returns: None.
+    """
+    loop = asyncio.get_running_loop()
+    state: dict[str, Any] = {
+        "hold": "pane_output",
+        "activity": loop.time() - 1.0,
+        "progress": None,
+        "probes": 0,
+        "reads_after_probe": 0,
+    }
+    shutdowns: list[str] = []
+
+    def _probe() -> bool:
+        state["probes"] += 1
+        if state["probes"] > 1:
+            return True
+        time.sleep(0.05)
+        if changed == "hold":
+            state["hold"] = "pending_approvals"
+        elif changed == "activity":
+            state["activity"] = loop.time()
+        else:
+            state["progress"] = loop.time()
+        state["probe_done"] = True
+        return False
+
+    def _last_activity() -> float:
+        if state.get("probe_done"):
+            state["reads_after_probe"] += 1
+        return state["activity"]
+
+    task = asyncio.create_task(
+        _run_inactivity_monitor(
+            idle_timeout_s=0.01,
+            get_last_activity=_last_activity,
+            has_active_work=lambda: True,
+            request_shutdown=lambda: shutdowns.append(state["hold"]),
+            poll_interval_s=0.005,
+            get_hold=lambda: state["hold"],
+            soft_holds=_SOFT_HOLDS,
+            idle_hold_max_s=0.02,
+            get_work_progress=lambda: state["progress"],
+            keeps_runner=_probe,
+        )
+    )
+    # Two activity reads after the probe: its recheck ran and the loop went on.
+    await poll_until_async(lambda: state["reads_after_probe"] >= 2 or shutdowns, timeout_s=5)
+    task.cancel()
+    assert shutdowns == []
+
+
+class _StubDispatcher:
+    """Event dispatcher stand-in with a settable pending flag."""
+
+    def __init__(self, *, has_pending: bool = False) -> None:
+        self.has_pending = has_pending
+
+
+def _stub_app(
+    *,
+    hold: str | None,
+    attached: bool = False,
+    served: tuple[str, ...] = (),
+) -> Any:
+    """Return an app stand-in exposing the runner state the idle monitor reads."""
+    import types
+
+    return types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            active_work_hold=lambda: hold,
+            native_pane_has_attached_client=lambda: attached,
+            served_session_ids=lambda: set(served),
+        )
+    )
+
+
+def test_event_dispatch_is_a_hard_hold_ahead_of_the_app_hold() -> None:
+    """Undelivered event batches hold the runner even when the app only has a soft hold.
+
+    :returns: None.
+    """
+    app = _stub_app(hold="pane_output")
+    assert _app_active_work_hold(app, _StubDispatcher(has_pending=True)) == "event_dispatch"
+    assert _app_active_work_hold(app, _StubDispatcher()) == "pane_output"
+    assert _app_active_work_hold(_stub_app(hold=None), _StubDispatcher()) is None
+
+
+@pytest.mark.parametrize(
+    ("attached", "served", "primary", "excluded", "kept"),
+    [
+        pytest.param(True, (), None, "", True, id="attached-client"),
+        pytest.param(False, ("conv_pane",), None, "conv_pane", True, id="served-session-listed"),
+        pytest.param(False, (), "conv_primary", "conv_primary", True, id="primary-listed"),
+        pytest.param(False, ("conv_pane",), "conv_primary", "conv_other", False, id="unlisted"),
+    ],
+)
+def test_owner_keep_probe_reads_the_attached_client_and_served_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    attached: bool,
+    served: tuple[str, ...],
+    primary: str | None,
+    excluded: str,
+    kept: bool,
+) -> None:
+    """An attached client, or a served or primary session on the exclude list, keeps the runner.
+
+    :param monkeypatch: Pytest environment patch fixture.
+    :param tmp_path: Isolated config home.
+    :param attached: Whether a tmux client is attached.
+    :param served: Sessions the runner serves.
+    :param primary: The runner's primary session id.
+    :param excluded: Session id on the exclude list.
+    :param kept: Whether the runner is kept.
+    :returns: None.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", raising=False)
+    if primary:
+        monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", primary)
+    (tmp_path / "config.yaml").write_text(
+        f"host:\n  replace_stale_runners_exclude: [{excluded or 'conv_none'}]\n", encoding="utf-8"
+    )
+    app = _stub_app(hold="pane_output", attached=attached, served=served)
+    assert _app_keeps_idle_runner(app) is kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hold_max_s", "attached", "excluded", "pending", "reaped"),
+    [
+        pytest.param(0.05, False, "", False, True, id="ceiling-reaps"),
+        pytest.param(0.0, False, "", False, False, id="ceiling-off-keeps"),
+        pytest.param(0.05, True, "", False, False, id="attached-keeps"),
+        pytest.param(0.05, False, "conv_pane", False, False, id="excluded-keeps"),
+        pytest.param(0.05, False, "", True, False, id="event-dispatch-keeps"),
+    ],
+)
+async def test_idle_monitor_wiring_applies_the_ceiling_and_owner_probes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hold_max_s: float,
+    attached: bool,
+    excluded: str,
+    pending: bool,
+    reaped: bool,
+) -> None:
+    """The production monitor wiring reaps a stale soft hold unless the owner or work keeps it.
+
+    :param monkeypatch: Pytest environment patch fixture.
+    :param tmp_path: Isolated config home.
+    :param hold_max_s: ``runner.idle_hold_max_s`` passed to the wiring.
+    :param attached: Whether a tmux client is attached.
+    :param excluded: Session id on the exclude list.
+    :param pending: Whether event batches await an ACK.
+    :param reaped: Whether the runner requests shutdown.
+    :returns: None.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", raising=False)
+    (tmp_path / "config.yaml").write_text(
+        f"host:\n  replace_stale_runners_exclude: [{excluded or 'conv_none'}]\n", encoding="utf-8"
+    )
+    loop = asyncio.get_running_loop()
+    shutdowns: list[str] = []
+    task = _start_idle_monitor(
+        app=_stub_app(hold="pane_output", attached=attached, served=("conv_pane",)),
+        event_dispatcher=_StubDispatcher(has_pending=pending),
+        idle_timeout_s=0.01,
+        idle_hold_max_s=hold_max_s,
+        get_last_activity=lambda: loop.time() - 1.0,
+        get_work_progress=lambda: None,
+        request_shutdown=lambda: shutdowns.append("shutdown"),
+        name="test-idle-monitor",
+        poll_interval_s=0.005,
+    )
+    if reaped:
+        await asyncio.wait_for(task, timeout=1.0)
+        assert shutdowns == ["shutdown"]
+        return
+    await asyncio.sleep(0.2)
+    assert shutdowns == []
+    task.cancel()
+
+
+@pytest.mark.parametrize(
+    ("socket_exists", "outcome", "attached"),
+    [
+        pytest.param(False, None, False, id="socket-gone"),
+        pytest.param(True, "timeout", True, id="timeout-reads-attached"),
+        pytest.param(True, "oserror", True, id="oserror-reads-attached"),
+        pytest.param(True, "no-server", False, id="no-server-running"),
+        pytest.param(True, "tmux-error", True, id="live-server-error-reads-attached"),
+        pytest.param(True, "client", True, id="client-listed"),
+        pytest.param(True, "empty", False, id="no-client"),
+    ],
+)
+def test_a_failed_tmux_probe_reads_as_attached(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    socket_exists: bool,
+    outcome: str | None,
+    attached: bool,
+) -> None:
+    """Only tmux's own answer that nobody is attached counts as no client.
+
+    :param monkeypatch: Pytest environment patch fixture.
+    :param tmp_path: Directory holding the stand-in socket.
+    :param socket_exists: Whether the socket file exists.
+    :param outcome: How the ``tmux list-clients`` call ends.
+    :param attached: Expected result.
+    :returns: None.
+    """
+    import subprocess
+
+    from omnigent.native.native_cost_popup import tmux_client_attached
+
+    socket = tmp_path / "tmux.sock"
+    if socket_exists:
+        socket.touch()
+
+    def _run(*_args: object, **_kwargs: object) -> object:
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired("tmux", 5.0)
+        if outcome == "oserror":
+            raise OSError("no tmux")
+        results = {
+            "no-server": (1, "", "no server running on /tmp/x"),
+            "tmux-error": (1, "", "protocol version mismatch"),
+            "client": (0, "/dev/pts/1\n", ""),
+            "empty": (0, "", ""),
+        }
+        code, out, err = results[cast("str", outcome)]
+        return subprocess.CompletedProcess([], code, out, err)
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    assert tmux_client_attached(str(socket), "main") is attached
 
 
 @pytest.mark.asyncio
@@ -3438,6 +4098,41 @@ async def test_resolve_agent_spec_from_server_extracts_each_fetch_separately(
     ]
 
 
+async def test_resolve_agent_spec_from_server_applies_host_sandbox_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Grants from the host's config reach the sandbox of a server-fetched bundle."""
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    (config_home / "config.yaml").write_text(
+        "runner:\n  sandbox_grants:\n    read_paths: [/srv/example/repo/.git]\n",
+        encoding="utf-8",
+    )
+    bundle = bundle_files(
+        {
+            "config.yaml": (
+                b"spec_version: 1\nname: sandboxed-agent\n"
+                b"executor:\n  config:\n    harness: claude-sdk\n"
+                b"os_env:\n  type: caller_process\n"
+                b"  sandbox:\n    type: none\n    read_paths: [docs]\n"
+            )
+        }
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=bundle)),
+        base_url="http://server.test",
+    ) as client:
+        resolved = await _resolve_agent_spec_from_server(
+            client, _AgentSpecCache(tmp_path / "cache"), "ag_sandboxed", session_id="conv_test"
+        )
+
+    assert resolved is not None and resolved.spec.os_env is not None
+    assert resolved.spec.os_env.sandbox is not None
+    assert resolved.spec.os_env.sandbox.read_paths == ["docs", "/srv/example/repo/.git"]
+
+
 @pytest.mark.parametrize(
     "cached_config",
     [None, b"name: truncated-agent\n", b"spec_version: [\n", b"\xff"],
@@ -3792,7 +4487,7 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
         transport=httpx.MockTransport(_handler),
         base_url="http://server.test",
     ) as client:
-        with pytest.raises(RuntimeError, match="HTTP 429"):
+        with pytest.raises(AgentSpecFetchError, match="HTTP 429"):
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_throttled", session_id="conv_test"
             )
@@ -3802,10 +4497,10 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [401, 403, 500, 502])
+@pytest.mark.parametrize("status_code", [401, 403, 500, 502, None])
 async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     tmp_path: Path,
-    status_code: int,
+    status_code: int | None,
 ) -> None:
     """Auth and server failures are not reported as missing agents.
 
@@ -3823,6 +4518,8 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
         :returns: A response with ``status_code``.
         """
         assert request.url.path == "/v1/sessions/conv_test/agent/contents"
+        if status_code is None:
+            raise httpx.ConnectError("connection unavailable", request=request)
         return httpx.Response(status_code)
 
     async with httpx.AsyncClient(
@@ -3835,7 +4532,13 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
             )
 
     message = str(exc_info.value)
-    assert f"HTTP {status_code}" in message
+    assert isinstance(exc_info.value, AgentSpecFetchError) is (
+        status_code is None or status_code >= 500
+    )
+    if status_code is None:
+        assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
+    else:
+        assert f"HTTP {status_code}" in message
     assert "/v1/sessions/conv_test/agent/contents" in message
 
 

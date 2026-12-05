@@ -3,11 +3,17 @@
 The counters take each write's growth, so a metrics backend can chart tokens
 and USD over time without reading the database. Labels stay low-cardinality:
 model, token type, rate-limit window, the session's harness, host, agent and
-project names and its owner, never a session id.
+project names, its repo and its owner, never a session id.
+
+The ``reasoning`` token type is "of which": reasoning tokens are a subset of
+``output`` (which stays as the harness reported it), so summing every
+``token.type`` double-counts them. Harnesses that report no reasoning emit no
+``reasoning`` series.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
@@ -21,6 +27,9 @@ TOKENS_METRIC_NAME = "omnigent.usage.tokens"
 COST_METRIC_NAME = "omnigent.usage.cost"
 RATE_LIMIT_USED_METRIC_NAME = "omnigent.rate_limit.used_percent"
 RATE_LIMIT_RESETS_AT_METRIC_NAME = "omnigent.rate_limit.resets_at"
+BURN_RATE_TOKENS_METRIC_NAME = "omnigent.burn_rate.tokens_per_minute"
+BURN_RATE_COST_METRIC_NAME = "omnigent.burn_rate.cost_per_minute"
+CIRCUIT_BREAKER_EVENTS_METRIC_NAME = "omnigent.circuit_breaker.events"
 
 # ``session_usage`` token keys, mapped to their ``token.type`` label.
 _TOKEN_TYPES = {
@@ -28,7 +37,32 @@ _TOKEN_TYPES = {
     "cache_read_input_tokens": "cache_read",
     "cache_creation_input_tokens": "cache_creation",
     "output_tokens": "output",
+    # A subset of "output", not additional to it.
+    "reasoning_output_tokens": "reasoning",
 }
+
+_REPO_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+_REPO_FROM_WORKSPACE = re.compile(
+    rf"^(?:[a-z][a-z0-9+.-]*://(?:[^/@]+@)?[^/]+/|[^/@\s]+@[^:/\s]+:)"
+    rf"(?P<repo>{_REPO_NAME}/{_REPO_NAME})/?(?:#.*)?$"
+)
+
+
+def repo_from_workspace(workspace: str | None) -> str:
+    """
+    Reduce a repository workspace to its low-cardinality ``owner/name``.
+
+    :param workspace: A managed session's raw workspace, ``<url>[#<branch>]``,
+        e.g. ``"https://github.com/o/r.git#main"`` or
+        ``"git@github.com:o/r.git"``.
+    :returns: ``"o/r"``, or ``""`` when it is not a repository reference (never a
+        guess, e.g. a local path).
+    """
+    match = _REPO_FROM_WORKSPACE.match((workspace or "").strip())
+    if match is None:
+        return ""
+    repo = match.group("repo")
+    return repo.removesuffix(".git")
 
 
 @lru_cache(maxsize=1)
@@ -65,6 +99,7 @@ def record_usage_growth(
     role: str | None = None,
     pr: str | None = None,
     user: str | None = None,
+    repo: str | None = None,
 ) -> None:
     """
     Add one ``session_usage`` write's growth to the token and cost counters.
@@ -83,6 +118,8 @@ def record_usage_growth(
         none.
     :param user: The session owner's user id, e.g. ``"alice"``; ``unknown``
         when it has none.
+    :param repo: The session's repository as ``owner/name``, e.g. ``"o/r"``; empty
+        when it has none.
     """
     tokens, cost, _, _ = _instruments()
     labels = {
@@ -94,6 +131,7 @@ def record_usage_growth(
         "omnigent.role": role or "other",
         "omnigent.pr": pr or "",
         "omnigent.user": user or "unknown",
+        "omnigent.repo": repo or "",
     }
     for key, token_type in _TOKEN_TYPES.items():
         amount = growth.get(key)
@@ -126,3 +164,76 @@ def record_rate_limits(rate_limits: Mapping[str, Any]) -> None:
         used.set(float(snapshot["used_percent"]), labels)
         if snapshot.get("resets_at") is not None:
             resets_at.set(int(snapshot["resets_at"]), labels)
+
+
+@lru_cache(maxsize=1)
+def _burn_rate_instruments() -> tuple[Any, Any, Any]:
+    """Create the process-wide burn-rate and circuit-breaker instruments on first use."""
+    meter = otel_metrics.get_meter(_OTEL_METER_NAME)
+    return (
+        meter.create_gauge(
+            BURN_RATE_TOKENS_METRIC_NAME,
+            unit="{token}/min",
+            description="Token burn rate over the breaker's sliding window.",
+        ),
+        meter.create_gauge(
+            BURN_RATE_COST_METRIC_NAME,
+            unit="USD/min",
+            description="Priced spend rate over the breaker's sliding window.",
+        ),
+        meter.create_counter(
+            CIRCUIT_BREAKER_EVENTS_METRIC_NAME,
+            unit="{event}",
+            description="Circuit-breaker warnings, cuts, escalations and resumes.",
+        ),
+    )
+
+
+@telemetry_guarded
+def record_burn_rate(
+    *,
+    scope: str,
+    harness: str | None,
+    user: str | None,
+    window_minutes: float,
+    weighted_tokens: float,
+    raw_tokens: float,
+    usd: float,
+) -> None:
+    """
+    Set the burn-rate gauges from one window snapshot.
+
+    :param scope: ``"session"`` (a root session's spawn tree) or ``"user"`` (the fleet).
+    :param harness: The burning session's harness, e.g. ``"claude-native"``; ``None``
+        for the user fleet.
+    :param user: The owner's user id, e.g. ``"alice"``; ``unknown`` when it has none.
+    :param window_minutes: Window length the totals cover, e.g. ``10.0``.
+    :param weighted_tokens: Cache-weighted tokens in the window.
+    :param raw_tokens: Raw total tokens in the window.
+    :param usd: Priced spend in the window.
+    """
+    tokens, cost, _ = _burn_rate_instruments()
+    labels = {
+        "scope": scope,
+        "omnigent.harness": harness or "all",
+        "omnigent.user": user or "unknown",
+    }
+    minutes = max(window_minutes, 1e-9)
+    tokens.set(weighted_tokens / minutes, {**labels, "token_mode": "weighted"})
+    tokens.set(raw_tokens / minutes, {**labels, "token_mode": "raw"})
+    cost.set(usd / minutes, labels)
+
+
+@telemetry_guarded
+def record_circuit_breaker_event(*, action: str, signal: str, scope: str, mode: str) -> None:
+    """
+    Count one circuit-breaker event.
+
+    :param action: ``warn``, ``interrupt``, ``escalate_stop``, ``audit_trip`` or ``resume``.
+    :param signal: ``usd``, ``weighted_tokens``, ``raw_tokens``, ``quota_velocity`` or
+        ``retry_loop``.
+    :param scope: ``session`` or ``user``.
+    :param mode: ``audit`` or ``enforce``.
+    """
+    _, _, events = _burn_rate_instruments()
+    events.add(1, {"action": action, "signal": signal, "scope": scope, "mode": mode})

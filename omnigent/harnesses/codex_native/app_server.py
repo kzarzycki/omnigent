@@ -29,7 +29,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
 import tomlkit
 import websockets
@@ -39,6 +39,7 @@ from websockets.exceptions import ConnectionClosed
 
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
+from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -84,6 +85,11 @@ from omnigent.harnesses.codex_native.process_registry import (
     register_codex_native_process,
     unregister_codex_native_process,
 )
+from omnigent.harnesses.codex_native.shell_identity import (
+    IDENTITY_FILE_ENV_VAR,
+    identity_file_for_bridge_dir,
+    write_shell_identity,
+)
 from omnigent.harnesses.codex_native.stderr_diagnostics import (
     MAX_STDERR_RECORD_BYTES,
     CodexStderrDiagnostics,
@@ -94,7 +100,11 @@ from omnigent.harnesses.codex_native.timeouts import (
     APP_SERVER_READY_TIMEOUT_SECONDS as _APP_SERVER_READY_TIMEOUT_SECONDS,
 )
 from omnigent.inner import _proc
-from omnigent.inner._subprocess_lifecycle import subprocess_exited
+from omnigent.inner._subprocess_lifecycle import (
+    close_subprocess_transport,
+    subprocess_exited,
+    terminate_subprocess,
+)
 from omnigent.inner.codex_executor import (
     _CODEX_ROUTER_HOOK_MODULE,
     _clean_codex_env,
@@ -317,58 +327,146 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
-#: The keep marks a scheduled run worth reading, and nobody watches a scheduled run.
-#: The question only posts a card, and a prompt before it would block the turn.
-#: The rest only read session and agent state, and under auto_review each ask
-#: is a reviewer model call. The list settles a dead runner's stale status, as
-#: every reader's list does. ``sys_read_inbox`` marks messages read, so it asks.
-#: Automation mutations still require Omnigent's server-side human approval.
-_FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
-    "sys_session_rename",
-    "sys_session_keep",
-    "sys_ask_user_question",
-    "sys_read_answer",
-    "sys_resolve_question",
-    "sys_session_get_info",
-    "sys_session_get_history",
-    "sys_session_list",
-    "sys_agent_list",
-    "sys_agent_get",
-    "sys_scheduled_task_create",
-    "sys_scheduled_task_update",
-)
+#: Relay tools codex withholds from pre-approval even in a Smart Routing
+#: session, mapped to each exclusion's reason. Codex only pre-approves the
+#: minimal framework, read-only session/agent discovery, question-card, and
+#: server-gated schedule-upsert tools; every shell-running, policy-changing,
+#: destructive, cross-session, browser, mutation, or non-framework tool still
+#: requires approval in codex.
+CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    "sys_files_download": "Reads workspace files into the file store; requires approval in codex.",
+    "sys_files_list": "Reads workspace files into the file store; requires approval in codex.",
+    "sys_files_upload": "Reads workspace files into the file store; requires approval in codex.",
+    # Desktop browser control
+    "browser_check": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_click": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_drag": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_go_back": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_go_forward": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_hover": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_navigate": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_press_key": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_reload": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_screenshot": "Inspects the user's desktop browser; requires approval in codex.",
+    "browser_scroll": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_select_option": "Drives the user's desktop browser; requires approval in codex.",
+    "browser_snapshot": "Inspects the user's desktop browser; requires approval in codex.",
+    "browser_tabs": "Controls the user's desktop browser tabs; requires approval in codex.",
+    "browser_type": "Types into the user's desktop browser; requires approval in codex.",
+    # Terminal / shell-running
+    "sys_terminal_launch": "Shell-running tool; requires interactive approval in codex.",
+    "sys_terminal_send": "Sends shell input to a running terminal; requires approval in codex.",
+    "sys_terminal_close": "Destructive terminal termination; requires approval in codex.",
+    "sys_terminal_read": "Reads terminal output; outside codex's framework pre-approval set.",
+    "sys_terminal_list": "Lists terminals; outside codex's framework pre-approval set.",
+    # Policy management
+    "sys_add_policy": "Policy-changing tool; requires interactive approval in codex.",
+    "sys_policy_registry": "Inspects policy registry; outside codex's framework pre-approval set.",
+    # Destructive, permission, cross-session, and metadata mutations/reads
+    "sys_session_close": "Destructive session close requires interactive approval in codex.",
+    "sys_session_stop": "Interrupts or stops another session; requires approval in codex.",
+    "sys_session_resolve_elicitation": (
+        "Resolves another session's approval prompt; requires approval in codex."
+    ),
+    "sys_session_share": "Changes session access permissions; requires approval in codex.",
+    "sys_session_message": "Dispatches a turn to another session; requires approval in codex.",
+    "sys_session_update": "Mutates session organization metadata; requires approval in codex.",
+    "sys_session_link_pr": "Mutates session PR metadata; requires approval in codex.",
+    "sys_session_subscribe": "Subscribes to another session's events; requires approval in codex.",
+    "sys_session_unsubscribe": "Mutates session event subscriptions; requires approval in codex.",
+    "sys_session_subscriptions": (
+        "Lists session subscriptions; outside codex's framework pre-approval set."
+    ),
+    "sys_project_update": "Mutates project metadata; requires approval in codex.",
+    "sys_project_list": "Lists projects; outside codex's framework pre-approval set.",
+    "sys_scheduled_task_delete": (
+        "Destructive scheduled-task deletion; requires approval in codex."
+    ),
+    "sys_scheduled_task_list": (
+        "Lists scheduled tasks; outside codex's framework pre-approval set."
+    ),
+    "sys_reminder_set": "Schedules a future session continuation; requires approval in codex.",
+    "update_comment": "Mutates review comments; requires approval in codex.",
+    "list_comments": "Reads review comments; outside codex's framework pre-approval set.",
+    # Async execution, task cancellation, workspace writes, model discovery, desktop UI
+    "sys_call_async": "Dispatches asynchronous tool execution; requires approval in codex.",
+    "sys_cancel_async": "Destructively cancels running async work; requires approval in codex.",
+    "sys_cancel_task": "Destructively cancels running tasks; requires approval in codex.",
+    "sys_agent_download": "Writes an agent bundle to the workspace; requires approval in codex.",
+    "sys_list_models": "Reads host model catalog; outside codex's framework pre-approval set.",
+    "sys_advise_models": "Queries model advisor; outside codex's framework pre-approval set.",
+    "sys_host_list": "Lists owned hosts; outside codex's framework pre-approval set.",
+    "sys_host_inspect_workspace": (
+        "Inspects host workspace metadata; outside codex's framework pre-approval set."
+    ),
+    "sys_host_read_file": (
+        "Reads files from an owned host or session; outside codex's framework pre-approval set."
+    ),
+    "ui_open_file": "Opens a file in the desktop UI; requires approval in codex.",
+    # Owner inbox
+    "sys_user_inbox_post": "Posts directly to the owner's inbox; requires approval in codex.",
+    "sys_user_inbox_list": "Reads owner inbox items; outside codex's framework pre-approval set.",
+    # Long-term memory & Hindsight
+    "memory_delete": "Destructive long-term memory deletion; requires approval in codex.",
+    "memory_write": "Mutates persistent long-term memory; requires approval in codex.",
+    "memory_get": "Reads long-term memory; outside codex's framework pre-approval set.",
+    "memory_list": "Lists long-term memory; outside codex's framework pre-approval set.",
+    "memory_search": "Searches long-term memory; outside codex's framework pre-approval set.",
+    "hindsight_retain": "Mutates persistent Hindsight memory; requires approval in codex.",
+    "hindsight_recall": "Reads Hindsight memory; outside codex's framework pre-approval set.",
+    "hindsight_reflect": (
+        "Queries Hindsight reflection; outside codex's framework pre-approval set."
+    ),
+    # Session journal & workflows
+    "sys_journal_write_note": "Mutates the session journal; requires approval in codex.",
+    "sys_journal_write_plan": "Mutates the session journal plan; requires approval in codex.",
+    "sys_journal_write_status": "Mutates session journal status; requires approval in codex.",
+    "sys_journal_read": "Reads session journal; outside codex's framework pre-approval set.",
+    "sys_workflow_save": "Mutates persisted workflows; requires approval in codex.",
+    "sys_workflow_request_input": "Requests workflow input; requires approval in codex.",
+    "sys_workflow_load": "Loads workflow definitions; outside codex's framework pre-approval set.",
+    "sys_workflow_list": "Lists workflow definitions; outside codex's framework pre-approval set.",
+    # Host skills
+    "load_skill": "Loads host skills; outside codex's framework pre-approval set.",
+    "read_skill_file": "Reads host skill files; outside codex's framework pre-approval set.",
+    # Gadgets
+    **dict.fromkeys(
+        sorted(GADGET_TOOL_NAMES),
+        "Gadget tools create, edit and publish gadgets; requires approval in codex.",
+    ),
+}
 
-#: Additionally pre-approved for an auto-harness Smart Routing session, whose
-#: spawns the router may move onto the counterpart harness family: these four
-#: carry out that cross-harness redirect end to end — discover the agent, start
-#: the routed child, deliver the task, collect its result. Without the last one
-#: the redirect stalls on an approval prompt nobody is watching. A plain or
-#: pinned session can never receive a redirect, so it gets none of them and its
-#: approval surface stays a plain codex session's. Mirrors the claude-native
-#: ``_ROUTED_SPAWN_ALLOWED_TOOLS`` gate.
-_ROUTED_SPAWN_APPROVED_TOOLS: tuple[str, ...] = (
-    "sys_session_create",
-    "sys_agent_list",
-    "sys_session_send",
-    "sys_read_inbox",
-)
+#: Relay tools a plain (non-routed) codex session withholds from pre-approval,
+#: mapped to each exclusion's reason. Smart Routing sessions pre-approve the
+#: cross-harness redirect tools (create/send/read_inbox) so routed spawns do
+#: not stall on an interactive prompt nobody is watching.
+CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
+    **CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS,
+    "sys_session_create": "Plain codex sessions prompt before spawning a child session.",
+    "sys_session_send": "Plain codex sessions prompt before dispatching a child turn.",
+    "sys_read_inbox": "Marks inbox messages read, so plain codex sessions prompt.",
+}
 
 
 def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
     """
     Name the Omnigent tools this session pre-approves in codex.
 
+    Derived from the shared native relay tool registry minus codex's explicit
+    exclusion set.
+
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
-        which also needs the cross-harness redirect toolkit.
+        which also pre-approves the cross-harness redirect toolkit.
     :returns: Tool names, in the order their approval tables are written.
     """
-    if not routed_spawns:
-        return _FRAMEWORK_APPROVED_TOOLS
-    # dict.fromkeys drops sys_agent_list's repeat: a TOML table can't be written twice.
-    return tuple(dict.fromkeys((*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)))
+    from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
+
+    excluded = (
+        CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS
+        if routed_spawns
+        else CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS
+    )
+    return native_relay_auto_approve_tools(exclude=excluded)
 
 
 def _codex_mcp_server_config_section(
@@ -1039,7 +1137,14 @@ def _inject_mcp_server_config(
         else tomlkit.document()
     )
     # Replace, rather than merge, so deleted servers and fields do not survive.
-    servers = {name: config for name, config in mcp_servers.items() if name != "omnigent"}
+    servers = {
+        name: copy.deepcopy(config) for name, config in mcp_servers.items() if name != "omnigent"
+    }
+    # The inventory is the user's raw config: give the servers the host resolved their
+    # finished headers again, or this replacement would undo the private copy's.
+    from omnigent.host.mcp_secrets import overlay_codex_servers
+
+    overlay_codex_servers(servers)
     document.pop("mcp_servers", None)
     if servers:
         document["mcp_servers"] = servers
@@ -1315,16 +1420,46 @@ def is_unreadable_thread_error(exc: BaseException) -> bool:
     return False
 
 
+class _StdioConnection:
+    """Line-delimited transport for a dedicated app-server process."""
+
+    close_code = None
+    close_reason = None
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self.write_lock = asyncio.Lock()
+
+    async def send(self, message: str) -> None:
+        assert self.process.stdin is not None
+        async with self.write_lock:
+            self.process.stdin.write(message.encode() + b"\n")
+            await self.process.stdin.drain()
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        assert self.process.stdout is not None
+        while line := await self.process.stdout.readline():
+            yield line.decode()
+
+    async def close(self) -> None:
+        try:
+            await terminate_subprocess(
+                self.process, terminate_timeout=2, kill_timeout=2, label="Codex voice app-server"
+            )
+        finally:
+            close_subprocess_transport(self.process)
+
+
 class CodexAppServerClient:
     """JSON-RPC client for a Codex app-server.
 
-    Connects via Unix socket (``socket_path``) or TCP websocket
-    (``ws_url``). Exactly one must be provided.
+    Connects via Unix socket, TCP websocket, or a dedicated stdio subprocess.
 
     :param socket_path: App-server Unix socket path, e.g.
         ``"/tmp/codex.sock"``.
     :param ws_url: App-server WebSocket URL, e.g.
         ``"ws://127.0.0.1:9876"``.
+    :param stdio_process: Dedicated app-server process using stdin and stdout.
     :param client_name: App-server client name for the initialize
         handshake, e.g. ``"omnigent-codex-native"``.
     """
@@ -1335,13 +1470,17 @@ class CodexAppServerClient:
         *,
         ws_url: str | None = None,
         client_name: str = "omnigent",
+        stdio_process: asyncio.subprocess.Process | None = None,
     ) -> None:
-        if socket_path is None and ws_url is None:
-            raise ValueError("CodexAppServerClient requires socket_path or ws_url")
+        if socket_path is None and ws_url is None and stdio_process is None:
+            raise ValueError("CodexAppServerClient requires a socket, websocket, or stdio process")
         self._socket_path = socket_path
         self._ws_url = ws_url
         self._client_name = client_name
-        self._ws: ClientConnection | None = None
+        self._stdio_process = stdio_process
+        self._ws: ClientConnection | _StdioConnection | None = (
+            _StdioConnection(stdio_process) if stdio_process is not None else None
+        )
         self._reader_task: asyncio.Task[None] | None = None
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
         # ``None`` marks the end of the event stream (reader exited).
@@ -1355,7 +1494,9 @@ class CodexAppServerClient:
 
         :returns: None.
         """
-        if self._ws_url is not None:
+        if self._stdio_process is not None:
+            self._ws = _StdioConnection(self._stdio_process)
+        elif self._ws_url is not None:
             self._ws = await websockets.connect(
                 self._ws_url,
                 max_size=_MAX_WEBSOCKET_MESSAGE_SIZE_BYTES,
@@ -2214,11 +2355,14 @@ async def prepare_codex_provider_config(
     source_home: Path | None = None,
     client_surface: str | None = None,
     app_server_command: tuple[str, ...] = (),
+    allow_discovery: bool = True,
 ) -> list[str]:
     """Materialize provider config, attributing gateway providers Codex inherits.
 
     Credentials are materialized first so they stay out of process arguments. Codex
     resolves inherited providers itself only when Omnigent didn't pick the provider.
+
+    :param allow_discovery: Whether the prepared worker permits the loopback probe.
     """
     overrides = materialize_codex_provider_config(
         codex_home,
@@ -2228,6 +2372,9 @@ async def prepare_codex_provider_config(
         client_surface=client_surface,
     )
     if not _codex_may_inherit_provider(overrides, app_server_command):
+        return overrides
+    if not allow_discovery:
+        _logger.info("Codex provider attribution skipped: discovery requires loopback access")
         return overrides
     executable, *launch_args = app_server_command or (codex_path,)
     try:
@@ -2728,6 +2875,56 @@ class CodexNativeAppServer:
     certificate_failure: CertificateFailure | None = field(default=None, init=False)
     _stderr_diagnostics: CodexStderrDiagnostics | None = field(default=None, init=False)
 
+    def _mcp_launch_context(self) -> tuple[Sequence[str], Path]:
+        """Resolve only supported strict-mode commands before inspecting CLI config."""
+        from omnigent.config import global_config_path
+        from omnigent.host.harness_startup import (
+            env_wrapper_chdir,
+            env_wrapper_command,
+            env_wrapper_environment,
+        )
+        from omnigent.mcp_disabled_servers import McpStrictModeError
+        from omnigent.mcp_inheritance import resolve_mcp_inheritance
+
+        configured = self.app_server_command or (self.codex_path,)
+        executable = configured[0]
+        args = list(configured[1:])
+        cwd = self.cwd
+        if resolve_mcp_inheritance("codex-native").inherit:
+            return tuple(args), cwd
+
+        def refuse() -> NoReturn:
+            raise McpStrictModeError(
+                "codex-native",
+                global_config_path(),
+                "unresolved app-server launch context",
+                problem=(
+                    "strict MCP discovery requires Codex directly or a supported env wrapper "
+                    "that preserves the session's private CODEX_HOME"
+                ),
+            )
+
+        if Path(executable).name == "env":
+            env = {**self.env, "CODEX_HOME": str(self.codex_home)}
+            wrapper = env_wrapper_environment(executable, args, env)
+            command = env_wrapper_command(executable, args, env)
+            if wrapper is None or command is None:
+                refuse()
+            changed = env_wrapper_chdir(executable, args, env)
+            if changed is not None:
+                cwd = (cwd / changed).resolve()
+            effective = dict(env) if wrapper.inherit else {}
+            for name in wrapper.unset:
+                effective.pop(name, None)
+            effective.update(wrapper.variables)
+            home = effective.get("CODEX_HOME")
+            if not home or (cwd / home).resolve() != self.codex_home.resolve():
+                refuse()
+            executable, args = command
+        if Path(executable).name != "codex" and executable != self.codex_path:
+            refuse()
+        return tuple(args), codex_workspace_roots(args, cwd)[0]
+
     async def _spawn_app_server_process(self, resolved_listen: str) -> None:
         """
         Spawn one app-server attempt, for the initial launch or a silent-start respawn.
@@ -2967,12 +3164,14 @@ class CodexNativeAppServer:
             plan_codex_launch,
         )
 
+        mcp_launch_args, mcp_launch_cwd = self._mcp_launch_context()
         mcp_plan = plan_codex_launch(
             self.config_overrides,
             executor="codex-native",
             active_harnesses=self.active_harnesses,
             codex_home=self.codex_home,
-            cwd=self.cwd,
+            cwd=mcp_launch_cwd,
+            launch_args=mcp_launch_args,
         )
         self.config_overrides = list(mcp_plan.config_overrides)
         await self._spawn_app_server_process(resolved_listen)
@@ -4403,6 +4602,8 @@ def build_codex_native_server(
     reconcile_process_registry: bool = True,
     terminal_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
+    thinking_summaries: bool = False,
+    autocompact_tokens: int | None = None,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -4463,6 +4664,10 @@ def build_codex_native_server(
     :param terminal_launch_args: Original CLI options used to select the Codex
         config-file profile (distinct from the Databricks routing profile)
         and the ``--add-dir`` roots the app-server owns.
+    :param thinking_summaries: Ask the model for detailed reasoning summaries
+        (:func:`codex_reasoning_summary_overrides`).
+    :param autocompact_tokens: Optional central auto-compaction token cap passed
+        as ``-c model_auto_compact_token_limit=<tokens>`` unless overridden.
     :returns: Configured app-server process wrapper.
     :raises ImportError: If no Codex CLI is available.
     :raises OSError: If Databricks routing was requested but no
@@ -4479,12 +4684,19 @@ def build_codex_native_server(
         )
     env = _clean_codex_env()
     # The app-server runs the agent's shell; its tools read which session called them.
-    # ponytail: fixed at app-server launch, so a native /clear rotation keeps the old
-    # session's names; per-thread env (Codex shell_environment_policy.set) lifts it.
+    # ponytail: these two are fixed at app-server launch, so a native /clear rotation
+    # leaves them naming the old session. The identity file named below follows the
+    # rotation; per-thread env (Codex shell_environment_policy.set) would lift this.
     if primary_session_id:
         env[PRIMARY_SESSION_ID_ENV_VAR] = primary_session_id
     if session_id:
         env[SESSION_ID_ENV_VAR] = session_id
+        write_shell_identity(
+            bridge_dir,
+            session_id=session_id,
+            primary_session_id=primary_session_id or session_id,
+        )
+        env[IDENTITY_FILE_ENV_VAR] = str(identity_file_for_bridge_dir(bridge_dir))
     config_overrides: list[str] = []
     pinned_model = model
     if profile is not None:
@@ -4513,7 +4725,16 @@ def build_codex_native_server(
             for item in (env.get("OTEL_RESOURCE_ATTRIBUTES"), otel_key_values(otel_attributes))
             if item
         )
+    config_overrides.extend(
+        codex_autocompact_overrides(
+            autocompact_tokens,
+            terminal_launch_args=terminal_launch_args,
+            existing_overrides=config_overrides,
+        )
+    )
     config_overrides.extend(codex_model_window_overrides(terminal_launch_args))
+    if thinking_summaries:
+        config_overrides.extend(codex_reasoning_summary_overrides(terminal_launch_args))
     if bypass_sandbox:
         # Mirror the --remote TUI's --dangerously-bypass-approvals-and-sandbox
         # on the app-server threads: never prompt for approval, and run
@@ -5475,6 +5696,55 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+def codex_autocompact_overrides(
+    autocompact_tokens: int | None,
+    *,
+    terminal_launch_args: Sequence[str] | None = None,
+    existing_overrides: Sequence[str] = (),
+) -> list[str]:
+    """Return ``model_auto_compact_token_limit=<tokens>`` unless explicitly overridden.
+
+    Leaves Codex's built-in compaction threshold untouched when
+    *autocompact_tokens* is ``None`` or invalid, and yields to any explicit
+    ``model_auto_compact_token_limit`` already present in *terminal_launch_args*
+    or *existing_overrides*.
+    """
+    from omnigent.autocompact import CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY, parse_autocompact_tokens
+
+    parsed = parse_autocompact_tokens(autocompact_tokens, source="codex autocompact_tokens")
+    if parsed is None:
+        return []
+    for override in (*existing_overrides, *codex_model_window_overrides(terminal_launch_args)):
+        key, sep, _ = override.partition("=")
+        if sep and key.strip() == CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY:
+            return []
+    return [f"{CODEX_AUTOCOMPACT_TOKEN_LIMIT_KEY}={parsed}"]
+
+
+_CODEX_REASONING_SUMMARY_KEY = "model_reasoning_summary"
+
+
+def codex_reasoning_summary_overrides(terminal_launch_args: Sequence[str] | None) -> list[str]:
+    """Return the app-server overrides that ask for detailed reasoning summaries.
+
+    The launch args' own ``model_reasoning_summary`` follows the default, so the
+    user's value wins (Codex applies ``-c`` overrides in order).
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["-c", 'model_reasoning_summary="concise"']``.
+    :returns: ``-c`` assignment strings, e.g. ``['model_reasoning_summary="detailed"']``.
+    """
+    overrides = [f'{_CODEX_REASONING_SUMMARY_KEY}="detailed"']
+    user_values = [
+        raw_value
+        for key, raw_value in _codex_config_assignments(terminal_launch_args)
+        if key == _CODEX_REASONING_SUMMARY_KEY
+    ]
+    if user_values:
+        overrides.append(f"{_CODEX_REASONING_SUMMARY_KEY}={user_values[-1]}")
+    return overrides
+
+
 def codex_mcp_tool_approval_overrides(
     terminal_launch_args: Sequence[str] | None,
 ) -> list[str]:
@@ -6098,6 +6368,7 @@ def build_codex_remote_args(
     codex_cli_version: tuple[int, int, int] | None = None,
     bypass_sandbox: bool = False,
     bypass_hook_trust: bool = False,
+    configured_codex_args: tuple[str, ...] = (),
 ) -> list[str]:
     """
     Build Codex CLI args for an app-server-backed TUI session.
@@ -6142,7 +6413,7 @@ def build_codex_remote_args(
         ``('model="databricks-gpt-5-5"', 'model_provider="omnigent_databricks"')``.
         Each is emitted as a ``-c <value>`` global flag. Empty for a
         plain Codex-login launch that needs no provider routing.
-    :param codex_cli_version: Probed app-server CLI version. Before 0.154,
+    :param codex_cli_version: Probed CLI version of the Codex the TUI runs. Before 0.154,
         preserve permission flags because a remote TUI can reapply its own
         defaults on attach. ``None`` uses the 0.154+ compatible arguments.
     :param bypass_sandbox: When ``True`` for a fresh thread or a pre-0.154
@@ -6163,6 +6434,9 @@ def build_codex_remote_args(
         user to answer the prompt. Default ``False`` for interactive
         ``omnigent codex`` sessions where the user faces the terminal and
         can accept hooks normally.
+    :param configured_codex_args: Codex args from the harness config that
+        lead the argv verbatim, e.g. ``("--sandbox", "danger-full-access")``.
+        A resume that omits permission args strips them from these too.
     :returns: Codex argv tail after the executable.
     """
     # The runner owns the app-server and the TUI ``--remote`` attach it appends
@@ -6192,13 +6466,29 @@ def build_codex_remote_args(
     if thread_id is None:
         # Codex refuses --add-dir with --remote; app-server startup writes
         # those roots into the private config (see CodexNativeAppServer.start).
-        return [*override_args, *without_codex_add_dirs(passthrough), "--remote", remote_url]
+        return [
+            *configured_codex_args,
+            *override_args,
+            *without_codex_add_dirs(passthrough),
+            "--remote",
+            remote_url,
+        ]
     if not codex_remote_resume_omits_permission_args(codex_cli_version):
-        return [*override_args, *passthrough, "resume", "--remote", remote_url, thread_id]
+        return [
+            *configured_codex_args,
+            *override_args,
+            *passthrough,
+            "resume",
+            "--remote",
+            remote_url,
+            thread_id,
+        ]
     # Codex rejects explicit permission overrides on remote resume, even
     # when they match the app-server policy. config_overrides went to server
     # startup; codex_args went to preload's thread/resume call.
-    resume_args = _strip_codex_resume_permission_args((*override_args, *passthrough))
+    resume_args = _strip_codex_resume_permission_args(
+        (*configured_codex_args, *override_args, *passthrough)
+    )
     return [*resume_args, "resume", "--remote", remote_url, thread_id]
 
 

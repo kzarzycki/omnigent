@@ -1,14 +1,17 @@
 // Tests for usePullRequests' pure helpers: the 404 → "update your host" classifier, the
 // payload normalizer (and that the info fetch applies it), the poll interval, and label edits.
 
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyPullRequestLabelChange,
   applyPullRequestReviewerChange,
   computeLinkedPullRequestPollInterval,
+  computePanelPullRequestPollInterval,
   computePullRequestPollInterval,
   fetchPullRequestInfo,
   normalizePullRequestInfo,
+  pollAcceptsCachedAnswer,
   pullRequestNotFoundReason,
   type PullRequestAccount,
   type PullRequestAuth,
@@ -264,6 +267,75 @@ describe("fetchPullRequestInfo", () => {
   });
 });
 
+describe("fetchPullRequestInfo's allow_cached", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is sent only when the caller polls", async () => {
+    const fetchMock = vi.fn<typeof fetch>(
+      async () => new Response(JSON.stringify({ object: "session.github.info" }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const prUrl = "https://github.com/org/repo/pull/1";
+    await fetchPullRequestInfo("conv", prUrl);
+    await fetchPullRequestInfo("conv", prUrl, undefined, true);
+    await fetchPullRequestInfo("conv", undefined, undefined, true);
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls[0]).toMatch(/\?pr_url=[^&]+$/);
+    expect(urls[1]).toMatch(/\?pr_url=[^&]+&allow_cached=true$/);
+    expect(urls[2]).toMatch(/\/resources\/github\?allow_cached=true$/);
+  });
+});
+
+describe("pollAcceptsCachedAnswer", () => {
+  const key = ["github-info", "conv"];
+  const info = { object: "session.github.info", available: true } as PullRequestInfo;
+
+  const prInfoStaleTime = 30_000;
+
+  function polledQuery(refetchInterval: number | false, staleTime = prInfoStaleTime) {
+    const client = new QueryClient();
+    client.setQueryData(key, info);
+    const observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: () => info,
+      staleTime,
+      refetchInterval,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    const query = client.getQueryCache().find<PullRequestInfo>({ queryKey: key, exact: true })!;
+    return { query, unsubscribe };
+  }
+
+  it("accepts a poll of data that is still fresh", () => {
+    const { query, unsubscribe } = polledQuery(10_000);
+    expect(pollAcceptsCachedAnswer(query, query.state.dataUpdatedAt + 10_000)).toBe(true);
+    unsubscribe();
+  });
+
+  it("reads the forge now after an invalidation, for stale data, or without a poller", () => {
+    const polled = polledQuery(10_000);
+    // Mount, focus and reopen refetches run only once data is stale.
+    expect(pollAcceptsCachedAnswer(polled.query, polled.query.state.dataUpdatedAt + 30_000)).toBe(
+      false,
+    );
+    // Refresh, the turn-end refetch and edits invalidate before they refetch.
+    polled.query.invalidate();
+    expect(pollAcceptsCachedAnswer(polled.query, polled.query.state.dataUpdatedAt)).toBe(false);
+    polled.unsubscribe();
+
+    // A 30 s list row polls once its data is stale, so each of its polls reads fresh.
+    const row = polledQuery(30_000);
+    expect(pollAcceptsCachedAnswer(row.query, row.query.state.dataUpdatedAt + 30_000)).toBe(false);
+    expect(pollAcceptsCachedAnswer(row.query, row.query.state.dataUpdatedAt + 32_000)).toBe(false);
+    row.unsubscribe();
+
+    const resting = polledQuery(false);
+    expect(pollAcceptsCachedAnswer(resting.query, resting.query.state.dataUpdatedAt)).toBe(false);
+    resting.unsubscribe();
+    expect(pollAcceptsCachedAnswer(undefined)).toBe(false);
+  });
+});
+
 describe("computePullRequestPollInterval", () => {
   const checks = (over: Partial<PullRequestChecks> = {}): PullRequestChecks => ({
     passing: 0,
@@ -412,6 +484,32 @@ describe("computePullRequestPollInterval", () => {
     expect(
       computePullRequestPollInterval(ready({ pr: { ...merged, comments_partial: true } })),
     ).toBe(5_000);
+  });
+
+  it("polls a tracking panel fast while something changes and slowly once settled", () => {
+    const tracked = (over: Partial<PullRequestInfo> = {}) =>
+      ready({ tracking_available: true, ...over });
+    const open = ready().pr!;
+    // Settled, merged or closed: a new link can still appear, so rest at 30 s, not 10 s.
+    expect(computePanelPullRequestPollInterval(tracked())).toBe(30_000);
+    for (const state of ["MERGED", "CLOSED"]) {
+      expect(computePanelPullRequestPollInterval(tracked({ pr: { ...open, state } }))).toBe(30_000);
+    }
+    // Waiting for a PR: the turn-end refresh shows the agent's own PR sooner.
+    expect(computePanelPullRequestPollInterval(tracked({ pr: null }))).toBe(30_000);
+    // Checks running or setup unresolved: 10 s, never faster.
+    const running = { ...open, checks: { ...open.checks, pending: 1 } };
+    expect(computePanelPullRequestPollInterval(tracked({ pr: running }))).toBe(10_000);
+    // Setup unresolved: the runner sends no PR then, and the user may fix it any moment.
+    expect(computePanelPullRequestPollInterval(tracked({ authenticated: false, pr: null }))).toBe(
+      10_000,
+    );
+    expect(
+      computePanelPullRequestPollInterval(tracked({ available: false, repo: null, pr: null })),
+    ).toBe(10_000);
+    // A host without tracking keeps the plain rule.
+    expect(computePanelPullRequestPollInterval(ready())).toBe(false);
+    expect(computePanelPullRequestPollInterval(undefined)).toBe(5_000);
   });
 
   it("rests once there is nothing left to watch", () => {

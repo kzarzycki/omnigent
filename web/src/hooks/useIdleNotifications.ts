@@ -27,13 +27,14 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
 // conversation. Notifications follow the same rule — anything that needs
 // attention notifies, except the conversation you're actively looking at.
 //
-// Notifications are on by default — there's no settings toggle. In a plain
-// browser the Web Notifications API still requires a permission grant, so we
-// request it once, lazily, off the first genuine user gesture (prompting on
-// load gets downgraded to Chrome's "quiet UI" and silently never appears).
-// Granting permission is the opt-in; denying it is respected and never
-// re-prompted. Under the Electron desktop shell the OS notification path
-// manages permission, so that gate doesn't apply.
+// Notifications default to `"all"` (turn completions + question/approval cards)
+// and can be filtered per device via Settings → General → Notifications (`"all"`,
+// `"questions"`, or `"off"`). In a plain browser the Web Notifications API still
+// requires a permission grant, so we request it once, lazily, off the first
+// genuine user gesture (prompting on load gets downgraded to Chrome's "quiet UI"
+// and silently never appears). Granting permission is the opt-in; denying it is
+// respected and never re-prompted. Under the Electron desktop shell the OS
+// notification path manages permission, so that gate doesn't apply.
 
 import { useEffect, useRef } from "react";
 import { useNavigate } from "@/lib/routing";
@@ -60,7 +61,9 @@ import {
   detectNewElicitations,
 } from "@/lib/idleTransitions";
 import { isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
+import { type NotificationMode, useNotificationMode } from "@/lib/notificationPreferences";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
+import { isInMutedProject, isSessionMuted, useMutedProjects } from "@/lib/sessionMute";
 
 const IDLE_BODY = "Agent finished and is ready for your input.";
 const ELICITATION_BODY = "Agent is asking for your input.";
@@ -76,8 +79,9 @@ const IDLE_SETTLE_MS = 10_000;
  * first user gesture, then removes itself. Only prompts when the grant is
  * still `default` (never re-asks after grant or denial).
  */
-function useLazyPermissionRequest(): void {
+function useLazyPermissionRequest(enabled: boolean): void {
   useEffect(() => {
+    if (!enabled) return;
     if (getNotificationPermission() !== "default") return;
     const handler = () => {
       void requestNotificationPermission();
@@ -89,7 +93,7 @@ function useLazyPermissionRequest(): void {
       window.removeEventListener("pointerdown", handler);
       window.removeEventListener("keydown", handler);
     };
-  }, []);
+  }, [enabled]);
 }
 
 /** True when the app window currently has focus (SSR-safe default true). */
@@ -152,8 +156,15 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // then reporting back) into one beep. Cleared when the user views the session
   // or it drops off the list, so a later finish can notify again.
   const notifiedSessions = useRef<Set<string>>(new Set());
+  // Each session's own last observed mute, kept after a row leaves the list so a
+  // preview still loading for a muted session stays silent. Project mutes are read live.
+  const mutedSessions = useRef<Set<string>>(new Set());
 
-  useLazyPermissionRequest();
+  const notificationMode = useNotificationMode();
+  const notificationModeRef = useRef<NotificationMode>(notificationMode);
+  notificationModeRef.current = notificationMode;
+
+  useLazyPermissionRequest(notificationMode !== "off");
 
   // Keep `activeConversationId` readable from the focus listener (mounted once)
   // without re-subscribing on every navigation.
@@ -226,7 +237,13 @@ export function useIdleNotifications(activeConversationId?: string): void {
       windowFocusedRef.current = true;
       const convs = latestConversations.current;
       if (convs === null) return;
-      const next = computeUnreadBadgeIds(convs, activeIdRef.current, true, isConversationUnseen);
+      const next = computeUnreadBadgeIds(
+        convs,
+        activeIdRef.current,
+        true,
+        isConversationUnseen,
+        notificationModeRef.current,
+      );
       pushBadge(next, convs);
     };
     const onBlur = () => {
@@ -255,7 +272,15 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // recompute the dock badge from the current list so it agrees with the
   // dot immediately, without waiting for the next conversations poll.
   const unseenTick = useUnseenTick();
+  // Muting a project changes no row, so the badge recomputes on it directly.
+  const mutedProjects = useMutedProjects();
   useEffect(() => {
+    // Switching away from "all" cancels any deferred turn-end cues immediately.
+    if (notificationMode !== "all") {
+      const timers = idleNotifyTimers.current;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    }
     const convs = latestConversations.current;
     if (convs === null) return;
     const next = computeUnreadBadgeIds(
@@ -263,10 +288,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
       activeIdRef.current,
       windowFocusedRef.current,
       isConversationUnseen,
+      notificationMode,
     );
     pushBadge(next, convs);
-    // pushBadge and the focus state are refs; rerun only when the map changes.
-  }, [unseenTick]);
+    // pushBadge and the focus state are refs; rerun only when the map, mutes, or mode change.
+  }, [unseenTick, mutedProjects, notificationMode]);
 
   useEffect(() => {
     // Still loading — don't compute a badge from an absent list (and don't
@@ -275,6 +301,10 @@ export function useIdleNotifications(activeConversationId?: string): void {
     if (data === undefined) return;
     const conversations = data.pages.flatMap((page) => page.data);
     latestConversations.current = conversations;
+    for (const conversation of conversations) {
+      if (isSessionMuted(conversation)) mutedSessions.current.add(conversation.id);
+      else mutedSessions.current.delete(conversation.id);
+    }
 
     // Badge first, before the empty-list bail below: an empty list must
     // still send 0 so a stale nonzero badge clears.
@@ -283,6 +313,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
       activeConversationId,
       windowFocusedRef.current,
       isConversationUnseen,
+      notificationModeRef.current,
     );
     pushBadge(unread, conversations);
 
@@ -325,42 +356,59 @@ export function useIdleNotifications(activeConversationId?: string): void {
 
     // A session is "actively viewed" — and thus suppressed — only when the
     // window is focused AND it's the open conversation.
-    if (grantedOrNative) {
-      for (const conversation of idle) {
-        if (windowFocused && conversation.id === activeConversationId) continue;
-        // Skip sessions whose runner is offline. When nothing is actively
-        // running, the only thing that flips a session to a terminal status is
-        // the server reconciling a dead-runner session (a stale `running`
-        // dropping to `failed`/`idle`) — not a real "your agent finished"
-        // moment, so it must not beep. This is the phantom beep that fired
-        // after the app sat idle with only stale background sessions left.
-        // `undefined` connectivity is treated as online so we never
-        // over-suppress a genuine completion.
-        if (conversation.runner_online === false) continue;
-        const id = conversation.id;
-        // Already beeped for this session and the user hasn't viewed it since —
-        // don't beep again for another finish (no new banner increments). This
-        // is what collapses an async task's multiple turn-ends into one beep.
-        if (notifiedSessions.current.has(id)) continue;
-        // Defer: a turn-end notifies only if the session is STILL idle after
-        // the settle window (a step-by-step agent resumes before then, which
-        // the resume loop above cancels). Re-arm if one was already pending.
-        const existing = timers.get(id);
-        if (existing !== undefined) clearTimeout(existing);
-        timers.set(
-          id,
-          setTimeout(() => {
-            timers.delete(id);
-            // Re-check suppression at fire time — the user may have opened the
-            // session (or refocused the window) during the settle window.
-            if (windowFocusedRef.current && id === activeIdRef.current) return;
-            // Mark it beeped so a later finish stays silent until the user has
-            // viewed this session.
-            notifiedSessions.current.add(id);
-            // Agent's final words as the body when fetchable, else IDLE_BODY.
-            notifyWithPreview(conversation, navigateRef.current);
-          }, IDLE_SETTLE_MS),
-        );
+    if (grantedOrNative && notificationModeRef.current !== "off") {
+      if (notificationModeRef.current === "all") {
+        for (const conversation of idle) {
+          if (windowFocused && conversation.id === activeConversationId) continue;
+          // Skip sessions whose runner is offline. When nothing is actively
+          // running, the only thing that flips a session to a terminal status is
+          // the server reconciling a dead-runner session (a stale `running`
+          // dropping to `failed`/`idle`) — not a real "your agent finished"
+          // moment, so it must not beep. This is the phantom beep that fired
+          // after the app sat idle with only stale background sessions left.
+          // `undefined` connectivity is treated as online so we never
+          // over-suppress a genuine completion.
+          if (conversation.runner_online === false) continue;
+          const id = conversation.id;
+          // Already beeped for this session and the user hasn't viewed it since —
+          // don't beep again for another finish (no new banner increments). This
+          // is what collapses an async task's multiple turn-ends into one beep.
+          if (notifiedSessions.current.has(id)) continue;
+          // Defer: a turn-end notifies only if the session is STILL idle after
+          // the settle window (a step-by-step agent resumes before then, which
+          // the resume loop above cancels). Re-arm if one was already pending.
+          const existing = timers.get(id);
+          if (existing !== undefined) clearTimeout(existing);
+          timers.set(
+            id,
+            setTimeout(() => {
+              timers.delete(id);
+              // Re-check suppression at fire time — the user may have opened the
+              // session (or refocused the window), changed the notification filter,
+              // or muted it during the settle window.
+              // A project mute changes no row, so it's read live for the session's latest row.
+              if (windowFocusedRef.current && id === activeIdRef.current) return;
+              const suppressedNow = () =>
+                notificationModeRef.current !== "all" ||
+                mutedSessions.current.has(id) ||
+                isInMutedProject(
+                  latestConversations.current?.find((row) => row.id === id) ?? conversation,
+                );
+              if (suppressedNow()) return;
+              // Mark it beeped so a later finish stays silent until the user has
+              // viewed this session.
+              notifiedSessions.current.add(id);
+              // Agent's final words as the body when fetchable, else IDLE_BODY.
+              // Muting or switching away from "all" while the preview loads still silences it.
+              notifyWithPreview(
+                conversation,
+                navigateRef.current,
+                suppressedNow,
+                notifiedSessions.current,
+              );
+            }, IDLE_SETTLE_MS),
+          );
+        }
       }
       for (const conversation of newElicitations) {
         if (windowFocused && conversation.id === activeConversationId) continue;
@@ -451,8 +499,14 @@ function notify(
 function notifyWithPreview(
   conversation: Conversation,
   navigate: ReturnType<typeof useNavigate>,
+  muted: () => boolean,
+  notified: Set<string>,
 ): void {
   void fetchLastAssistantText(conversation.id).then((preview) => {
+    if (muted()) {
+      notified.delete(conversation.id);
+      return;
+    }
     notify(conversation, preview ?? IDLE_BODY, navigate);
   });
 }

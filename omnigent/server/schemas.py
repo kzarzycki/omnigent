@@ -42,6 +42,7 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import StartupInputOptions
+from omnigent.host_capabilities import is_capability_tag
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.util.uuid import normalize_uuid
@@ -841,6 +842,30 @@ class SessionResourcePaginatedList(BaseModel):
     first_id: str | None = None
     last_id: str | None = None
     has_more: bool = False
+
+
+class TerminalShellState(BaseModel):
+    """Whether a session terminal runs anything besides its login shell.
+
+    Only what a close confirmation needs: never a pid, an argument or another process.
+    """
+
+    state: Literal["idle", "busy", "unknown"] = Field(
+        description="`idle`: only the login shell runs, with no other process; a loop of "
+        "shell builtins still reads idle. `busy`: something else does. `unknown`: it "
+        "couldn't be told in time, or the terminal doesn't run a shell; treat it as busy."
+    )
+    foreground: str | None = Field(
+        default=None,
+        description="When busy, the foreground job's command name, e.g. `vim`; cleaned and "
+        "at most 32 characters. Null when it can't be told.",
+    )
+    background_jobs: int | None = Field(
+        default=None,
+        ge=0,
+        description="When busy, how many other jobs run. Null when jobs can't be told apart, "
+        "as in a sandboxed pane.",
+    )
 
 
 # ── Conversations ───────────────────────────────────────────────
@@ -1747,8 +1772,28 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         ``"auto"`` (approval cards) or ``"bypassPermissions"`` (no card for a
         request no TOOL_CALL policy decided; a policy deny still denies), which
         reaches its ``HARNESS_ACP_PERMISSION_MODE``; a session another session
-        creates can use ``bypassPermissions`` only when its creator runs in
-        it too. ``None`` keeps the agent's mode.
+        creates can use a mode only when it is no looser than the agent's
+        default. ``None`` gives the agent's default.
+    :param created_by_session_id: Optional session that launched this one from
+        outside a tool call (e.g. a host script), recorded as its creator so it can
+        message back. The caller must own that session; ignored for tool-created
+        sessions, whose creator is the orchestration source.
+    :param cloud_environment_id: Optional Claude cloud environment id for an
+        ACP cloud agent (``acp:claude-cloud``), e.g. ``"env_01AbCdEfGhIjKlMn"``. The
+        cloud session starts in that environment; a malformed id or another harness
+        is a 400. Overrides the project's ``config.cloud_environment_id`` default.
+    :param remote_url: Optional git remote URL for an ACP cloud agent
+        (``acp:claude-cloud``), e.g. ``"https://github.com/org/repo"`` or
+        ``"git@github.com:org/repo.git"``. Forwarded via ``session/new`` ``_meta``
+        so the cloud session clones the repository directly without a local checkout.
+        Overrides the project's ``config.remote_url`` (or ``config.repository.url``) default.
+    :param cloud_ref: Optional git branch, tag, ref, or commit SHA for an ACP
+        cloud agent (``acp:claude-cloud``), e.g. ``"main"`` or ``"refs/heads/feature"``.
+        Forwarded via ``session/new`` ``_meta``. Overrides the project's
+        ``config.cloud_ref`` (or ``config.repository.branch``) default.
+    :param needs: Optional capability tags the target host must have, e.g.
+        ``["os:macos", "tool:xcode"]``. Needs a ``host_id``; a host missing one is
+        refused with the missing tags named. ``None`` or empty places as before.
     :param model_override: Optional per-session LLM model override to
         persist at create time, e.g. ``"databricks-claude-sonnet-4-6"``.
         Set by ``sys_session_send``'s per-dispatch ``model`` arg so the
@@ -1830,12 +1875,29 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
+    created_by_session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    cloud_environment_id: str | None = Field(default=None, min_length=1, max_length=128)
+    remote_url: str | None = Field(default=None, min_length=1, max_length=512)
+    cloud_ref: str | None = Field(default=None, min_length=1, max_length=256)
+    needs: list[str] | None = Field(default=None, max_length=64)
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
+
+    @field_validator("needs")
+    @classmethod
+    def _check_needs(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        bad = [t for t in value if not is_capability_tag(t)]
+        if bad:
+            raise ValueError(
+                f"needs must be lowercase namespaced tags such as 'os:macos'; got {bad!r}"
+            )
+        return sorted(set(value))
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2312,6 +2374,8 @@ class ModelUsage(BaseModel):
         cache, e.g. ``8000``. ``None`` when not recorded.
     :param cache_creation_input_tokens: Cumulative tokens written to the
         prompt cache, e.g. ``2000``. ``None`` when not recorded.
+    :param reasoning_output_tokens: Of ``output_tokens``, the reasoning tokens,
+        e.g. ``900``. A subset, not additional. ``None`` when the harness reports none.
     :param total_cost_usd: Cumulative USD spend attributed to this model,
         e.g. ``0.42``. Present **only when this model's turns were priced**
         (same "priced ⟺ key present" contract as the session total); ``None``
@@ -2324,6 +2388,7 @@ class ModelUsage(BaseModel):
     total_tokens: int | None = None
     cache_read_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
     total_cost_usd: float | None = None
 
 
@@ -2468,6 +2533,12 @@ class SessionResponse(BaseModel):
         family instead of inferring it from the model string (which
         is wrong when the agent declares no model). ``None`` when
         the agent cannot be looked up.
+    :param permission_mode: The permission mode the session is in, in its
+        harness's vocabulary, e.g. ``"auto"`` or ``"approve-for-me"`` (the
+        names ``sys_session_create`` takes). Follows a switch made while it
+        runs to a mode that keeps approval; a mode that skips approval shows
+        only when the session's launch settings select it. ``None`` when the
+        harness has no permission modes or the mode cannot be told.
     :param model_override: Per-session LLM model override,
         e.g. ``"claude-opus-4-7"``. ``None`` means no override is
         active (the agent's ``llm_model`` applies). Set via
@@ -2518,6 +2589,9 @@ class SessionResponse(BaseModel):
         seed their cost indicator on resume without waiting for the
         next ``session.usage`` SSE event.
         Also ``None`` when ``usage_included`` is ``False``.
+    :param cost_hidden: ``True`` when the operator set ``OMNIGENT_HIDE_COST``;
+        clients then clear any cached cost instead of keeping it. ``None``
+        otherwise.
     :param usage_by_model: Per-model breakdown of the same subtree usage,
         keyed by the raw harness model id, e.g.
         ``{"claude-sonnet-4-6": ModelUsage(input_tokens=12000, ...)}``.
@@ -2531,9 +2605,10 @@ class SessionResponse(BaseModel):
         them with a separate ``GET /v1/sessions/{id}`` using
         ``include_usage=true``, ``include_items=false``,
         ``include_liveness=false``, and ``refresh_state=false``.
-    :param native_usage_baseline: Own cumulative token baseline for Pi and Codex
-        side chats, excluding descendants. Available even when display usage
-        aggregation is skipped; ``None`` for other harnesses or older servers.
+    :param native_usage_baseline: Own cumulative usage baseline for Pi, Claude
+        native and Codex side chats, excluding descendants. Available even when
+        display usage aggregation is skipped; ``None`` for other harnesses or
+        older servers.
     :param last_task_error: Error details from the most recently
         failed task. Only present when ``status == "failed"`` and
         the task stored an error. Lets clients display the failure
@@ -2664,15 +2739,18 @@ class SessionResponse(BaseModel):
     root_conversation_id: str | None = None
     llm_model: str | None = None
     harness: str | None = None
+    permission_mode: str | None = None
     model_override: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     share_workspace_files: bool = False
     context_window: int | None = None
+    compaction_window: int | None = None
     last_total_tokens: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_cost_usd: float | None = None
+    cost_hidden: bool | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
     usage_included: bool = True
     native_usage_baseline: NativeUsageBaseline | None = None
@@ -2835,6 +2913,7 @@ class UpdateSessionRequest(BaseModel):
 
     runner_id: str | None = None
     family_pinned: bool | None = None
+    nest_source_id: str | None = None
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
     labels: dict[str, str] | None = None
     reasoning_effort: str | None = None
@@ -3475,7 +3554,8 @@ class WorkflowStep(BaseModel):
     :param id: Stable step ID, e.g. ``"build"``: lowercase letters, digits,
         ``-`` and ``_``, starting with a letter or digit; at most 64 characters.
     :param name: One line of at most 80 characters, e.g. ``"Build"``.
-    :param goal: What the step achieves, at most 300 characters, or ``None``.
+    :param goal: The step's description in Markdown, e.g. what it reads, does and
+        produces, or ``None``.
     :param depends_on: IDs of the steps that must be done before it.
     """
 
@@ -3491,13 +3571,19 @@ class WorkflowSummary(BaseModel):
     """
     A saved workflow as a list page returns it, without its steps.
 
-    :param id: Workflow ID, a bare 32-character hex UUID.
+    :param id: Workflow ID, bare 32-character hex.
     :param object: Discriminator; always ``"workflow"``.
     :param name: One line, unique among the owner's workflows.
     :param description: What the workflow is for.
     :param created_at: Unix epoch seconds when it was saved.
     :param updated_at: Unix epoch seconds of the last write.
     :param is_draft: Derived from whether the saved plan has no steps.
+    :param viewer_role: ``"owner"``, or ``"viewer"`` for someone it is shared with, who
+        may view, run and copy it but not change it.
+    :param owner_display_name: The owner's name for a viewer; ``None`` for the owner.
+    :param shareable: Whether the workflow itself can be shared where the server shares
+        workflows (``/v1/info`` ``workflow_sharing``); ``False`` for one whose grants
+        the server cannot keep.
     """
 
     id: str
@@ -3507,6 +3593,9 @@ class WorkflowSummary(BaseModel):
     created_at: int
     updated_at: int
     is_draft: bool = False
+    viewer_role: Literal["owner", "viewer"] = "owner"
+    owner_display_name: str | None = None
+    shareable: bool = True
 
 
 class WorkflowObject(WorkflowSummary):
@@ -3516,7 +3605,8 @@ class WorkflowObject(WorkflowSummary):
     :param steps: The workflow's graph.
     :param planning_session_id: The conversation for proposing revisions, separate from runs.
     :param description_source: The planning conversation's journal entry for the proposal
-        the description was saved from, until the description is written otherwise.
+        the description was saved from or kept over, until the description is written
+        otherwise.
     """
 
     steps: list[WorkflowStep]
@@ -3543,6 +3633,23 @@ class WorkflowList(BaseModel):
     last_id: str | None = None
     next_cursor: str | None = None
     has_more: bool = False
+
+
+class SharedWorkflowList(BaseModel):
+    """
+    One page of the workflows other people shared with the caller, for
+    ``GET /v1/workflows/shared``, ordered by ID.
+
+    :param object: Discriminator; always ``"list"``.
+    :param data: The page's workflows, without their steps, each with ``viewer_role``
+        ``"viewer"`` and its owner's ``owner_display_name``.
+    :param next_cursor: Pass it as ``after`` for the next page; ``None`` on the last
+        page. A page can be short, even empty, while it is set.
+    """
+
+    object: Literal["list"] = "list"
+    data: list[WorkflowSummary] = Field(default_factory=list)
+    next_cursor: str | None = None
 
 
 class WorkflowRunProgress(BaseModel):
@@ -3576,6 +3683,18 @@ class WorkflowRunStarter(BaseModel):
     title: str
 
 
+class WorkflowRunAutomation(BaseModel):
+    """
+    The automation whose scheduled run started a workflow run.
+
+    :param id: The automation's ID, e.g. ``"0123456789abcdef0123456789abcdef"``.
+    :param name: Its name, e.g. ``"Nightly triage"``.
+    """
+
+    id: str
+    name: str
+
+
 class WorkflowRun(BaseModel):
     """
     One run of a saved workflow: a session that started it.
@@ -3591,6 +3710,8 @@ class WorkflowRun(BaseModel):
     :param session_status: The session's status, ``"idle"``, ``"running"`` or
         ``"failed"``, including active direct sub-agents.
     :param background_work_running: Whether background work outlives the session's turn.
+    :param sandbox_launching: Whether the session's sandbox is still launching, so
+        the run is starting; ``False`` once it is up and for a failed launch.
     :param archived: Whether the session is archived.
     :param progress: Where the run's steps stand.
     :param steps: The latest plan's steps within this invocation.
@@ -3600,6 +3721,8 @@ class WorkflowRun(BaseModel):
         ``None`` for someone else's workflow or a deleted one.
     :param started_by: The session that started it, when another session did
         and the caller can read that session.
+    :param automation: The automation whose scheduled run started its session,
+        when the caller owns that automation or it is shared with them.
     :param descendant_runs: The first page of the workflow runs below this one:
         those of the sessions its session started while it was current, then
         theirs, each right after the run that started it. Empty on the runs
@@ -3622,12 +3745,14 @@ class WorkflowRun(BaseModel):
     is_current: bool = False
     session_status: Literal["idle", "running", "failed"]
     background_work_running: bool = False
+    sandbox_launching: bool = False
     archived: bool = False
     progress: WorkflowRunProgress
     steps: list[WorkflowStep] = Field(default_factory=list)
     statuses: list[SessionJournalEntry] = Field(default_factory=list)
     workflow_name: str | None = None
     started_by: WorkflowRunStarter | None = None
+    automation: WorkflowRunAutomation | None = None
     descendant_runs: list[WorkflowRun] = Field(default_factory=list)
     descendant_run_count: int = 0
     descendant_runs_cursor: str | None = None
@@ -3679,7 +3804,8 @@ class UpdateWorkflowRequest(BaseModel):
     :param expected_description: Apply ``description`` only while the stored
         description is still this text, so one written meanwhile stays.
     :param description_source: The journal entry ID of the planning-chat proposal
-        ``description`` comes from; a description written without one clears it.
+        ``description`` was saved from or kept over; a description written without one
+        clears it.
     :param steps: New steps, replacing the old ones.
     :param planning_session_id: The private owned session for iterating on the plan.
     """
@@ -4043,6 +4169,9 @@ class SessionMessageItem(_SessionItemCommon):
         preserved user input; omitted when ``False``.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
+    :param sender_session_id: Verified source session ID populated
+        server-side on ``session_message`` orchestration events; omitted
+        when unset.
     :param interrupted: ``True`` for a partial assistant response from an
         interrupted turn; omitted when ``False``.
     :param stream_message_id: Native live-preview stream finalized by this
@@ -4060,6 +4189,7 @@ class SessionMessageItem(_SessionItemCommon):
     is_meta: bool = False
     user_authored: bool = False
     subagent_return_id: str | None = None
+    sender_session_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
     phase: str | None = None
@@ -4199,6 +4329,93 @@ class SideChatList(BaseModel):
     has_more: bool = False
 
 
+class ChildUsage(BaseModel):
+    """
+    One child CLI run's usage, recorded under its parent session.
+
+    A child run is a CLI (e.g. ``codex``, ``agy``) the session's agent started in
+    its own VM, which Omnigent cannot see otherwise. It is reported by
+    ``POST /v1/sessions/{session_id}/child-usage`` and listed under the parent
+    in ``GET /v1/usage``; it is never part of the parent's own ``cost_usd`` or
+    ``models`` rows.
+
+    :param key: The run's idempotency key, e.g. ``"verify-1"``.
+    :param harness: The CLI, e.g. ``"codex"``.
+    :param model: The model it ran, or ``None`` when unknown.
+    :param input_tokens: Input tokens when reported, else ``None``.
+    :param output_tokens: Output tokens when reported, else ``None``.
+    :param total_tokens: Total tokens (input + output when both were
+        reported without a total), or ``None`` when no count was.
+    :param cost_usd: The CLI's own cost, or the server's catalog price; ``None``
+        when neither exists (unpriced, not free).
+    :param session_id: The session that holds the entry; set on a report's
+        child rows, which may come from a sub-agent session of the listed one.
+    """
+
+    key: str
+    harness: str
+    model: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    cost_usd: float | None = None
+    session_id: str | None = None
+
+
+class ChildUsageRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{session_id}/child-usage``.
+
+    At least one token count or ``cost_usd`` is required.
+
+    :param key: Idempotency key for the child run (1-64 chars of
+        ``[A-Za-z0-9._:-]``); a repeated key replaces its entry.
+    :param harness: The CLI, e.g. ``"codex"``.
+    :param model: The model it ran; needed to price tokens server-side.
+    :param input_tokens: Input tokens, when known.
+    :param output_tokens: Output tokens, when known.
+    :param total_tokens: Total tokens, when that is all the CLI prints.
+    :param cost_usd: Cost the CLI printed, when it did; used as given.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
+    harness: str = Field(min_length=1, max_length=64, pattern=r"\S")
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    input_tokens: int | None = Field(default=None, ge=0, le=10**12)
+    output_tokens: int | None = Field(default=None, ge=0, le=10**12)
+    total_tokens: int | None = Field(default=None, ge=0, le=10**12)
+    cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False, le=10**9)
+
+    @model_validator(mode="after")
+    def _has_usage(self) -> ChildUsageRequest:
+        if all(
+            value is None
+            for value in (self.input_tokens, self.output_tokens, self.total_tokens, self.cost_usd)
+        ):
+            raise ValueError(
+                "one of input_tokens, output_tokens, total_tokens, cost_usd is required"
+            )
+        return self
+
+
+class ChildUsageResponse(BaseModel):
+    """
+    Response of ``POST /v1/sessions/{session_id}/child-usage``.
+
+    :param session_id: The parent session the entry was recorded under.
+    :param child: The stored entry.
+    :param replaced: ``True`` when the key was already recorded and its entry
+        was replaced, so the run still counts once.
+    """
+
+    object: Literal["child_usage"] = "child_usage"
+    session_id: str
+    child: ChildUsage
+    replaced: bool = False
+
+
 class SessionUsage(BaseModel):
     """
     One session's rolled-up LLM spend for the ``GET /v1/usage`` report.
@@ -4223,22 +4440,24 @@ class SessionUsage(BaseModel):
     :param updated_at: Unix epoch seconds of last activity.
     :param title: Optional human-readable title.
     :param cost_usd: Authoritative cumulative USD spend for this session's
-        subtree.
+        subtree, or ``None`` when no model in it has a known price.
     :param models: Per-model recorded cost, keyed by the raw harness model
-        id (e.g. ``{"claude-opus-4-8": 14.03}``). Empty when no per-model
-        cost was recorded. May not sum to ``cost_usd`` (see above).
+        id (e.g. ``{"claude-opus-4-8": 14.03}``); ``None`` for a model whose
+        tokens were recorded but has no known price. Empty when nothing was
+        recorded. May not sum to ``cost_usd`` (see above).
     """
 
     id: str
     created_at: int
     updated_at: int
     title: str | None = None
-    cost_usd: float = 0.0
-    models: dict[str, float] = Field(default_factory=dict)
+    cost_usd: float | None = None
+    models: dict[str, float | None] = Field(default_factory=dict)
     harness: str | None = None
     other_harnesses: list[str] | None = None
     llm_model: str | None = None
     agent_name: str | None = None
+    child_usage: list[ChildUsage] = Field(default_factory=list)
 
 
 class DailyCost(BaseModel):
@@ -4280,6 +4499,92 @@ class UsageReport(BaseModel):
     total_cost_usd: float = 0.0
     daily_costs: list[DailyCost] = Field(default_factory=list)
     sessions: list[SessionUsage] = Field(default_factory=list)
+
+
+class TelemetryModelUsage(BaseModel):
+    """Tokens and cost one model accounts for across the report's sessions."""
+
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cost_usd: float | None = None
+    sessions: int = 0
+
+
+class TelemetrySessionUsage(BaseModel):
+    """One session's own recorded usage (not its subtree's)."""
+
+    cost_usd: float | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    by_model: dict[str, TelemetryModelUsage] = Field(default_factory=dict)
+
+
+class TelemetrySession(BaseModel):
+    """One session (root or sub-agent) in a tree the window touched."""
+
+    id: str
+    parent_id: str | None = None
+    root_id: str
+    title: str | None = None
+    created_at: int
+    updated_at: int
+    archived: bool = False
+    agent: str | None = None
+    harness: str | None = None
+    host: str | None = None
+    workspace: str | None = None
+    live_status: str | None = None
+    sub_agent_name: str | None = None
+    labels: dict[str, str] = Field(default_factory=dict)
+    items: int = 0
+    turns: int = 0
+    compactions: int = 0
+    inherited_items: int = 0
+    tool_calls: dict[str, int] = Field(default_factory=dict)
+    usage: TelemetrySessionUsage = Field(default_factory=TelemetrySessionUsage)
+    subscribes_to: list[str] = Field(default_factory=list)
+
+
+class TelemetryScheduledTask(BaseModel):
+    """One scheduled task and its runs scheduled inside the window."""
+
+    id: str
+    name: str
+    state: str
+    workspace: str | None = None
+    runs: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    skipped: int = 0
+    last_error: str | None = None
+
+
+class TelemetrySidebar(BaseModel):
+    """Unarchived top-level sessions, and how many scheduled runs created."""
+
+    unarchived: int = 0
+    from_scheduled_tasks: int = 0
+
+
+class UsageTelemetry(BaseModel):
+    """
+    What the ``omnigent-telemetry`` report reads, aggregated in the server.
+
+    ``GET /v1/usage/telemetry`` — see the route's docstring for the shape.
+    """
+
+    object: Literal["usage_telemetry"] = "usage_telemetry"
+    since: int
+    until: int
+    daily_cost: list[DailyCost] = Field(default_factory=list)
+    models: list[TelemetryModelUsage] = Field(default_factory=list)
+    sessions: list[TelemetrySession] = Field(default_factory=list)
+    scheduled_tasks: list[TelemetryScheduledTask] = Field(default_factory=list)
+    sidebar: TelemetrySidebar = Field(default_factory=TelemetrySidebar)
+    truncated: list[str] = Field(default_factory=list)
 
 
 # ── Permissions ────────────────────────────────────────────────────
@@ -4560,6 +4865,9 @@ class SessionUsageEvent(_SSEEventBase):
     :param context_window: Resolved window in tokens (e.g. 200_000
         normally, 1_000_000 with ``opus[1m]`` / ``sonnet[1m]``).
         ``None`` on a tokens-only broadcast.
+    :param compaction_window: Token count at which the session auto-compacts
+        (see :mod:`omnigent.context_fill`), e.g. ``800_000`` for a 1M window at
+        the default 0.8 ratio. ``None`` when the window is unknown.
     :param total_cost_usd: Cumulative session spend in USD after this
         update, e.g. ``0.42`` — the server-computed total the
         cost-budget policy gates on. Present **only when the session
@@ -4568,6 +4876,8 @@ class SessionUsageEvent(_SSEEventBase):
         so the client keeps its prior value (the snapshot seeds the
         initial "—" for an unpriced session). Once a session is priced
         the total only grows, so it never reverts to unpriced.
+    :param cost_hidden: ``True`` when the operator set ``OMNIGENT_HIDE_COST``,
+        telling the client to clear a cached cost rather than keep it.
     :param usage_by_model: Per-model breakdown of the same subtree usage
         after this update, keyed by raw harness model id, e.g.
         ``{"claude-sonnet-4-6": ModelUsage(input_tokens=12000, ...)}``.
@@ -4584,8 +4894,55 @@ class SessionUsageEvent(_SSEEventBase):
     conversation_id: str
     context_tokens: int | None = None
     context_window: int | None = None
+    compaction_window: int | None = None
     total_cost_usd: float | None = None
+    cost_hidden: bool | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
+
+
+class SessionCircuitBreakerEvent(_SSEEventBase):
+    """
+    A burn-rate circuit-breaker action on a root session's spawn tree.
+
+    Emitted on the root session when the breaker warns, interrupts, escalates to a
+    hard stop, or is resumed, so the Inbox card and UI banner subscribe here instead
+    of re-implementing the breaker.
+
+    :param type: Always ``"session.circuit_breaker"``.
+    :param conversation_id: The root session the action applies to.
+    :param action: ``"warn"``, ``"interrupt"``, ``"escalate_stop"``, ``"resume"``,
+        ``"budget_grant"`` or ``"budget_revoke"`` (a tree budget was approved or ended).
+    :param scope: ``"session"`` (the spawn tree) or ``"user"`` (the owner's fleet).
+    :param signal: The signal that tripped, e.g. ``"usd"``, ``"weighted_tokens"``,
+        ``"raw_tokens"``, ``"quota_velocity"`` or ``"retry_loop"``; empty on a resume.
+    :param mode: ``"audit"`` or ``"enforce"``.
+    :param reason: Human-readable reason shown to the user.
+    :param value: The measured level of the signal, e.g. ``6.4`` (USD).
+    :param threshold: The level it was compared with, e.g. ``5.0``.
+    :param window_seconds: The sliding window the value covers, e.g. ``600``.
+    :param target_session_ids: Sessions interrupted or stopped by the action.
+    :param recent_tool_calls: Up to five latest tool calls, newest last, each
+        ``{"tool": "bash", "is_error": false, "args": "command=ls"}`` (``args`` is a short
+        summary of the arguments, absent when there are none).
+
+    Category: **transient** (SSE-only). The persisted fence is a server-internal label
+    on the root session.
+    """
+
+    type: Literal["session.circuit_breaker"]
+    conversation_id: str
+    action: Literal[
+        "warn", "interrupt", "escalate_stop", "resume", "budget_grant", "budget_revoke"
+    ]
+    scope: Literal["session", "user"]
+    signal: str = ""
+    mode: Literal["audit", "enforce"] = "enforce"
+    reason: str = ""
+    value: float | None = None
+    threshold: float | None = None
+    window_seconds: float | None = None
+    target_session_ids: list[str] | None = None
+    recent_tool_calls: list[dict[str, Any]] | None = None
 
 
 class SessionModelEvent(_SSEEventBase):
@@ -6202,6 +6559,7 @@ ServerStreamEvent = Annotated[
     SessionStatusEvent
     | SessionUsageEvent
     | SessionModelEvent
+    | SessionCircuitBreakerEvent
     | SessionTitleEvent
     | SessionReasoningEffortEvent
     | SessionCollaborationModeEvent
@@ -6346,6 +6704,25 @@ class PolicyEvaluationRequestEvent(_SSEEventBase):
     data: dict[str, Any]
 
 
+class EgressAskOwnerRequestEvent(_SSEEventBase):
+    """Runner-internal marker: harness egress proxy asks the session owner.
+
+    Emitted by an SDK worker's egress proxy (via the executor adapter) when a
+    request matches no static egress rule and ``egress_ask_owner`` is enabled.
+    The runner intercepts this event, calls its session-attributed
+    :class:`~omnigent.inner.egress.ask_owner.EgressAskOwner` (raising or joining
+    an Inbox approval card on the server), and posts the decision back as an
+    ``egress_ask_owner_decision`` inbound event. **Never** relayed to external
+    clients.
+    """
+
+    type: Literal["egress_ask_owner.requested"]
+    request_id: str
+    method: str
+    host: str
+    path: str
+
+
 class SubagentStartedEvent(_SSEEventBase):
     """
     Runner-internal marker: the harness agent spawned a sub-agent.
@@ -6418,13 +6795,28 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class UsageDeltaEvent(_SSEEventBase):
+    """Harness-internal mid-turn incremental usage delta.
+
+    Emitted by multi-call executors (``claude-sdk``, ACP bridges) during a
+    running turn so the server's relay loop feeds the burn-rate circuit breaker
+    and live ``session.usage`` badge before turn completion. Consumed
+    internally by the server relay loop and never forwarded raw to clients.
+    """
+
+    type: Literal["response.usage.delta"]
+    usage: dict[str, Any]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | EgressAskOwnerRequestEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
+    | UsageDeltaEvent
 )
 
 
@@ -6448,6 +6840,30 @@ class SessionTitleInstructionsResponse(BaseModel):
 
     instructions: str | None
     max_chars: int
+
+
+class ThinkingSummariesSetting(BaseModel):
+    """Whether sessions the caller starts ask Claude and Codex for thinking summaries."""
+
+    enabled: bool = Field(..., strict=True)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class InboxBadgeSetting(BaseModel):
+    """The caller's own sidebar Inbox badge choice; ``null`` follows the server default."""
+
+    mode: Literal["all", "approvals_only"] | None = Field(...)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class InboxBadgeResponse(BaseModel):
+    """The caller's Inbox badge choice beside the server default and what applies."""
+
+    mode: Literal["all", "approvals_only"] | None
+    default: Literal["all", "approvals_only"]
+    effective: Literal["all", "approvals_only"]
 
 
 # ── Projects ──────────────────────────────────────────────────────
@@ -6483,15 +6899,18 @@ class ProjectObject(BaseModel):
     :param created_at: Unix epoch seconds at creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None``.
     :param config: Default session settings as an opaque JSON object (host,
-        workspace, harness, model, reasoning effort, git base-branch, …). Empty
+        workspace, harness, model, reasoning effort, git base-branch,
+        ``cloud_environment_id``, ``remote_url``, ``cloud_ref``, …). Empty
         when the project stores no defaults. The key vocabulary is owned by the
         client; the server persists and returns it whole. Values are hints the
         new-chat dialog pre-fills, not enforced requirements. The server reads
         a few: a create naming the project fills the ``agent_id``, ``host_id``,
-        ``workspace``, ``git`` and ``model`` it leaves out (the model only for
-        the project's own agent), and a new top-level session with no project
-        whose workspace lies under the project's ``host_id`` + ``workspace``,
-        or under an entry of ``workspace_roots`` (``[{"workspace": ...,
+        ``workspace``, ``git``, ``model`` (only for the project's own agent),
+        and for ACP agents ``cloud_environment_id``, ``remote_url`` (falling
+        back to ``repository.url``) and ``cloud_ref`` (falling back to
+        ``repository.branch``) that it leaves out; and a new top-level session
+        with no project whose workspace lies under the project's ``host_id`` +
+        ``workspace``, or under an entry of ``workspace_roots`` (``[{"workspace": ...,
         "host_id": ...}]``, ``host_id`` defaulting to the project's), is filed
         into the project with the longest such root.
     """
@@ -6527,11 +6946,14 @@ class SessionProjectSummary(BaseModel):
     :param icon: The project's chosen emoji icon (a unicode grapheme), read
         from its ``config``; ``None`` when unset or for a label-only folder,
         so the sidebar falls back to the default folder glyph.
+    :param muted: Whether the owner muted notifications for every session in
+        the project, read from its ``config``; ``False`` for a label-only folder.
     """
 
     id: str | None = None
     name: str
     icon: str | None = None
+    muted: bool = False
 
 
 class CreateProjectRequest(BaseModel):

@@ -62,8 +62,21 @@ def _stub_cli_fallback_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
     care about the version can override the stub explicitly.
     """
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: ())
+    # try_install_harness_cli prepends resolved_dir to os.environ["PATH"];
+    # snapshot PATH here so fake stubs never leak to later tests on the worker.
+    if "PATH" in os.environ:
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+    else:
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.delenv("PATH")
     monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
     monkeypatch.delenv("HARNESS_PI_PATH", raising=False)
+    # try_install_harness_cli prepends the resolved binary's parent to PATH;
+    # snapshot PATH here so no test can leak a stub bin dir to later tests.
+    if "PATH" in os.environ:
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+    else:
+        monkeypatch.delenv("PATH", raising=False)
 
     def _stub_version_run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         if len(argv) >= 2 and argv[1] == "--version":
@@ -1828,6 +1841,21 @@ def test_harness_cli_installed_checks_version_for_versioned_specs(
         raise AssertionError(f"unexpected subprocess: {argv!r}")
 
     monkeypatch.setattr(hi, "run_isolated", _run)
+    assert hi.harness_cli_installed(hi.OPENCODE_KEY) is expected
+
+
+@pytest.mark.parametrize("skip_env,expected", [(None, False), ("1", True)])
+def test_opencode_skip_version_check_counts_newer_cli_as_installed(
+    monkeypatch: pytest.MonkeyPatch, skip_env: str | None, expected: bool
+) -> None:
+    """With the skip env var a 3.x CLI counts as installed, so setup offers no
+    reinstall that would downgrade it to the pinned release."""
+    if skip_env is None:
+        monkeypatch.delenv("OMNIGENT_OPENCODE_SKIP_VERSION_CHECK", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_OPENCODE_SKIP_VERSION_CHECK", skip_env)
+    monkeypatch.setattr(hi.shutil, "which", lambda name: f"/usr/bin/{name}")
+    _stub_opencode_version(monkeypatch, "3.0.0")
     assert hi.harness_cli_installed(hi.OPENCODE_KEY) is expected
 
 

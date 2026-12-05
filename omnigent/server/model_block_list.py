@@ -7,6 +7,12 @@ already running on an entry that is blocked later keeps running.
 
 The server config keys ``blocked_models`` and ``blocked_efforts`` hold the
 lists, e.g. ``["fixture-model"]`` and ``["xhigh", "max"]``.
+
+A model entry containing ``*`` or ``?`` is a glob (``fnmatchcase`` on the
+lowercased id without its variant suffix), e.g. ``"claude-*-4-*"`` or
+``"gpt-5*"``; ``[...]`` classes work inside a glob. The optional
+``allowed_models`` key holds an allowlist of the same entries: when it is
+non-empty, a model must match one of them and no ``blocked_models`` entry.
 """
 
 from __future__ import annotations
@@ -15,9 +21,11 @@ import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import canonicalize_harness
 
 if TYPE_CHECKING:
     from omnigent.server.host_registry import HostRegistry
@@ -30,6 +38,7 @@ _HOST_DEFAULT_MODEL_TIMEOUT_S = 5.0
 
 BLOCKED_MODELS_KEY = "blocked_models"
 BLOCKED_EFFORTS_KEY = "blocked_efforts"
+ALLOWED_MODELS_KEY = "allowed_models"
 
 # A context-window variant such as ``claude-opus-4-8[1m]`` runs the same model.
 _VARIANT_SUFFIX = re.compile(r"\[[^\[\]]*\]$")
@@ -39,25 +48,53 @@ def _normalized_model(model: str) -> str:
     return _VARIANT_SUFFIX.sub("", model.strip()).casefold()
 
 
+def _is_glob(entry: str) -> bool:
+    return "*" in entry or "?" in entry
+
+
+def _matches_any(model: str, entries: frozenset[str]) -> bool:
+    """Whether *model* (or its base id without a variant suffix) matches an entry."""
+    full = model.strip().casefold()
+    base = _normalized_model(model)
+    for entry in entries:
+        if _is_glob(entry):
+            if fnmatchcase(full, entry) or fnmatchcase(base, entry):
+                return True
+        elif entry in (full, base):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class ModelBlockList:
     """Blocked model ids and effort levels, compared case-insensitively."""
 
     models: frozenset[str] = frozenset()
     efforts: frozenset[str] = frozenset()
+    allowed_models: frozenset[str] = frozenset()
 
     def __bool__(self) -> bool:
-        return bool(self.models or self.efforts)
+        return bool(self.models or self.efforts or self.allowed_models)
+
+    def model_not_allowed(self, model: str | None) -> bool:
+        """Whether an allowlist is set and *model* matches none of its entries."""
+        if not model or not self.allowed_models:
+            return False
+        return not _matches_any(model, self.allowed_models)
+
+    def model_refused(self, model: str | None) -> bool:
+        """Whether *model* is blocked or falls outside the allowlist."""
+        return self.model_blocked(model) or self.model_not_allowed(model)
 
     def model_blocked(self, model: str | None) -> bool:
         """
         :param model: Model id or picker id, e.g. ``"claude-opus-4-8[1m]"``.
         :returns: Whether the model, or its base id without a variant suffix,
-            is blocked.
+            matches a blocked entry (an exact id or a glob).
         """
         if not model or not self.models:
             return False
-        return model.strip().casefold() in self.models or _normalized_model(model) in self.models
+        return _matches_any(model, self.models)
 
     def effort_blocked(self, effort: str | None) -> bool:
         """:param effort: Effort level, e.g. ``"max"``."""
@@ -87,6 +124,9 @@ class ModelBlockList:
                 continue
             if self.model_blocked(option.get("id")) or self.model_blocked(option.get("model")):
                 continue
+            # A row's ``model`` is what runs; its ``id`` may be an alias such as "opus".
+            if self.model_not_allowed(option.get("model") or option.get("id")):
+                continue
             kept.append(self._without_blocked_efforts(option))
         return kept
 
@@ -109,7 +149,7 @@ class ModelBlockList:
 
     def filter_model_ids(self, models: Iterable[str]) -> list[str]:
         """Drop blocked ids from a plain list of model ids."""
-        return [model for model in models if not self.model_blocked(model)]
+        return [model for model in models if not self.model_refused(model)]
 
     def refuse_blocked(self, *, model: str | None = None, effort: str | None = None) -> None:
         """
@@ -123,6 +163,11 @@ class ModelBlockList:
         if self.model_blocked(model):
             raise OmnigentError(
                 f"Model {model!r} is blocked by the server setting {BLOCKED_MODELS_KEY!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if self.model_not_allowed(model):
+            raise OmnigentError(
+                f"Model {model!r} matches no entry of the server setting {ALLOWED_MODELS_KEY!r}",
                 code=ErrorCode.INVALID_INPUT,
             )
         if self.effort_blocked(effort):
@@ -146,8 +191,10 @@ def _entries(config: Mapping[str, Any], key: str) -> frozenset[str]:
     if len(valid) != len(raw) and not isinstance(config.get(key), str):
         logger.warning("server config %s has non-string or empty entries; skipping them", key)
     entries = {item.strip().casefold() for item in valid}
-    if key == BLOCKED_MODELS_KEY:
-        entries = {_normalized_model(entry) for entry in entries}
+    if key in (BLOCKED_MODELS_KEY, ALLOWED_MODELS_KEY):
+        # A glob keeps its trailing ``[...]`` (a character class); an exact id loses
+        # a context-window suffix.
+        entries = {entry if _is_glob(entry) else _normalized_model(entry) for entry in entries}
     return frozenset(entries)
 
 
@@ -162,6 +209,7 @@ def parse_model_block_list(config: Mapping[str, Any] | None) -> ModelBlockList:
     return ModelBlockList(
         models=_entries(config, BLOCKED_MODELS_KEY),
         efforts=_entries(config, BLOCKED_EFFORTS_KEY),
+        allowed_models=_entries(config, ALLOWED_MODELS_KEY),
     )
 
 
@@ -242,7 +290,7 @@ async def refuse_blocked_start_defaults(
         return
     if reasoning_effort is None and spec is not None:
         block_list.refuse_blocked(effort=spec.executor.reasoning_effort)
-    if model_override is not None or not block_list.models:
+    if model_override is not None or not (block_list.models or block_list.allowed_models):
         return
     default_model = spec.executor.model if spec is not None else None
     if default_model is None and harness and inference_snapshot is not None:
@@ -250,13 +298,25 @@ async def refuse_blocked_start_defaults(
 
         binding = binding_for_harness(inference_snapshot["runtime_config"], harness)
         default_model = binding.default_model if binding is not None else None
+    if default_model is None and spec is not None and canonicalize_harness(harness) == "acp":
+        from omnigent.models.model_catalog import _acp_launch_model
+
+        try:
+            default_model = _acp_launch_model(spec)
+        except Exception:
+            # An unreadable default is an unknown one: refused below.
+            logger.debug("ACP default model unavailable", exc_info=True)
     if default_model is None and harness and host_registry is not None and host_id:
-        default_model = await _host_default_model(host_registry, host_id, harness)
+        # Keep the ``acp:<slug>`` id so the host finds the agent's config.
+        spec_harness = str(spec.executor.config.get("harness") or "") if spec else ""
+        host_harness = spec_harness if spec_harness.startswith("acp:") else harness
+        default_model = await _host_default_model(host_registry, host_id, host_harness)
     if default_model is None:
         # An unknown default might be a blocked one, so the start names its model.
+        setting = BLOCKED_MODELS_KEY if block_list.models else ALLOWED_MODELS_KEY
         raise OmnigentError(
             f"Cannot tell whether the default model of harness {harness or 'auto'!r} is "
-            f"blocked by the server setting {BLOCKED_MODELS_KEY!r}; choose a model",
+            f"blocked by the server setting {setting!r}; choose a model",
             code=ErrorCode.INVALID_INPUT,
         )
     block_list.refuse_blocked(model=default_model)

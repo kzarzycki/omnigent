@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from typing import Any, cast
 
 from sqlalchemy import delete, select
@@ -97,6 +98,25 @@ class CredentialStore:
         )
         self._cipher = secret_cipher
 
+    def _get_for_update(
+        self,
+        session: Session,
+        workspace_id: int,
+        user_id: str,
+        provider: str,
+        account_id: str,
+    ) -> SqlConnection | None:
+        """Fetch a connection row with row-level locking on dialects that support it."""
+        stmt = select(SqlConnection).where(
+            SqlConnection.workspace_id == workspace_id,
+            SqlConnection.user_id == user_id,
+            SqlConnection.provider == provider,
+            SqlConnection.account_id == account_id,
+        )
+        if self._engine.dialect.name != "sqlite":
+            stmt = stmt.with_for_update()
+        return session.execute(stmt).scalar_one_or_none()
+
     def _build_entity(
         self, row: SqlConnection, secret: dict[str, Any] | None
     ) -> ProviderConnection:
@@ -143,15 +163,33 @@ class CredentialStore:
         "Connect") don't 500 on a primary-key violation; the loser retries as an
         update.
         """
+        return self.upsert_with_metadata_fn(
+            user_id,
+            provider,
+            secret=secret,
+            build_metadata=lambda _existing: metadata,
+            account_id=account_id,
+        )
+
+    def upsert_with_metadata_fn(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        secret: dict[str, Any],
+        build_metadata: Callable[[dict[str, Any] | None], dict[str, Any]],
+        account_id: str = "",
+    ) -> ProviderConnection:
+        """Create or replace a connection while deriving metadata atomically from the prior row."""
         now = now_epoch()
         workspace_id = current_workspace_id()
-        pk = (workspace_id, user_id, provider, account_id)
         context = _enc_context(workspace_id, user_id, provider, account_id)
         secret_enc = self._cipher.encrypt(json.dumps(secret), context=context)
         _check_encrypted_size(secret_enc, self._engine.dialect.name)
-        metadata_json = json.dumps(metadata)
 
         def _apply(session: Session, row: SqlConnection | None) -> SqlConnection:
+            existing_meta = _safe_json_obj(row.metadata_json) if row is not None else None
+            metadata_json = json.dumps(build_metadata(existing_meta))
             if row is None:
                 row = SqlConnection(
                     user_id=user_id,
@@ -171,7 +209,9 @@ class CredentialStore:
 
         def initial_write(session: Session) -> ProviderConnection:
             require_active_account(session, user_id)
-            row = _apply(session, session.get(SqlConnection, pk))
+            row = _apply(
+                session, self._get_for_update(session, workspace_id, user_id, provider, account_id)
+            )
             session.flush()
             return self._build_entity(row, secret)
 
@@ -184,11 +224,83 @@ class CredentialStore:
 
         def conflict_write(session: Session) -> ProviderConnection:
             require_active_account(session, user_id)
-            row = _apply(session, session.get(SqlConnection, pk))
+            row = _apply(
+                session, self._get_for_update(session, workspace_id, user_id, provider, account_id)
+            )
             session.flush()
             return self._build_entity(row, secret)
 
         return run_write_transaction(self._session_immediate, "upsert_retry", conflict_write)
+
+    def update_metadata_if(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        patch_metadata: Callable[[dict[str, Any]], dict[str, Any] | None],
+        account_id: str = "",
+        operation: str = "update_metadata_if",
+    ) -> ProviderConnection | None:
+        """Atomically inspect and conditionally update a row's metadata without re-encrypting.
+
+        :param patch_metadata: Receives the current metadata dict; return the new
+            metadata dict to persist, or ``None`` to abort with no write.
+        :returns: Updated metadata-only entity, or ``None`` if the row was absent
+            or *patch_metadata* declined the update.
+        """
+        workspace_id = current_workspace_id()
+        updated_at = now_epoch()
+
+        def write(session: Session) -> ProviderConnection | None:
+            require_active_account(session, user_id)
+            row = self._get_for_update(session, workspace_id, user_id, provider, account_id)
+            if row is None:
+                return None
+            existing_meta = _safe_json_obj(row.metadata_json) or {}
+            next_meta = patch_metadata(existing_meta)
+            if next_meta is None:
+                return None
+            row.metadata_json = json.dumps(next_meta)
+            row.updated_at = updated_at
+            return self._build_entity(row, None)
+
+        return run_write_transaction(self._session_immediate, operation, write)
+
+    def cas_update_secret(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        secret: dict[str, Any],
+        validate_and_build_metadata: Callable[[dict[str, Any]], dict[str, Any]],
+        account_id: str = "",
+        operation: str = "cas_update_secret",
+    ) -> ProviderConnection | None:
+        """Atomically validate metadata preconditions and replace secret + metadata.
+
+        Encryption runs before the write transaction so KMS/Vault calls never
+        hold a database write lock. If *validate_and_build_metadata* raises, the
+        transaction rolls back untouched. Returns ``None`` when no row exists.
+        """
+        workspace_id = current_workspace_id()
+        context = _enc_context(workspace_id, user_id, provider, account_id)
+        secret_enc = self._cipher.encrypt(json.dumps(secret), context=context)
+        _check_encrypted_size(secret_enc, self._engine.dialect.name)
+        updated_at = now_epoch()
+
+        def write(session: Session) -> ProviderConnection | None:
+            require_active_account(session, user_id)
+            row = self._get_for_update(session, workspace_id, user_id, provider, account_id)
+            if row is None:
+                return None
+            existing_meta = _safe_json_obj(row.metadata_json) or {}
+            next_meta = validate_and_build_metadata(existing_meta)
+            row.secret_enc = secret_enc
+            row.metadata_json = json.dumps(next_meta)
+            row.updated_at = updated_at
+            return self._build_entity(row, None)
+
+        return run_write_transaction(self._session_immediate, operation, write)
 
     def update_secret(
         self,

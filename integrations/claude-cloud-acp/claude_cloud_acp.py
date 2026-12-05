@@ -5,9 +5,11 @@ The agent runs on Anthropic's infrastructure (claude.ai/code), not on this
 machine. The bridge is a stdio Agent Client Protocol server, so Omnigent runs
 it as a plain ``acp:<slug>`` agent:
 
-* the first ``session/prompt`` creates the cloud session with
-  ``claude --cloud "<prompt>"`` on a pseudo-terminal from the session's cwd
-  (the cloud VM clones that checkout's GitHub remote and branch);
+* the first ``session/prompt`` creates the cloud session with ``POST /v1/code/sessions``
+  (or ``/v1/sessions``), naming the repo's remote, a ref and an environment: from
+  ``session/new`` ``_meta``, from ``CLAUDE_CLOUD_*``, or from the session cwd's git
+  checkout (its ``origin``, branch and ``.claude/settings.local.json``). The cloud VM
+  clones the remote itself, so a start that names its remote needs no local checkout;
 * later prompts are posted to ``POST /v1/code/sessions/{id}/events`` and
   ``session/cancel`` posts an ``interrupt`` control request there, the protocol
   the CLI's own interactive client speaks, so any process can re-attach;
@@ -35,18 +37,15 @@ import io
 import itertools
 import json
 import os
-import pty
 import pwd
 import queue
 import re
 import runpy
-import select
+import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 import urllib.error
@@ -66,6 +65,9 @@ RECONNECT_MAX_S = 30
 # A turn waits as long as its cloud session shows life; this long without any, while
 # the session can be reached, fails it.
 STALL_TIMEOUT_S = float(os.environ.get("CLAUDE_CLOUD_STALL_TIMEOUT_S", "1800"))
+# A cloud session this bridge just created that has shown no model output this long
+# after its first prompt is not starting (setup stuck, sandbox never came up).
+FIRST_TURN_TIMEOUT_S = float(os.environ.get("CLAUDE_CLOUD_FIRST_TURN_TIMEOUT_S", "600"))
 # One poll of a waiting turn counts this much at most: a longer step is this host
 # asleep, not the cloud session quiet.
 STALL_STEP_S = 2.0
@@ -96,9 +98,23 @@ CLI_TIMEOUT_S = 300
 # The CLI refreshes its token from 5 minutes before expiry.
 REFRESH_WINDOW_S = 300
 REFRESH_EVERY_S = 60
-# ponytail: unverified that this subcommand refreshes; without it the next call fails clearly.
-REFRESH_CMD = [CLAUDE_CLI, "agents", "--json"]
+# `claude -p` is the one command seen to rotate the token (`agents --json` does not); no
+# tools and the small model keep that one turn cheap. The prompt comes first because
+# `--tools` takes a list.
+REFRESH_CMD = [
+    CLAUDE_CLI,
+    "-p",
+    "ok",
+    "--model",
+    "haiku",
+    "--no-session-persistence",
+    "--tools",
+    "",
+]
 _last_refresh = -float(REFRESH_EVERY_S)
+# Wait before the one retry of a refresh that did not move `expiresAt`: another process
+# (or the CLI's own write) may land the new token a moment late.
+REFRESH_RETRY_WAIT_S = float(os.environ.get("CLAUDE_CLOUD_REFRESH_RETRY_WAIT_S", "2"))
 PROTOCOL_VERSION = 1
 SESSION_ID_RE = re.compile(r"\b((?:session|cse)_[A-Za-z0-9]{10,})")
 MARKER = "cloud session: https://claude.ai/code/"
@@ -116,7 +132,6 @@ REPLAY_HEAD = "Conversation so far:\nuser: "
 REPLAY_TAIL = (
     "Respond to the latest user message, using the conversation above as context.\n\nuser: "
 )
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 _write_lock = threading.Lock()
 _last_sent = 0.0
@@ -178,14 +193,78 @@ def access_token() -> str:
         global _last_refresh
         if time.monotonic() - _last_refresh > REFRESH_EVERY_S:
             _last_refresh = time.monotonic()
-            log("access token near expiry; asking the CLI to refresh it")
-            subprocess.run(REFRESH_CMD, capture_output=True, timeout=CLI_TIMEOUT_S, check=False)
-            oauth = _read_login()
+            oauth = _refresh_login(oauth)
         if oauth.get("expiresAt", 0) / 1000 < time.time():
             raise RuntimeError(
                 "the Claude Code login has expired; run `claude` once to refresh it"
             )
     return oauth["accessToken"]
+
+
+def _resolve_cli(cli: str) -> str:
+    """``cli`` as a runnable path: a bare name missing from PATH falls back to ~/.local/bin.
+
+    A daemon's non-login PATH often lacks ``~/.local/bin``, where the CLI installs.
+    """
+    if os.sep in cli or shutil.which(cli):
+        return cli
+    local = Path.home() / ".local" / "bin" / cli
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else cli
+
+
+def _refresh_cmd() -> list[str]:
+    return [_resolve_cli(REFRESH_CMD[0]), *REFRESH_CMD[1:]]
+
+
+def _refresh_login(oauth: dict) -> dict:
+    """Refresh a login near expiry, one bridge process at a time; return the login to use.
+
+    The refresh token rotates on use, so ``claude -p`` run by several bridges at once
+    races on the credential file and fails them all. An exclusive file lock serialises
+    them; whoever gets it re-reads the login first, since the holder before may have
+    refreshed it already. A refresh that moves nothing is retried once after a short wait.
+    """
+    lock_path = STATE_FILE.with_name("refresh.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes
+        oauth = _read_login()
+        if oauth.get("expiresAt", 0) / 1000 - time.time() >= REFRESH_WINDOW_S:
+            log("access token already refreshed by another process")
+            return oauth
+        log("access token near expiry; asking the CLI to refresh it")
+        old_expiry = oauth.get("expiresAt", 0)
+        for attempt in (1, 2):
+            try:
+                # DEVNULL: the bridge's stdin is the ACP pipe, and the CLI waits on it.
+                done = subprocess.run(
+                    _refresh_cmd(),
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=CLI_TIMEOUT_S,
+                    check=False,
+                )
+                code = done.returncode
+                err = done.stderr[:300].decode(errors="replace")
+                out = done.stdout[:300].decode(errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                code, err, out = "error", type(exc).__name__, ""
+            oauth = _read_login()
+            new_expiry = oauth.get("expiresAt", 0)
+            if new_expiry > old_expiry:
+                log(f"token refreshed: expiresAt {old_expiry} -> {new_expiry}")
+                return oauth
+            log(
+                f"token refresh did not move expiresAt {old_expiry}; CLI exit {code}, "
+                f"stderr: {err!r}, stdout: {out!r}"
+            )
+            if attempt == 1:
+                time.sleep(REFRESH_RETRY_WAIT_S)
+                oauth = _read_login()
+                if oauth.get("expiresAt", 0) > old_expiry:
+                    log(f"token refreshed late: expiresAt {old_expiry} -> {oauth['expiresAt']}")
+                    return oauth
+        return oauth
 
 
 def _read_login() -> dict:
@@ -213,13 +292,37 @@ def _read_login() -> dict:
     return json.loads(raw)["claudeAiOauth"]
 
 
+def organization_uuid() -> str:
+    """The claude.ai organization of the CLI's login, or "" when none is recorded.
+
+    `CLAUDE_CLOUD_ORG_UUID`, else `oauthAccount.organizationUuid` of `~/.claude.json` (where
+    the CLI keeps it), else `claudeAiOauth.organizationUuid` of `~/.claude/.credentials.json`.
+    """
+    if org := os.environ.get("CLAUDE_CLOUD_ORG_UUID", "").strip():
+        return org
+    for path, keys in (
+        (Path.home() / ".claude.json", ("oauthAccount", "organizationUuid")),
+        (Path.home() / ".claude" / ".credentials.json", ("claudeAiOauth", "organizationUuid")),
+    ):
+        try:
+            found = json.loads(path.read_text())[keys[0]][keys[1]]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if found:
+            return str(found)
+    return ""
+
+
 def _headers() -> dict[str, str]:
-    return {
+    headers = {
         "Authorization": f"Bearer {access_token()}",
         "anthropic-version": "2023-06-01",
         "anthropic-beta": "ccr-byoc-2025-07-29",
         "Content-Type": "application/json",
     }
+    if org := organization_uuid():  # `POST /v1/code/sessions` needs it
+        headers["x-organization-uuid"] = org
+    return headers
 
 
 def call_api(path: str, body: dict | None = None, method: str | None = None) -> dict:
@@ -268,6 +371,29 @@ def send_message(session_id: str, text: str) -> tuple[int, bool]:
             "message": {"role": "user", "content": text},
         },
     )
+
+
+def describe_api_error(exc: BaseException, doing: str) -> str:
+    """Name why a sessions-API call failed: the status and the API's own message, or the network.
+
+    Never empty: Omnigent shows only the message, so a bare one hides the cause.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        with contextlib.suppress(Exception):
+            body = json.loads(exc.read() or b"{}")
+            err = body.get("error", body) if isinstance(body, dict) else {}
+            detail = str(err.get("message") or "") if isinstance(err, dict) else str(err)
+        cause = {
+            401: "the claude.ai login expired; log in again",
+            403: "the claude.ai login may not use this cloud session",
+            404: "the cloud session no longer exists (expired or deleted)",
+            409: "the cloud session cannot take messages (archived, and unarchiving failed)",
+        }.get(exc.code, "the API refused the request")
+        return f"{doing}: HTTP {exc.code}, {cause}" + (f": {detail}" if detail else "")
+    if unreachable(exc):
+        return f"{doing}: cloud API unreachable ({exc}); the session may still be running"
+    return f"{doing}: {exc or repr(exc)}"
 
 
 def interrupt(session_id: str) -> None:
@@ -368,66 +494,191 @@ NO_ATTRIBUTION_SETTINGS = json.dumps(
 )
 
 
-def create_cloud_session(
-    text: str, cwd: str, model: str | None = None, effort: str | None = None
-) -> str:
-    """Start ``claude --cloud "<text>"`` with attribution off; return the new session id.
+# Where a session's repo, ref and environment come from, in order: the `session/new`
+# `_meta` (see `source_from_meta`), these variables, then `cwd`'s git checkout.
+SOURCE_ENV = {
+    "remote_url": "CLAUDE_CLOUD_REMOTE_URL",
+    "ref": "CLAUDE_CLOUD_REF",
+    "environment_id": "CLAUDE_CLOUD_ENVIRONMENT_ID",
+    "permission_mode": "CLAUDE_CLOUD_PERMISSION_MODE",
+}
+SOURCE_KEYS = (*SOURCE_ENV, "push_branch", "push_existing_branch")
+# Permission modes a cloud session is told at creation (the CLI sends them as a first event).
+PERMISSION_MODES = ("bypassPermissions", "auto")
+# The statuses on which the CLI (2.1.334) retries a create on `POST /v1/sessions`.
+FALLBACK_STATUSES = (400, 404, 405, 422)
 
-    Extra flags: ``--settings <no-attribution> [--model m] [--effort e]``.
 
-    Creating a cloud session is interactive-only in the CLI (``--cloud`` refuses
-    ``--print``), so run it on a pseudo-terminal, read the id it prints, and
-    close the local view; the cloud session keeps running without it.
+def source_from_meta(params: dict) -> dict[str, str]:
+    """The repo, ref and environment a `session/new` names in its `_meta` (or at top level).
+
+    Keys: `remote_url`, `ref`, `environment_id`, `permission_mode`, `push_branch` (push to
+    a new branch of that name) and `push_existing_branch` (push to that existing branch).
+    Anything unset falls back to the environment, then to the git checkout at the cwd.
     """
-    # The CLI uploads the repo as a git bundle; outside one it fails with a garbled TUI error.
-    if subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--git-dir"], capture_output=True
-    ).returncode:
-        raise RuntimeError(
-            f"{cwd} is not a git repository, and Claude cloud sessions upload the repo. "
-            "Start the session from the repository folder."
-        )
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-    proc = subprocess.Popen(
-        [CLAUDE_CLI, "--cloud", text, "--settings", NO_ATTRIBUTION_SETTINGS]
-        + (["--model", model] if model else [])
-        + (["--effort", effort or EFFORT] if effort or EFFORT else []),
-        cwd=cwd,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        start_new_session=True,
-        env={**os.environ, "TERM": "xterm-256color"},
-    )
-    os.close(slave)
-    screen = ""
+    meta = params.get("_meta") or {}
+    meta = meta.get("claudeCloud") or meta
+    found = {k: str(meta.get(k) or params.get(k) or "").strip() for k in SOURCE_KEYS}
+    return {k: v for k, v in found.items() if v}
+
+
+def normalize_remote(url: str) -> str:
+    """`git@github.com:o/r.git`, `ssh://git@host/o/r` or an https URL as `https://host/o/r`."""
+    url = url.strip()
+    if match := re.fullmatch(r"(?:ssh://)?[\w.-]+@([\w.-]+)[:/](?:\d+/)?(.+)", url):
+        url = f"https://{match.group(1)}/{match.group(2)}"
+    elif url.startswith(("http://", "https://")):
+        url = re.sub(r"^(https?://)[^/@]+@", r"\1", url)
+    return re.sub(r"(\.git)?/*$", "", url)
+
+
+def _git(cwd: str, *args: str) -> str:
     try:
-        deadline = time.monotonic() + CLI_TIMEOUT_S
-        while time.monotonic() < deadline and proc.poll() is None:
-            if select.select([master], [], [], 1)[0]:
-                try:
-                    screen += os.read(master, 65536).decode(errors="ignore")
-                except OSError:
-                    break
-                clean = ANSI_RE.sub("", screen)
-                if match := SESSION_ID_RE.search(clean):
-                    return match.group(1)
-                # The trust dialog is the user's call; don't answer it for them.
-                if "trustthisfolder" in re.sub(r"\s", "", clean):
-                    raise RuntimeError(
-                        f"Claude Code has not trusted {cwd} yet. Run `claude` there once, "
-                        "accept the folder-trust prompt, then retry."
-                    )
-        tail = ANSI_RE.sub("", screen).strip()[-800:]
-        raise RuntimeError(f"`claude --cloud` printed no session id: {tail}")
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        os.close(master)
+        done = subprocess.run(
+            ["git", "-C", cwd, *args], capture_output=True, text=True, check=False
+        )
+    except OSError:  # no git, or no such cwd
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def pinned_environment(cwd: str) -> str:
+    """`remote.defaultEnvironmentId` from the checkout's `.claude/settings.local.json`."""
+    root = _git(cwd, "rev-parse", "--show-toplevel") or cwd
+    try:
+        settings = json.loads((Path(root) / ".claude" / "settings.local.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    remote = settings.get("remote") if isinstance(settings, dict) else None
+    return str(remote.get("defaultEnvironmentId") or "") if isinstance(remote, dict) else ""
+
+
+def resolve_source(cwd: str, source: dict[str, str] | None = None) -> dict[str, str]:
+    """Fill in the session's repo URL, ref and environment id; raise when no repo is known.
+
+    Explicit values win, then `CLAUDE_CLOUD_*`, then the git checkout at *cwd* (its
+    `origin`, current branch and pinned environment): a caller that launches from a
+    checkout works unchanged, and one with no checkout at all names the repo instead.
+    """
+    got = dict(source or {})
+    for key, var in SOURCE_ENV.items():
+        if not got.get(key) and (value := os.environ.get(var, "").strip()):
+            got[key] = value
+    if not got.get("remote_url") and (origin := _git(cwd, "remote", "get-url", "origin")):
+        got["remote_url"] = origin
+    if not got.get("remote_url"):
+        raise RuntimeError(
+            f"no repository for the cloud session: {cwd} has no git `origin` remote and the "
+            "start named none. Give a remote_url (session/new _meta or CLAUDE_CLOUD_REMOTE_URL)."
+        )
+    got["remote_url"] = normalize_remote(got["remote_url"])
+    if not got.get("ref"):
+        if branch := _git(cwd, "symbolic-ref", "--short", "-q", "HEAD"):  # detached: no ref
+            got["ref"] = branch
+    if not got.get("environment_id") and (env := pinned_environment(cwd)):
+        got["environment_id"] = env
+    return got
+
+
+def github_repo(remote_url: str) -> str | None:
+    """`owner/name` of a github.com URL, else None."""
+    match = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)", remote_url)
+    return match.group(1) if match else None
+
+
+def control_event(request: dict) -> dict:
+    return {
+        "payload": {
+            "type": "control_request",
+            "request_id": f"{request['subtype']}-{uuid.uuid4()}",
+            "request": request,
+        }
+    }
+
+
+def creation_body(
+    text: str,
+    src: dict[str, str],
+    model: str | None,
+    effort: str | None,
+    *,
+    legacy: bool = False,
+) -> dict:
+    """The create body: `/v1/code/sessions` (`config`), or `/v1/sessions` (`session_context`)."""
+    git_source: dict = {"type": "git_repository", "url": src["remote_url"]}
+    if src.get("ref"):
+        git_source["revision"] = src["ref"]
+    context: dict = {"sources": [git_source]}
+    if model:
+        context["model"] = model
+    if effort or EFFORT:
+        context["effort_level"] = effort or EFFORT
+    branch = src.get("push_existing_branch") or src.get("push_branch")
+    if branch and (repo := github_repo(src["remote_url"])):
+        context["outcomes"] = [
+            {
+                "type": "git_repository",
+                "git_info": {"type": "github", "repo": repo, "branches": [branch]},
+            }
+        ]
+        if src.get("push_existing_branch"):
+            context["reuse_outcome_branches"] = True
+            git_source["allow_unrestricted_git_push"] = True
+    # Mode and attribution are not config fields: the CLI sends them as first events.
+    events = []
+    if src.get("permission_mode") in PERMISSION_MODES:
+        events.append(
+            control_event({"subtype": "set_permission_mode", "mode": src["permission_mode"]})
+        )
+    events.append(
+        control_event(
+            {"subtype": "apply_flag_settings", "settings": json.loads(NO_ATTRIBUTION_SETTINGS)}
+        )
+    )
+    events.append(
+        {
+            "payload": {
+                "uuid": str(uuid.uuid4()),
+                "session_id": "",
+                "type": "user",
+                "parent_tool_use_id": None,
+                "message": {"role": "user", "content": text},
+            }
+        }
+    )
+    body: dict = {"events": events}
+    if src.get("environment_id"):
+        body["environment_id"] = src["environment_id"]
+    body["session_context" if legacy else "config"] = context
+    return body
+
+
+def create_cloud_session(
+    text: str,
+    cwd: str,
+    model: str | None = None,
+    effort: str | None = None,
+    source: dict[str, str] | None = None,
+) -> str:
+    """Create a cloud session whose first message is *text*; return its id.
+
+    Posts straight to `POST /v1/code/sessions`, as the CLI does, with the repo as a git
+    source the cloud VM clones itself: no local checkout, folder trust or terminal. On
+    400, 404, 405 or 422 it retries on `POST /v1/sessions`. *source* names the repo (see
+    `resolve_source`); what it leaves out comes from *cwd*'s checkout.
+    """
+    src = resolve_source(cwd, source)
+    try:
+        reply = call_api("/v1/code/sessions", creation_body(text, src, model, effort))
+    except urllib.error.HTTPError as exc:
+        if exc.code not in FALLBACK_STATUSES:
+            raise
+        log(f"POST /v1/code/sessions answered {exc.code}; trying /v1/sessions")
+        reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
+    session_id = str(reply.get("id") or (reply.get("session") or {}).get("id") or "")
+    if not SESSION_ID_RE.fullmatch(session_id):
+        raise RuntimeError(f"the sessions API created no session id: {json.dumps(reply)[:300]}")
+    return session_id
 
 
 # Omnigent's host tools act on this machine, not the VM, which has its own shell and files.
@@ -861,6 +1112,15 @@ _TOKEN_FIELDS = (
 )
 
 
+# USD per token at the cheapest Claude rates (Haiku): a floor for what a turn cost.
+_FLOOR_RATES = {
+    "input_tokens": 1e-6,
+    "output_tokens": 5e-6,
+    "cache_read_input_tokens": 1e-7,
+    "cache_creation_input_tokens": 1.25e-6,
+}
+
+
 class UsageTracker:
     """Turn the cloud stream's usage into one ACP ``usage`` object per turn.
 
@@ -876,13 +1136,32 @@ class UsageTracker:
         self.seen: dict[str, float] = {}
         self.loaded = False  # ``seen`` holds the baseline a previous bridge saved
         self.turn: dict | None = None
+        # Tokens the turn in progress has spent so far, from its assistant messages: the
+        # stream carries cost only on the final ``result``, so a turn that dies before it
+        # can report these tokens and a floor for their cost. A message streamed more than
+        # once keeps its last usage; one already reported (or covered by a result) is skipped,
+        # as is a replay of it by a later turn.
+        self._by_id: dict[str, dict] = {}
+        self._anonymous: list[dict] = []
+        self._counted: set[str] = set()
+        self._emitted_partial: dict[str, int] = {}
+        self._emitted_floor: float = 0.0
+
+    def begin_turn(self) -> None:
+        """Forget what an earlier turn spent so far; a new turn starts from nothing."""
+        self._by_id, self._anonymous = {}, []
+        self._emitted_partial = {}
+        self._emitted_floor = 0.0
 
     def note(self, payload: dict) -> None:
         kind = payload.get("type")
         if kind == "system" and payload.get("subtype") == "init" and payload.get("model"):
             self.model = str(payload["model"])
-        elif kind == "assistant" and not payload.get("parent_tool_use_id"):
+        elif kind == "assistant":
             usage = (payload.get("message") or {}).get("usage") or {}
+            self._note_partial(payload.get("message") or {}, usage)
+            if payload.get("parent_tool_use_id"):
+                return  # a helper's window is not the session's
             fill = sum(
                 usage.get(key) or 0
                 for key in (
@@ -897,7 +1176,92 @@ class UsageTracker:
         elif kind == "result" and not payload.get("parent_tool_use_id"):
             self._note_result(payload)
 
+    def _note_partial(self, message: dict, usage: dict) -> None:
+        """Record one assistant message's usage in the turn's running spend."""
+        message_id = message.get("id")
+        if isinstance(message_id, str) and message_id:
+            if message_id not in self._counted:
+                self._by_id[message_id] = usage  # the last snapshot of a message wins
+        else:
+            self._anonymous.append(usage)
+
+    def _partial_totals(self) -> dict[str, int]:
+        totals: dict[str, int] = {}
+        for usage in (*self._by_id.values(), *self._anonymous):
+            for key, _ in _TOKEN_FIELDS:
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    totals[key] = totals.get(key, 0) + value
+        return totals
+
+    def _close_partial(self) -> None:
+        self._counted.update(self._by_id)
+        self._by_id, self._anonymous = {}, []
+        self._emitted_partial = {}
+        self._emitted_floor = 0.0
+
+    def take_live_update(self) -> dict | None:
+        """Incremental ACP ``usage_update`` for newly observed mid-turn tokens, or ``None``."""
+        partial = self._partial_totals()
+        delta: dict[str, int] = {}
+        for key, acp_key in _TOKEN_FIELDS:
+            cur = partial.get(key, 0)
+            prev = self._emitted_partial.get(key, 0)
+            diff = cur - prev
+            if diff > 0:
+                delta[acp_key] = diff
+                self._emitted_partial[key] = cur
+        if not delta:
+            return None
+        total_floor = round(
+            sum(partial.get(key, 0) * _FLOOR_RATES[key] for key, _ in _TOKEN_FIELDS), 6
+        )
+        cost_delta = round(max(0.0, total_floor - self._emitted_floor), 6)
+        self._emitted_floor = round(self._emitted_floor + cost_delta, 6)
+        upd: dict = {"sessionUpdate": "usage_update", **delta}
+        upd["totalTokens"] = delta.get("inputTokens", 0) + delta.get("outputTokens", 0)
+        upd["costUsd"] = cost_delta
+        if self.context_window:
+            upd["size"] = self.context_window
+        if self.context_tokens is not None:
+            upd["contextTokens"] = self.context_tokens
+        if self.model:
+            upd["model"] = self.model
+        return upd
+
+    def take_partial(self) -> dict | None:
+        """What a turn spent before it failed, once; ``None`` when no tokens were seen.
+
+        The turn's final ``result`` never came, so the cloud's cumulative counters have not
+        grown to include these tokens: they join the baseline now, and the next result's
+        growth leaves them out. Cost is reported as a floor, the tokens at the cheapest
+        Claude rates, so Omnigent books it as given rather than pricing the tokens again.
+        The next result's cost growth holds this turn's real cost, so the floor is kept
+        in ``seen["booked_estimate"]`` and taken off it there: the two add up to the real
+        cost, counted once.
+        """
+        partial = self._partial_totals()
+        self._close_partial()
+        if not partial:
+            return None
+        out: dict = {}
+        floor = 0.0
+        for key, acp_key in _TOKEN_FIELDS:
+            if key in partial:
+                out[acp_key] = partial[key]
+                self.seen[key] = self.seen.get(key, 0) + partial[key]
+                floor += partial[key] * _FLOOR_RATES[key]
+        out["costUsd"] = round(floor, 6)
+        self.seen["booked_estimate"] = self.seen.get("booked_estimate", 0) + out["costUsd"]
+        out["totalTokens"] = out.get("inputTokens", 0) + out.get("outputTokens", 0)
+        if self.context_tokens is not None:
+            out["contextTokens"] = self.context_tokens
+        if self.model:
+            out["model"] = self.model
+        return out
+
     def _note_result(self, payload: dict) -> None:
+        self._close_partial()  # the result's growth covers them
         usage = payload.get("usage")
         by_model = payload.get("modelUsage")
         if isinstance(by_model, dict) and by_model:
@@ -924,7 +1288,10 @@ class UsageTracker:
             if key in totals:
                 out[acp_key] = _growth(totals[key], self.seen.get(key))
         if "cost" in totals:
-            out["costUsd"] = round(_growth(totals["cost"], self.seen.get("cost")), 6)
+            growth = _growth(totals["cost"], self.seen.get("cost"))
+            # Less what a failed turn's report already booked of it.
+            out["costUsd"] = round(max(0.0, growth - self.seen.get("booked_estimate", 0)), 6)
+            self.seen["booked_estimate"] = 0
         self.seen.update(totals)
         if "inputTokens" in out or "outputTokens" in out:
             out["totalTokens"] = out.get("inputTokens", 0) + out.get("outputTokens", 0)
@@ -955,10 +1322,20 @@ def _growth(total: float, before: float | None) -> float:
 # ── ACP server ─────────────────────────────────────────────
 
 
+class SessionStalled(RuntimeError):
+    """No life for too long; *started* is whether the cloud session ever produced output."""
+
+    def __init__(self, message: str, started: bool) -> None:
+        super().__init__(message)
+        self.started = started
+
+
 class Session:
     def __init__(self, cwd: str, acp_id: str = "") -> None:
         self.cwd = cwd
         self.acp_id = acp_id
+        # Repo, ref and environment the start named (see `source_from_meta`); {} = from cwd.
+        self.source: dict[str, str] = {}
         self.cloud_id: str | None = None
         self.archived = False  # Omnigent ended the session and its cloud session was archived
         # Picked through ``session/set_model``; it applies when the cloud session is created.
@@ -992,6 +1369,14 @@ class Session:
         # This bridge's last turn was mirrored to its end, so the cloud session is idle.
         self.caught_up = False
         self.lock = threading.RLock()  # re-entered by the SIGTERM handler
+        # The cloud session was created by this bridge for the turn that is running.
+        self.created_here = False
+        # The cloud session has sent model output (not only setup logs).
+        self.progressed = False
+        # The cloud session's last setup log line, for an error about a start that stalls.
+        self.setup_note = ""
+        # State-file key of the first prompt the cloud session was recorded under.
+        self.first_key: str | None = None
 
     def follow(self, after: int, settled: frozenset[str] = frozenset()) -> None:
         """Read the cloud session's stream from *after* for the rest of the bridge's life.
@@ -1047,6 +1432,8 @@ class Session:
         """
         quiet, last = 0.0, time.monotonic()
         while True:
+            first_turn = self.created_here and not self.progressed
+            limit = min(FIRST_TURN_TIMEOUT_S, STALL_TIMEOUT_S) if first_turn else STALL_TIMEOUT_S
             try:
                 event = self.events.get(timeout=1)
             except queue.Empty:
@@ -1054,16 +1441,32 @@ class Session:
                 quiet, last = quiet + min(now - last, STALL_STEP_S), now
                 if self.answering or self.offline:
                     quiet = 0.0
-                elif quiet > STALL_TIMEOUT_S:
+                elif quiet > limit:
                     why = f" (the stream fails: {self.stream_error})" if self.stream_error else ""
-                    raise RuntimeError(
+                    if first_turn:
+                        setup = (
+                            f"; last setup output: {self.setup_note}" if self.setup_note else ""
+                        )
+                        raise SessionStalled(
+                            f"cloud session https://claude.ai/code/{self.cloud_id} sent no "
+                            f"output for {limit:.0f}s after its first prompt{why}{setup}; "
+                            "the next message starts a new cloud session",
+                            started=False,
+                        ) from None
+                    raise SessionStalled(
                         f"cloud session https://claude.ai/code/{self.cloud_id} made no progress "
-                        f"for {STALL_TIMEOUT_S:.0f}s{why}; it is left as it is, and the next "
-                        "message continues it"
+                        f"for {limit:.0f}s{why}; it is left as it is, and the next "
+                        "message continues it",
+                        started=self.progressed,
                     ) from None
                 yield None
                 continue
             quiet, last = 0.0, time.monotonic()
+            payload = (event or {}).get("payload") or {}
+            if payload.get("type") == "assistant":
+                self.progressed = True
+            elif payload.get("type") == "env_manager_log":
+                self.setup_note = str((payload.get("data") or {}).get("content") or "")[-300:]
             yield event
 
     def cancel(self) -> None:
@@ -1125,6 +1528,14 @@ def session_for(acp_id: str) -> Session:
         SESSIONS[acp_id] = Session(os.getcwd(), acp_id)
         SESSIONS[acp_id].cloud_id = cloud_id
     return SESSIONS[acp_id]
+
+
+def forget_unstarted(s: Session) -> None:
+    """Drop the records that would send the next start of this prompt to *s*'s cloud session."""
+    for key in (s.acp_id, s.first_key):
+        # Only a record that still names this cloud session: another one may own the key.
+        if key and recall().get(key) == s.cloud_id:
+            remember(key, None)
 
 
 def prompt_text(blocks: list[dict]) -> str:
@@ -1263,6 +1674,7 @@ def run_turn(acp_id: str, text: str) -> str:
         s.usage.load(s.cloud_id)
     s.cancelled.clear()
     s.interrupted = False
+    s.usage.begin_turn()
     s.running = True
     turn_done = threading.Event()
     beat = threading.Thread(
@@ -1275,6 +1687,11 @@ def run_turn(acp_id: str, text: str) -> str:
         return stop
     except Exception as exc:
         s.caught_up = False  # the cloud turn may still run; the next turn looks first
+        if isinstance(exc, SessionStalled) and not exc.started:
+            # Never started: another start of the same prompt must not adopt it.
+            forget_unstarted(s)
+            fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
+            fresh.mcp, fresh.model, fresh.effort = s.mcp, s.model, s.effort
         # Omnigent drops a failed turn's output, marker included, so the error names it.
         if s.cloud_id and s.cloud_id not in str(exc):
             raise RuntimeError(
@@ -1283,6 +1700,7 @@ def run_turn(acp_id: str, text: str) -> str:
         raise
     finally:
         # Joined before the prompt's response goes out, so no update follows it.
+        s.created_here = False  # only the turn that created the cloud session is a first turn
         turn_done.set()
         beat.join()
         s.running = False
@@ -1305,9 +1723,11 @@ def announce(acp_id: str, s: Session) -> None:
 
 def _create(acp_id: str, s: Session, cli_prompt: str, first: str) -> None:
     """Start the cloud session, recorded under the Omnigent session's *first* prompt."""
-    s.cloud_id = create_cloud_session(cli_prompt, s.cwd, s.model, s.effort)
+    extra = {"source": s.source} if s.source else {}
+    s.cloud_id = create_cloud_session(cli_prompt, s.cwd, s.model, s.effort, **extra)
     s.started_model = s.model or ""
     s.started_effort = s.effort or ""
+    s.created_here, s.first_key = True, first_prompt_key(s.cwd, first)
     # Recorded first: nothing after it may lose the link to a session that exists.
     remember(first_prompt_key(s.cwd, first), s.cloud_id)
     log(f"created {s.cloud_id}")
@@ -1329,10 +1749,16 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
             s.follow(after)
             return _continued(acp_id, s, _mirror(acp_id, s, after))
         log(f"re-attaching to {s.cloud_id}")
+        if first := replayed_first_prompt(prompt):
+            s.first_key = first_prompt_key(s.cwd, first)
     if not s.marked:
         # A new bridge, or one whose announcing turn failed and Omnigent dropped it.
         announce(acp_id, s)
-    if not s.caught_up and (behind := backlog(s, text, prompt)):
+    try:
+        behind = None if s.caught_up else backlog(s, text, prompt)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(describe_api_error(exc, "could not reach the cloud session")) from exc
+    if behind:
         # Attach before sending: the cloud session did not stop when its bridge did,
         # nor when this bridge's last turn failed.
         after, same, settled, start = behind
@@ -1351,7 +1777,10 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
             return stop
     check_model(acp_id, s)
     check_effort(s)
-    after, unarchived = _send(s, text)
+    try:
+        after, unarchived = _send(s, text)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(describe_api_error(exc, "could not resume the cloud session")) from exc
     if unarchived:
         thought(acp_id, "[cloud] unarchived the session; files from before the archive are gone\n")
     s.follow(after)
@@ -1437,6 +1866,8 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
         updates, done = to_updates(payload)
         for upd in updates:
             update(acp_id, upd)
+        if not done and (live_usage := s.usage.take_live_update()) is not None:
+            update(acp_id, live_usage)
         if done:
             s.mirrored, s.caught_up = int(event["sequence_num"]), True
             return "cancelled" if s.interrupted else "end_turn"
@@ -1554,7 +1985,11 @@ def handle_prompt(msg: dict) -> None:
         stop = run_turn(params["sessionId"], prompt_text(params.get("prompt") or []))
         result: dict = {"stopReason": stop}
         tracker = session_for(params["sessionId"]).usage
-        if (usage := tracker.take()) is not None:
+        # A cancelled turn whose final result never came still reports what it spent.
+        usage = tracker.take()
+        if usage is None and stop == "cancelled":
+            usage = tracker.take_partial()
+        if usage is not None:
             result["usage"] = usage
             cloud_id = session_for(params["sessionId"]).cloud_id
             if cloud_id:
@@ -1567,7 +2002,16 @@ def handle_prompt(msg: dict) -> None:
         send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
     except Exception as exc:  # noqa: BLE001 — every failure goes back to the client
         log(f"turn failed: {exc}")
-        send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": str(exc)}})
+        message = str(exc) or repr(exc)  # never a bare error: Omnigent shows only this
+        error: dict = {"code": -32000, "message": message}
+        # What the failed turn spent still counts: its tokens go with the error.
+        session = SESSIONS.get(params.get("sessionId"))
+        if session is not None and (partial := session.usage.take_partial()) is not None:
+            error["data"] = {"usage": partial}
+            if session.cloud_id:
+                with contextlib.suppress(OSError):
+                    remember(f"usage:{session.cloud_id}", json.dumps(session.usage.seen))
+        send({"jsonrpc": "2.0", "id": msg["id"], "error": error})
         return
     # Only after the response: a bridge that dies before it leaves the turn
     # unseen, so a retry of its message mirrors it again and is not sent twice.
@@ -1658,36 +2102,67 @@ def end_children() -> None:
 SESSION_ENDED_METHOD = "_omnigent/session_ended"
 
 
-def archive_ended_sessions() -> None:
+def archive_ended_sessions(extra_cloud_ids: list[str] | None = None) -> list[str]:
     """Omnigent says its session ended: archive each cloud session this bridge holds, once.
 
-    A failed call is logged and never stops the bridge; a cloud session that is already
-    archived counts as done (:func:`archive`).
+    Returns error descriptions naming each cloud session whose archive failed; a cloud
+    session that is already archived counts as done (:func:`archive`).
     """
+    failures: list[str] = []
+    seen_cloud_ids: set[str] = set()
+    targets: list[tuple[Session | None, str]] = []
     for session in list(SESSIONS.values()):
-        if session.cloud_id is None or session.archived:
+        if session.cloud_id is None:
             continue
+        seen_cloud_ids.add(session.cloud_id)
+        if not session.archived:
+            targets.append((session, session.cloud_id))
+    for cloud_id in extra_cloud_ids or []:
+        if cloud_id and cloud_id not in seen_cloud_ids:
+            seen_cloud_ids.add(cloud_id)
+            targets.append((None, cloud_id))
+    for session, cloud_id in targets:
+        if session is not None and session.running:
+            with contextlib.suppress(Exception):
+                interrupt(cloud_id)
         try:
-            archive(session.cloud_id)
-        except Exception as exc:  # noqa: BLE001 — a failed archive never stops the bridge
-            log(f"archive of {session.cloud_id} failed: {exc}")
+            archive(cloud_id)
+        except Exception as exc:  # noqa: BLE001 — report every failed archive to the caller
+            message = describe_api_error(
+                exc, f"archiving cloud session {cloud_id} (https://claude.ai/code/{cloud_id})"
+            )
+            log(message)
+            failures.append(message)
         else:
-            session.archived = True
-            log(f"archived {session.cloud_id}")
+            if session is not None:
+                session.archived = True
+            log(f"archived {cloud_id}")
+    return failures
 
 
 def answer_session_ended(mid: object, params: dict | None = None) -> None:
     """Archive what this bridge holds. A bridge started just for this, after an idle exit,
     finds the cloud session of the Omnigent session named in *params* from what it recorded."""
     acp_id = (params or {}).get("sessionId")
+    cloud_id = (params or {}).get("cloudSessionId")
     if isinstance(acp_id, str) and acp_id not in SESSIONS:
         try:
             session_for(acp_id)
         except RuntimeError:
             log(f"no cloud session recorded for {acp_id}; nothing to archive")
-    archive_ended_sessions()
+    extra = [cloud_id] if isinstance(cloud_id, str) and cloud_id else None
+    failures = archive_ended_sessions(extra_cloud_ids=extra)
     if mid is not None:
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        if failures:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32000, "message": "; ".join(failures)},
+                }
+            )
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
 
 
 def leave() -> None:
@@ -1763,6 +2238,7 @@ def read_requests() -> None:
         elif method == "session/new":
             acp_id = f"ccloud-{uuid.uuid4().hex}"
             SESSIONS[acp_id] = Session(params.get("cwd") or os.getcwd(), acp_id)
+            SESSIONS[acp_id].source = source_from_meta(params)
             # ponytail: stdio servers only, which is what Omnigent's relay is.
             SESSIONS[acp_id].mcp = {
                 spec["name"]: McpProxy(spec)
@@ -2026,6 +2502,158 @@ def check_sigterm() -> None:
                 os.kill(pid, signal.SIGKILL)
 
 
+def check_direct_creation(work: Path) -> None:
+    """Session creation: direct API, /v1/sessions fallback, cwd fallback, named repo, headers."""
+    calls: list[tuple[str, dict, dict]] = []
+    fail: dict[str, int] = {}
+
+    def fake_api(path, body=None, _method=None):
+        calls.append((path, body, _headers()))
+        if code := fail.get(path):
+            raise urllib.error.HTTPError(path, code, "no", {}, None)
+        return {"id": "cse_01DirectDirectDirect"}
+
+    real_api, real_home, real_effort = call_api, os.environ.get("HOME"), EFFORT
+    env_keys = [*SOURCE_ENV.values(), "CLAUDE_CLOUD_ORG_UUID", "CLAUDE_CLOUD_TOKEN"]
+    saved = {k: os.environ.pop(k, None) for k in env_keys}
+    home = Path(tempfile.mkdtemp())
+    os.environ["HOME"], os.environ["CLAUDE_CLOUD_TOKEN"] = str(home), "tok"
+    globals()["call_api"] = fake_api
+    try:
+        # x-organization-uuid: from ~/.claude.json, else the credentials file, else absent.
+        assert "x-organization-uuid" not in _headers()
+        (home / ".claude").mkdir()
+        (home / ".claude" / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"organizationUuid": "org-cred"}})
+        )
+        assert _headers()["x-organization-uuid"] == "org-cred"
+        (home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"organizationUuid": "org-json"}})
+        )
+        assert _headers()["x-organization-uuid"] == "org-json"
+        # No git repo and no named remote: a plain refusal, no API call.
+        try:
+            create_cloud_session("hi", str(work))
+            raise AssertionError("a session started with no repository")
+        except RuntimeError as exc:
+            assert "no repository" in str(exc), exc
+        assert not calls
+        # Launch-dir-free: the start names remote, ref and environment; the cwd is no repo.
+        named = {
+            "remote_url": "git@github.com:acme/app.git",
+            "ref": "feature",
+            "environment_id": "env_01Named",
+            "permission_mode": "bypassPermissions",
+            "push_existing_branch": "feature",
+        }
+        assert create_cloud_session("do it", str(work), "haiku", "low", named) == (
+            "cse_01DirectDirectDirect"
+        )
+        path, body, headers = calls[-1]
+        assert path == "/v1/code/sessions" and headers["x-organization-uuid"] == "org-json"
+        assert body["environment_id"] == "env_01Named"
+        cfg = body["config"]
+        assert cfg["model"] == "haiku" and cfg["effort_level"] == "low"
+        assert cfg["sources"] == [
+            {
+                "type": "git_repository",
+                "url": "https://github.com/acme/app",
+                "revision": "feature",
+                "allow_unrestricted_git_push": True,
+            }
+        ]
+        assert cfg["outcomes"] == [
+            {
+                "type": "git_repository",
+                "git_info": {"type": "github", "repo": "acme/app", "branches": ["feature"]},
+            }
+        ]
+        assert cfg["reuse_outcome_branches"] is True
+        mode, attribution, user = (e["payload"] for e in body["events"])
+        assert mode["type"] == "control_request" and mode["request_id"].startswith("set_perm")
+        assert mode["request"] == {"subtype": "set_permission_mode", "mode": "bypassPermissions"}
+        assert attribution["request"] == {
+            "subtype": "apply_flag_settings",
+            "settings": json.loads(NO_ATTRIBUTION_SETTINGS),
+        }
+        assert user["type"] == "user" and user["message"] == {"role": "user", "content": "do it"}
+        # A new branch push does not reuse; an unknown mode sends no mode event.
+        body = creation_body(
+            "x",
+            {
+                "remote_url": "https://github.com/a/b",
+                "push_branch": "n",
+                "permission_mode": "plan",
+            },
+            None,
+            None,
+        )
+        assert "reuse_outcome_branches" not in body["config"] and len(body["events"]) == 2
+        assert body["config"]["outcomes"][0]["git_info"]["branches"] == ["n"]
+        # cwd fallback: origin, branch and the pinned environment come from the checkout.
+        repo = work / "repo"
+        subprocess.run(["git", "init", "-q", "-b", "topic", str(repo)], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:o/r.git"],
+            check=True,
+        )
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "settings.local.json").write_text(
+            json.dumps({"remote": {"defaultEnvironmentId": "env_01Pinned"}})
+        )
+        globals()["EFFORT"] = "high"
+        create_cloud_session("hi", str(repo))
+        body = calls[-1][1]
+        assert body["environment_id"] == "env_01Pinned"
+        assert body["config"]["sources"] == [
+            {"type": "git_repository", "url": "https://github.com/o/r", "revision": "topic"}
+        ], body["config"]["sources"]
+        assert body["config"]["effort_level"] == "high" and "model" not in body["config"]
+        assert len(body["events"]) == 2  # no mode asked: attribution, then the prompt
+        # The environment variable names the environment when nothing else does.
+        os.environ["CLAUDE_CLOUD_ENVIRONMENT_ID"] = "env_01FromEnv"
+        create_cloud_session("hi", str(repo))
+        assert calls[-1][1]["environment_id"] == "env_01FromEnv"
+        del os.environ["CLAUDE_CLOUD_ENVIRONMENT_ID"]
+        # 400, 404, 405 and 422 retry on /v1/sessions with session_context; 500 does not.
+        for code in FALLBACK_STATUSES:
+            fail["/v1/code/sessions"] = code
+            before = len(calls)
+            assert create_cloud_session("hi", str(repo), "sonnet")
+            assert [c[0] for c in calls[before:]] == ["/v1/code/sessions", "/v1/sessions"]
+            legacy = calls[-1][1]
+            assert "config" not in legacy and legacy["session_context"]["model"] == "sonnet"
+            assert legacy["session_context"]["sources"][0]["url"] == "https://github.com/o/r"
+        fail["/v1/code/sessions"] = 500
+        try:
+            create_cloud_session("hi", str(repo))
+            raise AssertionError("a 500 fell back")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 500
+        # A reply with no session id is an error naming the reply.
+        fail.clear()
+        globals()["call_api"] = lambda *_a, **_k: {"oops": 1}
+        try:
+            create_cloud_session("hi", str(repo))
+            raise AssertionError("a reply with no id was accepted")
+        except RuntimeError as exc:
+            assert "oops" in str(exc), exc
+        assert normalize_remote("https://tok@github.com/o/r.git/") == "https://github.com/o/r"
+        assert normalize_remote("ssh://git@host.io:22/o/r") == "https://host.io/o/r"
+        assert source_from_meta({"_meta": {"claudeCloud": {"ref": "x"}}, "cwd": "/"}) == {
+            "ref": "x"
+        }
+        assert source_from_meta({"_meta": {"remote_url": "u"}}) == {"remote_url": "u"}
+    finally:
+        globals()["call_api"], globals()["EFFORT"] = real_api, real_effort
+        os.environ["HOME"] = real_home or ""
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+
+
 def self_check() -> None:
     global LEAVE_BOUND_S
     LEAVE_BOUND_S = (
@@ -2034,34 +2662,10 @@ def self_check() -> None:
     globals()["STATE_FILE"] = Path(tempfile.mkdtemp()) / "sessions.json"
     real_stream_events = stream_events
     os.environ.pop("CLAUDE_CLOUD_TOKEN", None)  # the token cases read the stubbed login
-    # Outside a git repo the session fails plainly, before any `claude` runs.
-    not_repo = Path(tempfile.mkdtemp())
-    stub = not_repo / "claude"
-    stub.write_text(f"#!/bin/sh\ntouch {not_repo}/ran\n")
-    stub.chmod(0o755)
-    real_cli, globals()["CLAUDE_CLI"] = CLAUDE_CLI, str(stub)
+    # Creating a session posts to the API: no repo, terminal or folder trust needed.
+    real_cli = CLAUDE_CLI
     real_fns = {n: globals()[n] for n in ("create_cloud_session", "remember", "announce", "_send")}
-    try:
-        create_cloud_session("hi", str(not_repo))
-        raise AssertionError("a session started outside a git repo")
-    except RuntimeError as exc:
-        assert "is not a git repository" in str(exc), exc
-    assert not (not_repo / "ran").exists()
-    # Every launch carries the attribution-off settings; the picked model and effort add flags.
-    assert json.loads(NO_ATTRIBUTION_SETTINGS)["attribution"]["sessionUrl"] is False
-    no_attribution = f"--cloud hi --settings {NO_ATTRIBUTION_SETTINGS}"
-    subprocess.run(["git", "init", "-q", str(not_repo)], check=True)
-    stub.write_text(
-        f'#!/bin/sh\necho "$@" > {not_repo}/args\necho session_01ArgsArgsArgs; sleep 2\n'
-    )
-    for model, effort, flags in ((None, "", ""), ("haiku", "low", " --model haiku --effort low")):
-        globals()["EFFORT"] = effort
-        assert create_cloud_session("hi", str(not_repo), model) == "session_01ArgsArgsArgs"
-        assert (not_repo / "args").read_text().strip() == no_attribution + flags
-    globals()["EFFORT"] = ""
-    # A per-session pick wins over the bridge-wide default.
-    assert create_cloud_session("hi", str(not_repo), None, "max")
-    assert (not_repo / "args").read_text().strip() == f"{no_attribution} --effort max"
+    check_direct_creation(not_repo := Path(tempfile.mkdtemp()))
     init_upd, _ = to_updates({"type": "system", "subtype": "init", "model": "test-model-1"})
     assert "model: test-model-1" in init_upd[0]["content"]["text"], init_upd
     globals()["CLAUDE_CLI"] = real_cli
@@ -2163,7 +2767,7 @@ def self_check() -> None:
         reply = call(
             4, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}
         )
-        assert "is not a git repository" in reply["error"]["message"], reply
+        assert "no repository for the cloud session" in reply["error"]["message"], reply
     finally:
         server.kill()
     for name in ("create_cloud_session", "remember", "announce", "_send"):
@@ -2283,8 +2887,6 @@ def self_check() -> None:
     adopt = f"{MARKER}session_01AbCdEfGhIjKl\ncontinue the migration"
     assert split_replay(adopt, "/") == ("session_01AbCdEfGhIjKl", "continue the migration")
     assert to_updates({"type": "user", "message": {"content": "plain prompt echo"}}) == ([], False)
-    screen = "\x1b[32m✓\x1b[0m Created cloud session \x1b]8;;x\x07https://claude.ai/code/session_01DiUkqY2kzbUb"
-    assert SESSION_ID_RE.search(ANSI_RE.sub("", screen)).group(1) == "session_01DiUkqY2kzbUb"
     proxy = McpProxy({"name": "echo", "command": sys.executable, "args": ["-c", ECHO_MCP]})
     init = proxy.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
     assert init["id"] == 0 and init["result"]["serverInfo"]["name"] == "echo", init
@@ -2322,10 +2924,14 @@ def self_check() -> None:
     logins = [{"accessToken": "old", "expiresAt": (time.time() + 60) * 1000}]
     logins.append({"accessToken": "new", "expiresAt": (time.time() + 3600) * 1000})
     runs: list[list[str]] = []
+
+    def ok(cmd: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
     globals()["_read_login"] = lambda: logins[0] if not runs else logins[1]
-    real_run, subprocess.run = subprocess.run, lambda cmd, **_: runs.append(cmd)
+    real_run, subprocess.run = subprocess.run, lambda cmd, **_: runs.append(cmd) or ok(cmd)
     try:
-        assert access_token() == "new" and runs == [REFRESH_CMD], runs
+        assert access_token() == "new" and runs == [_refresh_cmd()], runs
         assert access_token() == "new" and len(runs) == 1  # fresh token: no second refresh
         # Right after boot monotonic() is near zero; a fresh module must still refresh at once.
         fresh = runpy.run_path(__file__, run_name="fresh_bridge")
@@ -2336,16 +2942,69 @@ def self_check() -> None:
             if boot_runs
             else {"accessToken": "old", "expiresAt": (time.time() + 60) * 1000}
         )
-        subprocess.run = lambda cmd, **_: boot_runs.append(cmd)
+        subprocess.run = lambda cmd, **_: boot_runs.append(cmd) or ok(cmd)
         real_monotonic, time.monotonic = time.monotonic, lambda: 5.0
         try:
-            assert fresh["access_token"]() == "new" and boot_runs == [fresh["REFRESH_CMD"]], (
+            assert fresh["access_token"]() == "new" and boot_runs == [fresh["_refresh_cmd"]()], (
                 boot_runs
             )
         finally:
             time.monotonic = real_monotonic
     finally:
         subprocess.run = real_run
+    # A fake CLI and a temp HOME with a fake credential file: one fake moves expiresAt
+    # (the refresh works), one does not (the bridge logs the CLI's exit code and stderr).
+    real_home, real_read = os.environ.get("HOME"), globals()["_read_login"]
+    real_cmd, real_log = globals()["REFRESH_CMD"], globals()["log"]
+    real_last, real_wait = globals()["_last_refresh"], globals()["REFRESH_RETRY_WAIT_S"]
+    globals()["REFRESH_RETRY_WAIT_S"] = 0.0
+    with tempfile.TemporaryDirectory() as home:
+        creds = Path(home, ".claude", ".credentials.json")
+        creds.parent.mkdir()
+        near = int((time.time() + 60) * 1000)
+
+        def fake_cli(name: str, body: str) -> list[str]:
+            script = Path(home, name)
+            script.write_text("#!/bin/sh\n" + body.replace("CREDS", str(creds)) + "\n")
+            script.chmod(0o755)
+            return [str(script), "-p", "ok"]
+
+        moves = fake_cli(
+            "moves",
+            'printf \'{"claudeAiOauth":{"accessToken":"rotated","expiresAt":%s}}\' '
+            f"{near + 3_600_000} > CREDS",
+        )
+        stuck = fake_cli("stuck", "echo 'Not logged in'; echo 'login required' >&2; exit 3")
+        os.environ["HOME"] = home
+        globals()["_read_login"] = lambda: json.loads(creds.read_text())["claudeAiOauth"]
+        lines: list[str] = []
+        globals()["log"] = lines.append
+        try:
+            for cmd, token in ((moves, "rotated"), (stuck, None)):
+                creds.write_text(
+                    json.dumps({"claudeAiOauth": {"accessToken": "old", "expiresAt": near}})
+                )
+                globals()["REFRESH_CMD"], globals()["_last_refresh"] = cmd, -1e9
+                lines.clear()
+                if token:
+                    assert access_token() == token, lines
+                    assert any("token refreshed" in line for line in lines), lines
+                else:
+                    # Inside the window but unexpired: the old token is still used, and
+                    # the log names the failure.
+                    assert access_token() == "old", lines
+                    failed = [line for line in lines if "did not move" in line]
+                    assert failed and all(
+                        want in failed[0] for want in ("exit 3", "login required", "Not logged in")
+                    ), lines
+        finally:
+            globals()["REFRESH_CMD"], globals()["_last_refresh"] = real_cmd, real_last
+            globals()["REFRESH_RETRY_WAIT_S"] = real_wait
+            globals()["_read_login"], globals()["log"] = real_read, real_log
+            if real_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = real_home
     # Each prompt re-registers the MCP servers before it, for a CLI a new sandbox started.
     posts: list[str] = []
 
@@ -2420,6 +3079,7 @@ def self_check() -> None:
     )
     stalled = SESSIONS["acp-stalled"] = Session("/repo", "acp-stalled")
     stalled.reader = threading.current_thread()
+    stalled.events.put({"sequence_num": "1", "payload": {"type": "assistant", "message": {}}})
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             run_turn("acp-stalled", prompt_text([{"type": "text", "text": "the brief\nstep 2 "}]))
@@ -2878,7 +3538,13 @@ def self_check() -> None:
         def __exit__(self, *_):
             return False
 
-    def fake_urlopen(req, **_):
+    def fake_urlopen(req, timeout=None, **_):
+        # Pin the call site: call_api must pass API_CALL_TIMEOUT_S to urlopen.
+        # stream_events uses STREAM_IDLE_S; only assert for the sessions-API paths.
+        if "/events/stream" not in req.full_url:
+            assert timeout == API_CALL_TIMEOUT_S, (
+                f"call_api timeout={timeout!r} != API_CALL_TIMEOUT_S={API_CALL_TIMEOUT_S!r}"
+            )
         urls.append(req.full_url)
         if isinstance(stream := streams.pop(0), Exception):
             raise stream
@@ -2941,12 +3607,14 @@ def check_session_ended() -> None:
             stop()  # SIGTERM and stdin EOF end the bridge and leave the cloud sessions alone
         assert archived == [], archived
         answer_session_ended(7)
-        assert archived == ["session_a"], archived  # the failed one is logged, not raised
-        assert sent == [{"jsonrpc": "2.0", "id": 7, "result": {}}], sent
+        assert archived == ["session_a"], archived
+        assert len(sent) == 1 and sent[0]["id"] == 7 and "error" in sent[0], sent
+        assert "session_flaky" in sent[0]["error"]["message"], sent
         answer_session_ended(None)  # a retry archives only what is left
         assert archived == ["session_a", "session_flaky"], archived
         answer_session_ended(8)
         assert archived == ["session_a", "session_flaky"], archived
+        assert sent[-1] == {"jsonrpc": "2.0", "id": 8, "result": {}}, sent
         # A bridge started after an idle exit holds no session: it finds the cloud session
         # recorded for the one it is told about, and answers without archiving when it has none.
         SESSIONS.clear()
@@ -2957,6 +3625,10 @@ def check_session_ended() -> None:
         assert archived == ["session_a", "session_flaky"] and sent[-1]["id"] == 9, archived
         answer_session_ended(10, {"sessionId": "acp-recalled"})
         assert archived[-1] == "session_recalled" and sent[-1]["id"] == 10, archived
+        answer_session_ended(
+            11, {"sessionId": "acp-missing", "cloudSessionId": "session_explicit"}
+        )
+        assert archived[-1] == "session_explicit" and sent[-1]["id"] == 11, archived
     finally:
         globals()["archive"], globals()["send"] = real_archive, real_send
         globals()["STATE_FILE"] = real_state
@@ -3022,8 +3694,12 @@ def check_archive_and_title() -> None:
     replies = [b"", b'{"title": "t"}']
 
     def fake_urlopen(
-        req: urllib.request.Request, **_: object
+        req: urllib.request.Request, timeout=None, **_: object
     ) -> contextlib.AbstractContextManager:
+        # Pin the call site: call_api must pass API_CALL_TIMEOUT_S to urlopen.
+        assert timeout == API_CALL_TIMEOUT_S, (
+            f"call_api timeout={timeout!r} != API_CALL_TIMEOUT_S={API_CALL_TIMEOUT_S!r}"
+        )
         sent.append(req)
         return contextlib.nullcontext(io.BytesIO(replies.pop(0)))
 

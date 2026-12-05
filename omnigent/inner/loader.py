@@ -285,6 +285,12 @@ def _parse_agent_def(
     agent.timers = data.get("timers", False)
     agent.spawn = data.get("spawn", False)
     agent.agent_session_sharing = data.get("agent_session_sharing", "none")
+    raw_elicitation_resolution = data.get("agent_elicitation_resolution", False)
+    if not isinstance(raw_elicitation_resolution, bool):
+        raise ValueError(
+            f"agent_elicitation_resolution must be a boolean; got {raw_elicitation_resolution!r}"
+        )
+    agent.agent_elicitation_resolution = raw_elicitation_resolution
     agent.os_env = _parse_os_env_spec(data.get("os_env"))
     raw_model_egress = data.get("model_egress")
     if raw_model_egress is not None:
@@ -719,6 +725,8 @@ def _parse_executor_spec(
         system_prompt_mode = data.get("system_prompt_mode")
         if "system_prompt_mode" in data and system_prompt_mode not in ("append", "replace"):
             raise ValueError("executor.system_prompt_mode must be 'append' or 'replace'")
+        # Checked (claude-native only) by validate_omnigent_executor after translation.
+        settings = data.get("settings")
         return ExecutorSpec(
             model=data.get("model"),
             harness=data.get("harness"),
@@ -726,6 +734,7 @@ def _parse_executor_spec(
             auth=auth,
             context_files=context_files,
             system_prompt_mode=system_prompt_mode,
+            settings=settings,
         )
     return None
 

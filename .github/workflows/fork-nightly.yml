@@ -3,12 +3,26 @@ name: Fork nightly
 # Fork only. Runs the full unit suite on the commit the run starts from (mine on a
 # schedule; dispatch it with --ref mine); a red run opens (or updates) a
 # "Nightly red since <sha>" issue through the engineering pack's nightly.py
-# (vendored in .claude/skills/cloud-dev/nightly/, see SYNC.md there).
+# (deployed under .claude/skills/engineering-loop/, pinned in apm.yml).
 
-on:
+# The merge queue runs only a floor for a build input (docs/agents/gatekeeper.md, `select`), so a push to
+# `mine` that touches one runs the full suite here after the merge.
+on: # timeouts: nightly
   schedule:
     - cron: "17 3 * * *"
+  push:
+    branches: [mine]
+    paths:
+      - pyproject.toml
+      - uv.lock
+      - mise.toml
+      - .github/**
   workflow_dispatch:
+
+# An older run of a push is covered by the newer one.
+concurrency:
+  group: fork-nightly-${{ github.event_name }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -17,7 +31,28 @@ permissions:
   actions: read
 
 jobs:
+  # A scheduled or dispatched run stops here when the newest green scheduled run on this branch ran this
+  # commit (the engineering pack's `nightly.py moved schedule`, which logs that run's link).
+  check:
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.moved.outputs.skip }}
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Has this commit already passed the nightly?
+        id: moved
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .claude/skills/engineering-loop/scripts/nightly.py moved schedule
+
   full-suite:
+    needs: check
+    # !cancelled(): a push run skips `check`, and a skipped need would skip this job too.
+    if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -36,12 +71,23 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Install test system dependencies
+        # ripgrep: the Grep tool prefers it. bubblewrap: the linux_bwrap sandbox needs it.
+        # tmux: harness terminal tests spawn it. apparmor sysctl: Ubuntu 24.04 blocks the
+        # user namespaces bwrap needs (ephemeral runner).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep bubblewrap tmux
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Install dependencies
         run: uv sync --locked --extra all --group test
 
       - name: Run the full suite
         env:
           OMNIGENT_SKIP_WEB_UI: "true"
+          # Match ci.yml: shared runners can stall event loops past unscaled 1-2s hang guards.
+          OMNIGENT_TEST_TIMEOUT_SCALE: "4"
         run: uv run --no-sync pytest -n auto --dist=loadfile --timeout=90
 
       - name: Open or update the red issue
@@ -56,5 +102,5 @@ jobs:
           if [ -z "$green" ] || ! git merge-base --is-ancestor "$green" "$red"; then
             green=$(git rev-list --first-parent -n 20 "$red" | tail -1)
           fi
-          python3 .claude/skills/cloud-dev/nightly/nightly.py red --last-green "$green" --red "$red" \
+          python3 .claude/skills/engineering-loop/scripts/nightly.py red --last-green "$green" --red "$red" \
             --run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

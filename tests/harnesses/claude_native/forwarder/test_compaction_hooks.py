@@ -435,3 +435,239 @@ async def test_compact_refusal_swallows_post_failure(tmp_path: Path) -> None:
     assert len(captured) == 1
     assert captured[0].method == "POST"
     assert forwarder._read_compaction_state(bridge_dir).pending is None
+
+
+def _stop_record(*, recorded_at: float | None, session: str = "claude-1", name: str = "Stop"):
+    """Build the minimal hook record the turn-boundary dismissal reads."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        recorded_at=recorded_at, claude_session_id=session, event_name=name, transcript_path=None
+    )
+
+
+async def _run_turn_boundary_dismiss(bridge_dir: Path, record: object) -> list[_CapturedRequest]:
+    """Drive the turn-boundary dismissal against a mock AP; return its POSTs."""
+    captured: list[_CapturedRequest] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Record the request and return a canned response."""
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        captured.append(_CapturedRequest(method=request.method, path=request.url.path, body=body))
+        return httpx.Response(200, json={"queued": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        await forwarder._dismiss_stranded_precompact_at_turn_boundary(
+            client,
+            session_id="conv_x",
+            bridge_dir=bridge_dir,
+            record=record,  # type: ignore[arg-type]
+        )
+    return captured
+
+
+@pytest.mark.parametrize("event_name", ["Stop", "StopFailure", "UserPromptSubmit"])
+async def test_turn_boundary_after_precompact_dismisses_stranded_token(
+    tmp_path: Path, event_name: str
+) -> None:
+    """A turn boundary recorded after a PreCompact that never compacted posts failed."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    await forwarder._note_precompact(
+        bridge_dir, claude_session_id="claude-1", transcript_path=None, recorded_at=100.0
+    )
+
+    captured = await _run_turn_boundary_dismiss(
+        bridge_dir, _stop_record(recorded_at=103.0, name=event_name)
+    )
+
+    assert [c.body for c in captured] == [
+        {"type": "external_compaction_status", "data": {"status": "failed"}}
+    ]
+    assert forwarder._read_compaction_state(bridge_dir).pending is None
+
+
+async def test_turn_boundary_not_after_precompact_keeps_pending(tmp_path: Path) -> None:
+    """A Stop recorded at or before the PreCompact (a prior turn's) must not dismiss."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    await forwarder._note_precompact(
+        bridge_dir, claude_session_id="claude-1", transcript_path=None, recorded_at=100.0
+    )
+
+    for at in (99.0, 100.0):
+        captured = await _run_turn_boundary_dismiss(bridge_dir, _stop_record(recorded_at=at))
+        assert captured == []
+    assert forwarder._read_compaction_state(bridge_dir).pending is not None
+
+
+async def test_turn_boundary_after_completed_compaction_posts_nothing(tmp_path: Path) -> None:
+    """A genuine compaction already persisted (token consumed) is never reported failed."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    await forwarder._note_precompact(
+        bridge_dir, claude_session_id="claude-1", transcript_path=None, recorded_at=100.0
+    )
+    seq = forwarder._read_compaction_state(bridge_dir).pending.seq
+    # The transcript isCompactSummary / SessionStart(compact) path consumed it first.
+    await forwarder._mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
+
+    captured = await _run_turn_boundary_dismiss(bridge_dir, _stop_record(recorded_at=103.0))
+
+    assert captured == []
+    state = forwarder._read_compaction_state(bridge_dir)
+    assert seq in state.persisted_seqs
+
+
+async def test_turn_boundary_ignores_other_session_and_undated_token(tmp_path: Path) -> None:
+    """A different Claude session's Stop, or an undated token, is left alone."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    await forwarder._note_precompact(
+        bridge_dir, claude_session_id="claude-1", transcript_path=None, recorded_at=100.0
+    )
+    assert (
+        await _run_turn_boundary_dismiss(
+            bridge_dir, _stop_record(recorded_at=103.0, session="other")
+        )
+        == []
+    )
+    await forwarder._note_precompact(
+        bridge_dir, claude_session_id="claude-1", transcript_path=None
+    )
+    assert await _run_turn_boundary_dismiss(bridge_dir, _stop_record(recorded_at=999.0)) == []
+    assert forwarder._read_compaction_state(bridge_dir).pending is not None
+
+
+async def _collect_posts(
+    bridge_dir: Path, *, until: tuple[str, str], wait_s: float = 8.0
+) -> list[tuple[str, str]]:
+    """
+    Run the forwarder and collect ``(event type, status)`` posts until ``until`` arrives.
+
+    Waiting for the turn-boundary's own post (e.g. the ``idle`` edge) proves the
+    boundary hook was fully processed before the forwarder is cancelled.
+    """
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    posts: list[tuple[str, str]] = []
+    try:
+        deadline = asyncio.get_running_loop().time() + wait_s
+        while until not in posts and asyncio.get_running_loop().time() < deadline:
+            request = await _get_recorded_request(server)
+            body = request["body"]
+            posts.append((body.get("type", ""), body.get("data", {}).get("status", "")))
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+    return posts
+
+
+def _compaction_statuses(posts: list[tuple[str, str]]) -> list[str]:
+    """Return only the compaction-status values from collected posts."""
+    return [s for t, s in posts if t == "external_compaction_status"]
+
+
+def _seed_precompact(bridge_dir: Path, tmp_path: Path, boundary: dict[str, str]) -> None:
+    """Record SessionStart, an auto PreCompact, then the given boundary hook(s)."""
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "trigger": "auto", "session_id": "claude-session"},
+    )
+    record_hook_event(bridge_dir, {"session_id": "claude-session", **boundary})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boundary", "until"),
+    [
+        ({"hook_event_name": "Stop"}, ("external_session_status", "idle")),
+        ({"hook_event_name": "StopFailure"}, ("external_session_status", "failed")),
+        ({"hook_event_name": "UserPromptSubmit"}, ("external_compaction_status", "failed")),
+    ],
+)
+async def test_auto_precompact_then_turn_boundary_without_compaction_clears_spinner(
+    tmp_path: Path, boundary: dict[str, str], until: tuple[str, str]
+) -> None:
+    """PreCompact(auto) then Stop/StopFailure/UserPromptSubmit with no compaction posts failed."""
+    bridge_dir = tmp_path / "bridge"
+    _seed_precompact(bridge_dir, tmp_path, boundary)
+
+    posts = await _collect_posts(bridge_dir, until=until)
+
+    assert _compaction_statuses(posts) == ["in_progress", "failed"], posts
+    assert forwarder._read_compaction_state(bridge_dir).pending is None
+
+
+def _held_stop_dismissal(tmp_path: Path, dedupe: object) -> list[_CapturedRequest]:
+    """Run the turn-boundary dismissal for a dated pending token with the given dedupe."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    asyncio.run(
+        forwarder._note_precompact(
+            bridge_dir, claude_session_id="claude-1", transcript_path=None, recorded_at=100.0
+        )
+    )
+    record = _stop_record(recorded_at=103.0)
+    captured: list[_CapturedRequest] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Record the request and return a canned response."""
+        captured.append(_CapturedRequest(method=request.method, path=request.url.path, body=None))
+        return httpx.Response(200, json={"queued": False})
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://ap"
+        ) as client:
+            await forwarder._dismiss_stranded_precompact_at_turn_boundary(
+                client,
+                session_id="conv_x",
+                bridge_dir=bridge_dir,
+                record=record,  # type: ignore[arg-type]
+                dedupe=dedupe,  # type: ignore[arg-type]
+            )
+
+    asyncio.run(_run())
+    assert forwarder._read_compaction_state(bridge_dir).pending is not None
+    return captured
+
+
+def test_turn_boundary_keeps_token_whose_boundary_persist_is_retrying(tmp_path: Path) -> None:
+    """A Stop in the same poll as a held (retrying) summary persist must not drop the token."""
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.compaction_held_seq = 1
+    assert _held_stop_dismissal(tmp_path, dedupe) == []
+
+
+def test_turn_boundary_keeps_token_when_transcript_unreadable(tmp_path: Path) -> None:
+    """A hooks-only poll (transcript unusable) cannot prove no summary exists."""
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.transcript_unreadable_poll = True
+    assert _held_stop_dismissal(tmp_path, dedupe) == []

@@ -169,3 +169,88 @@ def test_a_scheduled_run_archived_with_no_server_loop_is_logged(db_uri: str, cap
         session_live_state.configure(None)
     assert "no server loop to tell its runner" in caplog.text
     assert conversations.get_conversation(conv.id).archived
+
+
+async def test_stop_remote_session_or_raise_fails_naming_cloud_session_when_runner_offline(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.errors import OmnigentError
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(workspace="/workspace")
+    conversations.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": "cloud session: https://claude.ai/code/session_01RemoteOffline99\n\nhello",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    async def gone(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", gone)
+    monkeypatch.setattr(sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    with pytest.raises(OmnigentError) as exc_info:
+        await session_ended.stop_remote_session_or_raise(conv, conversation_store=conversations)
+    assert "session_01RemoteOffline99" in str(exc_info.value)
+    assert "https://claude.ai/code/session_01RemoteOffline99" in str(exc_info.value)
+    assert "offline" in str(exc_info.value)
+
+
+async def test_stop_remote_session_or_raise_fails_naming_cloud_session_on_api_error(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.errors import OmnigentError
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(workspace="/workspace")
+    conversations.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[
+                        {
+                            "type": "output_text",
+                            "text": "cloud session: https://claude.ai/code/session_01ApiError500\n\nhello",
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    class _FailingRunner:
+        async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+            return httpx.Response(502, json={"detail": "HTTP 500 from sessions API"})
+
+    async def client(*_args: object, **_kwargs: object) -> _FailingRunner:
+        return _FailingRunner()
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", client)
+    monkeypatch.setattr(sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    with pytest.raises(OmnigentError) as exc_info:
+        await session_ended.stop_remote_session_or_raise(conv, conversation_store=conversations)
+    assert "session_01ApiError500" in str(exc_info.value)
+    assert "HTTP 500 from sessions API" in str(exc_info.value)

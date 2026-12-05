@@ -27,7 +27,17 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib import import_module, resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, NoReturn, TypeAlias, cast, get_args
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    BinaryIO,
+    Literal,
+    NoReturn,
+    TextIO,
+    TypeAlias,
+    cast,
+    get_args,
+)
 
 import click
 import psutil
@@ -1316,6 +1326,34 @@ def _default_db_uri() -> str:
     return f"sqlite:///{_local_data_dir() / 'chat.db'}"
 
 
+def _default_gadget_location() -> str:
+    """Default gadget directory for ``omnigent server`` — ``<data_dir>/gadgets``.
+
+    Beside the default database and artifacts, so ``OMNIGENT_DATA_DIR`` isolates
+    gadgets too. The config file's ``gadget_location`` overrides it.
+
+    :returns: e.g. ``"/home/alice/.omnigent/gadgets"``.
+    """
+    from omnigent.host.local_server import _local_data_dir
+
+    return str(_local_data_dir() / "gadgets")
+
+
+def _gadget_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
+    """Where ``omnigent server`` keeps gadgets for this config.
+
+    The config's ``gadget_location``, relative to the config file, or the default.
+
+    :param cfg: The server config, as :func:`_load_config` reads it.
+    :param config_path: The config file it came from, or ``None``.
+    :returns: e.g. ``"/srv/omnigent/gadgets"``.
+    """
+    location = cfg.get("gadget_location") or _default_gadget_location()
+    if config_path and not Path(location).is_absolute():
+        location = str(Path(config_path).parent / location)
+    return location
+
+
 def _default_artifact_location() -> str:
     """Default artifact dir for ``omnigent server`` — ``<data_dir>/artifacts``.
 
@@ -2175,6 +2213,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "codex",
         "config",
         "copilot",
+        "credentials",
         "cursor",
         "debby",
         "debug",
@@ -2193,9 +2232,11 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "kiro",
         "lakebox",
         "login",
+        "login-status",
         "opencode",
         "pane-picker",
         "pane-split",
+        "passkeys",
         "pi",
         "polly",
         "qwen",
@@ -2432,6 +2473,8 @@ def main() -> None:
 
     # Do not recommend the off-switch when it is already running. Commands
     # unrelated to runner startup are excluded to avoid a misleading hint.
+    # `host osudo` errors opt out themselves (see `_OsudoGroup`), so the
+    # exclusion holds wherever `host`/global flags sit before `osudo`.
     suggest_stale_host_recovery = argv[0] not in {
         "integration",
         "setup",
@@ -3984,6 +4027,7 @@ def _build_host_daemon_env(
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
         HOST_TOKEN_ENV_VAR,
+        HOST_TOKEN_FILE_ENV_VAR,
     )
     from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
 
@@ -3996,11 +4040,17 @@ def _build_host_daemon_env(
         # A reusable daemon must use host config, independent of session overlays.
         forwarded_names.update(provider_credential_env_vars(_load_config()))
 
+    from omnigent.host.self_update import HOST_UPDATER_ENV_VAR
+
+    # The updater the owner configured must outlive this shell: the launch agent
+    # records this environment, and the host reads the updater from it.
     identity_env_vars = frozenset(
         {
             HOST_ID_ENV_VAR,
             HOST_NAME_ENV_VAR,
             HOST_TOKEN_ENV_VAR,
+            HOST_TOKEN_FILE_ENV_VAR,
+            HOST_UPDATER_ENV_VAR,
         }
     )
 
@@ -4934,7 +4984,11 @@ def server(
 
     from omnigent.server.app import _ensure_default_agents, create_app
     from omnigent.server.auth import create_auth_provider
-    from omnigent.server.model_block_list import BLOCKED_EFFORTS_KEY, BLOCKED_MODELS_KEY
+    from omnigent.server.model_block_list import (
+        ALLOWED_MODELS_KEY,
+        BLOCKED_EFFORTS_KEY,
+        BLOCKED_MODELS_KEY,
+    )
     from omnigent.server.server_config import (
         SESSION_TITLE_INSTRUCTIONS_KEY,
         config_str_list,
@@ -4972,7 +5026,12 @@ def server(
         # instructions and model/effort block lists that it leaves unset.
         resolved_server_config = dict(load_server_config())
         global_cfg = _load_global_config()
-        for key in (SESSION_TITLE_INSTRUCTIONS_KEY, BLOCKED_MODELS_KEY, BLOCKED_EFFORTS_KEY):
+        for key in (
+            SESSION_TITLE_INSTRUCTIONS_KEY,
+            BLOCKED_MODELS_KEY,
+            ALLOWED_MODELS_KEY,
+            BLOCKED_EFFORTS_KEY,
+        ):
             if global_cfg.get(key) is not None:
                 resolved_server_config.setdefault(key, global_cfg[key])
         # Pass the dict even when empty so create_app doesn't re-read the file.
@@ -4998,6 +5057,7 @@ def server(
     # with "unable to open database file".
     _ensure_sqlite_parent_dir(db_uri)
 
+    from omnigent.stores.approval_store import SqlAlchemyApprovalStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
@@ -5009,6 +5069,7 @@ def server(
     conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
     comment_store = SqlAlchemyCommentStore(db_uri)
     inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
+    approval_store = SqlAlchemyApprovalStore(db_uri)
     proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
     policy_store = SqlAlchemyPolicyStore(db_uri)
     permission_store = SqlAlchemyPermissionStore(db_uri)
@@ -5021,6 +5082,16 @@ def server(
 
         preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
     artifact_store = _create_artifact_store(art_loc)
+    from omnigent.stores.gadget_store.local import LocalGadgetStore
+
+    gadget_location = _gadget_location(cfg, config_path)
+    # With gadgets off the store does no cleanup and touches nothing until a deleted account
+    # notes its gadgets' cleanup, which waits until gadgets are on again.
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    gadget_store = LocalGadgetStore(
+        gadget_location, maintain=resolve_feature_flags().enabled(Feature.GADGETS)
+    )
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -5159,6 +5230,15 @@ def server(
 
     mcp_registry = build_mcp_registry_from_env(db_uri)
 
+    # Per-user harness credentials (subscriptions + API keys): enabled whenever
+    # a credential store cipher (KMS, Vault Transit, or local key file) is set.
+    from omnigent.connections.harness import build_harness_credential_store_from_env
+
+    try:
+        harness_credential_store = build_harness_credential_store_from_env(db_uri)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit
     # OMNIGENT_AUTH_PROVIDER=accounts), supply sensible defaults
@@ -5211,11 +5291,14 @@ def server(
     )
 
     app = create_app(
+        host_session_recovery=True,
         agent_store=agent_store,
         file_store=file_store,
         conversation_store=conversation_store,
         comment_store=comment_store,
         inbox_item_store=inbox_item_store,
+        approval_store=approval_store,
+        approval_signing_key_dir=art_loc,
         proactive_agent_settings_store=proactive_agent_settings_store,
         policy_store=policy_store,
         artifact_store=artifact_store,
@@ -5228,6 +5311,7 @@ def server(
         project_store=project_store,
         preference_store=preference_store,
         memory_store=memory_store,
+        gadget_store=gadget_store,
         auth_provider=auth_provider,
         host_store=host_store,
         account_store=account_store,
@@ -5241,6 +5325,7 @@ def server(
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        harness_credential_store=harness_credential_store,
         server_config=server_config,
     )
 
@@ -6654,6 +6739,12 @@ def upgrade(
 # options, and semantics; there is no duplicated implementation to drift.
 cli.add_command(upgrade, name="update")
 
+from omnigent.cli_credentials import credentials_grp as _credentials_grp  # noqa: E402
+from omnigent.cli_passkeys import passkeys_group as _passkeys_group  # noqa: E402
+
+cli.add_command(_credentials_grp)
+cli.add_command(_passkeys_group)
+
 
 def _bundle(source: Path) -> bytes:
     """
@@ -6985,6 +7076,24 @@ def _expand_config_env_vars(  # type: ignore[explicit-any]  # raw is parsed YAML
         and cfg.executor.auth is not None
         and cfg.executor.auth.get("type") == "api_key"
     ):
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.spec.parser import _api_key_source_env_names
+
+        raw_key = cfg.executor.auth.get("api_key")
+        if isinstance(raw_key, str):
+            source_names = _api_key_source_env_names(raw_key)
+            if source_names:
+                auth = raw["executor"]["auth"]
+                existing_names = auth.get("source_env_names", [])
+                if not isinstance(existing_names, list) or any(
+                    not isinstance(name, str) for name in existing_names
+                ):
+                    raise OmnigentError(
+                        "executor.auth.source_env_names must be a list of "
+                        "environment variable names",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                auth["source_env_names"] = sorted(set(existing_names).union(source_names))
         auth_secrets = {
             k: str(cfg.executor.auth[k])
             for k in ("api_key", "base_url")
@@ -7608,9 +7717,19 @@ def _render_usage(report: dict[str, Any], limit: int) -> None:  # type: ignore[e
     tbl.add_column("Cost", justify="right", no_wrap=True)
     for s in shown:
         sid = escape(str(s.get("id", "")))
-        total = f"[bold]{money(s.get('cost_usd', 0.0))}[/bold]"
-        # Dominant model first, so the biggest spend leads (cost desc).
-        models = sorted((s.get("models") or {}).items(), key=lambda kv: kv[1], reverse=True)
+        # `null` cost means no price is known for the model, which is not $0.
+        session_cost = s.get("cost_usd")
+        total = (
+            f"[bold]{money(session_cost)}[/bold]"
+            if session_cost is not None
+            else "[omni.muted]—[/omni.muted]"
+        )
+        # Dominant model first, so the biggest spend leads (cost desc); unpriced last.
+        models = sorted(
+            (s.get("models") or {}).items(),
+            key=lambda kv: -1.0 if kv[1] is None else kv[1],
+            reverse=True,
+        )
         if len(models) <= 1:
             model_cell = escape(str(models[0][0])) if models else "[omni.muted]—[/omni.muted]"
             tbl.add_row(sid, model_cell, total)
@@ -7620,7 +7739,7 @@ def _render_usage(report: dict[str, Any], limit: int) -> None:  # type: ignore[e
                 tbl.add_row(
                     "",
                     escape(str(name)),
-                    f"[omni.muted]{money(float(cost))}[/omni.muted]",
+                    f"[omni.muted]{money(float(cost)) if cost is not None else '—'}[/omni.muted]",
                 )
     ui.console.print(tbl)
 
@@ -7704,6 +7823,7 @@ def session(ctx: click.Context) -> None:
 
     \b
     Examples:
+      omnigent session create --agent claude -m "Fix the flaky test"
       omnigent session export --id conv_abc123
       omnigent session export --id conv_abc123 --output transcript.jsonl
       omnigent session export --id conv_abc123 --server https://myserver.com
@@ -8070,6 +8190,186 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
 
     new_id = created.get("id") or created.get("session_id")
     click.echo(f"Imported {len(initial_items)} item(s) into {new_id}")
+
+
+@session.command("create")
+@click.option(
+    "--agent",
+    default=None,
+    metavar="NAME",
+    help="Native agent to run, as `omnigent <agent>` names it, e.g. claude or codex.",
+)
+@click.option(
+    "--agent-id",
+    default=None,
+    metavar="AGENT_ID",
+    help="Run a registered agent by id instead of a native one.",
+)
+@click.option("--title", default=None, help="Session title.")
+@click.option(
+    "--project-id",
+    default=None,
+    metavar="PROJECT_ID",
+    help="File the session in this project. Its saved agent and workspace apply "
+    "unless you pass --agent/--agent-id or --workspace.",
+)
+@click.option("--model", default=None, help="Model for the session, e.g. claude-sonnet-4-6.")
+@click.option("--reasoning-effort", default=None, help="Reasoning effort, e.g. high.")
+@click.option(
+    "--permission-mode",
+    default=None,
+    help="Permission mode in the agent's own terms, e.g. auto for Claude. Modes "
+    "that skip approval are refused.",
+)
+@click.option(
+    "--workspace",
+    default=None,
+    metavar="DIR",
+    help="Directory the session works in. Defaults to the project's saved "
+    "workspace, else the current directory.",
+)
+@click.option(
+    "--host-id",
+    default=None,
+    metavar="HOST_ID",
+    help="Run on another connected host you own instead of this machine. Needs "
+    "--workspace, an absolute path on that host.",
+)
+@click.option("-m", "--message", default=None, help="First message to queue.")
+@click.option(
+    "--message-file",
+    type=click.File("r", encoding="utf-8"),
+    default=None,
+    help="Read the first message from FILE ('-' for stdin).",
+)
+@click.option(
+    "--server",
+    default=None,
+    help="Omnigent server URL. Defaults to the configured server, or a local one.",
+)
+@click.option("--json", "json_output", is_flag=True, help="Print the result as JSON.")
+def session_create(
+    agent: str | None,
+    agent_id: str | None,
+    title: str | None,
+    project_id: str | None,
+    model: str | None,
+    reasoning_effort: str | None,
+    permission_mode: str | None,
+    workspace: str | None,
+    host_id: str | None,
+    message: str | None,
+    message_file: TextIO | None,
+    server: str | None,
+    json_output: bool,
+) -> None:
+    """Create a session without a terminal, queue its first message, and print its id.
+
+    The session runs on this machine's host, which is started if needed, unless
+    --host-id names another connected host you own. It is created as you, the
+    same as starting a session in the web UI, so the server's host, workspace
+    and permission-mode checks apply. The command exits once the message is
+    queued; open the session in the web UI or with `omnigent claude --resume`
+    to follow it.
+
+    \b
+    Examples:
+      omnigent session create --agent claude --title "Fix flaky test" -m "Fix tests/test_x.py"
+      omnigent session create --agent codex --project-id proj_123 --message-file task.md
+      id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
+    """
+    import httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.session_create_cli import (
+        ScriptedSession,
+        create_session,
+        project_has_saved_workspace,
+        queue_message,
+        resolve_agent_id,
+        wait_for_local_host,
+    )
+
+    if message is not None and message_file is not None:
+        raise click.UsageError("Pass --message or --message-file, not both.")
+    text = message_file.read() if message_file is not None else message
+    if text is not None and not text.strip():
+        raise click.UsageError("The first message is empty.")
+    resolved_agent_id = resolve_agent_id(
+        agent=agent, agent_id=agent_id, project_id=project_id, host_id=host_id
+    )
+    if host_id is not None and workspace is None:
+        raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
+    if host_id is not None and workspace is not None and not workspace.startswith("/"):
+        raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
+    if host_id is None and workspace is not None:
+        workspace = str(Path(workspace).expanduser().resolve())
+
+    cfg = _load_effective_config()
+    if host_id is None:
+        from omnigent.host.identity import load_or_create_host_identity
+
+        # Running here needs this machine's host daemon connected to the server.
+        base_url = _ensure_backend(server if server is not None else cfg.get("server"))
+        host_id = load_or_create_host_identity().host_id
+        wait_for_local_host(
+            base_url.rstrip("/"),
+            _remote_headers(server_url=base_url.rstrip("/"), host_id=host_id),
+            host_id,
+        )
+    else:
+        attach_url = _resolve_attach_server(server, cfg.get("server"))
+        if attach_url is None:
+            raise click.ClickException(
+                "No Omnigent server to create the session on: pass --server, or set "
+                "the server in your config."
+            )
+        base_url = attach_url
+    base_url = base_url.rstrip("/")
+
+    with httpx.Client(
+        base_url=base_url,
+        # Session requests must reach the replica holding the host's tunnel.
+        headers=_remote_headers(server_url=base_url, host_id=host_id),
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        if workspace is None and (
+            project_id is None or not project_has_saved_workspace(client, project_id)
+        ):
+            workspace = str(Path.cwd().resolve())
+        spec = ScriptedSession(
+            agent_id=resolved_agent_id,
+            host_id=host_id,
+            workspace=workspace,
+            title=title,
+            project_id=project_id,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode,
+        )
+        session_id = create_session(client, spec)
+
+        def _report(message_queued: bool) -> None:
+            if not json_output:
+                click.echo(session_id)
+                return
+            from omnigent.conversation_browser import conversation_url
+
+            result = {
+                "session_id": session_id,
+                "url": conversation_url(base_url, session_id),
+                "message_queued": message_queued,
+            }
+            click.echo(json.dumps(result))
+
+        try:
+            if text is not None:
+                queue_message(client, session_id, text)
+        except click.ClickException:
+            # Name the half-created session on stdout so a script can clean it up.
+            _report(False)
+            raise
+    _report(text is not None)
 
 
 # Shared option help for ``run`` and the harness commands. These are the same
@@ -9723,11 +10023,17 @@ def _registration_target_display(record: _HostDaemonRecord) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
 
 
+class _HostRegistrationPending(click.ClickException):
+    """The server answered but the daemon has not registered yet; it may still
+    come online (e.g. a slow tunnel handshake), so callers leave it running."""
+
+
 def _background_registration_timeout(
     record: _HostDaemonRecord,
     *,
     server_responded: bool,
     transport_error: str | None,
+    stop_command: str,
 ) -> click.ClickException:
     """Build the error for a registration wait that exhausted its grace.
 
@@ -9735,11 +10041,13 @@ def _background_registration_timeout(
     :param server_responded: Whether any status probe got an HTTP answer.
     :param transport_error: Last probe transport failure, e.g.
         ``"ConnectError: [Errno 111] Connection refused"``.
+    :param stop_command: Command that stops the daemon, e.g.
+        ``"omnigent stop"``.
     :returns: The exception to raise — an unreachable server is named
-        together with its transport failure instead of the generic
-        registration-timeout wording.
+        together with its transport failure; a server that answered gets a
+        :class:`_HostRegistrationPending` naming the still-running daemon.
     """
-    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR, redact_secrets
 
     target = _registration_target_display(record)
     log_detail = _background_host_log_detail(record.log_path)
@@ -9754,22 +10062,41 @@ def _background_registration_timeout(
         # tunnel rejection, so the recovery hint would mislead here.
         setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
         return exc
-    return click.ClickException(
+    timeout_message = (
         "The host daemon started but did not register with the server at "
         f"{target} within {_BACKGROUND_HOST_REGISTRATION_GRACE_S:.0f}s."
-        f"{log_detail}"
+    )
+    if not server_responded:
+        return click.ClickException(f"{timeout_message}{log_detail}")
+    redacted_stop_command = redact_secrets(stop_command)
+    redaction_hint = (
+        " Replace [REDACTED] with your configured server credentials before running "
+        "the stop command."
+        if redacted_stop_command != stop_command
+        else ""
+    )
+    return _HostRegistrationPending(
+        f"{timeout_message} It is still running (pid {record.pid}) and may "
+        f"still register. Check it with `{cli_invocation()} host status`, or "
+        f"stop it with `{redacted_stop_command}`.{redaction_hint}{log_detail}"
     )
 
 
 def _confirm_background_host_registered(
-    record: _HostDaemonRecord, *, also_via: _HostDaemonRecord | None = None
+    record: _HostDaemonRecord,
+    *,
+    stop_command: str,
+    also_via: _HostDaemonRecord | None = None,
 ) -> None:
     """Wait until the detached daemon completes server registration.
 
     :param record: Daemon record whose registration to wait for.
+    :param stop_command: Stop command named in the timeout error.
     :param also_via: The same daemon probed through another URL for its
         workspace, e.g. from :func:`_record_probed_through`; either URL
         reporting it online confirms registration.
+    :raises click.ClickException: If the daemon exits or the grace expires
+        (:class:`_HostRegistrationPending` when it may still register).
     """
     deadline = time.monotonic() + _BACKGROUND_HOST_REGISTRATION_GRACE_S
     announced = False
@@ -9781,6 +10108,15 @@ def _confirm_background_host_registered(
             raise click.ClickException(
                 "The host daemon exited before registering with the server."
                 f"{_background_host_log_detail(record.log_path)}"
+            )
+        # Checked after the liveness check so a daemon that died during the
+        # last probe is reported as exited, not as still retrying.
+        if announced and time.monotonic() >= deadline:
+            raise _background_registration_timeout(
+                record,
+                server_responded=server_responded,
+                transport_error=last_transport_error,
+                stop_command=stop_command,
             )
         results = [_daemon_host_status_probe(probe, timeout_s=1.0) for probe in probes]
         for result in results:
@@ -9802,12 +10138,6 @@ def _confirm_background_host_registered(
                 err=True,
             )
             announced = True
-        if time.monotonic() >= deadline:
-            raise _background_registration_timeout(
-                record,
-                server_responded=server_responded,
-                transport_error=last_transport_error,
-            )
         time.sleep(0.2)
 
 
@@ -9883,7 +10213,8 @@ def _run_background_host(
         app instead of a browser.
     :raises click.ClickException: If the daemon cannot be spawned, exits
         immediately, fails to register, or (local mode) never serves its local
-        Omnigent server.
+        Omnigent server. A daemon that is still retrying registration when the
+        wait expires is left running.
     """
     if server:
         _ensure_databricks_server_auth(server, non_interactive=non_interactive)
@@ -9902,7 +10233,7 @@ def _run_background_host(
             if local_record is not None:
                 from omnigent.util.server_url import display_server_url
 
-                _confirm_background_host_registered(local_record)
+                _confirm_background_host_registered(local_record, stop_command=stop_command)
                 click.echo(f"The local host daemon already serves {display_server_url(target)}.")
                 return
         raise click.ClickException(
@@ -9925,9 +10256,9 @@ def _run_background_host(
         also_via = None
         if same_workspace is not None and _normalize_daemon_target(record.target) != target:
             also_via = _record_probed_through(record, target)
-        _confirm_background_host_registered(record, also_via=also_via)
-    except click.ClickException:
-        if not reused:
+        _confirm_background_host_registered(record, stop_command=stop_command, also_via=also_via)
+    except click.ClickException as exc:
+        if not reused and not isinstance(exc, _HostRegistrationPending):
             with contextlib.suppress(click.ClickException):
                 _record_daemon_stop_requested(record, reason="background_start_failed", force=True)
                 _terminate_daemon(record, force=True)
@@ -10441,6 +10772,7 @@ def _daemon_session_request_params(
     connected_only: bool,
     after: str | None,
     kind: Literal["default", "sub_agent"] = "default",
+    visibility: Literal["all", "mine"] = "all",
 ) -> dict[str, str | int]:
     """
     Build query parameters for one sessions page.
@@ -10450,12 +10782,14 @@ def _daemon_session_request_params(
     :param after: Optional cursor from the prior page, e.g.
         ``"conv_abc123"``.
     :param kind: Session kind to fetch; the server omits sub-agents by default.
+    :param visibility: Which sessions to list: ``"mine"`` for the caller's
+        own, ``"all"`` for every session the caller can read.
     :returns: Query parameters for ``GET /v1/sessions``.
     """
     params: dict[str, str | int] = {
         "limit": 1000,
         "include_archived": "true",
-        "visibility": "all",
+        "visibility": visibility,
     }
     if kind != "default":
         params["kind"] = kind
@@ -10524,6 +10858,7 @@ def _fetch_session_pages(
     base_url: str,
     connected_only: bool,
     kind: Literal["default", "sub_agent"] = "default",
+    visibility: Literal["all", "mine"] = "all",
 ) -> _SessionPagesResult:
     """
     Fetch every available session page from a server.
@@ -10533,6 +10868,8 @@ def _fetch_session_pages(
     :param connected_only: When ``True``, ask the server for connected
         sessions only.
     :param kind: Session kind to fetch, e.g. ``"sub_agent"``.
+    :param visibility: Which sessions to list, e.g. ``"mine"``; see
+        :func:`_daemon_session_request_params`.
     :returns: Accumulated sessions result. ``error`` is ``None`` on success.
     """
     after: str | None = None
@@ -10546,6 +10883,7 @@ def _fetch_session_pages(
                 connected_only=connected_only,
                 after=after,
                 kind=kind,
+                visibility=visibility,
             ),
         )
         page = _decode_sessions_page(page_result)
@@ -10625,6 +10963,32 @@ def _daemon_owned_sessions(
     return owned
 
 
+def _host_session_visibility(base_url: str) -> Literal["all", "mine"]:
+    """
+    Pick the session-list scope that finds a daemon's host sessions.
+
+    Launching a runner on a host takes owner access to the session, so an
+    ordinary user's host sessions are all in their own ``"mine"`` list, while
+    ``"all"`` makes the server read every session they can see, everyone's
+    shared ones included. Administrators pass that check for sessions they
+    don't own, so they keep ``"all"``, as does a caller ``GET /v1/me`` doesn't
+    confirm as a non-administrator. So does a server that doesn't advertise
+    ``session_list_scoped_archives`` in ``GET /v1/info``, because it drops
+    archived rows from ``"mine"`` lists.
+
+    :param base_url: Omnigent server base URL, e.g. ``"https://example.com"``.
+    :returns: ``"mine"`` when the server keeps archived rows in owner-scoped
+        lists and the caller is not an administrator, otherwise ``"all"``.
+    """
+    info = _host_http_json(base_url=base_url, method="GET", path="/v1/info")
+    info_body = info.body if info.status_code == 200 else None
+    if not (isinstance(info_body, dict) and info_body.get("session_list_scoped_archives") is True):
+        return "all"
+    me = _host_http_json(base_url=base_url, method="GET", path="/v1/me")
+    me_body = me.body if me.status_code == 200 else None
+    return "mine" if isinstance(me_body, dict) and me_body.get("is_admin") is False else "all"
+
+
 def _sessions_for_daemon(
     record: _HostDaemonRecord,
     *,
@@ -10660,9 +11024,11 @@ def _sessions_for_daemon(
             sessions=[],
             error="host id is not available in local config",
         )
+    visibility = _host_session_visibility(base_url)
     pages = _fetch_session_pages(
         base_url=base_url,
         connected_only=connected_only,
+        visibility=visibility,
     )
     if pages.error is not None:
         return _DaemonSessionsResult(
@@ -10677,6 +11043,7 @@ def _sessions_for_daemon(
             base_url=base_url,
             connected_only=connected_only,
             kind="sub_agent",
+            visibility=visibility,
         )
         if children.error is not None:
             # The root listing succeeded, so a child-list failure is not proof
@@ -11263,12 +11630,19 @@ def _echo_daemon_payloads(payloads: list[_HostPayload]) -> None:
     default=False,
     help="Replace a running host now, even mid-turn.",
 )
+@click.option(
+    "--default-agent",
+    default=None,
+    help="Default agent for sessions started on this host (e.g. claude-cloud). "
+    "Pass an empty string to clear.",
+)
 @click.pass_context
 def host_enable(
     ctx: click.Context,
     server: str | None,
     non_interactive: bool,
     force: bool,
+    default_agent: str | None,
 ) -> None:
     """Install and start the host as a per-user system service.
 
@@ -11288,30 +11662,46 @@ def host_enable(
             non_interactive=non_interactive or not _stdin_is_tty(),
         )
 
+    from omnigent.host.identity import (
+        host_config_path,
+        load_keep_runners_on_restart,
+        save_default_agent,
+    )
     from omnigent.host.service import (
         HostServiceError,
         enable_user_host_service,
         validate_user_host_service,
     )
 
+    if default_agent is not None:
+        save_default_agent(default_agent, host_config_path())
+
     environment = _build_host_daemon_env(server_url=resolved_server)
     try:
         # Keep a running host if its replacement service cannot be defined.
-        validate_user_host_service(resolved_server, environment=environment)
-    except HostServiceError as exc:
+        service_spec = validate_user_host_service(resolved_server, environment=environment)
+        keep_runners = load_keep_runners_on_restart(host_config_path())
+    except (HostServiceError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     target = _normalize_daemon_target(resolved_server)
     record = _find_daemon_record(target)
     if record is not None:
-        # Replacing the daemon kills its runners, so let running turns finish first.
-        if not force and _daemon_owner_is_live(record):
-            _wait_for_running_sessions(
-                lambda: _count_running_daemon_sessions(record),
-                force_hint="re-run with --force to replace the host now",
-            )
-        _record_daemon_stop_requested(record, reason="host_enable", force=False)
-        _terminate_daemon(record, force=False)
+        if keep_runners:
+            _record_daemon_stop_requested(record, reason="host_enable", force=False)
+            # On macOS, let launchd's bootout stop an installed service so KeepAlive
+            # has no window to relaunch a transient host before bootout runs.
+            if not (service_spec.kind == "launchd" and service_spec.path.exists()):
+                _terminate_daemon_process(record, force=False)
+        else:
+            # Replacing the daemon kills its runners, so let running turns finish first.
+            if not force and _daemon_owner_is_live(record):
+                _wait_for_running_sessions(
+                    lambda: _count_running_daemon_sessions(record),
+                    force_hint="re-run with --force to replace the host now",
+                )
+            _record_daemon_stop_requested(record, reason="host_enable", force=False)
+            _terminate_daemon(record, force=False)
 
     try:
         service = enable_user_host_service(resolved_server, environment=environment)
@@ -11904,6 +12294,729 @@ def host_reset_id(yes: bool) -> None:
     else:
         click.echo(f"Host id reset: {old_host_id} -> {new_host_id}.")
     click.echo(f"Run `{cli_invocation()} host` to register this machine under the new id.")
+
+
+@host.group("token")
+def host_token() -> None:
+    """Manage non-expiring per-host machine tokens for persistent daemons."""
+
+
+def _resolve_token_command_target(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+) -> tuple[str, str, str | None]:
+    """Resolve ``(server_url, host_id, default_name)`` for ``host token`` commands."""
+    from omnigent.host.identity import load_or_create_host_identity
+
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    resolved_server = _resolve_host_server(server)
+    if resolved_server is None:
+        resolved_server = local_server_url_if_healthy()
+        if resolved_server is None:
+            raise click.ClickException(
+                "No server was supplied and no local Omnigent server is reachable."
+            )
+    default_name: str | None = None
+    if not host_id:
+        identity = load_or_create_host_identity()
+        host_id = identity.host_id
+        default_name = identity.name
+    return resolved_server.rstrip("/"), host_id, default_name
+
+
+@host_token.command("create")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id to mint a token for (defaults to local).")
+@click.option("--name", default=None, help="Optional display name when pre-registering a host.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_token_create(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    name: str | None,
+    as_json: bool,
+) -> None:
+    """Mint or rotate a non-expiring per-host token."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    payload: dict[str, object] = {}
+    chosen_name = name or default_name
+    if chosen_name:
+        payload["name"] = chosen_name
+    try:
+        resp = _httpx.post(
+            f"{base_url}/v1/hosts/{target_host_id}/token",
+            json=payload,
+            headers=_remote_headers(base_url, host_id=target_host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        raise click.ClickException(
+            f"Server refused host token creation (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else "")
+        )
+    data = resp.json()
+    if as_json:
+        click.echo(json.dumps(data))
+        return
+    click.echo(data["token"])
+    click.echo(
+        f"Minted non-expiring token for host {data['host_id']}.\n"
+        "Store it in a 0600 file and set OMNIGENT_HOST_TOKEN_FILE=/path/to/host.token "
+        "(or OMNIGENT_HOST_TOKEN via systemd EnvironmentFile).",
+        err=True,
+    )
+
+
+@host_token.command("revoke")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id to revoke (defaults to local).")
+@click.pass_context
+def host_token_revoke(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+) -> None:
+    """Revoke a host's per-host token and disconnect its tunnel."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
+    try:
+        resp = _httpx.delete(
+            f"{base_url}/v1/hosts/{target_host_id}/token",
+            headers=_remote_headers(base_url, host_id=target_host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        raise click.ClickException(
+            f"Server refused host token revocation (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else "")
+        )
+    click.echo(f"Revoked host token for {target_host_id}.")
+
+
+class _OsudoGroup(click.Group):
+    """
+    ``host osudo`` group whose errors never carry the runner-tunnel recovery hint.
+
+    ``osudo`` manages local root-owned files and never opens a runner tunnel, so
+    the stale-host "HTTP 401" footer would only misdirect. Marking the exception
+    here, instead of matching ``argv`` in :func:`main`, holds for any flag
+    placement (``omnigent host --server URL osudo ...``, ``--profiling``, ...).
+    """
+
+    def invoke(self, ctx: click.Context) -> object:
+        """
+        Dispatch the subcommand, opting its ``ClickException``s out of the hint.
+
+        :param ctx: Click context for the ``osudo`` group.
+        :returns: The subcommand's return value.
+        :raises click.ClickException: Re-raised with the suppress marker set.
+        """
+        from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+        try:
+            return super().invoke(ctx)
+        except click.ClickException as exc:
+            setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+            raise
+
+
+@host.group("osudo", cls=_OsudoGroup)
+def host_osudo() -> None:
+    """Manage /etc/sudoers.d/omnigent and omnigent-sudo-gate on Linux and macOS."""
+
+
+def _stdin_is_interactive() -> bool:
+    """Whether a person can answer ``sudo``'s password prompt on stdin."""
+    return sys.stdin.isatty()
+
+
+def _osudo_executable_argv() -> list[str]:
+    """Return the absolute argv prefix that re-invokes this CLI under ``sudo``.
+
+    ``sudo``'s ``secure_path`` drops ``~/.local/bin`` (where ``uv tool install`` puts
+    ``omnigent``), so a bare ``omnigent`` fails with "command not found".
+    """
+    # A bare argv[0] ("omnigent") is a PATH lookup, never a file in the working directory.
+    argv0 = sys.argv[0] if sys.argv else ""
+    candidates = [os.path.realpath(argv0) if os.path.dirname(argv0) else ""]
+    for name in ("omnigent", "omni"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(os.path.realpath(found))
+    for candidate in candidates:
+        base = os.path.basename(candidate)
+        if (
+            candidate
+            and os.path.isabs(candidate)
+            and base.startswith("omni")
+            and os.access(candidate, os.X_OK)
+            and os.path.isfile(candidate)
+        ):
+            return [candidate]
+    # abspath, not realpath: a venv's python is a symlink and only finds the venv's
+    # packages when started through that link (PEP 405).
+    return [os.path.abspath(sys.executable), "-m", "omnigent"]
+
+
+def _osudo_sudo_argv(exe: list[str], install_args: list[str]) -> list[str]:
+    """Build the ``sudo`` argv that runs the install as root without writing bytecode.
+
+    Root importing the user's uv-tool venv would otherwise leave root-owned
+    ``__pycache__`` dirs there, which break a later non-root ``uv tool install
+    --reinstall`` (kzarzycki/omnigent#2914). ``sudo`` resets the environment, so the
+    variable is set through ``env`` (works for the console script, whose shebang
+    can't take ``-B``); a ``python -m`` prefix also gets ``-B``.
+    """
+    prefix = list(exe)
+    if len(prefix) >= 2 and prefix[1] == "-m":
+        prefix.insert(1, "-B")
+    return ["sudo", "env", "PYTHONDONTWRITEBYTECODE=1", *prefix, *install_args]
+
+
+def _osudo_sudo_install_args(
+    *,
+    server: str,
+    host_id: str,
+    user: str,
+    allowed_commands: Sequence[str],
+    allow_unattributed: bool,
+    python_executable: str | None,
+    ca_bundle: str | None,
+    as_json: bool,
+    token_file: str,
+    delete_token_file: bool,
+    allow_all: bool = False,
+) -> list[str]:
+    """Arguments after the executable for the root-side ``host osudo install`` run."""
+    args = ["host", "osudo", "install", "--server", server, "--host-id", host_id, "--user", user]
+    for cmd in allowed_commands:
+        args += ["--allow", cmd]
+    if allow_all:
+        args.append("--allow-all")
+    if allow_unattributed:
+        args.append("--allow-unattributed")
+    if python_executable:
+        args += ["--python", python_executable]
+    if ca_bundle:
+        args += ["--ca-bundle", ca_bundle]
+    if as_json:
+        args.append("--json")
+    args += ["--token-file", token_file]
+    if delete_token_file:
+        args.append("--delete-token-file")
+    return args
+
+
+def _mint_osudo_token_request(
+    *,
+    base_url: str,
+    host_id: str,
+    default_name: str | None = None,
+) -> dict[str, Any]:
+    """Mint a dedicated per-host osudo token from ``POST /v1/hosts/{host_id}/osudo-token``."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    payload: dict[str, object] = {}
+    if default_name:
+        payload["name"] = default_name
+    try:
+        resp = _httpx.post(
+            f"{base_url}/v1/hosts/{host_id}/osudo-token",
+            json=payload,
+            headers=_remote_headers(base_url, host_id=host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        msg = f"Server refused osudo token creation (HTTP {resp.status_code})" + (
+            f": {detail}" if detail else ""
+        )
+        if resp.status_code == 401:
+            msg += (
+                f"\nThe local CLI is not logged in to {base_url}. Either:\n"
+                f"  1. Log in on this host: omnigent login {base_url}\n"
+                "  2. Mint a token from a logged-in host:\n"
+                f"       omnigent host osudo mint --server {base_url} --host-id {host_id} "
+                "--output osudo.token\n"
+                "     Copy osudo.token (mode 0600) to this host and pass "
+                "--token-file osudo.token to `omnigent host osudo install`."
+            )
+        raise click.ClickException(msg)
+    return dict(resp.json())
+
+
+@host_osudo.command("mint")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option(
+    "--host-id",
+    default=None,
+    help="Target host id to mint an osudo token for (defaults to local host identity).",
+)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Write the minted token atomically to a 0600 file instead of printing it to stdout.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_osudo_mint(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    output_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Mint a dedicated per-host osudo token (useful for installing on a secondary host).
+
+    Run this on any host whose CLI is logged in to the server, passing the target
+    host's ``--host-id``, then transfer the 0600 token file and pass ``--token-file``
+    to ``omnigent host osudo install`` on the target host.
+    """
+    import tempfile
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    data = _mint_osudo_token_request(
+        base_url=base_url, host_id=target_host_id, default_name=default_name
+    )
+    token_value = str(data["token"])
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{output_path.name}.", dir=output_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(token_value + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, output_path)
+            os.chmod(output_path, 0o600)
+        finally:
+            if tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "host_id": str(data.get("host_id") or target_host_id),
+                        "output": str(output_path),
+                    },
+                    sort_keys=True,
+                )
+            )
+            return
+        click.echo(f"Wrote osudo token for host {target_host_id} to {output_path} (mode 0600).")
+        click.echo(
+            "Copy it (mode 0600) to the target host and run:\n"
+            f"  omnigent host osudo install --server {base_url} --host-id {target_host_id} "
+            f"--token-file {output_path.name} --allow ..."
+        )
+        return
+
+    if as_json:
+        click.echo(json.dumps(data))
+        return
+    click.echo(token_value)
+    click.echo(
+        f"Minted osudo token for host {data.get('host_id') or target_host_id}.\n"
+        "Store it in a 0600 file and pass --token-file <path> to `omnigent host osudo install`.",
+        err=True,
+    )
+
+
+@host_osudo.command("install")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option("--host-id", default=None, help="Host id (defaults to local host identity).")
+@click.option(
+    "--user",
+    "username",
+    default=None,
+    help="Local non-root Unix user allowed to invoke osudo (default: SUDO_USER / current user).",
+)
+@click.option(
+    "--allow",
+    "allowed_commands",
+    multiple=True,
+    help=(
+        "Allowed command prefix for /etc/sudoers.d/omnigent "
+        "(repeatable, e.g. '/usr/bin/systemctl *'). Required unless --allow-all."
+    ),
+)
+@click.option(
+    "--allow-all",
+    "allow_all",
+    is_flag=True,
+    default=False,
+    help=(
+        "Opt-in broad mode: sudoers permits any command through omnigent-sudo-gate, so "
+        "every osudo call relies on its passkey approval in the Inbox. "
+        "Mutually exclusive with --allow."
+    ),
+)
+@click.option(
+    "--allow-unattributed",
+    is_flag=True,
+    default=False,
+    help="Permit invocations whose caller cannot be traced to an active Omnigent session.",
+)
+@click.option(
+    "--token-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to a 0600 file containing a pre-minted osudo host token.",
+)
+@click.option("--ca-bundle", default=None, help="Optional CA bundle path for TLS verification.")
+@click.option(
+    "--python",
+    "python_executable",
+    default=None,
+    help=(
+        "Optional root-owned Python 3.9+ interpreter for omnigent-sudo-gate "
+        "(default: auto-detected root-owned system Python)."
+    ),
+)
+@click.option(
+    "--print-sudo",
+    "--no-sudo",
+    "print_sudo",
+    is_flag=True,
+    default=False,
+    help=(
+        "As non-root, mint the temp token file and print the `sudo <absolute omnigent path> ...` "
+        "command instead of running it (for scripts and non-interactive shells)."
+    ),
+)
+@click.option(
+    "--delete-token-file",
+    is_flag=True,
+    default=False,
+    help="Delete --token-file once the install ends, success or failure (root side).",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_osudo_install(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    username: str | None,
+    allowed_commands: tuple[str, ...],
+    allow_all: bool,
+    allow_unattributed: bool,
+    token_file: Path | None,
+    ca_bundle: str | None,
+    python_executable: str | None,
+    print_sudo: bool,
+    delete_token_file: bool,
+    as_json: bool,
+) -> None:
+    """Install /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and sudo-gate.yaml.
+
+    Run as a normal user, this mints a 0600 temp token file, re-runs itself under
+    `sudo` using the absolute path of this executable (sudo's secure_path hides
+    ~/.local/bin), and deletes the temp file afterwards. `--print-sudo` prints that
+    command instead.
+    """
+    import getpass
+    import shlex
+    import subprocess
+    import tempfile
+
+    if allow_all and allowed_commands:
+        raise click.UsageError("--allow-all cannot be combined with --allow")
+    if not allow_all and not allowed_commands:
+        raise click.UsageError("Provide at least one --allow rule, or --allow-all")
+
+    if os.geteuid() == 0 and delete_token_file and token_file is not None:
+        # Runs when the command ends, even if resolving the target below fails.
+        root_token_file = token_file
+        ctx.call_on_close(lambda: root_token_file.unlink(missing_ok=True))
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    resolved_user = username or os.environ.get("SUDO_USER") or getpass.getuser()
+
+    def _mint_osudo_token() -> str:
+        data = _mint_osudo_token_request(
+            base_url=base_url, host_id=target_host_id, default_name=default_name
+        )
+        return str(data["token"])
+
+    if os.geteuid() != 0:
+        token_value = (
+            token_file.read_text(encoding="utf-8").strip()
+            if token_file is not None
+            else _mint_osudo_token()
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix="omnigent-osudo-token-")
+        # The file stays only for a printed command, whose root side deletes it.
+        keep_tmp = False
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(token_value + "\n")
+            wrapped = bool((os.environ.get(WRAPPER_COMMAND_ENV) or "").strip())
+            run_sudo = not print_sudo and not wrapped and _stdin_is_interactive()
+            exe = _osudo_executable_argv()
+            install_args = _osudo_sudo_install_args(
+                server=base_url,
+                host_id=target_host_id,
+                user=resolved_user,
+                allowed_commands=allowed_commands,
+                allow_all=allow_all,
+                allow_unattributed=allow_unattributed,
+                python_executable=python_executable,
+                ca_bundle=ca_bundle,
+                as_json=as_json,
+                token_file=tmp_name,
+                delete_token_file=not run_sudo,
+            )
+            if run_sudo:
+                # stderr: stdout stays the root install's own output (valid with --json).
+                click.echo(
+                    f"Minted osudo token to {tmp_name} (mode 0600); running sudo ...", err=True
+                )
+                try:
+                    completed = subprocess.run(_osudo_sudo_argv(exe, install_args), check=False)
+                except FileNotFoundError as exc:
+                    raise click.ClickException(
+                        "sudo not found; rerun with --print-sudo and run the printed command "
+                        "as root."
+                    ) from exc
+                if completed.returncode != 0:
+                    # SystemExit, not ctx.exit: main() runs the group with
+                    # standalone_mode=False, where ctx.exit's code is dropped and a
+                    # failed root-side install would exit 0.
+                    raise SystemExit(completed.returncode)
+            else:
+                if wrapped:
+                    # `env`: sudo resets the environment (#2914: no root-owned __pycache__).
+                    sudo_cmd = (
+                        f"sudo env PYTHONDONTWRITEBYTECODE=1 {cli_invocation()} "
+                        + " ".join(shlex.quote(a) for a in install_args)
+                    )
+                else:
+                    sudo_cmd = shlex.join(_osudo_sudo_argv(exe, install_args))
+                click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
+                click.echo(
+                    "Run as root to complete installation "
+                    "(the temp token file is deleted when the install ends):"
+                )
+                click.echo(f"  {sudo_cmd}")
+                keep_tmp = True
+        finally:
+            if not keep_tmp:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+        return
+
+    token_value = (
+        token_file.read_text(encoding="utf-8").strip()
+        if token_file is not None
+        else _mint_osudo_token()
+    )
+    _host_osudo_install_as_root(
+        token_value=token_value,
+        base_url=base_url,
+        target_host_id=target_host_id,
+        resolved_user=resolved_user,
+        allowed_commands=allowed_commands,
+        allow_all=allow_all,
+        allow_unattributed=allow_unattributed,
+        ca_bundle=ca_bundle,
+        python_executable=python_executable,
+        as_json=as_json,
+    )
+
+
+def _host_osudo_install_as_root(
+    *,
+    token_value: str,
+    base_url: str,
+    target_host_id: str,
+    resolved_user: str,
+    allowed_commands: tuple[str, ...],
+    allow_all: bool = False,
+    allow_unattributed: bool,
+    ca_bundle: str | None,
+    python_executable: str | None,
+    as_json: bool,
+) -> None:
+    import httpx as _httpx
+
+    from omnigent.host.osudo.installer import OsudoInstallError, install_osudo
+    from omnigent.util.tls import client_ssl_context
+
+    try:
+        key_resp = _httpx.get(
+            f"{base_url}/v1/approvals/public-key",
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Failed to fetch approval public key: {exc}") from exc
+    if key_resp.status_code != 200:
+        raise click.ClickException(
+            f"Server did not return /v1/approvals/public-key (HTTP {key_resp.status_code}); "
+            "ensure OMNIGENT_FEATURES includes approval_broker."
+        )
+    key_data = key_resp.json()
+    keys = key_data.get("keys")
+    if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
+        raise click.ClickException("Server returned malformed /v1/approvals/public-key payload")
+    pinned_jwk = keys[0]
+
+    try:
+        result = install_osudo(
+            username=resolved_user,
+            allowed_commands=list(allowed_commands),
+            allow_all=allow_all,
+            server_url=base_url,
+            host_id=target_host_id,
+            token=token_value,
+            pinned_public_key=pinned_jwk,
+            allow_unattributed=allow_unattributed,
+            ca_bundle=ca_bundle,
+            python_executable=python_executable,
+        )
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2, sort_keys=True))
+        return
+    click.echo(
+        f"Installed omnigent-sudo-gate for {result['username']} (uid {result['allowed_uid']})."
+    )
+    click.echo(f"  sudoers:  {result['sudoers_path']}")
+    click.echo(f"  gate:     {result['gate_path']}")
+    click.echo(f"  wrapper:  {result['wrapper_path']}")
+    click.echo(f"  python:   {result['python_executable']}")
+    click.echo(f"  config:   {result['config_path']}")
+    click.echo(f"  key kid:  {result['pinned_kid']} (sha256:{result['pinned_fingerprint']})")
+    click.echo("Personal sudo rules were not modified.")
+
+
+@host_osudo.command("uninstall")
+@click.option(
+    "--keep-audit-log",
+    is_flag=True,
+    default=False,
+    help="Keep /var/log/omnigent-sudo-gate/audit.jsonl on disk.",
+)
+@click.option(
+    "--revoke-token",
+    is_flag=True,
+    default=False,
+    help="Also revoke this host's osudo token on the server.",
+)
+@click.option("--server", default=None, help="Omnigent server URL (used with --revoke-token).")
+@click.option("--host-id", default=None, help="Host id (used with --revoke-token).")
+@click.pass_context
+def host_osudo_uninstall(
+    ctx: click.Context,
+    keep_audit_log: bool,
+    revoke_token: bool,
+    server: str | None,
+    host_id: str | None,
+) -> None:
+    """Remove /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and root config."""
+    from omnigent.host.osudo.installer import OsudoInstallError, uninstall_osudo
+
+    try:
+        result = uninstall_osudo(keep_audit_log=keep_audit_log)
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if revoke_token:
+        import httpx as _httpx
+
+        from omnigent.chat import _remote_headers
+        from omnigent.util.tls import client_ssl_context
+
+        base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
+        try:
+            resp = _httpx.delete(
+                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
+                headers=_remote_headers(base_url, host_id=target_host_id),
+                timeout=15.0,
+                verify=client_ssl_context(),
+            )
+            if resp.status_code != 200:
+                click.echo(
+                    f"Warning: could not revoke server osudo token (HTTP {resp.status_code}).",
+                    err=True,
+                )
+        except _httpx.HTTPError as exc:
+            click.echo(f"Warning: could not revoke server osudo token: {exc}", err=True)
+
+    click.echo(f"Uninstalled omnigent-sudo-gate ({len(result['removed'])} item(s) removed).")
+
+
+@host_osudo.command("status")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+def host_osudo_status(as_json: bool) -> None:
+    """Show installation state, /etc/sudoers.d/omnigent validation, and config summary."""
+    from omnigent.host.osudo.installer import status_osudo
+
+    info = status_osudo()
+    if as_json:
+        click.echo(json.dumps(info, indent=2, sort_keys=True))
+        return
+    click.echo(f"Installed: {'yes' if info['installed'] else 'no'} ({info['platform']})")
+    for label, entry in info["files"].items():
+        state = f"present ({entry.get('mode', '?')})" if entry["exists"] else "missing"
+        click.echo(f"  {label:8s} {entry['path']} — {state}")
+    if info["sudoers_valid"] is not None:
+        click.echo(f"  visudo:  {'valid' if info['sudoers_valid'] else 'INVALID'}")
+    elif info["sudoers_detail"]:
+        click.echo(f"  visudo:  {info['sudoers_detail']}")
+    if info["allowed_commands"]:
+        click.echo("  allowed commands:")
+        for rule in info["allowed_commands"]:
+            click.echo(f"    - {rule}")
+    if isinstance(info["config"], dict):
+        if "host_id" in info["config"]:
+            click.echo(f"  server:  {info['config'].get('server_url')}")
+            click.echo(f"  host_id: {info['config'].get('host_id')}")
+            click.echo(f"  key kid: {info['config'].get('pinned_kid')}")
+            click.echo(f"  uids:    {info['config'].get('allowed_uids')}")
+        elif info["config"].get("note"):
+            click.echo(f"  config:  {info['config']['note']}")
 
 
 @cli.command(hidden=True)
@@ -13121,6 +14234,67 @@ def debug_db_upgrade(url: str) -> None:
     click.echo("Upgrade complete.")
 
 
+def _migration_gadget_location(
+    gadget_dir: str | None, config_path: str | None, no_gadgets: bool
+) -> str | None:
+    """The gadget directory ``migrate-accounts-to-oidc`` checks, or ``None`` for none.
+
+    The server's own location, from --gadget-dir or a --config that sets
+    gadget_location; a config without one is refused, since its default depends on the
+    server's data directory. With none of the options (the command's form from before
+    gadgets) this machine's default directory is checked when it exists, and a warning
+    says gadgets went unchecked when it doesn't.
+
+    :param gadget_dir: ``--gadget-dir``, which must exist.
+    :param config_path: ``--config``, the server's config file.
+    :param no_gadgets: ``--no-gadgets``: the server never kept gadgets.
+    :returns: The directory to check; ``None`` with ``--no-gadgets``. A configured
+        location that doesn't exist holds no gadgets, so the caller skips it.
+    :raises click.UsageError: When a given option can't establish the location.
+    """
+    if no_gadgets and (gadget_dir is not None or config_path is not None):
+        raise click.UsageError("--no-gadgets can't be combined with --config or --gadget-dir")
+    if no_gadgets:
+        return None
+    if gadget_dir is not None:
+        # A typo would otherwise skip the gadget check.
+        if not Path(gadget_dir).is_dir():
+            raise click.BadParameter(
+                f"{gadget_dir!r} is not a directory", param_hint="'--gadget-dir'"
+            )
+        return gadget_dir
+    if config_path is not None:
+        cfg = _load_config(config_path)
+        if cfg.get("gadget_location"):
+            location = _gadget_location(cfg, config_path)
+            if not Path(location).is_dir():
+                raise click.BadParameter(
+                    f"the config's gadget_location {location!r} is not a directory",
+                    param_hint="'--config'",
+                )
+            return location
+        # The default is under the data directory, which this process can't see the
+        # server's value of, so a guess could skip the check.
+        raise click.UsageError(
+            "the config doesn't set gadget_location, so where the server keeps gadgets "
+            "depends on its data directory: pass --gadget-dir with the server's gadget "
+            "directory, or --no-gadgets if it never kept any"
+        )
+    # None of them, as before gadgets existed: check this machine's default directory when
+    # it is there, and otherwise say plainly that gadgets went unchecked.
+    location = _default_gadget_location()
+    if Path(location).is_dir():
+        return location
+    click.echo(
+        f"WARNING: no gadget directory at {location}, so gadget owners were not checked. "
+        "If the server keeps gadgets elsewhere, pass --gadget-dir with its gadget directory "
+        "(or --config with a config that sets gadget_location) before running with --commit; "
+        "pass --no-gadgets to silence this for a server that never kept any.",
+        err=True,
+    )
+    return None
+
+
 @debug.command("migrate-accounts-to-oidc")
 @click.argument("url")
 @click.option(
@@ -13153,20 +14327,46 @@ def debug_db_upgrade(url: str) -> None:
     "distinct user (merges admin rights). Off by default to avoid "
     "accidental privilege merges.",
 )
+@click.option(
+    "--config",
+    "-c",
+    "config_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="The config file the server runs with (`omnigent server --config`). Its "
+    "gadget_location is where the server's gadgets are checked, so users with gadgets are "
+    "refused rather than cut off from them. Without one, pass --gadget-dir or --no-gadgets.",
+)
+@click.option(
+    "--gadget-dir",
+    default=None,
+    metavar="DIR",
+    help="The server's gadget directory, overriding --config. It must exist.",
+)
+@click.option(
+    "--no-gadgets",
+    is_flag=True,
+    default=False,
+    help="The server never kept gadgets, so there is no gadget directory to check.",
+)
 def debug_migrate_accounts_to_oidc(
     url: str,
     maps: tuple[str, ...],
     domain: str | None,
     commit: bool,
     force: bool,
+    config_path: str | None,
+    gadget_dir: str | None,
+    no_gadgets: bool,
 ) -> None:
     """Remap user identities when switching the accounts provider to OIDC.
 
     The accounts provider keys users by username (``alice``); OIDC keys
     them by IdP email (``alice@example.com``). This rewrites every
-    user-id-bearing row (permission grants, comments, policies, tokens,
-    host ownership) so the team keeps its admin and data across the
-    switch. Provider-agnostic: it touches only the database, so run it
+    user-id-bearing row (every ``user_id`` / ``created_by`` column:
+    grants, agents, projects, scheduled tasks, connections, preferences,
+    cost, comments, policies, tokens, hosts, ...) so the team keeps its
+    admin and data across the switch. Provider-agnostic: it touches only the database, so run it
     against your live DB *before* flipping ``OMNIGENT_AUTH_PROVIDER``.
 
     URL is a SQLAlchemy database URL, e.g.
@@ -13176,11 +14376,22 @@ def debug_migrate_accounts_to_oidc(
     \b
     Examples:
       # Dry run: append the org domain to every username
-      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com
+      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com \\
+        --gadget-dir /data/gadgets
       # Apply it
-      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com --commit
+      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com \\
+        --gadget-dir /data/gadgets --commit
       # Explicit per-user mapping (add --commit to apply)
-      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --map alice=alice@corp.com
+      omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --map alice=alice@corp.com \\
+        --gadget-dir /data/gadgets
+
+    Gadgets are not moved: a user who owns gadgets or has pinned ones is
+    refused, and their rows stay as they are. Delete or hand off those
+    gadgets first, then run it again. Say where the server keeps them
+    with --config (when it sets gadget_location) or --gadget-dir, or pass
+    --no-gadgets for a server that never kept any. With none of these it
+    checks this machine's default gadget directory, or warns that gadgets
+    went unchecked when there is none.
 
     \b
     IMPORTANT: always back up your database before running with
@@ -13208,7 +14419,16 @@ def debug_migrate_accounts_to_oidc(
         if not mapping:
             raise click.UsageError("nothing to migrate: pass --domain DOMAIN and/or --map OLD=NEW")
 
-        report = remap_identities(engine, mapping, dry_run=not commit, force=force)
+        gadget_location = _migration_gadget_location(gadget_dir, config_path, no_gadgets)
+        gadget_store = None
+        if gadget_location is not None:
+            from omnigent.stores.gadget_store.local import LocalGadgetStore
+
+            # Read only: no cleanup step, no directories made and no index repairs.
+            gadget_store = LocalGadgetStore(gadget_location, maintain=False, read_only=True)
+        report = remap_identities(
+            engine, mapping, dry_run=not commit, force=force, gadget_store=gadget_store
+        )
     finally:
         engine.dispose()
 
@@ -13247,6 +14467,11 @@ def debug_migrate_accounts_to_oidc(
         click.echo(
             "  REFUSED (NEW id already exists — re-run with --force to merge): "
             + ", ".join(report.refused)
+        )
+    if report.refused_gadgets:
+        click.echo(
+            "  REFUSED (has gadgets this remap can't move — delete or hand them off, then "
+            "re-run): " + ", ".join(report.refused_gadgets)
         )
 
     if not report.committed:
@@ -14306,6 +15531,51 @@ def _remember_default_server(server: str) -> None:
     click.echo(f"Set {display_server_url(server)} as your default server.")
 
 
+def _refresh_expires_at(login_response: dict[str, Any]) -> float | None:
+    """Absolute time the login's refresh grant stops renewing, if reported."""
+    import time as _time
+
+    remaining = login_response.get("refresh_expires_in")
+    if isinstance(remaining, (int, float)) and remaining > 0:
+        return _time.time() + float(remaining)
+    return None
+
+
+@cli.command("login-status")
+@click.argument("server_url")
+@click.option("--live", is_flag=True, help="Force one renewal to prove the grant is accepted.")
+@click.option(
+    "--warn-hours", default=72.0, show_default=True, help="Warn when the grant ends sooner."
+)
+@click.option("--json", "as_json", is_flag=True, help="Print one JSON object.")
+def login_status(server_url: str, live: bool, warn_hours: float, as_json: bool) -> None:
+    """Report whether the stored login can keep renewing.
+
+    Prints the state, the reason, and seconds until the access token and the
+    refresh grant expire; never a credential. Exit code 0 means ok, 1 means
+    the grant ends within ``--warn-hours``, 2 means the login cannot renew.
+
+    :param server_url: The server URL the login was stored for.
+    """
+    import json as _json
+
+    from omnigent.cli_auth import login_renewal_status
+
+    resolved = _resolve_server_url(server_url)
+    result = login_renewal_status(resolved.api_base, live=live, warn_seconds=warn_hours * 3600)
+    fields = {
+        "state": result.state,
+        "reason": result.reason,
+        "access_expires_in": result.access_expires_in,
+        "refresh_expires_in": result.refresh_expires_in,
+    }
+    if as_json:
+        click.echo(_json.dumps(fields))
+    else:
+        click.echo("  ".join(f"{key}={value}" for key, value in fields.items()))
+    raise SystemExit({"ok": 0, "expiring": 1}.get(result.state, 2))
+
+
 @cli.command("login")
 @click.argument("server_url")
 def login(server_url: str) -> None:
@@ -14511,6 +15781,7 @@ def login(server_url: str) -> None:
                 # Login-issued refresh grant (newer servers) — lets the
                 # host/CLI renew past session expiry unattended.
                 refresh_token=result.get("refresh_token"),
+                refresh_expires_at=_refresh_expires_at(result),
             )
             click.echo(f"Logged in as {user_id}")
             _remember_default_server(server)
@@ -14650,6 +15921,7 @@ def _accounts_login(server: str) -> None:
         user_id=user_id,
         expires_at=_time.time() + expires_in,
         refresh_token=body.get("refresh_token"),
+        refresh_expires_at=_refresh_expires_at(body),
     )
     click.echo(f"Logged in as {user_id}.")
 

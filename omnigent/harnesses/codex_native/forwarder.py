@@ -71,6 +71,7 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
+from omnigent.harnesses.codex_native.shell_identity import rotate_shell_identity
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
@@ -265,6 +266,8 @@ _CODEX_SUBAGENT_ACTIVITY_ITEM_TYPE = "subAgentActivity"
 _CODEX_COLLAB_SPAWN_TOOL = "spawnAgent"
 _CODEX_COLLAB_RUNNING_STATUSES = frozenset({"pendingInit", "running"})
 _CODEX_COLLAB_FAILED_STATUSES = frozenset({"errored", "notFound"})
+# Codex turn.status values for a turn that is still running.
+_CODEX_ACTIVE_TURN_STATUSES = frozenset({"inProgress", "in_progress"})
 # Omnigent control event type sent when a Codex child thread is discovered.
 _EXTERNAL_CODEX_SUBAGENT_START_TYPE = "external_codex_subagent_start"
 # Items that register child threads stay on the ordered parent path so a
@@ -278,6 +281,13 @@ _CHILD_DELIVERY_CONCURRENCY = 8
 _CHILD_DELIVERY_LAG_WARNING_SECONDS = 30.0
 # Upper bound on draining queued child events at forwarder shutdown.
 _CHILD_DELIVERY_DRAIN_TIMEOUT_SECONDS = 10.0
+_ChildModelSource = Literal["requested", "snapshot", "started"]
+# Weakest first: a weaker source never replaces a child model from a stronger one.
+_CHILD_MODEL_SOURCE_RANK: dict[_ChildModelSource, int] = {
+    "requested": 0,
+    "snapshot": 1,
+    "started": 2,
+}
 # Bounds the inline Codex reads that link an unregistered thread to the parent.
 _CODEX_THREAD_LINEAGE_READ_TIMEOUT_SECONDS = 5.0
 _CODEX_THREAD_LINEAGE_MAX_DEPTH = 4
@@ -353,6 +363,10 @@ _CODEX_AUTH_HTTP_STATUS_TOKEN = re.compile(r"(?<![\w-])40[13](?![\w-])")
 _CODEX_RATE_LIMIT_ERROR = re.compile(r"(?<![\w-])429(?![\w-])|too many requests|rate[ _-]limit")
 _CODEX_ERROR_KIND_AUTH = "auth"
 _CODEX_ERROR_KIND_GENERIC = "generic"
+_CODEX_ERROR_KIND_SAFETY = "safety"
+# Codex reports provider safety refusals only as message text.
+_CODEX_SAFETY_BLOCK_FRAGMENT = "blocked by our safety systems"
+_CODEX_SAFETY_DROP_TIMEOUT_SECONDS = 10.0
 _CODEX_REAUTH_HINT = "If this looks like an auth issue, running `codex login` may help."
 _CODEX_OUTPUT_LIMIT_ERROR = "Incomplete response returned, reason: max_output_tokens"
 _CODEX_OUTPUT_LIMIT_HINT = (
@@ -622,6 +636,13 @@ class _CodexForwarderState:
         non-retryable error this connection (guards against re-replay
         or a repeated doomed attempt if the same collab item is observed
         multiple times).
+    :param child_turn_status_by_thread: Latest status from each child's own
+        lifecycle or initial resume, which outranks conflicting collab snapshots.
+    :param child_models: Model each Codex child thread runs, keyed by child
+        thread id, e.g. ``{"thread_child": "gpt-5.5"}``. A child absent here is
+        assumed to run the parent's ``model``.
+    :param child_model_sources: Where each entry in ``child_models`` came from:
+        ``"requested"``, ``"snapshot"`` or ``"started"``.
     :param lineage_checked_threads: Unregistered Codex thread ids already
         checked for descent from the forwarder's thread this connection, so
         each costs at most one lineage lookup.
@@ -631,6 +652,8 @@ class _CodexForwarderState:
     :param surfaced_terminal_error_turns: Turn ids whose standalone terminal
         ``error`` notification was already surfaced. Used to suppress a later
         terminal boundary for the same turn.
+    :param safety_blocked_turns: Turn ids whose standalone ``error`` was a
+        provider safety refusal, dropped from Codex history at their boundary.
     :param posted_user_turns: Turn ids whose ``userMessage`` has been
         posted to Omnigent this connection, e.g. ``{"turn_123"}``. Used to
         enforce user-before-assistant ordering: before posting a turn's
@@ -711,6 +734,9 @@ class _CodexForwarderState:
         terminals after a turn, or ``None`` when none is due.
     :param goal_unknown: Whether the last goal read failed. Until a read or a
         goal notification succeeds, the flag may be set but is never cleared.
+    :param forwarder_started_thread_id: Thread this forwarder started for a web
+        clear-context plan answer, e.g. ``"thread_fresh"``. The terminal's TUI is
+        still attached to the planning thread, so it is relaunched on this one.
     """
 
     model: str | None = None
@@ -741,6 +767,9 @@ class _CodexForwarderState:
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
     subscribed_child_threads: set[str] = field(default_factory=set)
+    child_turn_status_by_thread: dict[str, str] = field(default_factory=dict)
+    child_models: dict[str, str] = field(default_factory=dict)
+    child_model_sources: dict[str, _ChildModelSource] = field(default_factory=dict)
     lineage_checked_threads: set[str] = field(default_factory=set)
     child_streams: dict[str, _CodexChildStream] = field(default_factory=dict)
     child_delivery_slots: asyncio.Semaphore = field(
@@ -748,6 +777,7 @@ class _CodexForwarderState:
     )
     synced_item_keys: set[str] = field(default_factory=set)
     surfaced_terminal_error_turns: set[str] = field(default_factory=set)
+    safety_blocked_turns: set[str] = field(default_factory=set)
     posted_user_turns: set[str] = field(default_factory=set)
     user_message_copy_balance: dict[tuple[str, str, str], int] = field(default_factory=dict)
     resume_echo_thread_ids: set[str] = field(default_factory=set)
@@ -772,9 +802,11 @@ class _CodexForwarderState:
     # When a delta arrives for a different item, it opens a new reasoning
     # block (``started=True`` → ``response.reasoning.started``). Reset at each
     # ``turn/started`` so the next turn's first reasoning delta opens a fresh
-    # block. Reasoning is transient — it has no completed conversation item;
-    # the block finalizes when the turn's assistant message arrives.
+    # block. The block finalizes when the turn's assistant message arrives.
     reasoning_stream_item_id: str | None = None
+    # Whether completed reasoning items with text are saved as ``reasoning``
+    # conversation items; on when the session owner asks for thinking summaries.
+    persist_reasoning: bool = False
     # Latest turn whose ``running`` edge this connection published, so a turn
     # whose ``turn/started`` was missed publishes it once from its first item.
     running_reported_turn_id: str | None = None
@@ -802,6 +834,7 @@ class _CodexForwarderState:
     background_terminals_supported: bool = True
     background_terminal_poll: asyncio.Task[None] | None = None
     goal_unknown: bool = False
+    forwarder_started_thread_id: str | None = None
 
     def __post_init__(self) -> None:
         """
@@ -972,6 +1005,41 @@ class _CodexForwarderState:
         self.subagents_by_thread[thread_id] = session_id
         self.pending_child_threads.pop(thread_id, None)
 
+    def note_child_model(
+        self, thread_id: str, model: object, *, source: _ChildModelSource
+    ) -> None:
+        """
+        Record the model a Codex child thread runs.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_child"``.
+        :param model: Model from ``source``, e.g. ``"gpt-5.5"``. Non-string or
+            empty values are ignored.
+        :param source: ``"started"`` for the child's ``thread/started``,
+            ``"snapshot"`` for a ``thread/resume`` or ``thread/read`` result, or
+            ``"requested"`` for its spawn item. A weaker source never replaces
+            the model, and no source replaces one a live
+            ``thread/settings/updated`` set.
+        :returns: None.
+        """
+        if not isinstance(model, str) or not model:
+            return
+        recorded = self.child_model_sources.get(thread_id)
+        if recorded is not None and (
+            _CHILD_MODEL_SOURCE_RANK[source] < _CHILD_MODEL_SOURCE_RANK[recorded]
+        ):
+            return
+        stream = self.child_streams.get(thread_id)
+        if stream is not None and stream.state.settings_model:
+            return
+        self.child_models[thread_id] = model
+        self.child_model_sources[thread_id] = source
+        if stream is not None:
+            stream.state.model = model
+
+    def child_model(self, thread_id: str) -> str | None:
+        """Return a child's own model, else the parent's model it inherits by default."""
+        return self.child_models.get(thread_id, self.model)
+
     def child_stream(
         self, client: httpx.AsyncClient, thread_id: str, session_id: str
     ) -> _CodexChildStream:
@@ -979,7 +1047,11 @@ class _CodexForwarderState:
         stream = self.child_streams.get(thread_id)
         if stream is None:
             stream = _CodexChildStream(
-                state=_CodexForwarderState(model=self.model, codex_client=self.codex_client),
+                state=_CodexForwarderState(
+                    model=self.child_model(thread_id),
+                    codex_client=self.codex_client,
+                    persist_reasoning=self.persist_reasoning,
+                ),
                 delta_coalescer=_OutputTextDeltaCoalescer(client, session_id),
             )
             self.child_streams[thread_id] = stream
@@ -1152,6 +1224,35 @@ class _CodexForwarderState:
         :returns: None.
         """
         self.subscribed_child_threads.add(thread_id)
+
+    def note_child_turn_status(self, thread_id: str, status: str) -> None:
+        """
+        Record the status a child thread's own lifecycle most recently produced.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_child"``.
+        :param status: Omnigent status literal, e.g. ``"running"`` or ``"idle"``.
+        :returns: None.
+        """
+        self.child_turn_status_by_thread[thread_id] = status
+
+    def seed_child_turn_status(self, thread_id: str, status: str) -> None:
+        """
+        Record a backfilled status unless the child's live lifecycle already spoke.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_child"``.
+        :param status: Omnigent status literal from the child's resume payload.
+        :returns: None.
+        """
+        self.child_turn_status_by_thread.setdefault(thread_id, status)
+
+    def child_turn_status(self, thread_id: str) -> str | None:
+        """
+        Return the status a child's own lifecycle last reported.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_child"``.
+        :returns: Omnigent status literal, or ``None`` when nothing was observed.
+        """
+        return self.child_turn_status_by_thread.get(thread_id)
 
     def note_user_message_posted(self, turn_id: str) -> None:
         """
@@ -1466,7 +1567,7 @@ class _CodexTerminalError:
 
     :param message: Human-readable error text, e.g.
         ``"401 Unauthorized: ChatGPT login expired"``.
-    :param kind: Classification, either ``"auth"`` or ``"generic"``.
+    :param kind: Classification: ``"auth"``, ``"safety"``, or ``"generic"``.
     """
 
     message: str
@@ -1477,10 +1578,15 @@ class _CodexTerminalError:
         """:returns: ``True`` when the error was classified as auth-related."""
         return self.kind == _CODEX_ERROR_KIND_AUTH
 
+    @property
+    def is_safety_block(self) -> bool:
+        """:returns: ``True`` when the provider's safety systems refused the turn."""
+        return self.kind == _CODEX_ERROR_KIND_SAFETY
+
 
 def _classify_codex_error(error: _JsonObject, message: str) -> str:
     """
-    Classify a Codex ``turn.error`` / ``error`` item as auth-related or generic.
+    Classify a Codex ``turn.error`` / ``error`` item as auth, safety, or generic.
 
     Prefers the structured ``codexErrorInfo`` (an ``unauthorized`` variant,
     case-insensitive, or an httpStatusCode of 401/403); falls back to a
@@ -1494,10 +1600,12 @@ def _classify_codex_error(error: _JsonObject, message: str) -> str:
 
     :param error: The ``turn.error`` object.
     :param message: Its already-extracted message text.
-    :returns: :data:`_CODEX_ERROR_KIND_AUTH` or
-        :data:`_CODEX_ERROR_KIND_GENERIC`.
+    :returns: :data:`_CODEX_ERROR_KIND_AUTH`, :data:`_CODEX_ERROR_KIND_SAFETY`,
+        or :data:`_CODEX_ERROR_KIND_GENERIC`.
     """
     lowered = message.lower()
+    if _CODEX_SAFETY_BLOCK_FRAGMENT in lowered:
+        return _CODEX_ERROR_KIND_SAFETY
     if any(
         fragment in lowered
         for fragment in (*_CODEX_BUDGET_EXHAUSTED_FRAGMENTS, *_CODEX_IP_ACCESS_LIST_FRAGMENTS)
@@ -2167,6 +2275,8 @@ _CUMULATIVE_TOKEN_KEYS = (
     "cumulative_input_tokens",
     "cumulative_cache_read_input_tokens",
     "cumulative_output_tokens",
+    # Of the output tokens above; carried alongside, outside the inherited baseline.
+    "cumulative_reasoning_output_tokens",
 )
 
 
@@ -2236,9 +2346,12 @@ class _SessionUsageCoalescer:
         if data is None:
             return
         if self._baseline is not None:
-            for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
+            for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=False):
                 if key in data:
                     data[key] = max(0, data[key] - inherited)
+            if any(self._baseline):
+                # The inherited reasoning share is unknown, so report none, not an overcount.
+                data.pop("cumulative_reasoning_output_tokens", None)
         self._pending.update(data)
 
     def record_rate_limits(self, data: dict[str, object]) -> None:
@@ -2796,6 +2909,8 @@ async def supervise_forwarder(
     client: CodexAppServerClient | None = None,
     auth: httpx.Auth | None = None,
     ap_transport: httpx.AsyncBaseTransport | None = None,
+    persist_reasoning: bool = False,
+    relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> None:
     """
     Mirror Codex app-server notifications into an Omnigent session.
@@ -2818,6 +2933,10 @@ async def supervise_forwarder(
     :param auth: Optional HTTP auth for long-lived remote sessions.
     :param ap_transport: Optional HTTP transport for the Omnigent client,
         e.g. ``httpx.MockTransport(...)`` for tests.
+    :param persist_reasoning: Save completed reasoning items that have text.
+    :param relaunch_terminal: Optional ``(session_id, thread_id)`` callback that
+        reattaches the session's Codex TUI to a thread this forwarder started,
+        awaited once the forwarder has subscribed to it.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -2861,6 +2980,7 @@ async def supervise_forwarder(
             parent_session_id=session_id,
             codex_client=client,
             child_usage_baseline_dir=bridge_dir,
+            persist_reasoning=persist_reasoning,
         )
         side_chat.register_side_chat_forwarder(
             bridge_dir,
@@ -2930,6 +3050,17 @@ async def supervise_forwarder(
                                 elicitation_tracker=target.elicitation_tracker,
                                 forwarder_state=forwarder_state,
                                 ready_signal=thread_active,
+                                on_subscribed=(
+                                    None
+                                    if relaunch_terminal is None
+                                    else functools.partial(
+                                        _relaunch_terminal_on_forwarder_thread,
+                                        relaunch_terminal,
+                                        forwarder_state,
+                                        session_id=target.session_id,
+                                        thread_id=target.thread_id,
+                                    )
+                                ),
                             ),
                             name="codex-native-forwarder-subscribe",
                         )
@@ -3330,6 +3461,7 @@ async def _create_thread_replacement_session(
     )
     transfer_resp.raise_for_status()
 
+    rotate_shell_identity(bridge_dir, old_session_id=old_session_id, new_session_id=new_session_id)
     write_bridge_state(
         bridge_dir,
         CodexNativeBridgeState(
@@ -3381,6 +3513,38 @@ async def _fetch_session_snapshot(client: httpx.AsyncClient, session_id: str) ->
     return payload
 
 
+async def _relaunch_terminal_on_forwarder_thread(
+    relaunch_terminal: Callable[[str, str], Awaitable[None]],
+    forwarder_state: _CodexForwarderState,
+    *,
+    session_id: str,
+    thread_id: str,
+) -> None:
+    """
+    Reattach the session's TUI when the forwarder, not the TUI, started its thread.
+
+    A TUI ``/clear`` already shows the new thread. A web clear-context answer
+    leaves the TUI on the planning thread, and Codex cannot switch it remotely.
+
+    :param relaunch_terminal: ``(session_id, thread_id)`` relaunch callback.
+    :param forwarder_state: Forwarder state recording the thread it started.
+    :param session_id: Omnigent session now owning the thread, e.g. ``"conv_new"``.
+    :param thread_id: Newly subscribed Codex thread id, e.g. ``"thread_fresh"``.
+    :returns: None. Relaunch failures are logged and do not stop forwarding.
+    """
+    if forwarder_state.forwarder_started_thread_id != thread_id:
+        return
+    try:
+        await relaunch_terminal(session_id, thread_id)
+    except Exception:
+        _logger.warning(
+            "Codex terminal relaunch on thread %s failed for session %s",
+            thread_id,
+            session_id,
+            exc_info=True,
+        )
+
+
 async def _subscribe_until_ready(
     client: CodexAppServerClient,
     ap_client: httpx.AsyncClient,
@@ -3392,6 +3556,7 @@ async def _subscribe_until_ready(
     elicitation_tracker: _CodexElicitationTaskTracker,
     forwarder_state: _CodexForwarderState | None = None,
     ready_signal: asyncio.Event | None = None,
+    on_subscribed: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """
     Subscribe this app-server connection to a Codex thread.
@@ -3436,6 +3601,8 @@ async def _subscribe_until_ready(
         thread parks here instead of polling. ``None`` falls back to the
         fixed-interval retry (used where no live event stream drives the
         signal).
+    :param on_subscribed: Awaited once after a successful subscription and its
+        replay, outside the delivery scope. Not called when subscribing fails.
     :returns: None.
     """
     bridge_state = read_bridge_state(bridge_dir)
@@ -3512,7 +3679,7 @@ async def _subscribe_until_ready(
                         replay_from_turn_id=replay_from_turn_id,
                         replay_history=not history_unavailable,
                     )
-                    return
+                    break
             if timed_out:
                 _logger.warning(
                     "Codex thread/resume for %s did not answer within %.0fs; retrying",
@@ -3538,6 +3705,8 @@ async def _subscribe_until_ready(
                 # its rollout isn't flushed yet (brief race) — a short
                 # poll covers that window.
                 await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
+    if on_subscribed is not None:
+        await on_subscribed()
 
 
 async def _finish_subscription(
@@ -3906,9 +4075,7 @@ def _omnigent_status_from_resume_turn(turn: _JsonObject) -> str | None:
     # A ``turn.error`` forces ``failed`` regardless of the recorded status.
     if _terminal_error_from_turn({"turn": turn}) is not None:
         return "failed"
-    status = turn.get("status")
-    if isinstance(status, dict):
-        status = status.get("type") or status.get("status")
+    status = _raw_turn_status(turn)
     if status == "inProgress":
         return "running"
     if status in {"completed", "interrupted", "cancelled", "canceled"}:
@@ -3916,6 +4083,55 @@ def _omnigent_status_from_resume_turn(turn: _JsonObject) -> str | None:
     if status in {"failed", "errored"}:
         return "failed"
     return None
+
+
+def _newest_resume_turn(turns: list[object]) -> _JsonObject | None:
+    """
+    Return the newest turn object in a Codex resume turn list.
+
+    :param turns: Raw Codex resume turn list, oldest first.
+    :returns: The last turn dict, or ``None`` when the list holds none.
+    """
+    for turn in reversed(turns):
+        if isinstance(turn, dict):
+            return turn
+    return None
+
+
+def _raw_turn_status(turn: _JsonObject) -> object:
+    """
+    Return a Codex turn's status literal, unwrapping the object form.
+
+    :param turn: Codex turn object, e.g. ``{"id": "turn_123", "status":
+        "completed"}`` or with ``{"status": {"type": "completed"}}``.
+    :returns: The status value, e.g. ``"completed"``, or ``None`` when absent.
+    """
+    status = turn.get("status")
+    if isinstance(status, dict):
+        return status.get("type") or status.get("status")
+    return status
+
+
+def _latest_resume_turn_status(response: CodexMessage) -> str | None:
+    """
+    Return the Omnigent status of the newest turn in a ``thread/resume`` payload.
+
+    :param response: Codex ``thread/resume`` (or ``thread/read``) response
+        envelope.
+    :returns: ``"idle"`` / ``"failed"`` when the newest turn is terminal,
+        ``"running"`` when it is still active, or ``None`` when its status is
+        unrecognized or the payload carries no turns.
+    """
+    result = response.get("result")
+    thread = result.get("thread") if isinstance(result, dict) else None
+    turns = thread.get("turns") if isinstance(thread, dict) else None
+    turn = _newest_resume_turn(turns) if isinstance(turns, list) else None
+    if turn is None:
+        return None
+    status = _omnigent_status_from_resume_turn(turn)
+    if status is not None:
+        return status
+    return "running" if _raw_turn_status(turn) in _CODEX_ACTIVE_TURN_STATUSES else None
 
 
 async def _handle_event(
@@ -3966,6 +4182,10 @@ async def _handle_event(
                 child_thread_id,
                 _parent_thread_id_from_started_event(event),
             )
+            forwarder_state.note_child_model(
+                child_thread_id, params["thread"].get("model"), source="started"
+            )
+            _queue_child_model_sync(client, forwarder_state, child_thread_id)
         return
     if method == _CODEX_MCP_STARTUP_STATUS_METHOD:
         # MCP startup is bridge-level state, surfaced on the parent
@@ -4146,6 +4366,7 @@ async def _handle_event(
         elicitation_tracker=elicitation_tracker,
         codex_client=codex_client,
         forwarder_state=event_state,
+        on_status_edge=_child_turn_status_recorder(forwarder_state, params) if is_child else None,
     ):
         if child_coalescer is not None:
             await child_coalescer.flush()
@@ -4187,6 +4408,31 @@ async def _handle_event(
             await elicitation_tracker.close_async_questions_for_user_message(
                 client, session_id=route_session_id, params=params
             )
+
+
+def _child_turn_status_recorder(
+    forwarder_state: _CodexForwarderState | None,
+    params: _JsonObject,
+) -> Callable[[_CodexTurnStatusEdge], None] | None:
+    """
+    Build a callback recording a child thread's own status edges on the state.
+
+    Child turn events run without the parent's forwarder state, so this is
+    how the child's authoritative lifecycle reaches
+    ``child_turn_status_by_thread``.
+
+    :param forwarder_state: Mutable state holding child-thread mappings.
+    :param params: Codex notification params carrying the child ``threadId``.
+    :returns: Recorder callback, or ``None`` when nothing can be recorded.
+    """
+    thread_id = _thread_id_from_params(params)
+    if forwarder_state is None or thread_id is None:
+        return None
+
+    def record(edge: _CodexTurnStatusEdge) -> None:
+        forwarder_state.note_child_turn_status(thread_id, edge.status)
+
+    return record
 
 
 def _resolve_event_session(
@@ -5130,6 +5376,7 @@ async def _maybe_handle_turn_event(
     elicitation_tracker: _CodexElicitationTaskTracker,
     codex_client: CodexAppServerClient | None,
     forwarder_state: _CodexForwarderState | None,
+    on_status_edge: Callable[[_CodexTurnStatusEdge], None] | None = None,
 ) -> bool:
     """
     Handle turn/thread-level Codex events.
@@ -5144,6 +5391,7 @@ async def _maybe_handle_turn_event(
     :param elicitation_tracker: Background Codex elicitation tracker.
     :param codex_client: Optional app-server client for Plan prompts.
     :param forwarder_state: Optional forwarder state.
+    :param on_status_edge: Optional callback for an observed native status edge.
     :returns: ``True`` when this event was handled.
     """
     if method == "error":
@@ -5201,6 +5449,8 @@ async def _maybe_handle_turn_event(
                     return True
                 if turn_id is not None:
                     forwarder_state.surfaced_terminal_error_turns.add(turn_id)
+                    if error.is_safety_block:
+                        forwarder_state.safety_blocked_turns.add(turn_id)
                 forwarder_state.turn_failure_surfaced = True
             compaction_model: str | None = None
             selected_model = forwarder_state.model if forwarder_state is not None else None
@@ -5216,18 +5466,17 @@ async def _maybe_handle_turn_event(
                     )
                 except Exception:  # the failure still posts, undiagnosed.
                     _logger.warning("Could not read the Codex rollout's last model", exc_info=True)
-            await _post_turn_status_edge(
-                client,
-                session_id,
-                _CodexTurnStatusEdge(
-                    status="failed",
-                    turn_id=turn_id,
-                    source="error",
-                    error=error,
-                    compaction_model=compaction_model,
-                    selected_model=selected_model if compaction_model else None,
-                ),
+            edge = _CodexTurnStatusEdge(
+                status="failed",
+                turn_id=turn_id,
+                source="error",
+                error=error,
+                compaction_model=compaction_model,
+                selected_model=selected_model if compaction_model else None,
             )
+            if on_status_edge is not None:
+                on_status_edge(edge)
+            await _post_turn_status_edge(client, session_id, edge)
             await usage_coalescer.flush()
         if forwarder_state is not None:
             await forwarder_state.forget_posted_terminals()
@@ -5236,7 +5485,9 @@ async def _maybe_handle_turn_event(
         async with _conversation_item_delivery_scope(session_id):
             if delta_coalescer is not None:
                 await delta_coalescer.flush()
-            published = await _handle_turn_started(client, session_id, bridge_dir, params)
+            published = await _handle_turn_started(
+                client, session_id, bridge_dir, params, on_status_edge=on_status_edge
+            )
             if forwarder_state is not None and bridge_dir is not None:
                 if published:
                     forwarder_state.running_reported_turn_id = _turn_id_from_payload(
@@ -5283,6 +5534,7 @@ async def _maybe_handle_turn_event(
             elicitation_tracker=elicitation_tracker,
             codex_client=codex_client,
             forwarder_state=forwarder_state,
+            on_status_edge=on_status_edge,
         )
         return True
     if method == "thread/tokenUsage/updated":
@@ -5479,6 +5731,7 @@ async def _handle_terminal_turn_boundary(
     elicitation_tracker: _CodexElicitationTaskTracker,
     codex_client: CodexAppServerClient | None,
     forwarder_state: _CodexForwarderState | None,
+    on_status_edge: Callable[[_CodexTurnStatusEdge], None] | None = None,
 ) -> None:
     """Serialize terminal cleanup behind any unfinished authoritative replay."""
     async with _conversation_item_delivery_scope(session_id):
@@ -5493,6 +5746,7 @@ async def _handle_terminal_turn_boundary(
             elicitation_tracker=elicitation_tracker,
             codex_client=codex_client,
             forwarder_state=forwarder_state,
+            on_status_edge=on_status_edge,
         )
 
 
@@ -5508,6 +5762,7 @@ async def _handle_terminal_turn_boundary_inner(
     elicitation_tracker: _CodexElicitationTaskTracker,
     codex_client: CodexAppServerClient | None,
     forwarder_state: _CodexForwarderState | None,
+    on_status_edge: Callable[[_CodexTurnStatusEdge], None] | None = None,
 ) -> None:
     """
     Handle a Codex terminal turn completion/failure boundary.
@@ -5522,8 +5777,9 @@ async def _handle_terminal_turn_boundary_inner(
         before terminal status and usage.
     :param elicitation_tracker: Background Codex elicitation tracker.
     :param codex_client: Optional app-server client used for
-        synthesized Plan-mode implementation prompts.
+        synthesized Plan-mode implementation prompts and safety-block drops.
     :param forwarder_state: Optional Plan-mode prompt state.
+    :param on_status_edge: Optional callback for an observed native status edge.
     :returns: None.
     """
     # Reconcile control state before any network-backed output flush. Transcript
@@ -5581,6 +5837,8 @@ async def _handle_terminal_turn_boundary_inner(
     # Keep this post in the current handler, preserving native event order.
     try:
         if terminal.edge is not None:
+            if on_status_edge is not None:
+                on_status_edge(terminal.edge)
             await _post_turn_status_edge(client, session_id, terminal.edge)
             if forwarder_state is not None and terminal.edge.status == "failed":
                 forwarder_state.turn_failure_surfaced = True
@@ -5619,6 +5877,14 @@ async def _handle_terminal_turn_boundary_inner(
             session_id=session_id,
             params=params,
         )
+    if handled and codex_client is not None:
+        await _maybe_drop_safety_blocked_turn(
+            codex_client,
+            thread_id=terminal_thread_id,
+            turn_id=terminal_turn_id,
+            edge=terminal.edge,
+            forwarder_state=forwarder_state,
+        )
     if (
         handled
         and method == "turn/completed"
@@ -5636,6 +5902,72 @@ async def _handle_terminal_turn_boundary_inner(
         )
     if handled:
         await usage_coalescer.flush()
+
+
+async def _maybe_drop_safety_blocked_turn(
+    codex_client: CodexAppServerClient,
+    *,
+    thread_id: str | None,
+    turn_id: str | None,
+    edge: _CodexTurnStatusEdge | None,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Drop a turn the provider's safety systems refused from Codex's thread history.
+
+    Codex re-sends the whole thread on every turn, so a refused turn left in
+    place gets every later request refused too. File changes are kept.
+
+    :param codex_client: Connected Codex app-server client.
+    :param thread_id: Codex thread id, e.g. ``"thread_abc123"``.
+    :param turn_id: Terminal Codex turn id, e.g. ``"turn_abc123"``.
+    :param edge: Status edge derived from the terminal event, if any.
+    :param forwarder_state: Optional state recording standalone safety refusals.
+    :returns: None.
+    """
+    if turn_id is None or thread_id is None:
+        return
+    blocked = edge is not None and edge.error is not None and edge.error.is_safety_block
+    if forwarder_state is not None and turn_id in forwarder_state.safety_blocked_turns:
+        forwarder_state.safety_blocked_turns.discard(turn_id)
+        blocked = True
+    if not blocked:
+        return
+    try:
+        async with asyncio.timeout(_CODEX_SAFETY_DROP_TIMEOUT_SECONDS):
+            # Both drop methods cut the thread tail, so a newer turn would go too.
+            listed = await codex_client.request(
+                "thread/turns/list",
+                {
+                    "threadId": thread_id,
+                    "limit": 1,
+                    "sortDirection": "desc",
+                    "itemsView": "notLoaded",
+                },
+            )
+            result = listed.get("result")
+            turns = result.get("data") if isinstance(result, dict) else None
+            newest = turns[0] if isinstance(turns, list) and turns else None
+            if not isinstance(newest, dict) or newest.get("id") != turn_id:
+                _logger.info("Codex forwarder kept safety-blocked turn, a newer turn exists")
+                return
+            try:
+                await codex_client.request(
+                    "thread/revert", {"threadId": thread_id, "beforeTurnId": turn_id}
+                )
+            except CodexAppServerResponseError as exc:
+                if not codex_rejects_request_method(exc, "thread/revert"):
+                    raise
+                # Codex releases before thread/revert can only drop the latest turns.
+                await codex_client.request(
+                    "thread/rollback", {"threadId": thread_id, "numTurns": 1}
+                )
+    except Exception:  # the refusal is already surfaced as a failed turn.
+        _logger.warning(
+            "Codex forwarder could not drop safety-blocked turn: turn_id=%s",
+            turn_id,
+            exc_info=True,
+        )
 
 
 def _handle_usage_update(
@@ -6549,6 +6881,7 @@ async def _start_clear_context_plan_implementation_turn(
     if not isinstance(thread_id, str) or not thread_id:
         _logger.warning("Codex clear-context plan implementation skipped: new thread id missing")
         return
+    forwarder_state.forwarder_started_thread_id = thread_id
     update_thread_id(bridge_dir, thread_id)
     text = f"{_PLAN_IMPLEMENTATION_CLEAR_CONTEXT_PREFIX}\n\n{plan_text}"
     await _start_plan_implementation_turn(
@@ -6897,6 +7230,8 @@ async def _handle_turn_started(
     session_id: str,
     bridge_dir: Path | None,
     params: _JsonObject,
+    *,
+    on_status_edge: Callable[[_CodexTurnStatusEdge], None] | None = None,
 ) -> bool:
     """
     Forward a Codex terminal turn start event.
@@ -6905,9 +7240,12 @@ async def _handle_turn_started(
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param bridge_dir: Native Codex bridge directory.
     :param params: Codex ``turn/started`` params.
+    :param on_status_edge: Optional callback for the observed running edge.
     :returns: ``True`` when the running edge was published and accepted.
     """
     edge = _turn_started_status_edge(bridge_dir, params)
+    if on_status_edge is not None:
+        on_status_edge(edge)
     return await _post_turn_status_edge(client, session_id, edge)
 
 
@@ -7348,6 +7686,10 @@ async def _handle_completed_item_inner(
     if item_type == "plan":
         await _post_plan_item(client, session_id, params, item, source_id=source_id)
         return
+    if item_type == "reasoning":
+        if forwarder_state is not None and forwarder_state.persist_reasoning:
+            await _post_reasoning_item(client, session_id, params, item, source_id=source_id)
+        return
     if _user_shell_command(item) is not None:
         await _post_user_shell_item(
             client,
@@ -7572,6 +7914,7 @@ async def _handle_collab_item(
         return
     parent_thread_id = _collab_parent_thread_id(params, item)
     for child_thread_id in _collab_receiver_thread_ids(item):
+        forwarder_state.note_child_model(child_thread_id, item.get("model"), source="requested")
         await _ensure_child_session(
             client,
             parent_session_id=parent_session_id,
@@ -7670,6 +8013,35 @@ async def _ensure_child_session(
             child_thread_id=child_thread_id,
             forwarder_state=forwarder_state,
         )
+    _queue_child_model_sync(client, forwarder_state, child_thread_id)
+
+
+def _queue_child_model_sync(
+    client: httpx.AsyncClient,
+    forwarder_state: _CodexForwarderState,
+    child_thread_id: str,
+) -> None:
+    """
+    Queue a report of a registered Codex child's own model on its session.
+
+    The report rides the child's ordered lane, like the child's other posts.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param forwarder_state: Connection state holding child mappings and models.
+    :param child_thread_id: Codex child thread id, e.g. ``"thread_child"``.
+    :returns: None. Skips a child without a session or a known model.
+    """
+    child_session_id = forwarder_state.session_for_child_thread(child_thread_id)
+    if child_session_id is None or child_thread_id not in forwarder_state.child_models:
+        return
+    stream = forwarder_state.child_stream(client, child_thread_id, child_session_id)
+    queued = _QueuedChildEvent(
+        deliver=functools.partial(
+            _sync_model_change, client, session_id=child_session_id, forwarder_state=stream.state
+        ),
+        enqueued_at=asyncio.get_running_loop().time(),
+    )
+    stream.enqueue(queued, forwarder_state.child_delivery_slots)
 
 
 async def _register_child_session(
@@ -7806,6 +8178,8 @@ async def _reattach_descendant_thread(
     # mirrored any other thread's, and replaying it inline would stall the parent.
     announced = thread_id in forwarder_state.pending_child_threads
     forwarder_state.note_child_thread(thread_id, child_session_id)
+    forwarder_state.note_child_model(thread_id, thread.get("model"), source="snapshot")
+    _queue_child_model_sync(client, forwarder_state, thread_id)
     if not announced:
         forwarder_state.note_child_thread_subscribed(thread_id)
     _logger.warning(
@@ -8031,15 +8405,31 @@ async def _apply_child_resume(
     :param forwarder_state: Mutable state for sub-agent mappings.
     :returns: None.
     """
+    # A child lifecycle edge outranks the resume snapshot, including one
+    # received while the resume request was awaiting its response.
+    resumed_status = _latest_resume_turn_status(response)
+    if resumed_status is not None:
+        forwarder_state.seed_child_turn_status(child_thread_id, resumed_status)
     await _upsert_child_name_from_resume(
         client,
         parent_session_id=parent_session_id,
         child_thread_id=child_thread_id,
         response=response,
     )
-    # Seed the session model (sub-agents inherit it) so replayed child token
-    # usage is priced into the child's total_cost_usd — see _SessionUsageCoalescer.
-    usage_coalescer = _SessionUsageCoalescer(client, child_session_id, model=forwarder_state.model)
+    result = response.get("result")
+    if isinstance(result, dict):
+        thread = result.get("thread")
+        thread_model = thread.get("model") if isinstance(thread, dict) else None
+        forwarder_state.note_child_model(
+            child_thread_id, thread_model or result.get("model"), source="snapshot"
+        )
+    # Seed the child's model so replayed child token usage is priced into the
+    # child's total_cost_usd — see _SessionUsageCoalescer.
+    usage_coalescer = _SessionUsageCoalescer(
+        client,
+        child_session_id,
+        model=forwarder_state.child_model(child_thread_id),
+    )
     # A fresh tracker is used for child replay rather than the parent's,
     # because child items do not trigger elicitation requests on the parent.
     child_elicitation_tracker = _CodexElicitationTaskTracker()
@@ -8165,8 +8555,45 @@ async def _post_collab_agent_statuses(
         if child_session_id is None:
             continue
         ap_status = _omnigent_status_from_collab_state(state)
-        if ap_status is not None:
-            await _post_status(client, child_session_id, ap_status)
+        if ap_status is None:
+            continue
+        queued = _QueuedChildEvent(
+            deliver=functools.partial(
+                _post_collab_agent_status,
+                client,
+                child_session_id=child_session_id,
+                thread_id=thread_id,
+                ap_status=ap_status,
+                forwarder_state=forwarder_state,
+            ),
+            enqueued_at=asyncio.get_running_loop().time(),
+        )
+        forwarder_state.child_stream(client, thread_id, child_session_id).enqueue(
+            queued, forwarder_state.child_delivery_slots
+        )
+
+
+async def _post_collab_agent_status(
+    client: httpx.AsyncClient,
+    *,
+    child_session_id: str,
+    thread_id: str,
+    ap_status: str,
+    forwarder_state: _CodexForwarderState,
+) -> None:
+    """Recheck a queued snapshot while holding the child's publication lock."""
+    async with _conversation_item_delivery_scope(child_session_id):
+        own_status = forwarder_state.child_turn_status(thread_id)
+        if own_status is not None and ap_status != own_status:
+            _logger.info(
+                "Codex forwarder ignored collab snapshot %s for child with own status %s: "
+                "thread_id=%s",
+                ap_status,
+                own_status,
+                thread_id,
+            )
+            return
+        await _post_status(client, child_session_id, ap_status)
 
 
 def _omnigent_status_from_collab_state(state: _JsonObject) -> str | None:
@@ -8799,6 +9226,50 @@ async def _post_plan_item(
     )
 
 
+def _reasoning_blocks(value: object, block_type: str) -> list[dict[str, str]]:
+    """Convert a Codex reasoning item's string list into non-empty text blocks."""
+    if not isinstance(value, list):
+        return []
+    return [
+        {"type": block_type, "text": text}
+        for text in value
+        if isinstance(text, str) and text.strip()
+    ]
+
+
+async def _post_reasoning_item(
+    client: httpx.AsyncClient,
+    session_id: str,
+    params: _JsonObject,
+    item: _JsonObject,
+    *,
+    source_id: str | None = None,
+) -> bool:
+    """
+    Persist one completed Codex reasoning item that has summary or raw text.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param params: Codex ``item/completed`` params.
+    :param item: Codex ``reasoning`` thread item, e.g.
+        ``{"type": "reasoning", "id": "rs_1", "summary": ["Checking"], "content": []}``.
+    :param source_id: Stable native item id used for server-side deduplication.
+    :returns: Whether an item was posted and accepted; ``False`` when it has no text.
+    """
+    summary = _reasoning_blocks(item.get("summary"), "summary_text")
+    content = _reasoning_blocks(item.get("content"), "reasoning_text")
+    if not summary and not content:
+        return False
+    return await _post_external_item(
+        client,
+        session_id,
+        item_type="reasoning",
+        item_data={"agent": _AGENT_NAME, "summary": summary, "content": content or None},
+        response_id=_response_id(params),
+        source_id=source_id or _source_id(params, item),
+    )
+
+
 async def _post_review_mode_marker(
     client: httpx.AsyncClient,
     session_id: str,
@@ -9264,16 +9735,17 @@ async def _post_status(
 
     async def _post_once() -> None:
         nonlocal delivered
-        response = await _post_session_event(
-            client,
-            session_id,
-            event_type="external_session_status",
-            data=data,
-        )
-        if status_retry is not None:
-            raise_for_subagent_delivery_not_confirmed(response)
-        _log_failed_session_event_post("external_session_status", response)
-        delivered = response is not None and response.status_code < 400
+        async with _conversation_item_delivery_scope(session_id):
+            response = await _post_session_event(
+                client,
+                session_id,
+                event_type="external_session_status",
+                data=data,
+            )
+            if status_retry is not None:
+                raise_for_subagent_delivery_not_confirmed(response)
+            _log_failed_session_event_post("external_session_status", response)
+            delivered = response is not None and response.status_code < 400
 
     if status_retry is None:
         await _post_once()
@@ -10014,6 +10486,10 @@ def _session_usage_data_from_params(params: _JsonObject) -> dict[str, int] | Non
         data["context_tokens"] = cumulative_input_tokens
     if isinstance(output_tokens, int) and output_tokens >= 0:
         data["cumulative_output_tokens"] = output_tokens
+        # Reasoning is part of Codex's output count; the server reports it as "of which".
+        reasoning_tokens = total.get("reasoningOutputTokens")
+        if isinstance(reasoning_tokens, int) and reasoning_tokens > 0:
+            data["cumulative_reasoning_output_tokens"] = min(reasoning_tokens, output_tokens)
     if isinstance(context_window, int) and context_window > 0:
         data["context_window"] = context_window
     if not data:

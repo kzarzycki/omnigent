@@ -103,9 +103,10 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.inner.egress.ask_owner import EgressAskOwner
 from omnigent.inner.executor import Executor
-from omnigent.inner.os_env_serialization import decode_sandbox_spec
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
@@ -117,6 +118,7 @@ _logger = logging.getLogger(__name__)
 # so misconfigurations surface as a single grep target.
 _ENV_MODEL = "HARNESS_CLAUDE_SDK_MODEL"
 _ENV_CONTEXT_WINDOW = "HARNESS_CLAUDE_SDK_CONTEXT_WINDOW"
+_ENV_AUTOCOMPACT_TOKENS = "HARNESS_CLAUDE_SDK_AUTOCOMPACT_TOKENS"
 _ENV_GATEWAY = "HARNESS_CLAUDE_SDK_GATEWAY"
 _ENV_DATABRICKS_PROFILE = "HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE"
 _ENV_GATEWAY_HOST = "HARNESS_CLAUDE_SDK_GATEWAY_HOST"
@@ -146,52 +148,8 @@ _DEFAULT_PERMISSION_MODE = "auto"
 
 
 def _resolve_os_env() -> OSEnvSpec:
-    """
-    Resolve the inner-executor :class:`OSEnvSpec` from env config.
-
-    Reads :data:`_ENV_OS_ENV` and decodes the JSON-encoded dict
-    Omnigent serialized via :func:`dataclasses.asdict` on its
-    :class:`OSEnvSpec`. When the env var is missing or
-    malformed, falls back to ``caller_process + sandbox=none``
-    so the SDK still exposes the natives — leaving them off by
-    default would surprise users migrating from the legacy
-    non-AP path, where the natives are visible without
-    any explicit opt-in.
-
-    :returns: An :class:`OSEnvSpec` to hand to
-        :class:`ClaudeSDKExecutor`.
-    """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env",
-                _ENV_OS_ENV,
-                exc,
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                decode_sandbox_spec(sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    # Default: enable natives, no sandbox. Matches the simplest
-    # working config; operators who want real sandbox enforcement
-    # configure ``os_env.sandbox`` explicitly in the spec.
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
-    )
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
 
 def _resolve_retry_policy() -> RetryPolicy:
@@ -282,7 +240,19 @@ def _resolve_context_window() -> int | None:
     return window if window > 0 else None
 
 
-def _build_claude_sdk_executor() -> Executor:
+def _resolve_autocompact_tokens() -> int | None:
+    """Resolve auto-compaction token cap from harness env or runner fallback."""
+    from omnigent.autocompact import parse_autocompact_tokens, resolve_effective_autocompact_tokens
+
+    if _ENV_AUTOCOMPACT_TOKENS in os.environ:
+        return parse_autocompact_tokens(
+            os.environ.get(_ENV_AUTOCOMPACT_TOKENS),
+            source=_ENV_AUTOCOMPACT_TOKENS,
+        )
+    return resolve_effective_autocompact_tokens()
+
+
+def _build_claude_sdk_executor(*, egress_ask_owner: EgressAskOwner | None = None) -> Executor:
     """
     Construct a :class:`ClaudeSDKExecutor` from env-var config.
 
@@ -317,6 +287,7 @@ def _build_claude_sdk_executor() -> Executor:
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),
         context_window=_resolve_context_window(),
+        autocompact_tokens=_resolve_autocompact_tokens(),
         permission_mode=os.environ.get(_ENV_PERMISSION_MODE, _DEFAULT_PERMISSION_MODE),
         system_prompt_preset=os.environ.get(_ENV_SYSTEM_PROMPT_PRESET) or None,
         gateway=gateway,
@@ -331,6 +302,7 @@ def _build_claude_sdk_executor() -> Executor:
         agent_name=agent_name,
         skills_filter=_resolve_skills_filter(),
         api_key_helper=os.environ.get(_ENV_API_KEY_HELPER) or None,
+        egress_ask_owner=egress_ask_owner,
     )
 
 
@@ -349,5 +321,13 @@ def create_app() -> FastAPI:
         :class:`ClaudeSDKExecutor` is constructed lazily on the
         first turn.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_claude_sdk_executor)
+
+    def _factory() -> Executor:
+        from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+        if resolve_feature_flags().enabled(Feature.EGRESS_ASK_OWNER):
+            return _build_claude_sdk_executor(egress_ask_owner=adapter.egress_ask_owner_bridge())
+        return _build_claude_sdk_executor()
+
+    adapter = ExecutorAdapter(executor_factory=_factory, executor_factory_on_thread=True)
     return adapter.build()

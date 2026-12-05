@@ -936,6 +936,7 @@ async def test_only_the_owner_starts_and_lists_side_chats(
         assert response.status_code == 200, response.text
         return response.json()
 
+    # The PR panel reads this as the session-owner signal too, so it must stay is_session_owner.
     assert (await snapshot(owner))["side_chat_allowed"] is True
     # An admin sees owner level but, without the owner grant, no side chats.
     assert (await snapshot(admin))["permission_level"] == LEVEL_OWNER
@@ -2125,6 +2126,9 @@ async def test_fork_no_switch_native_source_carries_history(
         # first message (its conversation is server-backed, so no local store to
         # seed for --resume) — so a same-agent fork DOES mark native carry.
         ("cursor-native", True),
+        # antigravity-native carries history via the same text preamble path
+        # (agy's protobuf store is opaque and isolated per session).
+        ("antigravity-native", True),
         # pi rebuilds its JSONL session file from the copied Omnigent items
         # (it is in _FORK_HISTORY_NATIVE_HARNESSES), so a same-agent fork marks
         # native carry — parity with claude/codex.
@@ -2173,6 +2177,8 @@ async def test_fork_cursor_pi_native_carry_gating(
     [
         # cursor's conversation is server-backed: it can never clone the source.
         ("cursor-native", False),
+        # antigravity-native isolates agy state per session and replays via preamble.
+        ("antigravity-native", False),
         # opencode clones the source session natively when the source DB is
         # reachable, so the route keeps the source-session directive for it.
         ("opencode-native", True),

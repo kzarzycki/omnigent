@@ -352,6 +352,9 @@ def test_encoded_context_window_resolves_anthropic_1m_beta_suffix() -> None:
     assert _encoded_context_window("CLAUDE-OPUS-4-8[1M]") == 1_000_000
     # Databricks-hosted Claude (contains "claude") also resolves.
     assert _encoded_context_window("databricks-claude-opus-4-8[1m]") == 1_000_000
+    assert _encoded_context_window("us.anthropic.claude-opus-4-8-v1:0[1m]") == 1_000_000
+    assert _encoded_context_window("us.anthropic.claude-sonnet-4-6-v1[1m]:0") == 1_000_000
+    assert _encoded_context_window("claude-opus-4-8[1m]:0") == 1_000_000
     # Without the suffix the encoded path defers to catalog metadata.
     assert _encoded_context_window("claude-opus-4-8") is None
     # The rule is Claude-scoped: a non-Claude id ending in [1m] is NOT forced to
@@ -419,3 +422,18 @@ def test_get_model_context_window_encoded_and_offline_fallback(
     assert get_model_context_window("claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("anthropic/claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("uncatalogued-model") == 128_000
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("Gemini 2.5 Flash", "gemini-2.5-flash"),
+        ("Gemini 3 Pro (High)", "gemini-3-pro"),
+        ("gemini-2.5-flash", None),
+        ("Claude Sonnet 4.6", None),
+    ],
+)
+def test_gemini_catalog_id(name: str, expected: str | None) -> None:
+    from omnigent.llms.context_window import gemini_catalog_id
+
+    assert gemini_catalog_id(name) == expected
