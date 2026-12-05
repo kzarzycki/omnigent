@@ -882,3 +882,80 @@ async def test_server_breaker_actions_warn_active_turn_only(
         assert await actions.warn(session_id, "slow down") is False
     finally:
         sessions_facade._session_status_cache.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_parallel_tool_calls_do_not_trip_breaker(
+    small_harness: Harness,
+) -> None:
+    from omnigent.server.circuit_breaker import set_circuit_breaker
+    from omnigent.server.routes._sessions.helpers import _publish_interrupted
+    from omnigent.server.routes._sessions.orchestration import _observe_burn_rate_tool_call
+
+    breaker = small_harness.breaker
+    set_circuit_breaker(breaker)
+    try:
+        # 1) Sibling parallel cancellations after 1 real error must not warn or fence.
+        s1 = small_harness.session()
+        await _observe_burn_rate_tool_call(
+            s1.id, "function_call", {"name": "bash", "arguments": "cmd-0", "call_id": "p0"}
+        )
+        await _observe_burn_rate_tool_call(
+            s1.id,
+            "function_call_output",
+            {"call_id": "p0", "is_error": True, "output": "Error: command failed"},
+        )
+        for idx in range(1, 12):
+            await _observe_burn_rate_tool_call(
+                s1.id,
+                "function_call",
+                {"name": "bash", "arguments": f"cmd-{idx}", "call_id": f"p{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                s1.id,
+                "function_call_output",
+                {
+                    "call_id": f"p{idx}",
+                    "is_error": True,
+                    "output": "<tool_use_error>Sibling tool call errored</tool_use_error>",
+                },
+            )
+        await breaker.drain()
+        assert breaker.fence_for_root(s1.id) is None
+        assert small_harness.actions.interrupted == []
+
+        # 2) In-flight parallel calls aborted by an interrupt (even with generic harness ERROR
+        #    text) must not increment consecutive_errors or fence the session.
+        s2 = small_harness.session()
+        for idx in range(12):
+            breaker.observe_tool_call(s2.id, "run_command", f"cmd-{idx}", f"i{idx}")
+        _publish_interrupted(s2.id)
+        for idx in range(12):
+            breaker.observe_tool_result(s2.id, f"i{idx}", is_error=True)
+        await breaker.drain()
+        assert breaker.fence_for_root(s2.id) is None
+        snap = breaker.backend.snapshot_session(s2.id, 600, 120)
+        assert snap is not None and snap.retry.consecutive_errors == 0
+
+        # 3) Real consecutive failures AFTER the interrupt still trip normally.
+        for idx in range(10):
+            breaker.observe_tool_call(s2.id, "run_command", f"after-{idx}", f"a{idx}")
+            breaker.observe_tool_result(s2.id, f"a{idx}", is_error=True)
+        await breaker.drain()
+        assert breaker.fence_for_root(s2.id) is not None
+
+        # 4) Parallel calls still in flight when the breaker itself cuts a session do not
+        #    increment consecutive_errors when their abort errors land.
+        s3 = small_harness.session()
+        breaker.observe_tool_call(s3.id, "run_command", "in-flight-1", "cut-1")
+        breaker.observe_tool_call(s3.id, "run_command", "in-flight-2", "cut-2")
+        small_harness.burn(s3, 6.0)
+        await breaker.drain()
+        assert breaker.fence_for_root(s3.id) is not None
+        breaker.observe_tool_result(s3.id, "cut-1", is_error=True)
+        breaker.observe_tool_result(s3.id, "cut-2", is_error=True)
+        snap_after = breaker.backend.snapshot_session(s3.id, 600, 120)
+        assert snap_after is not None and snap_after.retry.consecutive_errors == 0
+        assert all(rec.cancelled and rec.is_error is False for rec in snap_after.recent_tool_calls)
+    finally:
+        set_circuit_breaker(None)

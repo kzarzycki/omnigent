@@ -14,7 +14,11 @@ from omnigent.server.burn_rate_monitor import (
     hash_tool_arguments,
     summarize_tool_arguments,
 )
-from omnigent.server.circuit_breaker import CircuitBreaker, tool_output_is_error
+from omnigent.server.circuit_breaker import (
+    CircuitBreaker,
+    tool_output_is_cancelled,
+    tool_output_is_error,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 WINDOW = 600.0
@@ -168,6 +172,84 @@ def test_tool_output_error_detection() -> None:
     )
     assert not tool_output_is_error({"call_id": "c", "output": "3 errors fixed"})
     assert not tool_output_is_error({"call_id": "c"})
+
+
+def test_tool_output_cancellation_is_not_counted_as_error() -> None:
+    cancelled_payloads = [
+        {
+            "call_id": "c1",
+            "is_error": True,
+            "output": "<tool_use_error>Sibling tool call errored</tool_use_error>",
+        },
+        {"call_id": "c2", "output": "<tool_use_error>Sibling tool call errored</tool_use_error>"},
+        {
+            "call_id": "c3",
+            "is_error": True,
+            "output": "[Cancelled — tool execution was interrupted.]",
+        },
+        {
+            "call_id": "c4",
+            "is_error": True,
+            "output": "[Request interrupted by user for tool use]",
+        },
+        {"call_id": "c5", "is_error": True, "output": "[Request interrupted by user]"},
+        {
+            "call_id": "c6",
+            "is_error": True,
+            "output": "Omnigent tool call cancelled before dispatch",
+        },
+        {"call_id": "c7", "is_error": True, "output": "Error: context canceled"},
+        {"call_id": "c8", "is_error": True, "output": "ok", "cancelled": True},
+        {"call_id": "c9", "is_error": True, "output": "Error: stopped", "interrupted": True},
+        {"call_id": "c10", "is_error": True, "output": "Error: stopped", "status": "cancelled"},
+    ]
+    for payload in cancelled_payloads:
+        assert tool_output_is_cancelled(payload), payload
+        assert not tool_output_is_error(payload), payload
+
+    # Real failures that merely mention cancel/interrupt stay errors.
+    real_errors = [
+        {"call_id": "e1", "is_error": True, "output": "Error: failed to cancel order #123"},
+        {"call_id": "e2", "output": "Error: interrupt handler missing"},
+        {
+            "call_id": "e3",
+            "is_error": True,
+            "output": "<tool_use_error>File does not exist</tool_use_error>",
+        },
+    ]
+    for payload in real_errors:
+        assert not tool_output_is_cancelled(payload), payload
+        assert tool_output_is_error(payload), payload
+
+
+def test_cancelled_parallel_calls_do_not_increment_retry_loop_counters() -> None:
+    clock = FakeClock()
+    backend = InMemoryBurnRateBackend(clock=clock)
+    same_args = hash_tool_arguments({"cmd": "pytest"})
+
+    # One real failure + 9 cancelled parallel siblings must stay at 1 error, not 10.
+    backend.record_tool_call(ToolCallSample("s1", "root", "bash", same_args, "c0"))
+    backend.record_tool_call(ToolCallSample("s1", "root", "", "", "c0", is_error=True))
+    for idx in range(1, 10):
+        backend.record_tool_call(ToolCallSample("s1", "root", "bash", same_args, f"c{idx}"))
+        backend.record_tool_call(
+            ToolCallSample("s1", "root", "", "", f"c{idx}", is_error=True, cancelled=True)
+        )
+    snap = backend.snapshot_session("root", WINDOW, RETRY_WINDOW)
+    assert snap is not None
+    assert snap.retry.consecutive_errors == 1
+    assert snap.retry.identical_calls == 1
+
+    # Pure batch of cancelled calls produces zero consecutive errors and zero identical calls.
+    for idx in range(10):
+        backend.record_tool_call(ToolCallSample("s2", "root2", "read", same_args, f"x{idx}"))
+        backend.record_tool_call(
+            ToolCallSample("s2", "root2", "", "", f"x{idx}", is_error=False, cancelled=True)
+        )
+    snap2 = backend.snapshot_session("root2", WINDOW, RETRY_WINDOW)
+    assert snap2 is not None
+    assert snap2.retry.consecutive_errors == 0
+    assert snap2.retry.identical_calls == 0
 
 
 class _CountingStore:

@@ -205,7 +205,11 @@ from omnigent.server.bundles import (
     uploaded_agent_for,
     validate_agent_bundle,
 )
-from omnigent.server.circuit_breaker import get_circuit_breaker, tool_output_is_error
+from omnigent.server.circuit_breaker import (
+    get_circuit_breaker,
+    tool_output_is_cancelled,
+    tool_output_is_error,
+)
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.harness_telemetry import (
@@ -2411,11 +2415,13 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                 fields.get("call_id"),
             )
         else:
+            cancelled = tool_output_is_cancelled(fields)
             observe = functools.partial(
                 breaker.observe_tool_result,
                 session_id,
                 fields.get("call_id"),
-                tool_output_is_error(fields),
+                False if cancelled else tool_output_is_error(fields),
+                cancelled=cancelled,
             )
         if breaker.knows(session_id):
             observe()
