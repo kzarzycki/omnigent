@@ -1538,13 +1538,26 @@ def register_core_routes(
             )
         return runner_id, launch_failed
 
-    def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
+    def _side_chat_allowed_sync(
+        user_id: str | None,
+        conversation: Conversation,
+        *,
+        known_user_grant_level: int | object | None = ...,
+    ) -> bool:
         """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""
+        if known_user_grant_level is ...:
+            return _is_session_owner(
+                user_id,
+                conversation,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
         return _is_session_owner(
             user_id,
             conversation,
             auth_provider=auth_provider,
             permission_store=permission_store,
+            known_user_grant_level=known_user_grant_level,
         )
 
     async def side_chat_allowed(
@@ -2876,6 +2889,21 @@ def register_core_routes(
                     conversation_store,
                     agent_store,
                 )
+                has_root_grant = (
+                    permission_store is not None and conv.parent_conversation_id is None
+                )
+                side_chat_ok = (
+                    _side_chat_allowed_sync(
+                        user_id,
+                        conv,
+                        known_user_grant_level=access.user_grant_level,
+                    )
+                    if has_root_grant
+                    else _side_chat_allowed_sync(user_id, conv)
+                )
+                known_viewer_is_owner = (
+                    (access.user_grant_level == LEVEL_OWNER) if has_root_grant else None
+                )
                 extras = read_snapshot_extras(
                     conv,
                     conversation_store,
@@ -2889,8 +2917,9 @@ def register_core_routes(
                     permission_store=permission_store,
                     viewer_id=user_id,
                     include_families=True,
+                    known_viewer_is_owner=known_viewer_is_owner,
                 )
-                return access, conv, agent, _side_chat_allowed_sync(user_id, conv), extras
+                return access, conv, agent, side_chat_ok, extras
 
         access, conv, agent, side_chat_ok, extras = await asyncio.to_thread(_read_inputs)
         snapshot = await _get_session_snapshot(
