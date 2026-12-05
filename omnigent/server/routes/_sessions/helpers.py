@@ -355,6 +355,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    ConversationLineage,
     ConversationNotFoundError,
     NameAlreadyExistsError,
 )
@@ -2080,17 +2081,24 @@ def _pending_descendant_session_ids(
     :returns: The ``candidate_ids`` below ``conv``.
     """
 
-    def on_visible_path(node: Conversation) -> bool:
+    def on_visible_path(node: ConversationLineage | Conversation) -> bool:
         return (
             node.kind == "sub_agent"
             and not node.archived
             and node.root_conversation_id == conv.root_conversation_id
         )
 
-    known: dict[str, Conversation | None] = {}
+    fetch_lineage: Callable[[list[str]], Mapping[str, ConversationLineage]] | None = getattr(
+        conv_store, "get_conversation_lineage", None
+    )
+    known: dict[str, ConversationLineage | Conversation | None] = {}
     frontier = list(dict.fromkeys(candidate_ids))
     while frontier:
-        fetched = conv_store.get_conversations(frontier)
+        fetched: Mapping[str, ConversationLineage | Conversation] = (
+            fetch_lineage(frontier)
+            if callable(fetch_lineage)
+            else conv_store.get_conversations(frontier)
+        )
         known.update({session_id: fetched.get(session_id) for session_id in frontier})
         next_ids: list[str] = []
         for session_id in frontier:

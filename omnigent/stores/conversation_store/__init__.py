@@ -458,6 +458,31 @@ class SessionActivity:
     current_run_id: str | None = None
 
 
+@dataclass(frozen=True)
+class ConversationLineage:
+    """
+    Lightweight hierarchy projection of a conversation row.
+
+    Returned by :meth:`ConversationStore.get_conversation_lineage` for callers
+    that walk sub-agent ancestry without reading labels, metadata rows, or
+    compressed snapshot blobs.
+
+    :param id: Conversation id.
+    :param kind: ``"sub_agent"`` when ``parent_conversation_id`` is set, else
+        ``"default"``.
+    :param parent_conversation_id: Direct parent id, or ``None`` for a
+        top-level session.
+    :param root_conversation_id: Root id of the spawn tree.
+    :param archived: Whether the conversation is archived.
+    """
+
+    id: str
+    kind: str
+    parent_conversation_id: str | None
+    root_conversation_id: str | None
+    archived: bool = False
+
+
 # Freshness window for ``omnigent_conversation_metadata.runner_last_seen``. The tunnel
 # replica refreshes live runners every ~30s (the tunnel ping interval),
 # so 3 missed refreshes = offline — the same budget the tunnel's own
@@ -970,6 +995,34 @@ class ConversationStore(ABC):
             smaller than the input.
         """
         ...
+
+    def get_conversation_lineage(
+        self, conversation_ids: list[str]
+    ) -> dict[str, ConversationLineage]:
+        """
+        Fetch lightweight ancestry fields for a batch of conversations.
+
+        Reads only ``id``, ``parent_conversation_id``, ``root_conversation_id``,
+        and ``archived`` from the conversations table, skipping label rows and
+        ``omnigent_conversation_metadata`` (including compressed snapshot
+        blobs). Missing ids are omitted from the result.
+
+        :param conversation_ids: Conversation ids to inspect. Duplicates are
+            tolerated; empty input returns ``{}`` without touching the
+            database.
+        :returns: Mapping ``{conversation_id: ConversationLineage}`` keyed by
+            the caller's id spelling.
+        """
+        return {
+            session_id: ConversationLineage(
+                id=conv.id,
+                kind=conv.kind,
+                parent_conversation_id=conv.parent_conversation_id,
+                root_conversation_id=conv.root_conversation_id,
+                archived=conv.archived,
+            )
+            for session_id, conv in self.get_conversations(conversation_ids).items()
+        }
 
     @abstractmethod
     def list_child_conversation_ids_by_parent(
