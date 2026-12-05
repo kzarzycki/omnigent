@@ -635,7 +635,6 @@ class UnifiedAuthProvider(AuthProvider):
             assert self._account_check is not None
             if not self._account_check(user_id, generation):
                 with self._accepted_lock:
-                    self._accepted_generation += 1
                     self._accepted_generations.pop(key, None)
                 return False
             if sampled_generation is not None and self._account_check_ttl > 0:

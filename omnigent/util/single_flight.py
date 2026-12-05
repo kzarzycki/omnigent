@@ -16,7 +16,7 @@ class _Flight[V]:
     generation: int
     waiters: int = 0
     value: V | None = None
-    error: BaseException | None = None
+    error: Exception | None = None
     has_value: bool = False
 
 
@@ -72,7 +72,7 @@ class SingleFlightGroup[K, V]:
             if is_leader:
                 try:
                     value = load(flight.generation)
-                except BaseException as exc:
+                except Exception as exc:
                     flight.error = exc
                     raise
                 else:
@@ -86,6 +86,7 @@ class SingleFlightGroup[K, V]:
                     flight.event.set()
             flight.event.wait()
             if flight.error is not None:
-                raise flight.error
+                # Wrap per waiter so concurrent threads never share one traceback object.
+                raise RuntimeError(f"single-flight load failed: {flight.error}") from flight.error
             if flight.has_value and generation() == flight.generation:
                 return cast(V, flight.value)

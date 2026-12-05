@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -201,12 +202,56 @@ def test_single_flight_propagates_error_without_deadlocking_waiters() -> None:
         assert entered.wait(timeout=5.0)
         poll_until(lambda: group.waiter_count("k") == 2, timeout_s=5.0)
         release.set()
+        caught: list[RuntimeError] = []
         for fut in futures:
-            with pytest.raises(RuntimeError, match="boom"):
+            with pytest.raises(RuntimeError, match="boom") as exc_info:
                 fut.result(timeout=5.0)
+            caught.append(exc_info.value)
+
+    # Leader and waiters must not share a single exception instance / traceback.
+    assert len({id(exc) for exc in caught}) == 3
+    causes = [exc.__cause__ for exc in caught if exc.__cause__ is not None]
+    assert len(causes) == 2
+    assert all(isinstance(cause, RuntimeError) and str(cause) == "boom" for cause in causes)
 
     # Subsequent load after failure runs cleanly.
     assert group.run("k", generation=lambda: 0, lookup=lambda: None, load=lambda _g: "ok") == "ok"
+
+    # A non-Exception BaseException in the leader must not kill waiters; they retry cleanly.
+    ki_entered = threading.Event()
+    ki_release = threading.Event()
+    ki_calls = [0]
+
+    def interrupt_then_recover(_gen: int) -> str:
+        ki_calls[0] += 1
+        if ki_calls[0] == 1:
+            ki_entered.set()
+            assert ki_release.wait(timeout=5.0)
+            raise KeyboardInterrupt("leader interrupted")
+        return "recovered"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader = pool.submit(
+            group.run,
+            "k-ki",
+            generation=lambda: 0,
+            lookup=lambda: None,
+            load=interrupt_then_recover,
+        )
+        assert ki_entered.wait(timeout=5.0)
+        waiter = pool.submit(
+            group.run,
+            "k-ki",
+            generation=lambda: 0,
+            lookup=lambda: None,
+            load=interrupt_then_recover,
+        )
+        poll_until(lambda: group.waiter_count("k-ki") == 1, timeout_s=5.0)
+        ki_release.set()
+        with pytest.raises(KeyboardInterrupt):
+            leader.result(timeout=5.0)
+        assert waiter.result(timeout=5.0) == "recovered"
+    assert ki_calls[0] == 2
 
 
 # ── Pillar 1: Session recovery read-path elimination ────────────────
@@ -737,6 +782,17 @@ async def test_account_auth_middleware_warm_fast_path_and_shared_cold_checkout(
     await middleware(_make_scope("/v1/sessions", bearer=token), None, None)
     assert observed[-1] == (None, None)
 
+    # Now the revocation cache holds True: the warm fast path must still reject
+    # the revoked grant in-memory without invoking asyncio.to_thread.
+    assert grants.peek_revoked_cache(grant.id) is True
+    to_thread_spy.reset_mock()
+    assert provider.try_authenticate_cached(
+        HTTPConnection(_make_scope("/v1/sessions", bearer=token))
+    ) == (True, None, None)
+    await middleware(_make_scope("/v1/sessions", bearer=token), None, None)
+    assert observed[-1] == (None, None)
+    assert to_thread_spy.call_count == 0
+
     # Revoking user sessions evicts decoded claims and accepted generations.
     session_jwt = mint_session_token("alice", _SECRET, 3600, "accounts", account_generation=gen)
     await middleware(_make_scope("/v1/sessions", bearer=session_jwt), None, None)
@@ -796,3 +852,94 @@ def test_account_check_single_flight_and_revoke_race() -> None:
         release.set()
         leader.result(timeout=5.0)
         assert waiter.result(timeout=5.0) is False
+
+
+def test_is_revoked_generation_guard_blocks_stale_cache_store(tmp_path: Path) -> None:
+    db_uri = f"sqlite:///{tmp_path}/dg_gen_guard.db"
+    store = DeviceGrantStore(db_uri)
+    grant = store.create_grant(
+        uuid4().hex,
+        device_code_hash=hash_secret("dc-gg", _SECRET),
+        user_code="GGGG-1234",
+        client_id="cli",
+        created_at=1000,
+        expires_at=2000,
+    )
+    store.approve(grant.id, user_id="alice", now_epoch_seconds=1001)
+    store.redeem_approved(
+        grant.id, refresh_token_hash=hash_secret("rt-gg", _SECRET), now_epoch_seconds=1002
+    )
+
+    # Pause after the leader reads False from SQLite and closes its session,
+    # revoke the grant (bumping generation), then let the leader finish storing.
+    read_done = threading.Event()
+    release_store = threading.Event()
+    real_session = store._session
+    intercepted = [False]
+
+    @contextlib.contextmanager
+    def pausing_session(name: str) -> Any:
+        if name == "select_device_grant_revocation_status" and not intercepted[0]:
+            intercepted[0] = True
+            with real_session(name) as session:
+                yield session
+            read_done.set()
+            assert release_store.wait(timeout=5.0)
+            return
+        with real_session(name) as session:
+            yield session
+
+    store._session = pausing_session  # type: ignore[method-assign]
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            leader = pool.submit(store.is_revoked, grant.id)
+            assert read_done.wait(timeout=5.0)
+            assert store.revoke(grant.id) is True
+            release_store.set()
+            assert leader.result(timeout=5.0) is False
+    finally:
+        store._session = real_session  # type: ignore[method-assign]
+
+    # Generation guard must prevent caching the stale False result.
+    assert store.peek_revoked_cache(grant.id) is None
+    assert store.is_revoked(grant.id) is True
+
+
+def test_cookie_account_accepted_generation_guard_and_rejection_isolation() -> None:
+    provider = UnifiedAuthProvider(
+        source="accounts",
+        accounts_config=_accounts_config(),
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def check(user_id: str, _gen: str) -> bool:
+        if user_id == "alice":
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return True
+        return False
+
+    provider.set_account_check(check)
+
+    # Generation guard: a revocation while alice's check is in flight blocks caching True.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        leader = pool.submit(provider._cookie_account_accepted, "alice", "gen-1")
+        assert entered.wait(timeout=5.0)
+        provider.revoke_user_sessions("alice")
+        release.set()
+        assert leader.result(timeout=5.0) is True
+    assert provider._peek_account_accepted("alice", "gen-1") is False
+
+    # Rejection isolation: rejecting bob must not bump global generation or drop alice's store.
+    entered.clear()
+    release.clear()
+    gen_before = provider._accepted_generation_now()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        alice_future = pool.submit(provider._cookie_account_accepted, "alice", "gen-2")
+        assert entered.wait(timeout=5.0)
+        assert provider._cookie_account_accepted("bob", "stale-gen") is False
+        assert provider._accepted_generation_now() == gen_before
+        release.set()
+        assert alice_future.result(timeout=5.0) is True
+    assert provider._peek_account_accepted("alice", "gen-2") is True
