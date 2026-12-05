@@ -22,6 +22,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -79,7 +80,28 @@ logger = logging.getLogger(__name__)
 # Server-internal root-session label holding the persisted fence as JSON.
 FENCE_LABEL_KEY = "omnigent.burn_rate_fence"
 _SESSION_INFO_CACHE_MAX = 20_000
+_PENDING_CALLS_PER_SESSION_MAX = 64
 _ERROR_OUTPUT_PREFIXES = ("error", "<tool_use_error>", "tool error", "traceback (most recent")
+_CANCELLED_STATUSES = frozenset({"cancelled", "canceled", "interrupted"})
+_CANCELLED_OUTPUT_EXACT = frozenset(
+    {
+        "sibling tool call errored",
+        "[cancelled — tool execution was interrupted.]",
+        "[cancelled - tool execution was interrupted.]",
+        "omnigent tool call cancelled before dispatch",
+        "tool call cancelled; completion is unknown",
+    }
+)
+_CANCELLED_OUTPUT_PREFIXES = (
+    "[request interrupted by user",
+    "request interrupted by user",
+    "sibling tool call errored",
+    "cancelled due to sibling",
+    "canceled due to sibling",
+    "parallel tool call cancelled",
+    "parallel tool call canceled",
+    "parallel tool call interrupted",
+)
 
 Scope = Literal["session", "user"]
 Signal = Literal["usd", "weighted_tokens", "raw_tokens", "quota_velocity", "retry_loop"]
@@ -198,6 +220,34 @@ class BreakerActions(Protocol):
         """Stop the session and its runner; ``True`` when a runner took it."""
 
 
+def tool_output_is_cancelled(item_data: Mapping[str, Any]) -> bool:
+    """
+    Whether a tool result represents a cancelled or interrupted call rather than a tool failure.
+
+    Covers sibling parallel tool cancellations, user/harness interrupts, and
+    breaker-induced cancellations across native harnesses.
+    """
+    if item_data.get("cancelled") is True or item_data.get("interrupted") is True:
+        return True
+    status = item_data.get("status")
+    if isinstance(status, str) and status.strip().lower() in _CANCELLED_STATUSES:
+        return True
+    output = item_data.get("output")
+    if not isinstance(output, str):
+        return False
+    normalized = output.strip().lower()
+    if normalized.startswith("<tool_use_error>"):
+        normalized = normalized.removeprefix("<tool_use_error>")
+        if normalized.endswith("</tool_use_error>"):
+            normalized = normalized.removesuffix("</tool_use_error>")
+        normalized = normalized.strip()
+    if not normalized:
+        return False
+    return normalized in _CANCELLED_OUTPUT_EXACT or normalized.startswith(
+        _CANCELLED_OUTPUT_PREFIXES
+    )
+
+
 def tool_output_is_error(item_data: Mapping[str, Any]) -> bool:
     """
     Whether a tool result reports a failed call.
@@ -205,6 +255,8 @@ def tool_output_is_error(item_data: Mapping[str, Any]) -> bool:
     :param item_data: A ``function_call_output``'s data, e.g.
         ``{"call_id": "c1", "output": "Error: file not found"}``.
     """
+    if tool_output_is_cancelled(item_data):
+        return False
     if item_data.get("is_error") is True:
         return True
     output = item_data.get("output")
@@ -273,6 +325,8 @@ class CircuitBreaker:
         self._last_eval: dict[tuple[str, str], float] = {}
         self._last_notice: dict[tuple[str, str, str, str], float] = {}
         self._watchdogs: dict[str, asyncio.Task[None]] = {}
+        self._pending_calls: dict[str, deque[str]] = {}
+        self._interrupted_calls: dict[str, deque[str]] = {}
 
     # -- per-user settings -----------------------------------------------
 
@@ -424,6 +478,23 @@ class CircuitBreaker:
         conv = self._store.get_conversation(session_id)
         return self._info(conv) if conv is not None else None
 
+    def mark_session_interrupted(self, session_id: str) -> None:
+        """Mark currently in-flight tool calls as interrupted so their abort errors are ignored."""
+        with self._lock:
+            pending = self._pending_calls.pop(session_id, None)
+            if not pending:
+                return
+            interrupted = self._interrupted_calls.get(session_id)
+            if interrupted is None:
+                if len(self._interrupted_calls) >= _SESSION_INFO_CACHE_MAX:
+                    self._interrupted_calls.pop(next(iter(self._interrupted_calls)), None)
+                interrupted = self._interrupted_calls[session_id] = deque(
+                    maxlen=_PENDING_CALLS_PER_SESSION_MAX
+                )
+            for call_id in pending:
+                if call_id not in interrupted:
+                    interrupted.append(call_id)
+
     def observe_tool_call(
         self, session_id: str, tool_name: str, arguments: Any, call_id: str | None
     ) -> None:
@@ -431,6 +502,17 @@ class CircuitBreaker:
         info = self._info_for_id(session_id)
         if info is None:
             return
+        if call_id is not None:
+            with self._lock:
+                pending = self._pending_calls.get(session_id)
+                if pending is None:
+                    if len(self._pending_calls) >= _SESSION_INFO_CACHE_MAX:
+                        self._pending_calls.pop(next(iter(self._pending_calls)), None)
+                    pending = self._pending_calls[session_id] = deque(
+                        maxlen=_PENDING_CALLS_PER_SESSION_MAX
+                    )
+                if call_id not in pending:
+                    pending.append(call_id)
         self.backend.record_tool_call(
             ToolCallSample(
                 session_id=session_id,
@@ -443,11 +525,34 @@ class CircuitBreaker:
         )
         self._evaluate(info)
 
-    def observe_tool_result(self, session_id: str, call_id: str | None, is_error: bool) -> None:
+    def observe_tool_result(
+        self,
+        session_id: str,
+        call_id: str | None,
+        is_error: bool,
+        *,
+        cancelled: bool = False,
+    ) -> None:
         """Set the outcome of a tracked tool call."""
         info = self._info_for_id(session_id)
         if info is None or call_id is None:
             return
+        was_interrupted = False
+        with self._lock:
+            pending = self._pending_calls.get(session_id)
+            if pending is not None and call_id in pending:
+                pending.remove(call_id)
+                if not pending:
+                    self._pending_calls.pop(session_id, None)
+            interrupted = self._interrupted_calls.get(session_id)
+            if interrupted is not None and call_id in interrupted:
+                interrupted.remove(call_id)
+                was_interrupted = True
+                if not interrupted:
+                    self._interrupted_calls.pop(session_id, None)
+        if cancelled or (was_interrupted and is_error):
+            cancelled = True
+            is_error = False
         self.backend.record_tool_call(
             ToolCallSample(
                 session_id=session_id,
@@ -456,6 +561,7 @@ class CircuitBreaker:
                 args_hash="",
                 call_id=call_id,
                 is_error=is_error,
+                cancelled=cancelled,
             )
         )
         self._evaluate(info)
@@ -848,6 +954,8 @@ class CircuitBreaker:
             except Exception:
                 logger.warning("could not persist the burn-rate fence on %s", root, exc_info=True)
         for root, targets in sessions.items():
+            for sid in targets:
+                self.mark_session_interrupted(sid)
             results = await asyncio.gather(
                 *(self._safely(self._actions.interrupt, sid) for sid in targets)
             )
@@ -897,6 +1005,8 @@ class CircuitBreaker:
     async def _escalate(self, trip: _Trip, root: str, targets: list[str]) -> None:
         """Tier 2: hard-stop the tree, count it, tell the session and the owner's Inbox."""
         stop_targets = list(dict.fromkeys(targets))
+        for sid in stop_targets:
+            self.mark_session_interrupted(sid)
         await asyncio.gather(*(self._safely(self._actions.hard_stop, sid) for sid in stop_targets))
         usage_metrics.record_circuit_breaker_event(
             action="escalate_stop", signal=trip.signal, scope=trip.scope, mode="enforce"
@@ -1781,5 +1891,6 @@ __all__ = [
     "get_circuit_breaker",
     "install_circuit_breaker",
     "set_circuit_breaker",
+    "tool_output_is_cancelled",
     "tool_output_is_error",
 ]

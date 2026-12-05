@@ -6341,6 +6341,11 @@ def _publish_interrupted(session_id: str, response_id: str | None = None) -> Non
         if isinstance(data, dict):
             data.pop("response_id", None)
     session_stream.publish(session_id, payload)
+    from omnigent.server.circuit_breaker import get_circuit_breaker
+
+    breaker = get_circuit_breaker()
+    if breaker is not None:
+        breaker.mark_session_interrupted(session_id)
 
 
 def _publish_session_superseded(

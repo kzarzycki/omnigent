@@ -882,3 +882,191 @@ async def test_server_breaker_actions_warn_active_turn_only(
         assert await actions.warn(session_id, "slow down") is False
     finally:
         sessions_facade._session_status_cache.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_parallel_tool_calls_do_not_trip_breaker(
+    small_harness: Harness,
+) -> None:
+    from omnigent.server.circuit_breaker import set_circuit_breaker
+    from omnigent.server.routes._sessions.helpers import _publish_interrupted
+    from omnigent.server.routes._sessions.orchestration import _observe_burn_rate_tool_call
+
+    breaker = small_harness.breaker
+    set_circuit_breaker(breaker)
+    try:
+        # 1) Sibling parallel cancellations after 1 real error must not warn or fence.
+        s1 = small_harness.session()
+        await _observe_burn_rate_tool_call(
+            s1.id, "function_call", {"name": "bash", "arguments": "cmd-0", "call_id": "p0"}
+        )
+        await _observe_burn_rate_tool_call(
+            s1.id,
+            "function_call_output",
+            {"call_id": "p0", "is_error": True, "output": "Error: command failed"},
+        )
+        for idx in range(1, 12):
+            await _observe_burn_rate_tool_call(
+                s1.id,
+                "function_call",
+                {"name": "bash", "arguments": f"cmd-{idx}", "call_id": f"p{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                s1.id,
+                "function_call_output",
+                {
+                    "call_id": f"p{idx}",
+                    "is_error": True,
+                    "output": "<tool_use_error>Sibling tool call errored</tool_use_error>",
+                },
+            )
+        await breaker.drain()
+        assert breaker.fence_for_root(s1.id) is None
+        assert small_harness.actions.interrupted == []
+
+        # 2) In-flight parallel calls aborted by an interrupt (even with generic harness ERROR
+        #    text) must not increment consecutive_errors or fence the session.
+        s2 = small_harness.session()
+        for idx in range(12):
+            breaker.observe_tool_call(s2.id, "run_command", f"cmd-{idx}", f"i{idx}")
+        _publish_interrupted(s2.id)
+        for idx in range(12):
+            breaker.observe_tool_result(s2.id, f"i{idx}", is_error=True)
+        await breaker.drain()
+        assert breaker.fence_for_root(s2.id) is None
+        snap = breaker.backend.snapshot_session(s2.id, 600, 120)
+        assert snap is not None and snap.retry.consecutive_errors == 0
+
+        # 3) Real consecutive failures AFTER the interrupt still trip normally.
+        for idx in range(10):
+            breaker.observe_tool_call(s2.id, "run_command", f"after-{idx}", f"a{idx}")
+            breaker.observe_tool_result(s2.id, f"a{idx}", is_error=True)
+        await breaker.drain()
+        assert breaker.fence_for_root(s2.id) is not None
+
+        # 4) Parallel calls still in flight when the breaker itself cuts a session do not
+        #    increment consecutive_errors when their abort errors land, and inbox alert
+        #    tool calls render cancelled calls as "ok" (never "error" or "pending").
+        s3 = small_harness.session()
+        breaker.observe_tool_call(s3.id, "run_command", "in-flight-1", "cut-1")
+        breaker.observe_tool_call(s3.id, "run_command", "in-flight-2", "cut-2")
+        small_harness.burn(s3, 6.0)
+        await breaker.drain()
+        assert breaker.fence_for_root(s3.id) is not None
+        breaker.observe_tool_result(s3.id, "cut-1", is_error=True)
+        breaker.observe_tool_result(s3.id, "cut-2", is_error=True)
+        snap_after = breaker.backend.snapshot_session(s3.id, 600, 120)
+        assert snap_after is not None and snap_after.retry.consecutive_errors == 0
+        assert all(rec.cancelled and rec.is_error is False for rec in snap_after.recent_tool_calls)
+
+        # 5) Orchestration event path (`_observe_burn_rate_tool_call`) forwards `cancelled=True`:
+        #    - identical arguments on cancelled siblings do not inflate `identical_calls`
+        #    - cancelled siblings between real errors do not reset `consecutive_errors`
+        #    - real ACP / agy-cloud cancellation text is ignored
+        #    - antigravity-native terminal-ERROR marker emitted as a pair stays non-error
+        acp_cancel_output = "[Cancelled — tool execution was interrupted.]"
+
+        s4 = small_harness.session()
+        same_args = '{"command": "sleep 10"}'
+        # 2 real errors, then 9 cancelled siblings with identical arguments, then 2 real errors.
+        for idx in range(2):
+            await _observe_burn_rate_tool_call(
+                s4.id,
+                "function_call",
+                {"name": "run_command", "arguments": f"err-{idx}", "call_id": f"e{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                s4.id,
+                "function_call_output",
+                {"call_id": f"e{idx}", "is_error": True, "output": "Error: failed"},
+            )
+        for idx in range(9):
+            cancel_text = (
+                acp_cancel_output
+                if idx % 2 == 0
+                else "<tool_use_error>Sibling tool call errored</tool_use_error>"
+            )
+            await _observe_burn_rate_tool_call(
+                s4.id,
+                "function_call",
+                {"name": "run_command", "arguments": same_args, "call_id": f"c{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                s4.id,
+                "function_call_output",
+                {"call_id": f"c{idx}", "is_error": True, "output": cancel_text},
+            )
+        for idx in range(2, 4):
+            await _observe_burn_rate_tool_call(
+                s4.id,
+                "function_call",
+                {"name": "run_command", "arguments": f"err-{idx}", "call_id": f"e{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                s4.id,
+                "function_call_output",
+                {"call_id": f"e{idx}", "is_error": True, "output": "Error: failed again"},
+            )
+        snap4 = breaker.backend.snapshot_session(s4.id, 600, 120)
+        assert snap4 is not None
+        assert snap4.retry.identical_calls == 1
+        assert snap4.retry.consecutive_errors == 4
+
+        # Trigger a trip after a cancelled call and verify the inbox alert renders status "ok".
+        recorded_alerts: list[Any] = []
+
+        class _AlertRecorder:
+            def notify(self, alert: Any) -> None:
+                recorded_alerts.append(alert)
+
+            def resolve(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+        breaker._notifier = _AlertRecorder()  # type: ignore[assignment]
+        s6 = small_harness.session()
+        await _observe_burn_rate_tool_call(
+            s6.id, "function_call", {"name": "run_command", "arguments": "k", "call_id": "alert-c"}
+        )
+        await _observe_burn_rate_tool_call(
+            s6.id,
+            "function_call_output",
+            {"call_id": "alert-c", "is_error": True, "output": acp_cancel_output},
+        )
+        small_harness.burn(s6, 6.0)
+        await breaker.drain()
+        assert recorded_alerts
+        last_alert = recorded_alerts[-1]
+        assert any(tc.tool == "run_command" and tc.status == "ok" for tc in last_alert.tool_calls)
+    finally:
+        set_circuit_breaker(None)
+
+
+@pytest.mark.asyncio
+async def test_escalation_hard_stop_marks_in_flight_calls_as_cancelled(db_uri: str) -> None:
+    """Calls started after tier-1 cut and aborted by tier-2 hard-stop count as cancelled."""
+    climbing = Harness(db_uri)
+    root = climbing.session()
+    child = climbing.session(parent=root)
+
+    def burn_and_call_during_grace(index: int) -> None:
+        if index == 1:
+            climbing.burn(child, 0.4)
+        if index == 2:
+            # New calls started after tier-1 cut; only tier-2 _escalate marks them.
+            climbing.breaker.observe_tool_call(child.id, "run_command", "late-1", "esc-1")
+            climbing.breaker.observe_tool_call(child.id, "run_command", "late-2", "esc-2")
+            climbing.burn(child, 0.2)
+
+    climbing.on_sleep = burn_and_call_during_grace
+    climbing.burn(child, 6.0)
+    await climbing.breaker.drain(watchdogs=True)
+    assert sorted(climbing.actions.stopped) == sorted([root.id, child.id])
+
+    climbing.breaker.observe_tool_result(child.id, "esc-1", is_error=True)
+    climbing.breaker.observe_tool_result(child.id, "esc-2", is_error=True)
+    snap = climbing.breaker.backend.snapshot_session(root.id, 600, 120)
+    assert snap is not None
+    assert snap.retry.consecutive_errors == 0
+    esc_recs = [r for r in snap.recent_tool_calls if r.tool_name == "run_command"]
+    assert len(esc_recs) == 2
+    assert all(r.cancelled and r.is_error is False for r in esc_recs)
