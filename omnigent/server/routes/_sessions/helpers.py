@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import hashlib
 import json
 import re
@@ -521,21 +520,27 @@ def _codex_session_never_asks(conv: Conversation) -> bool:
     """
     Whether a stored Codex session runs with approvals off.
 
-    Reads the same live-first stance the rest of the server uses, so a session switched
-    to an asking mode after launch asks, whatever its launch args say.
+    A live approval-mode switch wins, so a session moved to an asking mode asks whatever
+    its launch args say. Otherwise the bypass label counts only when it equals ``"1"``, as
+    the launcher reads it, and the launch args are parsed as the launcher parses them.
 
     :param conv: The stored session row.
     :returns: ``True`` when Codex will not ask for command approval.
     """
-    from omnigent.server.routes._sessions.common import session_approval_skipping_mode
-
-    # Args after ``--`` are the prompt, not options.
-    args = list(conv.terminal_launch_args or [])
-    options = args[: args.index("--")] if "--" in args else args
-    return (
-        session_approval_skipping_mode(dataclasses.replace(conv, terminal_launch_args=options))
-        is not None
+    from omnigent.harnesses.codex_native.app_server import codex_launch_args_never_ask
+    from omnigent.server.routes._sessions.common import (
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+        APPROVAL_SKIPPING_PERMISSION_MODES,
     )
+    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+
+    labels = conv.labels or {}
+    live_mode = labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
+    if live_mode:
+        return live_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+    if labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return True
+    return codex_launch_args_never_ask(conv.terminal_launch_args)
 
 
 def _claude_bypass_safety_denial(

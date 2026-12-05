@@ -3337,7 +3337,9 @@ async def _post_codex_command_approval(
     [
         {"labels": {"omnigent.codex_native.bypass_sandbox": "1"}},
         {"terminal_launch_args": ["--dangerously-bypass-approvals-and-sandbox"]},
-        {"terminal_launch_args": ["--ask-for-approval", "never"]},
+        {"terminal_launch_args": ["-a", "never"]},
+        {"terminal_launch_args": ["--ask-for-approval=never"]},
+        {"terminal_launch_args": ["-c", 'approval_policy="never"']},
     ],
 )
 async def test_codex_command_approval_hook_never_ask_session_declines_without_card(
