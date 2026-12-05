@@ -984,3 +984,81 @@ def test_split_replay_adoption_persists_acp_id_before_announce_on_early_failure(
     bridge.SESSIONS.clear()
     assert bridge.handle_session_ended({"sessionId": "acp-fail"}) == {"deleted": [cid]}
     assert deleted == [cid]
+
+
+def test_step_projector_extracts_generic_step_args_and_strips_display_keys(
+    bridge: ModuleType,
+) -> None:
+    """CORTEX_STEP_TYPE_GENERIC tool calls preserve ``generic.args`` in ACP ``rawInput``."""
+    projector = bridge.StepProjector(start_step_index=0)
+    frame = {
+        "trajectoryId": "traj-generic",
+        "mainTrajectoryUpdate": {
+            "stepsUpdate": {
+                "indices": [0, 1, 2],
+                "steps": [
+                    {
+                        "type": "CORTEX_STEP_TYPE_GENERIC",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {
+                            "toolCall": {
+                                "id": "tc-1",
+                                "name": "manage_task",
+                            }
+                        },
+                        "generic": {
+                            "args": {
+                                "Action": "status",
+                                "TaskId": "task-42",
+                                "toolAction": "Checking task",
+                                "toolSummary": "Check task status",
+                            },
+                            "result": {
+                                "result": "Status: RUNNING",
+                                "stepRenderInfo": {"title": "task-42"},
+                            },
+                        },
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_GENERIC",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {
+                            "toolCall": {
+                                "id": "tc-2",
+                                "name": "manage_task",
+                                "argumentsJson": json.dumps(
+                                    {
+                                        "Action": "list",
+                                        "toolAction": "Listing",
+                                        "toolSummary": "List tasks",
+                                    }
+                                ),
+                            }
+                        },
+                        "generic": {"args": {"Action": "ignored"}, "result": "none"},
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "viewFile": {
+                            "absolutePath": "/repo/app.py",
+                            "startLine": 1,
+                            "content": "print(1)",
+                        },
+                    },
+                ],
+            }
+        },
+    }
+    updates, perms = projector.apply(frame)
+    assert perms == []
+    tool_calls = [u for u in updates if u["sessionUpdate"] == "tool_call"]
+    assert len(tool_calls) == 3
+    assert tool_calls[0]["title"] == "manage_task"
+    assert tool_calls[0]["rawInput"] == {"Action": "status", "TaskId": "task-42"}
+    assert tool_calls[1]["rawInput"] == {"Action": "list"}
+    assert tool_calls[2]["rawInput"] == {
+        "absolutePath": "/repo/app.py",
+        "startLine": 1,
+        "content": "print(1)",
+    }

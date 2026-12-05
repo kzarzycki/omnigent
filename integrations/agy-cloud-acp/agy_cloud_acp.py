@@ -1135,6 +1135,13 @@ def _step_tool_name(step: dict) -> str:
     return stype.removeprefix("CORTEX_STEP_TYPE_").lower() or "tool"
 
 
+_TOOL_DISPLAY_ARG_KEYS = frozenset({"toolAction", "toolSummary"})
+
+
+def _strip_display_args(args: dict) -> dict:
+    return {k: v for k, v in args.items() if k not in _TOOL_DISPLAY_ARG_KEYS}
+
+
 def _step_tool_summary(step: dict) -> tuple[dict, str]:
     stype = str(step.get("type") or "")
     if stype == "CORTEX_STEP_TYPE_RUN_COMMAND":
@@ -1150,13 +1157,16 @@ def _step_tool_summary(step: dict) -> tuple[dict, str]:
         with contextlib.suppress(json.JSONDecodeError):
             parsed = json.loads(tc["argumentsJson"])
             if isinstance(parsed, dict):
-                raw_in = parsed
+                raw_in = _strip_display_args(parsed)
     words = stype.removeprefix("CORTEX_STEP_TYPE_").split("_")
     body_key = "".join(w.lower() if i == 0 else w.capitalize() for i, w in enumerate(words))
     body = step.get(body_key)
     if isinstance(body, dict):
         if not raw_in:
-            raw_in = {k: v for k, v in body.items() if isinstance(v, (str, int, float, bool))}
+            if isinstance(body.get("args"), dict):
+                raw_in = _strip_display_args(body["args"])
+            else:
+                raw_in = {k: v for k, v in body.items() if isinstance(v, (str, int, float, bool))}
         summary = body.get("content") or body.get("output") or body.get("result") or ""
         return raw_in, str(summary)[:4000]
     return raw_in, ""

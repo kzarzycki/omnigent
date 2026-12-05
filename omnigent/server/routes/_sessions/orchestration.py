@@ -2422,6 +2422,7 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                 fields.get("call_id"),
                 False if cancelled else tool_output_is_error(fields),
                 cancelled=cancelled,
+                output=fields.get("output"),
             )
         if breaker.knows(session_id):
             observe()
