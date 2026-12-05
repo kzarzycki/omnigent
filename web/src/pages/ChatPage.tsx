@@ -5061,7 +5061,7 @@ function ComposerImpl(
                   />
                 </div>
               </MobileHeaderControlPortal>
-              {!isMobile && composerSessionId && (
+              {composerSessionId && (
                 <ComposerTalkButton
                   key={composerSessionId}
                   sessionId={composerSessionId}
