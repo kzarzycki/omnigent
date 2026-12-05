@@ -71,6 +71,7 @@ class ToolCallSample:
     call_id: str | None = None
     is_error: bool | None = None
     args_summary: str = ""
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class ToolCallRecord:
     is_error: bool | None
     call_id: str | None = None
     args_summary: str = ""
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -360,14 +362,25 @@ class InMemoryBurnRateBackend:
             if call.call_id is not None:
                 for index, existing in enumerate(ring):
                     if existing.call_id == call.call_id:
-                        if call.is_error is not None:
+                        if call.cancelled or call.is_error is not None:
+                            cancelled = bool(call.cancelled or existing.cancelled)
+                            is_error = (
+                                False
+                                if cancelled
+                                else (
+                                    call.is_error
+                                    if call.is_error is not None
+                                    else existing.is_error
+                                )
+                            )
                             ring[index] = ToolCallRecord(
                                 existing.ts,
                                 existing.tool_name,
                                 existing.args_hash,
-                                call.is_error,
+                                is_error,
                                 existing.call_id,
                                 existing.args_summary,
+                                cancelled=cancelled,
                             )
                         return
             if call.tool_name:
@@ -376,9 +389,10 @@ class InMemoryBurnRateBackend:
                         now,
                         call.tool_name,
                         call.args_hash,
-                        call.is_error,
+                        False if call.cancelled else call.is_error,
                         call.call_id,
                         call.args_summary,
+                        cancelled=call.cancelled,
                     )
                 )
 
@@ -544,12 +558,16 @@ class InMemoryBurnRateBackend:
             window = [rec for rec in self._calls.get(session, ()) if rec.ts >= cutoff]
             counts: dict[tuple[str, str], int] = defaultdict(int)
             for rec in window:
+                if rec.cancelled:
+                    continue
                 counts[(rec.tool_name, rec.args_hash)] += 1
             for (tool, _args), count in counts.items():
                 if count > best_identical:
                     best_identical, identical_session, identical_tool = count, session, tool
             streak = 0
             for rec in reversed(window):
+                if rec.cancelled:
+                    continue
                 if not rec.is_error:
                     break
                 streak += 1
