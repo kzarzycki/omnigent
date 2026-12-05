@@ -250,6 +250,93 @@ def test_revoke_is_fail_closed(store: DeviceGrantStore) -> None:
     assert store.get_by_refresh_hash(hash_secret("r1", _KEY)) is None
 
 
+def test_is_revoked_caches_within_ttl_and_invalidates_immediately(
+    store: DeviceGrantStore,
+    tmp_path: Path,
+) -> None:
+    """``is_revoked`` caches within TTL and invalidates on revoke, purge, and user deletion."""
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    clock = [100.0]
+    store._revocation_cache_clock = lambda: clock[0]
+
+    g = _new_grant(store)
+    store.approve(g.id, user_id="a@x", now_epoch_seconds=1010)
+    store.redeem_approved(g.id, refresh_token_hash=hash_secret("r1", _KEY), now_epoch_seconds=1011)
+
+    selects: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if statement.lstrip().lower().startswith("select"):
+            selects.append(statement)
+
+    event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        assert store.is_revoked(g.id) is False
+        assert len(selects) == 1
+        # Repeated reads within TTL hit cache with zero DB queries.
+        assert store.is_revoked(g.id) is False
+        assert store.is_revoked(g.id) is False
+        assert len(selects) == 1
+
+        # Workspace isolation: another workspace must not see workspace 0's cached False.
+        with workspace_scope(999):
+            assert store.is_revoked(g.id) is True
+        assert len(selects) == 2
+
+        # Immediate invalidation on revoke — no waiting for TTL.
+        assert store.revoke(g.id) is True
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 3
+
+        # Cached True also avoids DB hits until TTL expires.
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 3
+
+        # Advancing past TTL triggers a fresh DB read.
+        clock[0] += store._revocation_cache_ttl_s + 1.0
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 4
+
+        # purge_expired invalidates cached entries immediately.
+        g_purge = _new_grant(store, device_code="dc-purge")
+        store.approve(g_purge.id, user_id="a@x", now_epoch_seconds=1010)
+        store.redeem_approved(
+            g_purge.id, refresh_token_hash=hash_secret("r-purge", _KEY), now_epoch_seconds=1011
+        )
+        assert store.is_revoked(g_purge.id) is False
+        selects.clear()
+        assert store.is_revoked(g_purge.id) is False
+        assert len(selects) == 0
+        assert store.purge_expired(now_epoch_seconds=2000, max_lifetime_seconds=500) >= 1
+        selects.clear()
+        assert store.is_revoked(g_purge.id) is True
+        assert len(selects) == 1
+
+        # SqlAlchemyAccountStore.delete_user invalidates revocation cache via shared engine.
+        accounts = SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/dg.db")
+        accounts.create_user_with_password("admin@example.com", "pw-hash", is_admin=True)
+        accounts.create_user_with_password("bob@example.com", "pw-hash", is_admin=False)
+        g_bob = _new_grant(store, device_code="dc-bob")
+        store.approve(g_bob.id, user_id="bob@example.com", now_epoch_seconds=1010)
+        store.redeem_approved(
+            g_bob.id, refresh_token_hash=hash_secret("r-bob", _KEY), now_epoch_seconds=1011
+        )
+        assert store.is_revoked(g_bob.id) is False
+        selects.clear()
+        assert store.is_revoked(g_bob.id) is False
+        assert len(selects) == 0
+        assert accounts.delete_user("bob@example.com") is True
+        selects.clear()
+        assert store.is_revoked(g_bob.id) is True
+        assert len(selects) == 1
+    finally:
+        event.remove(store._engine, "before_cursor_execute", record)
+
+
 # ── Route flow (integration) ──────────────────────────────────────
 
 

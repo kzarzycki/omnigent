@@ -11,10 +11,15 @@ connection state is tracked separately in the in-memory
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import hmac
 import json
 import logging
+import os
+import threading
+import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -61,6 +66,32 @@ HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
+
+_ONLINE_HOST_CACHE_TTL_ENV = "OMNIGENT_HOST_ONLINE_CACHE_TTL_S"
+_DEFAULT_ONLINE_HOST_CACHE_TTL_S = 3.0
+_DEFAULT_ONLINE_HOST_CACHE_MAX_ENTRIES = 10_000
+
+_LIVE_HOST_STORES_LOCK = threading.Lock()
+_LIVE_HOST_STORES: weakref.WeakSet[HostStore] = weakref.WeakSet()
+
+
+def _online_host_cache_ttl_s() -> float:
+    """Read the online_host_ids cache TTL in seconds (<= 0 disables caching)."""
+    raw = os.environ.get(_ONLINE_HOST_CACHE_TTL_ENV)
+    if raw is None:
+        return _DEFAULT_ONLINE_HOST_CACHE_TTL_S
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        return _DEFAULT_ONLINE_HOST_CACHE_TTL_S
+
+
+def invalidate_online_cache_for_engine(engine: Engine) -> None:
+    """Clear online_host_ids caches on all live HostStore instances bound to *engine*."""
+    with _LIVE_HOST_STORES_LOCK:
+        stores = [store for store in _LIVE_HOST_STORES if store._engine is engine]
+    for store in stores:
+        store.clear_online_cache()
 
 
 class _HostOwnershipError(IntegrityError):
@@ -330,6 +361,30 @@ class HostStore:
             query_name_prefix="omnigent.host_store",
             immediate=True,
         )
+        self._online_cache_ttl_s = _online_host_cache_ttl_s()
+        self._online_cache_max_entries = _DEFAULT_ONLINE_HOST_CACHE_MAX_ENTRIES
+        # (workspace_id, host_id) -> (expiry_monotonic, is_online_status, updated_at_epoch)
+        self._online_cache: collections.OrderedDict[tuple[int, str], tuple[float, bool, int]] = (
+            collections.OrderedDict()
+        )
+        self._online_cache_lock = threading.Lock()
+        self._online_cache_clock: Callable[[], float] = time.monotonic
+        self._online_cache_generation = 0
+        with _LIVE_HOST_STORES_LOCK:
+            _LIVE_HOST_STORES.add(self)
+
+    def clear_online_cache(self) -> None:
+        """Drop all cached host liveness entries and bump the invalidation generation."""
+        with self._online_cache_lock:
+            self._online_cache_generation += 1
+            self._online_cache.clear()
+
+    def _invalidate_online_cache(self, *host_ids: str) -> None:
+        ws_id = current_workspace_id()
+        with self._online_cache_lock:
+            self._online_cache_generation += 1
+            for hid in host_ids:
+                self._online_cache.pop((ws_id, hid), None)
 
     def upsert_on_connect(
         self,
@@ -534,13 +589,19 @@ class HostStore:
             return _row_to_host(row)
 
         try:
-            return run_write_transaction(self._session_immediate, "upsert_host_on_connect", write)
+            result = run_write_transaction(
+                self._session_immediate, "upsert_host_on_connect", write
+            )
         except _HostOwnershipError:
             raise
         except IntegrityError:
             # A concurrent reservation or connection can win the first insert.
             # Retry in a fresh transaction, rechecking ownership and deletion.
-            return run_write_transaction(self._session_immediate, "upsert_host_on_connect", write)
+            result = run_write_transaction(
+                self._session_immediate, "upsert_host_on_connect", write
+            )
+        self._invalidate_online_cache(host_id, result.host_id)
+        return result
 
     @staticmethod
     def _rotate_host_id(
@@ -759,6 +820,7 @@ class HostStore:
                 row.updated_at = updated_at
 
         run_write_transaction(self._session_immediate, "set_host_offline", write)
+        self._invalidate_online_cache(host_id)
 
     def update_harness_readiness(
         self,
@@ -911,6 +973,7 @@ class HostStore:
                 session.rollback()
 
         run_write_transaction(self._session_immediate, "update_host_heartbeat", write)
+        self._invalidate_online_cache(host_id)
 
     def is_online(self, host_id: str) -> bool:
         """
@@ -952,21 +1015,63 @@ class HostStore:
         if not host_ids:
             return set()
         unique_ids = list(set(host_ids))
+        ws_id = current_workspace_id()
         ref = now_epoch()
+        fresh_cutoff = ref - HOST_LIVENESS_TTL_S
+        ttl = self._online_cache_ttl_s
+        result: set[str] = set()
+        missing_ids: list[str]
+        generation = 0
+
+        if ttl > 0:
+            now_mono = self._online_cache_clock()
+            missing_ids = []
+            with self._online_cache_lock:
+                for hid in unique_ids:
+                    key = (ws_id, hid)
+                    cached = self._online_cache.get(key)
+                    if cached is not None:
+                        expiry, is_online_status, updated_at = cached
+                        if now_mono < expiry:
+                            self._online_cache.move_to_end(key)
+                            if is_online_status and updated_at >= fresh_cutoff:
+                                result.add(hid)
+                            continue
+                        self._online_cache.pop(key, None)
+                    missing_ids.append(hid)
+                generation = self._online_cache_generation
+            if not missing_ids:
+                return result
+        else:
+            missing_ids = unique_ids
+
         with self._session("select_online_host_ids") as session:
             rows = session.execute(
                 select(SqlHost.host_id, SqlHost.status, SqlHost.updated_at).where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id.in_(unique_ids),
+                    SqlHost.workspace_id == ws_id,
+                    SqlHost.host_id.in_(missing_ids),
                     SqlHost.deleted_at.is_(None),
                 )
             ).all()
         online_code = encode_host_status("online")
-        return {
-            row.host_id
-            for row in rows
-            if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
-        }
+        by_id = {row.host_id: (row.status == online_code, row.updated_at) for row in rows}
+        for hid in missing_ids:
+            is_online_status, updated_at = by_id.get(hid, (False, 0))
+            if is_online_status and updated_at >= fresh_cutoff:
+                result.add(hid)
+
+        if ttl > 0:
+            expiry = self._online_cache_clock() + ttl
+            with self._online_cache_lock:
+                if self._online_cache_generation == generation:
+                    for hid in missing_ids:
+                        is_online_status, updated_at = by_id.get(hid, (False, 0))
+                        key = (ws_id, hid)
+                        self._online_cache[key] = (expiry, is_online_status, updated_at)
+                        self._online_cache.move_to_end(key)
+                    while len(self._online_cache) > self._online_cache_max_entries:
+                        self._online_cache.popitem(last=False)
+        return result
 
     def list_hosts(self, user_id: str) -> list[Host]:
         """
@@ -1291,7 +1396,9 @@ class HostStore:
             session.add(row)
             return _row_to_host(row)
 
-        return run_write_transaction(self._session_immediate, "register_managed_host", write)
+        host = run_write_transaction(self._session_immediate, "register_managed_host", write)
+        self._invalidate_online_cache(host_id)
+        return host
 
     def claim_managed_recovery(self, host: Host, token: str) -> bool:
         """Lease recovery by host identity, so siblings and replicas share one launch."""
@@ -1438,7 +1545,9 @@ class HostStore:
             existing.sandbox_id = sandbox_id
             existing.status = encode_host_status("offline")
             existing.updated_at = now
-            return _row_to_host(existing)
+            host = _row_to_host(existing)
+        self._invalidate_online_cache(host_id)
+        return host
 
     def update_sandbox_id(
         self,
@@ -1592,7 +1701,10 @@ class HostStore:
             if result.rowcount != 1:
                 return None
             row = session.get(SqlHost, (current_workspace_id(), host_id))
-            return _row_to_host(row) if row is not None else None
+            host = _row_to_host(row) if row is not None else None
+        if host is not None:
+            self._invalidate_online_cache(host_id)
+        return host
 
     def resolve_launch_token(self, host_id: str, token: str) -> Host | None:
         """
@@ -1990,7 +2102,9 @@ class HostStore:
                 return None
             return delete_host_in_session(session, row)
 
-        return run_write_transaction(self._lifecycle_session, "delete_host", write)
+        deleted = run_write_transaction(self._lifecycle_session, "delete_host", write)
+        self._invalidate_online_cache(host_id)
+        return deleted
 
     def detach_stale_managed_sandbox(
         self,
@@ -2041,7 +2155,10 @@ class HostStore:
                     )
                 ),
             )
-            return result.rowcount == 1
+            detached = result.rowcount == 1
+        if detached:
+            self._invalidate_online_cache(host_id)
+        return detached
 
     def mark_sandbox_terminated(
         self,

@@ -614,6 +614,11 @@ class SqlAlchemyAccountStore:
 
         deleted = run_write_transaction(self._session_immediate, "delete_user", write)
         if deleted:
+            from omnigent.server.device_grant_store import invalidate_revocation_cache_for_engine
+            from omnigent.stores.host_store import invalidate_online_cache_for_engine
+
+            invalidate_revocation_cache_for_engine(self._engine)
+            invalidate_online_cache_for_engine(self._engine)
             self._delete_scheduled_task_grants(user_id)
             try:
                 # Held grants first, as a re-registered name must not inherit them.

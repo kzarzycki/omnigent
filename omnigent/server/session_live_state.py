@@ -48,6 +48,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.harness_aliases import is_native_harness
@@ -56,6 +57,7 @@ from omnigent.server.session_ended import notify_session_ended
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    RunnerLivenessDebouncer,
 )
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY
 
@@ -105,6 +107,18 @@ _child_activity_lock = threading.Lock()
 # Never erased by clear_runner_liveness — only configure() resets it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
 _last_liveness_stamp: dict[str, int] = {}
+# Fallback debounce state for test doubles that do not expose a store-owned
+# ``RunnerLivenessDebouncer``; real stores share their own debouncer so binds
+# (``set_runner_id`` / ``replace_runner_id`` / ``create_conversation``) reset
+# both layers atomically.
+_fallback_liveness_debouncer = RunnerLivenessDebouncer()
+
+
+def _liveness_debouncer(store: ConversationStore) -> RunnerLivenessDebouncer:
+    debouncer = getattr(store, "runner_liveness_debouncer", None)
+    if isinstance(debouncer, RunnerLivenessDebouncer):
+        return debouncer
+    return _fallback_liveness_debouncer
 
 
 def configure(
@@ -133,6 +147,7 @@ def configure(
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
+    _fallback_liveness_debouncer.clear()
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
@@ -750,31 +765,58 @@ def persist_blocked_on(session_id: str, blocked_on: str | None) -> None:
     )
 
 
-def touch_runner_liveness(runner_ids: list[str]) -> None:
+def _write_runner_liveness(
+    store: ConversationStore,
+    runner_ids: list[str],
+    now: int,
+    force: bool,
+    debouncer: RunnerLivenessDebouncer,
+    workspace_id: int,
+) -> None:
+    store.touch_runner_liveness(runner_ids, now, force=force)
+    if debouncer is _fallback_liveness_debouncer:
+        debouncer.complete_async(workspace_id, runner_ids, now)
+
+
+def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None:
     """
     Stamp ``runner_last_seen`` (now) for sessions bound to live runners.
 
     Called on the tunnel-holding replica: once on runner-tunnel connect,
     then every ping interval from that tunnel's own ping loop
-    (``runner_tunnel._ping_loop``). Re-stamping from the per-connection
-    ping loop — rather than a central lifespan sweep over the whole
-    registry — keeps the write inside the tunnel handler's
-    ``workspace_scope``, so the row's ``workspace_id`` filter resolves to
-    the owning workspace on a multi-tenant replica. It mirrors how the
-    host tunnel refreshes ``host_store.heartbeat`` from its ping loop.
+    (``runner_tunnel._ping_loop``). Shares the store's
+    :class:`RunnerLivenessDebouncer` to skip redundant DB writes within the
+    configured debounce window unless *force* is ``True``.
 
     Also records the stamp in :func:`last_liveness_stamp`, so a later
     disconnect on this same replica can tell its own writes apart from a
     fresher one another replica made after the runner re-tunnelled there.
 
     :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
+    :param force: When ``True``, bypass the per-runner write debounce.
     """
     if _store is None or not runner_ids:
         return
     now = int(time.time())
-    for runner_id in runner_ids:
+    workspace_id = current_workspace_id()
+    debouncer = _liveness_debouncer(_store)
+    due_ids = debouncer.claim_async(workspace_id, runner_ids, now, force=force)
+    if not due_ids:
+        return
+    for runner_id in due_ids:
         _last_liveness_stamp[runner_id] = now
-    submit("runner_liveness", _store.touch_runner_liveness, list(runner_ids), now)
+
+    submit(
+        "runner_liveness",
+        _write_runner_liveness,
+        _store,
+        due_ids,
+        now,
+        force,
+        debouncer,
+        workspace_id,
+        on_failure=lambda: debouncer.release_in_flight(workspace_id, due_ids, now),
+    )
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:
@@ -791,10 +833,16 @@ async def stamp_runner_liveness(runner_id: str) -> None:
     if _store is None:
         return
     now = int(time.time())
+    workspace_id = current_workspace_id()
+    debouncer = _liveness_debouncer(_store)
+    debouncer.claim_async(workspace_id, [runner_id], now, force=True)
     _last_liveness_stamp[runner_id] = now
     try:
-        await asyncio.to_thread(_store.touch_runner_liveness, [runner_id], now)
+        await asyncio.to_thread(
+            _write_runner_liveness, _store, [runner_id], now, True, debouncer, workspace_id
+        )
     except Exception:  # best-effort, like the background stamp
+        debouncer.release_in_flight(workspace_id, [runner_id], now)
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
 
 
@@ -829,6 +877,7 @@ def clear_runner_liveness(runner_id: str) -> None:
     """
     if _store is None:
         return
+    _liveness_debouncer(_store).invalidate(current_workspace_id(), runner_id)
     submit(
         "runner_liveness_clear",
         _store.clear_runner_liveness,
