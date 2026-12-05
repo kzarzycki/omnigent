@@ -15,6 +15,19 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 
+def conversation_parent_id(
+    conversation_store: ConversationStore, conversation_id: str
+) -> tuple[bool, str | None]:
+    """Return ``(exists, parent_conversation_id)``, falling back for minimal stubs."""
+    lookup = getattr(conversation_store, "get_conversation_parent_id", None)
+    if lookup is not None:
+        return lookup(conversation_id)
+    conv = conversation_store.get_conversation(conversation_id)
+    if conv is None:
+        return False, None
+    return True, conv.parent_conversation_id
+
+
 def check_session_access(
     user_id: str | None,
     conversation_id: str,
@@ -52,14 +65,17 @@ def check_session_access(
     if user_id is not None and session_admin(permission_store.is_admin(user_id)):
         return True
 
-    conv = conversation or conversation_store.get_conversation(conversation_id)
-    if conv is None:
-        return False
+    if conversation is not None:
+        parent_id = conversation.parent_conversation_id
+    else:
+        exists, parent_id = conversation_parent_id(conversation_store, conversation_id)
+        if not exists:
+            return False
 
-    if conv.parent_conversation_id is not None:
+    if parent_id is not None:
         return check_session_access(
             user_id,
-            conv.parent_conversation_id,
+            parent_id,
             required_level,
             permission_store,
             conversation_store,
