@@ -209,6 +209,16 @@ def _no_real_model_catalog_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_voice_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host-loop tests from probing installed Codex CLI for voice readiness."""
+
+    async def _noop(_host: HostProcess, *, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(HostProcess, "_probe_voice_available", _noop)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_host_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host-loop tests from sweeping machine-global developer state."""
 

@@ -151,6 +151,10 @@ from omnigent.host.frames import (
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
     HostUpdateFrame,
+    HostVoiceEventFrame,
+    HostVoiceSpeakFrame,
+    HostVoiceStartFrame,
+    HostVoiceStopFrame,
     HostWorkspaceCallFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
@@ -199,6 +203,7 @@ from omnigent.host.session_slice import (
     load_session_slice_config,
 )
 from omnigent.host.text_file import HostTextFileError, read_text_file
+from omnigent.host.voice import HostVoiceManager, probe_codex_voice_availability
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -666,6 +671,9 @@ _SILENT_CONNECT_ESCALATE_ATTEMPTS = 10
 
 # Capability discovery is advisory and must not delay the host channel forever.
 _HOST_CAPABILITY_INIT_TIMEOUT_S = 15.0
+# Cached host voice probe TTL and single-probe timeout (seconds).
+_HOST_VOICE_PROBE_CACHE_TTL_S = 45.0
+_HOST_VOICE_PROBE_TIMEOUT_S = 8.0
 
 # Host-environment variables a spawned runner is allowed to inherit.
 # Deliberately an allowlist (not ``{**os.environ}``): the host runs as the
@@ -1613,6 +1621,10 @@ class HostProcess:
         self._server_capabilities: frozenset[str] = frozenset()
         self._harness_accounts: HarnessAccounts | None = None
         self._gateway_inference: dict[str, bool] | None = None
+        self._voice_available: bool | None = None
+        self._voice_probe_cache: tuple[float, bool] | None = None
+        self._voice_probe_lock = asyncio.Lock()
+        self._voice_manager = HostVoiceManager()
         self._capabilities_initialized = False
         # Invalidates deferred probe results when an install or credential
         # write has already produced a fresher snapshot. Capability state is
@@ -1776,6 +1788,7 @@ class HostProcess:
             for active in self._active_harness_logins.values()
             if (pid := active.session.pid) is not None
         )
+        pids.update(self._voice_manager.active_pids())
         return pids
 
     def signal_runners_finish_work(self, kill: Callable[[int, int], None] = os.kill) -> None:
@@ -3908,11 +3921,15 @@ class HostProcess:
         account_generation = self._account_generation
         try:
             invalidate_harness_probe_caches()
-            configured, accounts, gateway = await asyncio.gather(
+            self._voice_probe_cache = None
+            configured, accounts, gateway, voice_available = await asyncio.gather(
                 self._probe_configured_harnesses(startup=False),
                 self._probe_harness_accounts(explicit_refresh=True),
                 self._probe_gateway_inference(startup=False),
+                self._probe_voice_available(force=True),
             )
+            if voice_available is not None:
+                self._voice_available = voice_available
         except Exception as exc:
             _logger.exception("Forced harness readiness refresh failed")
             return HostRefreshHarnessesResultFrame(
@@ -4083,6 +4100,10 @@ class HostProcess:
                     await session.cancel(vendor_login_id)
             configured = await self._probe_configured_harnesses(startup=False)
             accounts = await self._probe_harness_accounts(explicit_refresh=False)
+            self._voice_probe_cache = None
+            latest_voice = await self._probe_voice_available(force=True)
+            if latest_voice is not None:
+                self._voice_available = latest_voice
             self._replace_capabilities(configured, self._gateway_inference, accounts)
             await self._send_text(
                 ws,
@@ -4198,6 +4219,10 @@ class HostProcess:
             self._owned_subprocess_ops -= 1
         configured = await self._probe_configured_harnesses(startup=False)
         accounts = await self._probe_harness_accounts(explicit_refresh=False)
+        self._voice_probe_cache = None
+        latest_voice = await self._probe_voice_available(force=True)
+        if latest_voice is not None:
+            self._voice_available = latest_voice
         self._replace_capabilities(configured, self._gateway_inference, accounts)
         return HostHarnessLogoutResultFrame(
             request_id=frame.request_id,
@@ -5572,6 +5597,29 @@ class HostProcess:
                 )
             return None
 
+    async def _probe_voice_available(self, *, force: bool = False) -> bool | None:
+        """Probe local Codex >= 0.170.0 + ChatGPT login without delaying or failing the tunnel."""
+        async with self._voice_probe_lock:
+            now = time.monotonic()
+            if (
+                not force
+                and self._voice_probe_cache is not None
+                and now < self._voice_probe_cache[0]
+            ):
+                return self._voice_probe_cache[1]
+            available = False
+            try:
+                with self._host_subprocess_op():
+                    available, _ = await asyncio.wait_for(
+                        probe_codex_voice_availability(),
+                        timeout=_HOST_VOICE_PROBE_TIMEOUT_S,
+                    )
+            except Exception:
+                _logger.debug("Host voice availability probe failed", exc_info=True)
+                available = False
+            self._voice_probe_cache = (time.monotonic() + _HOST_VOICE_PROBE_CACHE_TTL_S, available)
+            return available
+
     async def _initialize_capabilities(self) -> None:
         """Collect startup metadata before registration, with bounded fallback."""
         if self._capabilities_initialized:
@@ -6477,6 +6525,7 @@ class HostProcess:
             recover_interrupted_sessions=self._recover_interrupted_sessions,
             home_dir=str(Path.home()),
             default_agent=self._default_agent,
+            voice_available=self._voice_available,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -6540,6 +6589,7 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
             await self._cancel_all_harness_logins()
+            await self._voice_manager.close_all()
 
     async def _session_recovery_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
         """Only opted-in hosts request recovery after their local state is ready."""
@@ -6565,6 +6615,29 @@ class HostProcess:
         """Refresh advisory capabilities without endangering the tunnel."""
         published_configured = self._configured_harnesses
         published_gateway = self._gateway_inference
+        published_voice = self._voice_available
+        if self._voice_available is None:
+            initial_voice = await self._probe_voice_available()
+            if initial_voice is not None:
+                self._voice_available = initial_voice
+                if (
+                    self._configured_harnesses is not None
+                    and self._voice_available != published_voice
+                ):
+                    await self._send_text(
+                        ws,
+                        self._encode_frame(
+                            HostHarnessReadinessFrame(
+                                configured_harnesses=self._configured_harnesses,
+                                harness_accounts=self._harness_accounts,
+                                gateway_inference=self._gateway_inference,
+                                voice_available=self._voice_available,
+                            )
+                        ),
+                    )
+                    published_configured = self._configured_harnesses
+                    published_gateway = self._gateway_inference
+                    published_voice = self._voice_available
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
@@ -6584,6 +6657,10 @@ class HostProcess:
                         )
                     except Exception:
                         _logger.exception("Host harness quick readiness probe failed")
+            if refresh_full or self._voice_available is None:
+                latest_voice = await self._probe_voice_available()
+                if latest_voice is not None:
+                    self._voice_available = latest_voice
             if refresh_full:
                 latest = await self._probe_configured_harnesses(startup=False)
                 latest_gateway = await self._probe_gateway_inference(startup=False)
@@ -6596,8 +6673,11 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            voice_available = self._voice_available
             if configured is not None and (
-                configured != published_configured or gateway != published_gateway
+                configured != published_configured
+                or gateway != published_gateway
+                or voice_available != published_voice
             ):
                 await self._send_text(
                     ws,
@@ -6606,11 +6686,13 @@ class HostProcess:
                             configured_harnesses=configured,
                             harness_accounts=self._harness_accounts,
                             gateway_inference=gateway,
+                            voice_available=voice_available,
                         )
                     ),
                 )
                 published_configured = configured
                 published_gateway = gateway
+                published_voice = voice_available
 
     async def _resources_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
         """Report load and memory on connect and every interval after."""
@@ -7100,6 +7182,22 @@ class HostProcess:
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
             await self._handle_import_local(ws, frame)
+        elif isinstance(frame, HostVoiceStartFrame):
+
+            async def _emit_voice_event(event_frame: HostVoiceEventFrame) -> None:
+                with contextlib.suppress(ConnectionClosed):
+                    await self._send_text(ws, self._encode_frame(event_frame))
+
+            voice_start_result = await self._voice_manager.handle_start(frame, _emit_voice_event)
+            if voice_start_result.error_code == "unavailable":
+                self._voice_probe_cache = None
+            await self._send_text(ws, self._encode_frame(voice_start_result))
+        elif isinstance(frame, HostVoiceSpeakFrame):
+            voice_speak_result = await self._voice_manager.handle_speak(frame)
+            await self._send_text(ws, self._encode_frame(voice_speak_result))
+        elif isinstance(frame, HostVoiceStopFrame):
+            voice_stop_result = await self._voice_manager.handle_stop(frame)
+            await self._send_text(ws, self._encode_frame(voice_stop_result))
 
 
 def _generate_ucode_configs() -> None:
