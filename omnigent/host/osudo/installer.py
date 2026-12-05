@@ -45,6 +45,13 @@ _SYSTEM_PYTHON_CANDIDATES: tuple[str, ...] = (
     "/usr/local/bin/python3",
     "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
 )
+_UV_SYSTEM_CANDIDATES: tuple[str, ...] = (
+    "/usr/local/bin/uv",
+    "/usr/bin/uv",
+    "/opt/homebrew/bin/uv",
+    "/root/.local/bin/uv",
+    "/root/.cargo/bin/uv",
+)
 # The gate runtime (the modules `_stage_runtime_package` copies) is kept 3.9-compatible so
 # stock macOS `/usr/bin/python3` (3.9, root-owned) works out of the box. The installer
 # itself runs under the CLI's own (>= 3.12) interpreter.
@@ -434,89 +441,282 @@ def _resolve_trusted_python(
     )
 
 
+def _verify_uv_candidate(candidate: Path, *, allowed_uids: set[int] | None) -> bool:
+    """Return True if *candidate* is an executable regular file meeting ownership/mode checks."""
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved_st = os.stat(resolved)
+    except OSError:
+        return False
+    if not stat.S_ISREG(resolved_st.st_mode) or not os.access(resolved, os.X_OK):
+        return False
+    if allowed_uids is None:
+        return True
+
+    def _chain_ok(raw: str, depth: int = 0) -> str | None:
+        if depth > 40 or not raw or not os.path.isabs(raw):
+            return None
+        norm = os.path.normpath(raw)
+        segs = [os.sep] + [part for part in norm.split(os.sep) if part]
+        cur = os.sep
+        for idx, seg in enumerate(segs):
+            cur = os.sep if idx == 0 else os.path.join(cur, seg)
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return None
+            if st.st_uid not in allowed_uids:
+                return None
+            if not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o022):
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                raw_link = os.readlink(cur)
+                nxt = (
+                    raw_link
+                    if os.path.isabs(raw_link)
+                    else os.path.join(os.path.dirname(cur), raw_link)
+                )
+                resolved_cur = _chain_ok(nxt, depth + 1)
+                if resolved_cur is None:
+                    return None
+                cur = resolved_cur
+        return cur
+
+    return _chain_ok(str(candidate)) is not None
+
+
+def _find_uv_binary(*, enforce_trust: bool) -> str | None:
+    """Locate ``uv`` even under ``sudo``'s stripped ``secure_path``."""
+    raw_candidates: list[Path] = []
+    which_uv = shutil.which("uv")
+    if which_uv:
+        raw_candidates.append(Path(which_uv))
+    for sys_path in _UV_SYSTEM_CANDIDATES:
+        path = Path(sys_path)
+        if path not in raw_candidates:
+            raw_candidates.append(path)
+
+    sudo_uid: int | None = None
+    sudo_user = (os.environ.get("SUDO_USER") or "").strip()
+    if sudo_user and sudo_user != "root":
+        try:
+            pw = pwd.getpwnam(sudo_user)
+        except KeyError:
+            pw = None
+        if pw is not None and pw.pw_uid > 0:
+            sudo_uid = pw.pw_uid
+            for rel in (Path(".local/bin/uv"), Path(".cargo/bin/uv")):
+                cand = Path(pw.pw_dir) / rel
+                if cand not in raw_candidates:
+                    raw_candidates.append(cand)
+
+    if not enforce_trust:
+        for cand in raw_candidates:
+            if _verify_uv_candidate(cand, allowed_uids=None):
+                return str(cand)
+        return None
+
+    # Prefer a root-owned uv binary before accepting one owned by the invoking SUDO_USER.
+    for cand in raw_candidates:
+        if _verify_uv_candidate(cand, allowed_uids={0}):
+            return str(cand)
+    if sudo_uid is not None:
+        for cand in raw_candidates:
+            if _verify_uv_candidate(cand, allowed_uids={0, sudo_uid}):
+                return str(cand)
+    return None
+
+
+def _venv_install_remediation() -> str:
+    pkgs = ", ".join(GATE_RUNTIME_PACKAGES)
+    return (
+        "Install python3-venv/pip for the system Python (e.g. `apt install python3-venv`), "
+        "make `uv` available on PATH or at `/usr/local/bin/uv`, or pass `--python` pointing "
+        f"to a root-owned Python with {pkgs} pre-installed."
+    )
+
+
+def _run_venv_subprocess(
+    argv: Sequence[str], *, timeout: int, error_prefix: str
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OsudoInstallError(f"{error_prefix}: {exc}") from exc
+
+
 def _provision_isolated_venv(
     base_python: str,
     venv_dir: Path,
     *,
     chown_root: bool,
 ) -> Path:
-    """Create a root-owned ``0755`` isolated venv at *venv_dir* with minimal gate deps."""
+    """Atomically create a root-owned ``0755`` isolated venv at *venv_dir* with gate deps."""
+    venv_dir.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staging = venv_dir.parent / f".{venv_dir.name}.{os.getpid()}.staging"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+
     try:
-        create_proc = subprocess.run(
-            [base_python, "-I", "-m", "venv", "--clear", str(venv_dir)],
-            capture_output=True,
-            text=True,
+        create_proc = _run_venv_subprocess(
+            [base_python, "-I", "-m", "venv", "--clear", str(staging)],
             timeout=120,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise OsudoInstallError(
-            f"Failed to create isolated gate venv at {venv_dir}: {exc}"
-        ) from exc
-    if create_proc.returncode != 0:
-        detail = (create_proc.stderr or create_proc.stdout).strip()
-        raise OsudoInstallError(
-            f"Failed to create isolated gate venv at {venv_dir} using {base_python}: {detail}"
+            error_prefix=f"Failed to create isolated gate venv at {venv_dir}",
         )
 
-    venv_python = venv_dir / "bin" / "python3"
-    if not venv_python.exists():
-        venv_python = venv_dir / "bin" / "python"
-    if not venv_python.exists():
-        raise OsudoInstallError(f"Isolated gate venv at {venv_dir} is missing bin/python3")
+        has_pip = create_proc.returncode == 0
+        create_err = (create_proc.stderr or create_proc.stdout).strip()
+        uv_bin: str | None = None
 
-    pip_proc = subprocess.run(
-        [
-            str(venv_python),
-            "-I",
-            "-m",
-            "pip",
-            "install",
-            "--no-input",
-            "--disable-pip-version-check",
-            *GATE_RUNTIME_PACKAGES,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
-    if pip_proc.returncode != 0:
-        uv_bin = shutil.which("uv")
-        uv_ok = False
-        uv_err = ""
-        if uv_bin:
-            uv_proc = subprocess.run(
-                [uv_bin, "pip", "install", "--python", str(venv_python), *GATE_RUNTIME_PACKAGES],
-                capture_output=True,
-                text=True,
+        if not has_pip:
+            # Debian/Ubuntu without python3-venv fails at ensurepip after creating partial files.
+            shutil.rmtree(staging, ignore_errors=True)
+            fallback_proc = _run_venv_subprocess(
+                [base_python, "-I", "-m", "venv", "--clear", "--without-pip", str(staging)],
+                timeout=120,
+                error_prefix=f"Failed to create isolated gate venv at {venv_dir}",
+            )
+            if fallback_proc.returncode != 0:
+                shutil.rmtree(staging, ignore_errors=True)
+                uv_bin = _find_uv_binary(enforce_trust=chown_root)
+                uv_created = False
+                uv_create_err = ""
+                if uv_bin:
+                    with tempfile.TemporaryDirectory(prefix="omnigent-osudo-uv-") as tmp_cache:
+                        uv_venv_proc = _run_venv_subprocess(
+                            [
+                                uv_bin,
+                                "venv",
+                                "--no-config",
+                                "--no-python-downloads",
+                                "--python",
+                                base_python,
+                                "--clear",
+                                "--cache-dir",
+                                tmp_cache,
+                                str(staging),
+                            ],
+                            timeout=120,
+                            error_prefix=(
+                                f"Failed to create isolated gate venv at {venv_dir} via uv"
+                            ),
+                        )
+                    uv_created = uv_venv_proc.returncode == 0
+                    uv_create_err = (uv_venv_proc.stderr or uv_venv_proc.stdout).strip()
+                if not uv_created:
+                    detail = (
+                        uv_create_err
+                        or create_err
+                        or (fallback_proc.stderr or fallback_proc.stdout).strip()
+                    )
+                    raise OsudoInstallError(
+                        f"Failed to create isolated gate venv at {venv_dir} using {base_python}: "
+                        f"{detail}. {_venv_install_remediation()}"
+                    )
+
+        venv_python = staging / "bin" / "python3"
+        if not venv_python.exists():
+            venv_python = staging / "bin" / "python"
+        if not venv_python.exists():
+            raise OsudoInstallError(f"Isolated gate venv at {venv_dir} is missing bin/python3")
+
+        installed = False
+        pip_err = create_err
+        if has_pip:
+            pip_proc = _run_venv_subprocess(
+                [
+                    str(venv_python),
+                    "-I",
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-input",
+                    "--no-cache-dir",
+                    "--disable-pip-version-check",
+                    *GATE_RUNTIME_PACKAGES,
+                ],
                 timeout=300,
-                check=False,
+                error_prefix=f"Failed to run pip in isolated gate venv {venv_dir}",
             )
-            uv_ok = uv_proc.returncode == 0
-            uv_err = (uv_proc.stderr or uv_proc.stdout).strip()
-        if not uv_ok:
+            installed = pip_proc.returncode == 0
             pip_err = (pip_proc.stderr or pip_proc.stdout).strip()
-            pkgs = ", ".join(GATE_RUNTIME_PACKAGES)
+
+        if not installed:
+            if uv_bin is None:
+                uv_bin = _find_uv_binary(enforce_trust=chown_root)
+            uv_err = ""
+            if uv_bin:
+                with tempfile.TemporaryDirectory(prefix="omnigent-osudo-uv-") as tmp_cache:
+                    uv_proc = _run_venv_subprocess(
+                        [
+                            uv_bin,
+                            "pip",
+                            "install",
+                            "--no-config",
+                            "--link-mode",
+                            "copy",
+                            "--cache-dir",
+                            tmp_cache,
+                            "--python",
+                            str(venv_python),
+                            *GATE_RUNTIME_PACKAGES,
+                        ],
+                        timeout=300,
+                        error_prefix=(
+                            f"Failed to run uv pip install in isolated gate venv {venv_dir}"
+                        ),
+                    )
+                installed = uv_proc.returncode == 0
+                uv_err = (uv_proc.stderr or uv_proc.stdout).strip()
+            if not installed:
+                pkgs = ", ".join(GATE_RUNTIME_PACKAGES)
+                detail = uv_err or pip_err or "neither pip nor uv is available"
+                raise OsudoInstallError(
+                    f"Failed to install minimal gate dependencies ({pkgs}) "
+                    f"into isolated venv {venv_dir}: {detail}. {_venv_install_remediation()}"
+                )
+
+        _harden_tree_permissions(staging, chown_root=chown_root)
+        try:
+            verify_root_owned_tree(staging, check_owner=chown_root, check_descendants=True)
+        except SudoGateSecurityError as exc:
             raise OsudoInstallError(
-                f"Failed to install minimal gate dependencies ({pkgs}) "
-                f"into isolated venv {venv_dir}: {uv_err or pip_err}"
-            )
+                f"Isolated gate venv {venv_dir} failed ownership verification: {exc}"
+            ) from exc
 
-    _harden_tree_permissions(venv_dir, chown_root=chown_root)
-    try:
-        verify_root_owned_tree(venv_dir, check_owner=chown_root, check_descendants=True)
-    except SudoGateSecurityError as exc:
-        raise OsudoInstallError(
-            f"Isolated gate venv {venv_dir} failed ownership verification: {exc}"
-        ) from exc
-
-    _ver, _paths, missing = _inspect_python_runtime(str(venv_python))
-    if missing:
-        raise OsudoInstallError(
-            f"Isolated gate venv {venv_dir} is missing required modules: {', '.join(missing)}"
-        )
-    return venv_python
+        backup = venv_dir.parent / f".{venv_dir.name}.{os.getpid()}.old"
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        if venv_dir.exists():
+            os.replace(venv_dir, backup)
+        try:
+            os.replace(staging, venv_dir)
+            final_python = venv_dir / "bin" / venv_python.name
+            _ver, _paths, missing = _inspect_python_runtime(str(final_python))
+            if missing:
+                raise OsudoInstallError(
+                    f"Isolated gate venv {venv_dir} is missing required modules: "
+                    f"{', '.join(missing)}"
+                )
+        except Exception:
+            if venv_dir.exists():
+                shutil.rmtree(venv_dir, ignore_errors=True)
+            if backup.exists():
+                os.replace(backup, venv_dir)
+            raise
+        finally:
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        return final_python
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def public_key_fingerprint(jwk: dict[str, Any]) -> str:

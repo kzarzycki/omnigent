@@ -1419,3 +1419,183 @@ def test_allow_all_sudoers_rule_render_parse_and_status(tmp_path: Path) -> None:
             require_root=False,
             validate_sudoers=False,
         )
+
+
+def test_provision_isolated_venv_falls_back_to_without_pip_and_uv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``python -m venv`` fails on missing ensurepip, fallback uses ``--without-pip`` + uv."""
+    import omnigent.host.osudo.installer as installer
+
+    venv_dir = tmp_path / "runtime" / "venv"
+    (tmp_path / "bin").mkdir(parents=True, exist_ok=True)
+    fake_uv = _make_executable(tmp_path / "bin" / "uv", "#!/bin/sh\nexit 0\n")
+    calls: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd = [str(a) for a in argv]
+        calls.append(cmd)
+        if "-m" in cmd and "venv" in cmd:
+            target = Path(cmd[-1])
+            if "--without-pip" not in cmd:
+                # Simulate Debian/Ubuntu creating a partial directory before ensurepip fails.
+                (target / "bin").mkdir(parents=True, exist_ok=True)
+                return subprocess.CompletedProcess(cmd, 1, "", "ensurepip is not available")
+            (target / "bin").mkdir(parents=True, exist_ok=True)
+            py = _write_fake_python(target / "bin" / "python3", (3, 12))
+            assert py.exists()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] == str(fake_uv) and cmd[1:3] == ["pip", "install"]:
+            return subprocess.CompletedProcess(cmd, 0, "installed", "")
+        raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda *, enforce_trust: str(fake_uv))
+    monkeypatch.setattr(installer, "verify_root_owned_tree", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        installer, "_inspect_python_runtime", lambda _py: ((3, 12), ["/usr/lib/py"], [])
+    )
+
+    result = installer._provision_isolated_venv("/usr/bin/python3", venv_dir, chown_root=False)
+    assert result == venv_dir / "bin" / "python3"
+    assert result.exists()
+    assert not list(venv_dir.parent.glob(".*.staging"))
+    assert not list(venv_dir.parent.glob(".*.old"))
+    assert any(c[0] == str(fake_uv) and c[1:3] == ["pip", "install"] for c in calls)
+    assert any("--link-mode" in c and "copy" in c for c in calls)
+
+
+def test_provision_isolated_venv_falls_back_to_uv_venv_when_stdlib_venv_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When stdlib ``venv`` fails even with ``--without-pip``, fallback creates venv via ``uv``."""
+    import omnigent.host.osudo.installer as installer
+
+    venv_dir = tmp_path / "runtime" / "venv"
+    (tmp_path / "bin").mkdir(parents=True, exist_ok=True)
+    fake_uv = _make_executable(tmp_path / "bin" / "uv", "#!/bin/sh\nexit 0\n")
+    calls: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd = [str(a) for a in argv]
+        calls.append(cmd)
+        if "-m" in cmd and "venv" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "No module named venv")
+        if cmd[0] == str(fake_uv) and cmd[1] == "venv":
+            target = Path(cmd[-1])
+            (target / "bin").mkdir(parents=True, exist_ok=True)
+            _write_fake_python(target / "bin" / "python3", (3, 12))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] == str(fake_uv) and cmd[1:3] == ["pip", "install"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda *, enforce_trust: str(fake_uv))
+    monkeypatch.setattr(installer, "verify_root_owned_tree", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        installer, "_inspect_python_runtime", lambda _py: ((3, 12), ["/usr/lib/py"], [])
+    )
+
+    result = installer._provision_isolated_venv("/usr/bin/python3", venv_dir, chown_root=False)
+    assert result == venv_dir / "bin" / "python3"
+    uv_venv_calls = [c for c in calls if c[0] == str(fake_uv) and c[1] == "venv"]
+    assert len(uv_venv_calls) == 1
+    assert "--no-python-downloads" in uv_venv_calls[0]
+    assert "/usr/bin/python3" in uv_venv_calls[0]
+
+
+def test_provision_isolated_venv_cleans_up_partial_and_preserves_existing_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failures never leave a partial venv behind and preserve any prior working venv."""
+    import omnigent.host.osudo.installer as installer
+
+    venv_dir = tmp_path / "runtime" / "venv"
+
+    def _fail_no_pip(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd = [str(a) for a in argv]
+        if "-m" in cmd and "venv" in cmd:
+            target = Path(cmd[-1])
+            if "--without-pip" not in cmd:
+                (target / "bin").mkdir(parents=True, exist_ok=True)
+                return subprocess.CompletedProcess(cmd, 1, "", "ensurepip is not available")
+            (target / "bin").mkdir(parents=True, exist_ok=True)
+            _write_fake_python(target / "bin" / "python3", (3, 12))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected call: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fail_no_pip)
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda *, enforce_trust: None)
+
+    with pytest.raises(OsudoInstallError, match=r"python3-venv.*uv") as exc_info:
+        installer._provision_isolated_venv("/usr/bin/python3", venv_dir, chown_root=False)
+    assert "ensurepip is not available" in str(exc_info.value)
+    assert not venv_dir.exists()
+    assert not list(venv_dir.parent.glob(".*.staging"))
+
+    # Pre-existing working venv stays intact when a re-install fails.
+    sentinel = venv_dir / "bin" / "sentinel"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_text("previous-ok", encoding="utf-8")
+    with pytest.raises(OsudoInstallError):
+        installer._provision_isolated_venv("/usr/bin/python3", venv_dir, chown_root=False)
+    assert sentinel.read_text(encoding="utf-8") == "previous-ok"
+    assert not list(venv_dir.parent.glob(".*.staging"))
+
+
+def test_find_uv_binary_checks_sudo_user_home_and_rejects_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under sudo's stripped PATH, ``_find_uv_binary`` finds SUDO_USER's safe uv binary."""
+    import pwd as pwd_mod
+    import shutil
+
+    import omnigent.host.osudo.installer as installer
+
+    home = tmp_path / "alice"
+    (home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+    for d in (tmp_path, home, home / ".local", home / ".local" / "bin"):
+        os.chmod(d, 0o755)
+    uv_path = _make_executable(home / ".local" / "bin" / "uv", "#!/bin/sh\nexit 0\n")
+    os.chmod(uv_path, 0o755)
+    uid = os.getuid()
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(installer, "_UV_SYSTEM_CANDIDATES", ())
+    monkeypatch.setenv("SUDO_USER", "alice")
+    fake_pw = pwd_mod.struct_passwd(("alice", "x", uid, os.getgid(), "", str(home), "/bin/sh"))
+    monkeypatch.setattr(pwd_mod, "getpwnam", lambda name: fake_pw)
+
+    assert installer._find_uv_binary(enforce_trust=False) == str(uv_path)
+
+    # Neutralize /tmp's 0o1777 sticky bit on ancestor dirs above tmp_path so
+    # enforce_trust=True tests ownership and mode on our test tree itself.
+    real_lstat = os.lstat
+
+    def _clean_ancestors_lstat(path: os.PathLike[str] | str) -> os.stat_result:
+        st = real_lstat(path)
+        p = Path(path)
+        if p == Path("/") or (tmp_path.is_relative_to(p) and p != tmp_path):
+            return os.stat_result(
+                (
+                    stat.S_IFDIR | 0o755,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    0,
+                    0,
+                    st.st_size,
+                    0,
+                    0,
+                    0,
+                )
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", _clean_ancestors_lstat)
+    assert installer._find_uv_binary(enforce_trust=True) == str(uv_path)
+
+    # Group/world-writable uv binary is rejected when trust checks are enabled.
+    os.chmod(uv_path, 0o777)
+    assert installer._find_uv_binary(enforce_trust=True) is None
