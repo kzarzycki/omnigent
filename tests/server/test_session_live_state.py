@@ -22,6 +22,7 @@ from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -134,8 +135,10 @@ class _RecordingStore:
     def set_blocked_on(self, conversation_id: str, blocked_on: str | None) -> None:
         self.blocked_writes.append((conversation_id, blocked_on))
 
-    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
-        del now
+    def touch_runner_liveness(
+        self, runner_ids: list[str], now: int, *, force: bool = False
+    ) -> None:
+        del now, force
         self.touches.append(runner_ids)
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
@@ -663,30 +666,155 @@ def test_touch_runner_liveness_debounces_without_advancing_not_after(
     _wait_until(lambda: len(recording_store.touches) == 1)
     assert session_live_state.last_liveness_stamp("runner_d") == 2000
 
-    # Within 20s debounce window: no second store write and stamp stays 2000.
-    clock[0] = 2010.0
+    # Within 45s debounce window (including 30s steady-state ping): skipped, stamp stays 2000.
+    clock[0] = 2030.0
     session_live_state.touch_runner_liveness(["runner_d"])
     session_live_state.touch_runner_liveness(["runner_e"])
     _wait_until(lambda: len(recording_store.touches) == 2)
     assert recording_store.touches == [["runner_d"], ["runner_e"]]
     assert session_live_state.last_liveness_stamp("runner_d") == 2000
 
-    # force=True bypasses debounce and advances stamp.
-    clock[0] = 2012.0
-    session_live_state.touch_runner_liveness(["runner_d"], force=True)
+    # At the 45s boundary: writes again and advances stamp.
+    clock[0] = 2045.0
+    session_live_state.touch_runner_liveness(["runner_d"])
     _wait_until(lambda: len(recording_store.touches) == 3)
     assert recording_store.touches[-1] == ["runner_d"]
-    assert session_live_state.last_liveness_stamp("runner_d") == 2012
+    assert session_live_state.last_liveness_stamp("runner_d") == 2045
+
+    # force=True bypasses debounce and advances stamp.
+    clock[0] = 2050.0
+    session_live_state.touch_runner_liveness(["runner_d"], force=True)
+    _wait_until(lambda: len(recording_store.touches) == 4)
+    assert recording_store.touches[-1] == ["runner_d"]
+    assert session_live_state.last_liveness_stamp("runner_d") == 2050
 
     # clear_runner_liveness resets debounce so reconnect writes immediately while
     # preserving not_after from the previous persisted stamp.
     session_live_state.clear_runner_liveness("runner_d")
-    clock[0] = 2015.0
+    clock[0] = 2055.0
     session_live_state.touch_runner_liveness(["runner_d"])
-    _wait_until(lambda: len(recording_store.touches) == 4 and len(recording_store.clears) == 1)
-    assert recording_store.clears == [("runner_d", 2012)]
+    _wait_until(lambda: len(recording_store.touches) == 5 and len(recording_store.clears) == 1)
+    assert recording_store.clears == [("runner_d", 2050)]
     assert recording_store.touches[-1] == ["runner_d"]
-    assert session_live_state.last_liveness_stamp("runner_d") == 2015
+    assert session_live_state.last_liveness_stamp("runner_d") == 2055
+
+
+def test_session_live_state_shares_store_debouncer_across_binds(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``set_runner_id`` and ``replace_runner_id`` reset the live-state debounce layer too."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    clock = [3000.0]
+    monkeypatch.setattr(session_live_state.time, "time", lambda: clock[0])
+    session_live_state.configure(store)
+    try:
+        conv1 = store.create_conversation(title="shared-1", runner_id="runner_shared")
+        session_live_state.touch_runner_liveness(["runner_shared"])
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert store.get_conversation(conv1.id).runner_last_seen == 3000  # type: ignore[union-attr]
+
+        # Binding a new conversation resets the shared debouncer so an unforced touch writes.
+        conv2 = store.create_conversation(title="shared-2")
+        assert store.set_runner_id(conv2.id, "runner_shared") is True
+        clock[0] = 3005.0
+        session_live_state.touch_runner_liveness(["runner_shared"])
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert store.get_conversation(conv2.id).runner_last_seen == 3005  # type: ignore[union-attr]
+
+        # replace_runner_id also resets the shared debouncer.
+        conv3 = store.create_conversation(title="shared-3", runner_id="runner_other")
+        store.replace_runner_id(conv3.id, "runner_shared")
+        clock[0] = 3010.0
+        session_live_state.touch_runner_liveness(["runner_shared"])
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        assert store.get_conversation(conv3.id).runner_last_seen == 3010  # type: ignore[union-attr]
+    finally:
+        session_live_state.configure(None)
+
+
+async def test_relay_ready_and_shutdown_handoff_force_liveness_touch(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relay-ready bind and shutdown/handoff disconnect bypass debounce via ``force=True``."""
+    import asyncio
+    import contextlib
+
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server import app as app_mod
+    from omnigent.server import shutdown_state
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    clock = [4000.0]
+    monkeypatch.setattr(session_live_state.time, "time", lambda: clock[0])
+
+    captured_disconnect: list[Any] = []
+    real_tunnel_router = app_mod.create_runner_tunnel_router
+
+    def _capture_router(*args: Any, **kwargs: Any) -> Any:
+        captured_disconnect.append(kwargs.get("on_runner_disconnect"))
+        return real_tunnel_router(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod, "create_runner_tunnel_router", _capture_router)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app_mod.create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+    assert captured_disconnect and captured_disconnect[0] is not None
+    on_runner_disconnect = captured_disconnect[0]
+
+    store = _RecordingStore()
+    session_live_state.configure(store)  # type: ignore[arg-type]
+    shutdown_state.reset_for_tests()
+    try:
+        # 1. Relay-ready bind: warm debounce at t=4000, then bind at t=4010 (< 45s window).
+        session_live_state.touch_runner_liveness(["runner_relay"])
+        _wait_until(lambda: len(store.touches) == 1)
+
+        ready = asyncio.Event()
+        handle = SimpleNamespace(ready=ready, task=SimpleNamespace(done=lambda: False))
+        monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_a, **_kw: handle)
+        asyncio.get_running_loop().call_soon(ready.set)
+
+        clock[0] = 4010.0
+        await orchestration._ensure_runner_relay_ready_impl("sess_relay", "runner_relay", None)
+        _wait_until(lambda: len(store.touches) == 2)
+        assert store.touches[-1] == ["runner_relay"]
+        assert session_live_state.last_liveness_stamp("runner_relay") == 4010
+
+        # 2. Shutdown/handoff disconnect: warm debounce at t=4010, then hand off at t=4020.
+        session_live_state.touch_runner_liveness(["runner_handoff"])
+        _wait_until(lambda: len(store.touches) == 3)
+
+        shutdown_state.mark_runner_handed_off("runner_handoff", reason="rebalance")
+        clock[0] = 4020.0
+        conn = SimpleNamespace(generation=1, superseded=False, peer_close_reason=None, ended=None)
+        await on_runner_disconnect("runner_handoff", conn)
+        _wait_until(lambda: len(store.touches) == 4)
+        assert store.touches[-1] == ["runner_handoff"]
+        assert session_live_state.last_liveness_stamp("runner_handoff") == 4020
+    finally:
+        for task in asyncio.all_tasks():
+            if task.get_name() == "runner-disconnect-grace-runner_handoff":
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        shutdown_state.reset_for_tests()
+        session_live_state.configure(None)
 
 
 def test_unconfigured_module_is_a_no_op() -> None:

@@ -1070,11 +1070,13 @@ def test_online_host_ids_empty_input_skips_query(host_store: HostStore) -> None:
 
 def test_online_host_ids_caches_and_invalidates_on_disconnect_and_staleness(
     host_store: HostStore,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``online_host_ids`` caches per host, invalidates on offline, and enforces TTL boundary."""
+    """``online_host_ids`` caches per host, invalidates on mutations, and enforces TTL."""
     from sqlalchemy import event
 
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.stores import host_store as host_store_module
 
     mono = [100.0]
@@ -1084,6 +1086,7 @@ def test_online_host_ids_caches_and_invalidates_on_disconnect_and_staleness(
 
     h1 = "2fd786c75c03cfbbec099a6820c08b62"
     h2 = "1b82e794a2b66c37d902e663a89e0d91"
+    h_bob = "9c3a7e12d4b84a129901f23456789abc"
     host_store.upsert_on_connect(h1, "host-one", "alice@example.com")
     host_store.upsert_on_connect(h2, "host-two", "alice@example.com")
 
@@ -1115,6 +1118,18 @@ def test_online_host_ids_caches_and_invalidates_on_disconnect_and_staleness(
         assert host_store.online_host_ids([h1, h2]) == {h2}
         assert len(selects) == 1
 
+        # Reconnecting a cached-offline host invalidates immediately via upsert_on_connect.
+        host_store.upsert_on_connect(h1, "host-one", "alice@example.com")
+        selects.clear()
+        assert host_store.online_host_ids([h1]) == {h1}
+        assert len(selects) == 1
+
+        # Deleting a cached-online host invalidates immediately via delete_host.
+        host_store.delete_host(h1)
+        selects.clear()
+        assert host_store.online_host_ids([h1]) == set()
+        assert len(selects) == 1
+
         # Even while cached within TTL, crossing HOST_LIVENESS_TTL_S flips h2 offline.
         epoch[0] += HOST_LIVENESS_TTL_S + 1
         assert host_store.online_host_ids([h2]) == set()
@@ -1130,6 +1145,20 @@ def test_online_host_ids_caches_and_invalidates_on_disconnect_and_staleness(
         mono[0] += host_store._online_cache_ttl_s + 1.0
         assert host_store.online_host_ids([h2]) == {h2}
         assert len(selects) == 2
+
+        # SqlAlchemyAccountStore.delete_user invalidates cached hosts via shared engine.
+        accounts = SqlAlchemyAccountStore(db_uri)
+        accounts.create_user_with_password("admin@example.com", "pw-hash", is_admin=True)
+        accounts.create_user_with_password("bob@example.com", "pw-hash", is_admin=False)
+        host_store.upsert_on_connect(h_bob, "host-bob", "bob@example.com")
+        assert host_store.online_host_ids([h_bob]) == {h_bob}
+        selects.clear()
+        assert host_store.online_host_ids([h_bob]) == {h_bob}
+        assert len(selects) == 0
+        assert accounts.delete_user("bob@example.com") is True
+        selects.clear()
+        assert host_store.online_host_ids([h_bob]) == set()
+        assert len(selects) == 1
     finally:
         event.remove(host_store._engine, "before_cursor_execute", record)
 

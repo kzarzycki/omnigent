@@ -252,12 +252,13 @@ def test_revoke_is_fail_closed(store: DeviceGrantStore) -> None:
 
 def test_is_revoked_caches_within_ttl_and_invalidates_immediately(
     store: DeviceGrantStore,
+    tmp_path: Path,
 ) -> None:
-    """``is_revoked`` avoids repeated DB reads within TTL and invalidates on revoke/purge."""
+    """``is_revoked`` caches within TTL and invalidates on revoke, purge, and user deletion."""
     from sqlalchemy import event
 
     from omnigent.db.db_models import workspace_scope
-    from omnigent.server.device_grant_store import invalidate_revocation_cache_for_engine
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
     clock = [100.0]
     store._revocation_cache_clock = lambda: clock[0]
@@ -300,10 +301,38 @@ def test_is_revoked_caches_within_ttl_and_invalidates_immediately(
         assert store.is_revoked(g.id) is True
         assert len(selects) == 4
 
-        # Engine-level invalidation (used by user deletion) clears cache immediately.
-        invalidate_revocation_cache_for_engine(store._engine)
-        assert store.is_revoked(g.id) is True
-        assert len(selects) == 5
+        # purge_expired invalidates cached entries immediately.
+        g_purge = _new_grant(store, device_code="dc-purge")
+        store.approve(g_purge.id, user_id="a@x", now_epoch_seconds=1010)
+        store.redeem_approved(
+            g_purge.id, refresh_token_hash=hash_secret("r-purge", _KEY), now_epoch_seconds=1011
+        )
+        assert store.is_revoked(g_purge.id) is False
+        selects.clear()
+        assert store.is_revoked(g_purge.id) is False
+        assert len(selects) == 0
+        assert store.purge_expired(now_epoch_seconds=2000, max_lifetime_seconds=500) >= 1
+        selects.clear()
+        assert store.is_revoked(g_purge.id) is True
+        assert len(selects) == 1
+
+        # SqlAlchemyAccountStore.delete_user invalidates revocation cache via shared engine.
+        accounts = SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/dg.db")
+        accounts.create_user_with_password("admin@example.com", "pw-hash", is_admin=True)
+        accounts.create_user_with_password("bob@example.com", "pw-hash", is_admin=False)
+        g_bob = _new_grant(store, device_code="dc-bob")
+        store.approve(g_bob.id, user_id="bob@example.com", now_epoch_seconds=1010)
+        store.redeem_approved(
+            g_bob.id, refresh_token_hash=hash_secret("r-bob", _KEY), now_epoch_seconds=1011
+        )
+        assert store.is_revoked(g_bob.id) is False
+        selects.clear()
+        assert store.is_revoked(g_bob.id) is False
+        assert len(selects) == 0
+        assert accounts.delete_user("bob@example.com") is True
+        selects.clear()
+        assert store.is_revoked(g_bob.id) is True
+        assert len(selects) == 1
     finally:
         event.remove(store._engine, "before_cursor_execute", record)
 

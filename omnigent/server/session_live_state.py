@@ -42,13 +42,13 @@ import asyncio
 import contextvars
 import functools
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.harness_aliases import is_native_harness
@@ -57,6 +57,7 @@ from omnigent.server.session_ended import notify_session_ended
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    RunnerLivenessDebouncer,
 )
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY
 
@@ -106,21 +107,18 @@ _child_activity_lock = threading.Lock()
 # Never erased by clear_runner_liveness — only configure() resets it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
 _last_liveness_stamp: dict[str, int] = {}
-# Last epoch-second write enqueued per (workspace, runner_id), used to debounce
-# redundant heartbeat DB writes; evicted on clear_runner_liveness or write failure.
-_last_liveness_enqueued: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
-_RUNNER_LIVENESS_WRITE_INTERVAL_ENV = "OMNIGENT_RUNNER_LIVENESS_WRITE_INTERVAL_S"
-_DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S = 20
+# Fallback debounce state for test doubles that do not expose a store-owned
+# ``RunnerLivenessDebouncer``; real stores share their own debouncer so binds
+# (``set_runner_id`` / ``replace_runner_id`` / ``create_conversation``) reset
+# both layers atomically.
+_fallback_liveness_debouncer = RunnerLivenessDebouncer()
 
 
-def _runner_liveness_write_interval_s() -> int:
-    raw = os.environ.get(_RUNNER_LIVENESS_WRITE_INTERVAL_ENV)
-    if raw is None:
-        return _DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
-    try:
-        return max(int(raw), 0)
-    except ValueError:
-        return _DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
+def _liveness_debouncer(store: ConversationStore) -> RunnerLivenessDebouncer:
+    debouncer = getattr(store, "runner_liveness_debouncer", None)
+    if isinstance(debouncer, RunnerLivenessDebouncer):
+        return debouncer
+    return _fallback_liveness_debouncer
 
 
 def configure(
@@ -149,7 +147,7 @@ def configure(
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
-    _last_liveness_enqueued.clear()
+    _fallback_liveness_debouncer.clear()
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
@@ -768,15 +766,16 @@ def persist_blocked_on(session_id: str, blocked_on: str | None) -> None:
 
 
 def _write_runner_liveness(
-    store: ConversationStore, runner_ids: list[str], now: int, force: bool = False
+    store: ConversationStore,
+    runner_ids: list[str],
+    now: int,
+    force: bool,
+    debouncer: RunnerLivenessDebouncer,
+    workspace_id: int,
 ) -> None:
-    if force:
-        try:
-            store.touch_runner_liveness(runner_ids, now, force=True)  # type: ignore[call-arg]
-            return
-        except TypeError:
-            pass
-    store.touch_runner_liveness(runner_ids, now)
+    store.touch_runner_liveness(runner_ids, now, force=force)
+    if debouncer is _fallback_liveness_debouncer:
+        debouncer.complete_async(workspace_id, runner_ids, now)
 
 
 def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None:
@@ -785,9 +784,9 @@ def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None
 
     Called on the tunnel-holding replica: once on runner-tunnel connect,
     then every ping interval from that tunnel's own ping loop
-    (``runner_tunnel._ping_loop``). Debounces redundant DB writes per runner
-    within :data:`_DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S` unless *force*
-    is ``True``.
+    (``runner_tunnel._ping_loop``). Shares the store's
+    :class:`RunnerLivenessDebouncer` to skip redundant DB writes within the
+    configured debounce window unless *force* is ``True``.
 
     Also records the stamp in :func:`last_liveness_stamp`, so a later
     disconnect on this same replica can tell its own writes apart from a
@@ -799,28 +798,13 @@ def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None
     if _store is None or not runner_ids:
         return
     now = int(time.time())
-    unique_ids = list(dict.fromkeys(runner_ids))
-    interval_s = _runner_liveness_write_interval_s()
-    if force or interval_s <= 0:
-        due_ids = unique_ids
-    else:
-        due_ids = [
-            rid
-            for rid in unique_ids
-            if (prev := _last_liveness_enqueued.get(rid)) is None
-            or now < prev
-            or now - prev >= interval_s
-        ]
-        if not due_ids:
-            return
+    workspace_id = current_workspace_id()
+    debouncer = _liveness_debouncer(_store)
+    due_ids = debouncer.claim_async(workspace_id, runner_ids, now, force=force)
+    if not due_ids:
+        return
     for runner_id in due_ids:
         _last_liveness_stamp[runner_id] = now
-        _last_liveness_enqueued[runner_id] = now
-
-    def _evict_enqueued() -> None:
-        for rid in due_ids:
-            if _last_liveness_enqueued.get(rid) == now:
-                _last_liveness_enqueued.pop(rid, None)
 
     submit(
         "runner_liveness",
@@ -829,7 +813,9 @@ def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None
         due_ids,
         now,
         force,
-        on_failure=_evict_enqueued,
+        debouncer,
+        workspace_id,
+        on_failure=lambda: debouncer.release_in_flight(workspace_id, due_ids, now),
     )
 
 
@@ -847,13 +833,16 @@ async def stamp_runner_liveness(runner_id: str) -> None:
     if _store is None:
         return
     now = int(time.time())
+    workspace_id = current_workspace_id()
+    debouncer = _liveness_debouncer(_store)
+    debouncer.claim_async(workspace_id, [runner_id], now, force=True)
     _last_liveness_stamp[runner_id] = now
-    _last_liveness_enqueued[runner_id] = now
     try:
-        await asyncio.to_thread(_write_runner_liveness, _store, [runner_id], now, force=True)
+        await asyncio.to_thread(
+            _write_runner_liveness, _store, [runner_id], now, True, debouncer, workspace_id
+        )
     except Exception:  # best-effort, like the background stamp
-        if _last_liveness_enqueued.get(runner_id) == now:
-            _last_liveness_enqueued.pop(runner_id, None)
+        debouncer.release_in_flight(workspace_id, [runner_id], now)
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
 
 
@@ -888,7 +877,7 @@ def clear_runner_liveness(runner_id: str) -> None:
     """
     if _store is None:
         return
-    _last_liveness_enqueued.pop(runner_id, None)
+    _liveness_debouncer(_store).invalidate(current_workspace_id(), runner_id)
     submit(
         "runner_liveness_clear",
         _store.clear_runner_liveness,

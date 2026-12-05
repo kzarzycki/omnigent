@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import collections
 import contextvars
 import json
 import logging
-import os
 import threading
 import time
 import uuid
@@ -153,6 +151,7 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
     OpenQuestionLimitError,
     ProfileHostBinding,
+    RunnerLivenessDebouncer,
     SessionActivity,
     SessionConnectivity,
     SessionItemStats,
@@ -1270,22 +1269,6 @@ def _claim_conditions(leased_until: int | None) -> tuple[Any, ...]:
     return (SqlSessionSubscriptionDelivery.due_at == leased_until,)
 
 
-_RUNNER_LIVENESS_WRITE_INTERVAL_ENV = "OMNIGENT_RUNNER_LIVENESS_WRITE_INTERVAL_S"
-_DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S = 20
-_MAX_RUNNER_LIVENESS_DEBOUNCE_ENTRIES = 10_000
-
-
-def _runner_liveness_write_interval_s() -> int:
-    """Read the per-runner liveness DB write debounce window in seconds (<= 0 disables)."""
-    raw = os.environ.get(_RUNNER_LIVENESS_WRITE_INTERVAL_ENV)
-    if raw is None:
-        return _DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
-    try:
-        return max(int(raw), 0)
-    except ValueError:
-        return _DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
-
-
 class SqlAlchemyConversationStore(ConversationStore):
     """
     SQLAlchemy-backed implementation of :class:`ConversationStore`.
@@ -1350,11 +1333,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             query_name_prefix="omnigent.conversation_store",
             immediate=True,
         )
-        self._runner_liveness_write_interval_s = _runner_liveness_write_interval_s()
-        self._runner_liveness_written: collections.OrderedDict[tuple[int, str], int] = (
-            collections.OrderedDict()
-        )
-        self._runner_liveness_lock = threading.Lock()
+        self.runner_liveness_debouncer = RunnerLivenessDebouncer()
 
         # Dialect-appropriate row-locking flags. Each flag is derived from its
         # own engine so a mixed-dialect split-DB (e.g. Postgres AP + SQLite
@@ -1376,11 +1355,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         ensure_fts_table(self._conv_engine)
 
     def _invalidate_runner_liveness_debounce(self, runner_id: str | None) -> None:
-        if not runner_id:
-            return
-        ws_id = current_workspace_id()
-        with self._runner_liveness_lock:
-            self._runner_liveness_written.pop((ws_id, runner_id), None)
+        self.runner_liveness_debouncer.invalidate(current_workspace_id(), runner_id)
 
     def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
         """
@@ -6094,20 +6069,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not runner_ids:
             return
-        unique_ids = list(dict.fromkeys(runner_ids))
         ws_id = current_workspace_id()
-        interval_s = self._runner_liveness_write_interval_s
-        if force or interval_s <= 0:
-            due_ids = unique_ids
-        else:
-            due_ids = []
-            with self._runner_liveness_lock:
-                for rid in unique_ids:
-                    last = self._runner_liveness_written.get((ws_id, rid))
-                    if last is None or now < last or now - last >= interval_s:
-                        due_ids.append(rid)
-            if not due_ids:
-                return
+        due_ids, generation = self.runner_liveness_debouncer.filter_for_write(
+            ws_id, runner_ids, now, force=force
+        )
+        if not due_ids:
+            return
         from sqlalchemy import update
 
         def write(session: Session) -> None:
@@ -6121,13 +6088,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "touch_runner_liveness", write)
-        with self._runner_liveness_lock:
-            for rid in due_ids:
-                key = (ws_id, rid)
-                self._runner_liveness_written[key] = now
-                self._runner_liveness_written.move_to_end(key)
-            while len(self._runner_liveness_written) > _MAX_RUNNER_LIVENESS_DEBOUNCE_ENTRIES:
-                self._runner_liveness_written.popitem(last=False)
+        self.runner_liveness_debouncer.mark_written(
+            ws_id, due_ids, now, expected_generation=generation
+        )
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
         """
