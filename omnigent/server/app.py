@@ -5745,7 +5745,7 @@ def create_app(
             shutdown_state.server_shutting_down()
             or shutdown_state.runner_handoff_reason(runner_id) is not None
         ):
-            session_live_state.touch_runner_liveness([runner_id])
+            session_live_state.touch_runner_liveness([runner_id], force=True)
         else:
             session_live_state.clear_runner_liveness(runner_id)
 

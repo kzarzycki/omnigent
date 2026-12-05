@@ -724,6 +724,104 @@ def test_get_conversations_keys_by_caller_spelling(
     assert result[asked].title == "alpha"
 
 
+def test_touch_runner_liveness_debounces_and_invalidates_on_clear_and_bind(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``touch_runner_liveness`` halves steady-state 30s pings and resets on binds/clears."""
+    from omnigent.server.routes.runner_tunnel import PING_INTERVAL_S
+    from omnigent.stores.conversation_store import (
+        DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S,
+        RUNNER_LIVENESS_TTL_S,
+    )
+
+    assert DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S == 45
+    conv = conversation_store.create_conversation(title="runner-live")
+    assert conversation_store.set_runner_id(conv.id, "runner_debounce") is True
+
+    updates: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().lower().startswith("update"):
+            updates.append(statement)
+
+    event.listen(conversation_store._engine, "before_cursor_execute", record)
+    try:
+        # First stamp writes to DB.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1000)
+        assert len(updates) == 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1000  # type: ignore[union-attr]
+
+        # Within the 45s debounce window (including a 30s steady-state ping): skipped.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1030)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1044)
+        assert len(updates) == 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1000  # type: ignore[union-attr]
+
+        # At the 45s boundary: writes to DB.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1045)
+        assert len(updates) == 2
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1045  # type: ignore[union-attr]
+
+        # force=True bypasses debounce immediately.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1050, force=True)
+        assert len(updates) == 3
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1050  # type: ignore[union-attr]
+
+        # set_runner_id invalidates debounce so newly bound conversations get stamped.
+        conv2 = conversation_store.create_conversation(title="runner-live-2")
+        assert conversation_store.set_runner_id(conv2.id, "runner_debounce") is True
+        updates_before_touch = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1051)
+        assert len(updates) == updates_before_touch + 1
+        assert conversation_store.get_conversation(conv2.id).runner_last_seen == 1051  # type: ignore[union-attr]
+
+        # replace_runner_id invalidates debounce for the newly bound runner.
+        conv3 = conversation_store.create_conversation(
+            title="runner-live-3", runner_id="runner_old"
+        )
+        conversation_store.replace_runner_id(conv3.id, "runner_debounce")
+        updates_before_replace = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1052)
+        assert len(updates) == updates_before_replace + 1
+        assert conversation_store.get_conversation(conv3.id).runner_last_seen == 1052  # type: ignore[union-attr]
+
+        # create_conversation(runner_id=...) invalidates debounce for that runner.
+        conv4 = conversation_store.create_conversation(
+            title="runner-live-4", runner_id="runner_debounce"
+        )
+        updates_before_create = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1053)
+        assert len(updates) == updates_before_create + 1
+        assert conversation_store.get_conversation(conv4.id).runner_last_seen == 1053  # type: ignore[union-attr]
+
+        # clear_runner_liveness invalidates debounce so a fast reconnect stamps immediately.
+        conversation_store.clear_runner_liveness("runner_debounce", not_after=1053)
+        updates_before_reconnect = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1054)
+        assert len(updates) == updates_before_reconnect + 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1054  # type: ignore[union-attr]
+
+        # Steady-state tunnel ping cadence (30s): skips every second ping while keeping
+        # worst-case stamp age (60s) safely below RUNNER_LIVENESS_TTL_S (90s).
+        ping_s = int(PING_INTERVAL_S)
+        steady_conv = conversation_store.create_conversation(
+            title="runner-steady", runner_id="runner_steady"
+        )
+        updates.clear()
+        max_stamp_age = 0
+        for step in range(5):
+            now = 2000 + step * ping_s
+            conversation_store.touch_runner_liveness(["runner_steady"], now=now)
+            seen = conversation_store.get_conversation(steady_conv.id).runner_last_seen  # type: ignore[union-attr]
+            assert seen is not None
+            max_stamp_age = max(max_stamp_age, now - seen)
+        assert len(updates) == 3
+        assert max_stamp_age == ping_s
+        assert max_stamp_age + ping_s < RUNNER_LIVENESS_TTL_S
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", record)
+
+
 def test_get_conversation_lineage_avoids_metadata_and_decompression(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
