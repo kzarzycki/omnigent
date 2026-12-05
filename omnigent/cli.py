@@ -12531,6 +12531,135 @@ def _osudo_sudo_install_args(
     return args
 
 
+def _mint_osudo_token_request(
+    *,
+    base_url: str,
+    host_id: str,
+    default_name: str | None = None,
+) -> dict[str, Any]:
+    """Mint a dedicated per-host osudo token from ``POST /v1/hosts/{host_id}/osudo-token``."""
+    import httpx as _httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.util.tls import client_ssl_context
+
+    payload: dict[str, object] = {}
+    if default_name:
+        payload["name"] = default_name
+    try:
+        resp = _httpx.post(
+            f"{base_url}/v1/hosts/{host_id}/osudo-token",
+            json=payload,
+            headers=_remote_headers(base_url, host_id=host_id),
+            timeout=15.0,
+            verify=client_ssl_context(),
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        with contextlib.suppress(ValueError):
+            detail = str(resp.json().get("detail") or resp.json().get("error") or "")
+        msg = f"Server refused osudo token creation (HTTP {resp.status_code})" + (
+            f": {detail}" if detail else ""
+        )
+        if resp.status_code == 401:
+            msg += (
+                f"\nThe local CLI is not logged in to {base_url}. Either:\n"
+                f"  1. Log in on this host: omnigent login {base_url}\n"
+                "  2. Mint a token from a logged-in host:\n"
+                f"       omnigent host osudo mint --server {base_url} --host-id {host_id} "
+                "--output osudo.token\n"
+                "     Copy osudo.token (mode 0600) to this host and pass "
+                "--token-file osudo.token to `omnigent host osudo install`."
+            )
+        raise click.ClickException(msg)
+    return dict(resp.json())
+
+
+@host_osudo.command("mint")
+@click.option("--server", default=None, help="Omnigent server URL.")
+@click.option(
+    "--host-id",
+    default=None,
+    help="Target host id to mint an osudo token for (defaults to local host identity).",
+)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Write the minted token atomically to a 0600 file instead of printing it to stdout.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
+@click.pass_context
+def host_osudo_mint(
+    ctx: click.Context,
+    server: str | None,
+    host_id: str | None,
+    output_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Mint a dedicated per-host osudo token (useful for installing on a secondary host).
+
+    Run this on any host whose CLI is logged in to the server, passing the target
+    host's ``--host-id``, then transfer the 0600 token file and pass ``--token-file``
+    to ``omnigent host osudo install`` on the target host.
+    """
+    import tempfile
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
+    data = _mint_osudo_token_request(
+        base_url=base_url, host_id=target_host_id, default_name=default_name
+    )
+    token_value = str(data["token"])
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{output_path.name}.", dir=output_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(token_value + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, output_path)
+            os.chmod(output_path, 0o600)
+        finally:
+            if tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "host_id": str(data.get("host_id") or target_host_id),
+                        "output": str(output_path),
+                    },
+                    sort_keys=True,
+                )
+            )
+            return
+        click.echo(f"Wrote osudo token for host {target_host_id} to {output_path} (mode 0600).")
+        click.echo(
+            "Copy it (mode 0600) to the target host and run:\n"
+            f"  omnigent host osudo install --server {base_url} --host-id {target_host_id} "
+            f"--token-file {output_path.name} --allow ..."
+        )
+        return
+
+    if as_json:
+        click.echo(json.dumps(data))
+        return
+    click.echo(token_value)
+    click.echo(
+        f"Minted osudo token for host {data.get('host_id') or target_host_id}.\n"
+        "Store it in a 0600 file and pass --token-file <path> to `omnigent host osudo install`.",
+        err=True,
+    )
+
+
 @host_osudo.command("install")
 @click.option("--server", default=None, help="Omnigent server URL.")
 @click.option("--host-id", default=None, help="Host id (defaults to local host identity).")
@@ -12628,15 +12757,10 @@ def host_osudo_install(
     import subprocess
     import tempfile
 
-    import httpx as _httpx
-
     if allow_all and allowed_commands:
         raise click.UsageError("--allow-all cannot be combined with --allow")
     if not allow_all and not allowed_commands:
         raise click.UsageError("Provide at least one --allow rule, or --allow-all")
-
-    from omnigent.chat import _remote_headers
-    from omnigent.util.tls import client_ssl_context
 
     if os.geteuid() == 0 and delete_token_file and token_file is not None:
         # Runs when the command ends, even if resolving the target below fails.
@@ -12647,28 +12771,10 @@ def host_osudo_install(
     resolved_user = username or os.environ.get("SUDO_USER") or getpass.getuser()
 
     def _mint_osudo_token() -> str:
-        payload: dict[str, object] = {}
-        if default_name:
-            payload["name"] = default_name
-        try:
-            resp = _httpx.post(
-                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
-                json=payload,
-                headers=_remote_headers(base_url, host_id=target_host_id),
-                timeout=15.0,
-                verify=client_ssl_context(),
-            )
-        except _httpx.HTTPError as exc:
-            raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
-        if resp.status_code != 200:
-            detail = ""
-            with contextlib.suppress(ValueError):
-                detail = str(resp.json().get("detail") or resp.json().get("error") or "")
-            raise click.ClickException(
-                f"Server refused osudo token creation (HTTP {resp.status_code})"
-                + (f": {detail}" if detail else "")
-            )
-        return str(resp.json()["token"])
+        data = _mint_osudo_token_request(
+            base_url=base_url, host_id=target_host_id, default_name=default_name
+        )
+        return str(data["token"])
 
     if os.geteuid() != 0:
         token_value = (
