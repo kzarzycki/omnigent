@@ -66,6 +66,7 @@ from omnigent.stores.permission_store import (
     PermissionStore,
     require_grantee_id_fits,
 )
+from omnigent.util.single_flight import SingleFlightGroup
 
 # Sentinel rows excluded from list_users() — never real, actionable
 # actors. Mirrors accounts_store._HIDDEN_LIST_USERS so the admin user
@@ -705,6 +706,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
         # so a reader whose snapshot predates a concurrent grant/revoke commit
         # cannot re-poison the cache after that write already evicted.
         self._resolve_cache_generation = 0
+        self._resolve_single_flight: SingleFlightGroup[
+            tuple[str, str, str | None], ResolvedAccess
+        ] = SingleFlightGroup()
 
     def grant(
         self,
@@ -1186,6 +1190,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
         if user_id is None:
             return False
 
+        if self._resolve_cache_ttl_s > 0:
+            cached = self._resolve_cache_lookup(conversation_id, user_id)
+            if cached is not None:
+                user_level = cached.user_grant_level
+                if user_level is not None and user_level >= required_level:
+                    return True
+                public_level = effective_public_level(cached.public_grant_level)
+                return public_level is not None and public_level >= required_level
+
         grant = self.get(user_id, conversation_id)
         if grant is not None and grant.level >= required_level:
             return True
@@ -1292,48 +1305,51 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 public_grant_level=None,
             )
         workspace_id = current_workspace_id()
-        cache_enabled = self._resolve_cache_ttl_s > 0
-        generation = 0
-        if cache_enabled:
-            cached = self._resolve_cache_lookup(conversation_id, user_id)
-            if cached is not None:
-                return cached
-            # Sampled before the read: an invalidation landing while the rows
-            # below are being fetched makes this result unstorable, so a write
-            # committed mid-read can't be undone by a stale positive.
-            generation = self._resolve_cache_generation_now()
-        # One session = one connection checkout + transaction. Against a
-        # remote DB (Lakebase) this is the round-trip that matters; the three
-        # primary-key reads below pipeline on the same connection rather than
-        # paying three separate checkout/BEGIN/COMMIT cycles (which is what
-        # calling is_admin + check_access + get_permission_level separately
-        # did — see the GET /v1/sessions/{id} snapshot path).
-        with self._session("resolve_access") as session:
-            user_row = session.get(SqlUser, (workspace_id, user_id))
-            user_grant = session.get(
-                SqlSessionPermission, (workspace_id, user_id, conversation_id)
-            )
-            public_grant = session.get(
-                SqlSessionPermission,
-                (workspace_id, RESERVED_USER_PUBLIC, conversation_id),
-            )
-            access = ResolvedAccess(
-                is_admin=user_row is not None
-                and user_row.deleted_at is None
-                and user_row.is_admin,
-                user_grant_level=user_grant.level if user_grant is not None else None,
-                public_grant_level=public_grant.level if public_grant is not None else None,
-            )
-        # Cache only a positive standing: a no-access result is left uncached so
-        # a freshly granted user is authorized on their next request, not after
-        # the TTL elapses.
-        if cache_enabled and (
-            access.is_admin
-            or access.user_grant_level is not None
-            or access.public_grant_level is not None
-        ):
-            self._resolve_cache_store(conversation_id, user_id, access, generation)
-        return access
+
+        def _load(sampled_generation: int | None) -> ResolvedAccess:
+            # One session = one connection checkout + transaction. Against a
+            # remote DB (Lakebase) this is the round-trip that matters; the three
+            # primary-key reads below pipeline on the same connection rather than
+            # paying three separate checkout/BEGIN/COMMIT cycles (which is what
+            # calling is_admin + check_access + get_permission_level separately
+            # did — see the GET /v1/sessions/{id} snapshot path).
+            with self._session("resolve_access") as session:
+                user_row = session.get(SqlUser, (workspace_id, user_id))
+                user_grant = session.get(
+                    SqlSessionPermission, (workspace_id, user_id, conversation_id)
+                )
+                public_grant = session.get(
+                    SqlSessionPermission,
+                    (workspace_id, RESERVED_USER_PUBLIC, conversation_id),
+                )
+                access = ResolvedAccess(
+                    is_admin=user_row is not None
+                    and user_row.deleted_at is None
+                    and user_row.is_admin,
+                    user_grant_level=user_grant.level if user_grant is not None else None,
+                    public_grant_level=public_grant.level if public_grant is not None else None,
+                )
+            # Cache only a positive standing: a no-access result is left uncached so
+            # a freshly granted user is authorized on their next request, not after
+            # the TTL elapses.
+            if sampled_generation is not None and (
+                access.is_admin
+                or access.user_grant_level is not None
+                or access.public_grant_level is not None
+            ):
+                self._resolve_cache_store(conversation_id, user_id, access, sampled_generation)
+            return access
+
+        if self._resolve_cache_ttl_s <= 0:
+            return _load(None)
+
+        flight_key = (conversation_id, user_id, account_generation(user_id))
+        return self._resolve_single_flight.run(
+            flight_key,
+            generation=self._resolve_cache_generation_now,
+            lookup=lambda: self._resolve_cache_lookup(conversation_id, user_id),
+            load=_load,
+        )
 
     def has_any_grants(self, conversation_id: str) -> bool:
         """Check for any permission rows. See base class for contract."""

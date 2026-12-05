@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from omnigent.db.utils import now_epoch
+from omnigent.db.utils import now_epoch, shared_read_scope
 from omnigent.entities import Conversation
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 from omnigent.server.schemas import ErrorDetail
@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from omnigent.stores.host_store import HostStore
 
 _logger = logging.getLogger(__name__)
+_RECOVERY_PAGE_LIMIT = 256
+_UNSET = object()
 
 
 def record_turn(
@@ -42,11 +44,42 @@ def record_turn(
     response_id: str | None,
     *,
     finished: bool,
+    conversation: Conversation | None = None,
+    previous_recovery: SessionRecovery | object | None = _UNSET,
 ) -> None:
     """Keep turn evidence under the input lock, independently of recovery admission."""
     if not store.supports_session_recovery or not runner_id:
         return
-    conv = store.get_conversation(session_id)
+    if not finished and not response_id:
+        return
+    conv: Conversation | None
+    previous: SessionRecovery | None
+    if (
+        conversation is not None
+        and conversation.id == session_id
+        and previous_recovery is not _UNSET
+    ):
+        conv = conversation
+        previous = cast(SessionRecovery | None, previous_recovery)
+    else:
+        with shared_read_scope():
+            conv = (
+                conversation
+                if conversation is not None and conversation.id == session_id
+                else store.get_conversation(session_id)
+            )
+            if (
+                conv is None
+                or not conv.host_id
+                or conv.runner_id != runner_id
+                or conv.parent_conversation_id is not None
+            ):
+                return
+            previous = (
+                store.get_session_recovery(session_id)
+                if previous_recovery is _UNSET
+                else cast(SessionRecovery | None, previous_recovery)
+            )
     if (
         conv is None
         or not conv.host_id
@@ -55,11 +88,11 @@ def record_turn(
     ):
         return
     if finished:
-        _stop_recovery(store, conv, only_pending=True, response_id=response_id)
+        _stop_recovery(
+            store, conv, only_pending=True, response_id=response_id, previous_recovery=previous
+        )
         return
-    if not response_id:
-        return
-    previous = store.get_session_recovery(session_id)
+    assert response_id is not None
     if previous is None:
         state = SessionRecovery(
             conv.host_id, runner_id, now_epoch(), phase="active", response_id=response_id
@@ -130,11 +163,16 @@ def _stop_recovery(
     *,
     only_pending: bool = False,
     response_id: str | None = None,
+    previous_recovery: SessionRecovery | object | None = _UNSET,
 ) -> None:
     """Fence one episode without superseding newly accepted input."""
     if conv.host_id is None or conv.runner_id is None:
         return
-    previous = store.get_session_recovery(conv.id)
+    previous: SessionRecovery | None = (
+        store.get_session_recovery(conv.id)
+        if previous_recovery is _UNSET
+        else cast(SessionRecovery | None, previous_recovery)
+    )
     if (previous is None and only_pending) or (
         response_id is not None
         and (
@@ -241,9 +279,24 @@ class HostSessionRecoverer:
             _record_interruption(self.store, conv, interrupted_at=interrupted_at)
 
     def record_turn(
-        self, session_id: str, runner_id: str | None, response_id: str | None, *, finished: bool
+        self,
+        session_id: str,
+        runner_id: str | None,
+        response_id: str | None,
+        *,
+        finished: bool,
+        conversation: Conversation | None = None,
+        previous_recovery: SessionRecovery | object | None = _UNSET,
     ) -> None:
-        record_turn(self.store, session_id, runner_id, response_id, finished=finished)
+        record_turn(
+            self.store,
+            session_id,
+            runner_id,
+            response_id,
+            finished=finished,
+            conversation=conversation,
+            previous_recovery=previous_recovery,
+        )
 
     def stop_recovery(self, conv: Conversation, *, only_pending: bool = False) -> None:
         if self.store.supports_session_recovery:
@@ -291,23 +344,37 @@ class HostSessionRecoverer:
 
     async def retire_disabled(self, connection: HostConnection) -> None:
         """Opting out closes existing episodes without storing a host preference."""
-        host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
-        if (
-            not self.store.supports_session_recovery
-            or host is None
-            or host.user_id != connection.owner
-            or await asyncio.to_thread(self.enabled, connection.host_id)
-        ):
+        if not self.store.supports_session_recovery:
             return
+
+        def _should_retire() -> bool:
+            with shared_read_scope():
+                host = self.host_store.get_host(connection.host_id)
+                if host is None or host.user_id != connection.owner:
+                    return False
+                return not self.enabled(connection.host_id)
+
+        if not await asyncio.to_thread(_should_retire):
+            return
+
+        def _read_active_page(after: str | None) -> tuple[list[str], dict[str, SessionRecovery]]:
+            with shared_read_scope():
+                ids = self.store.list_host_recovery_conversation_ids(
+                    connection.host_id,
+                    after=after,
+                    limit=_RECOVERY_PAGE_LIMIT,
+                    active_only=True,
+                )
+                recoveries = self.store.get_session_recoveries(ids) if ids else {}
+                return ids, recoveries
+
         after = None
         while self.hosts.get(connection.host_id) is connection:
-            ids = await asyncio.to_thread(
-                self.store.list_host_conversation_ids, connection.host_id, after=after
-            )
+            ids, recoveries = await asyncio.to_thread(_read_active_page, after)
             for session_id in ids:
                 if self.hosts.get(connection.host_id) is not connection:
                     return
-                previous = await asyncio.to_thread(self.store.get_session_recovery, session_id)
+                previous = recoveries.get(session_id)
                 if previous is not None and previous.phase not in {"stopped", "failed"}:
                     await asyncio.to_thread(
                         self.store.replace_session_recovery,
@@ -315,25 +382,31 @@ class HostSessionRecoverer:
                         previous,
                         replace(previous, phase="stopped"),
                     )
-            if len(ids) < 32:
+            if len(ids) < _RECOVERY_PAGE_LIMIT:
                 return
             after = ids[-1]
 
     async def recover(self, connection: HostConnection, live_runners: list[str]) -> None:
-        host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
-        if (
-            not await asyncio.to_thread(self.enabled, connection.host_id)
-            or not connection.hello.recover_interrupted_sessions
-            or host is None
-            or host.deleted_at is not None
-            or host.user_id != connection.owner
-        ):
+        def _can_recover() -> bool:
+            if not connection.hello.recover_interrupted_sessions:
+                return False
+            with shared_read_scope():
+                host = self.host_store.get_host(connection.host_id)
+                if host is None or host.deleted_at is not None or host.user_id != connection.owner:
+                    return False
+                return self.enabled(connection.host_id)
+
+        if not await asyncio.to_thread(_can_recover):
             await self.retire_disabled(connection)
             return
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
-                self.store.list_host_conversation_ids, connection.host_id, after=after
+                self.store.list_host_recovery_conversation_ids,
+                connection.host_id,
+                after=after,
+                limit=_RECOVERY_PAGE_LIMIT,
+                active_only=True,
             )
             for session_id in ids:
                 if self.hosts.get(connection.host_id) is not connection:
@@ -342,7 +415,7 @@ class HostSessionRecoverer:
                     await self._recover_session(connection, session_id, live_runners)
                 except Exception:
                     _logger.exception("Host session recovery failed for %s", session_id)
-            if len(ids) < 32:
+            if len(ids) < _RECOVERY_PAGE_LIMIT:
                 return
             after = ids[-1]
 
@@ -355,27 +428,36 @@ class HostSessionRecoverer:
             _query_host_runner_status,
         )
 
-        if self.hosts.get(connection.host_id) is not connection or not await asyncio.to_thread(
-            self.enabled, connection.host_id
-        ):
+        if self.hosts.get(connection.host_id) is not connection:
             return
-        conv = await asyncio.to_thread(self.store.get_conversation, session_id)
-        if (
-            conv is None
-            or conv.host_id != connection.host_id
-            or conv.parent_conversation_id is not None
-            or not _restorable(conv)
-            or conv.pending_elicitation_count
-            or conv.live_status == "waiting"
-            or is_session_closed(conv.labels, conv.title)
-        ):
+
+        def _load_candidate() -> tuple[Conversation, SessionRecovery | None] | None:
+            with shared_read_scope():
+                if not self.enabled(connection.host_id):
+                    return None
+                conv = self.store.get_conversation(session_id)
+                if (
+                    conv is None
+                    or conv.host_id != connection.host_id
+                    or conv.parent_conversation_id is not None
+                    or not _restorable(conv)
+                    or conv.pending_elicitation_count
+                    or conv.live_status == "waiting"
+                    or is_session_closed(conv.labels, conv.title)
+                ):
+                    return None
+                owner = self.store.get_session_owner(session_id, owner_only=True)
+                if owner is not None and owner != connection.owner:
+                    return None
+                if self.store.list_pending_inputs(session_id):
+                    return None
+                recovery = self.store.get_session_recovery(session_id)
+                return conv, recovery
+
+        candidate = await asyncio.to_thread(_load_candidate)
+        if candidate is None:
             return
-        owner = await asyncio.to_thread(self.store.get_session_owner, session_id, owner_only=True)
-        if owner is not None and owner != connection.owner:
-            return
-        if await asyncio.to_thread(self.store.list_pending_inputs, session_id):
-            return
-        recovery = await asyncio.to_thread(self.store.get_session_recovery, session_id)
+        conv, recovery = candidate
         if recovery is not None:
             if recovery.response_id is None:
                 return
