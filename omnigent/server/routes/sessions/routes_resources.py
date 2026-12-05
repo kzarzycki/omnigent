@@ -32,6 +32,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
@@ -92,6 +93,9 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_access_and_level_sync,
 )
 from omnigent.server.routes._content_type import (
     require_json_content_type,
@@ -485,6 +489,29 @@ def register_resources_routes(
 
     # ── Phase 1b: typed resource collections & terminal lifecycle ──
 
+    def _validate_session_sync(
+        session_id: str,
+        user_id: str | None = None,
+        *,
+        check_access: bool = False,
+        required_level: int = LEVEL_READ,
+    ) -> Conversation:
+        """Synchronous core of :func:`_validate_session` for use inside a read scope."""
+        if check_access:
+            access = require_access_and_level_sync(
+                user_id,
+                session_id,
+                required_level,
+                permission_store,
+                conversation_store,
+            )
+            if access.conversation is not None:
+                return access.conversation
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            raise _session_not_found()
+        return conv
+
     async def _validate_session(
         session_id: str,
         request: Request | None = None,
@@ -500,24 +527,19 @@ def register_resources_routes(
         :returns: The matching conversation.
         :raises OmnigentError: 401/403/404 on auth or access failure.
         """
-        if request is not None:
-            user_id = _get_user_id(request, auth_provider)
-            access = await _require_access_and_level(
-                user_id,
-                session_id,
-                required_level,
-                permission_store,
-                conversation_store,
-            )
-            # _require_access_and_level already fetched the conversation for
-            # non-admin callers — reuse it to avoid a second DB round-trip.
-            if access.conversation is not None:
-                return access.conversation
-        # Fallback: no-auth path, admin caller, or permissions disabled.
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None:
-            raise _session_not_found()
-        return conv
+        check_access = request is not None
+        user_id = _get_user_id(request, auth_provider) if request is not None else None
+
+        def _read() -> Conversation:
+            with shared_read_scope():
+                return _validate_session_sync(
+                    session_id,
+                    user_id,
+                    check_access=check_access,
+                    required_level=required_level,
+                )
+
+        return await asyncio.to_thread(_read)
 
     # Per-chunk read budget for a direct HTTP runner client; no total timeout,
     # since a large file legitimately outlives any. The WebSocket tunnel
@@ -4135,14 +4157,20 @@ def register_resources_routes(
 
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
-        conv = await _validate_session(session_id)
+
+        def _read_refresh_inputs() -> tuple[Conversation, server_prs.SessionPullRequests | None]:
+            with shared_read_scope():
+                conv = _validate_session_sync(session_id)
+                if not _tunnel_is_local(conv):
+                    return conv, None
+                stored = (
+                    pull_request_store.read(session_id) if pull_request_store is not None else None
+                )
+                return conv, stored
+
+        conv, stored = await asyncio.to_thread(_read_refresh_inputs)
         if not _tunnel_is_local(conv):
             return
-        stored = (
-            await asyncio.to_thread(pull_request_store.read, session_id)
-            if pull_request_store is not None
-            else None
-        )
         # Outside a git checkout, a synced session without PRs has none to refresh.
         if conv.git_branch is None and stored is not None and stored.synced and not stored.entries:
             return
@@ -4171,17 +4199,28 @@ def register_resources_routes(
         :param after: The ``last_id`` (PR URL) of the previous page.
         :returns: A page of linked PRs in display order.
         """
-        await _validate_session(session_id, request, LEVEL_READ)
-        if pull_request_store is None:
-            return SessionPullRequestList()
+        user_id = _get_user_id(request, auth_provider)
+
+        def _read_pull_requests() -> server_prs.PullRequestPage | None:
+            with shared_read_scope():
+                _validate_session_sync(
+                    session_id,
+                    user_id,
+                    check_access=True,
+                    required_level=LEVEL_READ,
+                )
+                if pull_request_store is None:
+                    return None
+                return pull_request_store.list_page(session_id, limit=limit, after_url=after)
+
         try:
-            page = await asyncio.to_thread(
-                pull_request_store.list_page, session_id, limit=limit, after_url=after
-            )
+            page = await asyncio.to_thread(_read_pull_requests)
         except LookupError as exc:
             raise HTTPException(
                 status_code=400, detail="`after` is not a pull request linked to this session"
             ) from exc
+        if page is None:
+            return SessionPullRequestList()
         return server_prs.list_page(page)
 
     @router.delete("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)

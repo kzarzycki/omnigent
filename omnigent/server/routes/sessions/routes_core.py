@@ -125,7 +125,10 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.routes._auth_helpers import SessionAccess
+from omnigent.server.routes._auth_helpers import (
+    SessionAccess,
+    require_access_and_level_sync,
+)
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
 )
@@ -2857,8 +2860,11 @@ def register_core_routes(
         user_id = _get_user_id(request, auth_provider)
 
         # One read burst over a single pool checkout: authorization, the
-        # conversation row, the bound agent row and the side-chat owner
-        # grant, each reused by the snapshot instead of re-read.
+        # conversation row, the bound agent row, overlays, and the side-chat
+        # owner grant, each reused by the snapshot instead of re-read.
+        host_store = getattr(request.app.state, "host_store", None)
+        sandbox_config = getattr(request.app.state, "sandbox_config", None)
+
         def _read_inputs() -> tuple[
             SessionAccess, Conversation, Agent | None, bool, SnapshotReads
         ]:
@@ -2876,6 +2882,13 @@ def register_core_routes(
                     include_items=include_items,
                     include_usage=include_usage,
                     liveness_lookup=liveness_lookup if include_liveness else None,
+                    host_store=host_store,
+                    sandbox_config=sandbox_config,
+                    include_host_for_resume=True,
+                    include_pending_elicitations=True,
+                    permission_store=permission_store,
+                    viewer_id=user_id,
+                    include_families=True,
                 )
                 return access, conv, agent, _side_chat_allowed_sync(user_id, conv), extras
 
@@ -2894,8 +2907,8 @@ def register_core_routes(
             include_usage=include_usage,
             runner_exit_reports=runner_exit_reports,
             refresh_state=refresh_state,
-            host_store=getattr(request.app.state, "host_store", None),
-            sandbox_config=getattr(request.app.state, "sandbox_config", None),
+            host_store=host_store,
+            sandbox_config=sandbox_config,
             viewer_id=user_id,
             request=request,
             prefetched=extras,
@@ -2938,14 +2951,20 @@ def register_core_routes(
         """
         response.headers["Cache-Control"] = "no-store"
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None:
-            raise _session_not_found()
+
+        def _read_labels_conv() -> Conversation:
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = access.conversation
+                if conv is None:
+                    conv = conversation_store.get_conversation(session_id)
+                if conv is None:
+                    raise _session_not_found()
+                return conv
+
+        conv = await asyncio.to_thread(_read_labels_conv)
         return SessionLabelsResponse(
             id=conv.id,
             # Collapse per-user pin keys for this caller (never leak another
@@ -3363,12 +3382,6 @@ def register_core_routes(
             return {}
         return comment_store.get_comments_fingerprints(conv_ids)
 
-    async def _comments_fingerprints_for(
-        conv_ids: list[str],
-    ) -> dict[str, CommentsFingerprint]:
-        """Threaded :func:`_comments_fingerprints_sync` for the updates stream."""
-        return await asyncio.to_thread(_comments_fingerprints_sync, conv_ids)
-
     pull_request_store = server_prs.open_store(conversation_store)
 
     def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
@@ -3389,25 +3402,6 @@ def register_core_routes(
             rollback_shared_reads()
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
-
-    async def _pull_requests_for(
-        conv_ids: list[str],
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """
-        Batch-fetch each session's first linked pull request in one query.
-
-        Shared by the ``GET /v1/sessions`` page builder and
-        ``WS /v1/sessions/updates``, so a PR the host reports reaches the
-        sidebar and canvas through the stream's diff. Listed sessions the
-        server hasn't imported, or whose first open PR is stale, are
-        refreshed from their runner or host in the background.
-
-        :param conv_ids: Session ids to summarize, e.g. ``["conv_abc123"]``.
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced; the map is empty without PR storage.
-        """
-        summaries = await asyncio.to_thread(_pull_request_summaries_sync, conv_ids)
-        return _pull_requests_from_summaries(summaries)
 
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
@@ -3465,63 +3459,96 @@ def register_core_routes(
         """
         if not watched:
             return []
-        if permission_store is not None:
-            perms_by_conv = await asyncio.to_thread(permission_store.list_for_sessions, watched)
-            user_is_admin = (
-                await asyncio.to_thread(permission_store.is_admin, user_id)
-                if user_id is not None
-                else False
-            )
-            accessible = [
-                cid
-                for cid in watched
-                if _permission_level_from_grants(
-                    user_id, perms_by_conv.get(cid, []), user_is_admin
+
+        def _read_watched() -> (
+            tuple[
+                list[Conversation],
+                dict[str, SessionFamily],
+                dict[str, list[SessionPermission]],
+                bool,
+                dict[str, Agent],
+                dict[str, list[str]],
+                dict[str, CommentsFingerprint],
+                dict[str, SessionSummary],
+                dict[str, SessionLiveness] | None,
+            ]
+            | None
+        ):
+            # One read-only burst over a single pool checkout per engine for the
+            # whole watch-set rescan (access, rows, families, enrichments, liveness).
+            with shared_read_scope():
+                if permission_store is not None:
+                    perms_by_conv = permission_store.list_for_sessions(watched)
+                    user_is_admin = (
+                        permission_store.is_admin(user_id) if user_id is not None else False
+                    )
+                    accessible = [
+                        cid
+                        for cid in watched
+                        if _permission_level_from_grants(
+                            user_id, perms_by_conv.get(cid, []), user_is_admin
+                        )
+                        is not None
+                    ]
+                else:
+                    perms_by_conv = {}
+                    user_is_admin = False
+                    accessible = list(watched)
+                if not accessible:
+                    return None
+                by_id = conversation_store.get_conversations(accessible)
+                convs = [
+                    conv
+                    for cid in accessible
+                    if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
+                ]
+                if not convs:
+                    return None
+                from omnigent.server.session_families import project_families
+
+                convs, family_info = project_families(
+                    conversation_store, permission_store, convs, user_id
                 )
-                is not None
-            ]
-        else:
-            perms_by_conv = {}
-            user_is_admin = False
-            accessible = list(watched)
-        if not accessible:
+                conv_ids = [c.id for c in convs]
+                agents_by_id = _session_agents(convs)
+                child_ids_by_parent = conversation_store.list_child_conversation_ids_by_parent(
+                    conv_ids
+                )
+                comments_fingerprints = _comments_fingerprints_sync(conv_ids)
+                pull_request_summaries = _pull_request_summaries_sync(conv_ids)
+                liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+                return (
+                    convs,
+                    family_info,
+                    perms_by_conv,
+                    user_is_admin,
+                    agents_by_id,
+                    child_ids_by_parent,
+                    comments_fingerprints,
+                    pull_request_summaries,
+                    liveness,
+                )
+
+        watched_reads = await asyncio.to_thread(_read_watched)
+        if watched_reads is None:
             return []
-
-        def _load_sessions(ids: list[str]) -> list[Conversation]:
-            """Bulk-load the accessible conversations that are sessions
-            (non-null ``agent_id``) in one batched store call, preserving
-            the caller's id order for deterministic output."""
-            by_id = conversation_store.get_conversations(ids)
-            return [
-                conv
-                for cid in ids
-                if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
-            ]
-
-        convs = await asyncio.to_thread(_load_sessions, accessible)
-        if not convs:
-            return []
-        from omnigent.server.session_families import project_families
-
-        convs, family_info = await asyncio.to_thread(
-            project_families, conversation_store, permission_store, convs, user_id
-        )
-        conv_ids = [c.id for c in convs]
         (
-            agent_metadata,
+            convs,
+            family_info,
+            perms_by_conv,
+            user_is_admin,
+            agents_by_id,
             child_ids_by_parent,
             comments_fingerprints,
-            pull_requests,
-        ) = await asyncio.gather(
-            asyncio.to_thread(_session_agent_metadata, convs),
-            asyncio.to_thread(
-                conversation_store.list_child_conversation_ids_by_parent,
-                conv_ids,
-            ),
-            _comments_fingerprints_for(conv_ids),
-            _pull_requests_for(conv_ids),
+            pull_request_summaries,
+            liveness,
+        ) = watched_reads
+        conv_ids = [c.id for c in convs]
+        # Harness resolution may load agent bundles, so it runs after the scope closes.
+        agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
+            _session_agent_metadata, convs, agents_by_id
         )
-        agent_names_by_id, harnesses_by_id = agent_metadata
+        pull_requests = _pull_requests_from_summaries(pull_request_summaries)
         open_questions.restore(convs)
         pending_counts = pending_elicitations.counts_for(conv_ids)
         items = [
@@ -3545,7 +3572,7 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        await _apply_liveness_to_items(items, liveness_lookup)
+        await _apply_liveness_to_items(items, liveness_lookup, prefetched=liveness)
         # Full-row dumps (every field, nulls included) — NOT exclude_none. The
         # stream is a diff source: the client overlays these onto its cached
         # rows, so a field that cleared to null must arrive as an explicit null
