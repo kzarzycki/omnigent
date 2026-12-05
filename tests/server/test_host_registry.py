@@ -786,3 +786,124 @@ def test_host_capabilities_are_cleared_on_deregister() -> None:
     assert registry.deregister("host_caps") is True
 
     assert registry.host_capabilities("host_caps") is None
+
+
+def test_voice_capable_hosts_enforces_workspace_availability_owner_and_priority() -> None:
+    """Voice lookup enforces workspace, probed True state, owner, and non-managed order."""
+    from omnigent.host.frames import CAP_VOICE_CONVERSATION
+    from omnigent.server.host_registry import RESERVED_USER_LOCAL
+
+    registry = HostRegistry()
+
+    def _voice_hello(voice_available: bool | None) -> HostHelloFrame:
+        hello = _make_hello()
+        hello.capabilities = [CAP_VOICE_CONVERSATION]
+        hello.voice_available = voice_available
+        return hello
+
+    # Workspace isolation + voice_available=True guard (None/False excluded).
+    ws_a = registry.register(
+        "host_ws_a",
+        FakeWebSocket(),
+        _voice_hello(True),
+        owner="alice",
+        workspace_id="ws-a",
+    )
+    ws_b = registry.register(
+        "host_ws_b",
+        FakeWebSocket(),
+        _voice_hello(True),
+        owner="alice",
+        workspace_id="ws-b",
+    )
+    unprobed = registry.register(
+        "host_unprobed",
+        FakeWebSocket(),
+        _voice_hello(None),
+        owner="alice",
+        workspace_id="ws-a",
+    )
+    unavailable = registry.register(
+        "host_false",
+        FakeWebSocket(),
+        _voice_hello(False),
+        owner="alice",
+        workspace_id="ws-a",
+    )
+    managed = registry.register(
+        "host_managed",
+        FakeWebSocket(),
+        _voice_hello(True),
+        owner="alice",
+        workspace_id="ws-a",
+        registered_with_managed_token=True,
+    )
+    ws_a.last_frame_monotonic = 100.0
+    managed.last_frame_monotonic = 200.0
+    ws_b.last_frame_monotonic = 300.0
+    unprobed.last_frame_monotonic = 400.0
+    unavailable.last_frame_monotonic = 500.0
+
+    ws_a_hosts = registry.voice_capable_hosts_for_user(
+        "alice", auth_enabled=True, workspace_id="ws-a"
+    )
+    assert [c.host_id for c in ws_a_hosts] == ["host_ws_a", "host_managed"]
+    # Explicit preferred_host_id still wins over non-managed ranking.
+    preferred_managed = registry.voice_capable_hosts_for_user(
+        "alice",
+        auth_enabled=True,
+        preferred_host_id="host_managed",
+        workspace_id="ws-a",
+    )
+    assert [c.host_id for c in preferred_managed] == ["host_managed", "host_ws_a"]
+
+    # Auth-disabled mode returns local/unowned hosts only, never another named owner's host.
+    local_registry = HostRegistry()
+    local_registry.register(
+        "host_local", FakeWebSocket(), _voice_hello(True), owner=RESERVED_USER_LOCAL
+    )
+    local_registry.register("host_none", FakeWebSocket(), _voice_hello(True), owner=None)
+    local_registry.register("host_named", FakeWebSocket(), _voice_hello(True), owner="alice")
+    local_hosts = local_registry.voice_capable_hosts_for_user(None, auth_enabled=False)
+    assert {c.host_id for c in local_hosts} == {"host_local", "host_none"}
+
+
+@pytest.mark.asyncio
+async def test_voice_rpcs_and_events_fail_on_host_replacement_and_deregister() -> None:
+    """Replacing or deregistering a host immediately fails pending voice RPCs and closes calls."""
+    loop = asyncio.get_running_loop()
+    registry = HostRegistry()
+
+    old_conn = registry.register("host_voice", FakeWebSocket(), _make_hello(), owner="alice")
+    start_fut = loop.create_future()
+    speak_fut = loop.create_future()
+    stop_fut = loop.create_future()
+    events_q: asyncio.Queue = asyncio.Queue()
+    old_conn.pending_voice_starts["r1"] = start_fut
+    old_conn.pending_voice_speaks["r2"] = speak_fut
+    old_conn.pending_voice_stops["r3"] = stop_fut
+    old_conn.voice_events["v1"] = events_q
+
+    # Registering a replacement connection for the same host_id fails the old connection's calls.
+    new_conn = registry.register("host_voice", FakeWebSocket(), _make_hello(), owner="alice")
+    for fut in (start_fut, speak_fut, stop_fut):
+        assert fut.done()
+        with pytest.raises(ConnectionError):
+            fut.result()
+    closed_event = events_q.get_nowait()
+    assert closed_event.voice_id == "v1"
+    assert closed_event.event == "closed"
+    assert closed_event.reason == "host 'host_voice' disconnected"
+
+    # Deregistering the active connection does the same.
+    start_fut2 = loop.create_future()
+    events_q2: asyncio.Queue = asyncio.Queue()
+    new_conn.pending_voice_starts["r4"] = start_fut2
+    new_conn.voice_events["v2"] = events_q2
+    assert registry.deregister("host_voice", conn=new_conn) is True
+    assert start_fut2.done()
+    with pytest.raises(ConnectionError):
+        start_fut2.result()
+    closed_event2 = events_q2.get_nowait()
+    assert closed_event2.voice_id == "v2"
+    assert closed_event2.event == "closed"

@@ -10,7 +10,9 @@ import pytest
 
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
+    CAP_VOICE_CONVERSATION,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+    HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     SERVER_CAP_TMUX_READINESS,
     WORKSPACE_MISSING_ERROR_CODE,
@@ -81,6 +83,13 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostVoiceEventFrame,
+    HostVoiceSpeakFrame,
+    HostVoiceSpeakResultFrame,
+    HostVoiceStartFrame,
+    HostVoiceStartResultFrame,
+    HostVoiceStopFrame,
+    HostVoiceStopResultFrame,
     ImportLocalSessionChunkAssembler,
     ImportSessionChunkingUnsupportedError,
     classify_launch_refusal,
@@ -3407,3 +3416,79 @@ def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     assert hello.recover_interrupted_sessions is False
     hello.recover_interrupted_sessions = True
     assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        HostVoiceStartFrame(
+            request_id="req_vs",
+            voice_id="voice_1",
+            sdp="v=0\r\n",
+            prompt="You are the voice interface.",
+            idle_timeout_s=300.0,
+        ),
+        HostVoiceStartResultFrame(
+            request_id="req_vs",
+            voice_id="voice_1",
+            status="ok",
+            sdp="v=0\r\nanswer",
+        ),
+        HostVoiceStartResultFrame(
+            request_id="req_vs",
+            voice_id="voice_1",
+            status="failed",
+            error="Codex timed out",
+            error_code="timeout",
+        ),
+        HostVoiceSpeakFrame(request_id="req_sp", voice_id="voice_1", text="Hello there"),
+        HostVoiceSpeakResultFrame(request_id="req_sp", voice_id="voice_1", status="ok"),
+        HostVoiceSpeakResultFrame(
+            request_id="req_sp",
+            voice_id="voice_1",
+            status="failed",
+            error="Voice session is not active.",
+        ),
+        HostVoiceStopFrame(request_id="req_st", voice_id="voice_1"),
+        HostVoiceStopResultFrame(request_id="req_st", voice_id="voice_1", status="ok"),
+        HostVoiceEventFrame(voice_id="voice_1", event="handoff", transcript="Summarize changes"),
+        HostVoiceEventFrame(voice_id="voice_1", event="closed", reason="idle_timeout"),
+    ],
+)
+def test_voice_frames_round_trip(frame: object) -> None:
+    assert CAP_VOICE_CONVERSATION in HOST_CAPABILITIES
+    assert decode_host_frame(encode_host_frame(frame)) == frame  # type: ignore[arg-type]
+
+
+def test_voice_available_flag_on_hello_and_readiness_frames() -> None:
+    legacy_hello = decode_host_frame(
+        json.dumps(
+            {
+                "kind": "host.hello",
+                "version": "1.0.0",
+                "frame_protocol_version": 1,
+                "name": "legacy-host",
+            }
+        )
+    )
+    assert isinstance(legacy_hello, HostHelloFrame)
+    assert legacy_hello.voice_available is None
+
+    for value in (True, False):
+        hello = HostHelloFrame(
+            version="1.0.0",
+            frame_protocol_version=1,
+            name="voice-host",
+            voice_available=value,
+        )
+        decoded_hello = decode_host_frame(encode_host_frame(hello))
+        assert isinstance(decoded_hello, HostHelloFrame)
+        assert decoded_hello.voice_available is value
+
+        readiness = HostHarnessReadinessFrame(
+            configured_harnesses={"codex": True},
+            voice_available=value,
+        )
+        decoded_readiness = decode_host_frame(encode_host_frame(readiness))
+        assert isinstance(decoded_readiness, HostHarnessReadinessFrame)
+        assert decoded_readiness.voice_available is value

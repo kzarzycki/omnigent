@@ -2612,3 +2612,78 @@ async def test_external_host_token_mint_connect_revoke_and_scope(db_uri: str) ->
     await retry_comm.send_input({"type": "websocket.connect"})
     retry_closed = await retry_comm.receive_output(timeout=budget(1.0))
     assert retry_closed["type"] == "websocket.close"
+
+
+async def test_host_tunnel_updates_voice_availability_and_routes_voice_frames(db_uri: str) -> None:
+    """Host tunnel tracks voice_available on hello/readiness and routes voice frames."""
+    from omnigent.host.frames import (
+        CAP_VOICE_CONVERSATION,
+        HostHarnessReadinessFrame,
+        HostHelloFrame,
+        HostVoiceEventFrame,
+        HostVoiceSpeakResultFrame,
+        HostVoiceStartResultFrame,
+        HostVoiceStopResultFrame,
+        encode_host_frame,
+    )
+
+    host_store = HostStore(db_uri)
+    registry = HostRegistry()
+    app = FastAPI()
+    app.include_router(create_host_tunnel_router(registry, host_store), prefix="/v1")
+
+    host_id = "7777777788889999aaaabbbbccccdddd"
+    comm = ApplicationCommunicator(app, _websocket_scope(f"/v1/hosts/{host_id}/tunnel"))
+    await comm.send_input({"type": "websocket.connect"})
+    accepted = await comm.receive_output(timeout=budget(1.0))
+    assert accepted["type"] == "websocket.accept"
+
+    hello = HostHelloFrame(
+        version="0.24.0",
+        frame_protocol_version=1,
+        name="voice-box",
+        capabilities=[CAP_VOICE_CONVERSATION],
+        voice_available=False,
+    )
+    await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(hello)})
+    await wait_for_tunnel_registration(comm, registry, host_id)
+    conn = registry.get(host_id)
+    assert conn is not None
+    assert conn.hello.voice_available is False
+    assert registry.voice_capable_hosts_for_user(None, auth_enabled=False) == []
+
+    # Readiness refresh flips voice_available to True.
+    readiness = HostHarnessReadinessFrame(
+        configured_harnesses={"codex": True},
+        voice_available=True,
+    )
+    await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(readiness)})
+    await poll_until_async(lambda: conn.hello.voice_available is True, timeout_s=budget(2.0))
+    assert registry.voice_capable_hosts_for_user(None, auth_enabled=False) == [conn]
+
+    # Voice result & event frames route to their pending futures/queues.
+    loop = asyncio.get_running_loop()
+    start_fut: asyncio.Future[HostVoiceStartResultFrame] = loop.create_future()
+    speak_fut: asyncio.Future[HostVoiceSpeakResultFrame] = loop.create_future()
+    stop_fut: asyncio.Future[HostVoiceStopResultFrame] = loop.create_future()
+    events: asyncio.Queue[HostVoiceEventFrame] = asyncio.Queue()
+    conn.pending_voice_starts["req-start"] = start_fut
+    conn.pending_voice_speaks["req-speak"] = speak_fut
+    conn.pending_voice_stops["req-stop"] = stop_fut
+    conn.voice_events["v-1"] = events
+
+    for frame in (
+        HostVoiceStartResultFrame(request_id="req-start", voice_id="v-1", status="ok", sdp="ans"),
+        HostVoiceEventFrame(voice_id="v-1", event="handoff", transcript="hello"),
+        HostVoiceSpeakResultFrame(request_id="req-speak", voice_id="v-1", status="ok"),
+        HostVoiceStopResultFrame(request_id="req-stop", voice_id="v-1", status="ok"),
+    ):
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(frame)})
+
+    assert (await asyncio.wait_for(start_fut, timeout=budget(2.0))).sdp == "ans"
+    assert (await asyncio.wait_for(events.get(), timeout=budget(2.0))).transcript == "hello"
+    assert (await asyncio.wait_for(speak_fut, timeout=budget(2.0))).status == "ok"
+    assert (await asyncio.wait_for(stop_fut, timeout=budget(2.0))).status == "ok"
+
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(_wait_deregistered(registry, host_id), timeout=budget(2.0))

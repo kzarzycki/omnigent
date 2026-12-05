@@ -43,6 +43,7 @@ from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
+    CAP_VOICE_CONVERSATION,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
@@ -52,12 +53,17 @@ from omnigent.host.frames import (
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
     HostSkillsResultFrame,
+    HostVoiceEventFrame,
+    HostVoiceSpeakResultFrame,
+    HostVoiceStartResultFrame,
+    HostVoiceStopResultFrame,
     HostWorkspaceReplyFrame,
     encode_host_frame,
 )
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.host_capabilities import normalize_capability_tags
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
 
 if TYPE_CHECKING:
@@ -247,6 +253,32 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         conn.pending_harness_logouts,
     ):
         _fail_pending_inventory(pending, conn.host_id)
+
+
+def deliver_voice_event(conn: HostConnection, frame: HostVoiceEventFrame) -> None:
+    """Deliver an asynchronous voice event to the active call's queue; drop if unknown."""
+    events = conn.voice_events.get(frame.voice_id)
+    if events is not None:
+        events.put_nowait(frame)
+
+
+def _fail_pending_voice_rpcs(conn: HostConnection) -> None:
+    """Fail voice RPC waiters and close active host voice streams when a tunnel disappears."""
+    for pending in (
+        conn.pending_voice_starts,
+        conn.pending_voice_speaks,
+        conn.pending_voice_stops,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+    while conn.voice_events:
+        voice_id, events = conn.voice_events.popitem()
+        events.put_nowait(
+            HostVoiceEventFrame(
+                voice_id=voice_id,
+                event="closed",
+                reason=f"host '{conn.host_id}' disconnected",
+            )
+        )
 
 
 def update_harness_accounts(conn: HostConnection, accounts: HarnessAccounts) -> None:
@@ -651,6 +683,18 @@ class HostConnection:
     pending_import_local: dict[str, asyncio.Queue[tuple[str, dict[str, Any]]]] = field(
         default_factory=dict,
     )
+    pending_voice_starts: dict[str, asyncio.Future[HostVoiceStartResultFrame]] = field(
+        default_factory=dict,
+    )
+    pending_voice_speaks: dict[str, asyncio.Future[HostVoiceSpeakResultFrame]] = field(
+        default_factory=dict,
+    )
+    pending_voice_stops: dict[str, asyncio.Future[HostVoiceStopResultFrame]] = field(
+        default_factory=dict,
+    )
+    voice_events: dict[str, asyncio.Queue[HostVoiceEventFrame]] = field(
+        default_factory=dict,
+    )
 
     def enqueue(self, data: str, *, app_ping_ts: int | None = None) -> None:
         """Queue a frame on the socket loop, retaining local timing metadata."""
@@ -862,6 +906,7 @@ class HostRegistry:
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
+                _fail_pending_voice_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -924,6 +969,7 @@ class HostRegistry:
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
+        _fail_pending_voice_rpcs(removed)
         return True
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:
@@ -964,6 +1010,52 @@ class HostRegistry:
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
         with self._lock:
             return [hid for (ws, hid) in self._hosts if ws == ws_id]
+
+    def voice_capable_hosts_for_user(
+        self,
+        user_id: str | None,
+        *,
+        auth_enabled: bool,
+        preferred_host_id: str | None = None,
+        workspace_id: int | None = None,
+    ) -> list[HostConnection]:
+        """Return online hosts owned by *user_id* that advertise voice support.
+
+        Strict multi-user isolation: when *auth_enabled* is true, an
+        unauthenticated caller (``user_id is None``) sees no hosts and a user
+        only ever sees hosts whose tunnel owner matches ``user_id``.
+        """
+        if auth_enabled and not user_id:
+            return []
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        preferred = _canonical_host_id(preferred_host_id) if preferred_host_id else None
+        matches: list[HostConnection] = []
+        with self._lock:
+            for (ws, _hid), conn in self._hosts.items():
+                if ws != ws_id:
+                    continue
+                if auth_enabled:
+                    if conn.owner != user_id:
+                        continue
+                else:
+                    if conn.owner not in (None, RESERVED_USER_LOCAL) and (
+                        user_id is None or conn.owner != user_id
+                    ):
+                        continue
+                if (
+                    CAP_VOICE_CONVERSATION in conn.hello.capabilities
+                    and conn.hello.voice_available is True
+                ):
+                    matches.append(conn)
+        matches.sort(
+            key=lambda conn: (
+                0 if (preferred is not None and conn.host_id == preferred) else 1,
+                1 if conn.registered_with_managed_token else 0,
+                -conn.last_frame_monotonic,
+                conn.host_id,
+            )
+        )
+        return matches
 
     def is_host_telemetry_opted_out(self, host_id: str, workspace_id: int | None = None) -> bool:
         """Return whether the host has opted out of telemetry.

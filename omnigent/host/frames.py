@@ -111,6 +111,8 @@ CAP_TEXT_FILE_RANGES = "text_file_ranges"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host can run Codex realtime voice sessions over ``host.voice_*`` frames:
+CAP_VOICE_CONVERSATION = "voice_conversation"
 # Added to the hello only on a host whose owner configured an updater
 # (`OMNIGENT_HOST_UPDATER`): the host can run it when asked to update.
 CAP_SELF_UPDATE = "self_update"
@@ -144,6 +146,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_LONG_SESSION_MESSAGES,
     CAP_TEXT_FILE_RANGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_VOICE_CONVERSATION,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -329,6 +332,13 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_SESSION = "host.import_local_session"
     IMPORT_LOCAL_SESSION_CHUNK = "host.import_local_session_chunk"
     IMPORT_LOCAL_DONE = "host.import_local_done"
+    VOICE_START = "host.voice_start"
+    VOICE_START_RESULT = "host.voice_start_result"
+    VOICE_SPEAK = "host.voice_speak"
+    VOICE_SPEAK_RESULT = "host.voice_speak_result"
+    VOICE_STOP = "host.voice_stop"
+    VOICE_STOP_RESULT = "host.voice_stop_result"
+    VOICE_EVENT = "host.voice_event"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -410,6 +420,7 @@ class HostHelloFrame:
     recover_interrupted_sessions: bool = False
     home_dir: str | None = None
     default_agent: str | None = None
+    voice_available: bool | None = None
 
 
 @dataclass
@@ -450,6 +461,7 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    voice_available: bool | None = None
 
 
 # How often a host reports its resources. The server marks a report older than
@@ -1865,6 +1877,76 @@ class HostImportLocalDoneFrame:
     failures: list[_JsonObject] = field(default_factory=list)
 
 
+@dataclass
+class HostVoiceStartFrame:
+    """Server → host: start a Codex realtime voice session on this host."""
+
+    request_id: str
+    voice_id: str
+    sdp: str
+    prompt: str
+    idle_timeout_s: float = 900.0
+
+
+@dataclass
+class HostVoiceStartResultFrame:
+    """Host → server: SDP answer or failure for a voice start request."""
+
+    request_id: str
+    voice_id: str
+    status: str
+    sdp: str | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+
+@dataclass
+class HostVoiceSpeakFrame:
+    """Server → host: speak a reply on an active host voice session."""
+
+    request_id: str
+    voice_id: str
+    text: str
+
+
+@dataclass
+class HostVoiceSpeakResultFrame:
+    """Host → server: outcome of a voice speak request."""
+
+    request_id: str
+    voice_id: str
+    status: str
+    error: str | None = None
+
+
+@dataclass
+class HostVoiceStopFrame:
+    """Server → host: stop and clean up an active host voice session."""
+
+    request_id: str
+    voice_id: str
+
+
+@dataclass
+class HostVoiceStopResultFrame:
+    """Host → server: outcome of a voice stop request."""
+
+    request_id: str
+    voice_id: str
+    status: str
+    error: str | None = None
+
+
+@dataclass
+class HostVoiceEventFrame:
+    """Host → server: asynchronous event from a live host voice session."""
+
+    voice_id: str
+    event: str
+    transcript: str | None = None
+    reason: str | None = None
+
+
 HostFrame = (
     HostRecoverSessionsFrame
     | HostHelloFrame
@@ -1939,6 +2021,13 @@ HostFrame = (
     | HostImportLocalSessionFrame
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
+    | HostVoiceStartFrame
+    | HostVoiceStartResultFrame
+    | HostVoiceSpeakFrame
+    | HostVoiceSpeakResultFrame
+    | HostVoiceStopFrame
+    | HostVoiceStopResultFrame
+    | HostVoiceEventFrame
 )
 
 
@@ -2041,6 +2130,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
                 "home_dir": frame.home_dir,
                 "default_agent": frame.default_agent,
+                **(
+                    {"voice_available": frame.voice_available}
+                    if frame.voice_available is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -2059,6 +2153,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                **(
+                    {"voice_available": frame.voice_available}
+                    if frame.voice_available is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostResourcesFrame):
@@ -2799,6 +2898,76 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "failures": frame.failures,
             }
         )
+    if isinstance(frame, HostVoiceStartFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_START.value,
+                "request_id": frame.request_id,
+                "voice_id": frame.voice_id,
+                "sdp": frame.sdp,
+                "prompt": frame.prompt,
+                "idle_timeout_s": frame.idle_timeout_s,
+            }
+        )
+    if isinstance(frame, HostVoiceStartResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_START_RESULT.value,
+                "request_id": frame.request_id,
+                "voice_id": frame.voice_id,
+                "status": frame.status,
+                "sdp": frame.sdp,
+                "error": frame.error,
+                "error_code": frame.error_code,
+            }
+        )
+    if isinstance(frame, HostVoiceSpeakFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_SPEAK.value,
+                "request_id": frame.request_id,
+                "voice_id": frame.voice_id,
+                "text": frame.text,
+            }
+        )
+    if isinstance(frame, HostVoiceSpeakResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_SPEAK_RESULT.value,
+                "request_id": frame.request_id,
+                "voice_id": frame.voice_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostVoiceStopFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_STOP.value,
+                "request_id": frame.request_id,
+                "voice_id": frame.voice_id,
+            }
+        )
+    if isinstance(frame, HostVoiceStopResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_STOP_RESULT.value,
+                "request_id": frame.request_id,
+                "voice_id": frame.voice_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostVoiceEventFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.VOICE_EVENT.value,
+                "voice_id": frame.voice_id,
+                "event": frame.event,
+                "transcript": frame.transcript,
+                "reason": frame.reason,
+            }
+        )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
 
 
@@ -3313,6 +3482,55 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.VOICE_START:
+            return HostVoiceStartFrame(
+                request_id=_required_str(msg, "request_id"),
+                voice_id=_required_str(msg, "voice_id"),
+                sdp=_required_str(msg, "sdp"),
+                prompt=_required_str(msg, "prompt"),
+                idle_timeout_s=_optional_positive_float(msg, "idle_timeout_s") or 900.0,
+            )
+        case HostFrameKind.VOICE_START_RESULT:
+            return HostVoiceStartResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                voice_id=_required_str(msg, "voice_id"),
+                status=_required_str(msg, "status"),
+                sdp=_optional_nullable_str(msg, "sdp"),
+                error=_optional_nullable_str(msg, "error"),
+                error_code=_optional_nullable_str(msg, "error_code"),
+            )
+        case HostFrameKind.VOICE_SPEAK:
+            return HostVoiceSpeakFrame(
+                request_id=_required_str(msg, "request_id"),
+                voice_id=_required_str(msg, "voice_id"),
+                text=_required_str(msg, "text"),
+            )
+        case HostFrameKind.VOICE_SPEAK_RESULT:
+            return HostVoiceSpeakResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                voice_id=_required_str(msg, "voice_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.VOICE_STOP:
+            return HostVoiceStopFrame(
+                request_id=_required_str(msg, "request_id"),
+                voice_id=_required_str(msg, "voice_id"),
+            )
+        case HostFrameKind.VOICE_STOP_RESULT:
+            return HostVoiceStopResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                voice_id=_required_str(msg, "voice_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.VOICE_EVENT:
+            return HostVoiceEventFrame(
+                voice_id=_required_str(msg, "voice_id"),
+                event=_required_str(msg, "event"),
+                transcript=_optional_nullable_str(msg, "transcript"),
+                reason=_optional_nullable_str(msg, "reason"),
+            )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
 
@@ -3351,6 +3569,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
         home_dir=_optional_nullable_str(msg, "home_dir"),
         default_agent=_optional_nullable_str(msg, "default_agent"),
+        voice_available=_optional_nullable_bool(msg, "voice_available"),
     )
 
 
@@ -3370,6 +3589,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         configured_harnesses=configured_harnesses,
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        voice_available=_optional_nullable_bool(msg, "voice_available"),
     )
 
 
@@ -4348,6 +4568,16 @@ def _optional_bool(msg: _JsonObject, key: str) -> bool:
         return False
     if not isinstance(val, bool):
         raise ValueError(f"frame field must be a bool: {key!r}")
+    return val
+
+
+def _optional_nullable_bool(msg: _JsonObject, key: str) -> bool | None:
+    """Extract an optional nullable boolean field, ``None`` when absent or null."""
+    val = msg.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ValueError(f"frame field must be a bool or null: {key!r}")
     return val
 
 
