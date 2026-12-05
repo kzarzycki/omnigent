@@ -42,6 +42,7 @@ import asyncio
 import contextvars
 import functools
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -105,6 +106,21 @@ _child_activity_lock = threading.Lock()
 # Never erased by clear_runner_liveness — only configure() resets it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
 _last_liveness_stamp: dict[str, int] = {}
+# Last epoch-second write enqueued per (workspace, runner_id), used to debounce
+# redundant heartbeat DB writes; evicted on clear_runner_liveness or write failure.
+_last_liveness_enqueued: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_RUNNER_LIVENESS_WRITE_INTERVAL_ENV = "OMNIGENT_RUNNER_LIVENESS_WRITE_INTERVAL_S"
+_DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S = 20
+
+
+def _runner_liveness_write_interval_s() -> int:
+    raw = os.environ.get(_RUNNER_LIVENESS_WRITE_INTERVAL_ENV)
+    if raw is None:
+        return _DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return _DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S
 
 
 def configure(
@@ -133,6 +149,7 @@ def configure(
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
+    _last_liveness_enqueued.clear()
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
@@ -750,31 +767,70 @@ def persist_blocked_on(session_id: str, blocked_on: str | None) -> None:
     )
 
 
-def touch_runner_liveness(runner_ids: list[str]) -> None:
+def _write_runner_liveness(
+    store: ConversationStore, runner_ids: list[str], now: int, force: bool = False
+) -> None:
+    if force:
+        try:
+            store.touch_runner_liveness(runner_ids, now, force=True)  # type: ignore[call-arg]
+            return
+        except TypeError:
+            pass
+    store.touch_runner_liveness(runner_ids, now)
+
+
+def touch_runner_liveness(runner_ids: list[str], *, force: bool = False) -> None:
     """
     Stamp ``runner_last_seen`` (now) for sessions bound to live runners.
 
     Called on the tunnel-holding replica: once on runner-tunnel connect,
     then every ping interval from that tunnel's own ping loop
-    (``runner_tunnel._ping_loop``). Re-stamping from the per-connection
-    ping loop — rather than a central lifespan sweep over the whole
-    registry — keeps the write inside the tunnel handler's
-    ``workspace_scope``, so the row's ``workspace_id`` filter resolves to
-    the owning workspace on a multi-tenant replica. It mirrors how the
-    host tunnel refreshes ``host_store.heartbeat`` from its ping loop.
+    (``runner_tunnel._ping_loop``). Debounces redundant DB writes per runner
+    within :data:`_DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S` unless *force*
+    is ``True``.
 
     Also records the stamp in :func:`last_liveness_stamp`, so a later
     disconnect on this same replica can tell its own writes apart from a
     fresher one another replica made after the runner re-tunnelled there.
 
     :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
+    :param force: When ``True``, bypass the per-runner write debounce.
     """
     if _store is None or not runner_ids:
         return
     now = int(time.time())
-    for runner_id in runner_ids:
+    unique_ids = list(dict.fromkeys(runner_ids))
+    interval_s = _runner_liveness_write_interval_s()
+    if force or interval_s <= 0:
+        due_ids = unique_ids
+    else:
+        due_ids = [
+            rid
+            for rid in unique_ids
+            if (prev := _last_liveness_enqueued.get(rid)) is None
+            or now < prev
+            or now - prev >= interval_s
+        ]
+        if not due_ids:
+            return
+    for runner_id in due_ids:
         _last_liveness_stamp[runner_id] = now
-    submit("runner_liveness", _store.touch_runner_liveness, list(runner_ids), now)
+        _last_liveness_enqueued[runner_id] = now
+
+    def _evict_enqueued() -> None:
+        for rid in due_ids:
+            if _last_liveness_enqueued.get(rid) == now:
+                _last_liveness_enqueued.pop(rid, None)
+
+    submit(
+        "runner_liveness",
+        _write_runner_liveness,
+        _store,
+        due_ids,
+        now,
+        force,
+        on_failure=_evict_enqueued,
+    )
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:
@@ -792,9 +848,12 @@ async def stamp_runner_liveness(runner_id: str) -> None:
         return
     now = int(time.time())
     _last_liveness_stamp[runner_id] = now
+    _last_liveness_enqueued[runner_id] = now
     try:
-        await asyncio.to_thread(_store.touch_runner_liveness, [runner_id], now)
+        await asyncio.to_thread(_write_runner_liveness, _store, [runner_id], now, force=True)
     except Exception:  # best-effort, like the background stamp
+        if _last_liveness_enqueued.get(runner_id) == now:
+            _last_liveness_enqueued.pop(runner_id, None)
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
 
 
@@ -829,6 +888,7 @@ def clear_runner_liveness(runner_id: str) -> None:
     """
     if _store is None:
         return
+    _last_liveness_enqueued.pop(runner_id, None)
     submit(
         "runner_liveness_clear",
         _store.clear_runner_liveness,

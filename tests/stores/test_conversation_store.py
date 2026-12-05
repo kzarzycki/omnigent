@@ -724,6 +724,60 @@ def test_get_conversations_keys_by_caller_spelling(
     assert result[asked].title == "alpha"
 
 
+def test_touch_runner_liveness_debounces_and_invalidates_on_clear_and_bind(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``touch_runner_liveness`` skips redundant writes inside the debounce window."""
+    conv = conversation_store.create_conversation(title="runner-live")
+    assert conversation_store.set_runner_id(conv.id, "runner_debounce") is True
+
+    updates: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().lower().startswith("update"):
+            updates.append(statement)
+
+    event.listen(conversation_store._engine, "before_cursor_execute", record)
+    try:
+        # First stamp writes to DB.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1000)
+        assert len(updates) == 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1000  # type: ignore[union-attr]
+
+        # Within the 20s debounce window: skipped (0 DB writes).
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1010)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1019)
+        assert len(updates) == 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1000  # type: ignore[union-attr]
+
+        # At the 20s boundary: writes to DB.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1020)
+        assert len(updates) == 2
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1020  # type: ignore[union-attr]
+
+        # force=True bypasses debounce immediately.
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1025, force=True)
+        assert len(updates) == 3
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1025  # type: ignore[union-attr]
+
+        # Binding a new conversation to the same runner invalidates debounce so it gets stamped.
+        conv2 = conversation_store.create_conversation(title="runner-live-2")
+        assert conversation_store.set_runner_id(conv2.id, "runner_debounce") is True
+        updates_before_touch = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1026)
+        assert len(updates) == updates_before_touch + 1
+        assert conversation_store.get_conversation(conv2.id).runner_last_seen == 1026  # type: ignore[union-attr]
+
+        # clear_runner_liveness invalidates debounce so a fast reconnect stamps immediately.
+        conversation_store.clear_runner_liveness("runner_debounce", not_after=1026)
+        updates_before_reconnect = len(updates)
+        conversation_store.touch_runner_liveness(["runner_debounce"], now=1027)
+        assert len(updates) == updates_before_reconnect + 1
+        assert conversation_store.get_conversation(conv.id).runner_last_seen == 1027  # type: ignore[union-attr]
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", record)
+
+
 def test_list_latest_message_items_for_conversations(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

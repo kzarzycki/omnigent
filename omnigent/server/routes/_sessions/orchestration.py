@@ -12797,7 +12797,7 @@ async def _ensure_runner_relay_ready_impl(
     # the tunnel connected has no ``runner_last_seen`` until the next ping; stamp
     # it here so a server recycle in that window cannot read it as orphaned.
     if runner_id is not None:
-        session_live_state.touch_runner_liveness([runner_id])
+        session_live_state.touch_runner_liveness([runner_id], force=True)
     return handle
 
 

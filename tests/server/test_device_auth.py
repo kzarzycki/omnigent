@@ -250,6 +250,64 @@ def test_revoke_is_fail_closed(store: DeviceGrantStore) -> None:
     assert store.get_by_refresh_hash(hash_secret("r1", _KEY)) is None
 
 
+def test_is_revoked_caches_within_ttl_and_invalidates_immediately(
+    store: DeviceGrantStore,
+) -> None:
+    """``is_revoked`` avoids repeated DB reads within TTL and invalidates on revoke/purge."""
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.server.device_grant_store import invalidate_revocation_cache_for_engine
+
+    clock = [100.0]
+    store._revocation_cache_clock = lambda: clock[0]
+
+    g = _new_grant(store)
+    store.approve(g.id, user_id="a@x", now_epoch_seconds=1010)
+    store.redeem_approved(g.id, refresh_token_hash=hash_secret("r1", _KEY), now_epoch_seconds=1011)
+
+    selects: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if statement.lstrip().lower().startswith("select"):
+            selects.append(statement)
+
+    event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        assert store.is_revoked(g.id) is False
+        assert len(selects) == 1
+        # Repeated reads within TTL hit cache with zero DB queries.
+        assert store.is_revoked(g.id) is False
+        assert store.is_revoked(g.id) is False
+        assert len(selects) == 1
+
+        # Workspace isolation: another workspace must not see workspace 0's cached False.
+        with workspace_scope(999):
+            assert store.is_revoked(g.id) is True
+        assert len(selects) == 2
+
+        # Immediate invalidation on revoke — no waiting for TTL.
+        assert store.revoke(g.id) is True
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 3
+
+        # Cached True also avoids DB hits until TTL expires.
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 3
+
+        # Advancing past TTL triggers a fresh DB read.
+        clock[0] += store._revocation_cache_ttl_s + 1.0
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 4
+
+        # Engine-level invalidation (used by user deletion) clears cache immediately.
+        invalidate_revocation_cache_for_engine(store._engine)
+        assert store.is_revoked(g.id) is True
+        assert len(selects) == 5
+    finally:
+        event.remove(store._engine, "before_cursor_execute", record)
+
+
 # ── Route flow (integration) ──────────────────────────────────────
 
 

@@ -651,6 +651,44 @@ def test_touch_records_stamp_and_clear_forwards_it_as_not_after(
     assert session_live_state.last_liveness_stamp("runner_c") == stamp
 
 
+def test_touch_runner_liveness_debounces_without_advancing_not_after(
+    recording_store: _RecordingStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Debounced touches skip store writes and do not advance ``last_liveness_stamp``."""
+    clock = [2000.0]
+    monkeypatch.setattr(session_live_state.time, "time", lambda: clock[0])
+
+    session_live_state.touch_runner_liveness(["runner_d"])
+    _wait_until(lambda: len(recording_store.touches) == 1)
+    assert session_live_state.last_liveness_stamp("runner_d") == 2000
+
+    # Within 20s debounce window: no second store write and stamp stays 2000.
+    clock[0] = 2010.0
+    session_live_state.touch_runner_liveness(["runner_d"])
+    session_live_state.touch_runner_liveness(["runner_e"])
+    _wait_until(lambda: len(recording_store.touches) == 2)
+    assert recording_store.touches == [["runner_d"], ["runner_e"]]
+    assert session_live_state.last_liveness_stamp("runner_d") == 2000
+
+    # force=True bypasses debounce and advances stamp.
+    clock[0] = 2012.0
+    session_live_state.touch_runner_liveness(["runner_d"], force=True)
+    _wait_until(lambda: len(recording_store.touches) == 3)
+    assert recording_store.touches[-1] == ["runner_d"]
+    assert session_live_state.last_liveness_stamp("runner_d") == 2012
+
+    # clear_runner_liveness resets debounce so reconnect writes immediately while
+    # preserving not_after from the previous persisted stamp.
+    session_live_state.clear_runner_liveness("runner_d")
+    clock[0] = 2015.0
+    session_live_state.touch_runner_liveness(["runner_d"])
+    _wait_until(lambda: len(recording_store.touches) == 4 and len(recording_store.clears) == 1)
+    assert recording_store.clears == [("runner_d", 2012)]
+    assert recording_store.touches[-1] == ["runner_d"]
+    assert session_live_state.last_liveness_stamp("runner_d") == 2015
+
+
 def test_unconfigured_module_is_a_no_op() -> None:
     """Without a wired store (runner process, most tests) nothing runs.
 

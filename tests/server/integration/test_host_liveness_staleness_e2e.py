@@ -137,6 +137,8 @@ def _age_host_last_seen(db_uri: str, host_id: str, age_seconds: int) -> None:
     :param host_id: Host whose timestamp to age.
     :param age_seconds: How many seconds in the past to set it.
     """
+    from omnigent.stores.host_store import invalidate_online_cache_for_engine
+
     engine = get_or_create_engine(db_uri)
     with Session(engine) as session:
         session.execute(
@@ -145,6 +147,7 @@ def _age_host_last_seen(db_uri: str, host_id: str, age_seconds: int) -> None:
             .values(updated_at=now_epoch() - age_seconds)
         )
         session.commit()
+    invalidate_online_cache_for_engine(engine)
 
 
 async def test_crashed_host_session_reads_host_offline(

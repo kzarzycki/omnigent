@@ -1068,6 +1068,72 @@ def test_online_host_ids_empty_input_skips_query(host_store: HostStore) -> None:
     assert host_store.online_host_ids([]) == set()
 
 
+def test_online_host_ids_caches_and_invalidates_on_disconnect_and_staleness(
+    host_store: HostStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``online_host_ids`` caches per host, invalidates on offline, and enforces TTL boundary."""
+    from sqlalchemy import event
+
+    from omnigent.stores import host_store as host_store_module
+
+    mono = [100.0]
+    epoch = [now_epoch()]
+    host_store._online_cache_clock = lambda: mono[0]
+    monkeypatch.setattr(host_store_module, "now_epoch", lambda: epoch[0])
+
+    h1 = "2fd786c75c03cfbbec099a6820c08b62"
+    h2 = "1b82e794a2b66c37d902e663a89e0d91"
+    host_store.upsert_on_connect(h1, "host-one", "alice@example.com")
+    host_store.upsert_on_connect(h2, "host-two", "alice@example.com")
+
+    selects: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if statement.lstrip().lower().startswith("select"):
+            selects.append(statement)
+
+    event.listen(host_store._engine, "before_cursor_execute", record)
+    try:
+        # First call populates cache for h1.
+        assert host_store.online_host_ids([h1]) == {h1}
+        assert len(selects) == 1
+
+        # Repeated call hits cache (0 DB queries).
+        assert host_store.online_host_ids([h1]) == {h1}
+        assert len(selects) == 1
+
+        # Partial miss queries only h2, then both are cached.
+        assert host_store.online_host_ids([h1, h2]) == {h1, h2}
+        assert len(selects) == 2
+        assert host_store.online_host_ids([h1, h2]) == {h1, h2}
+        assert len(selects) == 2
+
+        # Disconnect invalidates h1 immediately without waiting for cache TTL.
+        host_store.set_offline(h1)
+        selects.clear()
+        assert host_store.online_host_ids([h1, h2]) == {h2}
+        assert len(selects) == 1
+
+        # Even while cached within TTL, crossing HOST_LIVENESS_TTL_S flips h2 offline.
+        epoch[0] += HOST_LIVENESS_TTL_S + 1
+        assert host_store.online_host_ids([h2]) == set()
+        assert len(selects) == 1
+
+        # Re-heartbeating invalidates and brings h2 back online immediately.
+        host_store.heartbeat(h2)
+        selects.clear()
+        assert host_store.online_host_ids([h2]) == {h2}
+        assert len(selects) == 1
+
+        # Advancing monotonic clock past TTL forces a fresh DB read.
+        mono[0] += host_store._online_cache_ttl_s + 1.0
+        assert host_store.online_host_ids([h2]) == {h2}
+        assert len(selects) == 2
+    finally:
+        event.remove(host_store._engine, "before_cursor_execute", record)
+
+
 def test_host_is_live_boundary_is_inclusive() -> None:
     """
     Verify the freshness boundary at exactly the TTL counts as live.
