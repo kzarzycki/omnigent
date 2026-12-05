@@ -3509,6 +3509,11 @@ async def test_nested_parent_skips_owner_chain_without_settle_candidates(
         return real_check(user_id, session_id, level, *args, **kwargs)
 
     monkeypatch.setattr(routes_items, "check_session_access", spy)
+    # Bypass the in-process permission cache so the SQL statement count
+    # observes uncached parent-chain lookups on both reads.
+    monkeypatch.setattr(
+        SqlAlchemyPermissionStore, "_resolve_cache_lookup", lambda self, cid, uid: None
+    )
 
     perm_statements: list[str] = []
 
