@@ -17482,6 +17482,7 @@ def read_snapshot_extras(
     permission_store: PermissionStore | None = None,
     viewer_id: str | None = None,
     include_families: bool = False,
+    known_viewer_is_owner: bool | None = None,
 ) -> SnapshotReads:
     """Read the snapshot's items, liveness, usage, and overlays; call inside a read scope."""
     host_for_resume: Host | None = None
@@ -17501,7 +17502,16 @@ def read_snapshot_extras(
     if include_families:
         from omnigent.server.session_families import project_families
 
-        _, families = project_families(conversation_store, permission_store, [conv], viewer_id)
+        known_ownership = (
+            {conv.id: known_viewer_is_owner} if known_viewer_is_owner is not None else None
+        )
+        _, families = project_families(
+            conversation_store,
+            permission_store,
+            [conv],
+            viewer_id,
+            known_ownership=known_ownership,
+        )
     return SnapshotReads(
         items_page=(
             conversation_store.list_items(conversation_id=conv.id, limit=100, order="desc")

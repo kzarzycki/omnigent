@@ -25,6 +25,7 @@ from sqlalchemy import (
     case,
     delete,
     desc,
+    exists,
     func,
     insert,
     literal,
@@ -37,7 +38,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import QueryableAttribute, Session, load_only
+from sqlalchemy.orm import QueryableAttribute, Session, aliased, load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
 
@@ -998,14 +999,9 @@ def _chat_text_match(pattern: str) -> ColumnElement[bool]:
     )
 
 
-def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
-    rows = session.execute(
-        select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-            SqlConversationLabel.workspace_id == current_workspace_id(),
-            SqlConversationLabel.conversation_id == conversation_id,
-            SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
-        )
-    ).all()
+def _parse_session_recovery_rows(
+    rows: Sequence[tuple[str, str]],
+) -> SessionRecovery | None:
     if not rows:
         return None
     try:
@@ -1015,6 +1011,17 @@ def _read_session_recovery(session: Session, conversation_id: str) -> SessionRec
     except (TypeError, ValueError):
         # These keys could be user-authored before recovery reserved the prefix.
         return None
+
+
+def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
+    rows = session.execute(
+        select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+        )
+    ).all()
+    return _parse_session_recovery_rows([(key, value) for key, value in rows])
 
 
 def _write_session_recovery(
@@ -1762,6 +1769,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return None
             meta = self._get_meta(conversation_id)
             return _to_conversation(row, meta, _fetch_labels(session, conversation_id))
+
+    def get_conversation_parent_id(self, conversation_id: str) -> tuple[bool, str | None]:
+        """Return ``(exists, parent_conversation_id)`` via a single PK lookup."""
+        with self._conv_session("select_conversation_parent_id") as session:
+            row = session.execute(
+                select(SqlConversation.parent_conversation_id).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).one_or_none()
+            if row is None:
+                return False, None
+            return True, row[0]
 
     def find_conversation_by_external_session_id(
         self,
@@ -3497,6 +3517,36 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("get_session_recovery") as session:
             return _read_session_recovery(session, conversation_id)
 
+    def get_session_recoveries(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, SessionRecovery]:
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        if not unique_ids:
+            return {}
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        ws_id = current_workspace_id()
+        with self._conv_session("get_session_recoveries") as session:
+            for chunk in batched(unique_ids, 500):
+                rows = session.execute(
+                    select(
+                        SqlConversationLabel.conversation_id,
+                        SqlConversationLabel.key,
+                        SqlConversationLabel.value,
+                    ).where(
+                        SqlConversationLabel.workspace_id == ws_id,
+                        SqlConversationLabel.conversation_id.in_(chunk),
+                        SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+                    )
+                ).all()
+                for conv_id, key, value in rows:
+                    grouped.setdefault(conv_id, []).append((key, value))
+        out: dict[str, SessionRecovery] = {}
+        for conv_id, conv_rows in grouped.items():
+            recovery = _parse_session_recovery_rows(conv_rows)
+            if recovery is not None:
+                out[conv_id] = recovery
+        return out
+
     def replace_session_recovery(
         self,
         conversation_id: str,
@@ -3584,6 +3634,73 @@ class SqlAlchemyConversationStore(ConversationStore):
             query = query.where(SqlConversationMetadata.id > after)
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
+
+    def list_host_recovery_conversation_ids(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 256,
+        active_only: bool = False,
+    ) -> list[str]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        if self._conv_engine is self._engine:
+            ws_id = current_workspace_id()
+            query = (
+                select(SqlConversationMetadata.id)
+                .join(
+                    SqlConversationLabel,
+                    and_(
+                        SqlConversationLabel.workspace_id == SqlConversationMetadata.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                        SqlConversationLabel.key == RECOVERY_LABEL_PREFIX + "host_id",
+                    ),
+                )
+                .where(
+                    SqlConversationMetadata.workspace_id == ws_id,
+                    SqlConversationMetadata.host_id == host_id,
+                )
+            )
+            if active_only:
+                phase_label = aliased(SqlConversationLabel)
+                stopped_or_failed = exists(
+                    select(1).where(
+                        phase_label.workspace_id == SqlConversationMetadata.workspace_id,
+                        phase_label.conversation_id == SqlConversationMetadata.id,
+                        phase_label.key == RECOVERY_LABEL_PREFIX + "phase",
+                        phase_label.value.in_((json.dumps("stopped"), json.dumps("failed"))),
+                    )
+                )
+                query = query.where(~stopped_or_failed)
+            if after is not None:
+                query = query.where(SqlConversationMetadata.id > after)
+            with self._session("list_host_recovery_conversations") as session:
+                ordered = query.order_by(SqlConversationMetadata.id).limit(limit)
+                return list(session.scalars(ordered))
+
+        collected: list[str] = []
+        cursor = after
+        batch_limit = max(limit, 256)
+        with shared_read_scope():
+            while len(collected) < limit:
+                ids = self.list_host_conversation_ids(host_id, after=cursor, limit=batch_limit)
+                if not ids:
+                    break
+                recoveries = self.get_session_recoveries(ids)
+                for conv_id in ids:
+                    recovery = recoveries.get(conv_id)
+                    if recovery is None:
+                        continue
+                    if active_only and recovery.phase in {"stopped", "failed"}:
+                        continue
+                    collected.append(conv_id)
+                    if len(collected) >= limit:
+                        break
+                if len(ids) < batch_limit:
+                    break
+                cursor = ids[-1]
+        return collected
 
     def list_unarchived_host_running_sessions(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from itertools import batched
 
 from fastapi import Request
@@ -127,6 +128,7 @@ def project_families(
     expand: bool = False,
     include_archived: bool = False,
     archived_only: bool = False,
+    known_ownership: Mapping[str, bool] | None = None,
 ) -> tuple[list[Conversation], dict[str, SessionFamily]]:
     """Annotate rows; only explicitly opted-in sidebar lists expand their families."""
     candidates = [item for item in sessions if item.family_id is not None]
@@ -136,13 +138,28 @@ def project_families(
     def owned_ids(session_ids: list[str]) -> set[str]:
         if permissions is None:
             return set(session_ids)
-        return {
-            grant.conversation_id
-            for batch in batched(session_ids, _FAMILY_GRANT_BATCH_SIZE)
-            for grants in permissions.list_for_sessions(list(batch), user_id=user_id).values()
-            for grant in grants
-            if grant.level == LEVEL_OWNER and grant.user_id == user_id
-        }
+        if not session_ids:
+            return set()
+        owned: set[str] = set()
+        unknown: list[str] = []
+        if known_ownership is not None:
+            for sid in session_ids:
+                known = known_ownership.get(sid)
+                if known is True:
+                    owned.add(sid)
+                elif known is None:
+                    unknown.append(sid)
+        else:
+            unknown = session_ids
+        if unknown:
+            owned.update(
+                grant.conversation_id
+                for batch in batched(unknown, _FAMILY_GRANT_BATCH_SIZE)
+                for grants in permissions.list_for_sessions(list(batch), user_id=user_id).values()
+                for grant in grants
+                if grant.level == LEVEL_OWNER and grant.user_id == user_id
+            )
+        return owned
 
     candidate_owners = owned_ids([item.id for item in candidates])
     family_ids = list(

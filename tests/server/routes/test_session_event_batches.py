@@ -615,14 +615,14 @@ def test_empty_created_by_after_valid_item_applies_earlier() -> None:
 
 
 def test_permission_denied_rejects_batch_before_any_append() -> None:
-    """When _require_access_and_level raises FORBIDDEN, the batch is rejected
+    """When _require_access_and_level_sync raises FORBIDDEN, the batch is rejected
     without calling append at all."""
     batch = [_assistant_event(source_id="p_1"), _assistant_event(source_id="p_2")]
 
-    async def _deny_edit(*args: Any, **kwargs: Any) -> None:
+    def _deny_edit(*args: Any, **kwargs: Any) -> None:
         raise OmnigentError("insufficient permission", code=ErrorCode.FORBIDDEN)
 
-    with patch.object(routes_events_mod, "_require_access_and_level", _deny_edit):
+    with patch.object(routes_events_mod, "_require_access_and_level_sync", _deny_edit):
         resp, store = _post(batch)
 
     assert resp.status_code == 403, resp.text

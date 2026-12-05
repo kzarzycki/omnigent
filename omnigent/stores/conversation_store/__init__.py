@@ -872,6 +872,17 @@ class ConversationStore(ABC):
         del conversation_id
         return None
 
+    def get_session_recoveries(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, SessionRecovery]:
+        """Bulk-read private recovery intent for *conversation_ids*."""
+        out: dict[str, SessionRecovery] = {}
+        for conversation_id in dict.fromkeys(conversation_ids):
+            recovery = self.get_session_recovery(conversation_id)
+            if recovery is not None:
+                out[conversation_id] = recovery
+        return out
+
     def get_session_interruption_time(self, conversation_id: str) -> int | None:
         """Original disconnect-error timestamp, or None when unavailable."""
         del conversation_id
@@ -898,6 +909,18 @@ class ConversationStore(ABC):
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
+
+    def list_host_recovery_conversation_ids(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 256,
+        active_only: bool = False,
+    ) -> list[str]:
+        """Page sessions on *host_id* that hold durable recovery state."""
+        del active_only
+        return self.list_host_conversation_ids(host_id, after=after, limit=limit)
 
     def list_unarchived_host_running_sessions(
         self,
@@ -1041,6 +1064,13 @@ class ConversationStore(ABC):
             ``None``.
         """
         ...
+
+    def get_conversation_parent_id(self, conversation_id: str) -> tuple[bool, str | None]:
+        """Return ``(exists, parent_conversation_id)`` without loading metadata or labels."""
+        conv = self.get_conversation(conversation_id)
+        if conv is None:
+            return False, None
+        return True, conv.parent_conversation_id
 
     @abstractmethod
     def find_conversation_by_external_session_id(

@@ -47,6 +47,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import DeviceGrant
+from omnigent.util.single_flight import SingleFlightGroup
 
 
 def hash_secret(secret: str, key: bytes) -> str:
@@ -145,6 +146,9 @@ class DeviceGrantStore:
         self._revocation_cache_lock = threading.Lock()
         self._revocation_cache_clock: Callable[[], float] = time.monotonic
         self._revocation_cache_generation = 0
+        self._revocation_single_flight: SingleFlightGroup[tuple[int, str], bool] = (
+            SingleFlightGroup()
+        )
         with _LIVE_DEVICE_GRANT_STORES_LOCK:
             _LIVE_DEVICE_GRANT_STORES.add(self)
 
@@ -639,6 +643,27 @@ class DeviceGrantStore:
         self._invalidate_revocation_cache(grant_id)
         return revoked
 
+    def peek_revoked_cache(self, grant_id: str) -> bool | None:
+        """Return a fresh cached revocation state for *grant_id*, or ``None`` on miss."""
+        if self._revocation_cache_ttl_s <= 0:
+            return None
+        cache_key = (current_workspace_id(), grant_id)
+        now_mono = self._revocation_cache_clock()
+        with self._revocation_cache_lock:
+            cached = self._revocation_cache.get(cache_key)
+            if cached is None:
+                return None
+            expiry, cached_revoked = cached
+            if now_mono < expiry:
+                self._revocation_cache.move_to_end(cache_key)
+                return cached_revoked
+            self._revocation_cache.pop(cache_key, None)
+            return None
+
+    def _revocation_cache_generation_now(self) -> int:
+        with self._revocation_cache_lock:
+            return self._revocation_cache_generation
+
     def is_revoked(self, grant_id: str) -> bool:
         """Return True if the grant is unknown or revoked.
 
@@ -647,35 +672,35 @@ class DeviceGrantStore:
         Consulted by the auth layer's revocation check for delegated
         access tokens.
         """
-        ttl = self._revocation_cache_ttl_s
         ws_id = current_workspace_id()
         cache_key = (ws_id, grant_id)
-        generation = 0
-        if ttl > 0:
-            now_mono = self._revocation_cache_clock()
-            with self._revocation_cache_lock:
-                cached = self._revocation_cache.get(cache_key)
-                if cached is not None:
-                    expiry, cached_revoked = cached
-                    if now_mono < expiry:
+
+        def _load(sampled_generation: int | None) -> bool:
+            with self._session("select_device_grant_revocation_status") as session:
+                row = session.get(SqlDeviceGrant, (ws_id, grant_id))
+                revoked = (
+                    True if row is None else decode_device_grant_status(row.status) == "revoked"
+                )
+            ttl = self._revocation_cache_ttl_s
+            if sampled_generation is not None and ttl > 0:
+                expiry = self._revocation_cache_clock() + ttl
+                with self._revocation_cache_lock:
+                    if self._revocation_cache_generation == sampled_generation:
+                        self._revocation_cache[cache_key] = (expiry, revoked)
                         self._revocation_cache.move_to_end(cache_key)
-                        return cached_revoked
-                    self._revocation_cache.pop(cache_key, None)
-                generation = self._revocation_cache_generation
+                        while len(self._revocation_cache) > self._revocation_cache_max_entries:
+                            self._revocation_cache.popitem(last=False)
+            return revoked
 
-        with self._session("select_device_grant_revocation_status") as session:
-            row = session.get(SqlDeviceGrant, (ws_id, grant_id))
-            revoked = True if row is None else decode_device_grant_status(row.status) == "revoked"
+        if self._revocation_cache_ttl_s <= 0:
+            return _load(None)
 
-        if ttl > 0:
-            expiry = self._revocation_cache_clock() + ttl
-            with self._revocation_cache_lock:
-                if self._revocation_cache_generation == generation:
-                    self._revocation_cache[cache_key] = (expiry, revoked)
-                    self._revocation_cache.move_to_end(cache_key)
-                    while len(self._revocation_cache) > self._revocation_cache_max_entries:
-                        self._revocation_cache.popitem(last=False)
-        return revoked
+        return self._revocation_single_flight.run(
+            cache_key,
+            generation=self._revocation_cache_generation_now,
+            lookup=lambda: self.peek_revoked_cache(grant_id),
+            load=_load,
+        )
 
     def touch_login_grant(self, grant_id: str, now_epoch_seconds: int) -> None:
         """Record a renewal of a login grant, restarting its idle clock.
