@@ -171,4 +171,80 @@ describe("ComposerTalkButton", () => {
     );
     expect(fetcher).not.toHaveBeenCalled();
   });
+
+  it("treats SecurityError as microphone permission denied and marks voice active on error", async () => {
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => {
+          throw new DOMException("Insecure", "SecurityError");
+        }),
+      },
+    });
+    const { container } = mount();
+    const wrapper = container.querySelector("[data-composer-voice]")!;
+    expect(wrapper.getAttribute("data-composer-voice-active")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe("Microphone permission denied."),
+    );
+    expect(wrapper.getAttribute("data-composer-voice-active")).toBe("true");
+  });
+
+  it("shows a clear error when mediaDevices is unavailable", async () => {
+    vi.stubGlobal("navigator", {});
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe(
+        "Microphone capture is unavailable in this browser.",
+      ),
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("shows a clear error and releases the mic when RTCPeerConnection is unavailable", async () => {
+    const track = { enabled: true, stop: vi.fn() };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => stream) } });
+    vi.stubGlobal("RTCPeerConnection", undefined);
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe(
+        "Voice calls are not supported in this browser.",
+      ),
+    );
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("renders playsInline audio and nudges play() when remote audio arrives", async () => {
+    const { peer } = installPeer();
+    let ontrack: ((event: { streams: MediaStream[]; track: MediaStreamTrack }) => void) | undefined;
+    Object.defineProperty(peer, "ontrack", {
+      set(fn) {
+        ontrack = fn;
+      },
+      get() {
+        return ontrack;
+      },
+    });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call", sdp: "answer" }),
+    });
+    const { container } = mount();
+    const audioEl = container.querySelector("audio")!;
+    expect(audioEl.hasAttribute("playsinline")).toBe(true);
+    const playSpy = vi.fn(() => Promise.resolve());
+    Object.defineProperty(audioEl, "play", { value: playSpy, configurable: true });
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    const remoteStream = {} as MediaStream;
+    act(() => {
+      ontrack?.({ streams: [remoteStream], track: {} as MediaStreamTrack });
+    });
+    expect(audioEl.srcObject).toBe(remoteStream);
+    expect(playSpy).toHaveBeenCalledOnce();
+  });
 });

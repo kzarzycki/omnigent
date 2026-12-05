@@ -1701,7 +1701,7 @@ function SideChatComposer({
                 />
               )}
               {gridComposer?.trailing}
-              {!isMobile && !pending && (
+              {!pending && (
                 <ComposerTalkButton key={childId} sessionId={childId} disabled={!ready} />
               )}
               <ComposerMicButton
