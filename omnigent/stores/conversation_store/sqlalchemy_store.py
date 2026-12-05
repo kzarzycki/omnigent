@@ -151,6 +151,7 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
     OpenQuestionLimitError,
     ProfileHostBinding,
+    RunnerLivenessDebouncer,
     SessionActivity,
     SessionConnectivity,
     SessionItemStats,
@@ -1332,6 +1333,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             query_name_prefix="omnigent.conversation_store",
             immediate=True,
         )
+        self.runner_liveness_debouncer = RunnerLivenessDebouncer()
 
         # Dialect-appropriate row-locking flags. Each flag is derived from its
         # own engine so a mixed-dialect split-DB (e.g. Postgres AP + SQLite
@@ -1351,6 +1353,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             else cast(ColumnElement[Any], SqlConversation.id)
         )
         ensure_fts_table(self._conv_engine)
+
+    def _invalidate_runner_liveness_debounce(self, runner_id: str | None) -> None:
+        self.runner_liveness_debouncer.invalidate(current_workspace_id(), runner_id)
 
     def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
         """
@@ -1666,6 +1671,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             except OmnigentError:
                 self._discard_unbound_conversation(new_id)
                 raise
+            if runner_id is not None:
+                self._invalidate_runner_liveness_debounce(runner_id)
             return _to_conversation(row, meta, creation_labels)
         except IntegrityError as exc:
             # Translate a caller-supplied-id PK collision into a clean exception
@@ -6039,20 +6046,34 @@ class SqlAlchemyConversationStore(ConversationStore):
             result = cast(_RowCountResult, session.execute(stmt))
             return result.rowcount == 1
 
-        return run_write_transaction(self._session_immediate, "set_runner_id", write)
+        bound = run_write_transaction(self._session_immediate, "set_runner_id", write)
+        if bound:
+            self._invalidate_runner_liveness_debounce(runner_id)
+        return bound
 
-    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
+    def touch_runner_liveness(
+        self, runner_ids: list[str], now: int, *, force: bool = False
+    ) -> None:
         """
         Stamp ``runner_last_seen`` for sessions bound to live runners.
 
         One bulk ``UPDATE`` on ``omnigent_conversation_metadata``, so
         ``conversations.updated_at`` (sidebar ordering) is untouched by
-        construction. See the abstract method.
+        construction. Debounces redundant writes per ``(workspace_id, runner_id)``
+        within :data:`_DEFAULT_RUNNER_LIVENESS_WRITE_INTERVAL_S` unless
+        *force* is ``True``.
 
         :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
         :param now: Epoch seconds to stamp.
+        :param force: When ``True``, bypass the per-runner write debounce.
         """
         if not runner_ids:
+            return
+        ws_id = current_workspace_id()
+        due_ids, generation = self.runner_liveness_debouncer.filter_for_write(
+            ws_id, runner_ids, now, force=force
+        )
+        if not due_ids:
             return
         from sqlalchemy import update
 
@@ -6060,13 +6081,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.runner_id.in_(runner_ids),
+                    SqlConversationMetadata.workspace_id == ws_id,
+                    SqlConversationMetadata.runner_id.in_(due_ids),
                 )
                 .values(runner_last_seen=now)
             )
 
         run_write_transaction(self._session_immediate, "touch_runner_liveness", write)
+        self.runner_liveness_debouncer.mark_written(
+            ws_id, due_ids, now, expected_generation=generation
+        )
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
         """
@@ -6097,6 +6121,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.execute(stmt.values(runner_last_seen=None))
 
         run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
+        self._invalidate_runner_liveness_debounce(runner_id)
 
     def set_session_live_status(self, conversation_id: str, status: str) -> None:
         """
@@ -6390,6 +6415,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return meta
 
         meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
+        self._invalidate_runner_liveness_debounce(runner_id)
         with self._conv_session("replace_runner_id") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
