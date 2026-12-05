@@ -69,7 +69,7 @@ for line in sys.stdin:
 
 
 def fake_app_server(monkeypatch, tmp_path, mode):
-    monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", "1")
+    monkeypatch.delenv("OMNIGENT_VOICE_CONVERSATION", raising=False)
     monkeypatch.setenv("VOICE_TEST_SERVER_SECRET", "not-for-codex")
     monkeypatch.setattr(voice, "voice_availability", AsyncMock(return_value=(True, "")))
     original_spawn = asyncio.create_subprocess_exec
@@ -153,8 +153,9 @@ async def test_voice_relay_over_stdio(monkeypatch, tmp_path, mode):
 
 
 @pytest.mark.asyncio
-async def test_voice_flag_off(monkeypatch):
-    monkeypatch.delenv("OMNIGENT_VOICE_CONVERSATION", raising=False)
+@pytest.mark.parametrize("disabled_value", ["0", "false", "FALSE", "off", "Off", "no", " 0 "])
+async def test_voice_flag_off(monkeypatch, disabled_value):
+    monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", disabled_value)
     app = FastAPI()
     app.include_router(voice.create_voice_router(Mock(), None, None))
     async with httpx.AsyncClient(
@@ -162,7 +163,19 @@ async def test_voice_flag_off(monkeypatch):
     ) as client:
         response = await client.post("/sessions/session/voice", json={"sdp": "offer"})
         assert response.status_code == 404
-    assert not (await voice.voice_availability())[0]
+    assert await voice.voice_availability() == (False, "Voice conversation is disabled.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_value", [None, "", "1", "true", "on"])
+async def test_voice_flag_default_on(monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("OMNIGENT_VOICE_CONVERSATION", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", env_value)
+    monkeypatch.setattr(voice, "_availability_cache", None)
+    monkeypatch.setattr(voice, "_probe_voice_availability", AsyncMock(return_value=(True, "")))
+    assert await voice.voice_availability() == (True, "")
 
 
 @pytest.mark.asyncio
@@ -177,7 +190,7 @@ async def test_voice_flag_off(monkeypatch):
 async def test_voice_availability_requires_recent_codex_and_chatgpt(
     monkeypatch, version, account, available
 ):
-    monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", "1")
+    monkeypatch.delenv("OMNIGENT_VOICE_CONVERSATION", raising=False)
     monkeypatch.setattr(voice, "_availability_cache", None)
     monkeypatch.setattr(voice, "find_codex", lambda _name: "codex")
     monkeypatch.setattr(voice, "_codex_cli_version", AsyncMock(return_value=version))
@@ -268,7 +281,7 @@ def test_speakable_reply_omits_code_and_bounds_length():
 
 @pytest.mark.asyncio
 async def test_voice_availability_coalesces_concurrent_probes(monkeypatch):
-    monkeypatch.setenv("OMNIGENT_VOICE_CONVERSATION", "1")
+    monkeypatch.delenv("OMNIGENT_VOICE_CONVERSATION", raising=False)
     monkeypatch.setattr(voice, "_availability_cache", None)
     monkeypatch.setattr(voice, "_availability_lock", asyncio.Lock())
 
