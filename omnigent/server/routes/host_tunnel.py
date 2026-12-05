@@ -80,6 +80,10 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
     HostUpdateResultFrame,
+    HostVoiceEventFrame,
+    HostVoiceSpeakResultFrame,
+    HostVoiceStartResultFrame,
+    HostVoiceStopResultFrame,
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
@@ -99,6 +103,7 @@ from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
     RunnerExitReports,
+    deliver_voice_event,
     deliver_workspace_reply,
     update_harness_accounts,
 )
@@ -1025,6 +1030,8 @@ async def _receive_loop(
             conn.hello.gateway_inference = (
                 dict(frame.gateway_inference) if frame.gateway_inference is not None else None
             )
+            if frame.voice_available is not None:
+                conn.hello.voice_available = frame.voice_available
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
             if on_host_update is not None:
                 try:
@@ -1347,6 +1354,28 @@ async def _receive_loop(
 
         if isinstance(frame, HostWorkspaceReplyFrame):
             deliver_workspace_reply(conn, frame)
+            continue
+
+        if isinstance(frame, HostVoiceStartResultFrame):
+            voice_start_future = conn.pending_voice_starts.pop(frame.request_id, None)
+            if voice_start_future is not None and not voice_start_future.done():
+                voice_start_future.set_result(frame)
+            continue
+
+        if isinstance(frame, HostVoiceSpeakResultFrame):
+            voice_speak_future = conn.pending_voice_speaks.pop(frame.request_id, None)
+            if voice_speak_future is not None and not voice_speak_future.done():
+                voice_speak_future.set_result(frame)
+            continue
+
+        if isinstance(frame, HostVoiceStopResultFrame):
+            voice_stop_future = conn.pending_voice_stops.pop(frame.request_id, None)
+            if voice_stop_future is not None and not voice_stop_future.done():
+                voice_stop_future.set_result(frame)
+            continue
+
+        if isinstance(frame, HostVoiceEventFrame):
+            deliver_voice_event(conn, frame)
             continue
 
         if isinstance(frame, HostFsResultFrame):

@@ -4411,7 +4411,7 @@ def create_app(
         }
 
     @app.get("/v1/info", response_model=ServerInfoResponse)
-    async def info() -> ServerInfoResponse:
+    async def info(request: Request) -> ServerInfoResponse:
         """Runtime capabilities probe for the SPA + CLI.
 
         Returned at app boot by the frontend (and by ``omnigent
@@ -4559,7 +4559,12 @@ def create_app(
         from omnigent.server.dictation import engine_availability
 
         dictation_available, _ = engine_availability()
-        voice_available, voice_reason = await voice_availability()
+        caller_user_id = auth_provider.get_user_id(request) if auth_provider is not None else None
+        voice_available, voice_reason = await voice_availability(
+            user_id=caller_user_id,
+            host_registry=host_registry,
+            auth_enabled=auth_provider is not None,
+        )
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
@@ -4930,7 +4935,12 @@ def create_app(
     # (designs/server-dictation.md). Availability is probed lazily, so
     # registering unconditionally is free for servers without the extra.
     app.include_router(
-        create_voice_router(conversation_store, permission_store, auth_provider),
+        create_voice_router(
+            conversation_store,
+            permission_store,
+            auth_provider,
+            host_registry=host_registry,
+        ),
         prefix="/v1",
         tags=["voice"],
     )
