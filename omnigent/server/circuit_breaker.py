@@ -85,19 +85,11 @@ _ERROR_OUTPUT_PREFIXES = ("error", "<tool_use_error>", "tool error", "traceback 
 _CANCELLED_STATUSES = frozenset({"cancelled", "canceled", "interrupted"})
 _CANCELLED_OUTPUT_EXACT = frozenset(
     {
-        "cancelled",
-        "canceled",
-        "interrupted",
-        "aborted",
         "sibling tool call errored",
         "[cancelled — tool execution was interrupted.]",
         "[cancelled - tool execution was interrupted.]",
         "omnigent tool call cancelled before dispatch",
         "tool call cancelled; completion is unknown",
-        "context canceled",
-        "context cancelled",
-        "error: context canceled",
-        "error: context cancelled",
     }
 )
 _CANCELLED_OUTPUT_PREFIXES = (
@@ -109,19 +101,6 @@ _CANCELLED_OUTPUT_PREFIXES = (
     "parallel tool call cancelled",
     "parallel tool call canceled",
     "parallel tool call interrupted",
-    "tool execution was interrupted",
-    "tool execution interrupted",
-    "tool call cancelled",
-    "tool call canceled",
-    "tool call interrupted",
-    "tool call aborted",
-    "execution cancelled",
-    "execution canceled",
-    "execution interrupted",
-    "interrupted by user",
-    "cancelled by user",
-    "canceled by user",
-    "aborted by user",
 )
 
 Scope = Literal["session", "user"]
@@ -1177,11 +1156,7 @@ class CircuitBreaker:
                 AlertToolCall(
                     rec.tool_name,
                     rec.args_summary,
-                    "cancelled"
-                    if rec.cancelled
-                    else (
-                        "pending" if rec.is_error is None else ("error" if rec.is_error else "ok")
-                    ),
+                    "pending" if rec.is_error is None else ("error" if rec.is_error else "ok"),
                 )
                 for rec in (snap.recent_tool_calls if snap else ())
             ),

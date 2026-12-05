@@ -198,7 +198,11 @@ def test_tool_output_cancellation_is_not_counted_as_error() -> None:
             "is_error": True,
             "output": "Omnigent tool call cancelled before dispatch",
         },
-        {"call_id": "c7", "is_error": True, "output": "Error: context canceled"},
+        {
+            "call_id": "c7",
+            "is_error": True,
+            "output": "Tool call cancelled; completion is unknown",
+        },
         {"call_id": "c8", "is_error": True, "output": "ok", "cancelled": True},
         {"call_id": "c9", "is_error": True, "output": "Error: stopped", "interrupted": True},
         {"call_id": "c10", "is_error": True, "output": "Error: stopped", "status": "cancelled"},
@@ -207,7 +211,7 @@ def test_tool_output_cancellation_is_not_counted_as_error() -> None:
         assert tool_output_is_cancelled(payload), payload
         assert not tool_output_is_error(payload), payload
 
-    # Real failures that merely mention cancel/interrupt stay errors.
+    # Real failures (including timeouts or generic error text mentioning cancel) stay errors.
     real_errors = [
         {"call_id": "e1", "is_error": True, "output": "Error: failed to cancel order #123"},
         {"call_id": "e2", "output": "Error: interrupt handler missing"},
@@ -216,6 +220,12 @@ def test_tool_output_cancellation_is_not_counted_as_error() -> None:
             "is_error": True,
             "output": "<tool_use_error>File does not exist</tool_use_error>",
         },
+        {
+            "call_id": "e4",
+            "is_error": True,
+            "output": "Execution cancelled: timed out after 120s",
+        },
+        {"call_id": "e5", "is_error": True, "output": "Error: context canceled"},
     ]
     for payload in real_errors:
         assert not tool_output_is_cancelled(payload), payload
@@ -239,6 +249,24 @@ def test_cancelled_parallel_calls_do_not_increment_retry_loop_counters() -> None
     assert snap is not None
     assert snap.retry.consecutive_errors == 1
     assert snap.retry.identical_calls == 1
+    # Merged cancelled records (window keeps last 5) must clear is_error to False.
+    cancelled_merged = [r for r in snap.recent_tool_calls if r.cancelled]
+    assert len(cancelled_merged) == 5
+    assert all(r.is_error is False for r in cancelled_merged)
+
+    # New (unmatched) cancelled record with is_error=True also forces is_error=False.
+    backend.record_tool_call(
+        ToolCallSample(
+            "s3", "root3", "bash", same_args, "unmatched-1", is_error=True, cancelled=True
+        )
+    )
+    snap3 = backend.snapshot_session("root3", WINDOW, RETRY_WINDOW)
+    assert snap3 is not None
+    assert snap3.retry.consecutive_errors == 0
+    assert snap3.retry.identical_calls == 0
+    assert len(snap3.recent_tool_calls) == 1
+    assert snap3.recent_tool_calls[0].cancelled is True
+    assert snap3.recent_tool_calls[0].is_error is False
 
     # Pure batch of cancelled calls produces zero consecutive errors and zero identical calls.
     for idx in range(10):
