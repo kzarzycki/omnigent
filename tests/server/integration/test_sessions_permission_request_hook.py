@@ -3337,7 +3337,7 @@ async def _post_codex_command_approval(
     [
         {"labels": {"omnigent.codex_native.bypass_sandbox": "1"}},
         {"terminal_launch_args": ["--dangerously-bypass-approvals-and-sandbox"]},
-        {"terminal_launch_args": ["-a", "never"]},
+        {"terminal_launch_args": ["--ask-for-approval", "never"]},
     ],
 )
 async def test_codex_command_approval_hook_never_ask_session_declines_without_card(
@@ -3373,6 +3373,11 @@ async def test_codex_command_approval_hook_never_ask_session_declines_without_ca
             "terminal_launch_args": ["-a", "on-request"],
         },
         {"terminal_launch_args": ["-a", "untrusted"]},
+        # Launched in bypass, then switched live to an asking mode: the live mode wins.
+        {
+            "terminal_launch_args": ["--dangerously-bypass-approvals-and-sandbox"],
+            "labels": {"omnigent.codex_native.approval_mode": "ask-for-approval"},
+        },
     ],
 )
 async def test_codex_command_approval_hook_asking_session_keeps_card(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import re
@@ -520,18 +521,21 @@ def _codex_session_never_asks(conv: Conversation) -> bool:
     """
     Whether a stored Codex session runs with approvals off.
 
-    The bypass label counts only when it equals ``"1"``, as the launcher reads it; the
-    launch args count only when they set ``approval_policy=never``.
+    Reads the same live-first stance the rest of the server uses, so a session switched
+    to an asking mode after launch asks, whatever its launch args say.
 
     :param conv: The stored session row.
     :returns: ``True`` when Codex will not ask for command approval.
     """
-    from omnigent.harnesses.codex_native.app_server import codex_launch_args_never_ask
-    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+    from omnigent.server.routes._sessions.common import session_approval_skipping_mode
 
-    if (conv.labels or {}).get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
-        return True
-    return codex_launch_args_never_ask(conv.terminal_launch_args)
+    # Args after ``--`` are the prompt, not options.
+    args = list(conv.terminal_launch_args or [])
+    options = args[: args.index("--")] if "--" in args else args
+    return (
+        session_approval_skipping_mode(dataclasses.replace(conv, terminal_launch_args=options))
+        is not None
+    )
 
 
 def _claude_bypass_safety_denial(
