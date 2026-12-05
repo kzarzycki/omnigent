@@ -23,6 +23,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    shared_read_scope,
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
@@ -186,17 +187,18 @@ class SqlAlchemyAgentStore(AgentStore):
             e.g. ``"agent_abc123"``.
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
-        with self._session("select_agent_by_id") as session:
-            row = session.get(SqlAgent, (current_workspace_id(), agent_id))
-            if row is None:
-                return None
-        # For session-scoped agents, derive the owning conversation id
-        # from the forward pointer so callers can use agent.session_id.
-        # Runs outside the Omnigent session: the lookup targets the AP DB.
-        session_id: str | None = None
-        if row.kind == encode_agent_kind("user"):
-            session_id = self._session_id_for_agent(agent_id)
-        return sql_agent_to_entity(row, session_id=session_id)
+        with shared_read_scope():
+            with self._session("select_agent_by_id") as session:
+                row = session.get(SqlAgent, (current_workspace_id(), agent_id))
+                if row is None:
+                    return None
+            # For session-scoped agents, derive the owning conversation id
+            # from the forward pointer so callers can use agent.session_id.
+            # Runs outside the Omnigent session: the lookup targets the AP DB.
+            session_id: str | None = None
+            if row.kind == encode_agent_kind("user"):
+                session_id = self._session_id_for_agent(agent_id)
+            return sql_agent_to_entity(row, session_id=session_id)
 
     def get_by_name(self, name: str) -> Agent | None:
         """

@@ -1996,37 +1996,38 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not conversation_ids:
             return {}
         unique_ids = list(set(conversation_ids))
-        with self._conv_session("get_conversations") as session:
-            rows = list(
-                session.execute(
-                    select(SqlConversation).where(
-                        SqlConversation.workspace_id == current_workspace_id(),
-                        SqlConversation.id.in_(unique_ids),
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            # Batch the labels in the same session so the bulk fetch sees a
-            # consistent snapshot and avoids the per-row label fan-out that
-            # get_conversation incurs. Build the entities inside the session
-            # too — _to_conversation reads ORM columns, which would raise
-            # DetachedInstanceError once the session closes.
-            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
         meta_rows: list[SqlConversationMetadata] = []
-        if rows:
-            row_ids = [r.id for r in rows]
-            with self._session("get_conversations") as meta_sess:
-                meta_rows = list(
-                    meta_sess.execute(
-                        select(SqlConversationMetadata).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(row_ids),
+        with shared_read_scope():
+            with self._conv_session("get_conversations") as session:
+                rows = list(
+                    session.execute(
+                        select(SqlConversation).where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id.in_(unique_ids),
                         )
                     )
                     .scalars()
                     .all()
                 )
+                # Batch the labels in the same session so the bulk fetch sees a
+                # consistent snapshot and avoids the per-row label fan-out that
+                # get_conversation incurs. Build the entities inside the session
+                # too — _to_conversation reads ORM columns, which would raise
+                # DetachedInstanceError once the session closes.
+                labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
+            if rows:
+                row_ids = [r.id for r in rows]
+                with self._session("get_conversations") as meta_sess:
+                    meta_rows = list(
+                        meta_sess.execute(
+                            select(SqlConversationMetadata).where(
+                                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                SqlConversationMetadata.id.in_(row_ids),
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
         meta_by_id = {m.id: m for m in meta_rows}
         # Key by the caller's spelling, not the bare hex the column reads back.
         # A Uuid16 column resolves a dashed or legacy ``conv_``-prefixed id on

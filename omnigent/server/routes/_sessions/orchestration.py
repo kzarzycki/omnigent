@@ -17285,6 +17285,19 @@ async def _get_session_snapshot(
         getattr(request.app.state, "permission_store", None) if request is not None else None
     )
 
+    need_liveness = liveness_lookup is not None and (
+        prefetched is None or prefetched.liveness is None
+    )
+    need_usage = include_usage and (prefetched is None or prefetched.subtree_usage is None)
+    need_host = (
+        host_store is not None
+        and sandbox_config is not None
+        and conv.host_id is not None
+        and (prefetched is None or not prefetched.host_for_resume_loaded)
+    )
+    need_pending = prefetched is None or prefetched.pending_events is None
+    need_families = request is not None and (prefetched is None or not prefetched.families_loaded)
+
     def _read_overlays() -> tuple[
         dict[str, SessionLiveness] | None,
         dict[str, Any],
@@ -17292,49 +17305,72 @@ async def _get_session_snapshot(
         list[dict[str, Any]],
         dict[str, SessionFamily] | None,
     ]:
-        # Independent reads share one worker-thread hop: each hop waits in the
-        # default executor's queue, which dominates latency on a busy replica.
-        # Liveness hits the conversations + hosts tables; left None when no
-        # lookup is wired (focused tests).
-        liveness = None
-        if liveness_lookup is not None:
-            liveness = (
-                prefetched.liveness
-                if prefetched is not None and prefetched.liveness is not None
-                else liveness_lookup([session_id])
+        # Independent reads share one worker-thread hop and one pooled checkout
+        # per engine so overlay enrichment never fans out across pool checkouts.
+        with shared_read_scope():
+            liveness = None
+            if liveness_lookup is not None:
+                liveness = (
+                    prefetched.liveness
+                    if prefetched is not None and prefetched.liveness is not None
+                    else liveness_lookup([session_id])
+                )
+            # Display costs include descendants. Empty usage marks a skipped aggregate;
+            # None would fall back to the parent's own spend and under-report it.
+            if not include_usage:
+                usage: dict[str, Any] = {}
+            elif prefetched is not None and prefetched.subtree_usage is not None:
+                usage = prefetched.subtree_usage
+            else:
+                usage = load_session_usage(
+                    conv.id, conv_store, root_conversation_id=conv.root_conversation_id
+                )
+            # Static signal telling the open view a host-bound, host-down session is a
+            # resumable managed host it can wake by sending a message, vs a terminal
+            # host_offline dead-end. Computed independently of liveness_lookup (the web
+            # chat passes include_liveness=False, so host_online is None here and
+            # liveness arrives via the poll/stream). One indexed host read, gated to
+            # host-bound sessions.
+            if prefetched is not None and prefetched.host_for_resume_loaded:
+                host = prefetched.host_for_resume
+            elif (
+                host_store is not None and sandbox_config is not None and conv.host_id is not None
+            ):
+                host = host_store.get_host(conv.host_id)
+            else:
+                host = None
+            pending = (
+                prefetched.pending_events
+                if prefetched is not None and prefetched.pending_events is not None
+                else _pending_elicitation_snapshot_for_session(conv_store, conv)
             )
-        # Display costs include descendants. Empty usage marks a skipped aggregate;
-        # None would fall back to the parent's own spend and under-report it.
-        if not include_usage:
-            usage: dict[str, Any] = {}
-        elif prefetched is not None and prefetched.subtree_usage is not None:
-            usage = prefetched.subtree_usage
-        else:
-            usage = load_session_usage(
-                conv.id, conv_store, root_conversation_id=conv.root_conversation_id
-            )
-        # Static signal telling the open view a host-bound, host-down session is a
-        # resumable managed host it can wake by sending a message, vs a terminal
-        # host_offline dead-end. Computed independently of liveness_lookup (the web
-        # chat passes include_liveness=False, so host_online is None here and
-        # liveness arrives via the poll/stream). One indexed host read, gated to
-        # host-bound sessions.
-        host = (
-            host_store.get_host(conv.host_id)
-            if host_store is not None and sandbox_config is not None and conv.host_id is not None
-            else None
-        )
-        pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
-        families = None
-        if request is not None:
-            from omnigent.server.session_families import project_families
+            families: dict[str, SessionFamily] | None = None
+            if request is not None:
+                if prefetched is not None and prefetched.families_loaded:
+                    families = prefetched.families
+                else:
+                    from omnigent.server.session_families import project_families
 
-            _, families = project_families(conv_store, permission_store, [conv], viewer_id)
-        return liveness, usage, host, pending, families
+                    _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+            return liveness, usage, host, pending, families
 
-    liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(
-        _read_overlays
-    )
+    if not (need_liveness or need_usage or need_host or need_pending or need_families):
+        assert prefetched is not None
+        liveness = prefetched.liveness if liveness_lookup is not None else None
+        subtree_usage = prefetched.subtree_usage if include_usage else {}
+        assert subtree_usage is not None
+        host_for_resume = prefetched.host_for_resume if prefetched.host_for_resume_loaded else None
+        pending_events = prefetched.pending_events
+        assert pending_events is not None
+        families = prefetched.families if request is not None else None
+    else:
+        (
+            liveness,
+            subtree_usage,
+            host_for_resume,
+            pending_events,
+            families,
+        ) = await asyncio.to_thread(_read_overlays)
     runner_online: bool | None = None
     host_online: bool | None = None
     if liveness is not None:
@@ -17425,6 +17461,11 @@ class SnapshotReads:
     items_page: PagedList[ConversationItem] | None = None
     liveness: dict[str, SessionLiveness] | None = None
     subtree_usage: dict[str, Any] | None = None
+    host_for_resume: Host | None = None
+    host_for_resume_loaded: bool = False
+    pending_events: list[dict[str, Any]] | None = None
+    families: dict[str, SessionFamily] | None = None
+    families_loaded: bool = False
 
 
 def read_snapshot_extras(
@@ -17434,8 +17475,33 @@ def read_snapshot_extras(
     include_items: bool,
     include_usage: bool,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
+    host_store: HostStore | None = None,
+    sandbox_config: ManagedSandboxDeployment | None = None,
+    include_host_for_resume: bool = False,
+    include_pending_elicitations: bool = False,
+    permission_store: PermissionStore | None = None,
+    viewer_id: str | None = None,
+    include_families: bool = False,
 ) -> SnapshotReads:
-    """Read the snapshot's items, liveness and subtree usage; call inside a read scope."""
+    """Read the snapshot's items, liveness, usage, and overlays; call inside a read scope."""
+    host_for_resume: Host | None = None
+    if (
+        include_host_for_resume
+        and host_store is not None
+        and sandbox_config is not None
+        and conv.host_id is not None
+    ):
+        host_for_resume = host_store.get_host(conv.host_id)
+    pending_events = (
+        _pending_elicitation_snapshot_for_session(conversation_store, conv)
+        if include_pending_elicitations
+        else None
+    )
+    families: dict[str, SessionFamily] | None = None
+    if include_families:
+        from omnigent.server.session_families import project_families
+
+        _, families = project_families(conversation_store, permission_store, [conv], viewer_id)
     return SnapshotReads(
         items_page=(
             conversation_store.list_items(conversation_id=conv.id, limit=100, order="desc")
@@ -17450,6 +17516,11 @@ def read_snapshot_extras(
             if include_usage
             else None
         ),
+        host_for_resume=host_for_resume,
+        host_for_resume_loaded=include_host_for_resume,
+        pending_events=pending_events,
+        families=families,
+        families_loaded=include_families,
     )
 
 

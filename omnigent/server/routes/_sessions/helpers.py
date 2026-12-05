@@ -1793,6 +1793,8 @@ class SessionLiveness:
 async def _apply_liveness_to_items(
     items: list[SessionListItem],
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
+    *,
+    prefetched: dict[str, SessionLiveness] | None = None,
 ) -> None:
     """
     Attach runner + host liveness to session-list items when a lookup is
@@ -1809,11 +1811,18 @@ async def _apply_liveness_to_items(
         host_online=None)}``. ``None`` means this server cannot compute
         liveness for list rows, in which case both fields are left
         ``None``.
+    :param prefetched: Pre-read liveness map from an enclosing read burst.
+        When supplied, skips calling *liveness_lookup* on a worker thread.
     :returns: ``None``. Mutates ``items`` in place.
     """
-    if liveness_lookup is None or not items:
+    if not items:
         return
-    liveness = await asyncio.to_thread(liveness_lookup, [item.id for item in items])
+    if prefetched is not None:
+        liveness = prefetched
+    elif liveness_lookup is not None:
+        liveness = await asyncio.to_thread(liveness_lookup, [item.id for item in items])
+    else:
+        return
     for item in items:
         result = liveness[item.id]
         item.runner_online = result.runner_online
