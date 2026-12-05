@@ -11064,3 +11064,39 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
     expect(editor().selectionStart).toBe(2);
   });
 });
+
+describe("Composer mobile live voice conversation", () => {
+  it("renders an enabled Talk button on mobile viewports when voice conversation is available", () => {
+    const restoreViewport = forceMobileViewport();
+    onTestFinished(restoreViewport);
+    setComposerState({ conversationId: "conv_mobile_voice" });
+    render(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, voice_conversation_available: true }}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    const talk = screen.getByRole("button", { name: "Talk" });
+    expect(talk).toBeEnabled();
+    expect(talk).toHaveAttribute("data-composer-action", "talk");
+  });
+
+  it("hides the Talk button on mobile when voice conversation is unavailable or no session exists", () => {
+    const restoreViewport = forceMobileViewport();
+    onTestFinished(restoreViewport);
+    setComposerState({ conversationId: "conv_mobile_voice" });
+    const { rerender } = render(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, voice_conversation_available: false }}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Talk" })).toBeNull();
+
+    setComposerState({ conversationId: null });
+    rerender(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, voice_conversation_available: true }}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Talk" })).toBeNull();
+  });
+});
