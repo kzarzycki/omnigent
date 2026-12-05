@@ -2319,8 +2319,10 @@ async def test_ping_loop_restamps_runner_liveness(
     touches: list[list[str]] = []
 
     class _RecordingStore:
-        def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
-            del now
+        def touch_runner_liveness(
+            self, runner_ids: list[str], now: int, *, force: bool = False
+        ) -> None:
+            del now, force
             touches.append(runner_ids)
 
     session_live_state.configure(_RecordingStore())  # type: ignore[arg-type]

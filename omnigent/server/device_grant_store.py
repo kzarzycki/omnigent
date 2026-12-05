@@ -23,12 +23,18 @@ See ``designs/DEVICE_AUTH.md`` for the full flow and threat model.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import hmac
+import os
 import secrets
+import threading
+import time
+import weakref
+from collections.abc import Callable
 from typing import cast
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import Engine, and_, delete, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -79,6 +85,33 @@ def _to_device_grant(row: SqlDeviceGrant) -> DeviceGrant:
     )
 
 
+_REVOCATION_CACHE_TTL_ENV = "OMNIGENT_DEVICE_GRANT_REVOCATION_CACHE_TTL_S"
+_DEFAULT_REVOCATION_CACHE_TTL_S = 5.0
+_DEFAULT_REVOCATION_CACHE_MAX_ENTRIES = 10_000
+
+_LIVE_DEVICE_GRANT_STORES_LOCK = threading.Lock()
+_LIVE_DEVICE_GRANT_STORES: weakref.WeakSet[DeviceGrantStore] = weakref.WeakSet()
+
+
+def _revocation_cache_ttl_s() -> float:
+    """Read the is_revoked cache TTL in seconds (<= 0 disables caching)."""
+    raw = os.environ.get(_REVOCATION_CACHE_TTL_ENV)
+    if raw is None:
+        return _DEFAULT_REVOCATION_CACHE_TTL_S
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        return _DEFAULT_REVOCATION_CACHE_TTL_S
+
+
+def invalidate_revocation_cache_for_engine(engine: Engine) -> None:
+    """Clear is_revoked caches on all live stores bound to *engine*."""
+    with _LIVE_DEVICE_GRANT_STORES_LOCK:
+        stores = [store for store in _LIVE_DEVICE_GRANT_STORES if store._engine is engine]
+    for store in stores:
+        store.clear_revocation_cache()
+
+
 class DeviceGrantStore:
     """SQLAlchemy-backed persistence for device-authorization grants.
 
@@ -104,6 +137,28 @@ class DeviceGrantStore:
             query_name_prefix="omnigent.device_grant_store",
             immediate=True,
         )
+        self._revocation_cache_ttl_s = _revocation_cache_ttl_s()
+        self._revocation_cache_max_entries = _DEFAULT_REVOCATION_CACHE_MAX_ENTRIES
+        self._revocation_cache: collections.OrderedDict[tuple[int, str], tuple[float, bool]] = (
+            collections.OrderedDict()
+        )
+        self._revocation_cache_lock = threading.Lock()
+        self._revocation_cache_clock: Callable[[], float] = time.monotonic
+        self._revocation_cache_generation = 0
+        with _LIVE_DEVICE_GRANT_STORES_LOCK:
+            _LIVE_DEVICE_GRANT_STORES.add(self)
+
+    def clear_revocation_cache(self) -> None:
+        """Drop all cached revocation entries and bump the invalidation generation."""
+        with self._revocation_cache_lock:
+            self._revocation_cache_generation += 1
+            self._revocation_cache.clear()
+
+    def _invalidate_revocation_cache(self, grant_id: str) -> None:
+        ws_id = current_workspace_id()
+        with self._revocation_cache_lock:
+            self._revocation_cache_generation += 1
+            self._revocation_cache.pop((ws_id, grant_id), None)
 
     def create_grant(
         self,
@@ -151,7 +206,9 @@ class DeviceGrantStore:
             session.flush()
             return _to_device_grant(row)
 
-        return run_write_transaction(self._session_immediate, "insert_device_grant", write)
+        grant = run_write_transaction(self._session_immediate, "insert_device_grant", write)
+        self._invalidate_revocation_cache(grant_id)
+        return grant
 
     def create_redeemed_grant(
         self,
@@ -208,11 +265,13 @@ class DeviceGrantStore:
             session.flush()
             return _to_device_grant(row)
 
-        return run_write_transaction(
+        grant = run_write_transaction(
             self._session_immediate,
             "insert_redeemed_device_grant",
             write,
         )
+        self._invalidate_revocation_cache(grant_id)
+        return grant
 
     def authorize_access(self, grant_id: str) -> DeviceGrant | None:
         """Admit an access-token renewal under the same lock as deletion."""
@@ -334,7 +393,10 @@ class DeviceGrantStore:
             row = session.get(SqlDeviceGrant, (current_workspace_id(), grant_id))
             return _to_device_grant(row) if row is not None else None
 
-        return run_write_transaction(self._session_immediate, "approve_device_grant", write)
+        grant = run_write_transaction(self._session_immediate, "approve_device_grant", write)
+        if grant is not None:
+            self._invalidate_revocation_cache(grant_id)
+        return grant
 
     def deny(self, grant_id: str) -> bool:
         """Mark a ``pending`` grant ``denied``. Returns True if it flipped."""
@@ -356,7 +418,10 @@ class DeviceGrantStore:
             )
             return result.rowcount == 1
 
-        return run_write_transaction(self._session_immediate, "deny_device_grant", write)
+        denied = run_write_transaction(self._session_immediate, "deny_device_grant", write)
+        if denied:
+            self._invalidate_revocation_cache(grant_id)
+        return denied
 
     def poll_for_token(
         self,
@@ -454,7 +519,10 @@ class DeviceGrantStore:
             row = session.get(SqlDeviceGrant, (current_workspace_id(), grant_id))
             return _to_device_grant(row) if row is not None else None
 
-        return run_write_transaction(self._session_immediate, "redeem_device_grant", write)
+        grant = run_write_transaction(self._session_immediate, "redeem_device_grant", write)
+        if grant is not None:
+            self._invalidate_revocation_cache(grant_id)
+        return grant
 
     def rotate_refresh_token(
         self,
@@ -567,7 +635,9 @@ class DeviceGrantStore:
             )
             return result.rowcount == 1
 
-        return run_write_transaction(self._session_immediate, "revoke_device_grant", write)
+        revoked = run_write_transaction(self._session_immediate, "revoke_device_grant", write)
+        self._invalidate_revocation_cache(grant_id)
+        return revoked
 
     def is_revoked(self, grant_id: str) -> bool:
         """Return True if the grant is unknown or revoked.
@@ -577,11 +647,35 @@ class DeviceGrantStore:
         Consulted by the auth layer's revocation check for delegated
         access tokens.
         """
+        ttl = self._revocation_cache_ttl_s
+        ws_id = current_workspace_id()
+        cache_key = (ws_id, grant_id)
+        generation = 0
+        if ttl > 0:
+            now_mono = self._revocation_cache_clock()
+            with self._revocation_cache_lock:
+                cached = self._revocation_cache.get(cache_key)
+                if cached is not None:
+                    expiry, cached_revoked = cached
+                    if now_mono < expiry:
+                        self._revocation_cache.move_to_end(cache_key)
+                        return cached_revoked
+                    self._revocation_cache.pop(cache_key, None)
+                generation = self._revocation_cache_generation
+
         with self._session("select_device_grant_revocation_status") as session:
-            row = session.get(SqlDeviceGrant, (current_workspace_id(), grant_id))
-            if row is None:
-                return True
-            return decode_device_grant_status(row.status) == "revoked"
+            row = session.get(SqlDeviceGrant, (ws_id, grant_id))
+            revoked = True if row is None else decode_device_grant_status(row.status) == "revoked"
+
+        if ttl > 0:
+            expiry = self._revocation_cache_clock() + ttl
+            with self._revocation_cache_lock:
+                if self._revocation_cache_generation == generation:
+                    self._revocation_cache[cache_key] = (expiry, revoked)
+                    self._revocation_cache.move_to_end(cache_key)
+                    while len(self._revocation_cache) > self._revocation_cache_max_entries:
+                        self._revocation_cache.popitem(last=False)
+        return revoked
 
     def touch_login_grant(self, grant_id: str, now_epoch_seconds: int) -> None:
         """Record a renewal of a login grant, restarting its idle clock.
@@ -695,8 +789,11 @@ class DeviceGrantStore:
             )
             return result.rowcount
 
-        return run_write_transaction(
+        deleted = run_write_transaction(
             self._session_immediate,
             "purge_expired_device_grants",
             write,
         )
+        if deleted > 0:
+            self.clear_revocation_cache()
+        return deleted

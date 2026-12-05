@@ -2030,7 +2030,11 @@ async def test_server_initiated_close_never_fails_the_turn(
     cleared_runners: list[str] = []
     monkeypatch.setattr(session_live_state, "clear_runner_liveness", cleared_runners.append)
     touched_runners: list[str] = []
-    monkeypatch.setattr(session_live_state, "touch_runner_liveness", touched_runners.extend)
+    monkeypatch.setattr(
+        session_live_state,
+        "touch_runner_liveness",
+        lambda runner_ids, *, force=False: touched_runners.extend(runner_ids),
+    )
 
     communicator = await _connect_runner_tunnel(ap_app, runner_id)
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
@@ -2099,7 +2103,11 @@ async def test_server_retired_tunnel_never_fails_the_turn(
     cleared_runners: list[str] = []
     monkeypatch.setattr(session_live_state, "clear_runner_liveness", cleared_runners.append)
     touched_runners: list[str] = []
-    monkeypatch.setattr(session_live_state, "touch_runner_liveness", touched_runners.extend)
+    monkeypatch.setattr(
+        session_live_state,
+        "touch_runner_liveness",
+        lambda runner_ids, *, force=False: touched_runners.extend(runner_ids),
+    )
 
     communicator = await _connect_runner_tunnel(ap_app, runner_id)
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
