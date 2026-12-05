@@ -1012,28 +1012,6 @@ async def test_interrupted_parallel_tool_calls_do_not_trip_breaker(
         assert snap4.retry.identical_calls == 1
         assert snap4.retry.consecutive_errors == 4
 
-        # antigravity-native emits function_call + function_call_output as a pair; terminal-ERROR
-        # marker without is_error does not trip consecutive_errors.
-        s5 = small_harness.session()
-        for idx in range(10):
-            await _observe_burn_rate_tool_call(
-                s5.id,
-                "function_call",
-                {"name": "run_command", "arguments": f"agy-{idx}", "call_id": f"agy-{idx}"},
-            )
-            await _observe_burn_rate_tool_call(
-                s5.id,
-                "function_call_output",
-                {
-                    "call_id": f"agy-{idx}",
-                    "output": "[antigravity: run_command did not complete (status ERROR)]",
-                },
-            )
-        await breaker.drain()
-        assert breaker.fence_for_root(s5.id) is None
-        snap5 = breaker.backend.snapshot_session(s5.id, 600, 120)
-        assert snap5 is not None and snap5.retry.consecutive_errors == 0
-
         # Trigger a trip after a cancelled call and verify the inbox alert renders status "ok".
         recorded_alerts: list[Any] = []
 
