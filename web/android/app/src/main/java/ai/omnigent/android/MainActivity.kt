@@ -927,6 +927,7 @@ class MainActivity : AppCompatActivity() {
                 OmnigentWebChromeClient(
                     onChooseFiles = ::chooseFiles,
                     onPermission = ::handlePermissionRequest,
+                    onPermissionCanceled = ::handlePermissionRequestCanceled,
                 )
             setDownloadListener { downloadUrl, _, contentDisposition, mimeType, _ ->
                 downloadFile(downloadUrl, contentDisposition, mimeType)
@@ -1436,6 +1437,8 @@ class MainActivity : AppCompatActivity() {
         // cookie store. cancel() also resets inFlight so the new server can start
         // its own login immediately rather than waiting up to 5 minutes.
         oidcLoginManager.cancel()
+        pendingMicRequest?.deny()
+        pendingMicRequest = null
         removeBridge()
         pinnedOrigin = newOrigin
         pageLoaded = false
@@ -1725,10 +1728,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Back [OmnigentWebChromeClient.onPermissionRequest] — grant mic to the pinned origin only. */
+    private fun allowedAudioOrigins(): Set<String> =
+        workspaceSession?.allowedOrigins ?: setOfNotNull(pinnedOrigin)
+
+    /** Back [OmnigentWebChromeClient.onPermissionRequest] — grant mic to allowed origins only. */
     private fun handlePermissionRequest(request: PermissionRequest) {
         val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-        if (!wantsAudio || originOf(request.origin?.toString()) != pinnedOrigin) {
+        if (!wantsAudio || originOf(request.origin?.toString()) !in allowedAudioOrigins()) {
             request.deny()
             return
         }
@@ -1738,6 +1744,12 @@ class MainActivity : AppCompatActivity() {
             pendingMicRequest?.deny() // don't leave a prior request hanging forever
             pendingMicRequest = request
             requestMic.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun handlePermissionRequestCanceled(request: PermissionRequest) {
+        if (pendingMicRequest === request) {
+            pendingMicRequest = null
         }
     }
 
