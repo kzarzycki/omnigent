@@ -390,7 +390,9 @@ def test_native_parent_teardown_preserves_child_outcome(
                 )
                 response.raise_for_status()
             else:
-                response = client.patch(f"/v1/sessions/{parent_id}", json={"archived": True})
+                response = client.patch(
+                    f"/v1/sessions/{parent_id}", json={"archived": True, "force": True}
+                )
                 response.raise_for_status()
             _wait(
                 lambda: not _get(client, f"/v1/runners/{parent['runner_id']}/status")["online"],
