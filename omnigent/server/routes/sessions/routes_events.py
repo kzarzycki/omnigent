@@ -1993,6 +1993,13 @@ def register_events_routes(
             except ValueError as exc:
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         if body.type == "message" and body.data.get("role", "user") == "user":
+            from omnigent.server import session_wait_telemetry
+
+            session_wait_telemetry.note_wake_trigger(
+                session_id,
+                "session_message" if peer_message else "user_message",
+                overwrite=False,
+            )
             from omnigent.harnesses.claude_native.bridge import is_auth_slash_command
 
             if is_auth_slash_command(_extract_user_text_from_event(body)) and (

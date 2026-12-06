@@ -620,6 +620,9 @@ async def _attempt(
             # ponytail: at-least-once. A server that dies, or a settle that
             # fails, after this post leaves the row to be posted again once its
             # lease expires; closing that needs idempotency at message acceptance.
+            from omnigent.server import session_wait_telemetry
+
+            session_wait_telemetry.note_wake_trigger(subscriber_id, "subscription_delivery")
             await post(subscriber_id, owner, notice)
     except Exception:
         _logger.warning(
