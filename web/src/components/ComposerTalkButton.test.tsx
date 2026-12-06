@@ -368,4 +368,56 @@ describe("ComposerTalkButton", () => {
     expect(track.stop).toHaveBeenCalledOnce();
     expect(fetcher).not.toHaveBeenCalled();
   });
+
+  it("retries getUserMedia on NotReadableError even with a different error message", async () => {
+    const { track, peer } = installPeer();
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Device in use", "NotReadableError"))
+      .mockResolvedValueOnce(fallbackStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call_name_only", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(getUserMedia).toHaveBeenNthCalledWith(1, { audio: true });
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+    expect(track.stop).not.toHaveBeenCalled();
+  });
+
+  it("retries getUserMedia on NotReadableError with an empty message", async () => {
+    const { track, peer } = installPeer();
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("", "NotReadableError"))
+      .mockResolvedValueOnce(fallbackStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call_empty_msg", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+  });
 });

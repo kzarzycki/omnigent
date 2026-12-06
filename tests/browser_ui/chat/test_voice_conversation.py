@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -152,6 +152,8 @@ def _assert_no_card_overflow(page: Page, viewport_width: int) -> None:
 def _wire_voice_routes(
     chat: ChatSessionContract,
     remote_peer: _LoopbackVoicePeer,
+    *,
+    on_offer: Callable[[], None] | None = None,
 ) -> tuple[str, list[dict], list[str]]:
     path = f"/v1/sessions/{chat.session_id}/voice"
     offers: list[dict] = []
@@ -160,6 +162,8 @@ def _wire_voice_routes(
     def start(request):
         body = request.post_data_json
         offers.append(body)
+        if on_offer is not None:
+            on_offer()
         answer_sdp = remote_peer.answer_offer(body["sdp"])
         return {"voice_id": "call", "sdp": answer_sdp}
 
@@ -181,7 +185,15 @@ def test_voice_conversation_in_session_composer(
     """Desktop composer drives Chromium's real getUserMedia + RTCPeerConnection lifecycle."""
     chat = chat_session_contract
     chat.voice_conversation_available = True
-    path, offers, stops = _wire_voice_routes(chat, loopback_voice_peer)
+    saw_connecting: list[bool] = []
+
+    def assert_connecting() -> None:
+        expect(page.get_by_text("connecting", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="End talk", exact=True)).to_be_visible()
+        page.screenshot(path=tmp_path / "voice-connecting.png")
+        saw_connecting.append(True)
+
+    path, offers, stops = _wire_voice_routes(chat, loopback_voice_peer, on_offer=assert_connecting)
     page.set_viewport_size({"width": 1500, "height": 900})
     page.goto(chat.url)
     chat.wait_for_stream()
@@ -192,6 +204,7 @@ def test_voice_conversation_in_session_composer(
 
     mute = page.get_by_role("button", name="Mute", exact=True)
     expect(mute).to_be_visible(timeout=10_000)
+    assert saw_connecting == [True]
     expect(page.get_by_text("live", exact=True)).to_be_visible()
     page.screenshot(path=tmp_path / "voice-live.png")
 
@@ -247,7 +260,14 @@ def test_voice_conversation_on_mobile_and_android_shell(
     """Mobile Android shell exercises Chromium's real media stack and stays free of overflow."""
     chat = chat_session_contract
     chat.voice_conversation_available = True
-    path, offers, stops = _wire_voice_routes(chat, loopback_voice_peer)
+    saw_connecting: list[bool] = []
+
+    def assert_connecting() -> None:
+        expect(page.get_by_text("connecting", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="End talk", exact=True)).to_be_visible()
+        saw_connecting.append(True)
+
+    path, offers, stops = _wire_voice_routes(chat, loopback_voice_peer, on_offer=assert_connecting)
 
     page.set_viewport_size(viewport)
     page.add_init_script(_ANDROID_SHELL_SCRIPT)
@@ -290,6 +310,7 @@ def test_voice_conversation_on_mobile_and_android_shell(
     talk.click()
     mute = page.get_by_role("button", name="Mute", exact=True)
     expect(mute).to_be_visible(timeout=10_000)
+    assert saw_connecting == [True]
     expect(page.get_by_text("live", exact=True)).to_be_visible()
     end_talk = page.get_by_role("button", name="End talk", exact=True)
     expect(end_talk).to_be_visible()
@@ -456,6 +477,17 @@ def test_mobile_burn_rate_bar_does_not_overlap_bottom_run_command_row(
     command_row = page.get_by_text("git status --short", exact=False).last
     expect(command_row).to_be_visible()
 
+    scroll_log = page.locator(".session-chat-transcript > [role='log']")
+    scroller = scroll_log.evaluate_handle(
+        """el => {
+          if (el.scrollHeight > el.clientHeight) return el;
+          return [...el.querySelectorAll('*')].find(
+            node => node.scrollHeight > node.clientHeight + 4
+          ) || el;
+        }"""
+    )
+    scroller.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+
     transcript_box = box(transcript)
     slot_box = box(slot)
     budget_box = box(budget_button)
@@ -468,6 +500,38 @@ def test_mobile_burn_rate_bar_does_not_overlap_bottom_run_command_row(
     assert_no_overlap(slot_box, card_box)
     assert_within_viewport(budget_box, viewport["width"])
     assert page.evaluate("() => document.documentElement.scrollWidth") <= viewport["width"]
+
+    # Content padding must track --session-transcript-overlap (0px + 1.5rem), not leave a blank
+    # composer-height band between the last transcript child and the burn-rate bar.
+    content = page.locator(".chat-conversation-content")
+    content_padding_bottom = content.evaluate(
+        "el => parseFloat(getComputedStyle(el).paddingBottom)"
+    )
+    assert content_padding_bottom == pytest.approx(24.0, abs=2.0)
+    trailing_padding_gap = content.evaluate(
+        """el => {
+          const rect = el.getBoundingClientRect();
+          const last = el.lastElementChild?.getBoundingClientRect();
+          return last ? rect.bottom - last.bottom : rect.height;
+        }"""
+    )
+    assert trailing_padding_gap == pytest.approx(24.0, abs=4.0)
+
+    # Bottom edge fade must use the tighter 24px ramp so bottom rows stay crisp above the bar.
+    mask_image = scroll_log.evaluate(
+        "el => getComputedStyle(el).maskImage || getComputedStyle(el).webkitMaskImage || ''"
+    )
+    assert "calc(100% - 24px)" in mask_image
+
+    # Scrolling up reveals ConversationScrollButton anchored ~1rem (16px) above the slot, not
+    # floating a full composer height higher.
+    scroller.evaluate("el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
+    scroll_button = scroll_log.locator("> button.rounded-full")
+    expect(scroll_button).to_be_visible()
+    scroll_btn_box = box(scroll_button)
+    scroll_btn_gap = slot_box["y"] - (scroll_btn_box["y"] + scroll_btn_box["height"])
+    assert 8 <= scroll_btn_gap <= 24, f"scroll button drifted above slot by {scroll_btn_gap}px"
+    scroll_button.click()
 
     # Clicking Set burn-rate budget must work cleanly (not blocked by transcript stacking)
     # and the opened form must also stay clear of both the transcript and the composer.
