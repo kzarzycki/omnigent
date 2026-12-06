@@ -29,3 +29,7 @@ run = [
 depends = ["check:all"]
 description = "check:all, then pytest on the tests the change touches (.claude/skills/cloud-dev/affected_tests.py: from GATE_BASE, else the merge base with origin/mine). loop.md's `Affected tests:` command; the full suite is `uv run pytest -n auto --dist=loadfile`."
 run = "bash .claude/skills/cloud-dev/run-affected-tests.sh"
+
+[tasks."check-android-e2e"]
+description = "Affected-only real Android WebView emulator E2E (skips when no Android/WebView/media paths changed; requires a host providing the android-emulator capability)."
+run = "bash .claude/skills/cloud-dev/run-android-emulator-e2e.sh"

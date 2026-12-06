@@ -44,8 +44,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# the suites pyproject.toml's addopts ignore: they need a server or a browser
-NOT_RUN = {"e2e", "e2e_ui", "e2e_live", "browser_ui", "integration"}
+# the suites pyproject.toml's addopts ignore: they need a server, browser, or Android emulator
+NOT_RUN = {"e2e", "e2e_ui", "e2e_live", "browser_ui", "integration", "android_e2e"}
 EVERYTHING = (
     "pyproject.toml",
     "uv.lock",

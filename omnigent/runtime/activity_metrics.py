@@ -79,6 +79,7 @@ SUBACTIVITIES = frozenset(
         "detached_poll",
         "e2e",
         "browser",
+        "android_emulator",
         "acceptance",
         "review",
         "mutation",
@@ -613,6 +614,8 @@ def _coding_sub_for_path(path: str | None) -> tuple[str, str]:
 
 def _classify_task_runner(task: str) -> tuple[str, str]:
     t = task.lower()
+    if "android" in t and ("e2e" in t or "emulator" in t):
+        return ("e2e", "android_emulator")
     if any(k in t for k in ("e2e", "accept", "browser")):
         return ("e2e", "e2e")
     if "smoke" in t:
@@ -649,6 +652,8 @@ def _classify_known_script(base: str, rest: list[str]) -> tuple[str, str] | None
         return ("loop_overhead", "tracker")
     if base in ("browse.py", "acceptance.py"):
         return ("e2e", "acceptance" if base == "acceptance.py" else "browser")
+    if base in ("run-android-emulator-e2e.sh", "affected_android_e2e.py"):
+        return ("e2e", "android_emulator")
     if base in ("board.py", "labels.py", "rulesets.py", "verifier_metrics.py", "loop_metrics.py"):
         return ("loop_overhead", "tracker")
     if base in ("events.py", "loop.py", "job.py"):
@@ -840,6 +845,8 @@ def _classify_pipeline_stage_items(
                 return sub_items
         if rest:
             target = Path(rest[0]).name.lower()
+            if "android" in target and ("e2e" in target or "emulator" in target):
+                return [("e2e", "android_emulator", False)]
             if "accept" in target or "e2e" in target:
                 return [("e2e", "acceptance", False)]
             if "smoke" in target:
@@ -907,11 +914,25 @@ def _classify_pipeline_stage_items(
             return [("building", "compile", False)]
         if cmd == "xcodebuild" and "test" not in low:
             return [("building", "compile", False)]
+        if "android_e2e" in low or ("android" in low and "emulator" in low):
+            return [("e2e", "android_emulator", False)]
         if any(k in low for k in ("e2e", "acceptance", "uitest")):
             return [("e2e", "e2e", False)]
         if "smoke" in low:
             return [("testing", "smoke", False)]
         return [("testing", "unit", False)]
+    if cmd in ("gradlew", "gradle"):
+        if "androidtest" in low:
+            return [("e2e", "android_emulator", False)]
+        if "test" in low:
+            return [("testing", "unit", False)]
+        if "ktlintformat" in low:
+            return [("linting", "format", False)]
+        if "lint" in low:
+            return [("linting", "lint", False)]
+        return [("building", "compile", False)]
+    if cmd in ("adb", "emulator"):
+        return [("e2e", "android_emulator", False)]
     if cmd in ("playwright", "cypress"):
         return [("e2e", "browser", False)]
     if cmd == "cargo" and rest:

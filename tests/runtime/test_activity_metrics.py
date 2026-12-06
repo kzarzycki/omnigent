@@ -86,6 +86,78 @@ def span_exporter(
         ("Bash", {"command": "mise run build"}, "worker", ("building", "compile")),
         ("Bash", {"command": "uv sync"}, "worker", ("building", "deps")),
         ("Bash", {"command": "uv run acceptance.py 2917"}, "verifier", ("e2e", "acceptance")),
+        ("Bash", {"command": "mise run check-android-e2e"}, "worker", ("e2e", "android_emulator")),
+        (
+            "Bash",
+            {"command": "bash .claude/skills/cloud-dev/run-android-emulator-e2e.sh"},
+            "verifier",
+            ("e2e", "android_emulator"),
+        ),
+        (
+            "Bash",
+            {
+                "command": (
+                    "uv run --no-sync pytest -q -o addopts='' "
+                    "tests/android_e2e/test_android_webview_voice_e2e.py"
+                )
+            },
+            "worker",
+            ("e2e", "android_emulator"),
+        ),
+        (
+            "Bash",
+            {"command": "cd web/android && ./gradlew :app:connectedDebugAndroidTest"},
+            "worker",
+            ("e2e", "android_emulator"),
+        ),
+        (
+            "Bash",
+            {"command": "cd web/android && ./gradlew :app:testDebugUnitTest"},
+            "worker",
+            ("testing", "unit"),
+        ),
+        (
+            "Bash",
+            {"command": "cd web/android && ./gradlew :app:assembleDebug"},
+            "worker",
+            ("building", "compile"),
+        ),
+        (
+            "Bash",
+            {"command": "adb -s emulator-5554 shell pm grant ai.omnigent.android RECORD_AUDIO"},
+            "worker",
+            ("e2e", "android_emulator"),
+        ),
+        (
+            "Bash",
+            {"command": "python3 .claude/skills/cloud-dev/affected_android_e2e.py"},
+            "worker",
+            ("e2e", "android_emulator"),
+        ),
+        (
+            "Bash",
+            {"command": "emulator -list-avds"},
+            "worker",
+            ("e2e", "android_emulator"),
+        ),
+        (
+            "Bash",
+            {"command": "cd web/android && ./gradlew :app:ktlintFormat"},
+            "worker",
+            ("linting", "format"),
+        ),
+        (
+            "Bash",
+            {"command": "cd web/android && ./gradlew :app:lintDebug"},
+            "worker",
+            ("linting", "lint"),
+        ),
+        (
+            "Bash",
+            {"command": "bash scripts/android-emulator-check.sh"},
+            "worker",
+            ("e2e", "android_emulator"),
+        ),
         (
             "Bash",
             {"command": "uv run mutate.py --test pytest"},

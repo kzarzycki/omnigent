@@ -1,8 +1,10 @@
 package ai.omnigent.android
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.RestrictionsManager
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -10,6 +12,7 @@ import android.os.Looper
 import android.text.TextUtils
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -34,6 +37,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowPopupMenu
 import org.robolectric.shadows.ShadowRestrictionsManager
+import java.net.URI
 import java.time.Duration
 import java.util.concurrent.Executor
 
@@ -602,6 +606,172 @@ class MainActivityTest {
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
 
         assertEquals("https://example.com", shadowOf(activity.webView()).lastLoadedUrl)
+    }
+
+    @Test
+    fun `manifest declares RECORD_AUDIO and MODIFY_AUDIO_SETTINGS for WebView WebRTC voice`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val packageInfo =
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_PERMISSIONS,
+            )
+        val permissions = packageInfo.requestedPermissions?.toSet().orEmpty()
+
+        assertTrue(Manifest.permission.RECORD_AUDIO in permissions)
+        assertTrue(Manifest.permission.MODIFY_AUDIO_SETTINGS in permissions)
+    }
+
+    @Test
+    fun `audio capture permission is granted for pinned origin and denied for foreign origins`() {
+        val activity = launch()
+        shadowOf(activity.application).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val chromeClient = activity.webView().webChromeClient!!
+
+        val allowed =
+            FakePermissionRequest(
+                "https://example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        chromeClient.onPermissionRequest(allowed)
+        assertEquals(listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE), allowed.grantedResources)
+        assertFalse(allowed.denied)
+
+        val foreign =
+            FakePermissionRequest(
+                "https://evil.example.net/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        chromeClient.onPermissionRequest(foreign)
+        assertTrue(foreign.denied)
+        assertNull(foreign.grantedResources)
+
+        val videoOnly =
+            FakePermissionRequest(
+                "https://example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE),
+            )
+        chromeClient.onPermissionRequest(videoOnly)
+        assertTrue(videoOnly.denied)
+        assertNull(videoOnly.grantedResources)
+    }
+
+    @Test
+    fun `canceled WebView mic permission clears pendingMicRequest safely`() {
+        val activity = launch()
+        val chromeClient = activity.webView().webChromeClient!!
+        val pending =
+            FakePermissionRequest(
+                "https://example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        val field =
+            MainActivity::class.java
+                .getDeclaredField("pendingMicRequest")
+                .apply { isAccessible = true }
+        field.set(activity, pending)
+
+        val unrelated =
+            FakePermissionRequest(
+                "https://example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        chromeClient.onPermissionRequestCanceled(unrelated)
+        assertSame(pending, activity.declared<PermissionRequest?>("pendingMicRequest"))
+
+        chromeClient.onPermissionRequestCanceled(pending)
+        assertNull(activity.declared<PermissionRequest?>("pendingMicRequest"))
+        assertFalse(pending.denied)
+        assertNull(pending.grantedResources)
+    }
+
+    @Test
+    fun `audio capture permission honors workspace allowedOrigins over pinnedOrigin`() {
+        val activity = launch()
+        shadowOf(activity.application).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val configuration =
+            DatabricksOAuthConfiguration(
+                "client",
+                URI("https://login.example.com/mobile-redirect"),
+            )
+        val workspace =
+            DatabricksWebSession(
+                URI("https://workspace.example.com/omnigent?o=42"),
+                emptyList(),
+                setOf("https://workspace.example.com", "https://alias.example.com"),
+                configuration,
+                "42",
+            )
+        MainActivity::class.java
+            .getDeclaredField("workspaceSession")
+            .apply { isAccessible = true }
+            .set(activity, workspace)
+
+        val chromeClient = activity.webView().webChromeClient!!
+        val aliasRequest =
+            FakePermissionRequest(
+                "https://alias.example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        chromeClient.onPermissionRequest(aliasRequest)
+        assertEquals(listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE), aliasRequest.grantedResources)
+        assertFalse(aliasRequest.denied)
+
+        val pinnedOutsideWorkspace =
+            FakePermissionRequest(
+                "https://example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        chromeClient.onPermissionRequest(pinnedOutsideWorkspace)
+        assertTrue(pinnedOutsideWorkspace.denied)
+        assertNull(pinnedOutsideWorkspace.grantedResources)
+    }
+
+    @Test
+    fun `switching servers denies and clears pendingMicRequest`() {
+        val activity = launch()
+        val pending =
+            FakePermissionRequest(
+                "https://example.com/c/1",
+                arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            )
+        MainActivity::class.java
+            .getDeclaredField("pendingMicRequest")
+            .apply { isAccessible = true }
+            .set(activity, pending)
+
+        val reload =
+            MainActivity::class.java
+                .getDeclaredMethod(
+                    "reloadWithNewServer",
+                    String::class.java,
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType,
+                ).apply { isAccessible = true }
+        reload.invoke(activity, "https://other.example.com", "https://other.example.com", false)
+
+        assertTrue(pending.denied)
+        assertNull(activity.declared<PermissionRequest?>("pendingMicRequest"))
+    }
+
+    private class FakePermissionRequest(
+        private val originUrl: String,
+        private val requested: Array<String>,
+    ) : PermissionRequest() {
+        var grantedResources: List<String>? = null
+        var denied: Boolean = false
+
+        override fun getOrigin(): Uri = Uri.parse(originUrl)
+
+        override fun getResources(): Array<String> = requested
+
+        override fun grant(resources: Array<String>) {
+            grantedResources = resources.toList()
+        }
+
+        override fun deny() {
+            denied = true
+        }
     }
 
     private fun MainActivity.webView(): WebView =

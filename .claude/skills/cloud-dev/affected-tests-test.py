@@ -388,4 +388,61 @@ with tempfile.TemporaryDirectory() as tmp:
     assert select_from_sub({"omnigent/server/auth.py": "x = 2\n"}) == [spawner_target]
     assert select_from_sub({"omnigent/widgets/frob.py": "x = 2\n"}) == [spawner_target, widget]
     assert select_from_sub({"README.md": "more\n"}) == []
+
+    # android_e2e is ignored by affected_tests.py (NOT_RUN) and selected strictly by
+    # affected_android_e2e.py only when Android/WebView/mobile-voice paths change.
+    import affected_android_e2e
+
+    android_target = affected_android_e2e.ANDROID_VOICE_E2E
+    assert affected_tests.targets(["tests/android_e2e/test_android_webview_voice_e2e.py"]) == []
+    # When tests/ exists without tests/android_e2e/..., select_targets returns [].
+    assert (
+        affected_android_e2e.select_targets(
+            ["web/android/app/src/main/AndroidManifest.xml"], repo_root=repo
+        )
+        == []
+    )
+    (repo / android_target).parent.mkdir(parents=True, exist_ok=True)
+    (repo / android_target).write_text("def test_placeholder(): pass\n")
+    assert affected_android_e2e.select_targets(["README.md", "docs/agents/loop.md"]) == []
+    assert affected_android_e2e.select_targets(["web/android/README.md"]) == []
+    assert affected_android_e2e.select_targets(["omnigent/server/app.py"]) == []
+    assert affected_android_e2e.select_targets(["web/src/pages/SettingsPage.tsx"]) == []
+    assert affected_android_e2e.select_targets(
+        ["web/android/app/src/main/AndroidManifest.xml"]
+    ) == [android_target]
+    assert affected_android_e2e.select_targets(["web/src/components/ComposerTalkButton.tsx"]) == [
+        android_target
+    ]
+    assert affected_android_e2e.select_targets(["web/src/lib/nativeBridge.ts"]) == [android_target]
+    assert affected_android_e2e.select_targets(["omnigent/server/routes/voice.py"]) == [
+        android_target
+    ]
+    assert affected_android_e2e.select_targets(
+        [".claude/skills/cloud-dev/run-android-emulator-e2e.sh"]
+    ) == [android_target]
+    assert affected_android_e2e.select_targets([android_target]) == [android_target]
+
+    # Exercise CLI diff mode against git commits.
+    run("git", "add", android_target)
+    run("git", "commit", "-q", "-m", "add android e2e target")
+    run("git", "tag", "android-base")
+    unrelated = subprocess.run(
+        [sys.executable, str(HERE / "affected_android_e2e.py"), "android-base"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert unrelated.stdout.strip() == ""
+    (repo / "web/android/app/src/main").mkdir(parents=True, exist_ok=True)
+    (repo / "web/android/app/src/main/AndroidManifest.xml").write_text("<manifest/>\n")
+    run("git", "add", "web/android/app/src/main/AndroidManifest.xml")
+    run("git", "commit", "-q", "-m", "touch android manifest")
+    affected = subprocess.run(
+        [sys.executable, str(HERE / "affected_android_e2e.py"), "android-base"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert affected.stdout.strip() == android_target
 print("affected-tests: ok")
