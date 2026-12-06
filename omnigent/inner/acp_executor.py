@@ -646,6 +646,7 @@ class AcpExecutor(Executor):
         # a later tool_call_update can close the right tool card, and a permission
         # request that names only the id can still say what is about to run.
         self._tool_names: dict[str, str] = {}
+        self._tool_started_at: dict[str, float] = {}
         self._tool_inputs: dict[str, _AcpJsonObject] = {}
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
@@ -1736,6 +1737,7 @@ class AcpExecutor(Executor):
         self._active_effort = None
         self._system_prompt_sent = False
         self._tool_names.clear()
+        self._tool_started_at.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
 
@@ -1795,15 +1797,32 @@ class AcpExecutor(Executor):
             raw_input = update.get("rawInput")
             args = raw_input if isinstance(raw_input, dict) else {}
             if isinstance(call_id, str) and call_id:
+                meta = update.get("_meta")
+                raw_started = meta.get("started_at") if isinstance(meta, dict) else None
+                started_at = (
+                    float(raw_started)
+                    if isinstance(raw_started, (int, float))
+                    and not isinstance(raw_started, bool)
+                    and math.isfinite(raw_started)
+                    else time.time()
+                )
                 self._tool_names[call_id] = str(name)
                 self._tool_inputs[call_id] = args
+                self._tool_started_at[call_id] = started_at
                 metadata: _AcpJsonObject = {"call_id": call_id}
                 # An agent-native tool ran inside the agent's own loop and never
                 # round-trips Omnigent dispatch. Leaving its id in the correlation
                 # queue would mis-pair the next bridge completion.
                 if not self._is_bridge_tool_call(str(name), update):
                     metadata["internally_executed"] = True
-                events.append(ToolCallRequest(name=str(name), args=args, metadata=metadata))
+                events.append(
+                    ToolCallRequest(
+                        name=str(name),
+                        args=args,
+                        metadata=metadata,
+                        started_at=started_at,
+                    )
+                )
         elif update_type == _UPDATE_TOOL_CALL_UPDATE:
             call_id = update.get("toolCallId")
             status = update.get("status")
@@ -1813,6 +1832,24 @@ class AcpExecutor(Executor):
             ):
                 name = self._tool_names.pop(call_id, "tool")
                 self._tool_inputs.pop(call_id, None)
+                meta = update.get("_meta")
+                raw_completed = meta.get("completed_at") if isinstance(meta, dict) else None
+                completed_at = (
+                    float(raw_completed)
+                    if isinstance(raw_completed, (int, float))
+                    and not isinstance(raw_completed, bool)
+                    and math.isfinite(raw_completed)
+                    else time.time()
+                )
+                raw_started = meta.get("started_at") if isinstance(meta, dict) else None
+                started_at = self._tool_started_at.pop(call_id, None)
+                if (
+                    started_at is None
+                    and isinstance(raw_started, (int, float))
+                    and not isinstance(raw_started, bool)
+                    and math.isfinite(raw_started)
+                ):
+                    started_at = float(raw_started)
                 events.append(
                     ToolCallComplete(
                         name=name,
@@ -1823,6 +1860,8 @@ class AcpExecutor(Executor):
                         ),
                         result=update.get("content") or update.get("rawOutput"),
                         metadata={"call_id": call_id},
+                        started_at=started_at,
+                        completed_at=completed_at,
                     )
                 )
         elif update_type == _UPDATE_USAGE:

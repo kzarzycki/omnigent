@@ -5328,6 +5328,19 @@
             ],
             "description": "Tool namespace the model emitted the call under, e.g. `\"container\"`. `None` for the default namespace. Harnesses that replay history must round-trip it with the call.",
             "title": "Namespace"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Unix epoch seconds when the tool call started.",
+            "title": "Started At"
           }
         },
         "required": [
@@ -5347,10 +5360,36 @@
             "title": "Call Id",
             "type": "string"
           },
+          "completed_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Unix epoch seconds when the tool call finished.",
+            "title": "Completed At"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
             "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Unix epoch seconds when the paired tool call started.",
+            "title": "Started At"
           },
           "subagent_return_id": {
             "anyOf": [
@@ -12514,6 +12553,18 @@
             "title": "Response Id",
             "type": "string"
           },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
           "status": {
             "description": "Item status, e.g. `\"completed\"`.",
             "title": "Status",
@@ -12546,6 +12597,18 @@
             "title": "Call Id",
             "type": "string"
           },
+          "completed_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
@@ -12577,6 +12640,18 @@
             "description": "ID of the task/response that produced this item.",
             "title": "Response Id",
             "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
           },
           "status": {
             "description": "Item status, e.g. `\"completed\"`.",
@@ -17172,6 +17247,382 @@
           "conversation_id"
         ],
         "title": "SessionUsageEvent",
+        "type": "object"
+      },
+      "SessionUsageSnapshot": {
+        "description": "One per-turn usage snapshot in a session's usage timeline.",
+        "properties": {
+          "cache_creation_input_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Cache Creation Input Tokens",
+            "type": "integer"
+          },
+          "cache_read_input_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Cache Read Input Tokens",
+            "type": "integer"
+          },
+          "context_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Tokens"
+          },
+          "context_window": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Window"
+          },
+          "cost_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Usd"
+          },
+          "cumulative_cost_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cumulative Cost Usd"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "input_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "output_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "reasoning_output_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Reasoning Output Tokens",
+            "type": "integer"
+          },
+          "recorded_at_ms": {
+            "format": "int64",
+            "title": "Recorded At Ms",
+            "type": "integer"
+          },
+          "response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Id"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "turn_index": {
+            "format": "int64",
+            "title": "Turn Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "recorded_at_ms",
+          "turn_index",
+          "source"
+        ],
+        "title": "SessionUsageSnapshot",
+        "type": "object"
+      },
+      "SessionUsageTimelineResponse": {
+        "description": "Response body for `GET /v1/sessions/{session_id}/usage-timeline`.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageSnapshot"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "default": false,
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "object": {
+            "const": "session_usage_timeline",
+            "default": "session_usage_timeline",
+            "title": "Object",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "total_snapshots": {
+            "default": 0,
+            "format": "int64",
+            "title": "Total Snapshots",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionUsageTimelineResponse",
+        "type": "object"
+      },
+      "SessionWaitStateRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/sessions/{session_id}/wait-state`.",
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "state": {
+            "default": "waiting",
+            "enum": [
+              "waiting",
+              "resumed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "wait_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "child_session",
+                  "host_lock",
+                  "ci_queue",
+                  "runner_offline",
+                  "user_or_pm"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Kind"
+          },
+          "wake_trigger": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wake Trigger"
+          }
+        },
+        "title": "SessionWaitStateRequest",
+        "type": "object"
+      },
+      "SessionWaitStateResponse": {
+        "description": "Response body for `POST /v1/sessions/{session_id}/wait-state`.",
+        "properties": {
+          "closed": {
+            "default": false,
+            "title": "Closed",
+            "type": "boolean"
+          },
+          "transition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionWaitTransition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "SessionWaitStateResponse",
+        "type": "object"
+      },
+      "SessionWaitTimelineResponse": {
+        "description": "Response body for `GET /v1/sessions/{session_id}/wait-transitions`.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/SessionWaitTransition"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "default": false,
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "object": {
+            "const": "session_wait_timeline",
+            "default": "session_wait_timeline",
+            "title": "Object",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionWaitTimelineResponse",
+        "type": "object"
+      },
+      "SessionWaitTransition": {
+        "description": "One structured wait/idle interval in a session's wait timeline.",
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds"
+          },
+          "ended_at_ms": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At Ms"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "started_at_ms": {
+            "format": "int64",
+            "title": "Started At Ms",
+            "type": "integer"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "wait_kind": {
+            "title": "Wait Kind",
+            "type": "string"
+          },
+          "wake_trigger": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wake Trigger"
+          }
+        },
+        "required": [
+          "id",
+          "started_at_ms",
+          "wait_kind"
+        ],
+        "title": "SessionWaitTransition",
         "type": "object"
       },
       "SetAdminCircuitBreaker": {
@@ -35818,6 +36269,107 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/usage-timeline": {
+      "get": {
+        "description": "Return per-turn usage snapshots for *session_id*.",
+        "operationId": "get_session_usage_timeline_v1_sessions__session_id__usage_timeline_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_ms",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Ms"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "asc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionUsageTimelineResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Usage Timeline",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/voice": {
       "post": {
         "operationId": "start_voice_v1_sessions__session_id__voice_post",
@@ -35915,6 +36467,160 @@
         "summary": "End Voice",
         "tags": [
           "voice"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/wait-state": {
+      "post": {
+        "description": "Explicitly open or close a structured wait state for *session_id*.",
+        "operationId": "post_session_wait_state_v1_sessions__session_id__wait_state_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionWaitStateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionWaitStateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Session Wait State",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/wait-transitions": {
+      "get": {
+        "description": "Return structured wait/idle transition intervals for *session_id*.",
+        "operationId": "get_session_wait_transitions_v1_sessions__session_id__wait_transitions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_ms",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Ms"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "asc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionWaitTimelineResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Wait Transitions",
+        "tags": [
+          "sessions"
         ]
       }
     },

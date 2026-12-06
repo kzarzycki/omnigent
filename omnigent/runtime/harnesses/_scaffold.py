@@ -641,6 +641,7 @@ class TurnContext:
         """
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._pending_tool_calls[call_id] = future
+        started_at = time.time()
         # Build the function_call item shape that AP's resolver
         # expects (per omnigent/entities/conversation.py:FunctionCallData
         # plus the API-shape common fields ``id``, ``type``,
@@ -653,10 +654,12 @@ class TurnContext:
             "arguments": arguments,
             "call_id": call_id,
             "agent": agent,
+            "started_at": started_at,
         }
         self.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))
         try:
             result = await future
+            completed_at = time.time()
             item["status"] = "completed"
             self.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))
             self.emit(
@@ -669,6 +672,8 @@ class TurnContext:
                         "output": cap_tool_output(result),
                         "arguments": arguments,
                         "status": "completed",
+                        "started_at": started_at,
+                        "completed_at": completed_at,
                     },
                 )
             )

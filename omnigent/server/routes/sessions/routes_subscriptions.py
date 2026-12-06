@@ -8,7 +8,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server import session_subscriptions
+from omnigent.server import session_live_state, session_subscriptions, session_wait_telemetry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import require_access as _require_access
@@ -39,12 +39,13 @@ def register_subscriptions_routes(
 ) -> None:
     """Register the session subscription routes on router."""
 
-    async def _live_session(session_id: str) -> None:
+    async def _live_session(session_id: str) -> str | None:
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
         if conv.archived:
             raise OmnigentError(f"Session {session_id!r} is archived.", code=ErrorCode.CONFLICT)
+        return conv.live_status
 
     @router.post("/sessions/{session_id}/subscriptions")
     async def subscribe_session(
@@ -84,7 +85,7 @@ def register_subscriptions_routes(
             raise OmnigentError(
                 "A session cannot subscribe to itself.", code=ErrorCode.INVALID_INPUT
             )
-        await _live_session(session_id)
+        subscriber_live_status = await _live_session(session_id)
         await _live_session(target_id)
         quiet_seconds = body.quiet_seconds or None
         try:
@@ -119,6 +120,15 @@ def register_subscriptions_routes(
                     conversation_store.delete_session_subscription, session_id, target_id
                 )
                 raise
+        effective_status = (
+            session_live_state.last_live_status(session_id) or subscriber_live_status
+        )
+        session_wait_telemetry.on_subscription_added(
+            conversation_store,
+            session_id,
+            target_id,
+            live_status=effective_status,
+        )
         return SessionSubscriptionObject(
             subscriber_id=session_id, session_id=target_id, quiet_seconds=quiet_seconds
         )
