@@ -4774,6 +4774,101 @@ describe("useDeleteProject", () => {
       total: 2,
     });
   });
+
+  it("throws instead of requesting confirmation when a 409 mixes with another failure", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            {
+              id: "conv_conflict",
+              object: "conversation",
+              title: "C",
+              created_at: 0,
+              updated_at: 1,
+            },
+            {
+              id: "conv_forbidden",
+              object: "conversation",
+              title: "F",
+              created_at: 0,
+              updated_at: 2,
+            },
+          ],
+          first_id: "conv_conflict",
+          last_id: "conv_forbidden",
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { message: "Cannot archive session conv_conflict: 1 running child session" } },
+          { ok: false, status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 403 }));
+
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(result.current.error).toMatchObject({
+      failed: ["conv_conflict", "conv_forbidden"],
+      succeeded: [],
+      conflictIds: ["conv_conflict"],
+      total: 2,
+    });
+  });
+
+  it("refreshes sidebar queries when some members archived before a 409 confirmation", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            { id: "conv_ok", object: "conversation", title: "OK", created_at: 0, updated_at: 1 },
+            {
+              id: "conv_busy",
+              object: "conversation",
+              title: "Busy",
+              created_at: 0,
+              updated_at: 2,
+            },
+          ],
+          first_id: "conv_ok",
+          last_id: "conv_busy",
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(archivedConv("conv_ok"))
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { message: "Cannot archive session conv_busy: 1 running child session" } },
+          { ok: false, status: 409 },
+        ),
+      );
+
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({
+      status: "needs_running_confirmation",
+      runningCount: 1,
+      succeeded: ["conv_ok"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["project-sessions"] });
+  });
 });
 
 describe("undoArchiveConversations optimistic restore", () => {

@@ -3201,7 +3201,7 @@ async function archiveAndUnfileConversation(id: string, force = false): Promise<
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number; succeeded?: string[] };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -3269,7 +3269,11 @@ export function useDeleteProject() {
         }
       }
       if (!stopRunning && conflictIds.length > 0 && conflictIds.length === failed.length) {
-        return { status: "needs_running_confirmation", runningCount: conflictIds.length };
+        return {
+          status: "needs_running_confirmation",
+          runningCount: conflictIds.length,
+          ...(succeeded.length > 0 ? { succeeded } : {}),
+        };
       }
       if (failed.length > 0) {
         throw new BulkConversationMutationError("archive and unfile", {
@@ -3286,8 +3290,13 @@ export function useDeleteProject() {
       return { status: "deleted", succeeded, failed };
     },
     onSettled: (result) => {
-      // Nothing was written while the caller is still confirming.
-      if (result?.status === "needs_running_confirmation") return;
+      // Skip invalidation only when nothing was written while confirming.
+      if (
+        result?.status === "needs_running_confirmation" &&
+        (result.succeeded?.length ?? 0) === 0
+      ) {
+        return;
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
