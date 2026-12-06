@@ -89,6 +89,27 @@ async def test_session_labels_for_runner_spawn_fails_fast_through_retry_client()
 
 
 @pytest.mark.asyncio
+async def test_session_labels_for_runner_spawn_supports_narrow_client_doubles() -> None:
+    """Clients that do not subclass httpx.AsyncClient are called without extensions."""
+
+    class _NarrowClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, float | None]] = []
+
+        async def get(self, path: str, *, timeout: float | None = None) -> httpx.Response:
+            self.calls.append((path, timeout))
+            return httpx.Response(200, json={"labels": {"k": "v"}})
+
+    client = _NarrowClient()
+    labels = await _session_labels_for_runner_spawn(
+        server_client=client,
+        session_id="conv_narrow",
+    )
+    assert labels == {"k": "v"}
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_idle_claude_native_message_starts_turn_when_default_executor_is_saturated(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
