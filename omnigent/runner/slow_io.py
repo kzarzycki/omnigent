@@ -16,6 +16,10 @@ from omnigent.util.dedicated_executor import DedicatedExecutor
 _SLOW_IO = DedicatedExecutor(max_workers=4, thread_name_prefix="runner-slow-io")
 # A PR panel load fires several reads at once; 4 workers keep them parallel.
 _PROVIDER_CLI = DedicatedExecutor(max_workers=4, thread_name_prefix="runner-provider-cli")
+# Native prompt checks (tmux capture-pane / hook-wait files) sit on the
+# message-delivery critical path; keep them off the default runner pool.
+_NATIVE_PROMPT = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-native-prompt")
 
 run_slow_io = _SLOW_IO.run
 run_provider_cli = _PROVIDER_CLI.run
+run_native_prompt = _NATIVE_PROMPT.run
