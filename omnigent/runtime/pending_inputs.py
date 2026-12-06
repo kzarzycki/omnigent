@@ -1035,6 +1035,43 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
+def active_workspace_ids() -> list[int]:
+    """Return sorted workspace ids that currently hold queued pending inputs."""
+    with _lock:
+        return _pending.workspace_ids()
+
+
+def active_conversation_ids() -> list[str]:
+    """Return conversation ids that hold at least one active, non-interrupted pending input."""
+    with _lock:
+        now = _now()
+        active: list[str] = []
+        for conversation_id in list(_pending):
+            _evict_stale_locked(conversation_id, now)
+            entries = _pending.get(conversation_id)
+            if entries and any(
+                not entry.interrupted for _pending_id, entry in _active_entries(entries, now)
+            ):
+                active.append(conversation_id)
+        return active
+
+
+def oldest_enqueued_at_s(conversation_id: str) -> float | None:
+    """Return the earliest wall-clock enqueue time (epoch seconds) among active entries."""
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        entries = _pending.get(conversation_id)
+        if not entries:
+            return None
+        timestamps = [
+            entry.input_enqueued_at_ms / 1000.0
+            for _pending_id, entry in _active_entries(entries, now)
+            if not entry.interrupted and entry.input_enqueued_at_ms is not None
+        ]
+        return min(timestamps) if timestamps else None
+
+
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     """
     Return un-consumed messages for one session, for snapshot replay.

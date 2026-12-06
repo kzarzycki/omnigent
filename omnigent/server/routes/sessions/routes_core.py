@@ -80,6 +80,7 @@ from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_
 from omnigent.runtime import (
     activity_metrics,
     pending_elicitations,
+    session_stream,
     user_session_stream,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -308,11 +309,13 @@ from omnigent.server.schemas import (
     SessionRewindAttachment,
     SessionRewindRequest,
     SessionRewindResponse,
+    SessionWarningEvent,
     SupersessionReason,
     UpdateSessionRequest,
 )
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_orchestration import (
+    require_archive_no_running_children,
     require_archive_outside_source_lineage,
     require_named_source_private,
     require_orchestration_source,
@@ -4276,9 +4279,16 @@ def register_core_routes(
             conversation_store,
             permission_store,
         )
+        running_children_on_archive: list[Conversation] = []
         if body.archived is True:
             await asyncio.to_thread(
                 require_archive_outside_source_lineage, request, session_id, conversation_store
+            )
+            running_children_on_archive = await asyncio.to_thread(
+                require_archive_no_running_children,
+                session_id,
+                conversation_store,
+                force=body.force,
             )
         if body.archived is True:
             await _require_archive_spares_source_runner(request, session_id, conversation_store)
@@ -5343,6 +5353,31 @@ def register_core_routes(
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if body.archived is True:
+            if body.force and running_children_on_archive:
+                running_child_ids = [child.id for child in running_children_on_archive]
+                warning_message = (
+                    f"Session {session_id} was force-archived while "
+                    f"{len(running_child_ids)} child session(s) were still running: "
+                    f"{', '.join(running_child_ids[:5])}"
+                )
+                warning_event = SessionWarningEvent(
+                    session_id=session_id,
+                    code="archived_with_running_children",
+                    message=warning_message,
+                    details={
+                        "running_child_ids": running_child_ids,
+                        "running_children_count": len(running_child_ids),
+                    },
+                )
+                session_stream.publish(session_id, warning_event.model_dump())
+                _logger.warning(
+                    "%s",
+                    warning_message,
+                    extra={
+                        "session_id": session_id,
+                        "running_child_ids": running_child_ids,
+                    },
+                )
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.

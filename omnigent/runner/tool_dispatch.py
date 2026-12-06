@@ -9080,6 +9080,9 @@ async def _session_close_via_rest(
         return json.dumps(
             {"error": "sys_session_close requires a non-empty 'conversation_id' string"}
         )
+    force = args.get("force", False)
+    if not isinstance(force, bool):
+        return json.dumps({"error": "sys_session_close 'force' must be a boolean"})
     target_snap = await _fetch_close_target(target_id, server_client)
     if isinstance(target_snap, str):
         return target_snap
@@ -9098,16 +9101,19 @@ async def _session_close_via_rest(
         agent = _optional_string(target_snap.get("agent_name"))
         title = raw_title or ""
         new_title = f"{title}{_CLOSED_TITLE_INFIX}{target_id}"
+    patch_body: dict[str, object] = {
+        "title": new_title,
+        "labels": {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+        # archived=True triggers remote session stop (for claude-cloud) and the
+        # server's _spawn_archive_stop reaper for local harness / bridge cleanup.
+        "archived": True,
+    }
+    if force:
+        patch_body["force"] = True
     try:
         patch = await server_client.patch(
             f"{_session_url(target_id)}",
-            json={
-                "title": new_title,
-                "labels": {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
-                # archived=True triggers remote session stop (for claude-cloud) and the
-                # server's _spawn_archive_stop reaper for local harness / bridge cleanup.
-                "archived": True,
-            },
+            json=patch_body,
             # Above the server's 65 s session-ended remote stop timeout.
             timeout=75.0,
         )

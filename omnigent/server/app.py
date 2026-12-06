@@ -100,6 +100,7 @@ from omnigent.server import (
     session_revival,
     session_subscriptions,
     shutdown_state,
+    turn_wedged,
     workflows,
 )
 from omnigent.server.approval_broker import ApprovalBroker
@@ -2585,8 +2586,13 @@ def create_app(
         session_recaps.configure(session_recap_coordinator)
         # Relaunches sessions whose runner died while the server holds work for them.
         session_revival.configure(app_inst, conversation_store, permission_store)
+        turn_wedged.configure()
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
+        turn_wedged_watchdog_task = asyncio.create_task(
+            turn_wedged.run_watchdog_loop(conversation_store),
+            name="turn-wedged-watchdog",
+        )
         harness_refresh_task: asyncio.Task[None] | None = None
         _harness_refresher = getattr(app_inst.state, "harness_token_refresher", None)
         if _harness_refresher is not None:
@@ -2873,6 +2879,10 @@ def create_app(
                 await session_recap_coordinator.shutdown()
             _uninstall_subagent_block_notifier()
             session_revival.configure(None, None)
+            turn_wedged_watchdog_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await turn_wedged_watchdog_task
+            turn_wedged.reset()
             subscription_retry_task.cancel()
             with suppress(asyncio.CancelledError):
                 await subscription_retry_task
@@ -6301,6 +6311,7 @@ def create_app(
             connection = host_registry.get(host_id)
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
+            session_revival.schedule_host_coordinator_revival(host_id)
 
         app.include_router(
             create_host_tunnel_router(
