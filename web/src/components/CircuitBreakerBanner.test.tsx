@@ -183,4 +183,14 @@ describe("CircuitBreakerBannerSlot", () => {
     renderSlot(true, null);
     expect(getCircuitBreakerStatus).not.toHaveBeenCalled();
   });
+
+  it("wraps active controls in a non-shrinking layered slot for mobile layout", () => {
+    const { container } = renderSlot(true);
+    const slot = container.querySelector("[data-circuit-breaker-slot]");
+    expect(slot).not.toBeNull();
+    expect(slot?.className).toContain("relative");
+    expect(slot?.className).toContain("z-20");
+    expect(slot?.className).toContain("shrink-0");
+    expect(screen.getByRole("button", { name: "Set burn-rate budget" })).toBeInTheDocument();
+  });
 });

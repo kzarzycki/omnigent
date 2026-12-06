@@ -36,6 +36,21 @@ def pytest_configure(config: pytest.Config) -> None:
     isolate_playwright_output(config)
 
 
+@pytest.fixture(scope="session")
+def browser_type_launch_args(
+    browser_type_launch_args: dict[str, Any],
+) -> dict[str, Any]:
+    """Enable Chromium's fake media device and UI so voice tests exercise real WebRTC."""
+    existing = list(browser_type_launch_args.get("args", []))
+    for flag in (
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+    ):
+        if flag not in existing:
+            existing.append(flag)
+    return {**browser_type_launch_args, "args": existing}
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("browser-ui")
     group.addoption(

@@ -247,4 +247,177 @@ describe("ComposerTalkButton", () => {
     expect(audioEl.srcObject).toBe(remoteStream);
     expect(playSpy).toHaveBeenCalledOnce();
   });
+
+  it("retries getUserMedia without audio processing on NotReadableError and reaches live", async () => {
+    const { track, peer } = installPeer();
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Could not start audio source", "NotReadableError"))
+      .mockResolvedValueOnce(fallbackStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenNthCalledWith(1, { audio: true });
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+    act(() => {
+      peer.connectionState = "connected";
+      peer.onconnectionstatechange();
+    });
+    expect(screen.getByRole("status").textContent).toBe("live");
+  });
+
+  it("retries getUserMedia when an error message says Could not start audio source", async () => {
+    const { track, peer } = installPeer();
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Could not start audio source"))
+      .mockResolvedValueOnce(fallbackStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+  });
+
+  it("surfaces the fallback error when raw audio retry also fails", async () => {
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Could not start audio source", "NotReadableError"))
+      .mockRejectedValueOnce(new DOMException("Hardware audio busy", "NotReadableError"));
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Hardware audio busy"));
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("does not retry on NotAllowedError even if message mentions audio source", async () => {
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Could not start audio source", "NotAllowedError"));
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe("Microphone permission denied."),
+    );
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("does not retry when the call was ended before the first getUserMedia rejected", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    const getUserMedia = vi.fn(
+      () =>
+        new Promise<MediaStream>((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    fireEvent.click(screen.getByRole("button", { name: "End talk" }));
+    await act(async () => {
+      rejectFirst(new DOMException("Could not start audio source", "NotReadableError"));
+      await Promise.resolve();
+    });
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status").textContent).toBe("ended");
+  });
+
+  it("stops fallback audio tracks immediately if ended while retry is pending", async () => {
+    const track = { enabled: true, stop: vi.fn() };
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    let resolveRetry!: (value: MediaStream) => void;
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Could not start audio source", "NotReadableError"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<MediaStream>((resolve) => {
+            resolveRetry = resolve;
+          }),
+      );
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "End talk" }));
+    await act(async () => {
+      resolveRetry(fallbackStream as unknown as MediaStream);
+      await Promise.resolve();
+    });
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("retries getUserMedia on NotReadableError even with a different error message", async () => {
+    const { track, peer } = installPeer();
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Device in use", "NotReadableError"))
+      .mockResolvedValueOnce(fallbackStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call_name_only", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(getUserMedia).toHaveBeenNthCalledWith(1, { audio: true });
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+    expect(track.stop).not.toHaveBeenCalled();
+  });
+
+  it("retries getUserMedia on NotReadableError with an empty message", async () => {
+    const { track, peer } = installPeer();
+    const fallbackStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("", "NotReadableError"))
+      .mockResolvedValueOnce(fallbackStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    fetcher.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ voice_id: "call_empty_msg", sdp: "answer" }),
+    });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Talk" }));
+    await waitFor(() => expect(peer.setRemoteDescription).toHaveBeenCalled());
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+  });
 });

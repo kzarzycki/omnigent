@@ -1255,15 +1255,43 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
+[data-chat-surface] {
+  --session-transcript-overlap: var(--session-composer-height, 0px);
+}
+
+/* When the burn-rate bar renders above the mobile composer, end the transcript
+ * cleanly above it so bottom tool rows never sit behind the bar. */
+[data-chat-surface]:has([data-circuit-breaker-slot]) {
+  @variant max-md {
+    --session-transcript-overlap: 0px;
+  }
+}
+
+[data-chat-surface]:has([data-circuit-breaker-slot]) .session-chat-transcript > [role="log"] {
+  @variant max-md {
+    --chat-edge-fade: linear-gradient(
+      to bottom,
+      transparent 0,
+      black max(64px, var(--omnigent-safe-top)),
+      black calc(100% - 24px),
+      transparent 100%
+    );
+  }
+}
+
 [data-chat-surface] .session-chat-transcript {
   @variant max-md {
-    margin-bottom: calc(-1 * var(--session-composer-height, 0px));
+    margin-bottom: calc(
+      -1 * var(--session-transcript-overlap, var(--session-composer-height, 0px))
+    );
   }
 }
 
 [data-chat-surface] .chat-conversation-content {
   @variant max-md {
-    padding-bottom: calc(var(--session-composer-height, 0px) + 1.5rem);
+    padding-bottom: calc(
+      var(--session-transcript-overlap, var(--session-composer-height, 0px)) + 1.5rem
+    );
   }
 }
 
