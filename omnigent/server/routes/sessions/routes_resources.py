@@ -149,6 +149,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
@@ -3924,22 +3925,29 @@ def register_resources_routes(
     # every PR from its forge, for the PR the server vouches for, and the server
     # keeps the list and last states so the tab shows them while both are offline.
 
-    async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _github_params(
+        session_id: str,
+        params: dict[str, Any],
+        *,
+        stored: server_prs.SessionPullRequests | None = None,
+        stored_loaded: bool = False,
+    ) -> dict[str, Any]:
         """Vouch for the PR a GitHub request targets, so the runner or host serves it.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
         if pull_request_store is None:
             return params
-        try:
-            stored = await asyncio.to_thread(pull_request_store.read, session_id)
-        except Exception:  # Storage trouble must not break the live panel.
-            _logger.warning(
-                "Could not read session pull requests",
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-            return params
+        if not stored_loaded:
+            try:
+                stored = await asyncio.to_thread(pull_request_store.read, session_id)
+            except Exception:  # Storage trouble must not break the live panel.
+                _logger.warning(
+                    "Could not read session pull requests",
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                return params
         try:
             return {**params, **server_prs.vouch(stored, params.get("pr_url"))}
         except server_prs.NotAssociatedError as exc:
@@ -4043,6 +4051,8 @@ def register_resources_routes(
         background: bool = False,
         allow_cached: bool = False,
         viewer: PullRequestViewer | None = None,
+        stored_prs: server_prs.SessionPullRequests | None = None,
+        stored_prs_loaded: bool = False,
     ) -> dict[str, Any]:
         """Read PR context through the runner or host and store what it reports.
 
@@ -4052,6 +4062,9 @@ def register_resources_routes(
             from its previous read.
         :param viewer: Who reads it; only the owner's read asks for the host account's rights,
             and a background refresh, with no reader, never does.
+        :param stored_prs: Pre-loaded PR state when the caller already read it.
+        :param stored_prs_loaded: Whether ``stored_prs`` was loaded and should skip
+            a second ``pull_request_store.read`` call.
         """
         params = await _github_params(
             session_id,
@@ -4059,6 +4072,8 @@ def register_resources_routes(
                 **({"pr_url": pr_url} if pr_url else {}),
                 **({"allow_cached": True} if allow_cached else {}),
             },
+            stored=stored_prs,
+            stored_loaded=stored_prs_loaded,
         )
         if background:
             params = {**params, "background": "1"}
@@ -4138,27 +4153,67 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    def _tunnel_is_local(conv: Conversation) -> bool:
+    def _tunnel_is_local_ids(runner_id: str | None, host_id: str | None) -> bool:
         """Whether this replica holds the session's runner or host tunnel."""
         from omnigent.runtime import get_runner_router
 
-        routing = get_runner_router()
-        if (
-            conv.runner_id is not None
-            and routing is not None
-            and routing.runner_is_online(conv.runner_id)
-        ):
+        routing = runner_router or get_runner_router()
+        if runner_id is not None and routing is not None and routing.runner_is_online(runner_id):
             return True
         return (
-            conv.host_id is not None
+            host_id is not None
             and host_registry is not None
-            and host_registry.get(conv.host_id) is not None
+            and host_registry.get(host_id) is not None
         )
+
+    def _tunnel_is_local(conv: Conversation) -> bool:
+        """Whether this replica holds the session's runner or host tunnel."""
+        return _tunnel_is_local_ids(conv.runner_id, conv.host_id)
 
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
+        if pull_request_store is not None and isinstance(
+            conversation_store, SqlAlchemyConversationStore
+        ):
 
-        def _read_refresh_inputs() -> tuple[Conversation, server_prs.SessionPullRequests | None]:
+            def _read_refresh_inputs() -> tuple[
+                Conversation | None, server_prs.SessionPullRequests | None
+            ]:
+                with shared_read_scope():
+                    inputs = pull_request_store.read_refresh_inputs(
+                        session_id, should_decode=_tunnel_is_local_ids
+                    )
+                    if inputs is None or not _tunnel_is_local_ids(
+                        inputs.runner_id, inputs.host_id
+                    ):
+                        return None, None
+                    stored = inputs.stored
+                    # Outside a git checkout, a synced session without PRs has none to refresh.
+                    if (
+                        inputs.git_branch is None
+                        and stored is not None
+                        and stored.synced
+                        and not stored.entries
+                    ):
+                        return None, None
+                    conv = _validate_session_sync(session_id)
+                    return conv, stored
+
+            conv, stored = await asyncio.to_thread(_read_refresh_inputs)
+            if conv is None or not _tunnel_is_local(conv):
+                return
+            await _github_info(
+                session_id,
+                conv,
+                background=True,
+                stored_prs=stored,
+                stored_prs_loaded=True,
+            )
+            return
+
+        def _read_refresh_inputs_fallback() -> tuple[
+            Conversation, server_prs.SessionPullRequests | None
+        ]:
             with shared_read_scope():
                 conv = _validate_session_sync(session_id)
                 if not _tunnel_is_local(conv):
@@ -4168,13 +4223,19 @@ def register_resources_routes(
                 )
                 return conv, stored
 
-        conv, stored = await asyncio.to_thread(_read_refresh_inputs)
+        conv, stored = await asyncio.to_thread(_read_refresh_inputs_fallback)
         if not _tunnel_is_local(conv):
             return
         # Outside a git checkout, a synced session without PRs has none to refresh.
         if conv.git_branch is None and stored is not None and stored.synced and not stored.entries:
             return
-        await _github_info(session_id, conv, background=True)
+        await _github_info(
+            session_id,
+            conv,
+            background=True,
+            stored_prs=stored,
+            stored_prs_loaded=pull_request_store is not None,
+        )
 
     if pull_request_refresher is not None and pull_request_store is not None:
         pull_request_refresher.bind(_refresh_session_pull_requests)
