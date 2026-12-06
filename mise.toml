@@ -31,5 +31,5 @@ description = "check:all, then pytest on the tests the change touches (.claude/s
 run = "bash .claude/skills/cloud-dev/run-affected-tests.sh"
 
 [tasks."check-android-e2e"]
-description = "Affected-only real Android WebView emulator E2E (skips when no Android/WebView/media paths changed; requires a host providing the android-emulator capability)."
+description = "Affected-only real Android WebView emulator E2E (skips when no Android/WebView/media paths changed; requires a host providing the device:android-emulator capability)."
 run = "bash .claude/skills/cloud-dev/run-android-emulator-e2e.sh"
