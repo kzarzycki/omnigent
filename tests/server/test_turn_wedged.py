@@ -269,3 +269,236 @@ def test_sweep_once_detects_in_memory_and_durable_pending_inputs(db_uri: str) ->
 
     # Second sweep for same episode does not re-report.
     assert turn_wedged.sweep_once(store, now=now + 1100.0, threshold_s=900.0) == []
+
+
+def test_evaluate_session_running_or_waiting_wedges_even_with_fresh_pending_input() -> None:
+    base = 1_700_000_000.0
+    for status in ("running", "waiting"):
+        sid = f"{status}_" + "a" * 24
+        turn_wedged.record_pending_input(sid, now=base)
+        info = turn_wedged.evaluate_session(
+            sid,
+            pending_inputs_count=1,
+            last_activity_at=base - 1000.0,
+            status=status,
+            now=base + 5.0,
+            threshold_s=900.0,
+            oldest_pending_at=base,
+            publish=False,
+        )
+        assert info is not None
+        assert info.inactivity_seconds == pytest.approx(1005.0)
+
+    # Control: an idle session with identical timestamps must NOT wedge yet.
+    idle_sid = "idle_" + "b" * 27
+    turn_wedged.record_pending_input(idle_sid, now=base)
+    assert (
+        turn_wedged.evaluate_session(
+            idle_sid,
+            pending_inputs_count=1,
+            last_activity_at=base - 1000.0,
+            status="idle",
+            now=base + 5.0,
+            threshold_s=900.0,
+            oldest_pending_at=base,
+            publish=False,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_watchdog_loop_sweeps_and_publishes_turn_wedged_event(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="watchdog-loop-session")
+    pending_inputs.record(conv.id, [{"type": "input_text", "text": "stuck"}])
+    turn_wedged.record_pending_input(conv.id, now=0.0)
+    monkeypatch.setattr(turn_wedged, "_MIN_SWEEP_INTERVAL_S", 0.01)
+    monkeypatch.setattr(turn_wedged, "turn_wedged_threshold_s", lambda: 0.0)
+
+    events: list[dict[str, Any]] = []
+    event_received = asyncio.Event()
+
+    async def _collect() -> None:
+        async for evt in session_stream.subscribe(conv.id):
+            events.append(evt)
+            if evt.get("type") == "session.turn_wedged":
+                event_received.set()
+
+    sub = asyncio.create_task(_collect())
+    await asyncio.sleep(0)
+    task = asyncio.create_task(turn_wedged.run_watchdog_loop(store, interval_s=0.02))
+    try:
+        await asyncio.wait_for(event_received.wait(), timeout=2.0)
+        wedged_events = [e for e in events if e.get("type") == "session.turn_wedged"]
+        assert len(wedged_events) == 1
+        assert wedged_events[0]["session_id"] == conv.id
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        sub.cancel()
+        session_stream.close(conv.id)
+
+
+@pytest.mark.asyncio
+async def test_relay_runner_stream_records_activity_preventing_false_wedge(
+    db_uri: str,
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="relay-activity")
+
+    def _stream_handler(_request: httpx.Request) -> httpx.Response:
+        body = (
+            'data: {"type": "response.output_text.delta", "delta": "progress"}\n\ndata: [DONE]\n\n'
+        )
+        return httpx.Response(200, content=body.encode("utf-8"))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_stream_handler), base_url="http://runner.invalid"
+    ) as runner_client:
+        await _relay_runner_stream_once(conv.id, runner_client, store, runner_id="runner-1")
+
+    assert (
+        turn_wedged.evaluate_session(
+            conv.id,
+            pending_inputs_count=1,
+            last_activity_at=0.0,
+            status="running",
+            threshold_s=60.0,
+            oldest_pending_at=0.0,
+            publish=False,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_persisted_external_item_records_activity_preventing_false_wedge(
+    db_uri: str,
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _publish_persisted_external_item
+    from omnigent.server.schemas import SessionEventInput
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="external-item-activity")
+    items = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_ext_1",
+                status="completed",
+                data=MessageData(
+                    role="assistant",
+                    agent="assistant",
+                    content=[{"type": "output_text", "text": "hello"}],
+                ),
+            )
+        ],
+    )
+    await _publish_persisted_external_item(
+        conv.id,
+        SessionEventInput(type="external_conversation_item", data={}),
+        items[0],
+        store,
+    )
+
+    assert (
+        turn_wedged.evaluate_session(
+            conv.id,
+            pending_inputs_count=1,
+            last_activity_at=0.0,
+            status="running",
+            threshold_s=60.0,
+            oldest_pending_at=0.0,
+            publish=False,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_session_snapshot_recounts_startup_inputs_for_turn_wedged(
+    app: Any,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+
+    monkeypatch.setenv("OMNIGENT_TURN_WEDGED_THRESHOLD_S", "0")
+    session = await create_test_session(client, name="startup-recount")
+    session_id = session["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(session_id, {STARTUP_LABEL: "1"})
+    _sessions_common._session_status_cache[session_id] = "running"
+
+    class _StubStartupInputs:
+        async def snapshot(self, sid: str) -> tuple[list[dict[str, Any]], list[Any]]:
+            assert sid == session_id
+            return (
+                [
+                    {
+                        "pending_id": "pending_startup_only",
+                        "content": [{"type": "input_text", "text": "boot prompt"}],
+                    }
+                ],
+                [],
+            )
+
+    previous_startup = getattr(app.state, "startup_inputs", None)
+    app.state.startup_inputs = _StubStartupInputs()
+    try:
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["pending_inputs_count"] == 1
+        assert body["turn_wedged"] is not None
+        assert body["turn_wedged"]["pending_inputs_count"] == 1
+    finally:
+        app.state.startup_inputs = previous_startup
+        _sessions_common._session_status_cache.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_sweep_once_sweeps_non_default_workspaces(db_uri: str) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    store = SqlAlchemyConversationStore(db_uri)
+    now = time.time()
+
+    with workspace_scope(42):
+        conv = store.create_conversation(title="tenant-42-session")
+        pending_inputs.record(conv.id, [{"type": "input_text", "text": "queued in tenant 42"}])
+        turn_wedged.record_pending_input(conv.id, now=now)
+
+    events: list[dict[str, Any]] = []
+    event_received = asyncio.Event()
+
+    async def _collect() -> None:
+        with workspace_scope(42):
+            async for evt in session_stream.subscribe(conv.id):
+                events.append(evt)
+                if evt.get("type") == "session.turn_wedged":
+                    event_received.set()
+
+    sub = asyncio.create_task(_collect())
+    await asyncio.sleep(0)
+    try:
+        # Sweep from default workspace 0 must still detect and publish in workspace 42.
+        newly = turn_wedged.sweep_once(store, now=now + 1000.0, threshold_s=900.0)
+        assert conv.id in newly
+        await asyncio.wait_for(event_received.wait(), timeout=2.0)
+        wedged_events = [e for e in events if e.get("type") == "session.turn_wedged"]
+        assert len(wedged_events) == 1
+        assert wedged_events[0]["session_id"] == conv.id
+    finally:
+        sub.cancel()
+        with workspace_scope(42):
+            session_stream.close(conv.id)

@@ -3668,17 +3668,82 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         after: str | None = None,
         limit: int = 32,
+        include_archived: bool = True,
     ) -> list[str]:
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
-        query = select(SqlConversationMetadata.id).where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == host_id,
-        )
-        if after is not None:
-            query = query.where(SqlConversationMetadata.id > after)
-        with self._session("list_host_conversations") as session:
-            return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
+        ws_id = current_workspace_id()
+        if include_archived:
+            query = select(SqlConversationMetadata.id).where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.host_id == host_id,
+            )
+            if after is not None:
+                query = query.where(SqlConversationMetadata.id > after)
+            with self._session("list_host_conversations") as session:
+                return list(
+                    session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit))
+                )
+        if self._conv_engine is self._engine:
+            query = (
+                select(SqlConversationMetadata.id)
+                .join(
+                    SqlConversation,
+                    and_(
+                        SqlConversation.workspace_id == SqlConversationMetadata.workspace_id,
+                        SqlConversation.id == SqlConversationMetadata.id,
+                    ),
+                )
+                .where(
+                    SqlConversationMetadata.workspace_id == ws_id,
+                    SqlConversationMetadata.host_id == host_id,
+                    SqlConversation.archived.is_(False),
+                )
+            )
+            if after is not None:
+                query = query.where(SqlConversationMetadata.id > after)
+            with self._session("list_host_conversations") as session:
+                return list(
+                    session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit))
+                )
+        # Split-DB fallback: page host metadata rows and keep only unarchived sessions.
+        results: list[str] = []
+        cursor = after
+        page_size = min(1000, max(limit, 256))
+        while len(results) < limit:
+            meta_query = select(SqlConversationMetadata.id).where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.host_id == host_id,
+            )
+            if cursor is not None:
+                meta_query = meta_query.where(SqlConversationMetadata.id > cursor)
+            with self._session("list_host_conversations") as session:
+                meta_ids = list(
+                    session.scalars(
+                        meta_query.order_by(SqlConversationMetadata.id).limit(page_size)
+                    )
+                )
+            if not meta_ids:
+                break
+            with self._conv_session("list_host_unarchived_conversations") as conv_session:
+                unarchived = set(
+                    conv_session.scalars(
+                        select(SqlConversation.id).where(
+                            SqlConversation.workspace_id == ws_id,
+                            SqlConversation.id.in_(meta_ids),
+                            SqlConversation.archived.is_(False),
+                        )
+                    )
+                )
+            for cid in meta_ids:
+                if cid in unarchived:
+                    results.append(cid)
+                    if len(results) >= limit:
+                        break
+            if len(meta_ids) < page_size:
+                break
+            cursor = meta_ids[-1]
+        return results
 
     def list_host_recovery_conversation_ids(
         self,

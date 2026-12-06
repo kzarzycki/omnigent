@@ -216,6 +216,11 @@ class WorkspaceScopedCache(Generic[K, V]):
         with self._lock:
             return list(self._backing.values())
 
+    def workspace_ids(self) -> list[int]:
+        """Sorted unique workspace ids currently holding entries in this cache."""
+        with self._lock:
+            return sorted({ws for (ws, _key) in self._backing})
+
 
 class WorkspaceScopedSet(Generic[K]):
     """A set whose members are transparently namespaced by workspace.

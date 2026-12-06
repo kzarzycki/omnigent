@@ -14,6 +14,7 @@ from omnigent.server import session_revival
 from omnigent.server.routes._sessions import common as _sessions_common
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    INTENTIONALLY_STOPPED_LABEL_KEY,
     PINNED_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -249,3 +250,190 @@ async def test_configure_cancels_pending_host_revival_tasks(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert relaunched == []
+
+
+@pytest.mark.asyncio
+async def test_revives_pinned_coordinator_past_500_archived_host_rows(
+    store: SqlAlchemyConversationStore,
+    online_runners: set[str],
+    relaunched: list[str],
+) -> None:
+    del online_runners
+    ids = [
+        _create_hosted_session(store, runner_id=f"runner-{i}", archived=True) for i in range(520)
+    ]
+    last = max(ids)
+    store.update_conversation(last, archived=False)
+    store.set_labels(last, {PINNED_LABEL_KEY: "1700000000"})
+
+    revived = await session_revival.revive_host_coordinators(_HOST_ID, delay_s=0.0)
+    await _drain_revivals()
+
+    assert revived == [last]
+    assert relaunched == [last]
+
+
+@pytest.mark.asyncio
+async def test_stopped_pinned_coordinator_stays_stopped_after_restart_until_resumed(
+    store: SqlAlchemyConversationStore,
+    online_runners: set[str],
+    relaunched: list[str],
+) -> None:
+    del online_runners
+    sid = _create_hosted_session(
+        store, runner_id="runner-stopped", labels={PINNED_LABEL_KEY: "1700000000"}
+    )
+    session_revival.mark_session_intentionally_stopped(sid, "runner-stopped", store)
+    persisted = store.get_conversation(sid)
+    assert persisted is not None
+    assert persisted.labels.get(INTENTIONALLY_STOPPED_LABEL_KEY) == "true"
+
+    # Simulate a server restart: in-memory state is wiped, only the DB row remains.
+    _sessions_common._intentional_stop_sessions.clear()
+    session_revival.configure(object(), store)
+
+    revived = await session_revival.revive_host_coordinators(_HOST_ID, delay_s=0.0)
+    await _drain_revivals()
+    assert revived == []
+    assert relaunched == []
+
+    # check_launch also vetoes an automatic relaunch while durably stopped.
+    token = session_revival._reviving.set(sid)
+    try:
+        with pytest.raises(session_revival.RevivalWithdrawn):
+            await session_revival.check_launch(sid, ("runner-stopped", "runner-new"), store)
+    finally:
+        session_revival._reviving.reset(token)
+
+    # User resumes/messages the session -> clears durable stop -> eligible again.
+    session_revival.clear_session_intentionally_stopped(sid, store)
+    revived_after_resume = await session_revival.revive_host_coordinators(_HOST_ID, delay_s=0.0)
+    await _drain_revivals()
+    assert revived_after_resume == [sid]
+    assert relaunched == [sid]
+
+
+@pytest.mark.asyncio
+async def test_stop_session_route_persists_stop_marker_and_retry_clears_it(
+    app: Any,
+    client: Any,
+    db_uri: str,
+    online_runners: set[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes import sessions as _sessions_facade
+    from omnigent.server.routes.sessions import routes_events
+
+    del online_runners
+    store = SqlAlchemyConversationStore(db_uri)
+    sid = _create_hosted_session(
+        store, runner_id="runner-route-stop", labels={PINNED_LABEL_KEY: "1700000000"}
+    )
+    monkeypatch.setattr(
+        _sessions_facade, "_stop_session_host_runner", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        routes_events,
+        "_retry_session_single_flight",
+        lambda **_kwargs: asyncio.sleep(0, result={"queued": False, "recovered": True}),
+    )
+
+    stop_resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "stop_session", "data": {}},
+    )
+    assert stop_resp.status_code == 202
+    stopped_row = store.get_conversation(sid)
+    assert stopped_row is not None
+    assert stopped_row.labels.get(INTENTIONALLY_STOPPED_LABEL_KEY) == "true"
+
+    # Simulate restart: clear in-memory stop map, sweep skips it.
+    _sessions_common._intentional_stop_sessions.clear()
+    session_revival.configure(app, store)
+    try:
+        assert await session_revival.revive_host_coordinators(_HOST_ID, delay_s=0.0) == []
+    finally:
+        session_revival.configure(None, None)
+
+    retry_resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "retry_session", "data": {}},
+    )
+    assert retry_resp.status_code == 202
+    resumed_row = store.get_conversation(sid)
+    assert resumed_row is not None
+    assert INTENTIONALLY_STOPPED_LABEL_KEY not in resumed_row.labels
+
+
+@pytest.mark.asyncio
+async def test_host_connect_callback_schedules_coordinator_revival(
+    db_uri: str,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server import app as app_module
+    from omnigent.server.routes import host_tunnel as host_tunnel_module
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    captured: dict[str, Any] = {}
+    real_create_router = host_tunnel_module.create_host_tunnel_router
+
+    def _spy_create_host_tunnel_router(*args: Any, **kwargs: Any) -> Any:
+        captured["on_host_connect"] = kwargs.get("on_host_connect")
+        return real_create_router(*args, **kwargs)
+
+    scheduled_hosts: list[str] = []
+    monkeypatch.setattr(
+        host_tunnel_module, "create_host_tunnel_router", _spy_create_host_tunnel_router
+    )
+    monkeypatch.setattr(
+        session_revival,
+        "schedule_host_coordinator_revival",
+        lambda host_id, **_kw: scheduled_hosts.append(host_id),
+    )
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app_module.create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        host_store=HostStore(db_uri),
+    )
+    on_host_connect = captured.get("on_host_connect")
+    assert callable(on_host_connect)
+    await on_host_connect(_HOST_ID, "owner-1")
+    assert scheduled_hosts == [_HOST_ID]
+
+
+@pytest.mark.asyncio
+async def test_settle_delay_waits_before_scanning_host_coordinators(
+    store: SqlAlchemyConversationStore,
+    online_runners: set[str],
+    relaunched: list[str],
+) -> None:
+    reconnecting = _create_hosted_session(
+        store, runner_id="runner-delayed", labels={PINNED_LABEL_KEY: "1"}
+    )
+    task = session_revival.schedule_host_coordinator_revival(_HOST_ID, delay_s=0.08)
+    assert task is not None
+
+    # Yield once so the task enters its sleep; without the sleep it would scan immediately.
+    await asyncio.sleep(0)
+    assert not task.done()
+    assert relaunched == []
+
+    # Runner reconnects while the settle sleep is still active -> must be skipped.
+    online_runners.add("runner-delayed")
+    await task
+    await _drain_revivals()
+
+    assert relaunched == []
+    assert reconnecting not in relaunched

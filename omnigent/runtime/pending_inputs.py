@@ -1035,6 +1035,12 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
+def active_workspace_ids() -> list[int]:
+    """Return sorted workspace ids that currently hold queued pending inputs."""
+    with _lock:
+        return _pending.workspace_ids()
+
+
 def active_conversation_ids() -> list[str]:
     """Return conversation ids that hold at least one active, non-interrupted pending input."""
     with _lock:

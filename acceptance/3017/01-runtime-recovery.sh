@@ -14,4 +14,5 @@ cd "$(dirname "$0")/../.."
   tests/server/routes/test_session_revival.py \
   tests/server/integration/test_sessions_archive.py \
   tests/server/test_archive_lineage_guard.py \
-  tests/runner/test_session_projects.py
+  tests/runner/test_session_projects.py \
+  tests/tools/builtins/test_sys_session.py

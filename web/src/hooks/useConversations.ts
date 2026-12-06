@@ -55,6 +55,7 @@ import {
   type ConversationsInfiniteData,
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
+import { toast } from "sonner";
 import { showToast } from "@/components/ui/toast";
 import {
   beginMuteSave,
@@ -917,15 +918,17 @@ export async function archiveConversation(
   id: string,
   archived: boolean,
   deleteWorktree = false,
+  force = false,
 ): Promise<Conversation> {
+  const payload: { archived: boolean; delete_worktree?: boolean; force?: boolean } = { archived };
+  if (archived && deleteWorktree) payload.delete_worktree = true;
+  if (archived && force) payload.force = true;
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(
-      archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
-    ),
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }
 
@@ -1155,18 +1158,20 @@ async function paintConversationsArchived(
 
 export function useArchiveConversation() {
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: ({
       id,
       archived,
       deleteWorktree = false,
+      force = false,
     }: {
       id: string;
       archived: boolean;
       deleteWorktree?: boolean;
-    }) => archiveConversation(id, archived, deleteWorktree),
+      force?: boolean;
+    }) => archiveConversation(id, archived, deleteWorktree, force),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
-    onError: (_err, { id, archived }, context) => {
+    onError: (err, { id, archived, deleteWorktree = false, force = false }, context) => {
       if (archived && context?.marked !== undefined) {
         const marked = context.marked.get(id);
         const live = archivingSessions.get(id);
@@ -1178,6 +1183,24 @@ export function useArchiveConversation() {
       // search-indexed refetch that lags the write.
       if (context?.snapshot) restoreArchiveLists(queryClient, context.snapshot);
       reapplyLiveSessionTombstones(queryClient);
+      if (archived && !force && err instanceof ApiError && err.status === 409) {
+        toast.dismiss("archive-undo");
+        const toastId = `archive-running-children-${id}`;
+        const message = err.message.trim() || "This session has running child sessions.";
+        toast(message, {
+          id: toastId,
+          closeButton: true,
+          duration: 10_000,
+          action: {
+            label: "Archive anyway",
+            onClick: () => {
+              toast.dismiss(toastId);
+              mutation.mutate({ id, archived: true, deleteWorktree, force: true });
+            },
+          },
+        });
+        return;
+      }
       showToast(
         archived
           ? "Couldn't archive the session — it's back in the sidebar."
@@ -1206,6 +1229,7 @@ export function useArchiveConversation() {
       void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
     },
   });
+  return mutation;
 }
 
 /**

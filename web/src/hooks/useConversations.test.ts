@@ -2,9 +2,11 @@
 // query-invalidation contract of the stop mutation hook.
 
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { Toaster } from "@/components/ui/sonner";
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
@@ -4088,6 +4090,96 @@ describe("useArchiveConversation", () => {
       .pages[0].data;
     expect(rows[0].archived).toBe(false);
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ["conversations"] });
+  });
+
+  it("rolls back on 409 running children and retries with force: true when Archive anyway is clicked", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse(
+          {
+            error: {
+              code: "conflict",
+              message: "Cannot archive session while 1 child session(s) are still running.",
+            },
+          },
+          { ok: false, status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          id: "conv_a",
+          object: "conversation",
+          title: "A",
+          created_at: 0,
+          updated_at: 20,
+          labels: {},
+          archived: true,
+        }),
+      );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const key = ["conversations", "", true];
+    queryClient.setQueryData(key, {
+      pages: [
+        {
+          data: [
+            {
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 0,
+              labels: {},
+              archived: false,
+            },
+          ],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        },
+      ],
+      pageParams: [undefined],
+    });
+    const toaster = render(createElement(Toaster));
+    onTestFinished(() => {
+      toast.dismiss();
+      toaster.unmount();
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+
+    result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    // Optimistic archive rolled back synchronously on 409.
+    const rolledBack = queryClient.getQueryData(key) as {
+      pages: { data: { archived?: boolean }[] }[];
+    };
+    expect(rolledBack.pages[0].data[0].archived).toBe(false);
+
+    // Toast explains the conflict and offers "Archive anyway".
+    const forceButton = await screen.findByRole("button", { name: "Archive anyway" });
+    expect(
+      screen.getByText(/Cannot archive session while 1 child session\(s\) are still running/i),
+    ).toBeTruthy();
+
+    fireEvent.click(forceButton);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    const [firstUrl, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(firstUrl).toBe("/v1/sessions/conv_a");
+    expect(JSON.parse(firstInit.body as string)).toEqual({ archived: true });
+
+    const [secondUrl, secondInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(secondUrl).toBe("/v1/sessions/conv_a");
+    expect(secondInit.method).toBe("PATCH");
+    expect(JSON.parse(secondInit.body as string)).toEqual({ archived: true, force: true });
+
+    const archived = queryClient.getQueryData(key) as {
+      pages: { data: { archived?: boolean }[] }[];
+    };
+    expect(archived.pages[0].data[0].archived).toBe(true);
   });
 
   const openRowKey = ["conversation-backfill", "conv_a"];

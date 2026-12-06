@@ -303,3 +303,83 @@ async def test_sys_session_update_forwards_force_flag() -> None:
             )
         )
         assert "force must be true or false" in bad["error"]
+
+
+async def test_archive_refused_for_waiting_child_and_direct_waiting_status(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import session_orchestration
+
+    parent = await create_test_session(client, name="parent-waiting-guard")
+    parent_id = parent["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="worker:waiting",
+        parent_conversation_id=parent_id,
+        agent_id=parent["agent_id"],
+    )
+    store.set_session_live_status(child.id, "waiting")
+
+    resp = await client.patch(f"/v1/sessions/{parent_id}", json={"archived": True})
+    assert resp.status_code == 409
+    assert child.id in resp.json().get("error", {}).get("message", "")
+
+    # Also verify find_running_child_sessions treats a direct "waiting" status as active.
+    from omnigent.server.routes._sessions import helpers as _sessions_helpers
+
+    monkeypatch.setattr(
+        _sessions_helpers,
+        "_session_status_from_cache",
+        lambda cid, _live: "waiting" if cid == child.id else "idle",
+    )
+    found = session_orchestration.find_running_child_sessions(parent_id, store)
+    assert [conv.id for conv in found] == [child.id]
+
+
+async def test_sys_session_update_forwards_force_flag_for_sub_agent() -> None:
+    source_id = "5" * 32
+    parent_id = "6" * 32
+    sub_agent_id = "7" * 32
+    patch_bodies: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/info":
+            return httpx.Response(
+                200,
+                json={
+                    "session_organize_source_checks": True,
+                    "session_archive_runner_checks": True,
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sub_agent_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": sub_agent_id,
+                    "archived": False,
+                    "labels": {},
+                    "parent_session_id": parent_id,
+                },
+            )
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{sub_agent_id}":
+            patch_bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"id": sub_agent_id, "archived": True})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://example.invalid"
+    ) as mock_client:
+        res = json.loads(
+            await execute_session_update(
+                {"session_id": sub_agent_id, "archived": True, "force": True},
+                mock_client,
+                source_id,
+            )
+        )
+        assert res["status"] == "updated"
+        assert patch_bodies[-1]["archived"] is True
+        assert patch_bodies[-1]["force"] is True
+        assert patch_bodies[-1]["labels"] == {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}

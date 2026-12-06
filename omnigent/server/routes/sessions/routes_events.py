@@ -94,7 +94,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import presence, session_subscriptions
+from omnigent.server import presence, session_revival, session_subscriptions
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -356,6 +356,7 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    INTENTIONALLY_STOPPED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
@@ -1695,6 +1696,12 @@ def register_events_routes(
             fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
             if breaker is not None and fence is not None:
                 raise OmnigentError(breaker.deny_reason(fence), code=ErrorCode.CONFLICT)
+            if (conv.labels or {}).get(INTENTIONALLY_STOPPED_LABEL_KEY):
+                await asyncio.to_thread(
+                    session_revival.clear_session_intentionally_stopped,
+                    session_id,
+                    conversation_store,
+                )
         peer_message = body.type == "session_message"
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
@@ -2035,6 +2042,12 @@ def register_events_routes(
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
+            if (conv.labels or {}).get(INTENTIONALLY_STOPPED_LABEL_KEY):
+                await asyncio.to_thread(
+                    session_revival.clear_session_intentionally_stopped,
+                    session_id,
+                    conversation_store,
+                )
             startup = getattr(request.app.state, "startup_inputs", None)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),
@@ -2724,11 +2737,15 @@ def register_events_routes(
                             request.app.state, "host_session_recoverer", None
                         ),
                     )
-            # Stop is non-sticky: no persistent marker is written. The
-            # runner tunnel dropping above flips ``runner_online`` to false
-            # honestly, and the next message auto-relaunches the session on
-            # its (still-online) host via the normal message-dispatch
-            # relaunch path below.
+            # Persist the intentional-stop marker so post-restart coordinator
+            # auto-revival keeps this session stopped until the user resumes or
+            # sends a new message (which clears the marker).
+            await asyncio.to_thread(
+                session_revival.mark_session_intentionally_stopped,
+                session_id,
+                stop_conv.runner_id if stop_conv is not None else None,
+                conversation_store,
+            )
             try:
                 _srv_id = _get_installation_id()
                 _anon = _tel_anon_user_id(user_id, _srv_id)

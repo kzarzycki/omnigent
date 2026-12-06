@@ -1076,6 +1076,14 @@ async def _stop_host_runner_intentionally(
                         else:
                             _intentional_stop_sessions.pop(related_id, None)
         if acknowledged:
+            if reason == "stop":
+                for related_id in stop_targets:
+                    await asyncio.to_thread(
+                        session_revival.mark_session_intentionally_stopped,
+                        related_id,
+                        runner_id,
+                        conversation_store,
+                    )
             # Native forwarders can publish activity after the relay closes.
             # The host acknowledgement confirms those publishers have exited.
             for related_id in stop_targets:

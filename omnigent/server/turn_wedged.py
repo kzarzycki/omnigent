@@ -8,7 +8,7 @@ import os
 import threading
 import time
 
-from omnigent.db.db_models import normalize_uuid
+from omnigent.db.db_models import current_workspace_id, normalize_uuid, workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime import pending_inputs, session_stream
 from omnigent.server.schemas import SessionTurnWedgedEvent, TurnWedgedInfo
@@ -221,13 +221,13 @@ def _count_pending_and_oldest(
     return len(in_memory) + durable_extra, oldest
 
 
-def sweep_once(
+def _sweep_active_workspace(
     conversation_store: ConversationStore,
     *,
     now: float | None = None,
     threshold_s: float | None = None,
 ) -> list[str]:
-    """Evaluate all sessions with queued inputs and return ids that newly became wedged."""
+    """Evaluate queued sessions in the active workspace and return newly wedged ids."""
     from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
     with _lock:
@@ -260,6 +260,31 @@ def sweep_once(
         if result is not None and not was_wedged:
             newly_wedged.append(cid)
 
+    return newly_wedged
+
+
+def sweep_once(
+    conversation_store: ConversationStore,
+    *,
+    now: float | None = None,
+    threshold_s: float | None = None,
+) -> list[str]:
+    """Evaluate queued sessions across every active workspace and return newly wedged ids."""
+    with _lock:
+        tracked_workspaces = set(_pending_since.workspace_ids())
+    workspace_ids = sorted(
+        {current_workspace_id(), *pending_inputs.active_workspace_ids(), *tracked_workspaces}
+    )
+    newly_wedged: list[str] = []
+    for ws_id in workspace_ids:
+        with workspace_scope(ws_id):
+            newly_wedged.extend(
+                _sweep_active_workspace(
+                    conversation_store,
+                    now=now,
+                    threshold_s=threshold_s,
+                )
+            )
     return newly_wedged
 
 
