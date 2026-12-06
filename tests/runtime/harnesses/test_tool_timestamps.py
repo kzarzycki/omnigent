@@ -388,8 +388,9 @@ def test_items_endpoint_exposes_tool_timestamps_from_sse_and_external(tmp_path: 
     assert rows[0]["started_at"] == 1700001000.0
     assert rows[1]["started_at"] == 1700001000.0
     assert rows[1]["completed_at"] == 1700001003.25
-    assert isinstance(rows[2]["started_at"], float)
-    assert isinstance(rows[3]["completed_at"], float)
+    assert "started_at" not in rows[2]
+    assert "started_at" not in rows[3]
+    assert "completed_at" not in rows[3]
 
 
 @pytest.mark.asyncio
@@ -402,51 +403,55 @@ async def test_activity_metrics_uses_exact_tool_duration_from_timestamps(
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
 
+    activity_metrics._instruments.cache_clear()
     activity_metrics.reset_state()
     monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: True)
     monkeypatch.setattr(activity_metrics.otel_metrics, "get_meter", meter_provider.get_meter)
     monkeypatch.setattr(activity_metrics.otel_trace, "get_tracer", tracer_provider.get_tracer)
 
-    session_id = "sess_exact_dur"
-    await _observe_burn_rate_tool_call(
-        session_id,
-        "function_call",
-        FunctionCallData(
-            agent="agent-a",
-            name="Bash",
-            arguments='{"command":"pytest"}',
-            call_id="c_exact",
-            started_at=1000.0,
-        ),
-    )
-    await _observe_burn_rate_tool_call(
-        session_id,
-        "function_call_output",
-        FunctionCallOutputData(
-            call_id="c_exact",
-            output="passed",
-            started_at=1000.0,
-            completed_at=1004.5,
-        ),
-    )
+    try:
+        session_id = "sess_exact_dur"
+        await _observe_burn_rate_tool_call(
+            session_id,
+            "function_call",
+            FunctionCallData(
+                agent="agent-a",
+                name="Bash",
+                arguments='{"command":"pytest"}',
+                call_id="c_exact",
+                started_at=1000.0,
+            ),
+        )
+        await _observe_burn_rate_tool_call(
+            session_id,
+            "function_call_output",
+            FunctionCallOutputData(
+                call_id="c_exact",
+                output="passed",
+                started_at=1000.0,
+                completed_at=1004.5,
+            ),
+        )
 
-    metrics_data = reader.get_metrics_data()
-    assert metrics_data is not None
-    seconds_total = 0.0
-    for rm in metrics_data.resource_metrics:
-        for sm in rm.scope_metrics:
-            for metric in sm.metrics:
-                if metric.name == "omnigent.activity.seconds":
-                    for dp in metric.data.data_points:
-                        if isinstance(dp, NumberDataPoint):
-                            seconds_total += dp.value
-    assert seconds_total == pytest.approx(4.5)
+        metrics_data = reader.get_metrics_data()
+        assert metrics_data is not None
+        seconds_total = 0.0
+        for rm in metrics_data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for metric in sm.metrics:
+                    if metric.name == "omnigent.activity.seconds":
+                        for dp in metric.data.data_points:
+                            if isinstance(dp, NumberDataPoint):
+                                seconds_total += dp.value
+        assert seconds_total == pytest.approx(4.5)
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    assert spans[0].attributes is not None
-    assert spans[0].attributes["omnigent.tool.duration_s"] == pytest.approx(4.5)
-    activity_metrics.reset_state()
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 1
+        assert spans[0].attributes is not None
+        assert spans[0].attributes["omnigent.tool.duration_s"] == pytest.approx(4.5)
+    finally:
+        activity_metrics._instruments.cache_clear()
+        activity_metrics.reset_state()
 
 
 def test_external_events_endpoint_preserves_exact_tool_timestamps(tmp_path: Path) -> None:
