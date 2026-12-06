@@ -174,6 +174,7 @@ class ToolCallRequest(ExecutorEvent):
     name: str
     args: ToolArgs = field(default_factory=dict)
     metadata: ToolCallMetadata = field(default_factory=dict)
+    started_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,8 @@ class ToolCallComplete(ExecutorEvent):
     error: str | None = None
     duration_ms: float = 0.0
     metadata: ToolCallMetadata = field(default_factory=dict)
+    started_at: float | None = None
+    completed_at: float | None = None
 
 
 @dataclass

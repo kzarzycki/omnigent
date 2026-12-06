@@ -2699,3 +2699,73 @@ class SqlApprovalAuditEvent(OmnigentBase):
             "id",
         ),
     )
+
+
+class SqlSessionUsageSnapshot(OmnigentBase):
+    """Per-turn usage snapshot for a session's token, cost, and context timeline."""
+
+    __tablename__ = "session_usage_snapshots"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    recorded_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cache_read_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cache_creation_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    reasoning_output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    context_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    context_window: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cumulative_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_session_usage_snapshots_conv_time",
+            "workspace_id",
+            "conversation_id",
+            "recorded_at_ms",
+            "id",
+        ),
+    )
+
+
+class SqlSessionWaitTransition(OmnigentBase):
+    """Structured wait or idle interval for a session's wait-reason timeline."""
+
+    __tablename__ = "session_wait_transitions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    started_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    ended_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    wait_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    wake_trigger: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detail: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_session_wait_transitions_conv_time",
+            "workspace_id",
+            "conversation_id",
+            "started_at_ms",
+            "id",
+        ),
+    )

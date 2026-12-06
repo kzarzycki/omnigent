@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import cachetools
 import httpx
 from fastapi import (
     HTTPException,
@@ -2395,10 +2396,24 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                     fields.get("call_id"),
                 )
             else:
+                started_at = fields.get("started_at")
+                completed_at = fields.get("completed_at")
+                exact_duration_s: float | None = None
+                if (
+                    isinstance(started_at, (int, float))
+                    and not isinstance(started_at, bool)
+                    and isinstance(completed_at, (int, float))
+                    and not isinstance(completed_at, bool)
+                    and math.isfinite(started_at)
+                    and math.isfinite(completed_at)
+                    and completed_at >= started_at
+                ):
+                    exact_duration_s = float(completed_at) - float(started_at)
                 activity_metrics.observe_tool_result(
                     session_id,
                     fields.get("call_id"),
                     is_error=tool_output_is_error(fields),
+                    duration_s=exact_duration_s,
                 )
         except Exception:  # noqa: BLE001 - activity telemetry must never fail an item write
             _logger.warning("activity telemetry observation failed", exc_info=True)
@@ -2435,10 +2450,139 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
 _TOOL_ITEM_TYPES = frozenset({"function_call", "function_call_output"})
 
 
+@dataclass
+class _RelayTurnUsageAcc:
+    """In-flight per-turn usage accumulated across mid-turn ``response.usage.delta`` events."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    reasoning_output_tokens: int = 0
+    cost_usd: float | None = None
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
+    cumulative_cost_usd: float | None = None
+
+
+_relay_turn_usage_accumulator: WorkspaceScopedCache[tuple[str, str], _RelayTurnUsageAcc] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=2048))
+)
+
+
+def _clear_relay_turn_usage_accumulator(session_id: str) -> None:
+    """Evict any mid-turn usage accumulator entries left for *session_id*."""
+    stale_keys = [key for key in list(_relay_turn_usage_accumulator) if key[0] == session_id]
+    for key in stale_keys:
+        _relay_turn_usage_accumulator.pop(key, None)
+
+
+def _extract_usage_context_bounds(
+    usage_obj: Mapping[str, Any],
+    model: str | None,
+) -> tuple[int | None, int | None]:
+    """Extract validated ``(context_tokens, context_window)`` from a usage dict."""
+    raw_ctx = usage_obj.get("context_tokens")
+    ctx_tokens = (
+        raw_ctx
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx >= 0
+        else None
+    )
+    raw_win = usage_obj.get("context_window")
+    ctx_window = (
+        raw_win
+        if isinstance(raw_win, int) and not isinstance(raw_win, bool) and raw_win > 0
+        else None
+    )
+    if ctx_tokens is not None and ctx_window is None:
+        probe: dict[str, Any] = {"context_tokens": ctx_tokens}
+        effective_model = usage_obj.get("model") or model
+        if isinstance(effective_model, str) and effective_model:
+            probe["model"] = effective_model
+        labels = _context_labels_from_turn_usage(probe)
+        win_label = labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
+        if isinstance(win_label, str) and win_label.isdigit():
+            ctx_window = int(win_label)
+    return ctx_tokens, ctx_window
+
+
+def _record_usage_snapshot_best_effort(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    response_id: str | None = None,
+    model: str | None = None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    reasoning_output_tokens: int = 0,
+    cost_usd: float | None = None,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+    cumulative_cost_usd: float | None = None,
+    source: str,
+) -> None:
+    record_fn = getattr(conversation_store, "record_usage_snapshot", None)
+    if not callable(record_fn):
+        return
+    try:
+        record_fn(
+            session_id,
+            response_id=response_id,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            reasoning_output_tokens=reasoning_output_tokens,
+            cost_usd=cost_usd,
+            context_tokens=context_tokens,
+            context_window=context_window,
+            cumulative_cost_usd=cumulative_cost_usd,
+            source=source,
+        )
+    except Exception:  # noqa: BLE001 - usage timeline snapshots are best-effort
+        _logger.warning(
+            "Failed to persist usage snapshot for session=%s",
+            session_id,
+            exc_info=True,
+        )
+
+
+def _backfill_usage_snapshot_context_best_effort(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    context_tokens: int | None,
+    context_window: int | None,
+) -> None:
+    backfill_fn = getattr(conversation_store, "backfill_latest_usage_snapshot_context", None)
+    if not callable(backfill_fn):
+        return
+    try:
+        backfill_fn(
+            session_id,
+            context_tokens=context_tokens,
+            context_window=context_window,
+        )
+    except Exception:  # noqa: BLE001 - usage timeline context backfill is best-effort
+        _logger.warning(
+            "Failed to backfill usage snapshot context for session=%s",
+            session_id,
+            exc_info=True,
+        )
+
+
 def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
     conversation_store: ConversationStore,
+    *,
+    response_id: str | None = None,
+    is_delta: bool = False,
+    record_snapshot: bool = False,
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a terminal
@@ -2475,147 +2619,294 @@ def _accumulate_session_usage(
         usage to accumulate.
     """
     usage_obj = resp_obj.get("usage")
-    if not isinstance(usage_obj, dict):
-        return None
-    # Sanitize every runner-reported count: a forged negative / non-finite
-    # value here would otherwise flow into both the additive token counters
-    # and (via the catalog-pricing branch below) the additive cost delta.
-    input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
-    output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
-    total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
-    cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
-    cache_creation_input_tokens = _sane_relay_token_count(
-        usage_obj.get("cache_creation_input_tokens", 0)
+    effective_response_id = response_id or (
+        resp_obj.get("id") if isinstance(resp_obj.get("id"), str) and resp_obj.get("id") else None
     )
-    provider_cost_raw = usage_obj.get("cost_usd")
-    has_provider_cost = (
-        isinstance(provider_cost_raw, (int, float))
-        and not isinstance(provider_cost_raw, bool)
-        and math.isfinite(provider_cost_raw)
-        and provider_cost_raw > 0
-    )
-    if not any(
-        (
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cache_read_input_tokens,
-            cache_creation_input_tokens,
-            has_provider_cost,
-        )
-    ):
-        return None
+    acc_key = (session_id, effective_response_id or "")
 
-    # Load conversation metadata for pricing only (NOT for reading session_usage —
-    # the atomic increment_session_usage call below handles that separately to
-    # avoid the read-modify-write race).
-    conv = conversation_store.get_conversation(session_id)
-
-    # Compute cost delta if pricing is available for the model. Resolve
-    # the model to price with, most-specific first:
-    #   1. ``usage.model`` — the model the harness actually used this turn.
-    #      Relay executors report it; it's the only signal when the spec
-    #      pins no ``llm.model`` (a supervisor that delegates / uses the
-    #      harness default), so it's what makes those sessions priceable.
-    #   2. the session's ``model_override`` (a ``/model`` switch).
-    #   3. the agent spec's ``llm.model`` (the static default).
-    # The response's top-level ``model`` is the AGENT NAME, not the LLM
-    # model, so it is never used here. The ``total_cost_usd`` key is
-    # created only on this priced branch, so an unpriced session never
-    # gains a (misleading $0.00) cost key.
-    cost_delta = 0.0
-    priced = False
-    # Prefer an authoritative harness-reported cost over the catalog estimate.
-    provider_cost = usage_obj.get("cost_usd")
-    usage_model = usage_obj.get("model")
-    llm_model = (
-        usage_model
-        if isinstance(usage_model, str) and usage_model
-        else (
-            conv.reported_model
-            if conv and conv.reported_model
-            else (
-                conv.model_override if conv and conv.model_override else _resolve_llm_model(conv)
-            )
-        )
-    )
-    if llm_model:
-        if (
-            isinstance(provider_cost, (int, float))
-            and math.isfinite(provider_cost)
-            and provider_cost >= 0
-        ):
-            cost_delta = float(provider_cost)
-            priced = True
+    def _flush_turn_snapshot(
+        acc: _RelayTurnUsageAcc | None,
+        *,
+        term_in: int = 0,
+        term_out: int = 0,
+        term_cache_read: int = 0,
+        term_cache_create: int = 0,
+        term_reasoning: int = 0,
+        term_cost: float | None = None,
+        term_model: str | None = None,
+        term_ctx_tokens: int | None = None,
+        term_ctx_window: int | None = None,
+        term_cum_cost: float | None = None,
+    ) -> None:
+        snap_in = (acc.input_tokens if acc else 0) + term_in
+        snap_out = (acc.output_tokens if acc else 0) + term_out
+        snap_cache_read = (acc.cache_read_input_tokens if acc else 0) + term_cache_read
+        snap_cache_create = (acc.cache_creation_input_tokens if acc else 0) + term_cache_create
+        snap_reasoning = (acc.reasoning_output_tokens if acc else 0) + term_reasoning
+        if acc is not None and acc.cost_usd is not None and term_cost is not None:
+            snap_cost: float | None = acc.cost_usd + term_cost
+        elif term_cost is not None:
+            snap_cost = term_cost
+        elif acc is not None:
+            snap_cost = acc.cost_usd
         else:
-            from omnigent.llms.context_window import (
-                compute_llm_cost,
-                fetch_model_pricing_with_provider,
-            )
-            from omnigent.onboarding.provider_config import load_config
+            snap_cost = None
+        snap_model = term_model or (acc.model if acc else None)
+        snap_ctx_tokens = (
+            term_ctx_tokens
+            if term_ctx_tokens is not None
+            else (acc.context_tokens if acc else None)
+        )
+        snap_ctx_window = (
+            term_ctx_window
+            if term_ctx_window is not None
+            else (acc.context_window if acc else None)
+        )
+        snap_cum_cost = (
+            term_cum_cost
+            if term_cum_cost is not None
+            else (acc.cumulative_cost_usd if acc else None)
+        )
+        has_tokens = any((snap_in, snap_out, snap_cache_read, snap_cache_create, snap_reasoning))
+        has_cost = snap_cost is not None and snap_cost > 0
+        if not (has_tokens or has_cost or snap_ctx_tokens is not None):
+            return
+        _record_usage_snapshot_best_effort(
+            conversation_store,
+            session_id,
+            response_id=effective_response_id,
+            model=snap_model,
+            input_tokens=snap_in,
+            output_tokens=snap_out,
+            cache_read_input_tokens=snap_cache_read,
+            cache_creation_input_tokens=snap_cache_create,
+            reasoning_output_tokens=snap_reasoning,
+            cost_usd=snap_cost,
+            context_tokens=snap_ctx_tokens,
+            context_window=snap_ctx_window,
+            cumulative_cost_usd=snap_cum_cost,
+            source="relay_turn",
+        )
 
-            harness, provider_entry = _resolve_session_pricing_context(conv)
-            provider_config = load_config() if provider_entry is None else None
-            pricing = fetch_model_pricing_with_provider(
-                llm_model,
-                provider_config=provider_config,
-                harness=harness,
-                provider_entry=provider_entry,
+    prior_acc = _relay_turn_usage_accumulator.pop(acc_key, None) if record_snapshot else None
+    try:
+        if not isinstance(usage_obj, dict):
+            if record_snapshot:
+                _flush_turn_snapshot(prior_acc)
+            return None
+        # Sanitize every runner-reported count: a forged negative / non-finite
+        # value here would otherwise flow into both the additive token counters
+        # and (via the catalog-pricing branch below) the additive cost delta.
+        input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
+        output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
+        total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
+        cache_read_input_tokens = _sane_relay_token_count(
+            usage_obj.get("cache_read_input_tokens", 0)
+        )
+        cache_creation_input_tokens = _sane_relay_token_count(
+            usage_obj.get("cache_creation_input_tokens", 0)
+        )
+        reasoning_raw = usage_obj.get("reasoning_output_tokens")
+        if reasoning_raw is None and isinstance(usage_obj.get("output_tokens_details"), dict):
+            reasoning_raw = usage_obj["output_tokens_details"].get("reasoning_tokens")
+        reasoning_output_tokens = _sane_relay_token_count(reasoning_raw or 0)
+        ctx_tokens, ctx_window = _extract_usage_context_bounds(usage_obj, None)
+        provider_cost_raw = usage_obj.get("cost_usd")
+        has_provider_cost = (
+            isinstance(provider_cost_raw, (int, float))
+            and not isinstance(provider_cost_raw, bool)
+            and math.isfinite(provider_cost_raw)
+            and provider_cost_raw > 0
+        )
+        if not any(
+            (
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+                reasoning_output_tokens,
+                has_provider_cost,
             )
-            priced = pricing is not None
-            if pricing is not None:
-                # Cache-aware: price the sanitized cache-read / cache-creation
-                # token counts at their own (cheaper read / pricier write)
-                # rates. Pass the validated locals, not the raw response usage
-                # — a forged negative / non-finite count must not reach the
-                # cost sum (compute_llm_cost multiplies without a lower bound).
-                cost_delta = compute_llm_cost(
-                    {
-                        "input_tokens": input_tokens,
-                        "output_tokens": output_tokens,
-                        "cache_read_input_tokens": cache_read_input_tokens,
-                        "cache_creation_input_tokens": cache_creation_input_tokens,
-                    },
-                    pricing,
+        ):
+            raw_model = usage_obj.get("model")
+            delta_model = raw_model if isinstance(raw_model, str) and raw_model else None
+            if is_delta and (ctx_tokens is not None or ctx_window is not None):
+                acc = _relay_turn_usage_accumulator.get(acc_key)
+                if acc is None:
+                    acc = _RelayTurnUsageAcc()
+                    _relay_turn_usage_accumulator[acc_key] = acc
+                if delta_model:
+                    acc.model = delta_model
+                if ctx_tokens is not None:
+                    acc.context_tokens = ctx_tokens
+                if ctx_window is not None:
+                    acc.context_window = ctx_window
+            elif record_snapshot:
+                _flush_turn_snapshot(
+                    prior_acc,
+                    term_model=delta_model,
+                    term_ctx_tokens=ctx_tokens,
+                    term_ctx_window=ctx_window,
                 )
+            return None
 
-    # Build the delta dict and atomically apply it to the persisted
-    # session_usage in a single DB transaction (SELECT FOR UPDATE on
-    # PostgreSQL; SQLite's exclusive write lock on SQLite). This is the fix
-    # for the read-modify-write race that caused concurrent completions to
-    # overwrite each other's deltas (#9).
-    delta: dict[str, Any] = {
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": total_tokens,
-        "cache_read_input_tokens": cache_read_input_tokens,
-        "cache_creation_input_tokens": cache_creation_input_tokens,
-    }
-    if priced:
-        delta["total_cost_usd"] = cost_delta
-    if llm_model:
-        # Per-model attribution. Tokens are attributed whenever the model is
-        # known — including unpriced turns — so the per-model token view is
-        # complete; cost is attributed only when this model's turn was priced
-        # (keeping the model's cost key absent otherwise, matching the flat
-        # "priced ⟺ key present" contract).
-        model_delta: dict[str, Any] = {
+        # Load conversation metadata for pricing only (NOT for reading session_usage —
+        # the atomic increment_session_usage call below handles that separately to
+        # avoid the read-modify-write race).
+        conv = conversation_store.get_conversation(session_id)
+
+        # Compute cost delta if pricing is available for the model. Resolve
+        # the model to price with, most-specific first:
+        #   1. ``usage.model`` — the model the harness actually used this turn.
+        #      Relay executors report it; it's the only signal when the spec
+        #      pins no ``llm.model`` (a supervisor that delegates / uses the
+        #      harness default), so it's what makes those sessions priceable.
+        #   2. the session's ``model_override`` (a ``/model`` switch).
+        #   3. the agent spec's ``llm.model`` (the static default).
+        # The response's top-level ``model`` is the AGENT NAME, not the LLM
+        # model, so it is never used here. The ``total_cost_usd`` key is
+        # created only on this priced branch, so an unpriced session never
+        # gains a (misleading $0.00) cost key.
+        cost_delta = 0.0
+        priced = False
+        # Prefer an authoritative harness-reported cost over the catalog estimate.
+        provider_cost = usage_obj.get("cost_usd")
+        usage_model = usage_obj.get("model")
+        llm_model = (
+            usage_model
+            if isinstance(usage_model, str) and usage_model
+            else (
+                conv.reported_model
+                if conv and conv.reported_model
+                else (
+                    conv.model_override
+                    if conv and conv.model_override
+                    else _resolve_llm_model(conv)
+                )
+            )
+        )
+        if ctx_tokens is not None and ctx_window is None:
+            ctx_tokens, ctx_window = _extract_usage_context_bounds(usage_obj, llm_model or None)
+        if llm_model:
+            if (
+                isinstance(provider_cost, (int, float))
+                and math.isfinite(provider_cost)
+                and provider_cost >= 0
+            ):
+                cost_delta = float(provider_cost)
+                priced = True
+            else:
+                from omnigent.llms.context_window import (
+                    compute_llm_cost,
+                    fetch_model_pricing_with_provider,
+                )
+                from omnigent.onboarding.provider_config import load_config
+
+                harness, provider_entry = _resolve_session_pricing_context(conv)
+                provider_config = load_config() if provider_entry is None else None
+                pricing = fetch_model_pricing_with_provider(
+                    llm_model,
+                    provider_config=provider_config,
+                    harness=harness,
+                    provider_entry=provider_entry,
+                )
+                priced = pricing is not None
+                if pricing is not None:
+                    # Cache-aware: price the sanitized cache-read / cache-creation
+                    # token counts at their own (cheaper read / pricier write)
+                    # rates. Pass the validated locals, not the raw response usage
+                    # — a forged negative / non-finite count must not reach the
+                    # cost sum (compute_llm_cost multiplies without a lower bound).
+                    cost_delta = compute_llm_cost(
+                        {
+                            "input_tokens": input_tokens,
+                            "output_tokens": output_tokens,
+                            "cache_read_input_tokens": cache_read_input_tokens,
+                            "cache_creation_input_tokens": cache_creation_input_tokens,
+                        },
+                        pricing,
+                    )
+
+        # Build the delta dict and atomically apply it to the persisted
+        # session_usage in a single DB transaction (SELECT FOR UPDATE on
+        # PostgreSQL; SQLite's exclusive write lock on SQLite). This is the fix
+        # for the read-modify-write race that caused concurrent completions to
+        # overwrite each other's deltas (#9).
+        delta: dict[str, Any] = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": total_tokens,
             "cache_read_input_tokens": cache_read_input_tokens,
             "cache_creation_input_tokens": cache_creation_input_tokens,
         }
+        if reasoning_output_tokens:
+            delta["reasoning_output_tokens"] = reasoning_output_tokens
         if priced:
-            model_delta["total_cost_usd"] = cost_delta
-        delta["by_model"] = {llm_model: model_delta}
+            delta["total_cost_usd"] = cost_delta
+        if llm_model:
+            # Per-model attribution. Tokens are attributed whenever the model is
+            # known — including unpriced turns — so the per-model token view is
+            # complete; cost is attributed only when this model's turn was priced
+            # (keeping the model's cost key absent otherwise, matching the flat
+            # "priced ⟺ key present" contract).
+            model_delta: dict[str, Any] = {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+                "cache_read_input_tokens": cache_read_input_tokens,
+                "cache_creation_input_tokens": cache_creation_input_tokens,
+            }
+            if reasoning_output_tokens:
+                model_delta["reasoning_output_tokens"] = reasoning_output_tokens
+            if priced:
+                model_delta["total_cost_usd"] = cost_delta
+            delta["by_model"] = {llm_model: model_delta}
 
-    new_current = conversation_store.increment_session_usage(session_id, delta)
-    _record_usage_metrics(delta, model=llm_model or None, conv=conv)
-    _observe_burn_rate_usage(delta, model=llm_model or None, conv=conv)
-    # Per-user daily rollup (policy-gated; this is the per-turn delta).
-    _record_daily_cost(conv, cost_delta, conversation_store)
-    return _priced_cost_for_display(new_current)
+        new_current = conversation_store.increment_session_usage(session_id, delta)
+        _record_usage_metrics(delta, model=llm_model or None, conv=conv)
+        _observe_burn_rate_usage(delta, model=llm_model or None, conv=conv)
+        # Per-user daily rollup (policy-gated; this is the per-turn delta).
+        _record_daily_cost(conv, cost_delta, conversation_store)
+        cumulative_cost = _priced_cost_for_display(new_current)
+        if is_delta:
+            acc = _relay_turn_usage_accumulator.get(acc_key)
+            if acc is None:
+                acc = _RelayTurnUsageAcc()
+                _relay_turn_usage_accumulator[acc_key] = acc
+            acc.input_tokens += input_tokens
+            acc.output_tokens += output_tokens
+            acc.cache_read_input_tokens += cache_read_input_tokens
+            acc.cache_creation_input_tokens += cache_creation_input_tokens
+            acc.reasoning_output_tokens += reasoning_output_tokens
+            if priced:
+                acc.cost_usd = (acc.cost_usd or 0.0) + cost_delta
+            if llm_model:
+                acc.model = llm_model
+            if ctx_tokens is not None:
+                acc.context_tokens = ctx_tokens
+            if ctx_window is not None:
+                acc.context_window = ctx_window
+            if cumulative_cost is not None:
+                acc.cumulative_cost_usd = cumulative_cost
+        elif record_snapshot:
+            _flush_turn_snapshot(
+                prior_acc,
+                term_in=input_tokens,
+                term_out=output_tokens,
+                term_cache_read=cache_read_input_tokens,
+                term_cache_create=cache_creation_input_tokens,
+                term_reasoning=reasoning_output_tokens,
+                term_cost=cost_delta if priced else None,
+                term_model=llm_model or None,
+                term_ctx_tokens=ctx_tokens,
+                term_ctx_window=ctx_window,
+                term_cum_cost=cumulative_cost,
+            )
+        return cumulative_cost
+    finally:
+        if record_snapshot:
+            _relay_turn_usage_accumulator.pop(acc_key, None)
 
 
 async def _persist_relay_reported_model(
@@ -2831,6 +3122,22 @@ def _persist_native_cumulative_usage(
     )
     rate_limits = _coerce_rate_limits(data)
     subagent_costs = _subagent_costs_from_report(data)
+    raw_ctx_tokens = data.get("context_tokens")
+    ctx_tokens = (
+        raw_ctx_tokens
+        if isinstance(raw_ctx_tokens, int)
+        and not isinstance(raw_ctx_tokens, bool)
+        and raw_ctx_tokens >= 0
+        else None
+    )
+    raw_ctx_window = data.get("context_window")
+    ctx_window = (
+        raw_ctx_window
+        if isinstance(raw_ctx_window, int)
+        and not isinstance(raw_ctx_window, bool)
+        and raw_ctx_window > 0
+        else None
+    )
     if (
         cost is None
         and policy_cost is None
@@ -2838,6 +3145,13 @@ def _persist_native_cumulative_usage(
         and cout is None
         and rate_limits is None
     ):
+        if ctx_tokens is not None:
+            _backfill_usage_snapshot_context_best_effort(
+                conversation_store,
+                session_id,
+                context_tokens=ctx_tokens,
+                context_window=ctx_window,
+            )
         return None
 
     # Deliberately a FRESH read — never a caller-supplied row. This row is the
@@ -3064,7 +3378,53 @@ def _persist_native_cumulative_usage(
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
     _record_daily_cost(conv, max(0.0, new_cost - old_cost), conversation_store)
-    return _priced_cost_for_display(current)
+    cumulative_display_cost = _priced_cost_for_display(current)
+    snap_in = max(0, int(growth.get("input_tokens", 0) or 0))
+    snap_out = max(0, int(growth.get("output_tokens", 0) or 0))
+    snap_cache_read = max(0, int(growth.get("cache_read_input_tokens", 0) or 0))
+    snap_cache_create = max(0, int(growth.get("cache_creation_input_tokens", 0) or 0))
+    snap_reasoning = max(0, int(growth.get("reasoning_output_tokens", 0) or 0))
+    snap_cost = (
+        max(0.0, new_cost - old_cost)
+        if "total_cost_usd" in current and (new_cost - old_cost) > 0
+        else None
+    )
+    if (
+        any((snap_in, snap_out, snap_cache_read, snap_cache_create, snap_reasoning))
+        or snap_cost is not None
+    ):
+        snap_window = ctx_window
+        if ctx_tokens is not None and snap_window is None:
+            stored_win = (conv.labels or {}).get(_LAST_CONTEXT_WINDOW_LABEL_KEY) if conv else None
+            if isinstance(stored_win, str) and stored_win.isdigit():
+                snap_window = int(stored_win)
+            else:
+                snap_window = fallback_context_window(
+                    model_name if isinstance(model_name, str) and model_name else None
+                )
+        _record_usage_snapshot_best_effort(
+            conversation_store,
+            session_id,
+            model=model_name if isinstance(model_name, str) and model_name else None,
+            input_tokens=snap_in,
+            output_tokens=snap_out,
+            cache_read_input_tokens=snap_cache_read,
+            cache_creation_input_tokens=snap_cache_create,
+            reasoning_output_tokens=snap_reasoning,
+            cost_usd=snap_cost,
+            context_tokens=ctx_tokens,
+            context_window=snap_window,
+            cumulative_cost_usd=cumulative_display_cost,
+            source="native_usage",
+        )
+    elif ctx_tokens is not None:
+        _backfill_usage_snapshot_context_best_effort(
+            conversation_store,
+            session_id,
+            context_tokens=ctx_tokens,
+            context_window=ctx_window,
+        )
+    return cumulative_display_cost
 
 
 async def _persist_external_session_usage(
@@ -12506,10 +12866,17 @@ async def _relay_runner_stream_once(
                                 session_id,
                                 conversation_store,
                             )
+                            _delta_rid = event.get("response_id")
                             _accumulate_session_usage(
                                 event,
                                 session_id,
                                 conversation_store,
+                                response_id=(
+                                    _delta_rid
+                                    if isinstance(_delta_rid, str) and _delta_rid
+                                    else current_response_id
+                                ),
+                                is_delta=True,
                             )
                             await _publish_relay_session_usage(
                                 session_id,
@@ -12533,10 +12900,19 @@ async def _relay_runner_stream_once(
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made
                         # model calls) for policy callables and the subtree roll-up below.
+                        _term_resp = event.get("response")
+                        _term_resp_dict = _term_resp if isinstance(_term_resp, dict) else {}
+                        _term_rid = _term_resp_dict.get("id")
                         _accumulate_session_usage(
-                            event.get("response", {}),
+                            _term_resp_dict,
                             session_id,
                             conversation_store,
+                            response_id=(
+                                _term_rid
+                                if isinstance(_term_rid, str) and _term_rid
+                                else current_response_id
+                            ),
+                            record_snapshot=True,
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
@@ -12684,6 +13060,7 @@ async def _relay_runner_stream_once(
         # mid-turn, or a rebind cancellation) can't strand it forever.
         # Normal turn-ends already clear via record_publish.
         inflight_text.discard(session_id)
+        _clear_relay_turn_usage_accumulator(session_id)
         # The intentional-stop marker is consumed by the disconnect handler
         # above on the expected path; discard it here too so a relay that
         # exits some other way (clean [DONE], rebind cancellation) can't

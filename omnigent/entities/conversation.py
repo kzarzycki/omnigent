@@ -502,6 +502,7 @@ class FunctionCallData(BaseModel):
     :param namespace: Tool namespace the model emitted the call under,
         e.g. ``"container"``. ``None`` for the default namespace. Harnesses
         that replay history must round-trip it with the call.
+    :param started_at: Optional Unix epoch seconds when the tool call started.
     """
 
     agent: str = Field(serialization_alias="model")
@@ -509,6 +510,7 @@ class FunctionCallData(BaseModel):
     arguments: str
     call_id: str
     namespace: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    started_at: float | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FunctionCallOutputData(BaseModel):
@@ -519,11 +521,15 @@ class FunctionCallOutputData(BaseModel):
         e.g. ``"call_abc123"``.
     :param output: The tool's string result.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param started_at: Optional Unix epoch seconds when the paired tool call started.
+    :param completed_at: Optional Unix epoch seconds when the tool call finished.
     """
 
     call_id: str
     output: str
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    started_at: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    completed_at: float | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorData(BaseModel):
