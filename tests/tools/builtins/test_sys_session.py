@@ -394,7 +394,8 @@ def test_close_schema_required_fields_and_no_extra_props() -> None:
     params = schema["function"]["parameters"]
     assert params["required"] == ["conversation_id"]
     assert params["additionalProperties"] is False
-    assert set(params["properties"].keys()) == {"conversation_id"}
+    assert set(params["properties"].keys()) == {"conversation_id", "force"}
+    assert params["properties"]["force"]["type"] == "boolean"
 
 
 # ── Peek invoke tests ─────────────────────────────────────

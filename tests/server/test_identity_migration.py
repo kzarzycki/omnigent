@@ -1370,6 +1370,7 @@ _LABELS_WITHOUT_A_USER_ID = {
     "_SANDBOX_REPO_LABEL_KEY": "a repository",
     "_SANDBOX_REQUESTED_HOST_ID_LABEL_KEY": "a host id",
     "CLOSED_LABEL_KEY": "a flag",
+    "INTENTIONALLY_STOPPED_LABEL_KEY": "a flag",
     "LATEST_ACTIVITY_ERROR_LABEL_KEY": "an error message",
     "LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY": "a response id",
 }

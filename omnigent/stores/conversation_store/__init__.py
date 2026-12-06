@@ -244,6 +244,9 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Durable marker set when a user intentionally stops a session so post-restart
+# coordinator auto-revival skips it until the user resumes or messages it again.
+INTENTIONALLY_STOPPED_LABEL_KEY = "omnigent.intentionally_stopped"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -281,6 +284,7 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
         "omnigent.startup",
+        INTENTIONALLY_STOPPED_LABEL_KEY,
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     }
 )
@@ -942,8 +946,20 @@ class ConversationStore(ABC):
         *,
         after: str | None = None,  # noqa: ARG002
         limit: int = 32,  # noqa: ARG002
+        include_archived: bool = True,  # noqa: ARG002
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
+        return []
+
+    def list_conversation_ids_by_label(
+        self,
+        key: str,  # noqa: ARG002
+        value: str,  # noqa: ARG002
+        *,
+        include_archived: bool = False,  # noqa: ARG002
+        limit: int = 200,  # noqa: ARG002
+    ) -> list[str]:
+        """Return conversation ids carrying label ``key == value``."""
         return []
 
     def list_host_recovery_conversation_ids(

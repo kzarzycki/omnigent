@@ -144,8 +144,13 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 sender_session_id=sender_session_id,
             )
             conv = await asyncio.to_thread(store.get_conversation, session_id)
+            from omnigent.server import turn_wedged
+
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
                 pending_inputs.mark_interrupted(session_id, [pending_id])
+                turn_wedged.clear_pending_if_empty(session_id)
+            else:
+                turn_wedged.record_pending_input(session_id)
 
 
 @dataclass
@@ -334,6 +339,7 @@ class ManagedStartupInputs:
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )
+        failed_on_enqueue = False
         if first:
             await asyncio.to_thread(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -351,6 +357,7 @@ class ManagedStartupInputs:
                     expected="in_progress",
                     status="failed",
                 ):
+                    failed_on_enqueue = True
                     withdrawn = settled == STARTUP_WITHDRAWN
                     await self._report_failure(
                         session_id,
@@ -363,6 +370,10 @@ class ManagedStartupInputs:
                 await asyncio.to_thread(
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
+        if not failed_on_enqueue:
+            from omnigent.server import turn_wedged
+
+            turn_wedged.record_pending_input(session_id)
         return saved[0]
 
     async def record_launch_failure(
@@ -870,6 +881,9 @@ class ManagedStartupInputs:
             return
         # Its queued bubble now renders from the failed row instead.
         pending_inputs.resolve(session_id, pending_id)
+        from omnigent.server import turn_wedged
+
+        turn_wedged.clear_pending_if_empty(session_id)
         await self._report_failure(
             session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
         )
@@ -915,6 +929,9 @@ class ManagedStartupInputs:
                     expected=item.status,
                     status=None,
                 )
+        from omnigent.server import turn_wedged
+
+        turn_wedged.clear_pending_if_empty(session_id)
 
     async def _report_failure(
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True

@@ -2,9 +2,11 @@
 // query-invalidation contract of the stop mutation hook.
 
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { Toaster } from "@/components/ui/sonner";
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
@@ -2630,6 +2632,93 @@ describe("useBulkArchiveConversations", () => {
     });
   });
 
+  it("rolls back 409-blocked rows and retries only them with force: true when Archive anyway is clicked", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          id: "conv_a",
+          object: "conversation",
+          title: "A",
+          created_at: 0,
+          updated_at: 10,
+          labels: {},
+          archived: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse(
+          {
+            error: {
+              code: "conflict",
+              message: "Cannot archive session while 1 child session(s) are still running.",
+            },
+          },
+          { ok: false, status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          id: "conv_b",
+          object: "conversation",
+          title: "B",
+          created_at: 0,
+          updated_at: 20,
+          labels: {},
+          archived: true,
+        }),
+      );
+
+    const { queryClient, rendered } = renderBulkArchiveHook();
+    const key = ["conversations", "", true];
+    queryClient.setQueryData(key, {
+      pages: [
+        {
+          data: [
+            conversation({ id: "conv_a", archived: false }),
+            conversation({ id: "conv_b", archived: false }),
+          ],
+          first_id: "conv_a",
+          last_id: "conv_b",
+          has_more: false,
+        },
+      ],
+      pageParams: [undefined],
+    });
+    const toaster = render(createElement(Toaster));
+    onTestFinished(() => {
+      toast.dismiss();
+      toaster.unmount();
+    });
+
+    rendered.result.current.mutate({
+      ids: ["conv_a", "conv_b"],
+      archived: true,
+      deleteWorktreeIds: new Set(["conv_b"]),
+    });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    // Only the 409-blocked session rolled back; conv_a stayed archived.
+    const afterPartial = queryClient.getQueryData(key) as {
+      pages: { data: { id: string; archived?: boolean }[] }[];
+    };
+    expect(afterPartial.pages[0].data.find((row) => row.id === "conv_a")?.archived).toBe(true);
+    expect(afterPartial.pages[0].data.find((row) => row.id === "conv_b")?.archived).toBe(false);
+
+    const forceButton = await screen.findByRole("button", { name: "Archive anyway" });
+    fireEvent.click(forceButton);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    const [retryUrl, retryInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(retryUrl).toBe("/v1/sessions/conv_b");
+    expect(retryInit.method).toBe("PATCH");
+    expect(JSON.parse(retryInit.body as string)).toEqual({
+      archived: true,
+      delete_worktree: true,
+      force: true,
+    });
+  });
+
   it("keeps successful archives and reverts only failed ids on partial failure", async () => {
     // conv_a archives OK; conv_b fails.
     fetchMock.mockImplementation((url: string) =>
@@ -4090,6 +4179,96 @@ describe("useArchiveConversation", () => {
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ["conversations"] });
   });
 
+  it("rolls back on 409 running children and retries with force: true when Archive anyway is clicked", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse(
+          {
+            error: {
+              code: "conflict",
+              message: "Cannot archive session while 1 child session(s) are still running.",
+            },
+          },
+          { ok: false, status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          id: "conv_a",
+          object: "conversation",
+          title: "A",
+          created_at: 0,
+          updated_at: 20,
+          labels: {},
+          archived: true,
+        }),
+      );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const key = ["conversations", "", true];
+    queryClient.setQueryData(key, {
+      pages: [
+        {
+          data: [
+            {
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 0,
+              labels: {},
+              archived: false,
+            },
+          ],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        },
+      ],
+      pageParams: [undefined],
+    });
+    const toaster = render(createElement(Toaster));
+    onTestFinished(() => {
+      toast.dismiss();
+      toaster.unmount();
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+
+    result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    // Optimistic archive rolled back synchronously on 409.
+    const rolledBack = queryClient.getQueryData(key) as {
+      pages: { data: { archived?: boolean }[] }[];
+    };
+    expect(rolledBack.pages[0].data[0].archived).toBe(false);
+
+    // Toast explains the conflict and offers "Archive anyway".
+    const forceButton = await screen.findByRole("button", { name: "Archive anyway" });
+    expect(
+      screen.getByText(/Cannot archive session while 1 child session\(s\) are still running/i),
+    ).toBeTruthy();
+
+    fireEvent.click(forceButton);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    const [firstUrl, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(firstUrl).toBe("/v1/sessions/conv_a");
+    expect(JSON.parse(firstInit.body as string)).toEqual({ archived: true });
+
+    const [secondUrl, secondInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(secondUrl).toBe("/v1/sessions/conv_a");
+    expect(secondInit.method).toBe("PATCH");
+    expect(JSON.parse(secondInit.body as string)).toEqual({ archived: true, force: true });
+
+    const archived = queryClient.getQueryData(key) as {
+      pages: { data: { archived?: boolean }[] }[];
+    };
+    expect(archived.pages[0].data[0].archived).toBe(true);
+  });
+
   const openRowKey = ["conversation-backfill", "conv_a"];
 
   it("restores a fetched open-session row when unarchiving fails", async () => {
@@ -4481,8 +4660,86 @@ describe("useDeleteProject", () => {
     });
     expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/conv_busy");
     expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe("PATCH");
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
+      archived: true,
+      project_id: "",
+      labels: { omni_project: "" },
+      force: true,
+    });
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/projects/p_1");
     expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("DELETE");
+  });
+
+  it("prompts confirmation on 409 running children and forwards force: true for both representative and peer on stopRunning", async () => {
+    const family = { id: "family", representative_id: "rep", pinned: false };
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            { id: "rep", family, status: "idle" },
+            { id: "peer", family, status: "idle" },
+          ],
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse(
+          {
+            error: {
+              code: "conflict",
+              message: "Cannot archive session rep: 1 running child session",
+            },
+          },
+          { ok: false, status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            { id: "rep", family, status: "idle" },
+            { id: "peer", family, status: "idle" },
+          ],
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(archivedConv("rep"))
+      .mockResolvedValueOnce(archivedConv("peer"))
+      .mockResolvedValueOnce(mockResponse({ id: "p_1", object: "project.deleted", deleted: true }));
+
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    // Initial unconfirmed delete hits 409 -> requests running confirmation instead of failing generically.
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data).toEqual({
+      status: "needs_running_confirmation",
+      runningCount: 2,
+    });
+
+    // Confirmed retry sends force: true on both representative unfile PATCH and peer archive PATCH.
+    result.current.mutate({ id: "p_1", name: "Sprint 42", stopRunning: true });
+    await waitFor(() =>
+      expect(result.current.data).toEqual({
+        status: "deleted",
+        succeeded: ["rep", "peer"],
+        failed: [],
+      }),
+    );
+    expect(fetchMock.mock.calls[3][0]).toBe("/v1/sessions/rep");
+    expect(JSON.parse((fetchMock.mock.calls[3][1] as RequestInit).body as string)).toEqual({
+      archived: true,
+      project_id: "",
+      labels: { omni_project: "" },
+      force: true,
+    });
+    expect(fetchMock.mock.calls[4][0]).toBe("/v1/sessions/peer");
+    expect(JSON.parse((fetchMock.mock.calls[4][1] as RequestInit).body as string)).toEqual({
+      archived: true,
+      force: true,
+    });
   });
 
   it("throws with succeeded/failed split when some archives fail", async () => {
@@ -4516,6 +4773,101 @@ describe("useDeleteProject", () => {
       succeeded: ["conv_a"],
       total: 2,
     });
+  });
+
+  it("throws instead of requesting confirmation when a 409 mixes with another failure", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            {
+              id: "conv_conflict",
+              object: "conversation",
+              title: "C",
+              created_at: 0,
+              updated_at: 1,
+            },
+            {
+              id: "conv_forbidden",
+              object: "conversation",
+              title: "F",
+              created_at: 0,
+              updated_at: 2,
+            },
+          ],
+          first_id: "conv_conflict",
+          last_id: "conv_forbidden",
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { message: "Cannot archive session conv_conflict: 1 running child session" } },
+          { ok: false, status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 403 }));
+
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(result.current.error).toMatchObject({
+      failed: ["conv_conflict", "conv_forbidden"],
+      succeeded: [],
+      conflictIds: ["conv_conflict"],
+      total: 2,
+    });
+  });
+
+  it("refreshes sidebar queries when some members archived before a 409 confirmation", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            { id: "conv_ok", object: "conversation", title: "OK", created_at: 0, updated_at: 1 },
+            {
+              id: "conv_busy",
+              object: "conversation",
+              title: "Busy",
+              created_at: 0,
+              updated_at: 2,
+            },
+          ],
+          first_id: "conv_ok",
+          last_id: "conv_busy",
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(archivedConv("conv_ok"))
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { message: "Cannot archive session conv_busy: 1 running child session" } },
+          { ok: false, status: 409 },
+        ),
+      );
+
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({
+      status: "needs_running_confirmation",
+      runningCount: 1,
+      succeeded: ["conv_ok"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["project-sessions"] });
   });
 });
 
