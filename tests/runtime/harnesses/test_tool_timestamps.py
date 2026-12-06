@@ -348,7 +348,7 @@ def test_items_endpoint_exposes_tool_timestamps_from_sse_and_external(tmp_path: 
         response_id="resp_1",
         session_id=conv.id,
     )
-    # External item without explicit timestamps gets live receipt defaults
+    # External item without explicit timestamps omits started_at / completed_at
     ext_call = _parse_external_conversation_item(
         SessionEventInput(
             type="external_conversation_item",
