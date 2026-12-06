@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import json
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -12,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event, text
 from zstandard import ZstdError
 
@@ -19,6 +22,7 @@ from omnigent.db import compression
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server import session_pull_requests
 from omnigent.server.session_pull_requests import PullRequestRefresher
+from omnigent.stores import session_pull_request_store as pr_store_module
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import (
@@ -26,6 +30,7 @@ from omnigent.stores.session_pull_request_store import (
     SessionPullRequestStore,
     UnreadablePullRequestsError,
     _decode,
+    _fast_decode_document,
 )
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle
@@ -75,8 +80,51 @@ async def _create_session(
     return response.json()["session_id"]
 
 
-def test_compression_reuses_thread_local_codecs_and_recovers_from_error() -> None:
-    """Thread-local zstd codecs are reused safely across calls and threads."""
+def test_compression_reuses_thread_local_codecs_and_recovers_from_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Thread-local zstd codecs are reused across encode/decode calls and isolated per thread."""
+    real_compressor = compression.zstandard.ZstdCompressor
+    real_decompressor = compression.zstandard.ZstdDecompressor
+    compressor_inits = 0
+    unbounded_decompressor_inits = 0
+    bounded_decompressor_inits = 0
+
+    def _counting_compressor(*args: Any, **kwargs: Any) -> Any:
+        nonlocal compressor_inits
+        compressor_inits += 1
+        return real_compressor(*args, **kwargs)
+
+    def _counting_decompressor(*args: Any, **kwargs: Any) -> Any:
+        nonlocal unbounded_decompressor_inits, bounded_decompressor_inits
+        if kwargs.get("max_window_size") is None and not args:
+            unbounded_decompressor_inits += 1
+        else:
+            bounded_decompressor_inits += 1
+        return real_decompressor(*args, **kwargs)
+
+    compression._ZSTD_LOCAL.__dict__.clear()
+    monkeypatch.setattr(compression.zstandard, "ZstdCompressor", _counting_compressor)
+    monkeypatch.setattr(compression.zstandard, "ZstdDecompressor", _counting_decompressor)
+
+    payload = "zstd-thread-local-check-" * 80
+    zstd_prefix = bytes([compression._SENTINEL, compression._CODEC_ZSTD])
+
+    # Repeated encode/decode/bounded-decode calls on one thread reuse one codec each.
+    encoded = compression.encode(payload)
+    assert encoded is not None and encoded.startswith(zstd_prefix)
+    for _ in range(4):
+        assert compression.encode(payload) == encoded
+    assert compressor_inits == 1
+
+    for _ in range(5):
+        assert compression.decode(encoded) == payload
+    assert unbounded_decompressor_inits == 1
+
+    for _ in range(5):
+        assert compression.decode(encoded, max_decoded_bytes=8192) == payload
+    assert bounded_decompressor_inits == 1
+
     c1 = compression._get_compressor()
     c2 = compression._get_compressor()
     assert c1 is c2
@@ -97,12 +145,6 @@ def test_compression_reuses_thread_local_codecs_and_recovers_from_error() -> Non
         compression._MAX_BOUNDED_DECOMPRESSORS
     )
 
-    payload = "zstd-thread-local-check-" * 80
-    zstd_prefix = bytes([compression._SENTINEL, compression._CODEC_ZSTD])
-    encoded = compression.encode(payload)
-    assert encoded.startswith(zstd_prefix)
-    assert compression.decode(encoded) == payload
-
     # Corrupted frame raises ZstdError without poisoning the thread-local decompressor.
     with pytest.raises(ZstdError):
         compression.decode(zstd_prefix + b"not-a-valid-zstd-frame")
@@ -112,19 +154,24 @@ def test_compression_reuses_thread_local_codecs_and_recovers_from_error() -> Non
     with pytest.raises(ValueError, match="exceeds size limit"):
         compression.decode(encoded, max_decoded_bytes=32)
 
-    # Distinct threads hold distinct instances and round-trip concurrently without corruption.
+    # Distinct OS threads hold distinct codec instances and round-trip concurrently.
+    barrier = threading.Barrier(2)
+
     def _worker(idx: int) -> tuple[int, int, str]:
+        barrier.wait(timeout=5)
         text_val = f"worker-{idx}-" + ("payload" * 100)
         blob = compression.encode(text_val)
         return (
             id(compression._get_compressor()),
             id(compression._get_decompressor()),
-            compression.decode(blob),
+            compression.decode(blob) or "",
         )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(_worker, range(16)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_worker, range(2)))
     assert all(decoded.startswith(f"worker-{idx}-") for idx, (_, _, decoded) in enumerate(results))
+    assert len({comp_id for comp_id, _, _ in results}) == 2
+    assert len({decomp_id for _, decomp_id, _ in results}) == 2
 
 
 @pytest.mark.asyncio
@@ -253,6 +300,51 @@ async def test_list_and_get_conversations_defer_detail_blobs(
     assert full.terminal_launch_args == ["--example-flag"]
 
 
+def test_ws_session_updates_defers_detail_blobs(
+    auth_app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WS /v1/sessions/updates omits inference_snapshot and terminal_launch_args from SQL."""
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    monkeypatch.setattr(PullRequestRefresher, "request", lambda _self, _sid: None)
+    with TestClient(auth_app) as tc:
+        resp = post_session_bundle(
+            tc.post,
+            "/v1/sessions",
+            build_agent_bundle(name="hello_world"),
+            metadata={"title": "ws-deferred-blobs"},
+            headers=OWNER,
+        )
+        assert resp.status_code == 201, resp.text
+        sid = resp.json()["session_id"]
+
+        store = SqlAlchemyConversationStore(db_uri)
+        with store._session("test_seed_ws_detail_blobs") as meta_sess:
+            meta = meta_sess.query(SqlConversationMetadata).filter_by(id=sid).one()
+            meta.inference_snapshot = json.dumps({"provider": "example", "models": ["m1"] * 20})
+            meta.terminal_launch_args = json.dumps(["--ws-flag"])
+
+        engine = get_or_create_engine(db_uri)
+        with capture_sql(engine) as ws_sql:
+            with tc.websocket_connect("/v1/sessions/updates", headers=OWNER) as ws:
+                ws.send_text(json.dumps({"type": "watch", "session_ids": [sid]}))
+                snapshot: dict[str, Any] | None = None
+                for _ in range(20):
+                    frame = json.loads(ws.receive_text())
+                    if frame.get("type") == "snapshot":
+                        snapshot = frame
+                        break
+                assert snapshot is not None
+                assert any(item["id"] == sid for item in snapshot["items"])
+
+    meta_ws_sql = [
+        s for s in ws_sql if "omnigent_conversation_metadata" in s and "pull_requests" not in s
+    ]
+    assert meta_ws_sql
+    assert all("inference_snapshot" not in s for s in meta_ws_sql)
+    assert all("terminal_launch_args" not in s for s in meta_ws_sql)
+
+
 def test_pr_store_fast_decode_and_read_refresh_inputs(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -279,34 +371,53 @@ def test_pr_store_fast_decode_and_read_refresh_inputs(
     )
     pr_store.apply_report(sid, [report], complete=True)
 
-    # Decode via fast path and verify unknown relationship coerces to "worked_on".
-    raw_doc = json.dumps(
-        {
-            "version": 1,
-            "synced_at": 200,
-            "ended_run_id": "run_1",
-            "prs": [
-                {
-                    "url": PR_URL,
-                    "provider": "github",
-                    "host": "github.com",
-                    "repository": "example/perf",
-                    "number": 99,
-                    "relationship": "reviewed",
-                    "source": "native_hook",
-                    "first_seen_at": 100,
-                    "last_seen_at": 150.5,
-                    "title": "Title",
-                    "state": "OPEN",
-                    "is_draft": False,
-                    "state_checked_at": 190,
-                    "run_id": "run_0",
-                }
-            ],
-            "unlinked": [{"url": "https://github.com/example/perf/pull/1", "unlinked_at": 50}],
-        }
-    )
+    # Decode via fast path without touching Pydantic, and verify parity with Pydantic.
+    raw_payload: dict[str, Any] = {
+        "version": 1,
+        "synced_at": 200,
+        "ended_run_id": "run_1",
+        "prs": [
+            {
+                "url": PR_URL,
+                "provider": "github",
+                "host": "github.com",
+                "repository": "example/perf",
+                "number": 99,
+                "relationship": "reviewed",
+                "source": "native_hook",
+                "first_seen_at": 100,
+                "last_seen_at": 150.5,
+                "title": "Title",
+                "state": "OPEN",
+                "is_draft": False,
+                "state_checked_at": 190,
+                "run_id": "run_0",
+            }
+        ],
+        "unlinked": [{"url": "https://github.com/example/perf/pull/1", "unlinked_at": 50}],
+    }
+    raw_doc = json.dumps(raw_payload)
+    real_adapter = pr_store_module._DOCUMENT
+    pydantic_calls = 0
+
+    class _SpyAdapter:
+        def validate_python(self, value: Any) -> Any:
+            nonlocal pydantic_calls
+            pydantic_calls += 1
+            return real_adapter.validate_python(value)
+
+        def dump_json(self, value: Any) -> bytes:
+            return real_adapter.dump_json(value)
+
+    monkeypatch.setattr(pr_store_module, "_DOCUMENT", _SpyAdapter())
     doc = _decode(raw_doc)
+    assert pydantic_calls == 0
+    fast_direct = _fast_decode_document(raw_payload)
+    assert fast_direct is not None
+    normalized_copy = copy.deepcopy(raw_payload)
+    normalized_copy["prs"][0]["relationship"] = "worked_on"
+    assert fast_direct == real_adapter.validate_python(normalized_copy)
+    assert doc == fast_direct
     assert doc.synced_at == 200.0
     assert doc.ended_run_id == "run_1"
     assert len(doc.prs) == 1

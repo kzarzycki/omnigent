@@ -3493,12 +3493,9 @@ def register_core_routes(
                 if not server_prs.needs_refresh(summary, now=now):
                     continue
                 conv = convs_by_id.get(conv_id)
-                if conv is not None:
-                    if gate_on_local_tunnel and not _tunnel_is_local(conv):
-                        continue
-                    # Outside a git checkout, a synced session without PRs has none to refresh.
-                    if conv.git_branch is None and summary.synced and summary.primary is None:
-                        continue
+                if conv is not None and gate_on_local_tunnel and not _tunnel_is_local(conv):
+                    continue
+                # Synced sessions without PRs (including non-git ones) already skipped by needs_refresh.
                 pull_request_refresher.request(conv_id)
         return {
             conv_id: (
