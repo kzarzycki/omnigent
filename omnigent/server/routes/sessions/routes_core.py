@@ -338,6 +338,7 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
     runner_seen_is_fresh,
 )
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
@@ -360,6 +361,9 @@ from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
 )
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
+
+_SQL_LIST_CONVERSATIONS = SqlAlchemyConversationStore.list_conversations
+_SQL_GET_CONVERSATIONS = SqlAlchemyConversationStore.get_conversations
 
 # Harnesses whose sessions offer ``/rewind``.
 _REWIND_HARNESSES = frozenset({"claude-sdk", "claude-native"})
@@ -3201,7 +3205,17 @@ def register_core_routes(
             include_archived_param = include_archived
             archived_only_param = False
 
+        use_sql_list_fast_path = (
+            isinstance(conversation_store, SqlAlchemyConversationStore)
+            and getattr(conversation_store.list_conversations, "__func__", None)
+            is _SQL_LIST_CONVERSATIONS
+        )
+
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
+            list_kwargs: dict[str, Any] = {}
+            if use_sql_list_fast_path:
+                list_kwargs["exclude_side_chats"] = not include_side_chats
+                list_kwargs["include_detail_blobs"] = False
             return conversation_store.list_conversations(
                 limit=page_limit,
                 after=after,
@@ -3228,6 +3242,7 @@ def register_core_routes(
                 pinned_owner=user_id,
                 host_id=normalized_host_id,
                 updated_after=updated_after,
+                **list_kwargs,
             )
 
         def _read_page() -> _SessionPageReads:
@@ -3237,7 +3252,7 @@ def register_core_routes(
             with shared_read_scope():
                 page = (
                     _list_store_page(limit)
-                    if include_side_chats
+                    if include_side_chats or use_sql_list_fast_path
                     else _list_page_without_side_chats(
                         _list_store_page, limit, allow_reread=before is None
                     )
@@ -3320,7 +3335,9 @@ def register_core_routes(
             # the index's lock per row but otherwise has no DB cost.
             open_questions.restore(list_batch)
             pending_counts = pending_elicitations.counts_for(conv_ids)
-            pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
+            pull_requests = _pull_requests_from_summaries(
+                batch.pull_request_summaries, conversations=list_batch
+            )
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
             await _settle_orphaned_running_rows(
@@ -3432,20 +3449,54 @@ def register_core_routes(
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
 
+    def _has_local_tunnel_registry() -> bool:
+        from omnigent.runtime import get_runner_router
+
+        return (runner_router or get_runner_router()) is not None or host_registry is not None
+
+    def _tunnel_is_local(conv: Conversation) -> bool:
+        """Whether this replica holds the session's runner or host tunnel."""
+        from omnigent.runtime import get_runner_router
+
+        routing = runner_router or get_runner_router()
+        if (
+            conv.runner_id is not None
+            and routing is not None
+            and routing.runner_is_online(conv.runner_id)
+        ):
+            return True
+        return (
+            conv.host_id is not None
+            and host_registry is not None
+            and host_registry.get(conv.host_id) is not None
+        )
+
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
+        *,
+        conversations: Sequence[Conversation] | None = None,
     ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
         """Shape store summaries for list items, requesting refreshes of stale ones.
 
         :param summaries: Output of :func:`_pull_request_summaries_sync`.
+        :param conversations: Optional conversations matching ``summaries``; when
+            provided, skips scheduling refreshes for sessions that cannot refresh
+            on this replica (no local tunnel or non-git synced empty).
         :returns: Map from session id to its first PR (or ``None``) and whether
             it is synced.
         """
         now = time.time()
         if pull_request_refresher is not None:
+            convs_by_id = {conv.id: conv for conv in conversations} if conversations else {}
+            gate_on_local_tunnel = _has_local_tunnel_registry()
             for conv_id, summary in summaries.items():
-                if server_prs.needs_refresh(summary, now=now):
-                    pull_request_refresher.request(conv_id)
+                if not server_prs.needs_refresh(summary, now=now):
+                    continue
+                conv = convs_by_id.get(conv_id)
+                if conv is not None and gate_on_local_tunnel and not _tunnel_is_local(conv):
+                    continue
+                # Synced sessions without PRs (including non-git ones) already skipped by needs_refresh.
+                pull_request_refresher.request(conv_id)
         return {
             conv_id: (
                 SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
@@ -3525,7 +3576,16 @@ def register_core_routes(
                     accessible = list(watched)
                 if not accessible:
                     return None
-                by_id = conversation_store.get_conversations(accessible)
+                use_sql_get_fast_path = (
+                    isinstance(conversation_store, SqlAlchemyConversationStore)
+                    and getattr(conversation_store.get_conversations, "__func__", None)
+                    is _SQL_GET_CONVERSATIONS
+                )
+                by_id = (
+                    conversation_store.get_conversations(accessible, include_detail_blobs=False)
+                    if use_sql_get_fast_path
+                    else conversation_store.get_conversations(accessible)
+                )
                 convs = [
                     conv
                     for cid in accessible
@@ -3577,7 +3637,7 @@ def register_core_routes(
         agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
             _session_agent_metadata, convs, agents_by_id
         )
-        pull_requests = _pull_requests_from_summaries(pull_request_summaries)
+        pull_requests = _pull_requests_from_summaries(pull_request_summaries, conversations=convs)
         open_questions.restore(convs)
         pending_counts = pending_elicitations.counts_for(conv_ids)
         items = [

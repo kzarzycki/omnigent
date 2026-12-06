@@ -26,6 +26,8 @@ a backfill:
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -48,6 +50,44 @@ _MIN_COMPRESS_BYTES = 64
 # Write-once / read-rarely columns, so favour ratio over speed. The payloads are
 # small enough that the window size a high level implies never fills.
 _LEVEL = 19
+# Per-thread reusable zstd contexts avoid allocating/freeing C ZSTD_CCtx/DCtx
+# buffers (~128 KiB+ each) on every column decode/encode.
+_ZSTD_LOCAL = threading.local()
+_MAX_BOUNDED_DECOMPRESSORS = 16
+
+
+def _get_compressor() -> zstandard.ZstdCompressor:
+    compressor: zstandard.ZstdCompressor | None = getattr(_ZSTD_LOCAL, "compressor", None)
+    if compressor is None:
+        compressor = zstandard.ZstdCompressor(level=_LEVEL)
+        _ZSTD_LOCAL.compressor = compressor
+    return compressor
+
+
+def _get_decompressor(max_window_size: int | None = None) -> zstandard.ZstdDecompressor:
+    if max_window_size is None:
+        decompressor: zstandard.ZstdDecompressor | None = getattr(
+            _ZSTD_LOCAL, "decompressor", None
+        )
+        if decompressor is None:
+            decompressor = zstandard.ZstdDecompressor()
+            _ZSTD_LOCAL.decompressor = decompressor
+        return decompressor
+    bounded: OrderedDict[int, zstandard.ZstdDecompressor] | None = getattr(
+        _ZSTD_LOCAL, "bounded_decompressors", None
+    )
+    if bounded is None:
+        bounded = OrderedDict()
+        _ZSTD_LOCAL.bounded_decompressors = bounded
+    cached = bounded.get(max_window_size)
+    if cached is not None:
+        bounded.move_to_end(max_window_size)
+        return cached
+    created = zstandard.ZstdDecompressor(max_window_size=max_window_size)
+    bounded[max_window_size] = created
+    while len(bounded) > _MAX_BOUNDED_DECOMPRESSORS:
+        bounded.popitem(last=False)
+    return created
 
 
 @dataclass(frozen=True)
@@ -98,7 +138,7 @@ def encode(text: str | None) -> bytes | None:
     raw = text.encode("utf-8")
     if len(raw) < _MIN_COMPRESS_BYTES:
         return bytes((_SENTINEL, _CODEC_RAW)) + raw
-    packed = zstandard.ZstdCompressor(level=_LEVEL).compress(raw)
+    packed = _get_compressor().compress(raw)
     return bytes((_SENTINEL, _CODEC_ZSTD)) + packed
 
 
@@ -154,14 +194,12 @@ def decode(
             return decode(plaintext, max_decoded_bytes=max_decoded_bytes)
         if codec == _CODEC_ZSTD:
             if max_decoded_bytes is None:
-                payload = zstandard.ZstdDecompressor().decompress(payload)
+                payload = _get_decompressor().decompress(payload)
             else:
                 size = zstandard.frame_content_size(payload)
                 if size != zstandard.CONTENTSIZE_UNKNOWN and size > max_decoded_bytes:
                     raise ValueError("Decoded text exceeds size limit")
-                decompressor = zstandard.ZstdDecompressor(
-                    max_window_size=max(1024, max_decoded_bytes)
-                )
+                decompressor = _get_decompressor(max(1024, max_decoded_bytes))
                 payload = decompressor.decompress(payload, max_output_size=max_decoded_bytes)
         elif codec != _CODEC_RAW:
             raise ValueError("Unknown compression codec")

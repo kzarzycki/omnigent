@@ -1149,7 +1149,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_conversations(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+    def get_conversations(
+        self, conversation_ids: list[str], *, include_detail_blobs: bool = True
+    ) -> dict[str, Conversation]:
         """
         Fetch a batch of conversations by id in a single round-trip.
 
@@ -1396,6 +1398,8 @@ class ConversationStore(ABC):
         root_conversation_ids: Sequence[str] | None = None,
         host_id: str | None = None,
         updated_after: int | None = None,
+        exclude_side_chats: bool = False,
+        include_detail_blobs: bool = True,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
