@@ -159,6 +159,13 @@ class SysSessionUpdateTool(Tool):
                                 "restores it."
                             ),
                         },
+                        "force": {
+                            "type": "boolean",
+                            "description": (
+                                "Allow archiving even if child sessions are still running "
+                                "(default false)."
+                            ),
+                        },
                         "labels": {
                             "type": "object",
                             "additionalProperties": {"type": "string"},

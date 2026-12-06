@@ -28,17 +28,27 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any
 
 from omnigent.entities import Conversation
+from omnigent.server.session_orchestration import find_running_child_sessions
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX, PINNED_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY
+from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
 
 MAX_REVIVES_PER_HOUR = 3
+DEFAULT_COORDINATOR_REVIVE_DELAY_S = 2.0
+_HOST_COORDINATOR_SWEEP_LIMIT = 500
+_HOST_COORDINATOR_PAGE_SIZE = 100
+_TRUTHY_LABEL_VALUES = frozenset({"true", "1", "yes"})
+_KEEP_ALIVE_LABEL_KEYS = (KEEP_LABEL_KEY, "omni.keep_alive", "omnigent.keep_alive")
 
 
 @dataclass(eq=False)
@@ -57,6 +67,8 @@ _reviving: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 # custom-lint: disable-next=workspace-scoped-cache -- task objects
 _tasks: dict[str, asyncio.Task[None]] = {}
+# custom-lint: disable-next=workspace-scoped-cache -- task objects keyed by unique host ids
+_host_revival_tasks: dict[str, asyncio.Task[None]] = {}
 # ponytail: per-process memory; a server restart forgets attempts and interrupted
 # turns. Persist on the session row if restarts ever turn into a revive loop.
 # custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session/runner ids
@@ -84,12 +96,64 @@ def configure(
     """Bind the server app and stores; ``configure(None, None)`` turns revival off."""
     global _app, _store, _permissions
     _app, _store, _permissions = app, store, permissions
+    for task in list(_host_revival_tasks.values()):
+        if not task.done():
+            task.cancel()
+    _host_revival_tasks.clear()
     _tasks.clear()
     _tried_runners.clear()
     _attempts.clear()
     _interrupted.clear()
     _taken.clear()
     _noted.clear()
+
+
+def _coordinator_revive_delay_s() -> float:
+    """Seconds to wait after host reconnect before sweeping coordinators to revive."""
+    raw = os.environ.get("OMNIGENT_COORDINATOR_REVIVE_DELAY_S")
+    if raw is None or not raw.strip():
+        return DEFAULT_COORDINATOR_REVIVE_DELAY_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_COORDINATOR_REVIVE_DELAY_S
+
+
+def _is_truthy_label(value: str | None) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _TRUTHY_LABEL_VALUES
+
+
+def is_auto_revive_coordinator(conv: Conversation, store: ConversationStore) -> str | None:
+    """
+    Return the coordinator auto-revival reason for *conv*, or ``None`` if ineligible.
+
+    Eligible sessions are unarchived, unclosed, host- and runner-bound, not
+    intentionally stopped, and marked pinned, keep-alive, owning active
+    descendants, or holding active subscriptions.
+    """
+    if (
+        conv.archived
+        or is_session_closed(conv.labels, conv.title)
+        or not conv.host_id
+        or not conv.runner_id
+        or _stopped(conv.id, conv.runner_id)
+    ):
+        return None
+    labels = conv.labels or {}
+    for key, value in labels.items():
+        if not value:
+            continue
+        if key == PINNED_LABEL_KEY or key.startswith(
+            (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX)
+        ):
+            return "pinned"
+    if any(_is_truthy_label(labels.get(key)) for key in _KEEP_ALIVE_LABEL_KEYS):
+        return "keep_alive"
+    if find_running_child_sessions(conv.id, store):
+        return "active_children"
+    if store.list_session_subscriptions(conv.id, limit=1):
+        return "active_subscriptions"
+    return None
 
 
 def _stopped(session_id: str, runner_id: str | None) -> bool:
@@ -219,6 +283,99 @@ def revive(conv: Conversation, *, why: str) -> bool:
     _tasks[conv.id] = task
     task.add_done_callback(lambda _done: _tasks.pop(conv.id, None))
     return True
+
+
+async def revive_host_coordinators(
+    host_id: str,
+    *,
+    delay_s: float | None = None,
+) -> list[str]:
+    """
+    Revive offline coordinator sessions bound to *host_id* after a settle delay.
+
+    The delay lets already-alive adopted runners finish reconnecting their
+    tunnels before scanning, avoiding duplicate launches.
+    """
+    from omnigent.runtime import get_runner_router
+
+    if _app is None or _store is None or not host_id:
+        return []
+    wait_s = _coordinator_revive_delay_s() if delay_s is None else max(0.0, float(delay_s))
+    if wait_s > 0:
+        await asyncio.sleep(wait_s)
+    store = _store
+    if _app is None or store is None:
+        return []
+
+    runner_router = get_runner_router()
+    revived: list[str] = []
+    after: str | None = None
+    scanned = 0
+
+    while scanned < _HOST_COORDINATOR_SWEEP_LIMIT:
+        page_limit = min(_HOST_COORDINATOR_PAGE_SIZE, _HOST_COORDINATOR_SWEEP_LIMIT - scanned)
+        batch_ids = await asyncio.to_thread(
+            store.list_host_conversation_ids, host_id, after=after, limit=page_limit
+        )
+        if not batch_ids:
+            break
+        scanned += len(batch_ids)
+        convs_by_id = await asyncio.to_thread(store.get_conversations, batch_ids)
+        for cid in batch_ids:
+            conv = convs_by_id.get(cid)
+            if conv is None or not conv.runner_id:
+                continue
+            if runner_router is not None and runner_router.runner_is_online(conv.runner_id):
+                continue
+            reason = await asyncio.to_thread(is_auto_revive_coordinator, conv, store)
+            if reason is None:
+                continue
+            if revive(conv, why=f"post-restart coordinator auto-revival ({reason})"):
+                revived.append(conv.id)
+        if len(batch_ids) < page_limit:
+            break
+        after = batch_ids[-1]
+
+    return revived
+
+
+def schedule_host_coordinator_revival(
+    host_id: str,
+    *,
+    delay_s: float | None = None,
+) -> asyncio.Task[None] | None:
+    """Schedule a single-flight coordinator auto-revival sweep for *host_id*."""
+    if _app is None or _store is None or not host_id:
+        return None
+    existing = _host_revival_tasks.get(host_id)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def _run() -> None:
+        try:
+            await revive_host_coordinators(host_id, delay_s=delay_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _logger.warning(
+                "Could not sweep coordinators for host %s",
+                host_id,
+                exc_info=True,
+                extra={"host_id": host_id},
+            )
+
+    task = asyncio.get_running_loop().create_task(
+        _run(), name=f"revive-host-coordinators:{host_id}"
+    )
+    _host_revival_tasks[host_id] = task
+    task.add_done_callback(
+        lambda done: (
+            _host_revival_tasks.pop(host_id, None)
+            if _host_revival_tasks.get(host_id) is done
+            else None
+        )
+    )
+    return task
 
 
 async def _relaunch(session_id: str) -> None:
