@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.parse
 import weakref
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -354,6 +354,93 @@ class NativeControls:
     is_sdk_compact_body: Callable[[dict[str, Any]], bool]
     opencode_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
     teardown_session_terminals: Callable[[str], Coroutine[Any, Any, None]]
+
+
+def retire_ingest_ticket(
+    conv_id: str,
+    seq: int,
+    cond: asyncio.Condition,
+    *,
+    ingest_cond: dict[str, asyncio.Condition],
+    ingest_now_serving: dict[str, int],
+    background_tasks: set[asyncio.Task[Any]],
+) -> None:
+    """Advance the ingest gate past an abandoned ticket once its turn comes."""
+
+    async def retire() -> None:
+        async with cond:
+            while ingest_now_serving.get(conv_id, 0) < seq:
+                if ingest_cond.get(conv_id) is not cond:
+                    return  # The session's gate was torn down meanwhile.
+                await cond.wait()
+            if ingest_now_serving.get(conv_id, 0) == seq:
+                ingest_now_serving[conv_id] = seq + 1
+                cond.notify_all()
+
+    task = asyncio.create_task(retire(), name=f"retire-ingest-{conv_id}")
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+
+@contextlib.asynccontextmanager
+async def ingest_ticket_scope(
+    conv_id: str,
+    *,
+    ingest_cond: dict[str, asyncio.Condition],
+    ingest_next_seq: dict[str, int],
+    ingest_now_serving: dict[str, int],
+    background_tasks: set[asyncio.Task[Any]],
+) -> AsyncIterator[bool]:
+    """Serialize per-session ingest work and retire cancelled tickets cleanly.
+
+    Yields ``True`` when the ticket was acquired on the live gate, or ``False``
+    when the session's gate was torn down while waiting.
+    """
+    seq = ingest_next_seq.get(conv_id, 0)
+    ingest_next_seq[conv_id] = seq + 1
+    cond = ingest_cond.get(conv_id)
+    if cond is None:
+        cond = asyncio.Condition()
+        ingest_cond[conv_id] = cond
+    active = True
+    try:
+        async with cond:
+            while ingest_now_serving.get(conv_id, 0) != seq:
+                if ingest_cond.get(conv_id) is not cond:
+                    active = False
+                    break
+                await cond.wait()
+    except asyncio.CancelledError:
+        retire_ingest_ticket(
+            conv_id,
+            seq,
+            cond,
+            ingest_cond=ingest_cond,
+            ingest_now_serving=ingest_now_serving,
+            background_tasks=background_tasks,
+        )
+        raise
+    if not active:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            async with cond:
+                if ingest_cond.get(conv_id) is cond:
+                    ingest_now_serving[conv_id] = seq + 1
+                cond.notify_all()
+        except asyncio.CancelledError:
+            retire_ingest_ticket(
+                conv_id,
+                seq,
+                cond,
+                ingest_cond=ingest_cond,
+                ingest_now_serving=ingest_now_serving,
+                background_tasks=background_tasks,
+            )
+            raise
 
 
 def build_native_controls(
@@ -2396,16 +2483,21 @@ def build_native_controls(
         # the slot — the two turns then clobber each other's `_active_turns`
         # entry and race the single live SDK client. Under the gate one reaches
         # its bind before the other's check, so the loser buffers instead.
-        _seq = _ingest_next_seq.get(conv_id, 0)
-        _ingest_next_seq[conv_id] = _seq + 1
-        _cond = _ingest_cond.get(conv_id)
-        if _cond is None:
-            _cond = asyncio.Condition()
-            _ingest_cond[conv_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(conv_id, 0) != _seq:
-                await _cond.wait()
-        try:
+        async with ingest_ticket_scope(
+            conv_id,
+            ingest_cond=_ingest_cond,
+            ingest_next_seq=_ingest_next_seq,
+            ingest_now_serving=_ingest_now_serving,
+            background_tasks=_background_tasks,
+        ) as active:
+            if not active:
+                return JSONResponse(
+                    status_code=410,
+                    content={
+                        "error": "claude_sdk_compact_session_gone",
+                        "detail": "The session was deleted.",
+                    },
+                )
             # A turn is already running: buffer so /compact runs as the next turn
             # rather than racing the live one; the buffer drains via
             # _check_and_start_next_turn once the active turn ends. The buffered
@@ -2454,27 +2546,6 @@ def build_native_controls(
                 _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
                 raise
             return Response(status_code=200)
-        finally:
-            async with _cond:
-                _ingest_now_serving[conv_id] = _seq + 1
-                _cond.notify_all()
-
-    def _retire_ingest_ticket(conv_id: str, seq: int, cond: asyncio.Condition) -> None:
-        """Advance the ingest gate past an abandoned ticket once its turn comes."""
-
-        async def retire() -> None:
-            async with cond:
-                while _ingest_now_serving.get(conv_id, 0) < seq:
-                    if _ingest_cond.get(conv_id) is not cond:
-                        return  # The session's gate was torn down meanwhile.
-                    await cond.wait()
-                if _ingest_now_serving.get(conv_id, 0) == seq:
-                    _ingest_now_serving[conv_id] = seq + 1
-                    cond.notify_all()
-
-        task = asyncio.create_task(retire(), name=f"retire-ingest-{conv_id}")
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
 
     async def _handle_claude_sdk_clear(conv_id: str) -> Response:
         """Drop a claude-sdk session's live client and history before ``/clear``.
@@ -2485,29 +2556,23 @@ def build_native_controls(
         Refused with 409 while a turn runs or messages wait for one, through
         the same ingest gate the message path uses.
         """
-        _seq = _ingest_next_seq.get(conv_id, 0)
-        _ingest_next_seq[conv_id] = _seq + 1
-        _cond = _ingest_cond.setdefault(conv_id, asyncio.Condition())
-        try:
-            async with _cond:
-                while _ingest_now_serving.get(conv_id, 0) != _seq:
-                    if _ingest_cond.get(conv_id) is not _cond:
-                        # The session was deleted while this waited: its gate
-                        # is gone, so answer without recreating it.
-                        return JSONResponse(
-                            status_code=410,
-                            content={
-                                "error": "claude_sdk_clear_session_gone",
-                                "detail": "The session was deleted.",
-                            },
-                        )
-                    await _cond.wait()
-        except asyncio.CancelledError:
-            # Give up the place in line without jumping the input ahead of it,
-            # or later input for the session would wait on it forever.
-            _retire_ingest_ticket(conv_id, _seq, _cond)
-            raise
-        try:
+        async with ingest_ticket_scope(
+            conv_id,
+            ingest_cond=_ingest_cond,
+            ingest_next_seq=_ingest_next_seq,
+            ingest_now_serving=_ingest_now_serving,
+            background_tasks=_background_tasks,
+        ) as active:
+            if not active:
+                # The session was deleted while this waited: its gate
+                # is gone, so answer without recreating it.
+                return JSONResponse(
+                    status_code=410,
+                    content={
+                        "error": "claude_sdk_clear_session_gone",
+                        "detail": "The session was deleted.",
+                    },
+                )
             if conv_id in _active_turns or _session_message_buffers.get(conv_id):
                 return JSONResponse(
                     status_code=409,
@@ -2519,10 +2584,6 @@ def build_native_controls(
             _session_histories.pop(conv_id, None)
             await _release_session_harness(conv_id)
             return Response(status_code=200)
-        finally:
-            async with _cond:
-                _ingest_now_serving[conv_id] = _seq + 1
-                _cond.notify_all()
 
     async def _handle_claude_native_cost_popup(
         conv_id: str,

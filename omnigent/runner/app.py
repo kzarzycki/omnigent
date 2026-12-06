@@ -165,7 +165,7 @@ from omnigent.runner.native import (
 )
 from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
-from omnigent.runner.native_controls import build_native_controls
+from omnigent.runner.native_controls import build_native_controls, ingest_ticket_scope
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
@@ -261,6 +261,8 @@ _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
 _CLAUDE_PENDING_PROMPT_POLL_S = 0.5
+# Cap each pending-prompt probe so a stalled tmux call cannot hold the ingest gate.
+_CLAUDE_PENDING_PROMPT_CHECK_TIMEOUT_S = 5.0
 
 # How long a message refused by a launcher sign-in may wait, including the time the server
 # already had it queued. Must stay inside the server's pending-input lifetime, so a refusal
@@ -5796,9 +5798,13 @@ def create_runner_app(
         if _session_harness_name(session_id) != "claude-native":
             return None
         from omnigent.harnesses.claude_native.bridge import has_pending_user_prompt
+        from omnigent.runner.slow_io import run_native_prompt
 
         bridge_dir = await _claude_prompt_bridge_dir(session_id)
-        if await asyncio.to_thread(has_pending_user_prompt, bridge_dir):
+        if await asyncio.wait_for(
+            run_native_prompt(has_pending_user_prompt, bridge_dir),
+            timeout=_CLAUDE_PENDING_PROMPT_CHECK_TIMEOUT_S,
+        ):
             return bridge_dir
         return None
 
@@ -5823,6 +5829,7 @@ def create_runner_app(
 
         async def _wait_for_prompt() -> None:
             from omnigent.harnesses.claude_native.bridge import has_pending_user_prompt
+            from omnigent.runner.slow_io import run_native_prompt
 
             resolved_dir = bridge_dir
             warned = False
@@ -5849,8 +5856,11 @@ def create_runner_app(
                             await asyncio.sleep(_CLAUDE_PENDING_PROMPT_POLL_S)
                             continue
                     try:
-                        pending = await asyncio.to_thread(has_pending_user_prompt, resolved_dir)
-                    except (OSError, RuntimeError):
+                        pending = await asyncio.wait_for(
+                            run_native_prompt(has_pending_user_prompt, resolved_dir),
+                            timeout=_CLAUDE_PENDING_PROMPT_CHECK_TIMEOUT_S,
+                        )
+                    except (OSError, RuntimeError, TimeoutError):
                         _logger.warning(
                             "Failed to inspect pending Claude prompt for %s; retrying",
                             session_id,
@@ -6074,16 +6084,15 @@ def create_runner_app(
             await _drain_next_turn(session_id)
 
     async def _drain_next_turn(session_id: str) -> None:
-        _seq = _ingest_next_seq.get(session_id, 0)
-        _ingest_next_seq[session_id] = _seq + 1
-        _cond = _ingest_cond.get(session_id)
-        if _cond is None:
-            _cond = asyncio.Condition()
-            _ingest_cond[session_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(session_id, 0) != _seq:
-                await _cond.wait()
-        try:
+        async with ingest_ticket_scope(
+            session_id,
+            ingest_cond=_ingest_cond,
+            ingest_next_seq=_ingest_next_seq,
+            ingest_now_serving=_ingest_now_serving,
+            background_tasks=_background_tasks,
+        ) as active:
+            if not active:
+                return
             if session_id in _active_turns:
                 return
 
@@ -6101,7 +6110,7 @@ def create_runner_app(
                 return
             try:
                 pending_bridge_dir = await _pending_claude_prompt_bridge_dir(session_id)
-            except (httpx.HTTPError, RuntimeError, OSError):
+            except (httpx.HTTPError, RuntimeError, OSError, TimeoutError):
                 # Nothing else resumes this queue, so a failed pane check hands it to the
                 # waiter, which retries until the check succeeds.
                 _logger.warning(
@@ -6178,10 +6187,6 @@ def create_runner_app(
                     _background_tasks.discard,
                 )
                 _background_tasks.add(_turn_task)
-        finally:
-            async with _cond:
-                _ingest_now_serving[session_id] = _seq + 1
-                _cond.notify_all()
 
     app.state.check_and_start_next_turn = _check_and_start_next_turn
 
@@ -8957,16 +8962,21 @@ def create_runner_app(
             if _is_native_harness(conversation_id):
                 resource_registry.note_session_turn_started(conversation_id)
 
-            _seq = _ingest_next_seq.get(conversation_id, 0)
-            _ingest_next_seq[conversation_id] = _seq + 1
-            _cond = _ingest_cond.get(conversation_id)
-            if _cond is None:
-                _cond = asyncio.Condition()
-                _ingest_cond[conversation_id] = _cond
-            async with _cond:
-                while _ingest_now_serving.get(conversation_id, 0) != _seq:
-                    await _cond.wait()
-            try:
+            async with ingest_ticket_scope(
+                conversation_id,
+                ingest_cond=_ingest_cond,
+                ingest_next_seq=_ingest_next_seq,
+                ingest_now_serving=_ingest_now_serving,
+                background_tasks=_background_tasks,
+            ) as active:
+                if not active:
+                    return JSONResponse(
+                        status_code=410,
+                        content={
+                            "error": "session_gone",
+                            "detail": "The session was deleted.",
+                        },
+                    )
                 if _message_already_taken(conversation_id, message_body):
                     _logger.info(
                         "post_session_events: dropping repeated forward conv=%s pending_id=%s",
@@ -9056,9 +9066,17 @@ def create_runner_app(
                     pending_bridge_dir = None
                     has_queued_messages = bool(_session_message_buffers.get(conversation_id))
                     if not has_queued_messages:
-                        pending_bridge_dir = await _pending_claude_prompt_bridge_dir(
-                            conversation_id
-                        )
+                        try:
+                            pending_bridge_dir = await _pending_claude_prompt_bridge_dir(
+                                conversation_id
+                            )
+                        except TimeoutError:
+                            _logger.warning(
+                                "Timed out inspecting pending Claude prompt for %s; "
+                                "proceeding without pre-check",
+                                conversation_id,
+                                extra={"session_id": conversation_id},
+                            )
                     if has_queued_messages or pending_bridge_dir is not None:
                         if conversation_id not in _session_histories:
                             _session_histories[conversation_id] = await _load_history_as_input(
@@ -9136,10 +9154,6 @@ def create_runner_app(
                         "detail": "Turn started.",
                     },
                 )
-            finally:
-                async with _cond:
-                    _ingest_now_serving[conversation_id] = _seq + 1
-                    _cond.notify_all()
 
         if body_type == "steer_active_turn":
             parsed = _extract_steer_content(body)
@@ -9296,6 +9310,7 @@ def create_runner_app(
                     inject_user_message,
                     terminal_dialog_pending,
                 )
+                from omnigent.runner.slow_io import run_native_prompt
 
                 try:
                     _claude_bdir = await _claude_prompt_bridge_dir(conversation_id)
@@ -9307,12 +9322,22 @@ def create_runner_app(
                             "detail": "Claude bridge unavailable for active-turn steer.",
                         },
                     )
-                if (
-                    _native_pane_status.get(conversation_id) != "running"
-                    or conversation_id in _native_dialog_waits
-                    or await asyncio.to_thread(has_pending_user_prompt, _claude_bdir)
-                    or await asyncio.to_thread(terminal_dialog_pending, _claude_bdir)
-                ):
+                try:
+                    _claude_steer_blocked = (
+                        _native_pane_status.get(conversation_id) != "running"
+                        or conversation_id in _native_dialog_waits
+                        or await asyncio.wait_for(
+                            run_native_prompt(has_pending_user_prompt, _claude_bdir),
+                            timeout=_CLAUDE_PENDING_PROMPT_CHECK_TIMEOUT_S,
+                        )
+                        or await asyncio.wait_for(
+                            run_native_prompt(terminal_dialog_pending, _claude_bdir),
+                            timeout=_CLAUDE_PENDING_PROMPT_CHECK_TIMEOUT_S,
+                        )
+                    )
+                except TimeoutError:
+                    _claude_steer_blocked = True
+                if _claude_steer_blocked:
                     return JSONResponse(
                         status_code=409,
                         content={
