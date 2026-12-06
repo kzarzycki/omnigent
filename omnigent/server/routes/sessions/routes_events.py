@@ -2546,6 +2546,9 @@ def register_events_routes(
                 _interrupt_fenced_sessions.discard(session_id)
             elif not codex_child:
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                from omnigent.server import turn_wedged
+
+                turn_wedged.clear_pending_if_empty(session_id)
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,

@@ -2424,6 +2424,17 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class TurnWedgedInfo(BaseModel):
+    """Diagnostic state for a session with unconsumed inputs and no activity past threshold."""
+
+    detected_at: float
+    inactivity_seconds: float
+    threshold_seconds: float
+    pending_inputs_count: int
+    last_activity_at: float
+    pending_since: float | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2762,6 +2773,17 @@ class SessionResponse(BaseModel):
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    pending_inputs_count: int = Field(
+        default=0,
+        description="Number of unconsumed queued inputs for this session.",
+    )
+    turn_wedged: TurnWedgedInfo | None = Field(
+        default=None,
+        description=(
+            "Populated when queued inputs sit unconsumed with zero item/tool activity "
+            "past the wedged-turn threshold."
+        ),
+    )
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
     workspace: str | None = None
@@ -2927,6 +2949,10 @@ class UpdateSessionRequest(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     archived: bool | None = None
+    force: bool = Field(
+        default=False,
+        description="Allow archiving even when child sessions are still running.",
+    )
     delete_worktree: bool = False
     project_id: str | None = None
     silent: bool = False
@@ -5853,6 +5879,29 @@ class SessionPresenceEvent(_SSEEventBase):
     viewers: list[PresenceViewer]
 
 
+class SessionWarningEvent(_SSEEventBase):
+    """High-visibility warning emitted on a session's SSE stream."""
+
+    type: Literal["session.warning"] = "session.warning"
+    session_id: str
+    code: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionTurnWedgedEvent(_SSEEventBase):
+    """Emitted once per episode when queued inputs sit unconsumed past threshold."""
+
+    type: Literal["session.turn_wedged"] = "session.turn_wedged"
+    session_id: str
+    pending_inputs_count: int
+    inactivity_seconds: float
+    threshold_seconds: float
+    last_activity_at: float
+    detected_at: float
+    pending_since: float | None = None
+
+
 class ElicitationRequestParams(BaseModel):
     """
     Inner ``params`` block of a :class:`ElicitationRequestEvent`.
@@ -6578,6 +6627,8 @@ ServerStreamEvent = Annotated[
     | SessionSupersededEvent
     | SessionBtwSidechatEvent
     | SessionPresenceEvent
+    | SessionWarningEvent
+    | SessionTurnWedgedEvent
     # ── Transient (SSE-only) — session resource lifecycle ─────
     | SessionResourceCreatedEvent
     | SessionResourceDeletedEvent
