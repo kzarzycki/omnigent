@@ -38,7 +38,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import QueryableAttribute, Session, aliased, load_only
+from sqlalchemy.orm import QueryableAttribute, Session, aliased, defer, load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
 
@@ -512,6 +512,8 @@ def _to_conversation(
     row: SqlConversation,
     meta: SqlConversationMetadata | None = None,
     labels: dict[str, str] | None = None,
+    *,
+    include_detail_blobs: bool = True,
 ) -> Conversation:
     """
     Convert a :class:`SqlConversation` ORM row (plus optional metadata) to a
@@ -563,7 +565,7 @@ def _to_conversation(
         model_override=overrides["model_override"],
         inference_snapshot=(
             json.loads(meta.inference_snapshot)
-            if meta and meta.inference_snapshot is not None
+            if include_detail_blobs and meta and meta.inference_snapshot is not None
             else None
         ),
         reported_model=overrides["reported_model"],
@@ -581,7 +583,7 @@ def _to_conversation(
         # round-trips as ``[]`` and stays distinct from NULL/None.
         terminal_launch_args=(
             json.loads(meta.terminal_launch_args)
-            if meta and meta.terminal_launch_args is not None
+            if include_detail_blobs and meta and meta.terminal_launch_args is not None
             else None
         ),
         workspace=meta.workspace if meta else None,
@@ -1975,7 +1977,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return activity
 
-    def get_conversations(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+    def get_conversations(
+        self, conversation_ids: list[str], *, include_detail_blobs: bool = True
+    ) -> dict[str, Conversation]:
         """
         Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
         id IN (...)`` for the rows plus one batched label query, so the
@@ -1985,6 +1989,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated; empty input returns ``{}`` without a query.
+        :param include_detail_blobs: When ``False``, defer heavy metadata
+            blobs unused by list surfaces (``inference_snapshot``,
+            ``terminal_launch_args``) to avoid reading and decompressing them.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
@@ -2012,17 +2019,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
             if rows:
                 row_ids = [r.id for r in rows]
-                with self._session("get_conversations") as meta_sess:
-                    meta_rows = list(
-                        meta_sess.execute(
-                            select(SqlConversationMetadata).where(
-                                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                                SqlConversationMetadata.id.in_(row_ids),
-                            )
-                        )
-                        .scalars()
-                        .all()
+                meta_stmt = select(SqlConversationMetadata).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id.in_(row_ids),
+                )
+                if not include_detail_blobs:
+                    meta_stmt = meta_stmt.options(
+                        defer(SqlConversationMetadata.inference_snapshot),
+                        defer(SqlConversationMetadata.terminal_launch_args),
                     )
+                with self._session("get_conversations") as meta_sess:
+                    meta_rows = list(meta_sess.execute(meta_stmt).scalars().all())
         meta_by_id = {m.id: m for m in meta_rows}
         # Key by the caller's spelling, not the bare hex the column reads back.
         # A Uuid16 column resolves a dashed or legacy ``conv_``-prefixed id on
@@ -2035,6 +2042,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row,
                 meta_by_id.get(row.id),
                 labels_by_conv.get(row.id, {}),
+                include_detail_blobs=include_detail_blobs,
             )
             for row in rows
         }
@@ -4960,6 +4968,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         root_conversation_ids: Sequence[str] | None = None,
         host_id: str | None = None,
         updated_after: int | None = None,
+        exclude_side_chats: bool = False,
+        include_detail_blobs: bool = True,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -5245,6 +5255,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.title == title)
             if updated_after is not None:
                 stmt = stmt.where(SqlConversation.updated_at >= updated_after)
+            if exclude_side_chats:
+                stmt = stmt.where(
+                    ~select(SqlConversationLabel.conversation_id)
+                    .where(
+                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversation.id,
+                        SqlConversationLabel.key == SIDE_CHAT_LABEL_KEY,
+                    )
+                    .exists()
+                )
             if host_id is not None:
                 try:
                     normalized_host_id = uuid_to_bytes(host_id).hex()
@@ -5470,21 +5490,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Fetch metadata from Omnigent DB and merge.
         meta_by_id: dict[str, SqlConversationMetadata] = {}
         if row_ids:
-            with self._session("list_conversations") as meta_sess:
-                meta_rows = (
-                    meta_sess.execute(
-                        select(SqlConversationMetadata).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(row_ids),
-                        )
-                    )
-                    .scalars()
-                    .all()
+            meta_stmt = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id.in_(row_ids),
+            )
+            if not include_detail_blobs:
+                meta_stmt = meta_stmt.options(
+                    defer(SqlConversationMetadata.inference_snapshot),
+                    defer(SqlConversationMetadata.terminal_launch_args),
                 )
+            with self._session("list_conversations") as meta_sess:
+                meta_rows = meta_sess.execute(meta_stmt).scalars().all()
                 # Access .id inside the session to avoid DetachedInstanceError.
                 meta_by_id = {m.id: m for m in meta_rows}
                 convs = [
-                    _to_conversation(r, meta_by_id.get(r.id), labels) for r, labels in ap_entities
+                    _to_conversation(
+                        r,
+                        meta_by_id.get(r.id),
+                        labels,
+                        include_detail_blobs=include_detail_blobs,
+                    )
+                    for r, labels in ap_entities
                 ]
         else:
             convs = []
