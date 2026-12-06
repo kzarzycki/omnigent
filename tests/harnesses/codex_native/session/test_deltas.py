@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -682,6 +683,7 @@ def test_forwarder_coalesces_and_flushes_turn_diff(tmp_path: Path) -> None:
                     "name": "turn_diff",
                     "arguments": "{}",
                     "call_id": "codex_turn_diff_turn_123",
+                    "started_at": ANY,
                 },
                 "response_id": "codex_turn_123",
                 "source_id": "thread_123:turn_123:turn-diff:call",
@@ -694,6 +696,8 @@ def test_forwarder_coalesces_and_flushes_turn_diff(tmp_path: Path) -> None:
                 "item_data": {
                     "call_id": "codex_turn_diff_turn_123",
                     "output": latest_diff,
+                    "started_at": ANY,
+                    "completed_at": ANY,
                 },
                 "response_id": "codex_turn_123",
                 "source_id": "thread_123:turn_123:turn-diff:output",
@@ -704,6 +708,9 @@ def test_forwarder_coalesces_and_flushes_turn_diff(tmp_path: Path) -> None:
             "data": _expected_status_data("idle", "turn_123"),
         },
     ]
+    assert isinstance(posted[0]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[1]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[1]["data"]["item_data"]["completed_at"], float)
     # The stored diff is consumed on flush — no leak into the next turn.
     assert forwarder_state.turn_diff_by_turn == {}
 

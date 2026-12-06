@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -216,6 +217,7 @@ def test_forwarder_posts_codex_command_execution_tool_call() -> None:
                     "name": "shell",
                     "arguments": '{"command": "/bin/zsh -lc \'cat hello.txt\'", "cwd": "/repo"}',
                     "call_id": "call_abc123",
+                    "started_at": ANY,
                 },
                 "response_id": "codex_turn_123",
                 "source_id": "thread_123:turn_123:call_abc123:call",
@@ -228,12 +230,17 @@ def test_forwarder_posts_codex_command_execution_tool_call() -> None:
                 "item_data": {
                     "call_id": "call_abc123",
                     "output": "hello world\n",
+                    "started_at": ANY,
+                    "completed_at": ANY,
                 },
                 "response_id": "codex_turn_123",
                 "source_id": "thread_123:turn_123:call_abc123:output",
             },
         },
     ]
+    assert isinstance(posted[0]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[1]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[1]["data"]["item_data"]["completed_at"], float)
 
 
 def test_forwarder_streams_codex_command_output_before_completed_item(tmp_path: Path) -> None:
@@ -327,10 +334,14 @@ def test_forwarder_streams_codex_command_output_before_completed_item(tmp_path: 
         "item_data": {
             "call_id": "call_abc123",
             "output": "collecting tests...\n1 passed\n",
+            "started_at": ANY,
+            "completed_at": ANY,
         },
         "response_id": "codex_turn_123",
         "source_id": "thread_123:turn_123:call_abc123:output",
     }
+    assert isinstance(posted[2]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[2]["data"]["item_data"]["completed_at"], float)
 
 
 def test_forwarder_surfaces_failed_command_exit_code() -> None:
@@ -603,6 +614,7 @@ def test_forwarder_posts_codex_image_view_tool_call() -> None:
                     "name": "view_image",
                     "arguments": '{"path": "/repo/screenshot.png"}',
                     "call_id": "img_view_1",
+                    "started_at": ANY,
                 },
                 "response_id": "codex_turn_123",
                 "source_id": "thread_123:turn_123:img_view_1:call",
@@ -615,12 +627,17 @@ def test_forwarder_posts_codex_image_view_tool_call() -> None:
                 "item_data": {
                     "call_id": "img_view_1",
                     "output": "/repo/screenshot.png",
+                    "started_at": ANY,
+                    "completed_at": ANY,
                 },
                 "response_id": "codex_turn_123",
                 "source_id": "thread_123:turn_123:img_view_1:output",
             },
         },
     ]
+    assert isinstance(posted[0]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[1]["data"]["item_data"]["started_at"], float)
+    assert isinstance(posted[1]["data"]["item_data"]["completed_at"], float)
 
 
 def test_forwarder_posts_codex_image_generation_tool_call() -> None:

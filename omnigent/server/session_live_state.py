@@ -151,6 +151,9 @@ def configure(
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
+    from omnigent.server import session_wait_telemetry
+
+    session_wait_telemetry.reset_state()
 
 
 def record_recovery_turn(
@@ -223,6 +226,20 @@ def has_active_child(parent_id: str) -> bool:
     """Whether this replica observes a running or waiting direct child."""
     with _child_activity_lock:
         return _active_child_counts.get(parent_id, 0) > 0
+
+
+def first_active_child_id(parent_id: str) -> str | None:
+    """Return one currently active direct child session id for *parent_id*, if any."""
+    with _child_activity_lock:
+        for child_id, recorded_parent in _active_child_parents.items():
+            if recorded_parent == parent_id:
+                return child_id
+    return None
+
+
+def last_live_status(session_id: str) -> str | None:
+    """Return the last live status recorded in this replica for *session_id*."""
+    return _last_status.get(session_id)
 
 
 def conversation_store() -> ConversationStore | None:
@@ -318,6 +335,16 @@ def persist_live_status(session_id: str, status: str) -> None:
             _last_status.pop(session_id, None)
 
     submit("live_status", _store.set_session_live_status, session_id, status, on_failure=_evict)
+    from omnigent.server import session_wait_telemetry
+
+    blocked_on = _last_blocked_on.get(session_id) or None
+    store = _store
+    submit(
+        "wait_transition_live_status",
+        lambda: session_wait_telemetry.on_live_status_transition(
+            store, session_id, status, blocked_on=blocked_on
+        ),
+    )
 
 
 def handoff_count(session_id: str) -> int:
@@ -906,4 +933,11 @@ def clear_runner_liveness(runner_id: str) -> None:
         _store.clear_runner_liveness,
         runner_id,
         last_liveness_stamp(runner_id),
+    )
+    from omnigent.server import session_wait_telemetry
+
+    store = _store
+    submit(
+        "wait_transition_runner_offline",
+        lambda: session_wait_telemetry.record_runner_offline_for_runner(store, runner_id),
     )

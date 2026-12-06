@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import shlex
+import time
 import urllib.error
 import urllib.request
 from collections import deque
@@ -782,6 +783,7 @@ class _CodexForwarderState:
     user_message_copy_balance: dict[tuple[str, str, str], int] = field(default_factory=dict)
     resume_echo_thread_ids: set[str] = field(default_factory=set)
     posted_tool_calls: set[str] = field(default_factory=set)
+    tool_call_started_at: dict[str, float] = field(default_factory=dict)
     # User shell commands whose input was mirrored at item start.
     started_user_shell_items: set[str] = field(default_factory=set)
     partial_text_by_turn: dict[str, list[_PartialTextBuffer]] = field(default_factory=dict)
@@ -1308,9 +1310,11 @@ class _CodexForwarderState:
         for key in [key for key in self.user_message_copy_balance if key[1] == turn_id]:
             del self.user_message_copy_balance[key]
 
-    def note_tool_call_posted(self, call_id: str) -> None:
+    def note_tool_call_posted(self, call_id: str, *, started_at: float | None = None) -> None:
         """Record that a command's live function-call item was posted."""
         self.posted_tool_calls.add(call_id)
+        if started_at is not None:
+            self.tool_call_started_at[call_id] = started_at
 
     def take_posted_tool_call(self, call_id: str) -> bool:
         """Consume a function call posted before command completion."""
@@ -1318,6 +1322,10 @@ class _CodexForwarderState:
             return False
         self.posted_tool_calls.remove(call_id)
         return True
+
+    def pop_tool_call_started_at(self, call_id: str) -> float | None:
+        """Consume any recorded start timestamp for *call_id*."""
+        return self.tool_call_started_at.pop(call_id, None)
 
     def record_partial_text_delta(
         self,
@@ -4317,9 +4325,16 @@ async def _handle_event(
                 if event_state is not None and isinstance(item_id := item.get("id"), str):
                     event_state.started_user_shell_items.add(item_id)
         elif isinstance(item, dict) and item.get("type") == "commandExecution":
-            call_id = await _post_tool_call_item(client, route_session_id, params, item)
+            started_at = time.time()
+            call_id = await _post_tool_call_item(
+                client,
+                route_session_id,
+                params,
+                item,
+                started_at=started_at,
+            )
             if call_id is not None and event_state is not None:
-                event_state.note_tool_call_posted(call_id)
+                event_state.note_tool_call_posted(call_id, started_at=started_at)
         return
     if method == _CODEX_SERVER_REQUEST_RESOLVED_METHOD:
         # Resolve on the session the elicitation was published on (a child
@@ -7864,6 +7879,7 @@ async def _flush_turn_diff(
     thread_id = _thread_id_from_params(params) or "thread"
     source_id = f"{thread_id}:{turn_id}:turn-diff"
     async with _conversation_item_delivery_scope(session_id):
+        diff_ts = time.time()
         await _post_external_item(
             client,
             session_id,
@@ -7873,6 +7889,7 @@ async def _flush_turn_diff(
                 "name": "turn_diff",
                 "arguments": "{}",
                 "call_id": call_id,
+                "started_at": diff_ts,
             },
             response_id=response_id,
             source_id=f"{source_id}:call",
@@ -7881,7 +7898,12 @@ async def _flush_turn_diff(
             client,
             session_id,
             item_type="function_call_output",
-            item_data={"call_id": call_id, "output": diff},
+            item_data={
+                "call_id": call_id,
+                "output": diff,
+                "started_at": diff_ts,
+                "completed_at": time.time(),
+            },
             response_id=response_id,
             source_id=f"{source_id}:output",
         )
@@ -9002,6 +9024,7 @@ async def _post_tool_call_item(
     item: _JsonObject,
     *,
     source_id: str | None = None,
+    started_at: float | None = None,
 ) -> str | None:
     """Persist the function-call half of a Codex built-in tool item."""
     tool_call = _codex_tool_call_from_item(item)
@@ -9016,6 +9039,7 @@ async def _post_tool_call_item(
         )
         return None
     source_id = source_id or _source_id(params, item)
+    effective_started_at = time.time() if started_at is None else started_at
     posted = await _post_external_item(
         client,
         session_id,
@@ -9025,6 +9049,7 @@ async def _post_tool_call_item(
             "name": tool_call.name,
             "arguments": arguments_text,
             "call_id": tool_call.call_id,
+            "started_at": effective_started_at,
         },
         response_id=_response_id(params),
         source_id=f"{source_id}:call",
@@ -9168,7 +9193,14 @@ async def _post_tool_item(
     tool_call = _codex_tool_call_from_item(item)
     if tool_call is None:
         return
+    started_at = (
+        forwarder_state.pop_tool_call_started_at(tool_call.call_id)
+        if forwarder_state is not None
+        else None
+    )
     if forwarder_state is None or not forwarder_state.take_posted_tool_call(tool_call.call_id):
+        if started_at is None:
+            started_at = time.time()
         if (
             await _post_tool_call_item(
                 client,
@@ -9176,15 +9208,23 @@ async def _post_tool_item(
                 params,
                 item,
                 source_id=source_id,
+                started_at=started_at,
             )
             is None
         ):
             return
+    output_data: dict[str, object] = {
+        "call_id": tool_call.call_id,
+        "output": tool_call.output,
+        "completed_at": time.time(),
+    }
+    if started_at is not None:
+        output_data["started_at"] = started_at
     await _post_external_item(
         client,
         session_id,
         item_type="function_call_output",
-        item_data={"call_id": tool_call.call_id, "output": tool_call.output},
+        item_data=output_data,
         response_id=_response_id(params),
         source_id=f"{source_id}:output",
     )

@@ -301,7 +301,8 @@ class ExecutorAdapter(HarnessApp):
         # without the re-emission an observed tool card renders live but vanishes on
         # reload. Dispatched calls never reach this — their ToolCallComplete
         # short-circuits — so it is observed-only.
-        self._observed_tool_calls: dict[str, tuple[str, str]] = {}
+        self._observed_tool_calls: dict[str, tuple[str, str, float]] = {}
+        self._tool_call_started_at: dict[str, float] = {}
         self._pr_tool_calls: dict[str, tuple[str, dict[str, Any]]] = {}
 
     async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
@@ -381,6 +382,7 @@ class ExecutorAdapter(HarnessApp):
         input_outcome_logged = False
         self._dispatched_call_ids.clear()
         self._observed_tool_calls.clear()
+        self._tool_call_started_at.clear()
         self._pr_tool_calls.clear()
 
         tracing = is_tracing_enabled()
@@ -1379,6 +1381,8 @@ class ExecutorAdapter(HarnessApp):
             self._pr_tool_calls[call_id] = (event.name, event.args or {})
             bare_name = _strip_mcp_tool_prefix(event.name)
             arguments_json = _serialize_args(event.args)
+            started_at = event.started_at if event.started_at is not None else time.time()
+            self._tool_call_started_at[call_id] = started_at
             if event.metadata.get("observed_call_completed") is True:
                 # The executor already emits this call's durable completed form
                 # itself (e.g. a codex built-in re-emitted at completion). Emit it
@@ -1389,11 +1393,11 @@ class ExecutorAdapter(HarnessApp):
                 self._observed_tool_calls.pop(call_id, None)
             else:
                 # A live observation. The turn-persist filter drops "in_progress",
-                # so remember name/args; the matching ToolCallComplete re-emits it as
+                # so remember name/args/started_at; the matching ToolCallComplete re-emits it as
                 # a durable completed function_call (see that branch) — which is what
                 # keeps an observed card from vanishing on reload.
                 status = _OBSERVED_TOOL_CALL_STATUS
-                self._observed_tool_calls[call_id] = (bare_name, arguments_json)
+                self._observed_tool_calls[call_id] = (bare_name, arguments_json, started_at)
             ctx.emit(
                 OutputItemDoneEvent(
                     type="response.output_item.done",
@@ -1405,6 +1409,7 @@ class ExecutorAdapter(HarnessApp):
                         "arguments": arguments_json,
                         "call_id": call_id,
                         "agent": ctx.response_id,
+                        "started_at": started_at,
                     },
                 )
             )
@@ -1417,6 +1422,7 @@ class ExecutorAdapter(HarnessApp):
                 return
             if call_id in self._dispatched_call_ids:
                 self._observed_tool_calls.pop(call_id, None)
+                self._tool_call_started_at.pop(call_id, None)
                 self._pr_tool_calls.pop(call_id, None)
                 return
             # A live observed call cached at ToolCallRequest is re-emitted here as a
@@ -1427,6 +1433,13 @@ class ExecutorAdapter(HarnessApp):
             # is what prevents a duplicate card. This mirrors how a dispatched call
             # re-emits completed once its dispatch resolves.
             observed = self._observed_tool_calls.pop(call_id, None)
+            cached_started_at = self._tool_call_started_at.pop(call_id, None)
+            started_at = (
+                observed[2]
+                if observed is not None
+                else (event.started_at if event.started_at is not None else cached_started_at)
+            )
+            completed_at = event.completed_at if event.completed_at is not None else time.time()
             pr_call = self._pr_tool_calls.pop(call_id, None)
             if pr_call is not None:
                 from omnigent.runner.pr_observer import observe_tool_completion
@@ -1443,7 +1456,7 @@ class ExecutorAdapter(HarnessApp):
                         source="sdk",
                     )
             if observed is not None:
-                observed_name, observed_args = observed
+                observed_name, observed_args, observed_started_at = observed
                 ctx.emit(
                     OutputItemDoneEvent(
                         type="response.output_item.done",
@@ -1455,6 +1468,7 @@ class ExecutorAdapter(HarnessApp):
                             "arguments": observed_args,
                             "call_id": call_id,
                             "agent": ctx.response_id,
+                            "started_at": observed_started_at,
                         },
                     )
                 )
@@ -1465,7 +1479,10 @@ class ExecutorAdapter(HarnessApp):
                 "call_id": call_id,
                 # Cap the mirror; the inner SDK already consumed the full result.
                 "output": cap_tool_output(_serialize_tool_result(event)),
+                "completed_at": completed_at,
             }
+            if started_at is not None:
+                item["started_at"] = started_at
             if isinstance(raw_args, dict):
                 item["arguments"] = raw_args
             ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))

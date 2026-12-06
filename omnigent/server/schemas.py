@@ -7022,3 +7022,77 @@ class UpdateProjectRequest(BaseModel):
         if len(trimmed) > 100:
             raise ValueError("name must be at most 100 characters")
         return trimmed
+
+
+WaitKind = Literal["child_session", "host_lock", "ci_queue", "runner_offline", "user_or_pm"]
+
+
+class SessionUsageSnapshot(BaseModel):
+    """One per-turn usage snapshot in a session's usage timeline."""
+
+    id: str
+    recorded_at_ms: int
+    turn_index: int
+    response_id: str | None = None
+    model: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    reasoning_output_tokens: int = 0
+    cost_usd: float | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
+    cumulative_cost_usd: float | None = None
+    source: str
+
+
+class SessionUsageTimelineResponse(BaseModel):
+    """Response body for ``GET /v1/sessions/{session_id}/usage-timeline``."""
+
+    object: Literal["session_usage_timeline"] = "session_usage_timeline"
+    session_id: str
+    data: list[SessionUsageSnapshot] = Field(default_factory=list)
+    has_more: bool = False
+    total_snapshots: int = 0
+
+
+class SessionWaitTransition(BaseModel):
+    """One structured wait/idle interval in a session's wait timeline."""
+
+    id: str
+    started_at_ms: int
+    ended_at_ms: int | None = None
+    duration_seconds: float | None = None
+    wait_kind: str
+    target_id: str | None = None
+    wake_trigger: str | None = None
+    detail: str | None = None
+
+
+class SessionWaitTimelineResponse(BaseModel):
+    """Response body for ``GET /v1/sessions/{session_id}/wait-transitions``."""
+
+    object: Literal["session_wait_timeline"] = "session_wait_timeline"
+    session_id: str
+    data: list[SessionWaitTransition] = Field(default_factory=list)
+    has_more: bool = False
+
+
+class SessionWaitStateRequest(BaseModel):
+    """Request body for ``POST /v1/sessions/{session_id}/wait-state``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["waiting", "resumed"] = "waiting"
+    wait_kind: WaitKind | None = None
+    target_id: str | None = Field(default=None, max_length=256)
+    detail: str | None = Field(default=None, max_length=512)
+    wake_trigger: str | None = Field(default=None, max_length=128)
+
+
+class SessionWaitStateResponse(BaseModel):
+    """Response body for ``POST /v1/sessions/{session_id}/wait-state``."""
+
+    closed: bool = False
+    transition: SessionWaitTransition | None = None

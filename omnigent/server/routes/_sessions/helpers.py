@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import re
 import secrets
 import threading
@@ -4150,6 +4151,37 @@ def _parse_external_conversation_item(
     # Cap a native tool result so a multi-MB output isn't persisted + broadcast as one frame.
     if item_type == "function_call_output" and isinstance(item_data.get("output"), str):
         item_data = {**item_data, "output": cap_tool_output(item_data["output"])}
+    # Preserve caller-supplied timestamps; leave omitted values unset for batch/single parity.
+    if item_type == "function_call":
+        sanitized_call = dict(item_data)
+        if "started_at" in sanitized_call:
+            raw_started = sanitized_call["started_at"]
+            if (
+                raw_started is None
+                or isinstance(raw_started, bool)
+                or not isinstance(raw_started, (int, float))
+                or not math.isfinite(raw_started)
+            ):
+                sanitized_call.pop("started_at", None)
+            else:
+                sanitized_call["started_at"] = float(raw_started)
+        item_data = sanitized_call
+    elif item_type == "function_call_output":
+        sanitized_output = dict(item_data)
+        for ts_key in ("started_at", "completed_at"):
+            if ts_key not in sanitized_output:
+                continue
+            raw_ts = sanitized_output[ts_key]
+            if (
+                raw_ts is None
+                or isinstance(raw_ts, bool)
+                or not isinstance(raw_ts, (int, float))
+                or not math.isfinite(raw_ts)
+            ):
+                sanitized_output.pop(ts_key, None)
+            else:
+                sanitized_output[ts_key] = float(raw_ts)
+        item_data = sanitized_output
     if item_type == "message" and "sender_session_id" in item_data:
         item_data = {k: v for k, v in item_data.items() if k != "sender_session_id"}
     elif item_type == "terminal_command":
@@ -9719,8 +9751,24 @@ def _extract_persistent_item_from_sse(
     # resolve in the web UI.
     if item_type == "function_call" and item.get("status") != "completed":
         return None
+    raw_item = item
+    if item_type in ("function_call", "function_call_output"):
+        raw_item = dict(item)
+        for ts_key in ("started_at", "completed_at"):
+            if ts_key not in raw_item:
+                continue
+            raw_ts = raw_item[ts_key]
+            if (
+                raw_ts is None
+                or isinstance(raw_ts, bool)
+                or not isinstance(raw_ts, (int, float))
+                or not math.isfinite(raw_ts)
+            ):
+                raw_item.pop(ts_key, None)
+            else:
+                raw_item[ts_key] = float(raw_ts)
     try:
-        data = parse_item_data(item_type, item)
+        data = parse_item_data(item_type, raw_item)
     except (ValueError, TypeError):
         _logger.warning(
             "Failed to parse persistent item from SSE: %s",
