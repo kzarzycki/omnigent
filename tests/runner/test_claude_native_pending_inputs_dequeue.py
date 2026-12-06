@@ -441,3 +441,75 @@ async def test_forward_native_terminal_message_times_out_over_ws_tunnel_and_clea
     finally:
         with contextlib.suppress(Exception):
             pending_inputs.resolve(sid, pending_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled_probe", ["has_pending_user_prompt", "terminal_dialog_pending"])
+async def test_steer_active_turn_prompt_check_timeout_returns_409(
+    stalled_probe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A stalled prompt or dialog probe in steer_active_turn times out and returns 409."""
+    app, _harness = _build_app()
+    sid = uuid.uuid4().hex
+    release_probe = threading.Event()
+    injected: list[str] = []
+
+    async def skip_terminal_launch(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    async def bridge_id(**_: Any) -> str:
+        return f"steer-timeout-{stalled_probe}"
+
+    def stalled(_bridge_dir: Path) -> bool:
+        release_probe.wait(timeout=5.0)
+        return False
+
+    def fast_false(_bridge_dir: Path) -> bool:
+        return False
+
+    def record_inject(_bridge_dir: Path, *, content: str, timeout_s: float = 5.0) -> None:
+        del timeout_s
+        injected.append(content)
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", skip_terminal_launch)
+    monkeypatch.setattr(runner_app, "_claude_native_bridge_id_for_session", bridge_id)
+    monkeypatch.setattr(runner_app, "_CLAUDE_PENDING_PROMPT_CHECK_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "has_pending_user_prompt",
+        stalled if stalled_probe == "has_pending_user_prompt" else fast_false,
+    )
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "terminal_dialog_pending",
+        stalled if stalled_probe == "terminal_dialog_pending" else fast_false,
+    )
+    monkeypatch.setattr(claude_native_bridge, "inject_user_message", record_inject)
+
+    try:
+        async with _runner_client(app) as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex}
+            )
+            assert created.status_code == 201
+            app.state.native_pane_status[sid] = "running"
+
+            resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{sid}/events",
+                    json={
+                        "type": "steer_active_turn",
+                        "content": [{"type": "input_text", "text": "steer while stalled"}],
+                    },
+                ),
+                timeout=2.0,
+            )
+            assert resp.status_code == 409
+            assert resp.json()["error"] == "no_active_turn"
+            assert injected == []
+    finally:
+        release_probe.set()

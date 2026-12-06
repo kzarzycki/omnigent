@@ -231,6 +231,10 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                     stream=True,
                 )
             )
+            # Mark as potentially sent before awaiting send_text: send_text
+            # schedules enqueueing on the owner loop before awaiting the ack,
+            # so a write timeout or cancellation can still deliver the request.
+            request_sent = True
             if write_timeout is not None:
                 try:
                     async with asyncio.timeout(write_timeout):
@@ -242,7 +246,6 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                     ) from exc
             else:
                 await self._registry.send_text(state.session, frame_text)
-            request_sent = True
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
             # Block until the response head arrives (or the tunnel

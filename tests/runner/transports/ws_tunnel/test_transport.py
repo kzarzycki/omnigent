@@ -17,7 +17,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     ResponseEndFrame,
     ResponseHeadFrame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry, TunnelSession
 from omnigent.runner.transports.ws_tunnel.transport import (
     WSTunnelTransport,
     _TunneledByteStream,
@@ -408,6 +408,37 @@ async def test_tunneled_byte_stream_enforces_read_timeout() -> None:
             pass
 
     assert "req_body_timeout" not in session.in_flight
+    frames: list[str] = []
+    while not session.outbound_queue.empty():
+        frames.append(session.outbound_queue.get_nowait().data)
+    assert len(frames) == 1
+    assert '"kind": "request.cancel"' in frames[0]
+    assert '"reason": "request_timeout"' in frames[0]
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_enforces_write_timeout_and_cancels_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write timeout raises WriteTimeout, closes the slot, and sends request.cancel."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+    real_send_text = reg.send_text
+
+    async def _stalled_request_send(sess: TunnelSession, text: str) -> None:
+        if '"kind": "request"' in text:
+            await asyncio.Future()
+        await real_send_text(sess, text)
+
+    monkeypatch.setattr(reg, "send_text", _stalled_request_send)
+    request = _make_request("POST", "/v1/sessions/conv_1/events")
+    request.extensions["timeout"] = {"connect": 1.0, "read": 1.0, "write": 0.03, "pool": 1.0}
+
+    with pytest.raises(httpx.WriteTimeout, match="sending request"):
+        await transport.handle_async_request(request)
+
+    assert not session.in_flight
     frames: list[str] = []
     while not session.outbound_queue.empty():
         frames.append(session.outbound_queue.get_nowait().data)
