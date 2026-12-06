@@ -24,6 +24,8 @@ class OmnigentWebChromeClient(
     ) -> Boolean,
     /** Grant or deny a WebView permission request (currently audio capture). */
     private val onPermission: (PermissionRequest) -> Unit,
+    /** Clear any pending permission state when WebView cancels an in-flight request. */
+    private val onPermissionCanceled: (PermissionRequest) -> Unit = {},
 ) : WebChromeClient() {
     override fun onShowFileChooser(
         webView: WebView,
@@ -33,5 +35,9 @@ class OmnigentWebChromeClient(
 
     override fun onPermissionRequest(request: PermissionRequest) {
         onPermission(request)
+    }
+
+    override fun onPermissionRequestCanceled(request: PermissionRequest) {
+        onPermissionCanceled(request)
     }
 }
