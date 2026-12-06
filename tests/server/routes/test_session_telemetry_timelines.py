@@ -543,6 +543,23 @@ def test_timeline_keyset_pagination_asc_desc_and_same_ms_tiebreaker(
     )
     expected_wait_asc = [row.id for row in sorted([w1, w2, w3], key=lambda r: r.id)] + [w4.id]
 
+    wa1 = client.get(
+        f"/v1/sessions/{conv.id}/wait-transitions", params={"order": "asc", "limit": 2}
+    ).json()
+    assert wa1["has_more"] is True
+    last_wa1 = wa1["data"][-1]
+    wa2 = client.get(
+        f"/v1/sessions/{conv.id}/wait-transitions",
+        params={
+            "order": "asc",
+            "limit": 2,
+            "after_ms": last_wa1["started_at_ms"],
+            "after_id": last_wa1["id"],
+        },
+    ).json()
+    assert wa2["has_more"] is False
+    assert [row["id"] for row in wa1["data"] + wa2["data"]] == expected_wait_asc
+
     wp1 = client.get(
         f"/v1/sessions/{conv.id}/wait-transitions", params={"order": "desc", "limit": 2}
     ).json()
@@ -841,6 +858,33 @@ async def test_app_runner_disconnect_crash_and_reconnect_wait_lifecycle(
     assert open_after_fail.wait_kind == "runner_offline"
     assert open_after_fail.target_id == "runner-live"
 
+    # Adding a subscription while runner_offline is open must also preserve runner_offline
+    client = TestClient(app)
+    sub_target = conv_store.create_conversation(title="sub-target-while-offline")
+    session_live_state.persist_live_status(conv.id, "idle")
+    _drain_live_state()
+    sub_resp = client.post(
+        f"/v1/sessions/{conv.id}/subscriptions",
+        json={"session_id": sub_target.id},
+    )
+    assert sub_resp.status_code == 200, sub_resp.text
+    _drain_live_state()
+    open_after_sub = conv_store.get_open_wait_transition(conv.id)
+    assert open_after_sub is not None
+    assert open_after_sub.wait_kind == "runner_offline"
+    assert open_after_sub.target_id == "runner-live"
+    unsub_resp = client.delete(f"/v1/sessions/{conv.id}/subscriptions/{sub_target.id}")
+    assert unsub_resp.status_code == 204
+
+    # Reconnect must leave explicit host_lock waits on another session open
+    locked = conv_store.create_conversation(title="host-locked-on-runner", runner_id="runner-live")
+    lock_resp = client.post(
+        f"/v1/sessions/{locked.id}/wait-state",
+        json={"state": "waiting", "wait_kind": "host_lock", "target_id": "example-host-lock"},
+    )
+    assert lock_resp.status_code == 200, lock_resp.text
+    _drain_live_state()
+
     # Reconnect closes runner_offline with runner_reconnected and immediately reopens user_or_pm
     async def _noop_async(*_a: object, **_k: object) -> None:
         return None
@@ -875,6 +919,16 @@ async def test_app_runner_disconnect_crash_and_reconnect_wait_lifecycle(
     reopened = conv_store.get_open_wait_transition(conv.id)
     assert reopened is not None
     assert reopened.wait_kind == "user_or_pm"
+
+    # Reconnect must leave explicit non-runner_offline waits intact
+    open_locked = conv_store.get_open_wait_transition(locked.id)
+    assert open_locked is not None
+    assert open_locked.wait_kind == "host_lock"
+    assert open_locked.target_id == "example-host-lock"
+    assert open_locked.ended_at_ms is None
+    locked_rows, _ = conv_store.list_wait_transitions(locked.id)
+    assert len(locked_rows) == 1
+    assert locked_rows[0].wake_trigger is None
 
     # A subsequent user-started turn must NOT inherit wake_trigger="runner_reconnected"
     session_wait_telemetry.note_wake_trigger(conv.id, "user_message", overwrite=False)
