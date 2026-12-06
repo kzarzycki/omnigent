@@ -62,6 +62,8 @@ from omnigent.db.db_models import (
     SqlSessionPermission,
     SqlSessionSubscription,
     SqlSessionSubscriptionDelivery,
+    SqlSessionUsageSnapshot,
+    SqlSessionWaitTransition,
     SqlUser,
     SqlUserDailyCost,
     current_workspace_id,
@@ -162,6 +164,8 @@ from omnigent.stores.conversation_store import (
     SubscriptionCycleError,
     SubscriptionDelivery,
     SubscriptionLimitError,
+    UsageSnapshot,
+    WaitTransition,
     family_pinned_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -9340,6 +9344,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlSessionPermission.conversation_id.in_(batch_ids),
                 )
             )
+            session.execute(
+                delete(SqlSessionUsageSnapshot).where(
+                    SqlSessionUsageSnapshot.workspace_id == current_workspace_id(),
+                    SqlSessionUsageSnapshot.conversation_id.in_(batch_ids),
+                )
+            )
+            session.execute(
+                delete(SqlSessionWaitTransition).where(
+                    SqlSessionWaitTransition.workspace_id == current_workspace_id(),
+                    SqlSessionWaitTransition.conversation_id.in_(batch_ids),
+                )
+            )
             metadata_delete = delete(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id.in_(batch_ids),
@@ -9410,3 +9426,299 @@ class SqlAlchemyConversationStore(ConversationStore):
                 == JOURNAL_DELETE_BATCH
             ):
                 pass
+
+    @staticmethod
+    def _usage_snapshot_from_row(row: SqlSessionUsageSnapshot) -> UsageSnapshot:
+        return UsageSnapshot(
+            id=row.id,
+            conversation_id=row.conversation_id,
+            recorded_at_ms=row.recorded_at_ms,
+            turn_index=row.turn_index,
+            response_id=row.response_id,
+            model=row.model,
+            input_tokens=row.input_tokens,
+            output_tokens=row.output_tokens,
+            cache_read_input_tokens=row.cache_read_input_tokens,
+            cache_creation_input_tokens=row.cache_creation_input_tokens,
+            reasoning_output_tokens=row.reasoning_output_tokens,
+            cost_usd=row.cost_usd,
+            context_tokens=row.context_tokens,
+            context_window=row.context_window,
+            cumulative_cost_usd=row.cumulative_cost_usd,
+            source=row.source,
+        )
+
+    @staticmethod
+    def _wait_transition_from_row(row: SqlSessionWaitTransition) -> WaitTransition:
+        return WaitTransition(
+            id=row.id,
+            conversation_id=row.conversation_id,
+            started_at_ms=row.started_at_ms,
+            ended_at_ms=row.ended_at_ms,
+            wait_kind=row.wait_kind,
+            target_id=row.target_id,
+            wake_trigger=row.wake_trigger,
+            detail=row.detail,
+        )
+
+    def record_usage_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        recorded_at_ms: int | None = None,
+        response_id: str | None = None,
+        model: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        reasoning_output_tokens: int = 0,
+        cost_usd: float | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+        cumulative_cost_usd: float | None = None,
+        source: str = "relay_turn",
+    ) -> UsageSnapshot:
+        now_ms = int(time.time() * 1000) if recorded_at_ms is None else int(recorded_at_ms)
+        trimmed_response_id = response_id[:128] if response_id is not None else None
+        trimmed_model = model[:256] if model is not None else None
+        trimmed_source = source[:32]
+
+        def write(session: Session) -> UsageSnapshot:
+            workspace_id = current_workspace_id()
+            max_turn = session.scalar(
+                select(func.max(SqlSessionUsageSnapshot.turn_index)).where(
+                    SqlSessionUsageSnapshot.workspace_id == workspace_id,
+                    SqlSessionUsageSnapshot.conversation_id == conversation_id,
+                )
+            )
+            turn_index = int(max_turn or 0) + 1
+            row = SqlSessionUsageSnapshot(
+                workspace_id=workspace_id,
+                conversation_id=conversation_id,
+                id=uuid.uuid4().hex,
+                recorded_at_ms=now_ms,
+                turn_index=turn_index,
+                response_id=trimmed_response_id,
+                model=trimmed_model,
+                input_tokens=max(0, int(input_tokens)),
+                output_tokens=max(0, int(output_tokens)),
+                cache_read_input_tokens=max(0, int(cache_read_input_tokens)),
+                cache_creation_input_tokens=max(0, int(cache_creation_input_tokens)),
+                reasoning_output_tokens=max(0, int(reasoning_output_tokens)),
+                cost_usd=cost_usd,
+                context_tokens=context_tokens,
+                context_window=context_window,
+                cumulative_cost_usd=cumulative_cost_usd,
+                source=trimmed_source,
+            )
+            session.add(row)
+            return self._usage_snapshot_from_row(row)
+
+        return run_write_transaction(self._session_immediate, "record_usage_snapshot", write)
+
+    def backfill_latest_usage_snapshot_context(
+        self,
+        conversation_id: str,
+        *,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+    ) -> bool:
+        if context_tokens is None and context_window is None:
+            return False
+
+        def write(session: Session) -> bool:
+            workspace_id = current_workspace_id()
+            row = session.scalar(
+                select(SqlSessionUsageSnapshot)
+                .where(
+                    SqlSessionUsageSnapshot.workspace_id == workspace_id,
+                    SqlSessionUsageSnapshot.conversation_id == conversation_id,
+                )
+                .order_by(
+                    desc(SqlSessionUsageSnapshot.turn_index),
+                    desc(SqlSessionUsageSnapshot.recorded_at_ms),
+                    desc(SqlSessionUsageSnapshot.id),
+                )
+                .limit(1)
+            )
+            if row is None or row.context_tokens is not None:
+                return False
+            updated = False
+            if context_tokens is not None:
+                row.context_tokens = int(context_tokens)
+                updated = True
+            if context_window is not None and row.context_window is None:
+                row.context_window = int(context_window)
+                updated = True
+            return updated
+
+        return run_write_transaction(
+            self._session_immediate, "backfill_usage_snapshot_context", write
+        )
+
+    def list_usage_snapshots(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 200,
+        after_ms: int | None = None,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> tuple[list[UsageSnapshot], bool, int]:
+        workspace_id = current_workspace_id()
+        with self._session("list_usage_snapshots") as session:
+            total_count = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionUsageSnapshot)
+                    .where(
+                        SqlSessionUsageSnapshot.workspace_id == workspace_id,
+                        SqlSessionUsageSnapshot.conversation_id == conversation_id,
+                    )
+                )
+                or 0
+            )
+            query = select(SqlSessionUsageSnapshot).where(
+                SqlSessionUsageSnapshot.workspace_id == workspace_id,
+                SqlSessionUsageSnapshot.conversation_id == conversation_id,
+            )
+            if after_ms is not None:
+                query = query.where(SqlSessionUsageSnapshot.recorded_at_ms > after_ms)
+            if order == "desc":
+                query = query.order_by(
+                    desc(SqlSessionUsageSnapshot.recorded_at_ms),
+                    desc(SqlSessionUsageSnapshot.id),
+                )
+            else:
+                query = query.order_by(
+                    asc(SqlSessionUsageSnapshot.recorded_at_ms),
+                    asc(SqlSessionUsageSnapshot.id),
+                )
+            rows = list(session.scalars(query.limit(limit + 1)).all())
+            has_more = len(rows) > limit
+            snapshots = [self._usage_snapshot_from_row(row) for row in rows[:limit]]
+            return snapshots, has_more, total_count
+
+    def record_wait_transition(
+        self,
+        conversation_id: str,
+        *,
+        wait_kind: str,
+        target_id: str | None = None,
+        detail: str | None = None,
+        started_at_ms: int | None = None,
+    ) -> WaitTransition:
+        now_ms = int(time.time() * 1000) if started_at_ms is None else int(started_at_ms)
+        trimmed_kind = wait_kind[:32]
+        trimmed_target = target_id[:256] if target_id is not None else None
+        trimmed_detail = detail[:512] if detail is not None else None
+
+        def write(session: Session) -> WaitTransition:
+            workspace_id = current_workspace_id()
+            open_rows = list(
+                session.scalars(
+                    select(SqlSessionWaitTransition)
+                    .where(
+                        SqlSessionWaitTransition.workspace_id == workspace_id,
+                        SqlSessionWaitTransition.conversation_id == conversation_id,
+                        SqlSessionWaitTransition.ended_at_ms.is_(None),
+                    )
+                    .order_by(
+                        desc(SqlSessionWaitTransition.started_at_ms),
+                        desc(SqlSessionWaitTransition.id),
+                    )
+                ).all()
+            )
+            if open_rows:
+                latest = open_rows[0]
+                if (
+                    latest.wait_kind == trimmed_kind
+                    and latest.target_id == trimmed_target
+                    and latest.detail == trimmed_detail
+                ):
+                    return self._wait_transition_from_row(latest)
+                supersede_trigger = f"transition:{trimmed_kind}"[:128]
+                for row in open_rows:
+                    row.ended_at_ms = max(row.started_at_ms, now_ms)
+                    row.wake_trigger = supersede_trigger
+            new_row = SqlSessionWaitTransition(
+                workspace_id=workspace_id,
+                conversation_id=conversation_id,
+                id=uuid.uuid4().hex,
+                started_at_ms=now_ms,
+                ended_at_ms=None,
+                wait_kind=trimmed_kind,
+                target_id=trimmed_target,
+                wake_trigger=None,
+                detail=trimmed_detail,
+            )
+            session.add(new_row)
+            return self._wait_transition_from_row(new_row)
+
+        return run_write_transaction(self._session_immediate, "record_wait_transition", write)
+
+    def close_wait_transition(
+        self,
+        conversation_id: str,
+        *,
+        wake_trigger: str,
+        ended_at_ms: int | None = None,
+    ) -> WaitTransition | None:
+        now_ms = int(time.time() * 1000) if ended_at_ms is None else int(ended_at_ms)
+        trimmed_trigger = wake_trigger[:128]
+
+        def write(session: Session) -> WaitTransition | None:
+            workspace_id = current_workspace_id()
+            open_rows = list(
+                session.scalars(
+                    select(SqlSessionWaitTransition)
+                    .where(
+                        SqlSessionWaitTransition.workspace_id == workspace_id,
+                        SqlSessionWaitTransition.conversation_id == conversation_id,
+                        SqlSessionWaitTransition.ended_at_ms.is_(None),
+                    )
+                    .order_by(
+                        desc(SqlSessionWaitTransition.started_at_ms),
+                        desc(SqlSessionWaitTransition.id),
+                    )
+                ).all()
+            )
+            if not open_rows:
+                return None
+            for row in open_rows:
+                row.ended_at_ms = max(row.started_at_ms, now_ms)
+                row.wake_trigger = trimmed_trigger
+            return self._wait_transition_from_row(open_rows[0])
+
+        return run_write_transaction(self._session_immediate, "close_wait_transition", write)
+
+    def list_wait_transitions(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 200,
+        after_ms: int | None = None,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> tuple[list[WaitTransition], bool]:
+        workspace_id = current_workspace_id()
+        with self._session("list_wait_transitions") as session:
+            query = select(SqlSessionWaitTransition).where(
+                SqlSessionWaitTransition.workspace_id == workspace_id,
+                SqlSessionWaitTransition.conversation_id == conversation_id,
+            )
+            if after_ms is not None:
+                query = query.where(SqlSessionWaitTransition.started_at_ms > after_ms)
+            if order == "desc":
+                query = query.order_by(
+                    desc(SqlSessionWaitTransition.started_at_ms),
+                    desc(SqlSessionWaitTransition.id),
+                )
+            else:
+                query = query.order_by(
+                    asc(SqlSessionWaitTransition.started_at_ms),
+                    asc(SqlSessionWaitTransition.id),
+                )
+            rows = list(session.scalars(query.limit(limit + 1)).all())
+            has_more = len(rows) > limit
+            transitions = [self._wait_transition_from_row(row) for row in rows[:limit]]
+            return transitions, has_more

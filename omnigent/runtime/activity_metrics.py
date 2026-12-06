@@ -20,6 +20,7 @@ session's labels are cached) and emits:
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 import time
@@ -1255,6 +1256,7 @@ def observe_tool_result(
     excluded: bool | None = None,
     is_error: bool = False,
     now: float | None = None,
+    duration_s: float | None = None,
 ) -> float | None:
     """Match a ``function_call_output`` to its start time and emit activity seconds and a span."""
     if not telemetry.telemetry_enabled() or not call_id:
@@ -1275,8 +1277,16 @@ def observe_tool_result(
     started = state.inflight.pop(call_id, None)
     if started is None:
         return None
-    ts = time.monotonic() if now is None else now
-    elapsed = max(0.0, ts - started.start_mono)
+    if (
+        duration_s is not None
+        and not isinstance(duration_s, bool)
+        and math.isfinite(duration_s)
+        and duration_s >= 0
+    ):
+        elapsed = float(duration_s)
+    else:
+        ts = time.monotonic() if now is None else now
+        elapsed = max(0.0, ts - started.start_mono)
     base = state.labels if state.labels is not None else _normalize_labels(None)
     if elapsed > 0:
         _, seconds, _ = _instruments()

@@ -814,6 +814,42 @@ class SubscriptionDelivery:
     outcome: int
 
 
+@dataclass(frozen=True)
+class UsageSnapshot:
+    """One persisted per-turn token, cost, and context snapshot for a session."""
+
+    id: str
+    conversation_id: str
+    recorded_at_ms: int
+    turn_index: int
+    response_id: str | None
+    model: str | None
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+    reasoning_output_tokens: int
+    cost_usd: float | None
+    context_tokens: int | None
+    context_window: int | None
+    cumulative_cost_usd: float | None
+    source: str
+
+
+@dataclass(frozen=True)
+class WaitTransition:
+    """One persisted structured wait or idle interval for a session."""
+
+    id: str
+    conversation_id: str
+    started_at_ms: int
+    ended_at_ms: int | None
+    wait_kind: str
+    target_id: str | None
+    wake_trigger: str | None
+    detail: str | None
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -3419,6 +3455,87 @@ class ConversationStore(ABC):
         self, deliveries: list[SubscriptionDelivery], *, settled_at: int
     ) -> None:
         """Move settled deliveries' settle time to *settled_at*; the prune skips them till then."""
+        ...
+
+    @abstractmethod
+    def record_usage_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        recorded_at_ms: int | None = None,
+        response_id: str | None = None,
+        model: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        reasoning_output_tokens: int = 0,
+        cost_usd: float | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+        cumulative_cost_usd: float | None = None,
+        source: str = "relay_turn",
+    ) -> UsageSnapshot:
+        """Persist one per-turn usage snapshot with the next monotonic ``turn_index``."""
+        ...
+
+    @abstractmethod
+    def backfill_latest_usage_snapshot_context(
+        self,
+        conversation_id: str,
+        *,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+    ) -> bool:
+        """Populate missing context fields on the session's most recent usage snapshot."""
+        ...
+
+    @abstractmethod
+    def list_usage_snapshots(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 200,
+        after_ms: int | None = None,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> tuple[list[UsageSnapshot], bool, int]:
+        """Return ``(snapshots, has_more, total_count)`` for a session's usage timeline."""
+        ...
+
+    @abstractmethod
+    def record_wait_transition(
+        self,
+        conversation_id: str,
+        *,
+        wait_kind: str,
+        target_id: str | None = None,
+        detail: str | None = None,
+        started_at_ms: int | None = None,
+    ) -> WaitTransition:
+        """Open a structured wait transition, deduplicating or superseding any open interval."""
+        ...
+
+    @abstractmethod
+    def close_wait_transition(
+        self,
+        conversation_id: str,
+        *,
+        wake_trigger: str,
+        ended_at_ms: int | None = None,
+    ) -> WaitTransition | None:
+        """Close any currently open wait transition for *conversation_id*."""
+        ...
+
+    @abstractmethod
+    def list_wait_transitions(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 200,
+        after_ms: int | None = None,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> tuple[list[WaitTransition], bool]:
+        """Return ``(transitions, has_more)`` for a session's wait timeline."""
         ...
 
     @abstractmethod

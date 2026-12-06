@@ -5837,6 +5837,14 @@ def create_app(
             host_session_recoverer=host_session_recoverer,
             interrupted_at=int(time.time()),
         )
+        from omnigent.server import session_wait_telemetry
+
+        session_wait_telemetry.submit_runner_offline_for_sessions(
+            conversation_store,
+            runner_id,
+            [conv.id for conv in affected if not conv.archived],
+            detail=failure_code,
+        )
 
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""
@@ -5876,6 +5884,13 @@ def create_app(
         # sessions, whose streams still need to be attached after a reconnect.
         convs = await asyncio.to_thread(
             conversation_store.list_conversations_by_runner_id, runner_id
+        )
+        from omnigent.server import session_wait_telemetry
+
+        session_wait_telemetry.submit_runner_reconnected_for_sessions(
+            conversation_store,
+            runner_id,
+            [conv.id for conv in convs if not conv.archived],
         )
         bound_ids = {conv.id for conv in convs}
 

@@ -2179,6 +2179,43 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
     return meta
 
 
+_CLAUDE_TOOL_STARTED_AT_MAX = 2048
+_claude_tool_started_at: dict[str, float] = {}
+
+
+def _item_data_with_tool_timestamps(
+    item: ClaudeTranscriptItem,
+    *,
+    cap_output: bool = False,
+) -> dict[str, object]:
+    """Return a copy of ``item.data`` annotated with tool start/completion timestamps."""
+    item_data: dict[str, object] = dict(item.data)
+    if cap_output and item.item_type == "function_call_output":
+        output = item_data.get("output")
+        if isinstance(output, str):
+            item_data["output"] = cap_tool_output(output)
+    if item.item_type == "function_call":
+        started_at = item.timestamp
+        if started_at is not None and "started_at" not in item_data:
+            item_data["started_at"] = started_at
+        call_id = item_data.get("call_id")
+        effective_started = item_data.get("started_at")
+        if isinstance(call_id, str) and call_id and isinstance(effective_started, (int, float)):
+            if len(_claude_tool_started_at) >= _CLAUDE_TOOL_STARTED_AT_MAX:
+                _claude_tool_started_at.pop(next(iter(_claude_tool_started_at)), None)
+            _claude_tool_started_at[call_id] = float(effective_started)
+    elif item.item_type == "function_call_output":
+        completed_at = item.timestamp
+        if completed_at is not None and "completed_at" not in item_data:
+            item_data["completed_at"] = completed_at
+        call_id = item_data.get("call_id")
+        if isinstance(call_id, str) and call_id and "started_at" not in item_data:
+            paired_started = _claude_tool_started_at.pop(call_id, None)
+            if paired_started is not None:
+                item_data["started_at"] = paired_started
+    return item_data
+
+
 def _external_conversation_item_event(item: ClaudeTranscriptItem) -> dict[str, object]:
     """Convert one parsed transcript item to the existing event shape."""
     return {
@@ -2186,7 +2223,7 @@ def _external_conversation_item_event(item: ClaudeTranscriptItem) -> dict[str, o
         "data": {
             "source_id": item.source_id,
             "item_type": item.item_type,
-            "item_data": item.data,
+            "item_data": _item_data_with_tool_timestamps(item),
             "response_id": item.response_id,
             **(
                 {"subagent_return_id": item.subagent_return_id}
@@ -6456,13 +6493,9 @@ async def _post_external_conversation_item(
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
-    item_data = item.data
     # The server caps output after body validation; cap the mirror before upload
     # so a large tool result can reach that handler. The native transcript stays full.
-    if item.item_type == "function_call_output" and isinstance(
-        output := item_data.get("output"), str
-    ):
-        item_data = {**item_data, "output": cap_tool_output(output)}
+    item_data = _item_data_with_tool_timestamps(item, cap_output=True)
 
     # The forwarder is the decoupled response path (it tails Claude's
     # transcript and re-POSTs items under its own trace, not the request's).
