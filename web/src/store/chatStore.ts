@@ -10045,22 +10045,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         };
         if (event.status === "running") {
           patch.sendLatchSeenRunning = s.sendLatchedAt;
-          if (
-            s.pendingUserMessages.some(
-              (p) =>
-                p.awaitingTurnStart === true &&
-                p.inFlight !== true &&
-                (!p.sentDuringResponseId ||
-                  (event.responseId !== undefined && event.responseId !== p.sentDuringResponseId)),
-            )
-          ) {
+          const startsTurnFor = (p: PendingUserMessage): boolean =>
+            p.awaitingTurnStart === true &&
+            p.inFlight !== true &&
+            (!p.sentDuringResponseId ||
+              (event.responseId !== undefined && event.responseId !== p.sentDuringResponseId));
+          if (s.pendingUserMessages.some(startsTurnFor)) {
             patch.pendingUserMessages = s.pendingUserMessages.map((p) =>
-              p.awaitingTurnStart === true &&
-              p.inFlight !== true &&
-              (!p.sentDuringResponseId ||
-                (event.responseId !== undefined && event.responseId !== p.sentDuringResponseId))
-                ? { ...p, awaitingTurnStart: false }
-                : p,
+              startsTurnFor(p) ? { ...p, awaitingTurnStart: false } : p,
             );
           }
         }
@@ -10164,21 +10156,17 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               };
             }
           }
-          // Clear ALL pending user messages on terminal status. Any
-          // message still pending when the session reaches idle was
-          // either consumed (input.consumed event raced ahead) or
-          // denied by policy (no input.consumed fires). In both
-          // cases, keeping it in pendingUserMessages would leave a
-          // dangling optimistic bubble in the transcript. (The
-          // "Working…" indicator no longer reads this — it tracks
-          // session.status directly — but the bubble cleanup still
-          // matters.)
+          // Clear dangling non-native pending user messages on terminal status
+          // when no streaming response is being settled, while preserving bubbles
+          // that are still waiting for their own turn to start (including
+          // in-flight POSTs), server-accepted with a pendingId, or held as an
+          // initialDraft.
           //
-          // EXCEPT native-terminal sessions (claude/codex-native): their
-          // web message isn't persisted at POST time — it round-trips
-          // through the vendor TUI and is reconciled by the transcript
-          // forwarder's session.input.consumed event, which can arrive
-          // AFTER a transient idle/failed (Claude cold-start on resume,
+          // Native-terminal sessions (claude/codex-native) skip this fallback
+          // entirely: their web message isn't persisted at POST time — it
+          // round-trips through the vendor TUI and is reconciled by the
+          // transcript forwarder's session.input.consumed event, which can
+          // arrive AFTER a transient idle/failed (Claude cold-start on resume,
           // runner-relaunch status churn). Clearing here would drop the
           // optimistic bubble before its consumed event lands, leaving a
           // multi-second gap until the committed item re-renders. Native
@@ -10186,11 +10174,6 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // server-side pending_inputs TTL), and native denials roll back
           // via the POST `denied` response — so the idle-clear is never
           // needed for them and only races the round-trip.
-          // Preserve pending user messages that are still in flight, waiting for
-          // their own turn to start, server-accepted with a pendingId, or held as
-          // an initialDraft — and never clear when this terminal edge is settling
-          // a previously streaming assistant response (the race where a user sends
-          // right as an assistant turn finishes).
           if (
             !s.isNativeTerminalSession &&
             s.pendingUserMessages.length > 0 &&
@@ -10198,7 +10181,6 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           ) {
             const kept = s.pendingUserMessages.filter(
               (p) =>
-                p.inFlight === true ||
                 p.awaitingTurnStart === true ||
                 p.pendingId !== undefined ||
                 p.initialDraft !== undefined,
