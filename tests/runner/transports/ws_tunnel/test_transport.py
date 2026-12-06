@@ -318,3 +318,99 @@ async def test_failing_work_dispatched_hook_does_not_fail_the_request() -> None:
     reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=202, headers=[]))
     reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
     assert (await task).status_code == 202
+
+
+# ── Timeouts & pre-head cancellation ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_enforces_read_timeout_and_cancels_runner() -> None:
+    """A read timeout before response head raises ReadTimeout and sends request.cancel."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+    request = _make_request("POST", "/v1/sessions/conv_1/events")
+    request.extensions["timeout"] = {"connect": 1.0, "read": 0.03, "write": 1.0, "pool": 1.0}
+
+    with pytest.raises(httpx.ReadTimeout, match="response head"):
+        await transport.handle_async_request(request)
+
+    assert not session.in_flight
+    frames: list[str] = []
+    while not session.outbound_queue.empty():
+        frames.append(session.outbound_queue.get_nowait().data)
+    assert len(frames) == 2
+    assert '"kind": "request"' in frames[0]
+    assert '"kind": "request.cancel"' in frames[1]
+    assert '"reason": "request_timeout"' in frames[1]
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_cancellation_before_head_sends_request_cancel() -> None:
+    """Cancelling an in-flight request before head sends request.cancel to the runner."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+    task = asyncio.create_task(
+        transport.handle_async_request(_make_request("POST", "/v1/sessions/conv_1/events"))
+    )
+    async with asyncio.timeout(1):
+        while not session.in_flight:
+            await asyncio.sleep(0.001)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not session.in_flight
+    frames: list[str] = []
+    while not session.outbound_queue.empty():
+        frames.append(session.outbound_queue.get_nowait().data)
+    assert len(frames) == 2
+    assert '"kind": "request.cancel"' in frames[1]
+    assert '"reason": "client_disconnected"' in frames[1]
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_allows_unbounded_read_when_read_timeout_is_none() -> None:
+    """Streaming clients configured with read=None wait past connect/write values."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+    request = _make_request("GET", "/v1/sessions/conv_1/stream")
+    request.extensions["timeout"] = {"connect": 0.01, "read": None, "write": 1.0, "pool": 1.0}
+
+    task = asyncio.create_task(transport.handle_async_request(request))
+    async with asyncio.timeout(1):
+        while not session.in_flight:
+            await asyncio.sleep(0.001)
+    await asyncio.sleep(0.03)
+    req_id = next(iter(session.in_flight))
+    reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=200, headers=[]))
+    reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
+    resp = await task
+    assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_tunneled_byte_stream_enforces_read_timeout() -> None:
+    """Body iteration honors the request's read timeout and sends request.cancel."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    state = reg.open_request("r1", "req_body_timeout")
+    request = _make_request("GET", "/v1/sessions/conv_1/events")
+    stream = _TunneledByteStream(
+        reg, "r1", "req_body_timeout", state, request=request, read_timeout=0.03
+    )
+
+    with pytest.raises(httpx.ReadTimeout, match="response body"):
+        async for _ in stream:
+            pass
+
+    assert "req_body_timeout" not in session.in_flight
+    frames: list[str] = []
+    while not session.outbound_queue.empty():
+        frames.append(session.outbound_queue.get_nowait().data)
+    assert len(frames) == 1
+    assert '"kind": "request.cancel"' in frames[0]
+    assert '"reason": "request_timeout"' in frames[0]
