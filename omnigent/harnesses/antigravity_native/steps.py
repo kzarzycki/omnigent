@@ -49,7 +49,9 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal, TypedDict
 
 from omnigent.native.fork_preamble import strip_fork_preamble
@@ -805,6 +807,42 @@ def _planner_error_event(
     )
 
 
+def _parse_step_timestamp(value: object) -> float | None:
+    """Parse an agy step RFC3339 or numeric timestamp into Unix epoch seconds."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _step_tool_timestamps(step: dict[str, object]) -> tuple[float, float]:
+    """Return ``(started_at, completed_at)`` for one completed agy tool step."""
+    now = time.time()
+    metadata = step.get("metadata")
+    meta_dict = metadata if isinstance(metadata, dict) else {}
+    started_at = (
+        _parse_step_timestamp(meta_dict.get("createdAt"))
+        or _parse_step_timestamp(meta_dict.get("startedAt"))
+        or now
+    )
+    completed_at = (
+        _parse_step_timestamp(meta_dict.get("completedAt"))
+        or _parse_step_timestamp(meta_dict.get("finishedAt"))
+        or max(started_at, now)
+    )
+    return started_at, completed_at
+
+
 def _function_call_event(
     *,
     conversation_id: str,
@@ -812,6 +850,7 @@ def _function_call_event(
     call_id: str,
     name: str,
     arguments: dict[str, object],
+    started_at: float | None = None,
 ) -> OutboundEvent:
     """
     Build the ``function_call`` item mirroring one agy tool invocation.
@@ -825,20 +864,24 @@ def _function_call_event(
     :param call_id: Pairing id shared with the step's output item.
     :param name: Tool name.
     :param arguments: Invocation arguments.
+    :param started_at: Optional Unix epoch seconds when the tool call started.
     :returns: One ``external_conversation_item`` event.
     """
+    item_data: dict[str, object] = {
+        "agent": _AGENT_NAME,
+        "name": name,
+        # An unserializable argument must not cost the whole tool card:
+        # the pair still renders, with the arguments omitted.
+        "arguments": _json_string(arguments) or "{}",
+        "call_id": call_id,
+    }
+    if started_at is not None:
+        item_data["started_at"] = started_at
     return OutboundEvent(
         event_type="external_conversation_item",
         data={
             "item_type": "function_call",
-            "item_data": {
-                "agent": _AGENT_NAME,
-                "name": name,
-                # An unserializable argument must not cost the whole tool card:
-                # the pair still renders, with the arguments omitted.
-                "arguments": _json_string(arguments) or "{}",
-                "call_id": call_id,
-            },
+            "item_data": item_data,
             "response_id": _response_id(conversation_id, step_idx),
         },
         step_index=step_idx,
@@ -851,6 +894,8 @@ def _function_call_output_event(
     step_idx: int,
     output: str,
     call_id: str,
+    started_at: float | None = None,
+    completed_at: float | None = None,
 ) -> OutboundEvent:
     """
     Build a ``function_call_output`` item for one completed agy tool step.
@@ -859,13 +904,20 @@ def _function_call_output_event(
     :param step_idx: Tool-result step index.
     :param output: Human-readable tool result text.
     :param call_id: Pairing id shared with the step's invocation item.
+    :param started_at: Optional Unix epoch seconds when the tool call started.
+    :param completed_at: Optional Unix epoch seconds when the tool call finished.
     :returns: One ``external_conversation_item`` event.
     """
+    item_data: dict[str, object] = {"call_id": call_id, "output": output}
+    if started_at is not None:
+        item_data["started_at"] = started_at
+    if completed_at is not None:
+        item_data["completed_at"] = completed_at
     return OutboundEvent(
         event_type="external_conversation_item",
         data={
             "item_type": "function_call_output",
-            "item_data": {"call_id": call_id, "output": output},
+            "item_data": item_data,
             "response_id": _response_id(conversation_id, step_idx),
         },
         step_index=step_idx,
@@ -1100,6 +1152,7 @@ def map_step_to_events(
         output = _tool_result_output(step, step_type)
         if output is None:
             output = _tool_error_output(step) if status == _STATUS_ERROR else ""
+        started_at, completed_at = _step_tool_timestamps(step)
         return [
             _function_call_event(
                 conversation_id=conversation_id,
@@ -1107,12 +1160,15 @@ def map_step_to_events(
                 call_id=call_id,
                 name=_tool_name(step, step_type),
                 arguments=_tool_arguments(step, step_type),
+                started_at=started_at,
             ),
             _function_call_output_event(
                 conversation_id=conversation_id,
                 step_idx=step_idx,
                 output=output,
                 call_id=call_id,
+                started_at=started_at,
+                completed_at=completed_at,
             ),
         ]
 
