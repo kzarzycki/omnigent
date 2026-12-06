@@ -12316,13 +12316,21 @@ async def _session_labels_for_runner_spawn(
     :returns: String label mapping. Empty on lookup failure.
     """
     from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner.server_restart_retry import FAIL_FAST_EXTENSION
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels"
     try:
-        resp = await server_client.get(
-            path,
-            timeout=_SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
-        )
+        if isinstance(server_client, httpx.AsyncClient):
+            resp = await server_client.get(
+                path,
+                timeout=_SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
+                extensions={FAIL_FAST_EXTENSION: True},
+            )
+        else:
+            resp = await server_client.get(
+                path,
+                timeout=_SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
+            )
     except httpx.TimeoutException as exc:
         _logger.debug(
             "Timed out resolving session labels; session=%s error=%s",
