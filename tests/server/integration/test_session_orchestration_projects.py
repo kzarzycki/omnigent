@@ -631,7 +631,7 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
     monkeypatch.setattr(orchestration, "_stop_session_via_runner", record_stop)
     for session_id in running:
         monkeypatch.setitem(sessions_common._session_status_cache, session_id, "running")
-    archived = await tool("sys_session_update", session_id=target["id"], archived=True)
+    archived = await tool("sys_session_update", session_id=target["id"], archived=True, force=True)
     assert archived["status"] == "updated"
     await asyncio.gather(*list(orchestration._detached_stop_tasks))
     # Teardown reaches the archived session and its sub-agent, never the caller's tree.
