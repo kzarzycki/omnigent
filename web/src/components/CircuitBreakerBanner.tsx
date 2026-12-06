@@ -46,10 +46,10 @@ function ActiveBanner({ conversationId }: { conversationId: string }) {
   const banner = useCircuitBreakerBanner(rootSessionId);
   if (!rootSessionId) return null;
   return (
-    <>
+    <div data-circuit-breaker-slot className="relative z-20 shrink-0">
       {banner && <CircuitBreakerBanner tripId={rootSessionId} banner={banner} />}
       <TreeBudgetBar rootSessionId={rootSessionId} />
-    </>
+    </div>
   );
 }
 

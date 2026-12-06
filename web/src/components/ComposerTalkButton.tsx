@@ -7,6 +7,53 @@ import { cn } from "@/lib/utils";
 
 type VoiceState = "idle" | "connecting" | "live" | "muted" | "ended" | "error";
 
+const RAW_AUDIO_CONSTRAINTS: MediaStreamConstraints = {
+  audio: {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  },
+};
+
+function isPermissionDeniedError(cause: unknown): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "name" in cause &&
+    (cause.name === "NotAllowedError" || cause.name === "SecurityError")
+  );
+}
+
+function errorMessageFromCause(cause: unknown): string {
+  if (isPermissionDeniedError(cause)) {
+    return "Microphone permission denied.";
+  }
+  if (
+    typeof cause === "object" &&
+    cause !== null &&
+    "message" in cause &&
+    typeof cause.message === "string" &&
+    cause.message.length > 0
+  ) {
+    return cause.message;
+  }
+  return "Could not connect the voice call.";
+}
+
+function isAudioSourceStartError(cause: unknown): boolean {
+  if (isPermissionDeniedError(cause) || typeof cause !== "object" || cause === null) {
+    return false;
+  }
+  if ("name" in cause && cause.name === "NotReadableError") {
+    return true;
+  }
+  return (
+    "message" in cause &&
+    typeof cause.message === "string" &&
+    /could not start audio source/i.test(cause.message)
+  );
+}
+
 interface Call {
   peer?: RTCPeerConnection;
   stream?: MediaStream;
@@ -62,7 +109,16 @@ export function ComposerTalkButton({
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone capture is unavailable in this browser.");
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (cause) {
+        if (call.closed) return;
+        if (!isAudioSourceStartError(cause)) throw cause;
+        // Older Android WebView builds without MODIFY_AUDIO_SETTINGS reject
+        // MODE_IN_COMMUNICATION audio processing; retry with raw audio capture.
+        stream = await navigator.mediaDevices.getUserMedia(RAW_AUDIO_CONSTRAINTS);
+      }
       call.stream = stream;
       if (call.closed) {
         stream.getTracks().forEach((track) => track.stop());
@@ -138,18 +194,7 @@ export function ComposerTalkButton({
     } catch (cause) {
       if (call.closed) return;
       void close(call).catch(() => {});
-      const isPermissionDenied =
-        typeof cause === "object" &&
-        cause !== null &&
-        "name" in cause &&
-        (cause.name === "NotAllowedError" || cause.name === "SecurityError");
-      setError(
-        isPermissionDenied
-          ? "Microphone permission denied."
-          : cause instanceof Error
-            ? cause.message
-            : "Could not connect the voice call.",
-      );
+      setError(errorMessageFromCause(cause));
       setState("error");
     }
   }

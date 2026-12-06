@@ -613,7 +613,7 @@ function TranscriptImpl({
           <ConversationScrollButton
             className={
               isMobileViewport
-                ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
+                ? "bottom-[calc(var(--session-transcript-overlap,var(--session-composer-height,0px))+1rem)]"
                 : undefined
             }
           />
