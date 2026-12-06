@@ -355,11 +355,13 @@ async def test_sys_session_update_forwards_force_flag_for_sub_agent() -> None:
                 },
             )
         if request.method == "GET" and request.url.path == f"/v1/sessions/{sub_agent_id}":
+            # Already-archived unclosed sub-agent: _session_changes omits archived/force,
+            # so the post-_close_sub_agent branch must forward force=True onto the PATCH.
             return httpx.Response(
                 200,
                 json={
                     "id": sub_agent_id,
-                    "archived": False,
+                    "archived": True,
                     "labels": {},
                     "parent_session_id": parent_id,
                 },

@@ -418,22 +418,40 @@ async def test_settle_delay_waits_before_scanning_host_coordinators(
     store: SqlAlchemyConversationStore,
     online_runners: set[str],
     relaunched: list[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time
+
     reconnecting = _create_hosted_session(
         store, runner_id="runner-delayed", labels={PINNED_LABEL_KEY: "1"}
     )
-    task = session_revival.schedule_host_coordinator_revival(_HOST_ID, delay_s=0.08)
+    list_calls = 0
+    real_list = store.list_host_conversation_ids
+
+    def _spy_list(*args: Any, **kwargs: Any) -> list[str]:
+        nonlocal list_calls
+        list_calls += 1
+        return real_list(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_host_conversation_ids", _spy_list)
+
+    started = time.monotonic()
+    task = session_revival.schedule_host_coordinator_revival(_HOST_ID, delay_s=0.12)
     assert task is not None
 
-    # Yield once so the task enters its sleep; without the sleep it would scan immediately.
-    await asyncio.sleep(0)
+    # Halfway through the settle window the sweep must still be sleeping, not scanning.
+    await asyncio.sleep(0.03)
     assert not task.done()
+    assert list_calls == 0
     assert relaunched == []
 
     # Runner reconnects while the settle sleep is still active -> must be skipped.
     online_runners.add("runner-delayed")
     await task
+    elapsed = time.monotonic() - started
     await _drain_revivals()
 
+    assert elapsed >= 0.10
+    assert list_calls >= 1
     assert relaunched == []
     assert reconnecting not in relaunched
