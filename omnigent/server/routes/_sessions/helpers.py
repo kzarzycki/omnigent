@@ -4151,6 +4151,7 @@ def _parse_external_conversation_item(
     # Cap a native tool result so a multi-MB output isn't persisted + broadcast as one frame.
     if item_type == "function_call_output" and isinstance(item_data.get("output"), str):
         item_data = {**item_data, "output": cap_tool_output(item_data["output"])}
+    # Preserve caller-supplied timestamps; leave omitted values unset for batch/single parity.
     if item_type == "function_call":
         sanitized_call = dict(item_data)
         if "started_at" in sanitized_call:
