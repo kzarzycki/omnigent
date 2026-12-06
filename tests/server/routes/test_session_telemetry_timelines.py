@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import types
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -12,15 +16,18 @@ from fastapi.testclient import TestClient
 from starlette.requests import HTTPConnection
 
 from omnigent.errors import OmnigentError
-from omnigent.server import session_live_state, session_wait_telemetry
+from omnigent.server import session_live_state, session_subscriptions, session_wait_telemetry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._sessions.orchestration import (
     _accumulate_session_usage,
     _persist_native_cumulative_usage,
+    _relay_runner_stream_once,
     _relay_turn_usage_accumulator,
 )
+from omnigent.server.routes.sessions.routes_events import register_events_routes
 from omnigent.server.routes.sessions.routes_subscriptions import register_subscriptions_routes
 from omnigent.server.routes.sessions.routes_telemetry import register_telemetry_routes
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -457,3 +464,431 @@ def test_telemetry_routes_enforce_read_and_edit_permissions(tmp_path: Path) -> N
         ).status_code
         == 200
     )
+
+
+def test_timeline_keyset_pagination_asc_desc_and_same_ms_tiebreaker(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    conv = store.create_conversation(title="keyset-paging")
+    s1 = store.record_usage_snapshot(
+        conv.id, recorded_at_ms=5000, input_tokens=10, output_tokens=1, source="relay_turn"
+    )
+    s2 = store.record_usage_snapshot(
+        conv.id, recorded_at_ms=5000, input_tokens=20, output_tokens=2, source="relay_turn"
+    )
+    s3 = store.record_usage_snapshot(
+        conv.id, recorded_at_ms=5000, input_tokens=30, output_tokens=3, source="relay_turn"
+    )
+    s4 = store.record_usage_snapshot(
+        conv.id, recorded_at_ms=6000, input_tokens=40, output_tokens=4, source="relay_turn"
+    )
+    expected_usage_asc = [row.id for row in sorted([s1, s2, s3], key=lambda r: r.id)] + [s4.id]
+
+    client = TestClient(_build_telemetry_app(store))
+
+    # Asc keyset pagination across same-millisecond usage rows
+    p1 = client.get(
+        f"/v1/sessions/{conv.id}/usage-timeline", params={"order": "asc", "limit": 2}
+    ).json()
+    assert p1["has_more"] is True
+    last_p1 = p1["data"][-1]
+    p2 = client.get(
+        f"/v1/sessions/{conv.id}/usage-timeline",
+        params={
+            "order": "asc",
+            "limit": 2,
+            "after_ms": last_p1["recorded_at_ms"],
+            "after_id": last_p1["id"],
+        },
+    ).json()
+    assert p2["has_more"] is False
+    assert [row["id"] for row in p1["data"] + p2["data"]] == expected_usage_asc
+
+    # Desc keyset pagination across same-millisecond usage rows
+    d1 = client.get(
+        f"/v1/sessions/{conv.id}/usage-timeline", params={"order": "desc", "limit": 2}
+    ).json()
+    assert d1["has_more"] is True
+    last_d1 = d1["data"][-1]
+    d2 = client.get(
+        f"/v1/sessions/{conv.id}/usage-timeline",
+        params={
+            "order": "desc",
+            "limit": 2,
+            "after_ms": last_d1["recorded_at_ms"],
+            "after_id": last_d1["id"],
+        },
+    ).json()
+    assert d2["has_more"] is False
+    assert [row["id"] for row in d1["data"] + d2["data"]] == list(reversed(expected_usage_asc))
+
+    # Desc with after_ms only filters strictly earlier rows (< after_ms)
+    earlier = client.get(
+        f"/v1/sessions/{conv.id}/usage-timeline",
+        params={"order": "desc", "after_ms": 6000},
+    ).json()
+    assert len(earlier["data"]) == 3
+    assert all(row["recorded_at_ms"] < 6000 for row in earlier["data"])
+
+    # Wait-transition keyset pagination across same-millisecond rows
+    w1 = store.record_wait_transition(conv.id, wait_kind="user_or_pm", started_at_ms=7000)
+    w2 = store.record_wait_transition(
+        conv.id, wait_kind="host_lock", target_id="host-a", started_at_ms=7000
+    )
+    w3 = store.record_wait_transition(
+        conv.id, wait_kind="ci_queue", target_id="pr-1", started_at_ms=7000
+    )
+    w4 = store.record_wait_transition(
+        conv.id, wait_kind="runner_offline", target_id="runner-1", started_at_ms=8000
+    )
+    expected_wait_asc = [row.id for row in sorted([w1, w2, w3], key=lambda r: r.id)] + [w4.id]
+
+    wp1 = client.get(
+        f"/v1/sessions/{conv.id}/wait-transitions", params={"order": "desc", "limit": 2}
+    ).json()
+    assert wp1["has_more"] is True
+    last_wp1 = wp1["data"][-1]
+    wp2 = client.get(
+        f"/v1/sessions/{conv.id}/wait-transitions",
+        params={
+            "order": "desc",
+            "limit": 2,
+            "after_ms": last_wp1["started_at_ms"],
+            "after_id": last_wp1["id"],
+        },
+    ).json()
+    assert wp2["has_more"] is False
+    assert [row["id"] for row in wp1["data"] + wp2["data"]] == list(reversed(expected_wait_asc))
+
+    wait_earlier = client.get(
+        f"/v1/sessions/{conv.id}/wait-transitions",
+        params={"order": "desc", "after_ms": 8000},
+    ).json()
+    assert len(wait_earlier["data"]) == 3
+    assert all(row["started_at_ms"] < 8000 for row in wait_earlier["data"])
+
+    # Invalid cursor requests return 400
+    assert (
+        client.get(
+            f"/v1/sessions/{conv.id}/usage-timeline", params={"after_id": s1.id}
+        ).status_code
+        == 400
+    )
+    assert (
+        client.get(
+            f"/v1/sessions/{conv.id}/wait-transitions",
+            params={"after_ms": 7000, "after_id": "not-a-uuid"},
+        ).status_code
+        == 400
+    )
+
+
+@pytest.mark.asyncio
+async def test_relay_runner_stream_once_persists_combined_turn_snapshot(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    conv = store.create_conversation(title="relay-stream-snapshot")
+    events = [
+        {"type": "response.in_progress", "response": {"id": "resp_stream_1", "model": "model-a"}},
+        {
+            "type": "response.usage.delta",
+            "response_id": "resp_stream_1",
+            "usage": {
+                "input_tokens": 400,
+                "output_tokens": 80,
+                "cache_read_input_tokens": 120,
+                "cost_usd": 0.004,
+                "model": "model-a",
+            },
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_stream_1",
+                "model": "model-a",
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cost_usd": 0.001,
+                    "context_tokens": 500,
+                    "context_window": 200000,
+                    "model": "model-a",
+                },
+            },
+        },
+    ]
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, text=body))
+
+    async with httpx.AsyncClient(
+        base_url="http://runner.example", transport=transport
+    ) as runner_client:
+        await _relay_runner_stream_once(conv.id, runner_client, store)
+
+    client = TestClient(_build_telemetry_app(store))
+    resp = client.get(f"/v1/sessions/{conv.id}/usage-timeline")
+    assert resp.status_code == 200, resp.text
+    timeline = resp.json()
+    assert timeline["total_snapshots"] == 1
+    snap = timeline["data"][0]
+    assert snap["response_id"] == "resp_stream_1"
+    assert snap["input_tokens"] == 500
+    assert snap["output_tokens"] == 100
+    assert snap["cache_read_input_tokens"] == 120
+    assert snap["cost_usd"] == pytest.approx(0.005)
+    assert snap["context_tokens"] == 500
+    assert snap["context_window"] == 200000
+    assert snap["source"] == "relay_turn"
+    assert (conv.id, "resp_stream_1") not in _relay_turn_usage_accumulator
+
+
+@pytest.mark.asyncio
+async def test_real_events_and_subscription_delivery_set_wake_triggers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'wake_triggers.db'}"
+    conv_store = SqlAlchemyConversationStore(uri)
+    agent_store = SqlAlchemyAgentStore(uri)
+    session_live_state.configure(conv_store)
+
+    parent = conv_store.create_conversation(title="wake-parent", runner_id="runner-wake")
+    peer = conv_store.create_conversation(title="wake-peer", runner_id="runner-wake")
+    child = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker:wake",
+        parent_conversation_id=parent.id,
+        runner_id="runner-wake",
+    )
+
+    mock_runner_client = httpx.AsyncClient(
+        base_url="http://runner.example",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={"accepted": True})),
+    )
+
+    routed_runner = types.SimpleNamespace(client=mock_runner_client, runner_id="runner-wake")
+
+    class _FakeRunnerRouter:
+        def client_for_session_resources(self, _session_id: str, **_kwargs: object) -> Any:
+            return routed_runner
+
+        def client_for_session_control(self, _session_id: str, **_kwargs: object) -> Any:
+            return routed_runner
+
+        def require_runtime_support(self, _conversation: object) -> None:
+            return None
+
+    import omnigent.server.routes._sessions.orchestration as orchestration_mod
+    import omnigent.server.routes.sessions.routes_events as routes_events_mod
+
+    monkeypatch.setattr(orchestration_mod, "_ensure_runner_relay", lambda *_a, **_k: None)
+
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_error(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    router = APIRouter(prefix="/v1")
+    register_events_routes(
+        router,
+        conversation_store=conv_store,
+        agent_store=agent_store,
+        runner_router=_FakeRunnerRouter(),  # type: ignore[arg-type]
+    )
+    register_telemetry_routes(router, conversation_store=conv_store)
+    app.include_router(router)
+    client = TestClient(app)
+
+    # 1) Real user message through POST /v1/sessions/{id}/events -> wake_trigger="user_message"
+    session_live_state.persist_live_status(parent.id, "idle")
+    _drain_live_state()
+    user_resp = client.post(
+        f"/v1/sessions/{parent.id}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+    assert user_resp.status_code == 202, user_resp.text
+    session_live_state.persist_live_status(parent.id, "running")
+    _drain_live_state()
+
+    # 2) Real peer session_message through POST /v1/sessions/{id}/events -> "session_message"
+    monkeypatch.setattr(
+        routes_events_mod, "require_orchestration_source", lambda *_args, **_kwargs: peer
+    )
+    session_live_state.persist_live_status(parent.id, "idle")
+    _drain_live_state()
+    peer_resp = client.post(
+        f"/v1/sessions/{parent.id}/events",
+        json={"type": "session_message", "data": {"message": "peer update"}},
+    )
+    assert peer_resp.status_code == 202, peer_resp.text
+    session_live_state.persist_live_status(parent.id, "running")
+    _drain_live_state()
+
+    # 3) Real subscription delivery through session_subscriptions._attempt
+    conv_store.add_session_subscription(parent.id, child.id)
+    session_live_state.persist_live_status(parent.id, "idle")
+    _drain_live_state()
+
+    delivered: list[tuple[str, str]] = []
+
+    async def _post_notice(target_session_id: str, _owner: str | None, text: str) -> None:
+        delivered.append((target_session_id, text))
+
+    session_subscriptions.configure(conv_store, None, _post_notice)
+    try:
+        conv_store.enqueue_subscription_deliveries(
+            [parent.id], child.id, "evt-wake-1", 1, due_at=0
+        )
+        await session_subscriptions._attempt(
+            conv_store,
+            parent.id,
+            child.id,
+            "evt-wake-1",
+            1,
+            1,
+            None,
+            None,
+        )
+    finally:
+        session_subscriptions.configure(None, None, None)
+
+    assert len(delivered) == 1
+    session_live_state.persist_live_status(parent.id, "running")
+    _drain_live_state()
+    await mock_runner_client.aclose()
+
+    rows, _ = conv_store.list_wait_transitions(parent.id)
+    triggers = [row.wake_trigger for row in rows]
+    assert triggers == ["user_message", "session_message", "subscription_delivery"]
+
+
+@pytest.mark.asyncio
+async def test_app_runner_disconnect_crash_and_reconnect_wait_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.server.app as app_module
+    import omnigent.server.routes.host_tunnel as host_tunnel_module
+    import omnigent.server.routes.sessions as sessions_routes
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.routes.host_tunnel import (
+        create_host_tunnel_router as real_create_host_router,
+    )
+    from omnigent.server.routes.runner_tunnel import (
+        create_runner_tunnel_router as real_create_runner_router,
+    )
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    captured: dict[str, Any] = {}
+
+    def _capture_runner_router(*args: Any, **kwargs: Any) -> Any:
+        captured["on_runner_disconnect"] = kwargs.get("on_runner_disconnect")
+        captured["on_runner_connect"] = kwargs.get("on_runner_connect")
+        return real_create_runner_router(*args, **kwargs)
+
+    def _capture_host_router(*args: Any, **kwargs: Any) -> Any:
+        captured["on_runner_exited"] = kwargs.get("on_runner_exited")
+        return real_create_host_router(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "create_runner_tunnel_router", _capture_runner_router)
+    monkeypatch.setattr(host_tunnel_module, "create_host_tunnel_router", _capture_host_router)
+
+    uri = f"sqlite:///{tmp_path / 'app_runner_lifecycle.db'}"
+    conv_store = SqlAlchemyConversationStore(uri)
+    agent_store = SqlAlchemyAgentStore(uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=agent_store,
+        file_store=SqlAlchemyFileStore(uri),
+        conversation_store=conv_store,
+        host_store=HostStore(uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+
+    on_disconnect: Any = captured["on_runner_disconnect"]
+    on_connect: Any = captured["on_runner_connect"]
+    on_exited: Any = captured["on_runner_exited"]
+    assert on_disconnect is not None and on_connect is not None and on_exited is not None
+
+    # Scenario 1: Graceful disconnect -> grace failure -> reconnect -> user turn
+    conv = conv_store.create_conversation(title="graceful-drop", runner_id="runner-live")
+    session_live_state.persist_live_status(conv.id, "running")
+    _drain_live_state()
+
+    disconnected_conn = types.SimpleNamespace(
+        generation=1,
+        superseded=False,
+        peer_close_reason=None,
+        ended=None,
+    )
+    monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: None)
+    await on_disconnect("runner-live", disconnected_conn)
+    _drain_live_state()
+
+    # Simulate disconnect grace timer publishing failed status; runner_offline must stay sticky
+    session_live_state.persist_live_status(conv.id, "failed")
+    _drain_live_state()
+    open_after_fail = conv_store.get_open_wait_transition(conv.id)
+    assert open_after_fail is not None
+    assert open_after_fail.wait_kind == "runner_offline"
+    assert open_after_fail.target_id == "runner-live"
+
+    # Reconnect closes runner_offline with runner_reconnected and immediately reopens user_or_pm
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    live_conn = types.SimpleNamespace(
+        generation=2,
+        hello=types.SimpleNamespace(capabilities=set()),
+    )
+    monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: live_conn)
+    monkeypatch.setattr(
+        app.state.runner_router,
+        "client_for_session_resources",
+        lambda *_a, **_k: types.SimpleNamespace(client=None, runner_id="runner-live"),
+    )
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_relay", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        sessions_routes, "prefetch_session_routing_catalogs", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(sessions_routes, "_publish_runner_recovered_status", _noop_async)
+    monkeypatch.setattr(
+        app.state.runner_session_initializer, "require_generation", lambda *_a, **_k: None
+    )
+    await on_connect("runner-live", live_conn)
+    _drain_live_state()
+
+    rows_after_reconnect, _ = conv_store.list_wait_transitions(conv.id)
+    closed_offline = [r for r in rows_after_reconnect if r.wait_kind == "runner_offline"]
+    assert len(closed_offline) == 1
+    assert closed_offline[0].wake_trigger == "runner_reconnected"
+    assert closed_offline[0].ended_at_ms is not None
+
+    reopened = conv_store.get_open_wait_transition(conv.id)
+    assert reopened is not None
+    assert reopened.wait_kind == "user_or_pm"
+
+    # A subsequent user-started turn must NOT inherit wake_trigger="runner_reconnected"
+    session_wait_telemetry.note_wake_trigger(conv.id, "user_message", overwrite=False)
+    session_live_state.persist_live_status(conv.id, "running")
+    _drain_live_state()
+    final_rows, _ = conv_store.list_wait_transitions(conv.id)
+    closed_reopened = next(r for r in final_rows if r.id == reopened.id)
+    assert closed_reopened.wake_trigger == "user_message"
+
+    # Scenario 2: Crash report (_on_runner_exited) records runner_offline
+    crashed = conv_store.create_conversation(title="crashed-session", runner_id="runner-crash")
+    await on_exited("host-example-1", "runner-crash", "runner exited with code 1")
+    _drain_live_state()
+    crash_open = conv_store.get_open_wait_transition(crashed.id)
+    assert crash_open is not None
+    assert crash_open.wait_kind == "runner_offline"
+    assert crash_open.target_id == "runner-crash"

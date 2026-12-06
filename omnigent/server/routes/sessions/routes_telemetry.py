@@ -23,6 +23,18 @@ from omnigent.server.schemas import (
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import UsageSnapshot, WaitTransition
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
+
+def _validate_cursor(after_ms: int | None, after_id: str | None) -> None:
+    if after_id is None:
+        return
+    if after_ms is None:
+        raise OmnigentError("after_id requires after_ms", code=ErrorCode.INVALID_INPUT)
+    try:
+        uuid_to_bytes(after_id)
+    except InvalidUuidError as exc:
+        raise OmnigentError("Invalid after_id cursor", code=ErrorCode.INVALID_INPUT) from exc
 
 
 def _usage_snapshot_schema(snapshot: UsageSnapshot) -> SessionUsageSnapshot:
@@ -78,6 +90,7 @@ def register_telemetry_routes(
         session_id: str,
         limit: int = Query(default=200, ge=1, le=1000),
         after_ms: int | None = Query(default=None),
+        after_id: str | None = Query(default=None),
         order: Literal["asc", "desc"] = Query(default="asc"),
     ) -> SessionUsageTimelineResponse:
         """Return per-turn usage snapshots for *session_id*."""
@@ -85,6 +98,7 @@ def register_telemetry_routes(
         await _require_access(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
+        _validate_cursor(after_ms, after_id)
         if await asyncio.to_thread(conversation_store.get_conversation, session_id) is None:
             raise _session_not_found()
         snapshots, has_more, total_count = await asyncio.to_thread(
@@ -92,6 +106,7 @@ def register_telemetry_routes(
             session_id,
             limit=limit,
             after_ms=after_ms,
+            after_id=after_id,
             order=order,
         )
         return SessionUsageTimelineResponse(
@@ -107,6 +122,7 @@ def register_telemetry_routes(
         session_id: str,
         limit: int = Query(default=200, ge=1, le=1000),
         after_ms: int | None = Query(default=None),
+        after_id: str | None = Query(default=None),
         order: Literal["asc", "desc"] = Query(default="asc"),
     ) -> SessionWaitTimelineResponse:
         """Return structured wait/idle transition intervals for *session_id*."""
@@ -114,6 +130,7 @@ def register_telemetry_routes(
         await _require_access(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
+        _validate_cursor(after_ms, after_id)
         if await asyncio.to_thread(conversation_store.get_conversation, session_id) is None:
             raise _session_not_found()
         transitions, has_more = await asyncio.to_thread(
@@ -121,6 +138,7 @@ def register_telemetry_routes(
             session_id,
             limit=limit,
             after_ms=after_ms,
+            after_id=after_id,
             order=order,
         )
         return SessionWaitTimelineResponse(

@@ -42,6 +42,7 @@ from omnigent.server.routes._sessions.helpers import (
     _parse_external_conversation_item,
 )
 from omnigent.server.routes._sessions.orchestration import _observe_burn_rate_tool_call
+from omnigent.server.routes.sessions.routes_events import register_events_routes
 from omnigent.server.routes.sessions.routes_items import register_items_routes
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -446,3 +447,65 @@ async def test_activity_metrics_uses_exact_tool_duration_from_timestamps(
     assert spans[0].attributes is not None
     assert spans[0].attributes["omnigent.tool.duration_s"] == pytest.approx(4.5)
     activity_metrics.reset_state()
+
+
+def test_external_events_endpoint_preserves_exact_tool_timestamps(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'external_events.db'}"
+    conv_store = SqlAlchemyConversationStore(uri)
+    agent_store = SqlAlchemyAgentStore(uri)
+    conv = conv_store.create_conversation(title="external-exact-ts")
+
+    app = FastAPI()
+    router = APIRouter(prefix="/v1")
+    register_events_routes(router, conversation_store=conv_store, agent_store=agent_store)
+    register_items_routes(router, conversation_store=conv_store, agent_store=agent_store)
+    app.include_router(router)
+    client = TestClient(app)
+
+    started_at = 1700000123.5
+    completed_at = 1700000129.25
+
+    call_resp = client.post(
+        f"/v1/sessions/{conv.id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "function_call",
+                "item_data": {
+                    "agent": "claude-native",
+                    "name": "Bash",
+                    "arguments": '{"command":"ls"}',
+                    "call_id": "call_exact_1",
+                    "started_at": started_at,
+                },
+            },
+        },
+    )
+    assert call_resp.status_code == 202, call_resp.text
+
+    out_resp = client.post(
+        f"/v1/sessions/{conv.id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "function_call_output",
+                "item_data": {
+                    "call_id": "call_exact_1",
+                    "output": "ok",
+                    "started_at": started_at,
+                    "completed_at": completed_at,
+                },
+            },
+        },
+    )
+    assert out_resp.status_code == 202, out_resp.text
+
+    items_resp = client.get(f"/v1/sessions/{conv.id}/items")
+    assert items_resp.status_code == 200, items_resp.text
+    rows = items_resp.json()["data"]
+    assert len(rows) == 2
+    assert rows[0]["type"] == "function_call"
+    assert rows[0]["started_at"] == started_at
+    assert rows[1]["type"] == "function_call_output"
+    assert rows[1]["started_at"] == started_at
+    assert rows[1]["completed_at"] == completed_at

@@ -50,6 +50,38 @@ def _supports_wait_transitions(store: ConversationStore) -> bool:
     )
 
 
+def _open_wait_kind(store: ConversationStore, session_id: str) -> str | None:
+    get_open = getattr(store, "get_open_wait_transition", None)
+    if callable(get_open):
+        open_row = get_open(session_id)
+        return getattr(open_row, "wait_kind", None) if open_row is not None else None
+    list_wait = getattr(store, "list_wait_transitions", None)
+    if callable(list_wait):
+        result = list_wait(session_id, limit=10, order="desc")
+        if isinstance(result, tuple) and result and isinstance(result[0], Sequence):
+            for row in result[0]:
+                if getattr(row, "ended_at_ms", None) is None:
+                    kind = getattr(row, "wait_kind", None)
+                    return kind if isinstance(kind, str) else None
+    return None
+
+
+def _effective_session_status(store: ConversationStore, session_id: str) -> str | None:
+    from omnigent.server import session_live_state
+
+    status = session_live_state.last_live_status(session_id)
+    if status is not None:
+        return status
+    get_conv = getattr(store, "get_conversation", None)
+    if callable(get_conv):
+        conv = get_conv(session_id)
+        if conv is not None:
+            live = getattr(conv, "live_status", None)
+            if isinstance(live, str):
+                return live
+    return None
+
+
 def infer_wait_reason(
     store: ConversationStore,
     session_id: str,
@@ -98,6 +130,9 @@ def on_live_status_transition(
             store.close_wait_transition(session_id, wake_trigger=wake_trigger)
             return
         if status in ("idle", "waiting", "failed"):
+            # Keep runner_offline sticky until reconnect, running, or explicit wait-state.
+            if _open_wait_kind(store, session_id) == "runner_offline":
+                return
             wait_kind, target_id, detail = infer_wait_reason(
                 store, session_id, status=status, blocked_on=blocked_on
             )
@@ -129,6 +164,8 @@ def on_subscription_added(
     from omnigent.server import session_live_state
 
     def _record() -> None:
+        if _open_wait_kind(store, subscriber_id) == "runner_offline":
+            return
         store.record_wait_transition(
             subscriber_id,
             wait_kind="child_session",
@@ -211,16 +248,35 @@ def record_runner_reconnected_for_sessions(
     runner_id: str,
     session_ids: Sequence[str],
 ) -> None:
-    """Close open wait transitions with ``runner_reconnected`` for reattached *session_ids*."""
+    """Close ``runner_offline`` waits on reconnect and reopen inferred wait if not running."""
     if not session_ids or not _supports_wait_transitions(store):
         return
     for session_id in session_ids:
-        note_wake_trigger(session_id, "runner_reconnected")
         try:
-            store.close_wait_transition(
+            if _open_wait_kind(store, session_id) != "runner_offline":
+                continue
+            closed = store.close_wait_transition(
                 session_id,
                 wake_trigger="runner_reconnected",
             )
+            if closed is None:
+                continue
+            current_status = _effective_session_status(store, session_id)
+            if current_status != "running":
+                effective_status = (
+                    current_status if current_status in ("idle", "waiting", "failed") else "idle"
+                )
+                wait_kind, target_id, detail = infer_wait_reason(
+                    store,
+                    session_id,
+                    status=effective_status,
+                )
+                store.record_wait_transition(
+                    session_id,
+                    wait_kind=wait_kind,
+                    target_id=target_id,
+                    detail=detail,
+                )
         except Exception:
             _logger.warning(
                 "runner_reconnected wait close failed for session=%s runner=%s",

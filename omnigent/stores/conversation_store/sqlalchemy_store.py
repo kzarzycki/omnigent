@@ -9563,6 +9563,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         limit: int = 200,
         after_ms: int | None = None,
+        after_id: str | None = None,
         order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[UsageSnapshot], bool, int]:
         workspace_id = current_workspace_id()
@@ -9583,7 +9584,31 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlSessionUsageSnapshot.conversation_id == conversation_id,
             )
             if after_ms is not None:
-                query = query.where(SqlSessionUsageSnapshot.recorded_at_ms > after_ms)
+                if order == "desc":
+                    if after_id is not None:
+                        query = query.where(
+                            or_(
+                                SqlSessionUsageSnapshot.recorded_at_ms < after_ms,
+                                and_(
+                                    SqlSessionUsageSnapshot.recorded_at_ms == after_ms,
+                                    SqlSessionUsageSnapshot.id < after_id,
+                                ),
+                            )
+                        )
+                    else:
+                        query = query.where(SqlSessionUsageSnapshot.recorded_at_ms < after_ms)
+                elif after_id is not None:
+                    query = query.where(
+                        or_(
+                            SqlSessionUsageSnapshot.recorded_at_ms > after_ms,
+                            and_(
+                                SqlSessionUsageSnapshot.recorded_at_ms == after_ms,
+                                SqlSessionUsageSnapshot.id > after_id,
+                            ),
+                        )
+                    )
+                else:
+                    query = query.where(SqlSessionUsageSnapshot.recorded_at_ms > after_ms)
             if order == "desc":
                 query = query.order_by(
                     desc(SqlSessionUsageSnapshot.recorded_at_ms),
@@ -9692,12 +9717,31 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "close_wait_transition", write)
 
+    def get_open_wait_transition(self, conversation_id: str) -> WaitTransition | None:
+        workspace_id = current_workspace_id()
+        with self._session("get_open_wait_transition") as session:
+            row = session.scalar(
+                select(SqlSessionWaitTransition)
+                .where(
+                    SqlSessionWaitTransition.workspace_id == workspace_id,
+                    SqlSessionWaitTransition.conversation_id == conversation_id,
+                    SqlSessionWaitTransition.ended_at_ms.is_(None),
+                )
+                .order_by(
+                    desc(SqlSessionWaitTransition.started_at_ms),
+                    desc(SqlSessionWaitTransition.id),
+                )
+                .limit(1)
+            )
+            return self._wait_transition_from_row(row) if row is not None else None
+
     def list_wait_transitions(
         self,
         conversation_id: str,
         *,
         limit: int = 200,
         after_ms: int | None = None,
+        after_id: str | None = None,
         order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[WaitTransition], bool]:
         workspace_id = current_workspace_id()
@@ -9707,7 +9751,31 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlSessionWaitTransition.conversation_id == conversation_id,
             )
             if after_ms is not None:
-                query = query.where(SqlSessionWaitTransition.started_at_ms > after_ms)
+                if order == "desc":
+                    if after_id is not None:
+                        query = query.where(
+                            or_(
+                                SqlSessionWaitTransition.started_at_ms < after_ms,
+                                and_(
+                                    SqlSessionWaitTransition.started_at_ms == after_ms,
+                                    SqlSessionWaitTransition.id < after_id,
+                                ),
+                            )
+                        )
+                    else:
+                        query = query.where(SqlSessionWaitTransition.started_at_ms < after_ms)
+                elif after_id is not None:
+                    query = query.where(
+                        or_(
+                            SqlSessionWaitTransition.started_at_ms > after_ms,
+                            and_(
+                                SqlSessionWaitTransition.started_at_ms == after_ms,
+                                SqlSessionWaitTransition.id > after_id,
+                            ),
+                        )
+                    )
+                else:
+                    query = query.where(SqlSessionWaitTransition.started_at_ms > after_ms)
             if order == "desc":
                 query = query.order_by(
                     desc(SqlSessionWaitTransition.started_at_ms),

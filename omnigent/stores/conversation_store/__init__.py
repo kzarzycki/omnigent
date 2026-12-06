@@ -3497,6 +3497,7 @@ class ConversationStore(ABC):
         *,
         limit: int = 200,
         after_ms: int | None = None,
+        after_id: str | None = None,
         order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[UsageSnapshot], bool, int]:
         """Return ``(snapshots, has_more, total_count)`` for a session's usage timeline."""
@@ -3533,10 +3534,19 @@ class ConversationStore(ABC):
         *,
         limit: int = 200,
         after_ms: int | None = None,
+        after_id: str | None = None,
         order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[WaitTransition], bool]:
         """Return ``(transitions, has_more)`` for a session's wait timeline."""
         ...
+
+    def get_open_wait_transition(self, conversation_id: str) -> WaitTransition | None:
+        """Return the currently open wait transition for *conversation_id*, if any."""
+        transitions, _ = self.list_wait_transitions(conversation_id, limit=10, order="desc")
+        for transition in transitions:
+            if transition.ended_at_ms is None:
+                return transition
+        return None
 
     @abstractmethod
     async def delete_conversation(
