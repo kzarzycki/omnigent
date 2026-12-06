@@ -179,17 +179,37 @@ export class BulkConversationMutationError extends Error {
   readonly failed: string[];
   readonly succeeded: string[];
   readonly total: number;
+  readonly conflictIds: string[];
+  readonly conflictMessage: string | null;
 
   constructor(
     action: string,
-    { failed, succeeded = [], total }: { failed: string[]; succeeded?: string[]; total: number },
+    {
+      failed,
+      succeeded = [],
+      total,
+      conflictIds = [],
+      conflictMessage = null,
+    }: {
+      failed: string[];
+      succeeded?: string[];
+      total: number;
+      conflictIds?: string[];
+      conflictMessage?: string | null;
+    },
   ) {
     super(`Failed to ${action} ${failed.length} of ${total} conversations`);
     this.name = "BulkConversationMutationError";
     this.failed = failed;
     this.succeeded = succeeded;
     this.total = total;
+    this.conflictIds = conflictIds;
+    this.conflictMessage = conflictMessage;
   }
+}
+
+function isArchiveRunningChildrenConflict(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 409;
 }
 
 /** Mirrors the server's `SessionListItem` / `ConversationObject` shape. */
@@ -1183,7 +1203,7 @@ export function useArchiveConversation() {
       // search-indexed refetch that lags the write.
       if (context?.snapshot) restoreArchiveLists(queryClient, context.snapshot);
       reapplyLiveSessionTombstones(queryClient);
-      if (archived && !force && err instanceof ApiError && err.status === 409) {
+      if (archived && !force && isArchiveRunningChildrenConflict(err)) {
         toast.dismiss("archive-undo");
         const toastId = `archive-running-children-${id}`;
         const message = err.message.trim() || "This session has running child sessions.";
@@ -1532,55 +1552,107 @@ export function useStopSession() {
  */
 export function useBulkArchiveConversations() {
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: async ({
       ids,
       archived,
       deleteWorktreeIds,
+      force = false,
     }: {
       ids: string[];
       archived: boolean;
       /** Archived sessions whose worktree should also be removed. */
       deleteWorktreeIds?: ReadonlySet<string>;
+      force?: boolean;
     }) => {
       const results = await Promise.allSettled(
-        ids.map((id) => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+        ids.map((id) =>
+          archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true, force),
+        ),
       );
       const failed: string[] = [];
+      const conflictIds: string[] = [];
+      let conflictMessage: string | null = null;
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
-        else
-          markConversationSeen(
-            ids[i],
-            (results[i] as PromiseFulfilledResult<Conversation>).value.updated_at,
-          );
+        const result = results[i];
+        if (result.status === "rejected") {
+          failed.push(ids[i]);
+          if (isArchiveRunningChildrenConflict(result.reason)) {
+            conflictIds.push(ids[i]);
+            if (conflictMessage === null && result.reason.message.trim()) {
+              conflictMessage = result.reason.message.trim();
+            }
+          }
+        } else {
+          markConversationSeen(ids[i], result.value.updated_at);
+        }
       }
       if (failed.length > 0) {
-        throw new BulkConversationMutationError("archive", { failed, total: ids.length });
+        throw new BulkConversationMutationError("archive", {
+          failed,
+          total: ids.length,
+          conflictIds,
+          conflictMessage,
+        });
       }
       return results
         .filter((r): r is PromiseFulfilledResult<Conversation> => r.status === "fulfilled")
         .map((r) => r.value);
     },
     onMutate: ({ ids, archived }) => paintConversationsArchived(queryClient, ids, archived),
-    onError: (err, { ids, archived }, context) => {
+    onError: (err, { ids, archived, deleteWorktreeIds, force = false }, context) => {
       // Partial failure: restore the pre-archive caches, then RE-apply the
       // overlay for the ids that DID archive so they stay hidden — only the
       // failed ids return. Restoring from the snapshot rather than refetching
       // ["conversations"] is what stops the search-index lag from resurrecting
       // the successful archives (the exact regression this reconcile guards).
-      if (!context?.snapshot) return;
-      const failed = new Set(err instanceof BulkConversationMutationError ? err.failed : ids);
-      const succeeded = ids.filter((id) => !failed.has(id));
-      if (archived && context.marked !== undefined) {
-        unmarkSessionsArchiving(failed, context.marked);
-        expireSessionsArchiving(context.marked, succeeded);
+      if (context?.snapshot) {
+        const failed = new Set(err instanceof BulkConversationMutationError ? err.failed : ids);
+        const succeeded = ids.filter((id) => !failed.has(id));
+        if (archived && context.marked !== undefined) {
+          unmarkSessionsArchiving(failed, context.marked);
+          expireSessionsArchiving(context.marked, succeeded);
+        }
+        restoreArchiveLists(queryClient, context.snapshot);
+        if (!archived) {
+          for (const id of succeeded) overlayArchivedIntoCaches(queryClient, id, false);
+        }
+        reapplyLiveSessionTombstones(queryClient);
       }
-      restoreArchiveLists(queryClient, context.snapshot);
-      if (!archived) {
-        for (const id of succeeded) overlayArchivedIntoCaches(queryClient, id, false);
+      if (
+        archived &&
+        !force &&
+        err instanceof BulkConversationMutationError &&
+        err.conflictIds.length > 0
+      ) {
+        toast.dismiss("archive-undo");
+        const conflictIds = err.conflictIds;
+        const toastId = `archive-running-children-bulk-${conflictIds.join(",")}`;
+        const message =
+          conflictIds.length === 1
+            ? err.conflictMessage || "This session has running child sessions."
+            : `${conflictIds.length} sessions have running child sessions.`;
+        toast(message, {
+          id: toastId,
+          closeButton: true,
+          duration: 10_000,
+          action: {
+            label: "Archive anyway",
+            onClick: () => {
+              toast.dismiss(toastId);
+              const retryDeleteWorktreeIds = deleteWorktreeIds
+                ? new Set(conflictIds.filter((cid) => deleteWorktreeIds.has(cid)))
+                : undefined;
+              mutation.mutate({
+                ids: conflictIds,
+                archived: true,
+                deleteWorktreeIds: retryDeleteWorktreeIds,
+                force: true,
+              });
+            },
+          },
+        });
       }
-      reapplyLiveSessionTombstones(queryClient);
     },
     onSuccess: (_data, { ids, archived }, context) => {
       if (archived && context?.marked !== undefined) {
@@ -1598,6 +1670,7 @@ export function useBulkArchiveConversations() {
       void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
     },
   });
+  return mutation;
 }
 
 /**
@@ -3103,15 +3176,26 @@ export function useProjectSessions(
 
 /** Archive a session AND detach it from its project (clear project_id + the
  * legacy omni_project label) in a single PATCH — used by "Delete project". */
-async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
+async function archiveAndUnfileConversation(id: string, force = false): Promise<Conversation> {
+  const payload: {
+    archived: boolean;
+    project_id: string;
+    labels: Record<string, string>;
+    force?: boolean;
+  } = {
+    archived: true,
+    project_id: "",
+    labels: { [PROJECT_LABEL_KEY]: "" },
+  };
+  if (force) payload.force = true;
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     // project_id="" clears first-class membership; the empty omni_project label
     // value removes the legacy label row, so the session is fully detached.
-    body: JSON.stringify({ archived: true, project_id: "", labels: { [PROJECT_LABEL_KEY]: "" } }),
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }
 
@@ -3156,7 +3240,7 @@ export function useDeleteProject() {
             (member) =>
               !member.family?.representative_id || member.family.representative_id === member.id,
           )
-          .map((member) => [member.id, archiveAndUnfileConversation(member.id)]),
+          .map((member) => [member.id, archiveAndUnfileConversation(member.id, stopRunning)]),
       );
       const results = await Promise.allSettled(
         members.map(async (member) => {
@@ -3166,27 +3250,33 @@ export function useDeleteProject() {
           const representative = await unfile;
           return member.id === representativeId
             ? representative
-            : archiveConversation(member.id, true);
+            : archiveConversation(member.id, true, false, stopRunning);
         }),
       );
       const succeeded: string[] = [];
       const failed: string[] = [];
+      const conflictIds: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "fulfilled") {
+        const result = results[i];
+        if (result.status === "fulfilled") {
           succeeded.push(ids[i]);
-          markConversationSeen(
-            ids[i],
-            (results[i] as PromiseFulfilledResult<Conversation>).value.updated_at,
-          );
+          markConversationSeen(ids[i], result.value.updated_at);
         } else {
           failed.push(ids[i]);
+          if (isArchiveRunningChildrenConflict(result.reason)) {
+            conflictIds.push(ids[i]);
+          }
         }
+      }
+      if (!stopRunning && conflictIds.length > 0 && conflictIds.length === failed.length) {
+        return { status: "needs_running_confirmation", runningCount: conflictIds.length };
       }
       if (failed.length > 0) {
         throw new BulkConversationMutationError("archive and unfile", {
           failed,
           succeeded,
           total: ids.length,
+          conflictIds,
         });
       }
       // All members detached — remove the first-class container if present.

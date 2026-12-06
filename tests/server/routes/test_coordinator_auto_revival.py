@@ -368,6 +368,66 @@ async def test_stop_session_route_persists_stop_marker_and_retry_clears_it(
 
 
 @pytest.mark.asyncio
+async def test_stop_session_route_marker_cleared_by_user_message_event(
+    app: Any,
+    client: Any,
+    db_uri: str,
+    online_runners: set[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes import sessions as _sessions_facade
+
+    del online_runners
+    store = SqlAlchemyConversationStore(db_uri)
+    sid = _create_hosted_session(
+        store, runner_id="runner-route-msg", labels={PINNED_LABEL_KEY: "1700000000"}
+    )
+    monkeypatch.setattr(
+        _sessions_facade, "_stop_session_host_runner", AsyncMock(return_value=True)
+    )
+
+    stop_resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "stop_session", "data": {}},
+    )
+    assert stop_resp.status_code == 202
+    stopped_row = store.get_conversation(sid)
+    assert stopped_row is not None
+    assert stopped_row.labels.get(INTENTIONALLY_STOPPED_LABEL_KEY) == "true"
+
+    # Simulate restart: wipe in-memory stop map; durable label still keeps it stopped.
+    _sessions_common._intentional_stop_sessions.clear()
+    assert session_revival.is_session_intentionally_stopped(
+        sid, "runner-route-msg", labels=stopped_row.labels
+    )
+
+    # Posting a user message clears the durable stop marker (even if no live runner is bound).
+    await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "resume session"}],
+            },
+        },
+    )
+    resumed_row = store.get_conversation(sid)
+    assert resumed_row is not None
+    assert INTENTIONALLY_STOPPED_LABEL_KEY not in resumed_row.labels
+    assert not session_revival.is_session_intentionally_stopped(
+        sid, "runner-route-msg", labels=resumed_row.labels
+    )
+    session_revival.configure(app, store)
+    try:
+        assert session_revival.is_auto_revive_coordinator(resumed_row, store) == "pinned"
+    finally:
+        session_revival.configure(None, None)
+
+
+@pytest.mark.asyncio
 async def test_host_connect_callback_schedules_coordinator_revival(
     db_uri: str,
     tmp_path: Any,
