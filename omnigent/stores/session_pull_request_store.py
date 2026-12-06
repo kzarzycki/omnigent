@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Literal, cast
+from typing import Literal, TypeGuard, cast
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import Select, select, update
@@ -186,6 +186,16 @@ class SessionSummary:
 
 
 @dataclass(frozen=True)
+class RefreshInputs:
+    """Lightweight metadata snapshot for deciding whether to run a background PR refresh."""
+
+    runner_id: str | None
+    host_id: str | None
+    git_branch: str | None
+    stored: SessionPullRequests | None
+
+
+@dataclass(frozen=True)
 class _Unlink:
     url: str
     unlinked_at: float
@@ -205,6 +215,110 @@ class _Document:
 _DOCUMENT = TypeAdapter(_Document)
 
 
+def _is_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _fast_decode_document(raw: object) -> _Document | None:
+    """Fast path for well-formed stored JSON documents; ``None`` falls back to Pydantic."""
+    if not isinstance(raw, dict):
+        return None
+    synced_at = raw.get("synced_at")
+    if synced_at is not None and not _is_number(synced_at):
+        return None
+    ended_run_id = raw.get("ended_run_id")
+    if ended_run_id is not None and not isinstance(ended_run_id, str):
+        return None
+
+    raw_prs = raw.get("prs", ())
+    if not isinstance(raw_prs, (list, tuple)):
+        return None
+    prs: list[StoredPullRequest] = []
+    for entry in raw_prs:
+        if not isinstance(entry, dict):
+            return None
+        url = entry.get("url")
+        provider = entry.get("provider")
+        host = entry.get("host")
+        repository = entry.get("repository")
+        number = entry.get("number")
+        relationship = entry.get("relationship")
+        first_seen_at = entry.get("first_seen_at")
+        last_seen_at = entry.get("last_seen_at")
+        title = entry.get("title")
+        state = entry.get("state")
+        is_draft = entry.get("is_draft", False)
+        state_checked_at = entry.get("state_checked_at")
+        run_id = entry.get("run_id")
+        run_recorded = entry.get("run_recorded", False)
+        if not (
+            isinstance(url, str)
+            and isinstance(provider, str)
+            and isinstance(host, str)
+            and isinstance(repository, str)
+            and _is_int(number)
+            and isinstance(relationship, str)
+            and _is_number(first_seen_at)
+            and _is_number(last_seen_at)
+            and (title is None or isinstance(title, str))
+            and (state is None or isinstance(state, str))
+            and isinstance(is_draft, bool)
+            and (state_checked_at is None or _is_number(state_checked_at))
+            and (run_id is None or isinstance(run_id, str))
+            and isinstance(run_recorded, bool)
+        ):
+            return None
+        rel: Relationship = (
+            cast("Relationship", relationship)
+            if relationship in _RELATIONSHIP_RANK
+            else "worked_on"
+        )
+        prs.append(
+            StoredPullRequest(
+                url=url,
+                provider=provider,
+                host=host,
+                repository=repository,
+                number=number,
+                relationship=rel,
+                first_seen_at=float(first_seen_at),
+                last_seen_at=float(last_seen_at),
+                title=title,
+                state=state,
+                is_draft=is_draft,
+                state_checked_at=(
+                    float(state_checked_at) if state_checked_at is not None else None
+                ),
+                run_id=run_id,
+                run_recorded=run_recorded,
+            )
+        )
+
+    raw_unlinked = raw.get("unlinked", ())
+    if not isinstance(raw_unlinked, (list, tuple)):
+        return None
+    unlinked: list[_Unlink] = []
+    for item in raw_unlinked:
+        if not isinstance(item, dict):
+            return None
+        u_url = item.get("url")
+        u_at = item.get("unlinked_at")
+        if not (isinstance(u_url, str) and _is_number(u_at)):
+            return None
+        unlinked.append(_Unlink(url=u_url, unlinked_at=float(u_at)))
+
+    return _Document(
+        synced_at=float(synced_at) if synced_at is not None else None,
+        prs=tuple(prs),
+        unlinked=tuple(unlinked),
+        ended_run_id=ended_run_id,
+    )
+
+
 def _decode(text: str | None) -> _Document:
     """Parse a stored document; unknown relationships from newer servers read as ``worked_on``.
 
@@ -214,6 +328,9 @@ def _decode(text: str | None) -> _Document:
         return _Document()
     try:
         raw = json.loads(text)
+        fast = _fast_decode_document(raw)
+        if fast is not None:
+            return fast
         for entry in raw.get("prs", []):
             if isinstance(entry, dict) and entry.get("relationship") not in _RELATIONSHIP_RANK:
                 entry["relationship"] = "worked_on"
@@ -452,6 +569,55 @@ class SessionPullRequestStore:
         stmt = self._rows([conversation_id])
         row = session.execute(stmt.with_for_update() if lock else stmt).one_or_none()
         return None if row is None else _decode(row.pull_requests)
+
+    def read_refresh_inputs(
+        self,
+        conversation_id: str,
+        *,
+        should_decode: Callable[[str | None, str | None], bool] | None = None,
+    ) -> RefreshInputs | None:
+        """Read routing fields and stored PRs for a session in one metadata query.
+
+        Avoids loading the full conversation row, labels, and unrelated compressed
+        metadata blobs when deciding whether a background PR refresh needs to run.
+        When ``should_decode`` is provided and returns ``False`` for
+        ``(runner_id, host_id)``, skips JSON decoding of ``pull_requests``.
+
+        :param conversation_id: Session id to inspect.
+        :param should_decode: Optional predicate on ``(runner_id, host_id)``.
+        :returns: :class:`RefreshInputs`, or ``None`` when no metadata row exists.
+        """
+        stmt = select(
+            SqlConversationMetadata.runner_id,
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.git_branch,
+            SqlConversationMetadata.pull_requests,
+        ).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == conversation_id,
+        )
+        with self._session("get_session_pull_request_refresh_inputs") as session:
+            row = session.execute(stmt).one_or_none()
+        if row is None:
+            return None
+        if should_decode is not None and not should_decode(row.runner_id, row.host_id):
+            return RefreshInputs(
+                runner_id=row.runner_id,
+                host_id=row.host_id,
+                git_branch=row.git_branch,
+                stored=None,
+            )
+        try:
+            stored = _result(_decode(row.pull_requests))
+        except UnreadablePullRequestsError:
+            _logger.warning("Unreadable session pull request document", exc_info=True)
+            stored = SessionPullRequests(entries=[], synced=False)
+        return RefreshInputs(
+            runner_id=row.runner_id,
+            host_id=row.host_id,
+            git_branch=row.git_branch,
+            stored=stored,
+        )
 
     def read(self, conversation_id: str) -> SessionPullRequests | None:
         """Return the session's linked PRs, or ``None`` when the session does not exist.
