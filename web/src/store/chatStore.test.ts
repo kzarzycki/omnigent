@@ -26443,4 +26443,651 @@ describe("recoveredPendingAck (#2935)", () => {
     const held = [user("m1", [text("first")])];
     expect(recoveredPendingAck({ blocks: held }, pending, held)).toEqual({});
   });
+
+  it("ignores unseen inter-session and agent-envelope messages so local pending bubbles stay intact", () => {
+    const pending = [bubble("t1", [text("my follow-up")])];
+    const fresh = [
+      user("m_sup", [text("[Message from session sup_1]\nCheck the build")]),
+      user("m_env", [text('<agent-message from="worker">done</agent-message>')]),
+    ];
+    expect(recoveredPendingAck({ blocks: [] }, pending, fresh)).toEqual({});
+  });
+
+  it("does not pop an in-flight local bubble when a different user message recovered", () => {
+    const pending = [
+      { tempId: "t1", content: [text("my in-flight msg")], inFlight: true } as never,
+    ];
+    const fresh = [user("m_other", [text("other tab message")])];
+    const out = recoveredPendingAck({ blocks: [] }, pending, fresh) as {
+      pendingUserMessages: { tempId: string }[];
+    };
+    expect(out.pendingUserMessages.map((p) => p.tempId)).toEqual(["t1"]);
+  });
+});
+
+describe("optimistic send survives concurrent turn-end and inter-session arrival", () => {
+  it("preserves an in-flight non-native optimistic bubble when prior turn finishes with idle or waiting", async () => {
+    useChatStore.setState({
+      conversationId: "conv_race",
+      abortController: new AbortController(),
+      isNativeTerminalSession: false,
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: {
+        responseId: "resp_prev",
+        state: "streaming",
+        error: null,
+      },
+    });
+
+    let resolvePost!: () => void;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_race/events" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolvePost = () =>
+            resolve(mockResponse({ queued: true, item_id: "ci_1", pending_id: "pend_srv_1" }));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    const sending = useChatStore.getState().send("please check the logs", "agent_xyz");
+    await tick();
+
+    // Immediately visible while POST is still in flight.
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      inFlight: true,
+      awaitingTurnStart: true,
+    });
+
+    // Previous assistant turn finishes and server publishes idle, then waiting.
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_race",
+      status: "idle",
+      responseId: "resp_prev",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+
+    // Even a follow-up idle with no activeResponse preserves the in-flight bubble.
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_race",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+
+    // POST resolves with pendingId; another idle before session.input.consumed still keeps it.
+    resolvePost();
+    await sending;
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      posted: true,
+      inFlight: false,
+      pendingId: "pend_srv_1",
+    });
+
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_race",
+      status: "waiting",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+
+    // Server confirms delivery via session.input.consumed -> cleanly promoted to committed block.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_user_1",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "please check the logs" }] },
+      clearedPendingId: "pend_srv_1",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(
+      useChatStore
+        .getState()
+        .blocks.some((b) => b.type === "user_message" && b.ctx.itemId === "item_user_1"),
+    ).toBe(true);
+  });
+
+  it("preserves a non-native bubble when POST succeeded without pendingId before its turn starts", async () => {
+    useChatStore.setState({
+      conversationId: "conv_no_pid",
+      abortController: new AbortController(),
+      isNativeTerminalSession: false,
+      status: "idle",
+      sessionStatus: "idle",
+    });
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_no_pid/events" && init?.method === "POST") {
+        return Promise.resolve(mockResponse({ queued: true }));
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().send("follow up", "agent_xyz");
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      posted: true,
+      inFlight: false,
+      awaitingTurnStart: true,
+    });
+
+    // Late idle from a prior turn arrives before running starts for this send.
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_no_pid",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+
+    // Once running starts for this turn, awaitingTurnStart clears; a subsequent
+    // idle with no activeResponse (e.g. policy deny) still cleans up dangling bubbles.
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_no_pid",
+      status: "running",
+    });
+    expect(useChatStore.getState().pendingUserMessages[0]?.awaitingTurnStart).toBe(false);
+
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_no_pid",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("keeps awaitingTurnStart when the previous streaming turn emits running then finishes", async () => {
+    useChatStore.setState({
+      conversationId: "conv_mid_running",
+      abortController: new AbortController(),
+      isNativeTerminalSession: false,
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: {
+        responseId: "resp_prev",
+        state: "streaming",
+        error: null,
+      },
+    });
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_mid_running/events" && init?.method === "POST") {
+        return Promise.resolve(mockResponse({ queued: true }));
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().send("mid-turn steer", "agent_xyz");
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      posted: true,
+      inFlight: false,
+      awaitingTurnStart: true,
+      sentDuringResponseId: "resp_prev",
+    });
+
+    // Previous turn emits another running status, completes, then transitions to idle.
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_mid_running",
+      status: "running",
+      responseId: "resp_prev",
+    });
+    useChatStore.setState((s) => ({
+      activeResponse: s.activeResponse ? { ...s.activeResponse, state: "completed" } : null,
+    }));
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_mid_running",
+      status: "idle",
+      responseId: "resp_prev",
+    });
+
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    expect(useChatStore.getState().pendingUserMessages[0]?.awaitingTurnStart).toBe(true);
+  });
+
+  it("does not let a concurrent supervisor or peer inter-session message steal the user's optimistic bubble", () => {
+    useChatStore.setState({
+      conversationId: "conv_sup",
+      blocks: [],
+      pendingUserMessages: [
+        {
+          tempId: "pend_user",
+          content: [{ type: "input_text", text: "deploy now" }],
+          inFlight: true,
+          awaitingTurnStart: true,
+        },
+      ],
+    });
+
+    // Supervisor message arrives while the user's send is still pending.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_sup_1",
+      itemType: "message",
+      data: {
+        role: "user",
+        content: [{ type: "input_text", text: "[Message from session sup_42]\nStatus check" }],
+      },
+      clearedPendingId: null,
+    });
+
+    const afterSupervisor = useChatStore.getState();
+    expect(afterSupervisor.pendingUserMessages.map((p) => p.tempId)).toEqual(["pend_user"]);
+    expect(
+      afterSupervisor.blocks.some(
+        (b) => b.type === "user_message" && b.ctx.itemId === "item_sup_1",
+      ),
+    ).toBe(true);
+
+    // A duplicate/already-committed copy of the supervisor message also leaves pend_user intact.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_sup_1",
+      itemType: "message",
+      data: {
+        role: "user",
+        content: [{ type: "input_text", text: "[Message from session sup_42]\nStatus check" }],
+      },
+      clearedPendingId: null,
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["pend_user"]);
+
+    // User's own consumed event promotes pend_user cleanly.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_user_2",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "deploy now" }] },
+      clearedPendingId: null,
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(
+      useChatStore
+        .getState()
+        .blocks.some(
+          (b) =>
+            b.type === "user_message" &&
+            b.ctx.itemId === "item_user_2" &&
+            b.stableKey === "pend_user",
+        ),
+    ).toBe(true);
+  });
+
+  it("does not let a consumed event for a different server pendingId steal the user's optimistic bubble", () => {
+    useChatStore.setState({
+      conversationId: "conv_foreign",
+      blocks: [],
+      pendingUserMessages: [
+        {
+          tempId: "pend_local",
+          pendingId: "srv_local",
+          content: [{ type: "input_text", text: "my message" }],
+          posted: true,
+        },
+      ],
+    });
+
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_other",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "another tab's message" }] },
+      clearedPendingId: "srv_other",
+    });
+
+    const state = useChatStore.getState();
+    expect(state.pendingUserMessages.map((p) => p.tempId)).toEqual(["pend_local"]);
+    expect(
+      state.blocks.some((b) => b.type === "user_message" && b.ctx.itemId === "item_other"),
+    ).toBe(true);
+
+    // A duplicate/already-committed foreign receipt also leaves pend_local intact.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_other",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "another tab's message" }] },
+      clearedPendingId: "srv_other",
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pend_local",
+    ]);
+  });
+
+  it("still promotes pending head when a different clearedPendingId carries matching reformatted text or identical image-only content", () => {
+    useChatStore.setState({
+      conversationId: "conv_foreign_match_text",
+      blocks: [],
+      pendingUserMessages: [
+        {
+          tempId: "pend_text",
+          pendingId: "srv_local_text",
+          content: [{ type: "input_text", text: "check logs" }],
+          posted: true,
+        },
+      ],
+    });
+
+    // Reformatted native transcript ends with the user's text even though contentKey differs.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_reformatted",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "> quoted\ncheck logs" }] },
+      clearedPendingId: "srv_other_text",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(
+      useChatStore
+        .getState()
+        .blocks.some(
+          (b) =>
+            b.type === "user_message" &&
+            b.ctx.itemId === "item_reformatted" &&
+            b.stableKey === "pend_text",
+        ),
+    ).toBe(true);
+
+    // Image-only message has empty extracted text, so contentKey equality lets it promote.
+    const imageBlock = {
+      type: "input_image" as const,
+      file_id: "file_img_1",
+      filename: "shot.png",
+    };
+    useChatStore.setState({
+      conversationId: "conv_foreign_match_img",
+      blocks: [],
+      pendingUserMessages: [
+        {
+          tempId: "pend_img",
+          pendingId: "srv_local_img",
+          content: [imageBlock],
+          posted: true,
+        },
+      ],
+    });
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_img",
+      itemType: "message",
+      data: { role: "user", content: [imageBlock] },
+      clearedPendingId: "srv_other_img",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(
+      useChatStore
+        .getState()
+        .blocks.some(
+          (b) =>
+            b.type === "user_message" && b.ctx.itemId === "item_img" && b.stableKey === "pend_img",
+        ),
+    ).toBe(true);
+  });
+
+  it("promotes a session-origin pending head when its own matching receipt arrives without clearedPendingId", () => {
+    const originText = "[Message from session sup_42]\nStatus check";
+    useChatStore.setState({
+      conversationId: "conv_origin_match",
+      blocks: [],
+      pendingUserMessages: [
+        {
+          tempId: "pend_origin",
+          content: [{ type: "input_text", text: originText }],
+          replayed: true,
+        },
+      ],
+    });
+
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_origin_1",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: originText }] },
+      clearedPendingId: null,
+    });
+
+    const state = useChatStore.getState();
+    expect(state.pendingUserMessages).toEqual([]);
+    expect(
+      state.blocks.filter(
+        (b) =>
+          b.type === "user_message" &&
+          b.ctx.itemId === "item_origin_1" &&
+          b.stableKey === "pend_origin",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("keeps awaitingTurnStart when running arrives while POST is still in flight", async () => {
+    useChatStore.setState({
+      conversationId: "conv_running_inflight",
+      abortController: new AbortController(),
+      isNativeTerminalSession: false,
+      status: "idle",
+      sessionStatus: "idle",
+      activeResponse: null,
+    });
+
+    let resolvePost!: () => void;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_running_inflight/events" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolvePost = () => resolve(mockResponse({ queued: true, item_id: "ci_early" }));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    const sending = useChatStore.getState().send("early running test", "agent_xyz");
+    await tick();
+
+    // A running edge arrives before the POST resolves -> awaitingTurnStart must stay true.
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_running_inflight",
+      status: "running",
+      responseId: "resp_early",
+    });
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      inFlight: true,
+      awaitingTurnStart: true,
+    });
+
+    // POST resolves without pendingId; clear activeResponse so only awaitingTurnStart protects it.
+    resolvePost();
+    await sending;
+    useChatStore.setState({ activeResponse: null });
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_running_inflight",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+  });
+
+  it("marks reused pending bubbles as inFlight and awaitingTurnStart across concurrent idle", async () => {
+    useChatStore.setState({
+      conversationId: "conv_reuse",
+      abortController: new AbortController(),
+      isNativeTerminalSession: false,
+      status: "idle",
+      sessionStatus: "idle",
+      activeResponse: null,
+      pendingUserMessages: [
+        {
+          tempId: "pend_reused",
+          content: [{ type: "input_text", text: "retry me" }],
+        },
+      ],
+    });
+
+    let resolvePost!: () => void;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_reuse/events" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolvePost = () => resolve(mockResponse({ queued: true, item_id: "ci_reuse" }));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    const sending = useChatStore.getState().send("retry me", "agent_xyz", undefined, {
+      reusePendingTempId: "pend_reused",
+    });
+    await tick();
+
+    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({
+      tempId: "pend_reused",
+      inFlight: true,
+      awaitingTurnStart: true,
+    });
+
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_reuse",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pend_reused",
+    ]);
+
+    resolvePost();
+    await sending;
+  });
+
+  it("preserves non-native pending bubbles on idle when settling a streaming response, carrying pendingId, or holding initialDraft", () => {
+    // 1. Settling a streaming response preserves even a bare pending bubble with no markers.
+    useChatStore.setState({
+      conversationId: "conv_idle_settled",
+      isNativeTerminalSession: false,
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: { responseId: "resp_stream", state: "streaming", error: null },
+      pendingUserMessages: [
+        { tempId: "pend_bare", content: [{ type: "input_text", text: "bare" }] },
+      ],
+    });
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_idle_settled",
+      status: "idle",
+      responseId: "resp_stream",
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["pend_bare"]);
+
+    // 2. No streaming response settled: a bubble with only pendingId survives idle.
+    useChatStore.setState({
+      conversationId: "conv_idle_pid",
+      isNativeTerminalSession: false,
+      status: "idle",
+      sessionStatus: "idle",
+      activeResponse: null,
+      pendingUserMessages: [
+        {
+          tempId: "pend_with_pid",
+          pendingId: "srv_only",
+          content: [{ type: "input_text", text: "server accepted" }],
+        },
+      ],
+    });
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_idle_pid",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pend_with_pid",
+    ]);
+
+    // 3. No streaming response settled: a bubble with only initialDraft survives idle.
+    useChatStore.setState({
+      conversationId: "conv_idle_draft",
+      isNativeTerminalSession: false,
+      status: "idle",
+      sessionStatus: "idle",
+      activeResponse: null,
+      pendingUserMessages: [
+        {
+          tempId: "pend_with_draft",
+          content: [{ type: "input_text", text: "draft send" }],
+          initialDraft: { text: "draft send", files: [] },
+        },
+      ],
+    });
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_idle_draft",
+      status: "idle",
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pend_with_draft",
+    ]);
+  });
+
+  it("preserves an unmatched in-flight local send during reconcileOnReconnect", async () => {
+    const sessionId = "conv_reconcile_inflight";
+    seedSession(sessionId, [userMessage("resp_other", "message from another tab")]);
+    const entry = conversationRegistry.acquire(sessionId);
+    entry.setState({
+      abortController: new AbortController(),
+      conversationLoadError: null,
+      loadingConversation: false,
+      blocks: [],
+      pendingUserMessages: [
+        {
+          tempId: "pend_local_inflight",
+          content: [{ type: "input_text", text: "my local in-flight message" }],
+          inFlight: true,
+          awaitingTurnStart: true,
+        },
+      ],
+    });
+
+    // Switching onto a live entry triggers reconcileOnReconnect against the seeded snapshot.
+    await useChatStore.getState().switchTo(sessionId);
+    await vi.waitFor(() => {
+      expect(
+        useChatStore
+          .getState()
+          .blocks.some((b) => b.type === "user_message" && b.ctx.itemId === "msg_resp_other_user"),
+      ).toBe(true);
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pend_local_inflight",
+    ]);
+  });
+
+  it("keeps an in-flight repeated message (like 'ok') during cold snapshot hydration", async () => {
+    const sessionId = "conv_repeat";
+    seedSession(sessionId, [userMessage("resp_old", "ok"), assistantMessage("resp_old", "done")]);
+    const entry = conversationRegistry.acquire(sessionId);
+    entry.setState({
+      loadingConversation: false,
+      pendingUserMessages: [
+        {
+          tempId: "pend_ok",
+          content: [{ type: "input_text", text: "ok" }],
+          inFlight: true,
+          awaitingTurnStart: true,
+        },
+      ],
+    });
+
+    await useChatStore.getState().switchTo(sessionId);
+    // Confirm the committed "ok" message actually hydrated so dedupePending exercised its filter.
+    expect(
+      useChatStore
+        .getState()
+        .blocks.some((b) => b.type === "user_message" && b.ctx.itemId === "msg_resp_old_user"),
+    ).toBe(true);
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["pend_ok"]);
+  });
 });
