@@ -423,6 +423,8 @@ def _session_changes(
         patch_labels[PINNED_LABEL_KEY] = str(int(time.time() * 1000)) if changes["pinned"] else ""
     if "archived" in changes and (current.get("archived") is True) != changes["archived"]:
         payload["archived"] = changes["archived"]
+        if changes["archived"] is True and changes.get("force") is True:
+            payload["force"] = True
     if "labels" in changes:
         for key, value in changes["labels"].items():
             if labels.get(key) != value:
@@ -532,7 +534,7 @@ def _validated_session_changes(args: dict[str, Any]) -> tuple[dict[str, Any], st
                 "characters"
             )
         changes["title"] = title.strip()
-    for key in ("pinned", "archived"):
+    for key in ("pinned", "archived", "force"):
         if key in args:
             if not isinstance(args[key], bool):
                 return {}, f"{key} must be true or false"
@@ -639,11 +641,12 @@ async def execute_session_update(
     flag = _MOVE_SOURCE_CHECKS if requested == ["project"] else _ORGANIZE_SOURCE_CHECKS
     if not await _server_checks_source(client, flag):
         return _unchecked_server_error("sys_session_update", "a session")
+    non_force_changes = {k: v for k, v in changes.items() if k != "force"}
     current, error = await _updatable_snapshot(
         client,
         canonical,
         set_project=set_project,
-        archive_only=not set_project and changes == {"archived": True},
+        archive_only=not set_project and non_force_changes == {"archived": True},
     )
     if current is None:
         return json.dumps({"session_id": session_id, "error": error})
@@ -714,6 +717,8 @@ async def execute_session_update(
     payload = _session_changes(current, changes, project_id)
     if sub_agent:
         payload = _close_sub_agent(current, payload)
+        if changes.get("force") is True:
+            payload["force"] = True
     status, error = await _patch_session(client, canonical, payload, headers=headers)
     if error is not None:
         failed: dict[str, Any] = {"session_id": session_id, "error": error}

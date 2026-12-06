@@ -242,7 +242,7 @@ async def test_archive_idle_parent_stops_running_child(
         with patch.object(_sessions_orchestration, "_stop_session_via_runner", mock_stop):
             resp = await client.patch(
                 f"/v1/sessions/{session_id}",
-                json={"archived": True},
+                json={"archived": True, "force": True},
             )
             await _drain_detached_stops()
         assert resp.status_code == 200

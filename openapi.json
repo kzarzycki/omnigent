@@ -10501,7 +10501,9 @@
             "session.terminal_pending": "#/components/schemas/SessionTerminalPendingEvent",
             "session.title": "#/components/schemas/SessionTitleEvent",
             "session.todos": "#/components/schemas/SessionTodosEvent",
+            "session.turn_wedged": "#/components/schemas/SessionTurnWedgedEvent",
             "session.usage": "#/components/schemas/SessionUsageEvent",
+            "session.warning": "#/components/schemas/SessionWarningEvent",
             "turn.cancelled": "#/components/schemas/TurnCancelledEvent",
             "turn.completed": "#/components/schemas/TurnCompletedEvent",
             "turn.failed": "#/components/schemas/TurnFailedEvent",
@@ -10576,6 +10578,12 @@
           },
           {
             "$ref": "#/components/schemas/SessionPresenceEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionWarningEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionTurnWedgedEvent"
           },
           {
             "$ref": "#/components/schemas/SessionResourceCreatedEvent"
@@ -15553,6 +15561,13 @@
             "title": "Pending Inputs",
             "type": "array"
           },
+          "pending_inputs_count": {
+            "default": 0,
+            "description": "Number of unconsumed queued inputs for this session.",
+            "format": "int64",
+            "title": "Pending Inputs Count",
+            "type": "integer"
+          },
           "pending_questions": {
             "description": "Unanswered `sys_ask_user_question` calls, each `{\"question_id\", \"questions\"}`, so a supervisor sees them without parsing history. A subset of `pending_elicitations`.",
             "items": {
@@ -15789,6 +15804,17 @@
             ],
             "description": "Cumulative LLM spend for this session in USD, e.g. `0.42`. `None` when the session is **unpriced** \u2014 no turn has been priced yet (the model is absent from the pricing catalog, or no usage has been recorded) \u2014 so clients render \"\u2014\" rather than a misleading `$0.00`. Server-computed (cache-aware for relay/codex, exact billing for claude-native), the same total the cost-budget policy gates on. Lets clients seed their cost indicator on resume without waiting for the next `session.usage` SSE event. Also `None` when `usage_included` is `False`.",
             "title": "Total Cost Usd"
+          },
+          "turn_wedged": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnWedgedInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Populated when queued inputs sit unconsumed with zero item/tool activity past the wedged-turn threshold."
           },
           "updated_at": {
             "anyOf": [
@@ -17005,6 +17031,82 @@
         "title": "SessionTodosEvent",
         "type": "object"
       },
+      "SessionTurnWedgedEvent": {
+        "description": "Emitted once per episode when queued inputs sit unconsumed past threshold.",
+        "properties": {
+          "detected_at": {
+            "format": "double",
+            "title": "Detected At",
+            "type": "number"
+          },
+          "inactivity_seconds": {
+            "format": "double",
+            "title": "Inactivity Seconds",
+            "type": "number"
+          },
+          "last_activity_at": {
+            "format": "double",
+            "title": "Last Activity At",
+            "type": "number"
+          },
+          "pending_inputs_count": {
+            "format": "int64",
+            "title": "Pending Inputs Count",
+            "type": "integer"
+          },
+          "pending_since": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pending Since"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "threshold_seconds": {
+            "format": "double",
+            "title": "Threshold Seconds",
+            "type": "number"
+          },
+          "type": {
+            "const": "session.turn_wedged",
+            "default": "session.turn_wedged",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "pending_inputs_count",
+          "inactivity_seconds",
+          "threshold_seconds",
+          "last_activity_at",
+          "detected_at"
+        ],
+        "title": "SessionTurnWedgedEvent",
+        "type": "object"
+      },
       "SessionUsage": {
         "description": "One session's rolled-up LLM spend for the `GET /v1/usage` report.\n\n`cost_usd` is the subtree total \u2014 the session plus every sub-agent it\nspawned \u2014 read from `session_usage` via\n`omnigent.runtime.policies.builder.load_session_usage`. It is the\nauthoritative session figure (the same value the web session sidebar\nshows as \"Session cost\" and the daily rollup records).\n\n`models` is the per-model cost breakdown, mirroring the web session\nsidebar's per-model list. Deliberately **not guaranteed to sum to\n`cost_usd`**: native harnesses report a single cumulative session\ntotal and the server attributes it to the currently-active model, so on\na session that switched models mid-run each model's bucket is a snapshot\nof the running total rather than that model's own spend. The header\n`cost_usd` stays authoritative; the per-model values are shown\nfaithfully as recorded (same convention as the web UI).",
         "properties": {
@@ -17623,6 +17725,54 @@
           "wait_kind"
         ],
         "title": "SessionWaitTransition",
+        "type": "object"
+      },
+      "SessionWarningEvent": {
+        "description": "High-visibility warning emitted on a session's SSE stream.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.warning",
+            "default": "session.warning",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "code",
+          "message"
+        ],
+        "title": "SessionWarningEvent",
         "type": "object"
       },
       "SetAdminCircuitBreaker": {
@@ -19254,6 +19404,57 @@
         "title": "TurnStartedEvent",
         "type": "object"
       },
+      "TurnWedgedInfo": {
+        "description": "Diagnostic state for a session with unconsumed inputs and no activity past threshold.",
+        "properties": {
+          "detected_at": {
+            "format": "double",
+            "title": "Detected At",
+            "type": "number"
+          },
+          "inactivity_seconds": {
+            "format": "double",
+            "title": "Inactivity Seconds",
+            "type": "number"
+          },
+          "last_activity_at": {
+            "format": "double",
+            "title": "Last Activity At",
+            "type": "number"
+          },
+          "pending_inputs_count": {
+            "format": "int64",
+            "title": "Pending Inputs Count",
+            "type": "integer"
+          },
+          "pending_since": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Since"
+          },
+          "threshold_seconds": {
+            "format": "double",
+            "title": "Threshold Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "detected_at",
+          "inactivity_seconds",
+          "threshold_seconds",
+          "pending_inputs_count",
+          "last_activity_at"
+        ],
+        "title": "TurnWedgedInfo",
+        "type": "object"
+      },
       "UiOpenFileEvent": {
         "description": "Ask current session viewers to open a workspace-relative file; never replayed.",
         "properties": {
@@ -19865,6 +20066,12 @@
               }
             ],
             "title": "Family Pinned"
+          },
+          "force": {
+            "default": false,
+            "description": "Allow archiving even when child sessions are still running.",
+            "title": "Force",
+            "type": "boolean"
           },
           "labels": {
             "anyOf": [

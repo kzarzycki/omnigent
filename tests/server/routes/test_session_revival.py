@@ -382,6 +382,9 @@ def host(monkeypatch: pytest.MonkeyPatch) -> _Host:
     """The real host-launch body down to the frame, with nothing launched."""
     from omnigent.server.routes._sessions import helpers
 
+    # Import routes_events before patching helpers._resolve_harness so it binds the real helper.
+    from omnigent.server.routes.sessions import routes_events  # noqa: F401
+
     monkeypatch.setattr(helpers, "_resolve_harness", lambda conv: None)
     return _Host()
 
