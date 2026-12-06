@@ -397,6 +397,8 @@ def test_items_endpoint_exposes_tool_timestamps_from_sse_and_external(tmp_path: 
 async def test_activity_metrics_uses_exact_tool_duration_from_timestamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.runtime import _globals
+
     reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[reader])
     span_exporter = InMemorySpanExporter()
@@ -405,12 +407,14 @@ async def test_activity_metrics_uses_exact_tool_duration_from_timestamps(
 
     activity_metrics._instruments.cache_clear()
     activity_metrics.reset_state()
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(_globals, "_conversation_store", None)
     monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: True)
     monkeypatch.setattr(activity_metrics.otel_metrics, "get_meter", meter_provider.get_meter)
     monkeypatch.setattr(activity_metrics.otel_trace, "get_tracer", tracer_provider.get_tracer)
 
     try:
-        session_id = "sess_exact_dur"
+        session_id = "11111111111111111111111111111111"
         await _observe_burn_rate_tool_call(
             session_id,
             "function_call",
