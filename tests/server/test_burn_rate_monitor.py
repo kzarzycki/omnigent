@@ -12,6 +12,7 @@ from omnigent.server.burn_rate_monitor import (
     ToolCallSample,
     UsageSample,
     hash_tool_arguments,
+    hash_tool_output,
     summarize_tool_arguments,
 )
 from omnigent.server.circuit_breaker import (
@@ -448,3 +449,98 @@ def test_tool_call_summaries_and_session_contributors_feed_the_inbox_card() -> N
     assert snap is not None
     assert [(c.session_id, c.usd) for c in snap.contributors] == [("child-c", 0.5)]
     clock.advance(-WINDOW)
+
+
+def test_retry_loop_is_output_aware_for_completed_non_error_calls() -> None:
+    clock = FakeClock()
+    backend = InMemoryBurnRateBackend(clock=clock)
+    empty_args = hash_tool_arguments({})
+
+    # Canonical output hashing normalizes JSON key order and handles large strings.
+    assert hash_tool_output('{"b": 2, "a": 1}') == hash_tool_output('{"a": 1, "b": 2}')
+    assert hash_tool_output("task-1: running") != hash_tool_output("task-2: running")
+    large = "x" * 70_000
+    assert hash_tool_output(large) == hash_tool_output(large)
+    assert hash_tool_output(large + "1") != hash_tool_output(large + "2")
+
+    # 1) 10 empty-arg manage_task polls with distinct non-error outputs stay at identical_calls=1.
+    for idx in range(10):
+        backend.record_tool_call(
+            ToolCallSample("s-poll", "r-poll", "manage_task", empty_args, f"p{idx}")
+        )
+        backend.record_tool_call(
+            ToolCallSample(
+                "s-poll",
+                "r-poll",
+                "",
+                "",
+                f"p{idx}",
+                is_error=False,
+                output_hash=hash_tool_output(f"task-{idx}: running"),
+            )
+        )
+    snap_poll = backend.snapshot_session("r-poll", WINDOW, RETRY_WINDOW)
+    assert snap_poll is not None
+    assert snap_poll.retry.identical_calls == 1
+    assert snap_poll.retry.consecutive_errors == 0
+
+    # 2) 8 non-error calls with the exact same output STILL accumulate to 8.
+    same_out = hash_tool_output("unchanged output")
+    for idx in range(8):
+        backend.record_tool_call(
+            ToolCallSample("s-same", "r-same", "read_file", empty_args, f"u{idx}")
+        )
+        backend.record_tool_call(
+            ToolCallSample(
+                "s-same", "r-same", "", "", f"u{idx}", is_error=False, output_hash=same_out
+            )
+        )
+    snap_same = backend.snapshot_session("r-same", WINDOW, RETRY_WINDOW)
+    assert snap_same is not None
+    assert snap_same.retry.identical_calls == 8
+    assert snap_same.retry.tool_name == "read_file"
+
+    # 3) 8 failing calls with differing error outputs STILL accumulate to 8 identical calls.
+    for idx in range(8):
+        backend.record_tool_call(ToolCallSample("s-err", "r-err", "bash", empty_args, f"e{idx}"))
+        backend.record_tool_call(
+            ToolCallSample(
+                "s-err",
+                "r-err",
+                "",
+                "",
+                f"e{idx}",
+                is_error=True,
+                output_hash=hash_tool_output(f"Error at t={idx}"),
+            )
+        )
+    snap_err = backend.snapshot_session("r-err", WINDOW, RETRY_WINDOW)
+    assert snap_err is not None
+    assert snap_err.retry.identical_calls == 8
+    assert snap_err.retry.consecutive_errors == 8
+
+    # 4) 8 unanswered calls (no output yet) STILL accumulate to 8.
+    for idx in range(8):
+        backend.record_tool_call(ToolCallSample("s-pend", "r-pend", "bash", empty_args, f"n{idx}"))
+    snap_pend = backend.snapshot_session("r-pend", WINDOW, RETRY_WINDOW)
+    assert snap_pend is not None
+    assert snap_pend.retry.identical_calls == 8
+
+    # 5) Cancelled update clears output_hash and excludes the call from identical_calls.
+    backend.record_tool_call(ToolCallSample("s-canc", "r-canc", "bash", empty_args, "c1"))
+    backend.record_tool_call(
+        ToolCallSample(
+            "s-canc",
+            "r-canc",
+            "",
+            "",
+            "c1",
+            is_error=False,
+            cancelled=True,
+            output_hash=hash_tool_output("ignored"),
+        )
+    )
+    snap_canc = backend.snapshot_session("r-canc", WINDOW, RETRY_WINDOW)
+    assert snap_canc is not None
+    assert snap_canc.retry.identical_calls == 0
+    assert snap_canc.recent_tool_calls[0].output_hash is None

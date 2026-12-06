@@ -72,6 +72,7 @@ class ToolCallSample:
     is_error: bool | None = None
     args_summary: str = ""
     cancelled: bool = False
+    output_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ class ToolCallRecord:
     call_id: str | None = None
     args_summary: str = ""
     cancelled: bool = False
+    output_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -219,22 +221,38 @@ def _compact(value: Any) -> str:
         return repr(value)
 
 
+def _canonical_hash(value: Any) -> str:
+    if isinstance(value, str):
+        if len(value) <= 65_536:
+            try:
+                text = json.dumps(json.loads(value), sort_keys=True, default=str)
+            except ValueError:
+                text = value
+        else:
+            text = value
+    elif isinstance(value, Mapping | list | tuple):
+        text = json.dumps(value, sort_keys=True, default=str)
+    else:
+        text = repr(value)
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def hash_tool_arguments(arguments: Any) -> str:
     """
     Stable short hash of a tool call's arguments, e.g. ``"3fa9c1b27d0e4a55"``.
 
     :param arguments: A JSON string, a mapping, or anything else (hashed by ``repr``).
     """
-    if isinstance(arguments, str):
-        try:
-            text = json.dumps(json.loads(arguments), sort_keys=True, default=str)
-        except ValueError:
-            text = arguments
-    elif isinstance(arguments, Mapping | list | tuple):
-        text = json.dumps(arguments, sort_keys=True, default=str)
-    else:
-        text = repr(arguments)
-    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+    return _canonical_hash(arguments)
+
+
+def hash_tool_output(output: Any) -> str:
+    """
+    Stable short hash of a tool call's output payload, e.g. ``"8c1e2a9b4f0d7123"``.
+
+    :param output: A tool result string, mapping, list, or other value.
+    """
+    return _canonical_hash(output)
 
 
 @dataclass
@@ -362,7 +380,11 @@ class InMemoryBurnRateBackend:
             if call.call_id is not None:
                 for index, existing in enumerate(ring):
                     if existing.call_id == call.call_id:
-                        if call.cancelled or call.is_error is not None:
+                        if (
+                            call.cancelled
+                            or call.is_error is not None
+                            or call.output_hash is not None
+                        ):
                             cancelled = bool(call.cancelled or existing.cancelled)
                             is_error = (
                                 False
@@ -373,6 +395,15 @@ class InMemoryBurnRateBackend:
                                     else existing.is_error
                                 )
                             )
+                            output_hash = (
+                                None
+                                if cancelled
+                                else (
+                                    call.output_hash
+                                    if call.output_hash is not None
+                                    else existing.output_hash
+                                )
+                            )
                             ring[index] = ToolCallRecord(
                                 existing.ts,
                                 existing.tool_name,
@@ -381,6 +412,7 @@ class InMemoryBurnRateBackend:
                                 existing.call_id,
                                 existing.args_summary,
                                 cancelled=cancelled,
+                                output_hash=output_hash,
                             )
                         return
             if call.tool_name:
@@ -393,6 +425,7 @@ class InMemoryBurnRateBackend:
                         call.call_id,
                         call.args_summary,
                         cancelled=call.cancelled,
+                        output_hash=None if call.cancelled else call.output_hash,
                     )
                 )
 
@@ -556,12 +589,19 @@ class InMemoryBurnRateBackend:
         identical_session = error_session = identical_tool = None
         for session in sessions:
             window = [rec for rec in self._calls.get(session, ()) if rec.ts >= cutoff]
-            counts: dict[tuple[str, str], int] = defaultdict(int)
+            counts: dict[tuple[str, str, str | None], int] = defaultdict(int)
             for rec in window:
                 if rec.cancelled:
                     continue
-                counts[(rec.tool_name, rec.args_hash)] += 1
-            for (tool, _args), count in counts.items():
+                # Completed non-error calls with distinct outputs show progress
+                # (e.g. status polls or empty-arg ACP calls), not a stuck loop.
+                output_key = (
+                    rec.output_hash
+                    if rec.is_error is False and rec.output_hash is not None
+                    else None
+                )
+                counts[(rec.tool_name, rec.args_hash, output_key)] += 1
+            for (tool, _args, _output), count in counts.items():
                 if count > best_identical:
                     best_identical, identical_session, identical_tool = count, session, tool
             streak = 0

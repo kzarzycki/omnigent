@@ -45,6 +45,7 @@ from omnigent.server.burn_rate_monitor import (
     ToolCallSample,
     UsageSample,
     hash_tool_arguments,
+    hash_tool_output,
     summarize_tool_arguments,
 )
 from omnigent.server.circuit_breaker_budget import (
@@ -532,6 +533,7 @@ class CircuitBreaker:
         is_error: bool,
         *,
         cancelled: bool = False,
+        output: Any = None,
     ) -> None:
         """Set the outcome of a tracked tool call."""
         info = self._info_for_id(session_id)
@@ -553,6 +555,7 @@ class CircuitBreaker:
         if cancelled or (was_interrupted and is_error):
             cancelled = True
             is_error = False
+        output_hash = None if (cancelled or output is None) else hash_tool_output(output)
         self.backend.record_tool_call(
             ToolCallSample(
                 session_id=session_id,
@@ -562,6 +565,7 @@ class CircuitBreaker:
                 call_id=call_id,
                 is_error=is_error,
                 cancelled=cancelled,
+                output_hash=output_hash,
             )
         )
         self._evaluate(info)
