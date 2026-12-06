@@ -1058,6 +1058,7 @@ class ClaudeTranscriptItem:
     subagent_return_id: str | None = None
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
+    timestamp: float | None = None
 
 
 @dataclass(frozen=True)
@@ -12174,6 +12175,7 @@ def _user_transcript_items_from_entry(
                 },
                 response_id=response_id,
                 subagent_return_id=_completed_subagent_tool_id(entry),
+                timestamp=transcript_timestamp(entry.get("timestamp")),
             )
         )
         item_index += 1
@@ -12349,6 +12351,7 @@ def _assistant_transcript_items_from_entry(
                         "call_id": tool_id,
                     },
                     response_id=response_id,
+                    timestamp=transcript_timestamp(entry.get("timestamp")),
                 )
             )
     if waking and items:

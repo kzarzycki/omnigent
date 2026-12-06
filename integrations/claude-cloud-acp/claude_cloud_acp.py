@@ -52,6 +52,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 API_BASE = os.environ.get("CLAUDE_CLOUD_API_BASE", "https://api.anthropic.com")
@@ -971,6 +972,33 @@ def _subagent(tag: dict) -> dict:
     return {"_meta": {SUBAGENT_META: tag}}
 
 
+def _event_timestamp_seconds(payload: dict) -> float:
+    """Parse an ISO-8601 timestamp from a cloud event payload, falling back to now."""
+    raw = payload.get("timestamp")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    return time.time()
+
+
+def _merge_meta(upd: dict, extra: dict) -> None:
+    meta = upd.get("_meta")
+    if isinstance(meta, dict):
+        meta.update(extra)
+    else:
+        upd["_meta"] = dict(extra)
+
+
 def to_updates(payload: dict) -> tuple[list[dict], bool]:
     """Map one cloud-session event payload to ACP updates; True ends the turn."""
     kind = payload.get("type")
@@ -1027,6 +1055,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
     if not isinstance(blocks, list):
         return [], False
     updates: list[dict] = []
+    event_ts = _event_timestamp_seconds(payload)
     for block in blocks:
         btype = block.get("type")
         if kind == "assistant" and btype == "text" and block.get("text"):
@@ -1056,6 +1085,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                 "kind": "other",
                 "status": "in_progress",
                 "rawInput": tool_input,
+                "_meta": {"started_at": event_ts},
             }
             if parent:
                 tag = {
@@ -1065,7 +1095,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                     "name": name,
                     "args": tool_input,
                 }
-                upd |= _subagent(tag)
+                _merge_meta(upd, {SUBAGENT_META: tag})
             elif name in SUBAGENT_TOOLS and call_id:
                 _open_subagents[call_id] = bool(tool_input.get("run_in_background"))
                 title = tool_input.get("description") or tool_input.get("subagent_type") or name
@@ -1078,7 +1108,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                     "title": title,
                     "task": tool_input.get("prompt") or "",
                 }
-                upd |= _subagent(tag)
+                _merge_meta(upd, {SUBAGENT_META: tag})
             updates.append(upd)
         elif kind == "user" and btype == "tool_result" and not parent:  # a sub-agent's has no card
             call_id, text = block.get("tool_use_id"), _text_of(block.get("content"))
@@ -1087,6 +1117,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                 "toolCallId": call_id,
                 "status": "failed" if block.get("is_error") else "completed",
                 "content": [{"type": "content", "content": {"type": "text", "text": text}}],
+                "_meta": {"completed_at": event_ts},
             }
             if call_id in _open_subagents and not _open_subagents[call_id]:
                 del _open_subagents[call_id]
@@ -1096,7 +1127,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                     "ok": not block.get("is_error"),
                     "summary": text,
                 }
-                upd |= _subagent(tag)
+                _merge_meta(upd, {SUBAGENT_META: tag})
             updates.append(upd)
     return updates, False
 
@@ -2775,6 +2806,7 @@ def self_check() -> None:
     upd, done = to_updates(
         {
             "type": "assistant",
+            "timestamp": "2026-12-06T12:00:00Z",
             "message": {
                 "content": [
                     {"type": "text", "text": "hi"},
@@ -2785,9 +2817,11 @@ def self_check() -> None:
     )
     assert [u["sessionUpdate"] for u in upd] == ["agent_message_chunk", "tool_call"] and not done
     assert upd[1]["toolCallId"] == "t1" and upd[1]["rawInput"] == {"command": "ls"}
+    assert upd[1]["_meta"]["started_at"] == 1796558400.0
     upd, _ = to_updates(
         {
             "type": "user",
+            "timestamp": "2026-12-06T12:00:05.500Z",
             "message": {
                 "content": [
                     {
@@ -2801,6 +2835,7 @@ def self_check() -> None:
         }
     )
     assert upd[0]["status"] == "failed" and upd[0]["content"][0]["content"]["text"] == "boom"
+    assert upd[0]["_meta"]["completed_at"] == 1796558405.5
     assert to_updates({"type": "result"}) == ([], True)
     upd, _ = to_updates(
         {

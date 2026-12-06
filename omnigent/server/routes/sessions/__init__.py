@@ -922,6 +922,7 @@ def create_sessions_router(
     from omnigent.server.routes.sessions.routes_subscriptions import (
         register_subscriptions_routes,
     )
+    from omnigent.server.routes.sessions.routes_telemetry import register_telemetry_routes
     from omnigent.server.routes.sessions.routes_ui import register_ui_routes
 
     if pull_request_refresher is None:
@@ -1034,6 +1035,13 @@ def create_sessions_router(
     )
 
     register_subscriptions_routes(
+        router,
+        conversation_store=conversation_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+
+    register_telemetry_routes(
         router,
         conversation_store=conversation_store,
         auth_provider=auth_provider,
