@@ -15,6 +15,7 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.schemas import SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
@@ -165,6 +166,91 @@ def require_archive_outside_source_lineage(
         if next_id is None and current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
             next_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
         current = conversations.get_conversation(next_id) if next_id else None
+
+
+def find_running_child_sessions(
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    max_depth: int = 8,
+    max_nodes: int = 256,
+) -> list[Conversation]:
+    """
+    Return unarchived, unclosed running/waiting descendant sessions of *session_id*.
+
+    Walks both direct sub-agent children (``parent_conversation_id``) and
+    independent sessions stamped with ``omnigent.created_by_session_id``,
+    bounded by *max_depth* and *max_nodes* with cycle protection.
+    """
+    from omnigent.server.routes._sessions.helpers import _session_status_from_cache
+
+    root_id = normalize_uuid(session_id) or session_id
+    frontier = [root_id]
+    visited: set[str] = {root_id}
+    descendants: list[str] = []
+    depth = 0
+
+    while frontier and depth < max_depth and len(descendants) < max_nodes:
+        next_frontier: list[str] = []
+        direct_by_parent = conversation_store.list_child_conversation_ids_by_parent(frontier)
+        for cid in frontier:
+            direct_ids = direct_by_parent.get(cid, ())
+            created_ids = conversation_store.list_conversation_ids_by_label(
+                CREATED_BY_SESSION_LABEL_KEY,
+                cid,
+                include_archived=False,
+            )
+            for child_id in (*direct_ids, *created_ids):
+                canonical_child = normalize_uuid(child_id) or child_id
+                if canonical_child in visited:
+                    continue
+                visited.add(canonical_child)
+                descendants.append(canonical_child)
+                next_frontier.append(canonical_child)
+                if len(descendants) >= max_nodes:
+                    break
+            if len(descendants) >= max_nodes:
+                break
+        frontier = next_frontier
+        depth += 1
+
+    if not descendants:
+        return []
+
+    conversations_by_id = conversation_store.get_conversations(descendants)
+    running: list[Conversation] = []
+    for cid in sorted(descendants):
+        child = conversations_by_id.get(cid)
+        if child is None or child.archived or is_session_closed(child.labels, child.title):
+            continue
+        status = _session_status_from_cache(child.id, child.live_status)
+        if status in ("running", "waiting"):
+            running.append(child)
+    return running
+
+
+def require_archive_no_running_children(
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    force: bool = False,
+) -> list[Conversation]:
+    """
+    Refuse archiving *session_id* while descendant sessions are running unless *force* is set.
+
+    :returns: The running descendant sessions (empty unless *force* is ``True``).
+    """
+    running_children = find_running_child_sessions(session_id, conversation_store)
+    if running_children and not force:
+        sample = ", ".join(child.id for child in running_children[:5])
+        extra = f" (+{len(running_children) - 5} more)" if len(running_children) > 5 else ""
+        noun = "child session is" if len(running_children) == 1 else "child sessions are"
+        raise OmnigentError(
+            f"Cannot archive session {session_id}: {len(running_children)} running {noun} "
+            f"still active ({sample}{extra}). Pass force=true to archive anyway.",
+            code=ErrorCode.CONFLICT,
+        )
+    return running_children
 
 
 def require_named_source_private(

@@ -179,6 +179,7 @@ from omnigent.server import (
     session_revival,
     session_subscriptions,
     shutdown_state,
+    turn_wedged,
 )
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -1946,6 +1947,16 @@ def _build_session_response(
         labels = {**labels, _CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
     if pending_elicitation_events is None:
         pending_elicitation_events = pending_elicitations.snapshot_for(conv.id)
+    pending_snapshot = pending_inputs.snapshot_for(conv.id)
+    pending_count = len(pending_snapshot)
+    wedged_info = turn_wedged.evaluate_session(
+        conv.id,
+        pending_inputs_count=pending_count,
+        last_activity_at=float(conv.updated_at),
+        status=status,
+        oldest_pending_at=pending_inputs.oldest_enqueued_at_s(conv.id),
+        publish=True,
+    )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -2020,7 +2031,9 @@ def _build_session_response(
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
-        pending_inputs=pending_inputs.snapshot_for(conv.id),
+        pending_inputs=pending_snapshot,
+        pending_inputs_count=pending_count,
+        turn_wedged=wedged_info,
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,
@@ -5143,6 +5156,7 @@ async def _publish_persisted_external_item(
         cleared_pending_id=cleared_pending_id,
         message_id=message_id if isinstance(message_id, str) else None,
     )
+    turn_wedged.record_activity(session_id)
     await _observe_burn_rate_tool_call(session_id, persisted.type, persisted.data)
     await _drive_terminal_resolved_elicitation(session_id, persisted, conversation_store)
 
@@ -5470,6 +5484,7 @@ async def _settle_undelivered_native_input(
             )
         return
     drained = pending_inputs.resolve(session_id, matched_pending_id)
+    turn_wedged.clear_pending_if_empty(session_id)
     if drained is None:
         return
     item = NewConversationItem(
@@ -5625,6 +5640,7 @@ def _release_drained_inputs(
     for entry in entries:
         if entry is not None:
             pending_inputs.release(session_id, entry)
+    turn_wedged.clear_pending_if_empty(session_id)
 
 
 def _build_skipped_native_items(
@@ -11129,6 +11145,7 @@ async def _dispatch_session_event_to_runner_impl(
             else {}
         )
         if pending_id is not None:
+            turn_wedged.record_pending_input(session_id)
             log_input_event(
                 _logger,
                 "native_input_enqueued",
@@ -11298,6 +11315,7 @@ async def _dispatch_session_event_to_runner_impl(
         finally:
             if not forwarded and pending_id is not None:
                 pending_inputs.resolve(session_id, pending_id)
+                turn_wedged.clear_pending_if_empty(session_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
@@ -12554,6 +12572,15 @@ async def _relay_runner_stream_once(
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:
                             current_model = _model
+
+                    if evt_type in (
+                        "response.output_text.delta",
+                        "response.tool_output.delta",
+                        "response.reasoning_text.delta",
+                        "response.reasoning_summary_text.delta",
+                        "response.output_item.done",
+                    ):
+                        turn_wedged.record_activity(session_id)
 
                     # Buffer id-less (scaffold) text deltas for a runner that does
                     # not close its own segments; a segment item below replaces
@@ -17921,6 +17948,16 @@ async def _get_session_snapshot(
         queued, response.failed_inputs = await startup.snapshot(session_id)
         known = {item["pending_id"] for item in response.pending_inputs}
         response.pending_inputs.extend(item for item in queued if item["pending_id"] not in known)
+        if len(response.pending_inputs) != response.pending_inputs_count:
+            response.pending_inputs_count = len(response.pending_inputs)
+            response.turn_wedged = turn_wedged.evaluate_session(
+                conv.id,
+                pending_inputs_count=response.pending_inputs_count,
+                last_activity_at=float(conv.updated_at),
+                status=status,
+                oldest_pending_at=pending_inputs.oldest_enqueued_at_s(conv.id),
+                publish=True,
+            )
     return response
 
 

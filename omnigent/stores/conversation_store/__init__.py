@@ -946,6 +946,17 @@ class ConversationStore(ABC):
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
 
+    def list_conversation_ids_by_label(
+        self,
+        key: str,  # noqa: ARG002
+        value: str,  # noqa: ARG002
+        *,
+        include_archived: bool = False,  # noqa: ARG002
+        limit: int = 200,  # noqa: ARG002
+    ) -> list[str]:
+        """Return conversation ids carrying label ``key == value``."""
+        return []
+
     def list_host_recovery_conversation_ids(
         self,
         host_id: str,

@@ -2146,6 +2146,39 @@ class SqlAlchemyConversationStore(ConversationStore):
                 result[caller_spelling[parent_id]].append(child_id)
         return result
 
+    def list_conversation_ids_by_label(
+        self,
+        key: str,
+        value: str,
+        *,
+        include_archived: bool = False,
+        limit: int = 200,
+    ) -> list[str]:
+        """Return conversation ids carrying label ``key == value``."""
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        ws_id = current_workspace_id()
+        stmt = (
+            select(SqlConversation.id)
+            .join(
+                SqlConversationLabel,
+                and_(
+                    SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                    SqlConversationLabel.conversation_id == SqlConversation.id,
+                ),
+            )
+            .where(
+                SqlConversationLabel.workspace_id == ws_id,
+                SqlConversationLabel.key == key,
+                SqlConversationLabel.value == value,
+            )
+        )
+        if not include_archived:
+            stmt = stmt.where(SqlConversation.archived.is_(False))
+        stmt = stmt.order_by(SqlConversation.id).limit(limit)
+        with self._conv_session("list_conversation_ids_by_label") as ap_sess:
+            return list(ap_sess.scalars(stmt))
+
     def list_child_conversation_ids_page(
         self,
         parent_conversation_id: str,

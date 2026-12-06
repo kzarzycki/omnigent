@@ -2128,6 +2128,12 @@ class SysSessionCloseTool(Tool):
                                 "tree."
                             ),
                         },
+                        "force": {
+                            "type": "boolean",
+                            "description": (
+                                "Archive even if child sessions are still running (default false)."
+                            ),
+                        },
                     },
                     "required": ["conversation_id"],
                     "additionalProperties": False,
