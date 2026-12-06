@@ -7,6 +7,7 @@ and error paths — all using a fake registry (no real WebSockets).
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import httpx
 import pytest
@@ -17,7 +18,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     ResponseEndFrame,
     ResponseHeadFrame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry, TunnelSession
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import (
     WSTunnelTransport,
     _TunneledByteStream,
@@ -426,7 +427,7 @@ async def test_handle_async_request_enforces_write_timeout_and_cancels_runner(
     transport = WSTunnelTransport(reg, "r1")
     real_send_text = reg.send_text
 
-    async def _stalled_request_send(sess: TunnelSession, text: str) -> None:
+    async def _stalled_request_send(sess: Any, text: str) -> None:
         if '"kind": "request"' in text:
             await asyncio.Future()
         await real_send_text(sess, text)
