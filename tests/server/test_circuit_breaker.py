@@ -1070,3 +1070,94 @@ async def test_escalation_hard_stop_marks_in_flight_calls_as_cancelled(db_uri: s
     esc_recs = [r for r in snap.recent_tool_calls if r.tool_name == "run_command"]
     assert len(esc_recs) == 2
     assert all(r.cancelled and r.is_error is False for r in esc_recs)
+
+
+@pytest.mark.asyncio
+async def test_acp_empty_arg_status_polls_with_distinct_outputs_do_not_trip_retry_loop(
+    small_harness: Harness,
+) -> None:
+    """Distinct non-error outputs prevent retry_loop false positives on empty-arg ACP polls."""
+    from omnigent.server.circuit_breaker import set_circuit_breaker
+    from omnigent.server.routes._sessions.orchestration import _observe_burn_rate_tool_call
+
+    breaker = small_harness.breaker
+    set_circuit_breaker(breaker)
+    try:
+        # 1) Reproduce incident 35b9b79f: 10 manage_task {} calls with distinct non-error outputs.
+        poll_session = small_harness.session()
+        for idx in range(10):
+            await _observe_burn_rate_tool_call(
+                poll_session.id,
+                "function_call",
+                {"name": "manage_task", "arguments": "{}", "call_id": f"mt-{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                poll_session.id,
+                "function_call_output",
+                {
+                    "call_id": f"mt-{idx}",
+                    "output": (
+                        f"{{'result': 'Task task-{idx}: RUNNING (step {idx})', "
+                        f"'stepRenderInfo': {{'title': 'task-{idx}'}}}}"
+                    ),
+                },
+            )
+            small_harness.clock.advance(10)
+        await breaker.drain()
+        assert breaker.fence_for_root(poll_session.id) is None
+        assert small_harness.actions.interrupted == []
+        assert small_harness.actions.warned == []
+        snap_poll = breaker.backend.snapshot_session(poll_session.id, 600, 120)
+        assert snap_poll is not None and snap_poll.retry.identical_calls == 1
+
+        # 2) Identical args + identical non-error output 8 times STILL trips retry_loop.
+        stuck_same = small_harness.session()
+        for idx in range(8):
+            await _observe_burn_rate_tool_call(
+                stuck_same.id,
+                "function_call",
+                {"name": "read_file", "arguments": '{"path": "a.py"}', "call_id": f"rf-{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                stuck_same.id,
+                "function_call_output",
+                {"call_id": f"rf-{idx}", "output": "identical file contents"},
+            )
+        await breaker.drain()
+        fence_same = breaker.fence_for_root(stuck_same.id)
+        assert fence_same is not None and fence_same.signal == "retry_loop"
+
+        # 3) Identical args + differing error outputs 8 times STILL trips retry_loop.
+        stuck_err = small_harness.session()
+        for idx in range(8):
+            await _observe_burn_rate_tool_call(
+                stuck_err.id,
+                "function_call",
+                {"name": "bash", "arguments": '{"cmd": "pytest"}', "call_id": f"be-{idx}"},
+            )
+            await _observe_burn_rate_tool_call(
+                stuck_err.id,
+                "function_call_output",
+                {
+                    "call_id": f"be-{idx}",
+                    "is_error": True,
+                    "output": f"Error: failed attempt {idx}",
+                },
+            )
+        await breaker.drain()
+        fence_err = breaker.fence_for_root(stuck_err.id)
+        assert fence_err is not None and fence_err.signal == "retry_loop"
+
+        # 4) Identical unanswered calls (no results yet) 8 times STILL trips retry_loop.
+        stuck_pend = small_harness.session()
+        for idx in range(8):
+            await _observe_burn_rate_tool_call(
+                stuck_pend.id,
+                "function_call",
+                {"name": "bash", "arguments": '{"cmd": "sleep 1"}', "call_id": f"bp-{idx}"},
+            )
+        await breaker.drain()
+        fence_pend = breaker.fence_for_root(stuck_pend.id)
+        assert fence_pend is not None and fence_pend.signal == "retry_loop"
+    finally:
+        set_circuit_breaker(None)
