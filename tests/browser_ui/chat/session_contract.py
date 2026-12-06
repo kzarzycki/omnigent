@@ -289,6 +289,7 @@ class ChatSessionContract:
     reject_uploads: bool = True
     blocked_efforts: list[str] = field(default_factory=list)
     voice_conversation_available: bool = False
+    circuit_breaker_available: bool = False
     _stream_request_generation: int = 0
     _observed_stream_request_generation: int = 0
 
@@ -476,6 +477,7 @@ def install_chat_session_routes(handle: ChatSessionContract) -> None:
             "installable_harnesses": [],
             "dictation_available": False,
             "voice_conversation_available": handle.voice_conversation_available,
+            "circuit_breaker_available": handle.circuit_breaker_available,
             "branding": {
                 "app_name": None,
                 "heading": None,
@@ -483,6 +485,20 @@ def install_chat_session_routes(handle: ChatSessionContract) -> None:
                 "powered_by": True,
             },
         },
+    )
+    contract.json(
+        "/v1/circuit-breaker/status",
+        lambda _request: {
+            "mode": "enforce",
+            "ceiling": False,
+            "thresholds": {"session": {}, "user": {}},
+            "trips": [],
+            "snoozes": [],
+        },
+    )
+    contract.json(
+        re.compile(r"^" + re.escape(contract.base_url) + r"/v1/circuit-breaker/budgets/[^/?]+$"),
+        lambda _request: None,
     )
     contract.json("/v1/me", {"user_id": "local", "is_admin": True})
     contract.json("/v1/agents", lambda _request: list_payload([handle._agent()]))
