@@ -128,6 +128,7 @@ import { clearSseLog, pushSseEvent } from "@/lib/sseEventLog";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { applyJournalEntry } from "@/hooks/useSessionJournal";
 import { isFirstPlan } from "@/lib/sessionJournal";
+import { splitSessionMessageOrigin } from "@/lib/sessionMessageOrigin";
 import { showTasksTabBesideChat } from "@/store/sessionTasksActions";
 import { notePlanStopReceipt, supersedePlanStop } from "@/store/planStops";
 import { noteSessionStreamClosed, noteSessionStreamOpen } from "@/lib/sessionStreamSignals";
@@ -710,6 +711,12 @@ export interface PendingUserMessage {
    * on snapshot-replayed entries (they're already server-owned).
    */
   posted?: boolean;
+  /** True while this send's HTTP POST is still in flight (cleared once POST settles). */
+  inFlight?: boolean;
+  /** True from optimistic push until a subsequent `session_status: running` edge starts its turn. */
+  awaitingTurnStart?: boolean;
+  /** Active streaming response id at send time, so its own `running` edges don't clear `awaitingTurnStart`. */
+  sentDuringResponseId?: string;
   /** The send's POST has gone unanswered for {@link SEND_STILL_SENDING_AFTER_MS}. */
   stillSending?: boolean;
   /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
@@ -3138,6 +3145,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
     ];
     const selfAuthor = getCurrentAuthorId();
+    const sentDuringResponseId =
+      targetState?.activeResponse?.state === "streaming"
+        ? targetState.activeResponse.responseId
+        : undefined;
     if (reuseTempId === null) {
       pinnedSetter((s) => ({
         pendingUserMessages: skipPendingBubble
@@ -3148,6 +3159,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 tempId,
                 stableId,
                 content,
+                inFlight: true,
+                awaitingTurnStart: true,
+                ...(sentDuringResponseId !== undefined ? { sentDuringResponseId } : {}),
                 ...(initialDraft ? { initialDraft } : {}),
                 createdAtS: Math.floor(Date.now() / 1000),
                 ...(selfAuthor !== null ? { author: selfAuthor } : {}),
@@ -3166,7 +3180,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     } else {
       pinnedSetter((s) => ({
         pendingUserMessages: s.pendingUserMessages.map((p) =>
-          p.tempId === tempId ? { ...p, stableId } : p,
+          p.tempId === tempId ? { ...p, stableId, inFlight: true, awaitingTurnStart: true } : p,
         ),
       }));
     }
@@ -3411,6 +3425,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? {
                   ...p,
                   posted: true,
+                  inFlight: false,
                   ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
                 }
               : p,
@@ -6015,6 +6030,7 @@ async function bindStream(
         texts.reduce((n, c) => (c.endsWith(suffix) ? n + 1 : n), 0);
       const snapshotPending: PendingUserMessage[] = dedupePending
         ? candidatePending.filter((p) => {
+            if (p.inFlight === true) return true;
             const text = messageContentText(p.content);
             if (text === "") return true;
             return countEndsWith(committedUserTexts, text) === 0;
@@ -6948,6 +6964,29 @@ async function rehydrateWindowOnReconnect(
   return "applied";
 }
 
+/** Whether any text block carries an inter-session/supervisor `[Message from ...]` prefix. */
+function hasSessionMessageOrigin(content: MessageContentBlock[]): boolean {
+  return content.some(
+    (b) =>
+      (b.type === "input_text" || b.type === "output_text") &&
+      splitSessionMessageOrigin(b.text) !== null,
+  );
+}
+
+/**
+ * Whether a committed user block can acknowledge a local optimistic bubble via
+ * FIFO matching (excludes system markers, agent envelopes, and inter-session
+ * messages authored outside the local composer).
+ */
+function isAckableUserBlock(b: AnyBlock): boolean {
+  return (
+    b.type === "user_message" &&
+    !isSystemUserContent(b.content) &&
+    !isClaudeAgentMessageContent(b.content) &&
+    !hasSessionMessageOrigin(b.content)
+  );
+}
+
 /**
  * Acknowledge optimistic bubbles whose message committed while the stream was down.
  * Counts the human user blocks in `freshBlocks` that `state.blocks` does not hold yet
@@ -6963,25 +7002,37 @@ export function recoveredPendingAck(
   freshBlocks: AnyBlock[],
 ): Pick<ChatState, "pendingUserMessages"> | Record<string, never> {
   const held = new Set(state.blocks.map((b) => b.ctx.itemId).filter(Boolean));
-  const recovered = freshBlocks.filter(
-    (b) =>
-      b.type === "user_message" &&
-      b.ctx.itemId &&
-      !held.has(b.ctx.itemId) &&
-      !isSystemUserContent(b.content),
-  ).length;
-  if (recovered === 0 || pending.length === 0) return {};
-  return { pendingUserMessages: withoutAckedBubbles(pending, recovered) };
+  const recoveredBlocks = freshBlocks.filter(
+    (b) => b.ctx.itemId && !held.has(b.ctx.itemId) && isAckableUserBlock(b),
+  );
+  if (recoveredBlocks.length === 0 || pending.length === 0) return {};
+  return {
+    pendingUserMessages: withoutAckedBubbles(
+      pending,
+      recoveredBlocks.length,
+      committedUserTextsOf(recoveredBlocks),
+    ),
+  };
 }
 
 /**
  * Drop the first `count` sent bubbles, FIFO. An unsent draft was never POSTed,
  * so no committed item can acknowledge it: it is kept and not counted.
  */
-function withoutAckedBubbles(pending: PendingUserMessage[], count: number): PendingUserMessage[] {
+function withoutAckedBubbles(
+  pending: PendingUserMessage[],
+  count: number,
+  unseenUserTexts?: string[],
+): PendingUserMessage[] {
   let left = count;
   return pending.filter((p) => {
     if (left === 0 || p.initialDraft) return true;
+    if (p.inFlight === true && unseenUserTexts !== undefined) {
+      const text = messageContentText(p.content);
+      if (text !== "" && !unseenUserTexts.some((committed) => committed.endsWith(text))) {
+        return true;
+      }
+    }
     left -= 1;
     return false;
   });
@@ -7193,14 +7244,15 @@ async function reconcileOnReconnect(
       ...shellSettlement,
     };
     // `session.input.consumed` is not replayed, so recovered user blocks are
-    // the durable equivalent of its FIFO acknowledgement.
-    const recoveredUserInputs = unseen.filter(
-      (b) => b.type === "user_message" && !isSystemUserContent(b.content),
-    ).length;
-    if (recoveredUserInputs > 0) {
+    // the durable equivalent of its FIFO acknowledgement. Exclude unmatched
+    // system markers, agent envelopes, and inter-session messages so they
+    // never consume a user's own pending optimistic bubble.
+    const recoveredUserBlocks = unseen.filter(isAckableUserBlock);
+    if (recoveredUserBlocks.length > 0) {
       patch.pendingUserMessages = withoutAckedBubbles(
         shellSettlement.pendingUserMessages,
-        recoveredUserInputs,
+        recoveredUserBlocks.length,
+        committedUserTextsOf(recoveredUserBlocks),
       );
     }
     let nextBlocks = reconciledBlocks;
@@ -9991,7 +10043,27 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // so an absent one means "no longer parked".
           blockedOn: event.blockedOn ?? null,
         };
-        if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
+        if (event.status === "running") {
+          patch.sendLatchSeenRunning = s.sendLatchedAt;
+          if (
+            s.pendingUserMessages.some(
+              (p) =>
+                p.awaitingTurnStart === true &&
+                p.inFlight !== true &&
+                (!p.sentDuringResponseId ||
+                  (event.responseId !== undefined && event.responseId !== p.sentDuringResponseId)),
+            )
+          ) {
+            patch.pendingUserMessages = s.pendingUserMessages.map((p) =>
+              p.awaitingTurnStart === true &&
+              p.inFlight !== true &&
+              (!p.sentDuringResponseId ||
+                (event.responseId !== undefined && event.responseId !== p.sentDuringResponseId))
+                ? { ...p, awaitingTurnStart: false }
+                : p,
+            );
+          }
+        }
         // The background-shell tally is STICKY. Only the Stop-hook-derived
         // status carries an authoritative count (the forwarder relabels its
         // `idle` to `waiting` and attaches `background_task_count`); the
@@ -10114,8 +10186,26 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // server-side pending_inputs TTL), and native denials roll back
           // via the POST `denied` response — so the idle-clear is never
           // needed for them and only races the round-trip.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.length > 0) {
-            patch.pendingUserMessages = [];
+          // Preserve pending user messages that are still in flight, waiting for
+          // their own turn to start, server-accepted with a pendingId, or held as
+          // an initialDraft — and never clear when this terminal edge is settling
+          // a previously streaming assistant response (the race where a user sends
+          // right as an assistant turn finishes).
+          if (
+            !s.isNativeTerminalSession &&
+            s.pendingUserMessages.length > 0 &&
+            settledResponseId === null
+          ) {
+            const kept = s.pendingUserMessages.filter(
+              (p) =>
+                p.inFlight === true ||
+                p.awaitingTurnStart === true ||
+                p.pendingId !== undefined ||
+                p.initialDraft !== undefined,
+            );
+            if (kept.length !== s.pendingUserMessages.length) {
+              patch.pendingUserMessages = kept;
+            }
           }
         }
         // Surface terminal-native failures carried only by session status.
@@ -10316,11 +10406,25 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       applyToConversation((s) => {
         const eventContent = userContentFromEvent(event);
         const pendingHead = s.pendingUserMessages[0];
-        // Bare envelopes typed in the terminal must not consume unrelated web input.
+        // Bare envelopes and inter-session/supervisor messages must not consume
+        // unrelated local web input via the FIFO-head fallback.
         const unmatchedEnvelope =
           eventContent !== null &&
           isClaudeAgentMessageContent(eventContent) &&
           (!pendingHead || contentKeyOf(pendingHead.content) !== contentKeyOf(eventContent));
+        const unmatchedSessionOrigin =
+          eventContent !== null &&
+          hasSessionMessageOrigin(eventContent) &&
+          (!pendingHead || contentKeyOf(pendingHead.content) !== contentKeyOf(eventContent));
+        const pendingHeadText = pendingHead ? messageContentText(pendingHead.content) : "";
+        const eventText = eventContent !== null ? messageContentText(eventContent) : "";
+        const foreignClearedId =
+          Boolean(event.clearedPendingId) &&
+          Boolean(pendingHead?.pendingId) &&
+          pendingHead!.pendingId !== event.clearedPendingId &&
+          eventContent !== null &&
+          contentKeyOf(pendingHead!.content) !== contentKeyOf(eventContent) &&
+          (pendingHeadText === "" || eventText === "" || !eventText.endsWith(pendingHeadText));
         // An older server's skip receipt names a `!cmd` bubble its shell input already
         // cleared: it owns no bubble, and the FIFO head belongs to a later message.
         const named = event.clearedPendingId;
@@ -10363,7 +10467,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // by user]` record) is synthesized by the CLI, owns no pending entry,
           // and arrives with clearedPendingId unset; dropping the head would
           // steal a real queued message's bubble. Hold the head back for a marker.
-          if (unmatchedEnvelope || (eventContent !== null && isSystemUserContent(eventContent))) {
+          if (
+            unmatchedEnvelope ||
+            unmatchedSessionOrigin ||
+            foreignClearedId ||
+            (eventContent !== null && isSystemUserContent(eventContent))
+          ) {
             return {};
           }
           if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
@@ -10422,6 +10531,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         const head =
           settledShell ||
           unmatchedEnvelope ||
+          unmatchedSessionOrigin ||
+          foreignClearedId ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
           s.pendingUserMessages[0]?.initialDraft
             ? undefined

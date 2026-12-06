@@ -1,11 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SandboxStatus } from "@/lib/types";
 import type * as ChatStoreModule from "@/store/chatStore";
-import { useChatStore } from "@/store/chatStore";
+import { handleSessionEvent, useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { FullSessionChat } from "./FullSessionChat";
 
@@ -192,5 +192,144 @@ describe("FullSessionChat sandbox launch", () => {
     expect(screen.queryByTestId("runner-starting-indicator")).toBeNull();
     expect(screen.queryByTestId("sandbox-failed-indicator")).toBeNull();
     if (!firstMessage) expect(screen.getByText("No messages yet")).toBeInTheDocument();
+  });
+});
+
+describe("FullSessionChat optimistic send continuity", () => {
+  it("keeps a sent message continuously visible in the transcript across concurrent turn-end and supervisor arrival", async () => {
+    const SENT_TEXT = "Please check the build logs";
+    const SUPERVISOR_TEXT = "Status update from coordinator";
+    const entry = conversationRegistry.acquire(SESSION);
+    entry.setState({
+      loadingConversation: false,
+      abortController: new AbortController(),
+      isNativeTerminalSession: false,
+      boundAgentId: "agent_xyz",
+      status: "idle",
+      sessionStatus: "idle",
+      activeResponse: null,
+      blocks: [
+        {
+          type: "text_done",
+          fullText: "Finishing previous reply...",
+          hasCodeBlocks: false,
+          ctx: {
+            agent: "agent_xyz",
+            depth: 0,
+            turn: 1,
+            timestamp: 1,
+            responseId: "resp_prev",
+            itemId: "item_asst_prev",
+          },
+        },
+      ],
+      pendingUserMessages: [],
+    });
+
+    let resolvePost: (() => void) | undefined;
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === `/v1/sessions/${SESSION}/events` && init?.method === "POST") {
+          return new Promise<Response>((resolve) => {
+            resolvePost = () =>
+              resolve(
+                new Response(
+                  JSON.stringify({ queued: true, item_id: "ci_ui_1", pending_id: "pend_srv_ui" }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                ),
+              );
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({}), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      });
+
+    try {
+      renderChat();
+
+      const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: SENT_TEXT } });
+      fireEvent.click(screen.getByTestId("side-chat-send"));
+
+      // Composer cleared immediately, and the optimistic bubble is visible with zero blank gap.
+      expect(input.value).toBe("");
+      expect(screen.getByText(SENT_TEXT)).toBeInTheDocument();
+
+      // Previous assistant turn finishes and publishes idle while POST is still in flight.
+      act(() => {
+        handleSessionEvent(
+          {
+            type: "session_status",
+            conversationId: SESSION,
+            status: "idle",
+            responseId: "resp_prev",
+          },
+          SESSION,
+        );
+      });
+      expect(screen.getByText(SENT_TEXT)).toBeInTheDocument();
+
+      // Concurrent supervisor/inter-session message arrives via session.input.consumed.
+      act(() => {
+        handleSessionEvent(
+          {
+            type: "session_input_consumed",
+            itemId: "item_sup_ui",
+            itemType: "message",
+            data: {
+              role: "user",
+              content: [
+                { type: "input_text", text: `[Message from session sup_1]\n${SUPERVISOR_TEXT}` },
+              ],
+            },
+            clearedPendingId: null,
+          },
+          SESSION,
+        );
+      });
+      expect(screen.getByText(SUPERVISOR_TEXT)).toBeInTheDocument();
+      expect(screen.getByText(SENT_TEXT)).toBeInTheDocument();
+
+      // POST resolves and a waiting status arrives before server confirms the user input.
+      await waitFor(() => expect(resolvePost).toBeDefined());
+      await act(async () => {
+        resolvePost!();
+        await Promise.resolve();
+      });
+      act(() => {
+        handleSessionEvent(
+          {
+            type: "session_status",
+            conversationId: SESSION,
+            status: "waiting",
+          },
+          SESSION,
+        );
+      });
+      expect(screen.getByText(SENT_TEXT)).toBeInTheDocument();
+
+      // Server confirms user input -> cleanly promoted to a single committed bubble.
+      act(() => {
+        handleSessionEvent(
+          {
+            type: "session_input_consumed",
+            itemId: "item_user_ui",
+            itemType: "message",
+            data: { role: "user", content: [{ type: "input_text", text: SENT_TEXT }] },
+            clearedPendingId: "pend_srv_ui",
+          },
+          SESSION,
+        );
+      });
+      expect(screen.getAllByText(SENT_TEXT)).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
