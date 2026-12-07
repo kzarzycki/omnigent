@@ -769,10 +769,107 @@ async def test_seed_recovers_primary_screen_scrollback() -> None:
     await proc.communicate()
     try:
         seed = await _capture_when(sock, target, lambda seed: b"hist-100" in seed)
-        # Full history recovered (a visible-only capture would show ~23 lines).
+        # Recent history recovered within the default bounded tail (visible-only ~23 lines).
         assert seed.count(b"hist-") >= 100, (
             f"scrollback not recovered: only {seed.count(b'hist-')} history lines"
         )
+    finally:
+        await _kill_tmux(sock)
+
+
+def test_resolve_attach_scrollback_lines_defaults_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attach scrollback cap resolves explicit param > env var > default."""
+    from omnigent.terminals.control_bridge import (
+        DEFAULT_ATTACH_SCROLLBACK_LINES,
+        _resolve_attach_scrollback_lines,
+    )
+
+    monkeypatch.delenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", raising=False)
+    assert _resolve_attach_scrollback_lines() == DEFAULT_ATTACH_SCROLLBACK_LINES
+    assert _resolve_attach_scrollback_lines(500) == 500
+    assert _resolve_attach_scrollback_lines(0) == 0
+    assert _resolve_attach_scrollback_lines(-1) == -1
+
+    monkeypatch.setenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", "250")
+    assert _resolve_attach_scrollback_lines() == 250
+    # Explicit parameter outranks the environment variable.
+    assert _resolve_attach_scrollback_lines(75) == 75
+
+    monkeypatch.setenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", "0")
+    assert _resolve_attach_scrollback_lines() == 0
+
+    monkeypatch.setenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", "-1")
+    assert _resolve_attach_scrollback_lines() == -1
+
+    monkeypatch.setenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", "not-an-int")
+    assert _resolve_attach_scrollback_lines() == DEFAULT_ATTACH_SCROLLBACK_LINES
+
+    monkeypatch.setenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", "   ")
+    assert _resolve_attach_scrollback_lines() == DEFAULT_ATTACH_SCROLLBACK_LINES
+
+
+@pytest.mark.skipif(not _HAS_TMUX, reason="tmux not installed")
+@pytest.mark.asyncio
+async def test_seed_caps_primary_screen_scrollback_and_honors_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Primary-screen attach seed caps history to the recent tail and supports overrides."""
+    from omnigent.terminals.control_bridge import _run_tmux_capture
+
+    monkeypatch.delenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", raising=False)
+    # _new_private_tmux configures history-limit 10000; emit 2,500 lines so the
+    # default 2,000-line cap truncates old history while keeping the recent tail.
+    sock, target = await _new_private_tmux(
+        "python3 -c 'import sys,time\n"
+        'for i in range(1, 2501): sys.stdout.write(f"HISTLINE-{i:04d}\\r\\n")\n'
+        "sys.stdout.flush(); time.sleep(30)'"
+    )
+    try:
+        default_seed = await _capture_when(sock, target, lambda seed: b"HISTLINE-2500" in seed)
+        assert b"HISTLINE-2500" in default_seed
+        assert b"HISTLINE-1000" in default_seed
+        assert b"HISTLINE-0001" not in default_seed
+
+        # Explicit small cap captures only a tight tail above the 24-row screen.
+        small_seed = await _run_tmux_capture(str(sock), target, attach_scrollback_lines=50)
+        assert small_seed is not None
+        assert b"HISTLINE-2500" in small_seed
+        assert b"HISTLINE-2450" in small_seed
+        assert b"HISTLINE-2300" not in small_seed
+
+        # Zero captures only the visible 24-row pane.
+        visible_seed = await _run_tmux_capture(str(sock), target, attach_scrollback_lines=0)
+        assert visible_seed is not None
+        assert b"HISTLINE-2500" in visible_seed
+        assert b"HISTLINE-2450" not in visible_seed
+
+        # Negative restores full unbounded history (-S -).
+        full_seed = await _run_tmux_capture(str(sock), target, attach_scrollback_lines=-1)
+        assert full_seed is not None
+        assert b"HISTLINE-0001" in full_seed
+        assert b"HISTLINE-2500" in full_seed
+
+        # Environment variable controls the default when no explicit argument is given.
+        monkeypatch.setenv("OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES", "30")
+        env_seed = await _run_tmux_capture(str(sock), target)
+        assert env_seed is not None
+        assert b"HISTLINE-2500" in env_seed
+        assert b"HISTLINE-2400" not in env_seed
+
+        # bridge_tmux_control_to_websocket forwards attach_scrollback_lines to capture.
+        ws = _FakeWebSocket(inbound=[{"type": "websocket.disconnect"}])
+        await bridge_tmux_control_to_websocket(
+            ws,
+            socket_path=str(sock),
+            tmux_target=target,
+            read_only=False,
+            attach_scrollback_lines=-1,
+        )
+        assert ws.sent
+        assert b"HISTLINE-0001" in ws.sent[0]
+        assert b"HISTLINE-2500" in ws.sent[0]
     finally:
         await _kill_tmux(sock)
 
@@ -798,12 +895,13 @@ async def test_seed_alternate_screen_does_not_leak_primary_history() -> None:
     )
     await asyncio.sleep(0.5)
     try:
-        seed = await _run_tmux_capture(str(sock), target)
-        assert seed is not None
-        assert seed.count(b"OLD-") == 0, (
-            f"alt-screen seed leaked {seed.count(b'OLD-')} stale primary-history lines"
-        )
-        assert b"ALT-row" in seed, "alt-screen visible content missing from seed"
+        for scrollback in (None, -1):
+            seed = await _run_tmux_capture(str(sock), target, attach_scrollback_lines=scrollback)
+            assert seed is not None
+            assert seed.count(b"OLD-") == 0, (
+                f"alt-screen seed leaked {seed.count(b'OLD-')} stale primary-history lines"
+            )
+            assert b"ALT-row" in seed, "alt-screen visible content missing from seed"
     finally:
         await _kill_tmux(sock)
 
