@@ -7,7 +7,7 @@ when either merges `main` in, while two edits to the same entry still conflict (
 
 A release moves every entry here, in issue order, under its version heading in
 `CHANGELOG.md`, after any still under `## Unreleased`, and deletes the files. One run of the
-Release workflow (`gh workflow run release.yml`) does that for every package with entries, in
-one PR, and tags each package on the merge commit.
+Release workflow (`gh workflow run release.yml`) bumps every package in lockstep to one
+unified version, in one PR, and tags every package on the merge commit.
 
 How the release runs, its pre-tag smoke run and `release-check` included, is in [../../engineering/RELEASING.md](../../engineering/RELEASING.md).

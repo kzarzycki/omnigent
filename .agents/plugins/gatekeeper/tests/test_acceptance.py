@@ -1,5 +1,5 @@
-"""scripts/acceptance.py: the fallback runner of a spec's acceptance checks, and the lines that tell
-the loop's roles to write, run and hand them over (#1156)."""
+"""scripts/acceptance.py: the fallback runner of a spec's acceptance checks (#1156). The role lines that write, run and
+hand them over are tests/test_loop_rule_registry.py's (acceptance-checks, final-head-records)."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def test_a_passing_and_a_failing_check_print_one_line_each_and_exit_1(repo: Path
         "PASS acceptance/7/01-ok.sh",
         "FAIL acceptance/7/02-broken.sh",
     ]
-    assert "TOTAL 2 checks, 1 passed, 1 failed" in result.stdout
+    assert "TOTAL 2 checks, 1 passed, 0 skipped, 1 failed" in result.stdout
     assert "OVER BUDGET" not in result.stdout
 
 
@@ -98,16 +98,69 @@ def test_a_missing_folder_exits_2(repo: Path) -> None:
     assert verdicts(result.stdout) == []
 
 
-def test_a_folder_of_only_non_executable_files_exits_2(repo: Path) -> None:
-    check(repo, "acceptance/7/README.md", "fixtures\n", executable=False)
+def test_a_folder_of_no_check_to_run_exits_2(repo: Path) -> None:
+    check(repo, "acceptance/7/README.md", FAILING)
     check(repo, "acceptance/7/ok.sh", PASSING, executable=False)
     check(repo, "acceptance/7/fixtures/data.sh", PASSING)
 
     result = acceptance(repo, "7")
 
     assert result.returncode == 2, result
-    assert "NONE acceptance/7/ (no executable file)" in result.stdout
+    assert "NONE acceptance/7/ (no check to run)" in result.stdout
     assert verdicts(result.stdout) == []
+
+
+def skips(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith("SKIP ")]
+
+
+def test_every_file_not_run_gets_a_skip_line_with_its_reason(repo: Path) -> None:
+    """#3216: a check committed without its exec bit was skipped with no line, so `TOTAL` looked clean; and on a
+    checkout where every file reads as executable (Windows), docs, data and dotfiles ran as checks. Each of these
+    fails if it runs, so exit 0 says none did."""
+    check(repo, "acceptance/7/01-ok.sh", PASSING)
+    check(repo, "acceptance/7/02-no-bit.sh", FAILING, executable=False)
+    check(repo, "acceptance/7/README.md", FAILING)
+    check(repo, "acceptance/7/notes.TXT", FAILING)
+    check(repo, "acceptance/7/fixture.json", FAILING)
+    check(repo, "acceptance/7/.env.sh", FAILING)
+
+    result = acceptance(repo, "7")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert verdicts(result.stdout) == ["PASS acceptance/7/01-ok.sh"]
+    assert skips(result.stdout) == [
+        "SKIP acceptance/7/.env.sh (dotfile)",
+        "SKIP acceptance/7/02-no-bit.sh (not executable)",
+        "SKIP acceptance/7/README.md (docs)",
+        "SKIP acceptance/7/fixture.json (docs)",
+        "SKIP acceptance/7/notes.TXT (docs)",
+    ]
+    assert "TOTAL 6 checks, 1 passed, 5 skipped, 0 failed" in result.stdout
+
+
+@pytest.mark.parametrize("executable", [False, True])
+def test_a_py_check_runs_in_the_projects_environment_executable_or_not(
+    repo: Path, executable: bool
+) -> None:
+    """#3216: a `*.py` check runs as `uv run python <check>` from the repo root, so it imports the project's
+    packages: not through its shebang's PATH python, and not skipped for a missing exec bit."""
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "fixture"\nversion = "0"\nrequires-python = ">=3.9"\ndependencies = []\n'
+        "[tool.uv]\npackage = false\n"
+    )
+    check(
+        repo,
+        "acceptance/7/env.py",
+        "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n"
+        'sys.exit(0 if Path(sys.prefix).resolve() == (Path.cwd() / ".venv").resolve() else 1)\n',
+        executable=executable,
+    )
+
+    result = acceptance(repo, "7")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert verdicts(result.stdout) == ["PASS acceptance/7/env.py"]
 
 
 def test_a_check_that_cannot_start_fails(repo: Path) -> None:
@@ -132,6 +185,68 @@ def test_all_runs_every_folder_in_issue_order_and_exits_1_when_one_fails(repo: P
         "PASS acceptance/9/ok.sh",
         "PASS acceptance/10/ok.sh",
     ]
+
+
+def test_all_skips_a_live_check_and_a_named_issue_runs_it(repo: Path) -> None:
+    """#1386: the nightly has no live environment, so `--all` skips a `# acceptance: live` check, and a folder holding
+    only such checks is not an empty one; run by its number the check runs."""
+    check(repo, "acceptance/5/01-ok.sh", PASSING)
+    check(repo, "acceptance/6/live.sh", "#!/bin/sh\n# acceptance: live\nexit 3\n")
+    everything = acceptance(repo, "--all")
+    assert everything.returncode == 0, everything.stdout + everything.stderr
+    assert "SKIP acceptance/6/live.sh" in everything.stdout
+    assert verdicts(everything.stdout) == ["PASS acceptance/5/01-ok.sh"]
+    assert acceptance(repo, "6", "--live").returncode == 1
+
+
+def test_a_named_issue_skips_a_live_check_unless_asked_with_live(repo: Path) -> None:
+    """#3397: a run by issue number skips a `# acceptance: live` check as `--all` does, so a spec's run before its
+    change merges is not red for a check that needs the merged change; `--live` runs it."""
+    check(repo, "acceptance/6/01-ok.sh", PASSING)
+    check(repo, "acceptance/6/02-live.sh", "#!/bin/sh\n# acceptance: live\nexit 3\n")
+
+    plain = acceptance(repo, "6")
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    assert "SKIP acceptance/6/02-live.sh (needs a live environment" in plain.stdout
+    assert verdicts(plain.stdout) == ["PASS acceptance/6/01-ok.sh"]
+    assert "TOTAL 2 checks, 1 passed, 1 skipped, 0 failed" in plain.stdout
+
+    live = acceptance(repo, "6", "--live")
+    assert live.returncode == 1, live.stdout + live.stderr
+    assert verdicts(live.stdout) == ["PASS acceptance/6/01-ok.sh", "FAIL acceptance/6/02-live.sh"]
+
+    assert "SKIP acceptance/6/02-live.sh" not in acceptance(repo, "--all", "--live").stdout
+
+
+def test_all_skips_a_known_red_check_naming_its_issue_and_a_named_issue_runs_it(repo: Path) -> None:
+    """A known-red check is skipped with its issue linked, never removed: one marker, `# acceptance: skip <link>`."""
+    link = "https://github.com/o/r/issues/9"
+    check(repo, "acceptance/5/01-ok.sh", PASSING)
+    check(repo, "acceptance/6/red.sh", f"#!/bin/sh\n# acceptance: skip {link}\nexit 3\n")
+    everything = acceptance(repo, "--all")
+    assert everything.returncode == 0, everything.stdout + everything.stderr
+    assert f"SKIP acceptance/6/red.sh (known red, tracked in {link})" in everything.stdout
+    assert acceptance(repo, "6").returncode == 1
+
+
+def test_a_skip_marker_without_an_issue_link_is_not_honoured_and_skips_are_counted(
+    repo: Path,
+) -> None:
+    """The verifier's F1 and F2 (#2811): a known-red check hides only behind its linked issue, and `TOTAL` counts
+    what was skipped, so passed + failed + skipped is every script found."""
+    check(repo, "acceptance/5/01-ok.sh", PASSING)
+    check(repo, "acceptance/6/nolink.sh", "#!/bin/sh\n# acceptance: skip\nexit 3\n")
+    check(
+        repo,
+        "acceptance/7/linked.sh",
+        "#!/bin/sh\n# acceptance: skip https://example.test/i/1\nexit 3\n",
+    )
+    check(repo, "acceptance/8/live.sh", "#!/bin/sh\n# acceptance: live\nexit 3\n")
+    result = acceptance(repo, "--all")
+    assert result.returncode == 1  # the unlinked skip ran, and failed
+    assert verdicts(result.stdout) == ["PASS acceptance/5/01-ok.sh", "FAIL acceptance/6/nolink.sh"]
+    assert "NOTE acceptance/6/nolink.sh: `# acceptance: skip` names no issue link" in result.stdout
+    assert "TOTAL 4 checks, 1 passed, 2 skipped, 1 failed" in result.stdout
 
 
 def test_all_exits_0_when_every_folder_passes(repo: Path) -> None:
@@ -221,28 +336,8 @@ def flat(name: str) -> str:
 
 
 def test_skill_states_the_acceptance_lines_and_names_the_runner() -> None:
-    skill = flat("SKILL.md")
+    skill = flat("references/check-rules.md")
     assert "`Acceptance tests: <command>`" in skill
     assert "`Acceptance budget: <spec minutes>, <nightly minutes>`" in skill
     assert "`uv run <gatekeeper>/scripts/acceptance.py <issue>`" in skill
     assert "`acceptance/<issue>/`" in skill
-
-
-def test_lead_spec_lines_name_their_check_and_the_proof_is_the_commands_log() -> None:
-    lead = flat("lead.md")
-    spec = lead[lead.index("2. **Spec.**") : lead.index("3. **Branch and notes.**")]
-    prove = lead[lead.index("6. **Prove**") : lead.index("7. **Verify**")]
-    assert "Before merge line ends with the check that runs it" in spec
-    assert "`Manual:`" in spec
-    assert "acceptance command's log" in prove
-    assert "`Manual:` line" in prove
-
-
-def test_worker_writes_the_checks_runs_the_command_and_reports_a_clean_tree() -> None:
-    worker = flat("worker.md")
-    build = worker[worker.index("1. **Build**") : worker.index("2. **Gates and push.**")]
-    report = worker[worker.index("4. **Report.**") :]
-    assert "scriptable Before merge line" in build
-    assert "`acceptance/<issue>/`" in build
-    assert "acceptance command" in report
-    assert "the line `git status --porcelain: empty`" in report

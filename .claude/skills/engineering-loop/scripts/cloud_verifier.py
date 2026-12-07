@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a Codex verifier inside a Claude cloud session's VM, on a login the host seeds once (SKILL.md, Cloud worker).
+"""Run a Codex verifier inside a Claude cloud session's VM, on a login the host seeds once (references/cloud-worker.md).
 
 On the host that starts cloud sessions:
 
@@ -8,7 +8,7 @@ On the host that starts cloud sessions:
 
 In the VM, from the checkout:
 
-    python3 <skill>/scripts/cloud_verifier.py verify --pr N --brief FILE [--harness codex|claude] [--model M] [--effort E] [--requested UNIX_SECONDS]
+    python3 <skill>/scripts/cloud_verifier.py verify --pr N --brief FILE [--harness codex|claude|gemini] [--model M] [--effort E] [--requested UNIX_SECONDS]
 
 On a host with no worker VM (route 1b), a Codex Cloud thread driven with the host's own login:
 
@@ -32,7 +32,7 @@ secret's characters as `[secret]`. A refused seed is described by length, hash a
 `seed` stores a copy of a Codex login in the cloud environment, as the variable CODEX_AUTH_JSON (base64). It takes
 the host's own login (`$CODEX_HOME`, else `~/.codex/auth.json`) when that is a ChatGPT login whose access token has
 at least `--host-min-days` (default 1) left. When it has under `--host-refresh-days` left (default 3), it is first
-refreshed in place, the way the Codex CLI does it, and written back to the host's `auth.json` in one atomic replace:
+refreshed in place, as the Codex CLI does, and written back to the host's `auth.json` in one atomic replace:
 Codex processes on the host re-read that file before their own refresh and after a 401, and the CLI refreshes only
 within 5 minutes of expiry, so a refresh days earlier never races one. A refused refresh exits 2, naming the host
 login and `codex login` to run. Otherwise the host file is only read. Without a host login to use it uses the seed home's login and,
@@ -105,6 +105,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -113,6 +114,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 # importing the gatekeeper skill's folding.py would cache its bytecode in the installed skill folder, an untracked change there
@@ -122,9 +124,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _installed import installed
 
 sys.path.insert(0, str(installed("gatekeeper")))
+import events
+import verifier_pass
 from folding import fold
 
 VAR = "CODEX_AUTH_JSON"
+# Gemini's login is the Antigravity CLI's (`agy`): the base64 of a tar holding its two login files, put in the cloud
+# environment by the owner. Not seeded by this script: the owner's Google login is theirs to place.
+GEMINI_VAR = "AGY_OAUTH_JSON"
+# The two files, relative to the home directory; a tar member under any other path is refused.
+AGY_FILES = (
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+    ".config/antigravity/credential-user-scope",
+)
+AGY_INSTALL = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+# `agy -p` with no login runs until killed, so every run is bounded, under an hour's pass.
+AGY_PRINT_TIMEOUT = "3300s"
+# A login file is a few hundred bytes; a bigger tar or member is not one.
+AGY_MAX_BYTES = 64 * 1024
 HOSTS = ["chatgpt.com", "*.chatgpt.com", "auth.openai.com", "api.openai.com"]
 # ponytail: the refresh call mirrors the Codex CLI's own (codex-rs/login/src/auth/manager.rs: the endpoint, the
 # CLI's public client id, a JSON body), because the CLI only refreshes a token within 5 minutes of expiry and a
@@ -157,12 +174,41 @@ class Redactor:
         tokens = auth.get("tokens") if isinstance(auth, dict) else None
         self.add(*(tokens.values() if isinstance(tokens, dict) else ()))
 
+    def agy(self, content: str) -> None:
+        """A file of an `agy` login: every string in it that could be a secret when it is JSON (long, no whitespace,
+        no `://`: a `scope` URL is no secret and masking it would break every link in a report), else the whole text,
+        which is the secret."""
+        try:
+            auth = json.loads(content)
+        except ValueError:
+            self.add(content.strip(), *content.split())
+            return
+
+        def walk(node: object) -> None:
+            if isinstance(node, str):
+                if len(node) >= 16 and "://" not in node and not any(c.isspace() for c in node):
+                    self.add(node)
+            elif isinstance(node, dict):
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(auth)
+
     def seed(self, value: str) -> None:
         """The seeded variable and the tokens it decodes to, whatever state it is in."""
         self.add(value)
         try:
-            self.login(json.loads(base64.b64decode(value)))
+            decoded = json.loads(base64.b64decode(value))
+            self.login(decoded)
         except ValueError:
+            pass
+        try:
+            for content in agy_login(value).values():
+                self.agy(content.decode("utf-8", "replace"))
+        except Refused:
             pass
 
     def __call__(self, text: str) -> str:
@@ -452,6 +498,111 @@ def store(env: str, auth: dict, headers: dict) -> None:
     )
 
 
+SETUP_SCRIPTS = (".claude/claude-cloud-setup.sh", ".claude/cloud-setup.sh")
+# loop.md's one line naming a setup script kept elsewhere; gatekeeper.py reads the same line
+CLOUD_SETUP = re.compile(r"^Cloud setup script:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
+LOOP_MD = "docs/agents/loop.md"
+
+
+def base_ref(base: str | None = None) -> str | None:
+    """The base branch's ref in this checkout: `base` when given, else origin's default branch (gatekeeper's
+    events.default_branch: what origin says now, else the clone's recorded HEAD), else origin/main, else main; None
+    when none exists (an explicit `base` that does not exist is refused)."""
+    if base:
+        if run("git", "rev-parse", "--verify", "-q", base, check=False).returncode:
+            raise Refused(f"no base branch {base} in this checkout")
+        return base
+    default = events.default_branch(None)
+    for ref in (f"origin/{default}" if default else "", "origin/main", "main"):
+        if ref and run("git", "rev-parse", "--verify", "-q", ref, check=False).returncode == 0:
+            return ref
+    return None
+
+
+def setup_script(script: str | None, base: str | None = None) -> tuple[str, str]:
+    """The setup script's path and its text on the base branch: --script, else loop.md's `Cloud setup script:` line
+    on the base, else the first of SETUP_SCRIPTS the base has. Only a checkout with no base branch at all reads the
+    working file; a script the base lacks is refused, never read from the working tree."""
+    ref = base_ref(base)
+
+    def blob(path: str) -> str | None:
+        if ref is None:
+            file = Path(run("git", "rev-parse", "--show-toplevel").stdout.strip()) / path
+            return file.read_text() if file.is_file() else None
+        shown = run("git", "show", f"{ref}:{path}", check=False)
+        return shown.stdout if shown.returncode == 0 else None
+
+    if script is None and (loop := blob(LOOP_MD)) and (found := CLOUD_SETUP.search(loop)):
+        script = found[1].strip("`")
+    for path in [script] if script else SETUP_SCRIPTS:
+        if (text := blob(path)) is not None:
+            return path, text
+    where = f"base branch {ref}" if ref else "this checkout"
+    raise Refused(f"no setup script: {script or ' or '.join(SETUP_SCRIPTS)} is not on the {where}")
+
+
+def same_script(a: str, b: str) -> bool:
+    """Equal but for the trailing newlines a store may add or drop: every other byte counts, a space included."""
+    return a.rstrip("\n") == b.rstrip("\n")
+
+
+def env_sync(env: str | None, script: str | None, apply: bool, base: str | None = None) -> int:
+    """Compare the environment's `init_script` with the base branch's setup script; 0 in sync (or applied), 1 stale
+    (or an apply that did not read back), the Refused of a missing environment, login or script is exit 2.
+
+    The base is `base`, else origin's HEAD, origin/main or main (the working file only in a checkout with none of
+    them). The script is `script`, else loop.md's `Cloud setup script:` line on the base, else the first of
+    SETUP_SCRIPTS the base has; one the base lacks is refused. `apply` posts the base's file as `init_script` with
+    every other config key as it was (as `store` does), reads it back and confirms. `land` runs this after a
+    landing whose diff touches the script and never fails the landing on it. Only trailing newlines are ignored."""
+    path, wanted = setup_script(script, base)
+    env = env or pinned_environment()
+    headers = claude_headers()
+    url = f"{environments_client().base()}/v1/environment_providers/{env}"
+    current = post_json(url, None, headers)
+    config = current["config"]
+    if same_script(config.get("init_script") or "", wanted):
+        print(f"in sync: {current['name']} ({env}) runs {path} as the base branch has it")
+        return 0
+    command = shlex.join(
+        [
+            "python3",
+            str(Path(__file__).resolve()),
+            "env-sync",
+            "--env",
+            env,
+            "--script",
+            path,
+            *(["--base", base] if base else []),
+            "--apply",
+        ]
+    )
+    if not apply:
+        print(
+            f"environment setup is stale: {current['name']} ({env}) runs another {path} than the base branch's;"
+            f" apply it with: {command}"
+        )
+        return 1
+    post_json(
+        url,
+        {
+            "name": current["name"],
+            "description": current.get("description", ""),
+            "config": {**config, "init_script": wanted},
+        },
+        headers,
+    )
+    back = post_json(url, None, headers)
+    if not same_script(back["config"].get("init_script") or "", wanted):
+        print(
+            f"cloud_verifier: {env} did not keep the posted {path}: read back another",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"applied: {current['name']} ({env}) now runs {path} as the base branch has it")
+    return 0
+
+
 # ── VM: verify ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -483,14 +634,172 @@ def ensure_codex() -> None:
         )
 
 
+def agy_login(seeded: str) -> dict[str, bytes]:
+    """The two login files in `$AGY_OAUTH_JSON` (a base64 tar), by path under the home directory. A member that is
+    not a plain file at one of those paths (absolute, `..`, a link, anything else) refuses the whole login."""
+    bad = (
+        f"${GEMINI_VAR} is not a base64 tar of the two agy login files ({describe(GEMINI_VAR, seeded)}): "
+        "put it in again"
+    )
+    files: dict[str, bytes] = {}
+    try:
+        if len(seeded) > AGY_MAX_BYTES * 4:
+            raise Refused(f"${GEMINI_VAR} is larger than two login files can be: put it in again")
+        blob = base64.b64decode(seeded, validate=True)
+        with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
+            for member in tar.getmembers():
+                name = member.name.removeprefix("./")
+                if not member.isreg() or name not in AGY_FILES or name in files:
+                    raise Refused(
+                        f"${GEMINI_VAR} holds a tar member `{name[:80]}` that is not one of the two agy login files"
+                    )
+                if member.size > AGY_MAX_BYTES:
+                    raise Refused(
+                        f"${GEMINI_VAR} holds `{name}` of {member.size} bytes, over {AGY_MAX_BYTES}"
+                    )
+                files[name] = tar.extractfile(member).read()  # type: ignore[union-attr]
+    except (ValueError, tarfile.TarError):
+        raise Refused(bad) from None
+    if not files:
+        raise Refused(bad)
+    return files
+
+
+def agy_home(env: Mapping[str, str]) -> Path:
+    return Path(env.get("HOME") or Path.home())
+
+
+def gemini_route(env: Mapping[str, str]) -> tuple[str, str]:
+    """Where a Gemini verifier pass runs, the one choice every caller reads: `("same machine", "")` in a cloud VM that
+    holds an `agy` login (`$AGY_OAUTH_JSON`, or the token file), `("host", <one line>)` in a cloud VM without
+    one, and `("host", "")` outside the cloud, where a worker's own host runs the pass (the host route,
+    `omnigent_agent.py --verifier-route gemini --host`)."""
+    if env.get("CLAUDE_CODE_REMOTE") != "true":
+        return "host", ""
+    if env.get(GEMINI_VAR) or (agy_home(env) / AGY_FILES[0]).is_file():
+        return "same machine", ""
+    return "host", (
+        f"cloud_verifier: no agy login in this environment (${GEMINI_VAR} is not set): "
+        "falling back to a host verifier (`--verifier-route gemini --host <name>`)"
+    )
+
+
+def ensure_gemini() -> None:
+    """Install `agy` when the VM lacks it and write the seeded login files where it reads them (never printed)."""
+    home = agy_home(os.environ)
+    os.environ["PATH"] = f"{home / '.local/bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+    if not shutil.which("agy"):
+        run("bash", "-c", f"set -o pipefail; {AGY_INSTALL}")
+    if seeded := os.environ.get(GEMINI_VAR):
+        files = agy_login(seeded)
+        REDACT.add(seeded)
+        for name, content in files.items():
+            path = home / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                out.write(content)
+            REDACT.agy(content.decode("utf-8", "replace"))
+    for name in AGY_FILES:  # a login already in the VM is as secret as a seeded one
+        if (home / name).is_file():
+            REDACT.agy((home / name).read_text(errors="replace"))
+    if not (home / AGY_FILES[0]).is_file():
+        raise Refused(f"no {AGY_FILES[0]} in this VM: put the login in ${GEMINI_VAR} again")
+
+
 def report_path(brief: str) -> Path | None:
     found = re.search(r"^- Report: (\S+)$", brief, re.MULTILINE)
     return Path(found[1]) if found else None
 
 
+def earlier_codex_pass(
+    reviews: list[dict], comments: list[dict], head: str, logins: Iterable[str] = ()
+) -> tuple[str, str] | None:
+    """The (family, pass) of a Codex verifier pass already posted on `head`, else None, by gatekeeper's one predicate
+    (verifier_pass.py, the same rules as its `passes()`: the heading first, a trusted author) so a review that only
+    quotes a verdict is none (#2870, #3003)."""
+    return verifier_pass.earlier_codex_pass(reviews, comments, head, logins, can_write)
+
+
+def pass_history(pr: int) -> tuple[list[dict], list[dict]]:
+    """The PR's reviews and issue comments through REST, as lists (anything else answers as none)."""
+    both = []
+    for path in ("pulls", "issues"):
+        got = run(
+            "gh",
+            "api",
+            "--paginate",
+            f"repos/{{owner}}/{{repo}}/{path}/{pr}/{'reviews' if path == 'pulls' else 'comments'}",
+        ).stdout
+        both.append(json_arrays(got))
+    return both[0], both[1]
+
+
+def can_write(login: str) -> bool:
+    """Whether `login` can write to the repo, by its collaborator permission; one GitHub can't answer can't."""
+    got = run(
+        "gh",
+        "api",
+        f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission",
+        "--jq",
+        ".permission",
+        check=False,
+    )
+    return got.returncode == 0 and verifier_pass.can_write(got.stdout)
+
+
+def pass_logins(pr: int) -> set[str]:
+    """The PR's author and the account running this: the logins whose Codex pass counts beside a writer's. One GitHub
+    can't answer is no login, which only narrows what counts."""
+    found = set()
+    for path, owner in ((f"repos/{{owner}}/{{repo}}/pulls/{pr}", "user"), ("user", None)):
+        try:
+            got = json.loads(run("gh", "api", path).stdout)
+            found.add((got[owner] if owner else got)["login"])
+        except (Refused, ValueError, KeyError, TypeError):
+            pass
+    return found
+
+
+BUDGET_LINE = re.compile(r"^- Budget: [1-9]\d* tool calls", re.MULTILINE)
+
+
+def require_budget(brief: str) -> None:
+    """Refuse a verifier brief with no `- Budget: N tool calls` line, which `loop.py brief` writes: without it a pass
+    explores the tree and runs past the median several times over (#2989)."""
+    if not BUDGET_LINE.search(brief):
+        raise Refused(
+            "the brief has no `- Budget: N tool calls` line: build it with `loop.py brief`, which adds one, or add the line"
+        )
+
+
+def refuse_repeat_codex_pass(pr: int, head: str) -> None:
+    """The one place every Codex route (`verify`, `thread`) refuses a second pass on `head`, naming the first."""
+    if again := earlier_codex_pass(*pass_history(pr), head, pass_logins(pr)):
+        raise Refused(
+            f"PR #{pr} head {head[:12]} already has a Codex verifier pass ({again[0]}, pass {again[1]}): a second pass on"
+            " an unchanged head repeats it. Push a fix and verify the new head, or use another route"
+        )
+
+
+def json_arrays(text: str) -> list[dict]:
+    """The objects in `gh api --paginate`'s output, one JSON array per page back to back; anything else is skipped."""
+    items, at, decoder = [], 0, json.JSONDecoder()
+    while at < len(text):
+        if text[at].isspace():
+            at += 1
+            continue
+        try:
+            part, at = decoder.raw_decode(text, at)
+        except ValueError:
+            break
+        items += [item for item in part if isinstance(item, dict)] if isinstance(part, list) else []
+    return items
+
+
 def signature(model: str | None, effort: str | None, harness: str = "codex") -> str:
     """`codex/<model>/<effort>` (`cc/...` for Claude) as orchestrating-agents' launcher writes it atop a brief
-    (`gpt-6.1-terra` is `terra-6.1`, `claude-sonnet-5-5` is `sonnet-5.5`, `medium` is `med`, `?` for the CLI's own
+    (`<vendor>-6.1-<name>` is `<name>-6.1`, `<vendor>-<name>-5-5` is `<name>-5.5`, `medium` is `med`, `?` for the CLI's own
     default), so the report's `Verifier:` line names what ran."""
     short = re.sub(r"^(gpt|claude)-", "", model or "")
     if found := re.fullmatch(r"(\d+)[.-](\d+)-([a-z]+)", short):
@@ -593,12 +902,85 @@ def linked_report(final: str, root: Path) -> tuple[str, str] | None:
     return None
 
 
+RELAYED: list[str] = [""]  # the tail of what the last relayed CLI printed, for `child_usage`
+SERVER_URL = "OMNIGENT_SERVER_URL"  # the Omnigent server's base URL; off unless the deployment sets it: usage leaves the VM only then
+TOKENS = re.compile(r"(?:tokens used|total tokens)\D{0,12}([\d,]+)", re.IGNORECASE)
+COST = re.compile(r"(?:total )?cost\D{0,6}\$\s*([\d.]+)", re.IGNORECASE)
+
+
+def child_usage(harness: str, model: str | None, output: str) -> dict | None:
+    """The usage `codex` or `agy` printed, as {harness, model, total_tokens, cost_usd?}; None when it printed none."""
+    tokens = TOKENS.findall(output)
+    if not tokens:
+        return None
+    got = {
+        "harness": harness,
+        "model": model or "?",
+        "total_tokens": int(tokens[-1].replace(",", "")),
+    }
+    if cost := COST.findall(output):
+        got["cost_usd"] = float(cost[-1])
+    return got
+
+
+def agy_result(raw: str) -> tuple[str, dict | None]:
+    """`agy -p --output-format json`'s stdout as (final message, usage). Not JSON, or JSON without a message, the
+    raw text is the message, so a plain-text run still reads as before. The key names are an `agy` reviewer's
+    reading of its structured output (`usage.total_tokens`), not checked against a run."""
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return raw, None
+    if not isinstance(doc, dict):
+        return raw, None
+    message = next(
+        (doc[k] for k in ("result", "response", "text", "output") if isinstance(doc.get(k), str)),
+        raw,
+    )
+    use = doc.get("usage") if isinstance(doc.get("usage"), dict) else doc
+    total = use.get("total_tokens") or use.get("totalTokens")
+    if not isinstance(total, int):
+        return message, None
+    got = {"total_tokens": total}
+    if isinstance(use.get("cost_usd"), (int, float)):
+        got["cost_usd"] = float(use["cost_usd"])
+    return message, got
+
+
+def post_child_usage(usage: dict | None, parent: str | None = None, run: str | None = None) -> bool:
+    """Post a child's usage to `POST /v1/sessions/{parent}/child-usage` on the server `$OMNIGENT_SERVER_URL` names,
+    under its parent session (`$OMNIGENT_SESSION_ID`), and never fail the pass. The body is `key`, `harness` and
+    optionally `model`, `input_tokens`, `output_tokens`, `total_tokens` and `cost_usd`; the header
+    `X-Omnigent-Orchestration-Source` names the parent. `key` is stable per child run (`run` names it; else the
+    usage itself), so a retry replaces its entry instead of adding a second."""
+    base, parent = os.environ.get(SERVER_URL), parent or os.environ.get("OMNIGENT_SESSION_ID")
+    counts = ("input_tokens", "output_tokens", "total_tokens", "cost_usd")
+    if not (usage and base and parent and any(usage.get(n) is not None for n in counts)):
+        return False  # the server refuses an entry with neither a count nor a cost (422)
+    try:
+        key = uuid.uuid5(uuid.NAMESPACE_URL, f"{parent}/{run or json.dumps(usage, sort_keys=True)}")
+        body = {"key": str(key), "harness": usage["harness"]}
+        for name in ("model", "input_tokens", "output_tokens", "total_tokens", "cost_usd"):
+            if usage.get(name) not in (None, "?"):
+                body[name] = usage[name]
+        headers = {"X-Omnigent-Orchestration-Source": parent}
+        if token := os.environ.get("OMNIGENT_RUNNER_TOKEN"):
+            headers["Authorization"] = f"Bearer {token}"
+        post_json(f"{base.rstrip('/')}/v1/sessions/{parent}/child-usage", body, headers)
+    except (KeyError, OSError, ValueError) as e:
+        print(f"cloud_verifier: child usage not posted: {e}", file=sys.stderr)
+        return False
+    return True
+
+
 def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
     """Run a verifier CLI on the brief (stdin) without the seeded variable (Codex reads the auth.json `verify` wrote,
     Claude its own login), its output relayed line by line through this process's redacted stdout and stderr, so a
     verifier can neither read the variable nor print a token. With `keep`, what it prints on stdout (`claude -p`'s
     final message) is also written there, and its stderr is relayed apart, so a warning never joins the report."""
-    env = {k: v for k, v in os.environ.items() if k != VAR}
+    env = {k: v for k, v in os.environ.items() if k not in (VAR, GEMINI_VAR)}
+    if cmd[0] == "agy":
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"  # read the login files, no keyring
     child = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -624,6 +1006,7 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
         for line in stream:
             to.write(line)
             to.flush()
+            RELAYED[0] = (RELAYED[0] + line)[-4000:]
             if into is not None:
                 into.append(line)
 
@@ -641,6 +1024,7 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
         )
     for thread in threads:
         thread.start()
+    RELAYED[0] = ""
     code = child.wait()
     # a background descendant of the CLI can hold the pipe open long after it exits: wait only briefly for the tail
     for thread in threads:
@@ -692,7 +1076,9 @@ def publish(pr: int, body: str, phases: dict[str, int | None]) -> str:
             f"Seconds: {n} {'unknown' if times[n] is None else times[n]}" for n in PHASES
         )
 
-    plain = body.rstrip("\n") + "\n\n"
+    plain = (
+        REDACT(body.rstrip("\n")) + "\n\n"
+    )  # every send below carries it: the edit must not undo post()'s masking
 
     def timed(times: dict[str, int | None]) -> str:
         # folded, so the visible part stays the report's summary; each `Seconds:` line still starts its own line
@@ -719,6 +1105,14 @@ def publish(pr: int, body: str, phases: dict[str, int | None]) -> str:
     print(pass_line(pr, phases))
     print(url)
     return url
+
+
+def show(pr: int, body: str, phases: dict[str, int | None]) -> str:
+    """`verify --no-post`: print the report as it would have been posted, then the pass's JSON line, and post nothing,
+    so a proof run of the verifier leaves no verdict-like comment on a PR. No URL exists: the empty string."""
+    print(REDACT(body.rstrip("\n")))
+    print(pass_line(pr, phases))
+    return ""
 
 
 HEAD = [""]  # the head the running pass reviews, for its JSON line
@@ -787,6 +1181,10 @@ class PassEvent:
         self.write(self.state, self.url, self.question)
 
 
+# scratch folders a pass made under the temp folder, removed when `verify` ends
+SCRATCH: list[Path] = []
+
+
 def verify(
     pr: int,
     brief_file: Path,
@@ -794,13 +1192,17 @@ def verify(
     effort: str | None,
     harness: str = "codex",
     requested: float | None = None,
+    post: bool = True,
 ) -> int:
-    """One pass (`review`) that writes its `verifier` event: an exception leaves the event `failed`, the default."""
+    """One pass (`review`) that writes its `verifier` event: an exception leaves the event `failed`, the default.
+    With post=False (`--no-post`) the report is printed and no comment is posted."""
     event = PassEvent()
     try:
-        return review(pr, brief_file, model, effort, harness, requested, event)
+        return review(pr, brief_file, model, effort, harness, requested, event, post)
     finally:
         event.finish()
+        while SCRATCH:  # the final-message folder `review` made: nothing reads it after the pass
+            shutil.rmtree(SCRATCH.pop(), ignore_errors=True)
 
 
 def review(
@@ -811,19 +1213,31 @@ def review(
     harness: str,
     requested: float | None,
     event: PassEvent,
+    post: bool = True,
 ) -> int:
+    send = publish if post else show
     began = time.time()
     if harness == "claude" and effort:
-        raise Refused("`--effort` is Codex's only: the Claude CLI has no effort flag, so pass none")
+        raise Refused("`--effort` is not Claude's: the claude CLI has no effort flag, so pass none")
+    if harness == "gemini":
+        where, why = gemini_route(os.environ)
+        if where == "host":
+            if why:
+                print(why, file=sys.stderr)
+            return 5
     brief = brief_file.read_text()
+    require_budget(brief)
     if not brief.startswith("AGENT_SIGNATURE="):
         brief = f"AGENT_SIGNATURE={signature(model, effort, harness)}\n{brief}"
     os.chdir(run("git", "rev-parse", "--show-toplevel").stdout.strip())
     if harness == "codex":
         ensure_codex()
+    if harness == "gemini":
+        ensure_gemini()
     report = report_path(brief)
     question = report.with_name(report.name + ".question") if report else None
-    final = Path(tempfile.mkdtemp(prefix="cloud-verifier-")) / "final.md"
+    SCRATCH.append(Path(tempfile.mkdtemp(prefix="cloud-verifier-")))
+    final = SCRATCH[-1] / "final.md"
     if dirty := uncommitted(report):
         raise Refused(
             f"the tree has uncommitted changes, and a verifier reviews a pushed head only:\n{dirty[:600]}"
@@ -831,7 +1245,10 @@ def review(
     pull = json.loads(run("gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{pr}").stdout)
     head, ref = pull["head"]["sha"], pull["head"]["ref"]
     HEAD[0] = head
-    event.start(ref)
+    if harness == "codex":
+        refuse_repeat_codex_pass(pr, head)
+    if post:  # a proof run emits no loop event, which a lead waiting on this branch would take for a verdict
+        event.start(ref)
     was = (
         run("git", "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
         or run("git", "rev-parse", "HEAD").stdout.strip()
@@ -862,6 +1279,21 @@ def review(
         # the VM is the sandbox, as for Codex below; the final message is what `-p` prints on stdout
         cmd = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "text"]
         cmd += ["--model", model] if model else []
+    elif harness == "gemini":
+        # the VM is the sandbox; `agy -p` ignores stdin, so the brief is its prompt argument (#3052), and the final
+        # message is what `-p` prints
+        cmd = [
+            "agy",
+            "-p",
+            brief,
+            "--dangerously-skip-permissions",
+            "--print-timeout",
+            AGY_PRINT_TIMEOUT,
+            "--output-format",
+            "json",
+        ]
+        cmd += ["--model", model] if model else []
+        cmd += ["--effort", effort] if effort else []
     else:
         cmd = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "-o", str(final)]
         cmd += ["-m", model] if model else []
@@ -872,9 +1304,22 @@ def review(
     try:
         started = time.time()
         code = (
-            relay_exec(cmd, brief, final) if harness == "claude" else codex_exec([*cmd, "-"], brief)
+            relay_exec(cmd, brief, final)
+            if harness in ("claude", "gemini")
+            else codex_exec([*cmd, "-"], brief)
         )
         ended = time.time()
+        if (
+            harness == "gemini"
+        ):  # JSON on stdout: the final message back into `final`, its usage posted
+            message, found = agy_result(text(final))
+            final.write_text(message)
+            post_child_usage(
+                found and {"harness": harness, "model": model or "?", **found},
+                run=f"{harness}/{started}",
+            )
+        else:
+            post_child_usage(child_usage(harness, model, RELAYED[0]), run=f"{harness}/{started}")
         print(f"{harness} exited {code} after {ended - started:.0f} s", flush=True)
         # read before the checkout back, which rewrites a report path that both commits track
         wrote = {
@@ -909,7 +1354,7 @@ def review(
             return 4 if stuck else 1
         if not code and ask.strip():
             # verifier.md: a verifier that needs something from the lead writes <report>.question and stops
-            event.url = publish(
+            event.url = send(
                 pr, fold("## Verifier question", ask.strip().splitlines()[0], ask), phases
             )
             event.state, event.question = "needs-owner", ask
@@ -920,7 +1365,7 @@ def review(
             )
             print(pass_line(pr, phases))
             return 4 if stuck else 1
-        event.url = publish(pr, folded_report(body), phases)
+        event.url = send(pr, folded_report(body), phases)
         event.ended(body)
     except (Refused, OSError, ValueError) as e:  # not posted, so a failed pass
         print(f"cloud_verifier: {e}", file=sys.stderr)
@@ -952,7 +1397,7 @@ def post(pr: int, body: str) -> tuple[str, str | None]:
         "body=@-",  # from stdin: a long report does not fit an argument
         "--jq",
         ".html_url, .id",
-        input=body,
+        input=REDACT(body),  # a verifier that printed a login must not publish it
     )
     url, _, ident = posted.stdout.strip().partition("\n")
     return url, ident.strip() or None
@@ -1217,13 +1662,11 @@ def thread_review(
     """One pass on a Codex Cloud thread: clone the PR head (a later pass reuses the thread's checkout), run the brief,
     read the report back from the thread's checkout, else take its final message, and write it at the brief's path."""
     brief = brief_file.read_text()
+    require_budget(brief)
     out = report_path(brief)
     token = host_token()
     print(f"quota before: {quota(token)}")
     rpc = Rpc(token)
-    if not thread:
-        thread, env = thread_start(rpc, model, effort)
-        print(f"thread {thread} env {env}")
     head = run(
         "gh",
         "pr",
@@ -1235,6 +1678,10 @@ def thread_review(
         '.headRefOid+" "+.headRepositoryOwner.login+"/"+.headRepository.name+" "+.headRefName',
     ).stdout.split()
     head[0] = pending_head or head[0]
+    refuse_repeat_codex_pass(pr, head[0])  # before a thread is made for it
+    if not thread:
+        thread, env = thread_start(rpc, model, effort)
+        print(f"thread {thread} env {env}")
     event.start(head[2])
     code, said = thread_exec(
         rpc,
@@ -1325,6 +1772,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command with stdout and stderr redacted: a secret's value never reaches the output, even in a
     traceback, which is printed here (exit 1, as Python gives an uncaught one) rather than raised past the writer."""
     REDACT.seed(os.environ.get(VAR, ""))
+    REDACT.seed(os.environ.get(GEMINI_VAR, ""))
     out, err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = wrapped = Redacting(out), Redacting(err)
     try:
@@ -1336,6 +1784,39 @@ def main(argv: list[str] | None = None) -> int:
         for stream in wrapped:
             stream.end()
         sys.stdout, sys.stderr = out, err
+
+
+def configured(args: argparse.Namespace) -> None:
+    """Fill the model and effort a Codex pass was not given from agents.yml's `verifier` entry, by the resolver every
+    start uses (omnigent-agents' omnigent_agent.py: the project's file over the setup's, `by_risk` by the PR's rating).
+    None found, or no omnigent-agents installed: the host's Codex config decides, as with no file."""
+    if (args.command == "verify" and args.harness != "codex") or (args.model and args.effort):
+        return
+    try:
+        path = installed("omnigent-agents") / "omnigent_agent.py"
+        spec = importlib.util.spec_from_file_location("omnigent_agent", path)
+        agent = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(agent)  # type: ignore[union-attr]
+        here = os.getcwd()
+        got = agent.resolve(
+            agent.agent_config(here),
+            "verifier",
+            lambda: agent.job_attributes("verifier", "", here, True, args.pr),
+            {"model": args.model, "effort": args.effort},
+        )
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the config is an aid: a pass never fails on it
+        print(
+            f"cloud_verifier: agents.yml not read ({e}): the host's Codex config decides",
+            file=sys.stderr,
+        )
+        return
+    args.model, args.effort = got["model"][0], got["effort"][0]
+    if args.model or args.effort:
+        print(
+            f"model: {args.model or 'the harness default'} (from {got['model'][1]}), effort:"
+            f" {args.effort or 'the harness default'} (from {got['effort'][1]})",
+            file=sys.stderr,
+        )
 
 
 def command(argv: list[str] | None) -> int:
@@ -1368,6 +1849,21 @@ def command(argv: list[str] | None) -> int:
         default=3,
         help="refresh the host's own login in place when its access token has fewer days left",
     )
+    y = sub.add_parser(
+        "env-sync",
+        help="is the cloud environment's setup script the base branch's? --apply posts it (host)",
+    )
+    y.add_argument("--env", help="environment id; default: the checkout's pinned one")
+    y.add_argument(
+        "--script", help=f"the setup script's path; default: {' or '.join(SETUP_SCRIPTS)}"
+    )
+    y.add_argument(
+        "--base",
+        help="the base branch's ref to read the script from; default: origin's HEAD, else origin/main",
+    )
+    y.add_argument(
+        "--apply", action="store_true", help="post the base branch's file, then read it back"
+    )
     v = sub.add_parser(
         "verify", help="run a Codex or Claude verifier pass on the PR and post its report (VM)"
     )
@@ -1375,16 +1871,25 @@ def command(argv: list[str] | None) -> int:
     v.add_argument("--brief", type=Path, required=True)
     v.add_argument(
         "--harness",
-        choices=["codex", "claude"],
+        choices=["codex", "claude", "gemini"],
         default="codex",
-        help="the verifier's CLI: codex for a Claude-written PR, claude for a Codex-written one",
+        help="the verifier's CLI: codex for a Claude-written PR, claude for a Codex-written one, gemini when Codex has"
+        " no quota (exit 5: no agy login here, use a host)",
     )
-    v.add_argument("--model")
-    v.add_argument("--effort", help="Codex's reasoning effort; refused with --harness claude")
+    v.add_argument("--model", help="the model id; the harness's own config decides when unset")
+    v.add_argument(
+        "--effort",
+        help="Codex's reasoning effort, the harness's own config when unset; refused with --harness claude",
+    )
     v.add_argument(
         "--requested",
         type=float,
         help="unix seconds the lead asked for the pass, for the footer's `Seconds: start`; unknown without it",
+    )
+    v.add_argument(
+        "--no-post",
+        action="store_true",
+        help="a proof run: print the report and post no PR comment, so no verdict-like comment is left on the PR",
     )
     t = sub.add_parser(
         "thread",
@@ -1415,6 +1920,8 @@ def command(argv: list[str] | None) -> int:
             return login()
         if args.command == "seed":
             return seed(args.env, args.min_days, args.host_min_days, args.host_refresh_days)
+        if args.command == "env-sync":
+            return env_sync(args.env, args.script, args.apply, args.base)
         if args.command == "thread-exec":
             code, said = thread_exec(
                 Rpc(host_token()),
@@ -1424,11 +1931,20 @@ def command(argv: list[str] | None) -> int:
             )
             print(said, end="")
             return code
+        configured(args)
         if args.command == "thread":
             return thread_verify(
                 args.pr, args.brief, args.model, args.effort, args.thread, args.env, args.head
             )
-        return verify(args.pr, args.brief, args.model, args.effort, args.harness, args.requested)
+        return verify(
+            args.pr,
+            args.brief,
+            args.model,
+            args.effort,
+            args.harness,
+            args.requested,
+            not args.no_post,
+        )
     except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         if not args.command.startswith("thread") and not isinstance(e, Refused):
             raise
