@@ -118,6 +118,35 @@ def test_read_with_origin_down_lists_the_local_events_only(
     assert capsys.readouterr().err.count("origin not read") == 2
 
 
+def test_read_in_a_local_only_repo_warns_once(
+    clones: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, a, _ = clones
+    events.emit("lead", "y", "waiting", cwd=a)
+    git(a, "remote", "remove", "origin")
+    events.LOCAL_ONLY_WARNED.clear()
+    for _ in range(3):
+        assert [e["ref"] for e in events.read(cwd=a)] == ["refs/loop/lead/y"]
+    err = capsys.readouterr().err
+    assert err.count("no remote configured") == 1 and "origin not read" not in err
+
+
+def test_read_with_only_another_remote_warns_once(
+    clones: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, a, _ = clones
+    git(a, "remote", "rename", "origin", "upstream")
+    events.LOCAL_ONLY_WARNED.clear()
+    for _ in range(3):
+        events.read(cwd=a)
+    err = capsys.readouterr().err
+    assert err.count("no remote configured") == 1 and "origin not read" not in err
+
+
+def test_remotes_of_a_non_git_dir_reads_as_origin(tmp_path: Path) -> None:
+    assert events.remotes_of(tmp_path) == ["origin"]
+
+
 def test_beat_leaves_no_history(clones: tuple[Path, Path, Path]) -> None:
     bare, a, _ = clones
     events.emit("gate", "x", "waiting", cwd=a)

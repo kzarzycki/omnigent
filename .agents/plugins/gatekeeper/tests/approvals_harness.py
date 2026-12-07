@@ -85,6 +85,7 @@ AUTOUSE = (
     "session_fields",
     "merging",
     "reran",
+    "green_base",
 )
 
 
@@ -145,7 +146,7 @@ def refs(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
     def push(record: dict[str, Any]) -> str:
         name = approvals.record_name(record["tree"], record["command"])
         pushed[name] = {**record, "env": record.get("env", approvals.gate()[2])}
-        return approvals.RECORD_BRANCH.format(name)
+        return approvals.RECORD_REF.format(name)
 
     def read(
         held: str, command: str, env: dict[str, str], _why: list[str] | None = None
@@ -153,12 +154,14 @@ def refs(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
         found = pushed.get(approvals.record_name(held, command))
         if found is None or (found["tree"], found["command"], found["env"]) != (held, command, env):
             return None
-        ref = approvals.RECORD_BRANCH.format(approvals.record_name(held, command))
+        ref = approvals.RECORD_REF.format(approvals.record_name(held, command))
         return {**found, "exit": 0, "published": True, "ref": ref}
 
     monkeypatch.setattr(approvals, "record_ref", read)
     monkeypatch.setattr(approvals, "push_record", push)
     monkeypatch.setattr(approvals, "drop_records", lambda _heads: None)
+    # the upgrade sweep reaches origin and GitHub: only its own tests run it, on a fixture origin (#2821)
+    monkeypatch.setattr(approvals, "upgrade_sweep", lambda force=False: None)
     return pushed
 
 
@@ -192,6 +195,13 @@ def reran(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every head the gate reads holds the independent rerun its level asks (levels' `rerun`, #2240), instead of
     reading origin's record branches and the forge's pushes; test_approvals_rerun.py puts the real check back."""
     monkeypatch.setattr(approvals, "rerun_gap", lambda _pull, _issues, _loop: None)
+
+
+@pytest.fixture
+def green_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The base's latest push run is green, instead of read from the forge (red_base, #2565); test_approvals_red_base.py
+    puts the real read back."""
+    monkeypatch.setattr(approvals, "red_base", lambda _base, _loop=None: ([], []))
 
 
 @pytest.fixture
@@ -267,7 +277,12 @@ def session_fields(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
     GraphQL and REST, answer that the account has it, and each lookup and write is recorded here instead of reaching
     GitHub."""
     calls: list[tuple[Any, ...]] = []
-    for name in ("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "OMNIGENT_SESSION_ID", "RUNNER_SERVER_URL"):
+    for name in (
+        "OMNIGENT_RUNNER_PRIMARY_SESSION_ID",
+        "OMNIGENT_SESSION_ID",
+        "OMNIGENT_SESSION_LINK",
+        "RUNNER_SERVER_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(approvals, "unfielded", None, raising=False)
     monkeypatch.setattr(approvals, "rest_field", None, raising=False)
@@ -343,6 +358,7 @@ __all__ = [
     "git_in",
     "github",
     "graphql_answers",
+    "green_base",
     "heavy_by_run",
     "held",
     "hub",

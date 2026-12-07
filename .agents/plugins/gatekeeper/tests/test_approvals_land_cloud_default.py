@@ -21,7 +21,7 @@ def test_a_cloud_land_on_a_merge_queue_base_needs_no_land_section(
 
 
 @pytest.mark.parametrize(
-    "land", ["merge_commit_heads: [sync/*]", "where: both", "signing_key_env: KEY"]
+    "land", ["merge_commit_heads: [sync/*]", "needs: [env:loop-work]", "signing_key_env: KEY"]
 )
 def test_a_land_section_without_signed_squash_to_lands_over_rest_on_a_base_without_the_queue(
     monkeypatch: pytest.MonkeyPatch, land: str
@@ -35,29 +35,29 @@ def test_a_land_section_without_signed_squash_to_lands_over_rest_on_a_base_witho
         pass
 
 
-def test_land_where_host_still_refuses_a_cloud_session_on_a_merge_queue_base(
+def test_land_needs_forge_direct_still_refuses_a_cloud_session_on_a_merge_queue_base(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(approvals.CLOUD, "true")
-    loop = NO_LAND.replace("practice:", "land:\n  where: host\npractice:")
+    loop = NO_LAND.replace("practice:", "land:\n  needs: [net:forge-direct]\npractice:")
     with (
         pytest.raises(
             approvals.Refused,
-            match="`land.where` is `host`, so land does not run in a cloud session",
+            match="land needs net:forge-direct: cloud route claude-cloud lacks net:forge-direct",
         ),
         approvals.placed(loop, True),
     ):
         pass
 
 
-def test_where_host_names_where_even_on_a_base_without_the_queue_or_signed_squash_to(
+def test_needs_name_the_place_even_on_a_base_without_the_queue_or_signed_squash_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Adding a queue or `signed_squash_to` would not let it land, so the `where` line is the one it gets."""
+    """Adding a queue or `signed_squash_to` would not let it land, so the `needs` line is the one it gets."""
     monkeypatch.setenv(approvals.CLOUD, "true")
-    loop = NO_LAND.replace("practice:", "land:\n  where: host\npractice:")
+    loop = NO_LAND.replace("practice:", "land:\n  needs: [net:forge-direct]\npractice:")
     with (
-        pytest.raises(approvals.Refused, match="`land.where` is `host`"),
+        pytest.raises(approvals.Refused, match="land needs net:forge-direct"),
         approvals.placed(loop, False),
     ):
         pass

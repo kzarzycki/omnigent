@@ -33,14 +33,24 @@ Gate = tuple[dict[str, Any], list[tuple[int, str]]]
 REAL_GAP, REAL_PUSH = approvals.rerun_gap, approvals.push_record
 RERUN_REF = f"refs/heads/loop-gate/{TREE}-111111111111"
 RERUN_COMMIT = "c" * 40
-GATES = "risk:\n  verifier: true\nlevels:\n  high:\n    merge: gates\n"
+ON = "levels:\n  high:\n    rerun: true\n  critical:\n    rerun: true\n"  # the repo opts in (#2472: off by default)
+GATES = "risk:\n  verifier: true\nlevels:\n  high:\n    merge: gates\n    rerun: true\n"
 ASKED = "PR #7 is rated high, and `levels.high.rerun` asks an independent rerun of its selection on its head:"
 
 
+RERUN_FLOW = (
+    "on: pull_request\njobs:\n  rerun:\n    runs-on: ubuntu-latest\n    steps:\n"
+    "      - run: uv run scripts/approvals.py local-ci --record --rerun\n"
+)
+
+
 @pytest.fixture
-def forge(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def forge(gating: Gate, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """The real rerun check, on origin's rerun records (`records`, as reruns() lists them) and the forge's newest push
-    to each branch (`pushes`, by ref), the head's tree TREE."""
+    to each branch (`pushes`, by ref), the head's tree TREE. The repo has the workflow that pushes a rerun record
+    (#2473 names its absence: test_approvals_rerun_workflow.py)."""
+    Path(".github/workflows").mkdir(parents=True)
+    Path(".github/workflows/rerun.yml").write_text(RERUN_FLOW)
     state: dict[str, Any] = {"records": [], "pushes": {}}
     monkeypatch.setattr(approvals, "rerun_gap", REAL_GAP)
     monkeypatch.setattr(approvals, "tree_of", lambda _commit: TREE)
@@ -187,7 +197,7 @@ def test_each_level_takes_its_own_rerun_option(
     gating: Gate, forge: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     state, _ = gating
-    policy(GATES + "    rerun: false\n")
+    policy(GATES.replace("rerun: true", "rerun: false"))
     state["pull"] = judged_pr(judging("low — fine"), labels=("risk:high",))
     assert check_merge(capsys) == (0, [])
     policy("risk:\n  verifier: true\nlevels:\n  low:\n    rerun: true\n")
@@ -272,6 +282,33 @@ def test_rerun_goes_with_record_alone(
     policy("loop:\n  head_proof:\n    status: gate-ui\n    env:\n      - GATE_UI\n")
     assert approvals.main(argv) == 1
     assert "--rerun goes with --record alone" in capsys.readouterr().out
+
+
+def test_two_reruns_on_one_tree_both_publish_and_are_listed(
+    repo: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3256: a second rerun of one tree and command pushes under its own name, and reruns() lists both."""
+    monkeypatch.setattr(approvals, "push_record", REAL_PUSH)
+    repo["loop"]("# Loop\n")
+    head = repo["head"]()
+    held = git_in(repo["work"], "rev-parse", "HEAD^{tree}").strip()
+    rerun = {
+        "head": head,
+        "tree": held,
+        "command": f"{approvals.RERUN_VAR}=1 mise run check",
+        "env": {approvals.RERUN_VAR: "1"},
+        "time": "2026-01-01T00:00:00Z",
+    }
+    first, second = approvals.push_record(rerun), approvals.push_record(rerun)
+    assert first != second
+    for ref in (first, second):
+        assert approvals.RECORD_NAME.fullmatch(ref.rsplit("/", 1)[1])
+    listed = {ref for ref, _ in approvals.reruns(held)}
+    assert listed == {first, second}
+    # a worker's record keeps its one deterministic name
+    worker = rerun | {"command": "mise run check", "env": {}}
+    assert approvals.push_record(worker) == approvals.push_record(worker)
 
 
 def test_reruns_lists_only_the_rerun_records_on_origin(
@@ -364,33 +401,20 @@ def brief(
 ) -> list[str]:
     """`brief 7`'s `- Rerun:` lines under a loop.md with `settings`."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(approvals, "pull_request", lambda _n: pull(body="Closes #12.\n"))
+    monkeypatch.setattr(
+        approvals, "pull_request", lambda _n: pull(body="Closes #12.\nSpec deviations: none\n")
+    )
     monkeypatch.setattr(approvals, "merge_base", lambda base, head: "b" * 40)
     monkeypatch.setattr(approvals, "project", lambda: (None, loop_md(settings)))
     assert approvals.main(["brief", "7"]) == 0
     return [line for line in capsys.readouterr().out.splitlines() if line.startswith("- Rerun:")]
 
 
-def test_with_no_ci_the_verifiers_brief_says_to_start_the_rerun_session(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    [line] = brief("loop:\n  ci: false\n", monkeypatch, tmp_path, capsys)
-    assert line.startswith(
-        "- Rerun: this repo has no CI, and gatekeeper.md's `levels` asks an independent rerun for a high or critical"
-        " head; where the head rates so (your own `Risk: high` makes it high), start a fresh cloud session that runs `uv run "
-    )
-    assert line.endswith(
-        f"approvals.py local-ci --record --rerun` on a clean checkout of {HEAD} and returns the commit of the record"
-        " branch it pushed, then write `Rerun: <that commit>` in your report, since `check merge` refuses that head"
-        " without it"
-    )
-
-
-def test_with_ci_or_no_level_asking_a_rerun_the_brief_says_nothing_of_it(
+def test_the_brief_says_nothing_of_a_rerun_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert brief("", monkeypatch, tmp_path, capsys) == []
-    off = "loop:\n  ci: false\nlevels:\n  high:\n    rerun: false\n  critical:\n    rerun: false\n"
+    off = "levels:\n  high:\n    rerun: false\n  critical:\n    rerun: false\n"
     assert brief(off, monkeypatch, tmp_path, capsys) == []
 
 
@@ -470,7 +494,7 @@ def test_no_push_goes_with_rerun(gating: Gate, capsys: pytest.CaptureFixture[str
 
 REPORT = f"""# Review
 
-Verifier: claude, same-family, pass 1
+Verifier: claude, pass 1
 
 ## Criteria
 
@@ -526,32 +550,6 @@ def test_report_json_names_the_rerun_and_a_malformed_line_is_refused(
     assert json.loads(capsys.readouterr().out)["rerun"] == RERUN_COMMIT
     assert approvals.main(["report", str(report_file(tmp_path, rerun="the CI one"))]) == 1
     assert "write `Rerun: <commit>`, the full commit" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(
-    ("settings", "risk", "rerun", "warned"),
-    [
-        ("loop:\n  ci: false\n", "high — a gate change", None, True),
-        ("loop:\n  ci: false\n", "high — a gate change", RERUN_COMMIT, False),
-        ("loop:\n  ci: false\n", "low — fine", None, False),
-        ("", "high — a gate change", None, False),
-        ("loop:\n  ci: false\nlevels:\n  high:\n    rerun: false\n", "high — x", None, False),
-    ],
-    ids=["no-ci-high-unnamed", "named", "low", "with-ci", "rerun-off"],
-)
-def test_report_warns_on_a_high_risk_report_naming_no_rerun_where_there_is_no_ci(
-    gating: Gate,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    settings: str,
-    risk: str,
-    rerun: str | None,
-    warned: bool,
-) -> None:
-    policy(settings)
-    assert approvals.main(["report", str(report_file(tmp_path, risk, rerun))]) == 0
-    err = capsys.readouterr().err
-    assert ("names no `Rerun: <commit>`" in err) is warned
 
 
 # --- fix round 1: check rerun applies check merge's exemptions (C4) ---
@@ -641,21 +639,6 @@ def test_a_head_no_verdict_covers_asks_its_review_not_its_rerun(
     assert not any(ASKED in line for line in out)
 
 
-def test_a_far_brief_names_the_rerun_script_on_the_verifiers_host(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(approvals, "pull_request", lambda _n: pull(body="Closes #12.\n"))
-    monkeypatch.setattr(approvals, "merge_base", lambda base, head: "b" * 40)
-    monkeypatch.setattr(approvals, "project", lambda: (None, loop_md("loop:\n  ci: false\n")))
-    root = Path(approvals.__file__).resolve().parents[4]
-    monkeypatch.setattr(approvals, "toplevel", lambda: root)
-    assert approvals.main(["brief", "7", "--far", "/there/repo"]) == 0
-    [line] = [l for l in capsys.readouterr().out.splitlines() if l.startswith("- Rerun:")]
-    script = "/there/repo/tmp/loop/pr7-v1-tree/gatekeeper/skills/gatekeeper/scripts/approvals.py"
-    assert f"`uv run {script} local-ci --record --rerun`" in line
-
-
 SKILLS = Path(__file__).resolve().parents[2]
 
 
@@ -664,33 +647,13 @@ def flat(path: str) -> str:
 
 
 def test_the_skills_state_the_option_its_defaults_and_the_report_line() -> None:
-    loop_skill = flat("loop/skills/engineering-loop/SKILL.md")
-    assert (
-        "gatekeeper.md `levels.<level>.rerun` is on (by default `high` and `critical`)"
-        in loop_skill
-    )
-    assert "(the gatekeeper skill's policy.md, Independent rerun)" in loop_skill
+    # the loop's line reaching the lead is tests/test_loop_rule_registry.py's independent-rerun
     policy_md = (SKILLS / "gatekeeper/skills/gatekeeper/policy.md").read_text()
-    assert "    rerun: false   # the worker's record is the proof\n" in policy_md
-    assert policy_md.count("    rerun: true") == 2
-    assert "`low` {policy, gates, rerun false}" in policy_md
+    assert policy_md.count("    rerun: false") == 3 and "    rerun: true" not in policy_md
+    assert "`rerun` false at every level" in policy_md
     assert "## Independent rerun" in policy_md
     gate_skill = flat("gatekeeper/skills/gatekeeper/SKILL.md")
     assert "after the `Head:` line, a line `Rerun: <commit>`" in gate_skill
-
-
-def test_verdict_warns_as_report_does_and_still_posts(
-    reviewing: list[tuple[Any, ...]],
-    gating: Gate,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    state, _ = gating
-    policy("loop:\n  ci: false\n")
-    state["pull"] = judged_pr()
-    assert approvals.main(["verdict", "7", str(report_file(tmp_path, "high — a gate change"))]) == 0
-    assert "names no `Rerun: <commit>`" in capsys.readouterr().err
-    assert any(call[0] == "review" for call in reviewing)
 
 
 # --- fix round 2: check rerun writes nothing (C6) ---
@@ -721,7 +684,7 @@ def test_check_rerun_records_no_approval_and_still_answers(
     """Under the workflow's read-only token an approval record is refused: `check rerun` never tries it, and prints
     its `rerun:` line."""
     state, comments = gating
-    policy(GATES + "loop:\n  owner: octocat\n")
+    policy(GATES)
     tried: list[tuple[Any, ...]] = []
 
     def refused(*args: Any) -> None:
@@ -744,7 +707,7 @@ def test_check_rerun_records_no_approval_and_still_answers(
 def test_the_read_only_adoption_is_the_same_decision_without_the_write(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    loop = loop_md("loop:\n  owner: octocat\n")
+    loop = loop_md()
     recorded: list[tuple[Any, ...]] = []
     monkeypatch.setattr(approvals, "approve", lambda *args: recorded.append(args))
     spec = owners_label_after_the_edit()
@@ -761,3 +724,14 @@ def test_the_read_only_adoption_is_the_same_decision_without_the_write(
     capsys.readouterr()
     assert approvals.adopting([spec], loop, record=False) == [spec]
     assert (recorded, capsys.readouterr().out) == ([], "")
+
+
+def test_every_level_defaults_to_no_rerun() -> None:
+    """#2472: a repo opts in once a workflow pushes the rerun record, so a default never needs one."""
+    for loop in (loop_md(), loop_md("spec:\n  auto: true\n"), loop_md("risk:\n  verifier: true\n")):
+        assert {level: rules["rerun"] for level, rules in approvals.levels(loop).items()} == {
+            "low": False,
+            "high": False,
+            "critical": False,
+        }
+    assert approvals.levels(loop_md(ON))["high"]["rerun"] is True

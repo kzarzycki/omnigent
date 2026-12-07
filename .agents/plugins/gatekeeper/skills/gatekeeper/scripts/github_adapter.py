@@ -42,7 +42,9 @@ def denied(text: str) -> None:
 WRITE = {"admin", "maintain", "write"}
 
 
-NOTE = "id url author { login } body createdAt lastEditedAt isMinimized viewerCanMinimize"
+NOTE = (
+    "id url author { __typename login } body createdAt lastEditedAt isMinimized viewerCanMinimize"
+)
 
 
 SPECCED = f"number state body createdAt lastEditedAt labels(first: 50) {{ nodes {{ name }} }} comments(last: 100) {{ totalCount nodes {{ {NOTE} }} }}"
@@ -57,8 +59,8 @@ EVENTS = """timelineItems(last: 100, itemTypes: [LABELED_EVENT, ASSIGNED_EVENT])
   ... on AssignedEvent { createdAt assignee { ... on User { login } ... on Bot { login } } } } }"""
 
 
-# an issue with its author and its native parent (an epic), which spec_policy() reads, its assignees and events
-ISSUE = f"{SPECCED} author {{ login }} parent {{ {SPECCED} }} {ASSIGNEES} {EVENTS}"
+# an issue with its author and its native parent (an epic), which spec_policy() and stale_label() read, its assignees and events
+ISSUE = f"{SPECCED} author {{ login }} parent {{ {SPECCED} {EVENTS} }} {ASSIGNEES} {EVENTS}"
 
 
 # a PR's review threads, which PULL reads and rest_threads() asks for alone where GitHub's REST has none
@@ -67,11 +69,11 @@ THREADS = "reviewThreads(first: 100) { totalCount nodes { isResolved comments(fi
 
 PULL = f"""id number url title isCrossRepository author {{ __typename login }} {ASSIGNEES} state isDraft mergeable autoMergeRequest {{ enabledAt }} isInMergeQueue body baseRefName baseRefOid headRefName headRefOid baseRepository {{ nameWithOwner defaultBranchRef {{ name }} }} labels(first: 50) {{ nodes {{ name }} }} comments(last: 100) {{ totalCount nodes {{ {NOTE} }} }}
   files(first: 100) {{ totalCount nodes {{ path changeType additions deletions }} }} latestReviews(first: 100) {{ nodes {{ state author {{ login }} }} }}
-  reviews(last: 100) {{ totalCount nodes {{ author {{ login }} state body submittedAt commit {{ oid }} }} }}
+  reviews(last: 100) {{ totalCount nodes {{ author {{ login }} state body submittedAt commit {{ oid }} comments(first: 100) {{ nodes {{ body }} }} }} }}
   {THREADS}
   authored: commits(first: 100) {{ totalCount nodes {{ commit {{ author {{ user {{ login }} }} committer {{ user {{ login }} }} }} }} }}
   timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {{ nodes {{ __typename
-    ... on LabeledEvent {{ createdAt label {{ name }} }} ... on ReadyForReviewEvent {{ createdAt }} }} }}
+    ... on LabeledEvent {{ createdAt actor {{ __typename login }} label {{ name }} }} ... on ReadyForReviewEvent {{ createdAt }} }} }}
   mergeQueueEntry {{ state position headCommit {{ committedDate checkSuites {{ totalCount }} }} }}
   removals: timelineItems(last: 50, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {{ nodes {{
     ... on RemovedFromMergeQueueEvent {{ reason createdAt beforeCommit {{ oid }} }} }} }}
@@ -695,7 +697,8 @@ def rest_issue(number: int) -> dict[str, Any] | None:
     if "pull_request" in found:
         return None
     try:
-        parent = rest_specced(rest(f"repos/{{owner}}/{{repo}}/issues/{number}/parent"))
+        parent_raw = rest(f"repos/{{owner}}/{{repo}}/issues/{number}/parent")
+        parent = rest_specced(parent_raw) | {"timelineItems": rest_timeline(parent_raw["number"])}
     except subprocess.CalledProcessError as exc:
         if "HTTP 404" not in (exc.stderr or ""):
             raise
@@ -858,6 +861,18 @@ def rest_pull(pr: int) -> dict[str, Any]:
             "body": review.get("body") or "",
             "submittedAt": review.get("submitted_at"),
             "commit": {"oid": review.get("commit_id") or ""},
+            # a verifier's findings are its inline comments (verdict), which the gate reads for the ids a spec approval
+            # closes; another review's are no finding, so its call is spared
+            "comments": {
+                "nodes": [
+                    {"body": comment.get("body") or ""}
+                    for comment in rest_pages(
+                        f"pulls/{pr}/reviews/{review['id']}/comments?per_page=100"
+                    )
+                ]
+                if review.get("id") and (review.get("body") or "").startswith("Verifier (")
+                else []
+            },
         }
         for review in rest_pages(f"pulls/{pr}/reviews?per_page=100")
     ]
@@ -1139,9 +1154,7 @@ def read_required(base: str) -> Required:
     except subprocess.CalledProcessError as error:
         if "(HTTP 403)" not in (error.stderr or "") or PLAN_LIMIT not in error.stderr:
             raise
-        print(
-            f"GitHub enforces no rules on {base} here (its plan has none): land's proofs are the only gate"
-        )
+        print(f"GitHub enforces no rules on {base} here (its plan has none)")
         rulesets = ""
     protection = gh(
         "api",
@@ -1149,8 +1162,10 @@ def read_required(base: str) -> Required:
         "--jq",
         ".protection.required_status_checks.contexts // [] | .[]",
     )
-    queue = [word for word in rulesets.split() if word.startswith(":merge_queue")]
-    found = Required(set((rulesets + protection).split()) - set(queue))
+    # one context per line: a called workflow's check is `<caller job> / <called job>`, spaces and all (#3246)
+    lines = rulesets.splitlines() + protection.splitlines()
+    queue = [line for line in lines if line.startswith(":merge_queue")]
+    found = Required(set(lines) - set(queue))
     if queue:
         found.queue = queue[0].rpartition(":")[2]
     return found
@@ -1281,6 +1296,21 @@ def set_issue_field(issue: str, field: str, text: str) -> None:
 
 # the REST version whose issues carry `issue_field_values`, the one GitHub's issue field docs name
 FIELDS_VERSION = "X-GitHub-Api-Version: 2026-03-10"
+
+
+def issue_field_database_id(name: str) -> int | None:
+    """The database id, the one REST writes by, of the repository's text issue field `name`, read over GraphQL (`fullDatabaseId`) where an
+    issue holds no value yet; None when the account defines no such field or GitHub gives no database id."""
+    # checked against GitHub's schema: IssueFieldText has no `databaseId`; its `fullDatabaseId` (a string) is the id
+    # REST shows as `issue_field_id` and writes by
+    query = (
+        "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {"
+        " issueFields(first: 100) { nodes { ... on IssueFieldText { name fullDatabaseId } } } } }"
+    )
+    found = _graphql(query)
+    fields = ((found.get("issueFields") or {}).get("nodes")) or []
+    ids = [field["fullDatabaseId"] for field in fields if field and field.get("name") == name]
+    return int(ids[0]) if ids and ids[0] is not None else None
 
 
 def rest_has_issue_field(name: str) -> bool:
@@ -1580,6 +1610,13 @@ def default_branch() -> str:
     return found
 
 
+def repo_settings() -> dict[str, Any]:
+    """The repository's settings `check setup` reads: `allow_auto_merge`, True or False, or None where GitHub shows the
+    caller none (it leaves the key out for an account without write access)."""
+    found = rest("repos/{owner}/{repo}")
+    return {"allow_auto_merge": found.get("allow_auto_merge")}
+
+
 def ready(number: int, undo: bool = False) -> None:
     """Mark PR #number ready for review, or with `undo` back to draft: over GraphQL, else the draft routes a cloud
     session's proxy serves."""
@@ -1630,17 +1667,18 @@ PROXY_UNATTACHED = "not enabled for this session"
 
 def merge_refusal(number: int, stderr: str | None) -> str | None:
     """What to do when the proxy refused PR #number's REST merge, None for any other error (a 409 or 422 is a stale
-    head or a conflict). A path rule is per session or environment, so attaching the repo can't lift it: the land
-    runs from a host checkout. A repo the session has no access to is the one `add_repo` fixes. Whether a proxy will
+    head or a conflict). A path rule may lift once the repo is attached with push access, and a host checkout lands
+    it either way: both routes are named. A repo the session has no access to is the one `add_repo` fixes. Whether a proxy will
     refuse can't be told without a write, so this only maps the answer."""
     text = " ".join((stderr or "").split())
     if "HTTP 403" not in text:
         return None
     if PROXY_PATH in text:
         return (
-            f"PR #{number}: this cloud session's proxy refuses the merge call for this repo ({text}); it is a path rule,"
-            " and attaching the repo does not lift it. Run `land` from a host checkout of the repo (a clone of it on"
-            " a machine whose own GitHub login merges), where the same PR lands at the same head"
+            f"PR #{number}: this cloud session's proxy refuses the merge call for this repo ({text}); it is a path rule"
+            ' that may lift once the repo is attached with push access (`add_repo`, `access: "push"`). Attach it and land'
+            " again, or run `land` from a host checkout of the repo (a clone of it on a machine whose own GitHub login"
+            " merges), where the same PR lands at the same head"
         )
     if PROXY_UNATTACHED in text:
         return (
@@ -1847,6 +1885,20 @@ def job_log(job: int) -> str:
     return gh("api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs")
 
 
+def flaky_issue_ids() -> set[str]:
+    """The test ids of the open issues titled `Flaky: <test id>` (engineering-loop's Flaky tests): the loop's own
+    record of a test that passed only on a retry."""
+    out = gh(
+        "issue", "list", "--state", "open", "--search", "Flaky: in:title",
+        "--json", "title", "--limit", "200", "--jq", ".[].title",
+    )  # fmt: skip
+    return {
+        title.split(":", 1)[1].strip()
+        for title in out.splitlines()
+        if title.startswith("Flaky:") and title.split(":", 1)[1].strip()
+    }
+
+
 def commit_tree(sha: str) -> str:
     """Commit `sha`'s tree SHA."""
     return gh("api", f"repos/{{owner}}/{{repo}}/commits/{sha}", "--jq", ".commit.tree.sha").strip()
@@ -1947,6 +1999,7 @@ forge = Port(
     "open_heads",
     "required_checks",
     "default_branch",
+    "repo_settings",
     "viewer",
     "writer",
     "github_repo",
@@ -1962,6 +2015,7 @@ forge = Port(
     "run_artifact",
     "compare",
     "job_log",
+    "flaky_issue_ids",
     "commit_tree",
     "repo_tags",
     "tag_tree",

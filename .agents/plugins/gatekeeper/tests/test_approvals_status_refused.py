@@ -32,10 +32,8 @@ def refused(
     hub: dict[str, list[dict[str, Any]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> dict[str, Any]:
-    """`mergify` with `loop.delegate: all`, where every status write is refused as the proxy refuses it; `tried` holds
+    """`mergify`, where every status write is refused as the proxy refuses it; `tried` holds
     each (head, context) attempted, and `hub` stays empty."""
-    loop = mergify["work"] / "docs" / "agents" / "loop.md"
-    loop.write_text(add(loop.read_text(), "loop", "delegate: all\n"))
     tried: list[tuple[str, str]] = []
 
     def post(head: str, context: str, description: str, state: str = "success") -> None:
@@ -47,10 +45,8 @@ def refused(
     return mergify
 
 
-def delegate(number: int, head: str, *more: str) -> int:
-    return approvals.main(
-        ["approve", "merge", str(number), "--head", head, "--by", "delegate", *more]
-    )
+def give(number: int, head: str, *more: str) -> int:
+    return approvals.main(["approve", "merge", str(number), "--head", head, *more])
 
 
 def handed(state: dict[str, Any], number: int) -> list[str]:
@@ -85,17 +81,17 @@ def test_a_refused_owner_status_leaves_the_record_as_the_go(
     hub: dict[str, list[dict[str, Any]]],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The delegate's go with the `owner` status refused: the record names the head, `check merge` reads the go from
+    """An approver's go with the `owner` status refused: the record names the head, `check merge` reads the go from
     it, and the hand-over that follows queues the PR by label and record, with no status written anywhere."""
     head = risky(refused, 7)
-    assert delegate(7, head) == 0
+    assert give(7, head) == 0
     out = capsys.readouterr().out
     assert f"the `owner` status on {head} was not written, GitHub refused it" in out
-    assert f"PR #7: the delegate's go is on {head}" in out
+    assert f"PR #7: the approver's go is on {head}" in out
     assert (head, "owner") in refused["tried"] and hub == {}
     # the go is read from the record alone
     assert approvals.main(["check", "merge", "7"]) == 0
-    assert f"PR #7: the go on {head} is the delegate's" in capsys.readouterr().out
+    assert f"PR #7: the go on {head} is an approver's" in capsys.readouterr().out
     # and the hand-over went through on the record
     assert "loop:queued" in labels_of(refused, 7)
     [record] = handed(refused, 7)
@@ -134,7 +130,7 @@ def test_a_record_go_on_a_stale_head_is_refused(
     """A go recorded on one head carries nothing to a head with a change of its own: `check merge` and `land` wait for
     a go on the new head, and nothing is handed over for it."""
     old = risky(refused, 7)
-    assert delegate(7, old) == 0
+    assert give(7, old) == 0
     refused["pulls"][7]["labels"]["nodes"] = [
         each for each in refused["pulls"][7]["labels"]["nodes"] if each["name"] != "loop:queued"
     ]
@@ -142,24 +138,24 @@ def test_a_record_go_on_a_stale_head_is_refused(
     capsys.readouterr()
     assert approvals.main(["check", "merge", "7"]) == 3
     out = capsys.readouterr().out
-    assert "waits for the owner's go on its head" in out and f"--head {new}" in out
+    assert "waits for an approver's go on its head" in out and f"--head {new}" in out
     code, lines = refused["land"]("7")
     assert code == 3, lines
     assert "loop:queued" not in labels_of(refused, 7)
     assert [approvals.fields(each)["head"] for each in handed(refused, 7)] == [old]
     # the go is refused on the old head too, since the PR's head moved
-    assert delegate(7, old) == 1
+    assert give(7, old) == 1
 
 
 def record_note(head: str, login: str, marked: bool = True) -> dict[str, Any]:
-    """The delegate's merge record on `head` as a comment by `login`, with the `Status: refused` line when `marked`."""
-    lines = f"Approved: merge\nBy: delegate\nHead: {head}" + (
+    """An approver's merge record on `head` as a comment by `login`, with the `Status: refused` line when `marked`."""
+    lines = f"Approved: merge\nBy: owner\nHead: {head}" + (
         f"\n{approvals.UNSTATUSED}" if marked else ""
     )
     return {
         "id": f"IC_{login}_{marked}",
         "author": {"login": login},
-        "body": approvals.fold(approvals.VOICED["delegate"], f"Go to merge {head[:7]}.", lines),
+        "body": approvals.fold(approvals.VOICED["owner"], f"Go to merge {head[:7]}.", lines),
         "createdAt": "2026-10-01T09:00:00Z",
         "lastEditedAt": None,
         "isMinimized": False,
@@ -178,10 +174,10 @@ def test_a_record_by_a_stranger_is_no_go(
     nodes.append(record_note(head, "stranger"))
     capsys.readouterr()
     assert approvals.main(["check", "merge", "7"]) == 3
-    assert "waits for the owner's go on its head" in capsys.readouterr().out
+    assert "waits for an approver's go on its head" in capsys.readouterr().out
     nodes.append(record_note(head, "colleague"))
     assert approvals.main(["check", "merge", "7"]) == 0
-    assert f"PR #7: the go on {head} is the delegate's" in capsys.readouterr().out
+    assert f"PR #7: the go on {head} is an approver's" in capsys.readouterr().out
 
 
 def test_a_record_without_the_refused_line_is_no_go_alone(
@@ -192,21 +188,7 @@ def test_a_record_without_the_refused_line_is_no_go_alone(
     refused["pulls"][7]["comments"]["nodes"].append(record_note(head, "loop", marked=False))
     capsys.readouterr()
     assert approvals.main(["check", "merge", "7"]) == 3
-    assert "waits for the owner's go on its head" in capsys.readouterr().out
-
-
-def test_a_record_only_delegate_go_ends_with_the_delegation(
-    refused: dict[str, Any], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Into the default branch the delegate's record-only go counts only while `loop.delegate: all` holds, as its
-    status would."""
-    head = risky(refused, 7)
-    assert delegate(7, head) == 0
-    assert approvals.main(["check", "merge", "7"]) == 0
-    monkeypatch.setattr(approvals, "delegation", lambda _policy: "feature")
-    capsys.readouterr()
-    assert approvals.main(["check", "merge", "7"]) == 3
-    assert "waits for the owner's go on its head" in capsys.readouterr().out
+    assert "waits for an approver's go on its head" in capsys.readouterr().out
 
 
 def test_a_refused_withdrawal_takes_back_a_go_its_status_gave(
@@ -217,21 +199,21 @@ def test_a_refused_withdrawal_takes_back_a_go_its_status_gave(
     """A go given where statuses could be written (its `owner` success on the head), withdrawn from a cloud session
     whose status write is refused: the `Withdrawn: merge` record, newer than the status, takes the go back."""
     head = risky(refused, 7)
-    assert delegate(7, head) == 0
+    assert give(7, head) == 0
     hub[head] = [
         {
             "context": "owner",
             "state": "success",
-            "description": f"The delegate's go on {head[:12]}{approvals.DELEGATED}",
+            "description": f"The approver's go on {head[:12]}",
             "creator": {"login": "loop"},
             "created_at": "2026-09-30T09:00:00Z",  # before the fake's comments
         }
     ]
     assert approvals.main(["check", "merge", "7"]) == 0
-    assert delegate(7, head, "--withdraw") == 0
+    assert give(7, head, "--withdraw") == 0
     capsys.readouterr()
     assert approvals.main(["check", "merge", "7"]) == 3
-    assert "waits for the owner's go on its head" in capsys.readouterr().out
+    assert "waits for an approver's go on its head" in capsys.readouterr().out
 
 
 def test_a_withdrawal_record_takes_the_go_back(
@@ -239,13 +221,13 @@ def test_a_withdrawal_record_takes_the_go_back(
 ) -> None:
     """With the statuses refused, the newer `Withdrawn: merge` record on the head withdraws the go its record gave."""
     head = risky(refused, 7)
-    assert delegate(7, head) == 0
+    assert give(7, head) == 0
     assert approvals.main(["check", "merge", "7"]) == 0
-    assert delegate(7, head, "--withdraw") == 0
+    assert give(7, head, "--withdraw") == 0
     assert (head, "owner") in refused["tried"][1:]
     capsys.readouterr()
     assert approvals.main(["check", "merge", "7"]) == 3
-    assert "waits for the owner's go on its head" in capsys.readouterr().out
+    assert "waits for an approver's go on its head" in capsys.readouterr().out
 
 
 def test_a_status_on_the_head_still_decides_alone(
@@ -256,19 +238,19 @@ def test_a_status_on_the_head_still_decides_alone(
     """An `owner` status written where statuses could be (a host) decides over every record older than it: a failing
     one withdraws the go the record gave."""
     head = risky(refused, 7)
-    assert delegate(7, head) == 0
+    assert give(7, head) == 0
     hub[head] = [
         {
             "context": "owner",
             "state": "failure",
-            "description": f"The delegate withdrew their go on {head[:12]}",
+            "description": f"The approver withdrew their go on {head[:12]}",
             "creator": {"login": "loop"},
             "created_at": "2026-10-02T09:00:00Z",  # after the fake's comments
         }
     ]
     capsys.readouterr()
     assert approvals.main(["check", "merge", "7"]) == 3
-    assert "waits for the owner's go on its head" in capsys.readouterr().out
+    assert "waits for an approver's go on its head" in capsys.readouterr().out
 
 
 def test_an_eviction_with_the_status_refused_still_leaves_the_queue(
@@ -310,7 +292,7 @@ def test_another_status_failure_still_stops(
 
     monkeypatch.setattr(approvals, "post_status", down)
     head = risky(mergify, 7)
-    assert approvals.main(["approve", "merge", "7", "--head", head, "--by", "owner"]) != 0
+    assert approvals.main(["approve", "merge", "7", "--head", head]) != 0
     assert not notes_on(mergify, 7, approvals.VOICED["owner"])
 
 

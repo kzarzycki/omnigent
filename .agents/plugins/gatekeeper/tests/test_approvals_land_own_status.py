@@ -102,3 +102,21 @@ def test_head_proof_refuses_land_as_its_status() -> None:
     loop = settings_md("loop:\n  head_proof:\n    status: land\n    env: []\n")
     with pytest.raises(approvals.Refused, match="`head_proof.status` is 'land'"):
         approvals.head_proof(loop)
+
+
+def stale_approvals(lands: dict[str, Any]) -> None:
+    """The head carries `loop:approvals` red, written before the approval the record now holds (#3043)."""
+    nodes = lands["pulls"][7]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+    nodes["nodes"] = [
+        {"name": "loop:approvals", "conclusion": "FAILURE", "completedAt": "2026-01-01T00:00:00Z"}
+    ]
+
+
+def test_a_stale_loop_approvals_status_does_not_hold_a_land_the_record_clears(
+    lands: dict[str, Any], land_required: None
+) -> None:
+    lands["open"](7, {"7.txt": "7\n"})
+    stale_approvals(lands)
+    code, lines = lands["land"]("7")
+    assert code == 0, lines
+    assert merged_after_land_status(lands)
