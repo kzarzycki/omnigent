@@ -121,24 +121,26 @@ function bannerCopy(
   selfUpdates: boolean,
 ): { title: string; body: string } {
   const command = selfUpdates ? null : update.command;
+  const current = update.current_label ?? update.current;
+  const target = update.target_label ?? update.target;
   const how = command
     ? `Run this on ${host.name} to update it.`
     : `Update ${host.name} to continue.`;
   if (update.required) {
     return {
       title: `${host.name} must update to start new sessions.`,
-      body: `It runs ${update.current}; this server requires ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions are not affected."}`,
+      body: `It runs ${current}; this server requires ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions are not affected."}`,
     };
   }
   if (update.minimum && update.required_from) {
     return {
       title: `${host.name} must update by ${requiredFromLabel(update.required_from)}.`,
-      body: `It runs ${update.current}; from that date new sessions need ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions will keep running."}`,
+      body: `It runs ${current}; from that date new sessions need ${update.minimum} or newer. ${how}${selfUpdates ? "" : " Running sessions will keep running."}`,
     };
   }
   return {
-    title: `Omnigent ${update.target} is available for ${host.name}.`,
-    body: `It runs ${update.current}. ${
+    title: `Omnigent ${target} is available for ${host.name}.`,
+    body: `It runs ${current}. ${
       command
         ? `Run this on ${host.name} to get the latest fixes. Running sessions finish first.`
         : `Update ${host.name} to get the latest fixes.`

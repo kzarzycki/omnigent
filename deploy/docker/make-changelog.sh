@@ -17,5 +17,14 @@ if [ -n "$since" ]; then
 else
   log_args=(-n 200 "$until")
 fi
+release_version() {
+  local tags stable
+  tags=$(git tag --points-at "$1" --list 'v*-mine.*')
+  stable=$(printf '%s\n' "$tags" | grep -v -e '-next$' -e '^$' | sort -V | tail -n 1 || true)
+  if [ -n "$stable" ]; then echo "$stable"; else printf '%s\n' "$tags" | grep -v '^$' | sort -V | tail -n 1 || true; fi
+}
 git log --first-parent --format='%H%x09%s' "${log_args[@]}" |
-  jq -R -s '{commits: (split("\n") | map(select(length > 0) | split("\t") | {sha: .[0], title: (.[1:] | join("\t"))}))}'
+  while IFS=$'\t' read -r sha title; do
+    printf '%s\t%s\t%s\n' "$sha" "$(release_version "$sha")" "$title"
+  done |
+  jq -R -s '{commits: (split("\n") | map(select(length > 0) | split("\t") | {sha: .[0], title: (.[2:] | join("\t"))} + (if .[1] != "" then {version: .[1]} else {} end)))}'
