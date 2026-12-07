@@ -1789,6 +1789,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return False, None
             return True, row[0]
 
+    def get_conversation_parent_ids(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, str | None]:
+        """Return ``conversation_id -> parent_conversation_id`` in batched Core queries."""
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        if not unique_ids:
+            return {}
+        ws = current_workspace_id()
+        spellings: dict[str, list[str]] = {}
+        for cid in unique_ids:
+            spellings.setdefault(normalize_uuid(cid) or cid, []).append(cid)
+        result: dict[str, str | None] = {}
+        with self._conv_session("select_conversation_parent_ids") as session:
+            for batch in batched(unique_ids, 500):
+                rows = session.execute(
+                    select(SqlConversation.id, SqlConversation.parent_conversation_id).where(
+                        SqlConversation.workspace_id == ws,
+                        SqlConversation.id.in_(batch),
+                    )
+                ).all()
+                for row_id, parent_id in rows:
+                    key = normalize_uuid(row_id) or row_id
+                    for caller_id in spellings.get(key, (row_id,)):
+                        result[caller_id] = parent_id
+        return result
+
     def find_conversation_by_external_session_id(
         self,
         external_session_id: str,
@@ -2449,7 +2475,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, include_detail_blobs: bool = True
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -2464,7 +2492,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations(
+                [row.id for row in rows], include_detail_blobs=include_detail_blobs
+            )
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
@@ -5687,45 +5717,81 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
     def list_spawn_tree_usage(
-        self, root_conversation_id: str, *, limit: int
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
     ) -> PagedList[SpawnTreeUsage]:
-        """Walk the root index for ids and parents, then read usage by those ids."""
-        with self._conv_session("list_spawn_tree_usage") as session:
-            members = session.execute(
-                select(SqlConversation.id, SqlConversation.parent_conversation_id)
+        """Walk the root index for ids, parents, and usage without ORM/label hydration."""
+        ws = current_workspace_id()
+        if self._conv_engine is self._engine:
+            query = (
+                select(
+                    SqlConversation.id,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversationMetadata.session_usage,
+                )
+                .outerjoin(
+                    SqlConversationMetadata,
+                    (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                    & (SqlConversationMetadata.id == SqlConversation.id),
+                )
                 .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.workspace_id == ws,
                     SqlConversation.root_conversation_id == root_conversation_id,
                 )
-                .order_by(SqlConversation.id)
-                .limit(limit + 1)
-            ).all()
-        has_more = len(members) > limit
-        members = members[:limit]
-        usage_by_id: dict[str, str | None] = {}
-        if members:
-            with self._session("list_spawn_tree_usage") as session:
-                usage_by_id = {
-                    str(row.id): row.session_usage
-                    for row in session.execute(
-                        select(
-                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                        ).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_([row.id for row in members]),
-                        )
-                    ).all()
-                }
-        rows = [
-            SpawnTreeUsage(
-                id=str(row.id),
-                parent_conversation_id=(
-                    str(row.parent_conversation_id) if row.parent_conversation_id else None
-                ),
-                session_usage=json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {},
             )
-            for row in members
-        ]
+            if after is not None:
+                query = query.where(SqlConversation.id > after)
+            with self._conv_session("list_spawn_tree_usage") as session:
+                joined = session.execute(query.order_by(SqlConversation.id).limit(limit + 1)).all()
+            has_more = len(joined) > limit
+            joined = joined[:limit]
+            rows = [
+                SpawnTreeUsage(
+                    id=str(row.id),
+                    parent_conversation_id=(
+                        str(row.parent_conversation_id) if row.parent_conversation_id else None
+                    ),
+                    session_usage=json.loads(row.session_usage) if row.session_usage else {},
+                )
+                for row in joined
+            ]
+        else:
+            conv_query = select(SqlConversation.id, SqlConversation.parent_conversation_id).where(
+                SqlConversation.workspace_id == ws,
+                SqlConversation.root_conversation_id == root_conversation_id,
+            )
+            if after is not None:
+                conv_query = conv_query.where(SqlConversation.id > after)
+            with self._conv_session("list_spawn_tree_usage") as session:
+                members = session.execute(
+                    conv_query.order_by(SqlConversation.id).limit(limit + 1)
+                ).all()
+            has_more = len(members) > limit
+            members = members[:limit]
+            usage_by_id: dict[str, str | None] = {}
+            if members:
+                with self._session("list_spawn_tree_usage") as session:
+                    for id_batch in batched([row.id for row in members], 500):
+                        for meta_row in session.execute(
+                            select(
+                                SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                            ).where(
+                                SqlConversationMetadata.workspace_id == ws,
+                                SqlConversationMetadata.id.in_(id_batch),
+                            )
+                        ).all():
+                            usage_by_id[str(meta_row.id)] = meta_row.session_usage
+            rows = [
+                SpawnTreeUsage(
+                    id=str(row.id),
+                    parent_conversation_id=(
+                        str(row.parent_conversation_id) if row.parent_conversation_id else None
+                    ),
+                    session_usage=(
+                        json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {}
+                    ),
+                )
+                for row in members
+            ]
         return PagedList(
             data=rows,
             first_id=rows[0].id if rows else None,
@@ -8849,6 +8915,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             return list(
                 session.scalars(query.order_by(SqlSessionSubscription.target_id).limit(limit))
             )
+
+    def list_session_subscription_settings(
+        self, subscriber_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[SessionSubscription]:
+        """One page of the subscriptions *subscriber_id* holds. See base class."""
+        row = SqlSessionSubscription
+        query = select(row.target_id, row.quiet_seconds).where(
+            row.workspace_id == current_workspace_id(), row.subscriber_id == subscriber_id
+        )
+        if after is not None:
+            query = query.where(row.target_id > after)
+        with self._session("list_session_subscription_settings") as session:
+            return [
+                SessionSubscription(subscriber_id, item.target_id, item.quiet_seconds)
+                for item in session.execute(query.order_by(row.target_id).limit(limit))
+            ]
 
     def list_session_subscribers(
         self, target_id: str, *, after: str | None = None, limit: int = 100

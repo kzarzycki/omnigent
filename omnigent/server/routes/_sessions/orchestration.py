@@ -162,9 +162,9 @@ from omnigent.runtime.policies.approval import (
 from omnigent.runtime.policies.builder import (
     _sum_subtree_usage,
     ancestor_ids_from_tree,
-    load_session_tree,
     load_session_usage,
-    load_session_usage_and_tree,
+    load_session_usage_and_spawn_tree,
+    load_session_usage_tree,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.question_card import ANSWER_LINE_PREFIX
@@ -1668,7 +1668,7 @@ def _publish_subtree_cost_to_ancestors(
         behind that its remaining callers already depend on.
     :returns: None.
     """
-    tree = load_session_tree(
+    tree = load_session_usage_tree(
         session_id,
         conv_store,
         conv.root_conversation_id if conv is not None else None,
@@ -1676,7 +1676,9 @@ def _publish_subtree_cost_to_ancestors(
     _publish_ancestor_subtree_costs(tree, session_id)
 
 
-def _publish_ancestor_subtree_costs(tree: list[Conversation], session_id: str) -> None:
+def _publish_ancestor_subtree_costs(
+    tree: Sequence[Conversation | SpawnTreeUsage], session_id: str
+) -> None:
     """
     Publish each ancestor's subtree cost from an already-loaded spawn tree.
 
@@ -2979,7 +2981,7 @@ async def _publish_relay_session_usage(
                 context_labels,
             )
     subtree_usage, usage_tree = await asyncio.to_thread(
-        load_session_usage_and_tree,
+        load_session_usage_and_spawn_tree,
         session_id,
         conversation_store,
     )
@@ -3572,7 +3574,7 @@ async def _persist_external_session_usage(
     # itself, so this equals own cost — one indexed tree query per flush. The
     # caller's row supplies the root so the tree scan needs no extra row read.
     subtree_usage, tree = await asyncio.to_thread(
-        load_session_usage_and_tree,
+        load_session_usage_and_spawn_tree,
         session_id,
         conversation_store,
         root_conversation_id=conv.root_conversation_id if conv is not None else None,

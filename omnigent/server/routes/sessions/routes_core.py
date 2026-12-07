@@ -202,6 +202,7 @@ from omnigent.server.routes._sessions.helpers import (
     _delete_stored_session_bundle_after_failure,
     _discovery_key,
     _enforce_filesystem_attachment_policy,
+    _fast_json_response,
     _filesystem_attachment_in_history,
     _forward_session_change_to_runner,
     _get_runner_client,
@@ -2838,7 +2839,7 @@ def register_core_routes(
         include_live_status: bool = Query(default=True),
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> Response:
         """
         Return a session snapshot: identity, status, and committed
         items.
@@ -2959,7 +2960,7 @@ def register_core_routes(
             session_live_state.reconcile_pending_count(
                 conv.id, conv.pending_elicitation_count, runner_id=conv.runner_id
             )
-        return snapshot
+        return _fast_json_response(snapshot, headers=dict(response.headers))
 
     @router.get(
         "/sessions/{session_id}/labels",
@@ -3071,7 +3072,7 @@ def register_core_routes(
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
         host_id: str | None = Query(default=None),
         updated_after: int | None = Query(default=None, ge=0),
-    ) -> dict[str, Any]:
+    ) -> Response:
         """
         List sessions with cursor-based pagination.
 
@@ -3392,22 +3393,23 @@ def register_core_routes(
         # single-session snapshot, the WS stream, and the /health poll, not
         # from list rows. Skipping it here removes the session-connectivity
         # and hosts-table queries from every GET /v1/sessions.
-        result = PaginatedList(
-            data=[
+        result = {
+            "object": "list",
+            "data": [
                 {
-                    **item.model_dump(exclude_none=True),
+                    **item.model_dump(mode="json", exclude_none=True),
                     # Explicit null: "nothing recorded" stays distinct from a missing key.
                     "input_tokens": item.input_tokens,
                     "output_tokens": item.output_tokens,
                 }
                 for item in items
             ],
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
-        ).model_dump()
-        result["page_boundary"] = reads.page_boundary
-        return result
+            "first_id": page.first_id,
+            "last_id": page.last_id,
+            "has_more": page.has_more,
+            "page_boundary": reads.page_boundary,
+        }
+        return _fast_json_response(result)
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],
@@ -4160,7 +4162,7 @@ def register_core_routes(
         session_id: str,
         body: UpdateSessionRequest,
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> Response:
         """
         Update a session's mutable fields. When ``runner_id`` is
         provided, this is the mutable affinity primitive for the Alpha
@@ -4189,8 +4191,12 @@ def register_core_routes(
         if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
             live_change = _live_settings_change(session_id)
             async with live_change.lock:
-                return await _update_session(request, session_id, body, include_usage, live_change)
-        return await _update_session(request, session_id, body, include_usage)
+                snapshot = await _update_session(
+                    request, session_id, body, include_usage, live_change
+                )
+            return _fast_json_response(snapshot)
+        snapshot = await _update_session(request, session_id, body, include_usage)
+        return _fast_json_response(snapshot)
 
     async def _update_session(
         request: Request,
@@ -4266,19 +4272,20 @@ def register_core_routes(
             required_level = LEVEL_MANAGE
         else:
             required_level = LEVEL_EDIT
-        await _require_access(
+        access = await _require_access_and_level(
             user_id, session_id, required_level, permission_store, conversation_store
         )
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.
-        await asyncio.to_thread(
-            require_named_source_private,
-            request,
-            user_id,
-            conversation_store,
-            permission_store,
-        )
+        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+            await asyncio.to_thread(
+                require_named_source_private,
+                request,
+                user_id,
+                conversation_store,
+                permission_store,
+            )
         running_children_on_archive: list[Conversation] = []
         if body.archived is True:
             await asyncio.to_thread(
@@ -4601,7 +4608,9 @@ def register_core_routes(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
 
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        conv = access.conversation
+        if conv is None:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
         previous_runner_id = conv.runner_id
@@ -4891,9 +4900,8 @@ def register_core_routes(
                         request.app.state.runner_session_initializer,
                     )
         else:
-            conv = conv_for_collaboration_mode
-            if conv is None:
-                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv_for_collaboration_mode is not None:
+                conv = conv_for_collaboration_mode
             if conv is None:
                 raise _session_not_found()
             if conv.agent_id is None:
@@ -5047,34 +5055,58 @@ def register_core_routes(
                         agent_store=agent_store,
                         conversation_store=conversation_store,
                     )
-        update_result = await asyncio.to_thread(
-            conversation_store.update_conversation_with_changes,
-            session_id,
-            title=body.title,
-            reasoning_effort=None if clear_effort else effort,
-            _unset_reasoning_effort=clear_effort,
-            model_override=None if clear_model else model_override,
-            _unset_model_override=clear_model,
-            cost_control_mode_override=None if clear_cost_control else cost_control_mode_override,
-            _unset_cost_control_mode_override=clear_cost_control,
-            subagent_routing_override=(
-                None if clear_subagent_routing else subagent_routing_override
-            ),
-            _unset_subagent_routing_override=clear_subagent_routing,
-            # Owner opt-in for workspace-file browsing. Presence is the signal:
-            # an omitted field leaves it unchanged; True/False set or clear it.
-            share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
-            terminal_launch_args=terminal_launch_args,
-            label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
-            ),
+        has_conversation_field_update = (
+            body.title is not None
+            or clear_effort
+            or effort is not None
+            or clear_model
+            or model_override is not None
+            or clear_cost_control
+            or cost_control_mode_override is not None
+            or clear_subagent_routing
+            or subagent_routing_override is not None
+            or set_share_workspace
+            or terminal_launch_args is not None
+            or (defer_side_settings and (clear_effort or effort is not None))
         )
-        if update_result is None:
-            raise _session_not_found()
-        updated = update_result.conversation
-        effort_changed = update_result.reasoning_effort_changed
+        if has_conversation_field_update:
+            update_result = await asyncio.to_thread(
+                conversation_store.update_conversation_with_changes,
+                session_id,
+                title=body.title,
+                reasoning_effort=None if clear_effort else effort,
+                _unset_reasoning_effort=clear_effort,
+                model_override=None if clear_model else model_override,
+                _unset_model_override=clear_model,
+                cost_control_mode_override=(
+                    None if clear_cost_control else cost_control_mode_override
+                ),
+                _unset_cost_control_mode_override=clear_cost_control,
+                subagent_routing_override=(
+                    None if clear_subagent_routing else subagent_routing_override
+                ),
+                _unset_subagent_routing_override=clear_subagent_routing,
+                # Owner opt-in for workspace-file browsing. Presence is the signal:
+                # an omitted field leaves it unchanged; True/False set or clear it.
+                share_workspace_files=(
+                    body.share_workspace_files if set_share_workspace else None
+                ),
+                terminal_launch_args=terminal_launch_args,
+                label_updates=(
+                    {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
+                    if defer_side_settings and (clear_effort or effort is not None)
+                    else None
+                ),
+            )
+            if update_result is None:
+                raise _session_not_found()
+            updated = update_result.conversation
+            effort_changed = update_result.reasoning_effort_changed
+        else:
+            if conv is None:
+                raise _session_not_found()
+            updated = conv
+            effort_changed = False
         saved = live_change.position() if live_change is not None else 0
         if body.silent:
             # An active live change orders this write against its own when refused.
@@ -5467,24 +5499,84 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
-        level = await _get_permission_level(user_id, session_id, permission_store)
         # PATCH callers consume only the snapshot's scalar fields (clients
         # hydrate transcripts via GET /sessions/{id}/items), so skip the
-        # items read — it dominated this response's size and build time.
+        # items read and consolidate the post-write snapshot reads into one
+        # shared_read_scope checkout reusing the caller's resolved access level.
+        host_store = getattr(request.app.state, "host_store", None)
+        sandbox_config = getattr(request.app.state, "sandbox_config", None)
+
+        def _read_patch_snapshot() -> tuple[Conversation, Agent | None, bool, SnapshotReads]:
+            with shared_read_scope():
+                fresh_conv = conversation_store.get_conversation(session_id)
+                if fresh_conv is None:
+                    raise _session_not_found()
+                agent: Agent | None = None
+                if fresh_conv.agent_id is not None:
+                    try:
+                        agent = agent_store.get(fresh_conv.agent_id)
+                    except Exception:
+                        rollback_shared_reads()
+                        _logger.warning(
+                            "Agent row read failed on patch snapshot for session=%s",
+                            session_id,
+                            exc_info=True,
+                            extra={"session_id": session_id},
+                        )
+                has_root_grant = (
+                    permission_store is not None and fresh_conv.parent_conversation_id is None
+                )
+                side_chat_ok = (
+                    _side_chat_allowed_sync(
+                        user_id,
+                        fresh_conv,
+                        known_user_grant_level=access.user_grant_level,
+                    )
+                    if has_root_grant
+                    else _side_chat_allowed_sync(user_id, fresh_conv)
+                )
+                known_viewer_is_owner = (
+                    (access.user_grant_level == LEVEL_OWNER) if has_root_grant else None
+                )
+                extras = read_snapshot_extras(
+                    fresh_conv,
+                    conversation_store,
+                    include_items=False,
+                    include_usage=include_usage,
+                    liveness_lookup=liveness_lookup,
+                    host_store=host_store,
+                    sandbox_config=sandbox_config,
+                    include_host_for_resume=True,
+                    include_pending_elicitations=True,
+                    permission_store=permission_store,
+                    viewer_id=user_id,
+                    include_families=True,
+                    known_viewer_is_owner=known_viewer_is_owner,
+                )
+                return fresh_conv, agent, side_chat_ok, extras
+
+        fresh_conv, fresh_agent, side_chat_ok, extras = await asyncio.to_thread(
+            _read_patch_snapshot
+        )
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
-            level,
+            access.level,
             agent_store,
             agent_cache,
+            conversation=fresh_conv,
+            agent=fresh_agent,
             liveness_lookup=liveness_lookup,
             include_items=False,
             include_usage=include_usage,
             runner_exit_reports=runner_exit_reports,
+            host_store=host_store,
+            sandbox_config=sandbox_config,
             viewer_id=user_id,
             request=request,
+            prefetched=extras,
         )
-        snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
+        snapshot.side_chat_allowed = side_chat_ok
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────
