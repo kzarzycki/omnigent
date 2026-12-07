@@ -311,6 +311,8 @@ def test_the_servers_export_drops_an_excluded_sessions_spans_and_logs(
     included = sqlalchemy_store.create_conversation()
     host_off = sqlalchemy_store.create_conversation()
     telemetry.set_session_export_filter(lambda session_id: export_excluded(session_id, store))
+    # Exported, and cached, until its host reports otherwise.
+    tracer.start_span("before the host reported", attributes={"session.id": host_off.id}).end()
     # The host's runner reported this session's repository excluded.
     response = httpx.Response(201, json={"harness_telemetry_enabled": False})
     record_host_harness_telemetry(host_off, response, sqlalchemy_store)
@@ -338,9 +340,24 @@ def test_the_servers_export_drops_an_excluded_sessions_spans_and_logs(
     log_sessions = sessions_of(
         [dict(record.log_record.attributes or {}) for record in logs.get_finished_logs()]
     )
-    assert span_sessions == [included.id] * 3 + [None]
+    assert span_sessions == [host_off.id] + [included.id] * 3 + [None]
     assert log_sessions == [included.id, included.id, None]
-    assert store.reads == 3  # once per session, however many records
+    assert store.reads == 4  # once per session, and again once its host reported
+
+
+def test_a_failed_exclusion_check_drops_the_record(server_export) -> None:
+    from omnigent.runtime import telemetry
+
+    tracer, _logger, spans, _logs = server_export
+
+    def unreadable(_session_id: str) -> bool:
+        raise RuntimeError("database unavailable")
+
+    telemetry.set_session_export_filter(unreadable)
+    tracer.start_span("GET", attributes={"session.id": "conv_unknown"}).end()
+    tracer.start_span("startup").end()
+
+    assert [span.name for span in spans.get_finished_spans()] == ["startup"]
 
 
 def test_without_a_setting_the_servers_export_drops_nothing(
