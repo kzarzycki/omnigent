@@ -750,6 +750,8 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     :param last_seen: Wall-clock baseline in seconds.
     :param unread: Whether the session is explicitly flagged unread.
     """
+    from omnigent.server.hot_read_cache import bump_live_state_generation
+
     key = _discovery_key(user_id)
     _read_last_seen.setdefault(key, {})[session_id] = last_seen
     if unread:
@@ -758,6 +760,7 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
         unread_set = _read_explicit_unread.get(key)
         if unread_set is not None:
             unread_set.discard(session_id)
+    bump_live_state_generation(session_id)
 
 
 def _prune_session_read_state(session_id: str) -> None:
@@ -2434,6 +2437,41 @@ def _resolve_harness(*args: Any, **kwargs: Any) -> str | None:
     return _facade._resolve_harness(*args, **kwargs)
 
 
+def try_resolve_harness_cached(
+    conv: Conversation | None,
+    *,
+    agent_cache: AgentCache | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
+    agent: Agent | None = None,
+) -> tuple[bool, str | None]:
+    """Non-blocking cache-only fast path for :func:`_resolve_harness`.
+
+    Returns ``(True, harness)`` when the harness can be resolved purely from
+    in-memory state without touching disk or stores, or ``(False, None)`` on a
+    cache miss (or when ``sessions._resolve_harness`` has been patched).
+    """
+    from omnigent.server.routes import sessions as _facade
+
+    if _facade._resolve_harness is not _resolve_harness_impl:
+        return False, None
+    if conv is None:
+        return True, None
+    if conv.harness_override:
+        return True, conv.harness_override
+    if conv.agent_id is None:
+        return True, None
+    resolved_agent = agents_by_id.get(conv.agent_id) if agents_by_id is not None else agent
+    if resolved_agent is None or resolved_agent.id != conv.agent_id:
+        return False, None
+    if not resolved_agent.bundle_location:
+        return True, None
+    if agent_cache is None or not hasattr(type(agent_cache), "try_get_cached_harness"):
+        return False, None
+    return agent_cache.try_get_cached_harness(
+        resolved_agent.id, resolved_agent.bundle_location, conv.sub_agent_name
+    )
+
+
 def _resolve_harness_impl(
     conv: Conversation | None,
     *,
@@ -2490,6 +2528,13 @@ def _resolve_harness_impl(
             return None
         if agent_cache is None:
             agent_cache = get_agent_cache()
+        try_cached_harness = getattr(type(agent_cache), "try_get_cached_harness", None)
+        if try_cached_harness is not None:
+            hit, cached_harness = agent_cache.try_get_cached_harness(
+                agent.id, agent.bundle_location, conv.sub_agent_name
+            )
+            if hit:
+                return cached_harness
         spec = agent_cache.load_spec(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
         )
@@ -2507,7 +2552,12 @@ def _resolve_harness_impl(
         harness = (
             executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
         )
-        return canonicalize_harness(harness) or harness
+        resolved = canonicalize_harness(harness) or harness
+        if hasattr(type(agent_cache), "cache_harness"):
+            agent_cache.cache_harness(
+                agent.id, agent.bundle_location, conv.sub_agent_name, resolved
+            )
+        return resolved
     # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
     except (
         KeyError,
@@ -2522,6 +2572,12 @@ def _resolve_harness_impl(
         OmnigentError,
         ExtractionError,
     ):
+        if (
+            agent is not None
+            and agent_cache is not None
+            and hasattr(type(agent_cache), "record_spec_load_failure")
+        ):
+            agent_cache.record_spec_load_failure(agent.id, agent.bundle_location)
         return None
 
 
@@ -6120,6 +6176,7 @@ async def _persist_session_status_error_labels(
     owner_runner_id: str | None = None,
     agent_name: str | None = None,
     item_id: str | None = None,
+    existing_labels: Mapping[str, str] | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -6170,6 +6227,13 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: "",
         }
     )
+    if (
+        error is None
+        and existing_labels is not None
+        and not any(existing_labels.get(key) for key in updates)
+    ):
+        # All error labels are already empty/absent; skip a redundant 9-row DB upsert.
+        return
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001

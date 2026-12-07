@@ -1184,3 +1184,32 @@ def test_loads_resolve_no_root_and_warm_loads_resolve_nothing(
     assert resolved == []
     assert again.spec is first.spec
     assert again.workdir == first.workdir
+
+
+def test_harness_memoization_negative_cache_and_invalidation(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+) -> None:
+    """Harness memoization and negative spec-load caching stay consistent across updates."""
+    loc_v1 = "agent-h/v1"
+    loc_v2 = "agent-h/v2"
+    _store_bundle(artifact_store, loc_v1)
+
+    assert agent_cache.try_get_cached_harness("agent-h", loc_v1, None) == (False, None)
+    agent_cache.cache_harness("agent-h", loc_v1, None, "claude-sdk")
+    assert agent_cache.try_get_cached_harness("agent-h", loc_v1, None) == (True, "claude-sdk")
+    # Bundle-location change misses until re-cached.
+    assert agent_cache.try_get_cached_harness("agent-h", loc_v2, None) == (False, None)
+
+    # Negative cache suppresses repeated failed loads for missing bundles.
+    agent_cache.record_spec_load_failure("agent-missing", "missing/loc")
+    assert agent_cache.try_get_cached_harness("agent-missing", "missing/loc", None) == (True, None)
+
+    # Replacing or evicting clears stale positive and negative harness entries.
+    agent_cache.evict("agent-h")
+    agent_cache.evict("agent-missing")
+    assert agent_cache.try_get_cached_harness("agent-h", loc_v1, None) == (False, None)
+    assert agent_cache.try_get_cached_harness("agent-missing", "missing/loc", None) == (
+        False,
+        None,
+    )

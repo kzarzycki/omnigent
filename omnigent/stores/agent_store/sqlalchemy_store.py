@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import builtins
+import threading
+import weakref
 from typing import cast
 
-from sqlalchemy import CursorResult, and_, asc, case, desc, or_, select, update
+from sqlalchemy import CursorResult, Engine, and_, asc, case, desc, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,7 +29,22 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
+from omnigent.server.hot_read_cache import TtlLruCache
 from omnigent.stores.agent_store import _UNSET, AgentStore
+
+_LIVE_AGENT_STORES_LOCK = threading.Lock()
+_LIVE_AGENT_STORES: weakref.WeakSet[SqlAlchemyAgentStore] = weakref.WeakSet()
+
+
+def invalidate_agent_cache_for_engine(engine: Engine, agent_id: str) -> None:
+    """Evict *agent_id* from all live agent stores sharing *engine*."""
+    key = (current_workspace_id(), agent_id)
+    with _LIVE_AGENT_STORES_LOCK:
+        stores = [store for store in _LIVE_AGENT_STORES if store._engine is engine]
+    for store in stores:
+        store._agent_cache.invalidate(key)
+        store._agent_many_cache.invalidate(key)
+
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later
@@ -88,6 +105,37 @@ class SqlAlchemyAgentStore(AgentStore):
             self._conv_engine,
             query_name_prefix="omnigent.agent_store",
         )
+        self._agent_cache: TtlLruCache[tuple[int, str], Agent] = TtlLruCache(max_entries=2048)
+        self._agent_many_cache: TtlLruCache[tuple[int, str], Agent] = TtlLruCache(max_entries=2048)
+        with _LIVE_AGENT_STORES_LOCK:
+            _LIVE_AGENT_STORES.add(self)
+
+    def _invalidate_agent(self, agent_id: str) -> None:
+        ws_id = current_workspace_id()
+        key = (ws_id, agent_id)
+        with _LIVE_AGENT_STORES_LOCK:
+            stores = [store for store in _LIVE_AGENT_STORES if store._engine is self._engine]
+        for store in stores:
+            store._agent_cache.invalidate(key)
+            store._agent_many_cache.invalidate(key)
+
+    def try_get_cached(self, agent_id: str) -> Agent | None:
+        """Non-blocking cache lookup for :meth:`get`, returning ``None`` on miss."""
+        hit, value = self._agent_cache.get((current_workspace_id(), agent_id))
+        return value if hit else None
+
+    def try_get_many_cached(self, agent_ids: builtins.list[str]) -> dict[str, Agent] | None:
+        """Non-blocking cache lookup for :meth:`get_many` when every id hits."""
+        if not agent_ids:
+            return {}
+        if not self._agent_many_cache.enabled:
+            return None
+        ws_id = current_workspace_id()
+        unique_ids = list(dict.fromkeys(agent_ids))
+        hits, misses = self._agent_many_cache.get_many([(ws_id, aid) for aid in unique_ids])
+        if misses:
+            return None
+        return {aid: hits[(ws_id, aid)] for aid in unique_ids}
 
     def _session_id_for_agent(self, agent_id: str) -> str | None:
         """
@@ -177,7 +225,9 @@ class SqlAlchemyAgentStore(AgentStore):
             session.add(row)
             return sql_agent_to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "create_agent", write)
+        created = run_write_transaction(self._session_immediate, "create_agent", write)
+        self._invalidate_agent(agent_id)
+        return created
 
     def get(self, agent_id: str) -> Agent | None:
         """
@@ -187,9 +237,15 @@ class SqlAlchemyAgentStore(AgentStore):
             e.g. ``"agent_abc123"``.
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
+        ws_id = current_workspace_id()
+        key = (ws_id, agent_id)
+        hit, cached = self._agent_cache.get(key)
+        if hit:
+            return cached
+        gen = self._agent_cache.generation()
         with shared_read_scope():
             with self._session("select_agent_by_id") as session:
-                row = session.get(SqlAgent, (current_workspace_id(), agent_id))
+                row = session.get(SqlAgent, key)
                 if row is None:
                     return None
             # For session-scoped agents, derive the owning conversation id
@@ -198,7 +254,9 @@ class SqlAlchemyAgentStore(AgentStore):
             session_id: str | None = None
             if row.kind == encode_agent_kind("user"):
                 session_id = self._session_id_for_agent(agent_id)
-            return sql_agent_to_entity(row, session_id=session_id)
+            entity = sql_agent_to_entity(row, session_id=session_id)
+            self._agent_cache.put(key, entity, generation=gen)
+            return entity
 
     def get_by_name(self, name: str) -> Agent | None:
         """
@@ -293,14 +351,29 @@ class SqlAlchemyAgentStore(AgentStore):
         """Batch-fetch agents in the current workspace, omitting missing ids."""
         if not agent_ids:
             return {}
+        ws_id = current_workspace_id()
+        unique_ids = list(dict.fromkeys(agent_ids))
+        hits, miss_keys = self._agent_many_cache.get_many([(ws_id, aid) for aid in unique_ids])
+        result = {key[1]: agent for key, agent in hits.items()}
+        if not miss_keys:
+            return result
+        miss_ids = [key[1] for key in miss_keys]
+        gen = self._agent_many_cache.generation()
         with self._session("load_agents") as session:
             rows = session.execute(
                 select(SqlAgent).where(
-                    SqlAgent.workspace_id == current_workspace_id(),
-                    SqlAgent.id.in_(agent_ids),
+                    SqlAgent.workspace_id == ws_id,
+                    SqlAgent.id.in_(miss_ids),
                 )
             ).scalars()
-            return {row.id: sql_agent_to_entity(row) for row in rows}
+            fetched = {row.id: sql_agent_to_entity(row) for row in rows}
+        if fetched:
+            self._agent_many_cache.put_many(
+                {(ws_id, aid): agent for aid, agent in fetched.items()},
+                generation=gen,
+            )
+            result.update(fetched)
+        return result
 
     def get_names(self, agent_ids: builtins.list[str]) -> dict[str, str]:
         """
@@ -316,14 +389,23 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         if not agent_ids:
             return {}
+        ws_id = current_workspace_id()
+        unique_ids = list(dict.fromkeys(agent_ids))
+        hits, miss_keys = self._agent_many_cache.get_many([(ws_id, aid) for aid in unique_ids])
+        result = {key[1]: agent.name for key, agent in hits.items()}
+        if not miss_keys:
+            return result
+        miss_ids = [key[1] for key in miss_keys]
         with self._session("select_agent_names") as session:
             rows = session.execute(
                 select(SqlAgent.id, SqlAgent.name).where(
-                    SqlAgent.workspace_id == current_workspace_id(),
-                    SqlAgent.id.in_(agent_ids),
+                    SqlAgent.workspace_id == ws_id,
+                    SqlAgent.id.in_(miss_ids),
                 )
             ).all()
-            return {row.id: row.name for row in rows}
+            for row in rows:
+                result[row.id] = row.name
+            return result
 
     def update(
         self,
@@ -386,6 +468,7 @@ class SqlAlchemyAgentStore(AgentStore):
             return session.get(SqlAgent, (current_workspace_id(), agent_id))
 
         row = run_write_transaction(self._session_immediate, "update_agent", write)
+        self._invalidate_agent(agent_id)
         if row is None:
             return None
         # Reverse lookup targets the AP DB — see _session_id_for_agent.
@@ -455,6 +538,7 @@ class SqlAlchemyAgentStore(AgentStore):
             return session.get(SqlAgent, (current_workspace_id(), expected.id))
 
         row = run_write_transaction(self._session_immediate, "edit_agent_configuration", write)
+        self._invalidate_agent(expected.id)
         if row is None:
             return None
         session_id = (
@@ -479,7 +563,9 @@ class SqlAlchemyAgentStore(AgentStore):
             session.delete(row)
             return True
 
-        return run_write_transaction(self._session_immediate, "delete_agent", write)
+        deleted = run_write_transaction(self._session_immediate, "delete_agent", write)
+        self._invalidate_agent(agent_id)
+        return deleted
 
     @property
     def supports_user_agents(self) -> bool:
@@ -521,7 +607,9 @@ class SqlAlchemyAgentStore(AgentStore):
             session.add(row)
             return sql_agent_to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "create_user_agent", write)
+        created = run_write_transaction(self._session_immediate, "create_user_agent", write)
+        self._invalidate_agent(agent_id)
+        return created
 
     def list_user_agents(
         self,

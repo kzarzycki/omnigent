@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
+import weakref
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -18,11 +20,16 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
+from omnigent.server.hot_read_cache import TtlLruCache
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
     CommentStore,
     serialize_comment_anchor,
 )
+from omnigent.util.uuid import normalize_uuid
+
+_LIVE_COMMENT_STORES_LOCK = threading.Lock()
+_LIVE_COMMENT_STORES: weakref.WeakSet[SqlAlchemyCommentStore] = weakref.WeakSet()
 
 
 def _to_entity(row: SqlComment) -> Comment:
@@ -74,6 +81,21 @@ class SqlAlchemyCommentStore(CommentStore):
             query_name_prefix="omnigent.comment_store",
             immediate=True,
         )
+        self._fingerprints_cache: TtlLruCache[tuple[int, str], CommentsFingerprint | None] = (
+            TtlLruCache(max_entries=4096)
+        )
+        with _LIVE_COMMENT_STORES_LOCK:
+            _LIVE_COMMENT_STORES.add(self)
+
+    def _invalidate_fingerprints(self, conversation_id: str) -> None:
+        ws_id = current_workspace_id()
+        norm = normalize_uuid(conversation_id) or conversation_id
+        with _LIVE_COMMENT_STORES_LOCK:
+            stores = [s for s in _LIVE_COMMENT_STORES if s._engine is self._engine]
+        for store in stores:
+            store._fingerprints_cache.invalidate((ws_id, conversation_id))
+            if norm != conversation_id:
+                store._fingerprints_cache.invalidate((ws_id, norm))
 
     def get(self, comment_id: str, conversation_id: str) -> Comment | None:
         """Fetch a single comment by id, scoped to a conversation. See base class for contract."""
@@ -123,7 +145,9 @@ class SqlAlchemyCommentStore(CommentStore):
             session.add(row)
             return _to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "insert_comment", write)
+        comment = run_write_transaction(self._session_immediate, "insert_comment", write)
+        self._invalidate_fingerprints(conversation_id)
+        return comment
 
     def list_for_conversation(
         self,
@@ -191,7 +215,10 @@ class SqlAlchemyCommentStore(CommentStore):
                 row.updated_at = updated_at
             return _to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "update_comment", write)
+        updated = run_write_transaction(self._session_immediate, "update_comment", write)
+        if updated is not None:
+            self._invalidate_fingerprints(conversation_id)
+        return updated
 
     def delete(self, comment_id: str, conversation_id: str) -> Comment | None:
         """Delete a single comment by id, scoped to a conversation. See base class for contract."""
@@ -204,7 +231,10 @@ class SqlAlchemyCommentStore(CommentStore):
             session.delete(row)
             return entity
 
-        return run_write_transaction(self._session_immediate, "delete_comment", write)
+        deleted = run_write_transaction(self._session_immediate, "delete_comment", write)
+        if deleted is not None:
+            self._invalidate_fingerprints(conversation_id)
+        return deleted
 
     def get_comments_fingerprints(
         self, conversation_ids: list[str]
@@ -212,23 +242,46 @@ class SqlAlchemyCommentStore(CommentStore):
         """Return per-conversation comment fingerprints. See base class for contract."""
         if not conversation_ids:
             return {}
-        stmt = (
-            select(
-                SqlComment.conversation_id,
-                func.count(SqlComment.id),
-                func.max(SqlComment.updated_at),
-            )
-            .where(
-                SqlComment.workspace_id == current_workspace_id(),
-                SqlComment.conversation_id.in_(conversation_ids),
-            )
-            .group_by(SqlComment.conversation_id)
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        ws_id = current_workspace_id()
+        norm_by_cid = {cid: normalize_uuid(cid) or cid for cid in unique_ids}
+        unique_norms = list(dict.fromkeys(norm_by_cid.values()))
+        hits, miss_keys = self._fingerprints_cache.get_many(
+            [(ws_id, norm) for norm in unique_norms]
         )
-        with self._session("select_comment_fingerprints") as session:
-            return {
-                conversation_id: CommentsFingerprint(count=count, last_updated_at=last_updated)
-                for conversation_id, count, last_updated in session.execute(stmt)
-            }
+        by_norm: dict[str, CommentsFingerprint | None] = {key[1]: val for key, val in hits.items()}
+        if miss_keys:
+            miss_norms = [key[1] for key in miss_keys]
+            gen = self._fingerprints_cache.generation()
+            stmt = (
+                select(
+                    SqlComment.conversation_id,
+                    func.count(SqlComment.id),
+                    func.max(SqlComment.updated_at),
+                )
+                .where(
+                    SqlComment.workspace_id == ws_id,
+                    SqlComment.conversation_id.in_(miss_norms),
+                )
+                .group_by(SqlComment.conversation_id)
+            )
+            fetched: dict[str, CommentsFingerprint | None] = dict.fromkeys(miss_norms)
+            with self._session("select_comment_fingerprints") as session:
+                for conversation_id, count, last_updated in session.execute(stmt):
+                    fetched[conversation_id] = CommentsFingerprint(
+                        count=count, last_updated_at=last_updated
+                    )
+            self._fingerprints_cache.put_many(
+                {(ws_id, norm): val for norm, val in fetched.items()},
+                generation=gen,
+            )
+            by_norm.update(fetched)
+        result: dict[str, CommentsFingerprint] = {}
+        for cid in unique_ids:
+            fp = by_norm.get(norm_by_cid[cid])
+            if fp is not None:
+                result[cid] = fp
+        return result
 
     def remove_conversation(self, conversation_id: str) -> None:
         """Delete all comments for a conversation. See base class for contract."""
@@ -241,3 +294,4 @@ class SqlAlchemyCommentStore(CommentStore):
             session.execute(stmt)
 
         run_write_transaction(self._session_immediate, "delete_conversation_comments", write)
+        self._invalidate_fingerprints(conversation_id)

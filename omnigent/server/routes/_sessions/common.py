@@ -54,6 +54,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.hot_read_cache import bump_live_state_generation
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     McpServerStartup,
@@ -704,7 +705,10 @@ _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(Serve
 _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 
-_session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+_session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation,
+    on_mutate_key=bump_live_state_generation,
+)
 
 
 @dataclass
@@ -737,34 +741,50 @@ _runner_status_probe_inflight: WorkspaceScopedCache[str, asyncio.Task[str | None
 _session_active_response_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
 
-_session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation,
+    on_mutate_key=bump_live_state_generation,
+)
 
 
 # Per-shell detail behind the tally above, kept sticky in lockstep with it (see
 # ``_publish_status``) so a reload/reconnect can restore it. Absent when the
 # count cache is absent, or when a runner reported only the count with no detail.
 _session_background_tasks_cache: WorkspaceScopedCache[str, list[BackgroundTaskInfo]] = (
-    WorkspaceScopedCache()
+    WorkspaceScopedCache(
+        on_mutate=bump_live_state_generation,
+        on_mutate_key=bump_live_state_generation,
+    )
 )
 
 
 # Background agents a finished claude-native turn left running, as of this
 # replica's last ``waiting`` edge. Any other status edge drops the entry.
 _session_background_agents_cache: WorkspaceScopedCache[str, list[BackgroundTaskInfo]] = (
-    WorkspaceScopedCache()
+    WorkspaceScopedCache(
+        on_mutate=bump_live_state_generation,
+        on_mutate_key=bump_live_state_generation,
+    )
 )
 
 
 # Why a running session's agent is parked on a terminal prompt, as of the last
 # status edge this replica published; ``""`` when that edge was not parked.
 # Absent when this replica has no edge, in which case the list reads the row.
-_session_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+_session_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation,
+    on_mutate_key=bump_live_state_generation,
+)
 
 
-_read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
+_read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation
+)
 
 
-_read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+_read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation
+)
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
@@ -814,14 +834,23 @@ _SESSION_UPDATES_MAX_WATCHED: int = 500
 _SHARED_DISCOVERY_KEY = "__all__"
 
 
-_session_terminal_pending_cache: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache()
+_session_terminal_pending_cache: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation,
+    on_mutate_key=bump_live_state_generation,
+)
 
 
-_session_sandbox_status_cache: WorkspaceScopedCache[str, SandboxStatus] = WorkspaceScopedCache()
+_session_sandbox_status_cache: WorkspaceScopedCache[str, SandboxStatus] = WorkspaceScopedCache(
+    on_mutate=bump_live_state_generation,
+    on_mutate_key=bump_live_state_generation,
+)
 
 
 _session_mcp_startup_cache: WorkspaceScopedCache[str, dict[str, McpServerStartup]] = (
-    WorkspaceScopedCache()
+    WorkspaceScopedCache(
+        on_mutate=bump_live_state_generation,
+        on_mutate_key=bump_live_state_generation,
+    )
 )
 
 

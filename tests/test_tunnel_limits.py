@@ -94,22 +94,30 @@ def test_runner_server_silence_allows_pings_and_reconnect_within_grace() -> None
     )
 
 
-def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
+def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Every key is an option uvicorn accepts, carrying the budget's value.
 
     Built into a real ``uvicorn.Config`` so a renamed or dropped uvicorn option
     fails here rather than at a launcher's first boot.
     """
+    monkeypatch.delenv("OMNIGENT_WS_PER_MESSAGE_DEFLATE", raising=False)
     kwargs = uvicorn_tunnel_kwargs()
     assert kwargs == {
         "ws_max_size": RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         "ws_ping_interval": TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ws_ping_timeout": TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        "ws_per_message_deflate": False,
     }
     config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
     assert config.ws_max_size == RUNNER_TUNNEL_MAX_MESSAGE_BYTES
     assert config.ws_ping_interval == TUNNEL_KEEPALIVE_PING_INTERVAL_S
     assert config.ws_ping_timeout == TUNNEL_KEEPALIVE_PING_TIMEOUT_S
+    assert config.ws_per_message_deflate is False
+
+    monkeypatch.setenv("OMNIGENT_WS_PER_MESSAGE_DEFLATE", "1")
+    assert uvicorn_tunnel_kwargs()["ws_per_message_deflate"] is True
 
 
 def test_deprecated_runner_path_reexports_the_same_objects() -> None:

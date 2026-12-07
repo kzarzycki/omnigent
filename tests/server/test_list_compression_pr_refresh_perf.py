@@ -250,6 +250,8 @@ async def test_list_and_get_conversations_defer_detail_blobs(
     from omnigent.db.db_models import SqlConversationMetadata
 
     monkeypatch.setattr(PullRequestRefresher, "request", lambda _self, _sid: None)
+    # Cold-SQL deferral assertions require cache misses across list/get/route reads.
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
     sid = await _create_session(auth_client, title="with-blobs")
     store = SqlAlchemyConversationStore(db_uri)
     store.set_session_usage(sid, {"total_tokens": 123})

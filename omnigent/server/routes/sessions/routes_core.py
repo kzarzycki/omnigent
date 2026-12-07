@@ -10,11 +10,13 @@ import re
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import Any
+from typing import Any, cast
 
 import httpx
+import pydantic_core
 from fastapi import (
     APIRouter,
     Depends,
@@ -33,10 +35,13 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
     generate_file_id,
+    get_db_write_generation,
+    get_structural_db_write_generation,
     rollback_shared_reads,
     shared_read_scope,
 )
@@ -85,6 +90,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.policies.builder import try_load_session_usage_cached
 from omnigent.server import open_questions, session_live_state
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -101,6 +107,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
+    admin_view_enabled,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -112,6 +119,13 @@ from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.harness_telemetry import harness_telemetry_launch
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.hot_read_cache import (
+    AsyncResponseCache,
+    get_conv_live_state_generation,
+    get_global_live_state_generation,
+    get_live_state_generation,
+    hot_read_cache_ttl_s,
+)
 from omnigent.server.machine_access import refuse_machine_request
 from omnigent.server.model_block_list import (
     current_model_block_list,
@@ -129,6 +143,7 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
+    try_require_access_and_level_cached,
 )
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
@@ -250,12 +265,14 @@ from omnigent.server.routes._sessions.helpers import (
     reconcile_orphaned_running_status,
     restore_seed_origin,
     stamp_seed_origin,
+    try_resolve_harness_cached,
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
     SnapshotReads,
     _best_effort_stop,
     _build_session_list_item,
+    _build_session_list_item_dict,
     _build_session_response,
     _cancel_pending_archive_stop,
     _create_session_from_bundle,
@@ -314,6 +331,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
+from omnigent.server.session_families import try_project_families_cached
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_orchestration import (
     require_archive_no_running_children,
@@ -323,6 +341,7 @@ from omnigent.server.session_orchestration import (
     require_owned_session,
 )
 from omnigent.server.session_recaps import STATUS_BY_KEY, STATUS_LINE_KEY
+from omnigent.server.session_updates_hub import SessionUpdatesHub, serialize_ws_frame
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -698,6 +717,36 @@ class _SessionPageReads:
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
 
 
+@dataclasses.dataclass
+class _CachedListRowMeta:
+    """Immutable enrichment metadata for one row of a cached ``GET /v1/sessions`` page."""
+
+    conv_id: str
+    row_gen: int
+    live_gen: int
+    agent_names_by_id: dict[str, str]
+    harness: str | None
+    grants: list[SessionPermission]
+    child_session_ids: list[str]
+    comments_fingerprint: CommentsFingerprint | None
+    pull_request: SessionPullRequestSummary | None
+    pull_requests_synced: bool | None
+    family: SessionFamily | None
+
+
+@dataclasses.dataclass
+class _CachedListPage:
+    """Structured ``GET /v1/sessions`` page that patches row-only updates in memory."""
+
+    structural_gen: tuple[Any, ...]
+    live_global_gen: int
+    expiry: float
+    user_is_admin: bool
+    rows: list[_CachedListRowMeta]
+    items: list[dict[str, Any]]
+    envelope: dict[str, Any]
+
+
 # Request work running on after its request was cancelled.
 # custom-lint: disable-next=workspace-scoped-cache -- holds globally unique task objects
 _unattended_work: set[asyncio.Task[Any]] = set()
@@ -748,6 +797,64 @@ def register_core_routes(
 
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
+    updates_hub = SessionUpdatesHub()
+    list_sessions_cache: AsyncResponseCache[tuple[Any, ...]] = AsyncResponseCache(
+        max_entries=128, max_ttl_s=2.0
+    )
+    list_page_cache: OrderedDict[tuple[Any, ...], _CachedListPage] = OrderedDict()
+    list_page_refresh_inflight: dict[tuple[Any, ...], asyncio.Task[None]] = {}
+    session_refresh_inflight: dict[tuple[Any, ...], asyncio.Task[None]] = {}
+
+    def _state_generation(
+        *,
+        include_liveness: bool,
+        require_sql_list: bool = False,
+        require_sql_get: bool = False,
+        structural_only: bool = False,
+    ) -> tuple[Any, ...] | None:
+        """Build a coherent write-generation token across all backing stores, or ``None``."""
+        if not isinstance(conversation_store, SqlAlchemyConversationStore):
+            return None
+        if (
+            require_sql_list
+            and getattr(conversation_store.list_conversations, "__func__", None)
+            is not _SQL_LIST_CONVERSATIONS
+        ):
+            return None
+        if (
+            require_sql_get
+            and getattr(conversation_store.get_conversations, "__func__", None)
+            is not _SQL_GET_CONVERSATIONS
+        ):
+            return None
+        if (
+            include_liveness
+            and liveness_lookup is not None
+            and getattr(liveness_lookup, "try_cached", None) is None
+        ):
+            return None
+
+        conv_gen_fn = (
+            get_structural_db_write_generation if structural_only else get_db_write_generation
+        )
+        parts: list[Any] = [
+            current_workspace_id(),
+            conv_gen_fn(conversation_store._conv_engine),
+        ]
+        if conversation_store._engine is not conversation_store._conv_engine:
+            parts.append(conv_gen_fn(conversation_store._engine))
+        for store in (permission_store, agent_store, comment_store, pull_request_store):
+            if store is None:
+                continue
+            engine = getattr(store, "_engine", None) or getattr(
+                getattr(store, "_session", None), "engine", None
+            )
+            if engine is None:
+                return None
+            parts.append(conv_gen_fn(engine))
+        if not structural_only:
+            parts.append(get_live_state_generation())
+        return tuple(parts)
 
     async def _check_initial_input(request: Request, event: SessionEventInput | None) -> None:
         """Refuse a malformed first input before the session exists."""
@@ -2929,7 +3036,129 @@ def register_core_routes(
                 )
                 return access, conv, agent, side_chat_ok, extras
 
-        access, conv, agent, side_chat_ok, extras = await asyncio.to_thread(_read_inputs)
+        def _try_read_inputs_cached() -> (
+            tuple[SessionAccess, Conversation, Agent | None, bool, SnapshotReads] | None
+        ):
+            if include_items:
+                return None
+            if sandbox_config is not None and host_store is not None:
+                return None
+            cached_auth = try_require_access_and_level_cached(
+                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            )
+            if cached_auth is None:
+                return None
+            access, conv = cached_auth
+            # Pending prompts in other sessions require an ancestor walk in the store.
+            for pending_sid in pending_elicitations.pending_session_ids():
+                if pending_sid != conv.id:
+                    return None
+            agent: Agent | None = None
+            if conv.agent_id is not None:
+                try_get_agent = getattr(agent_store, "try_get_cached", None)
+                if not callable(try_get_agent):
+                    return None
+                agent = cast(Agent | None, try_get_agent(conv.agent_id))
+                if agent is None:
+                    return None
+            liveness: dict[str, SessionLiveness] | None = None
+            if include_liveness and liveness_lookup is not None:
+                try_liveness = getattr(liveness_lookup, "try_cached", None)
+                if not callable(try_liveness):
+                    return None
+                liveness = cast(dict[str, SessionLiveness] | None, try_liveness([conv.id]))
+                if liveness is None:
+                    return None
+            subtree_usage: dict[str, Any] | None = None
+            if include_usage:
+                subtree_usage = try_load_session_usage_cached(
+                    conv.id, conversation_store, root_conversation_id=conv.root_conversation_id
+                )
+                if subtree_usage is None:
+                    return None
+            has_root_grant = permission_store is not None and conv.parent_conversation_id is None
+            if permission_store is not None and not has_root_grant:
+                return None
+            side_chat_ok = (
+                _side_chat_allowed_sync(
+                    user_id,
+                    conv,
+                    known_user_grant_level=access.user_grant_level,
+                )
+                if has_root_grant
+                else _side_chat_allowed_sync(user_id, conv)
+            )
+            known_viewer_is_owner = (
+                (access.user_grant_level == LEVEL_OWNER) if has_root_grant else None
+            )
+            known_ownership = (
+                {conv.id: known_viewer_is_owner} if known_viewer_is_owner is not None else None
+            )
+            families = try_project_families_cached(
+                conversation_store,
+                permission_store,
+                [conv],
+                user_id,
+                known_ownership=known_ownership,
+            )
+            if families is None:
+                return None
+            open_questions.restore([conv])
+            pending_events = pending_elicitations.snapshot_for(conv.id)
+            extras = SnapshotReads(
+                items_page=None,
+                liveness=liveness,
+                subtree_usage=subtree_usage,
+                host_for_resume=None,
+                host_for_resume_loaded=True,
+                pending_events=pending_events,
+                families=families,
+                families_loaded=True,
+            )
+            return access, conv, agent, side_chat_ok, extras
+
+        cached_inputs = _try_read_inputs_cached()
+        if cached_inputs is not None:
+            access, conv, agent, side_chat_ok, extras = cached_inputs
+            # Proactively refresh approaching-expiry hot caches in the background so
+            # readers never hit a synchronous 2s expiry stall (strictly honors TTL=0).
+            ttl = hot_read_cache_ttl_s()
+            rem_fn = getattr(
+                conversation_store, "conversation_hot_cache_min_remaining_ttl_s", None
+            )
+            refresh_fn = getattr(conversation_store, "refresh_conversation_hot_caches", None)
+            if ttl > 0.0 and callable(rem_fn) and callable(refresh_fn):
+                rem = rem_fn(
+                    conv.id,
+                    root_conversation_id=conv.root_conversation_id if include_usage else None,
+                )
+                refresh_key = (current_workspace_id(), conv.id, include_usage)
+                if (
+                    isinstance(rem, float)
+                    and rem < 0.45 * ttl
+                    and refresh_key not in session_refresh_inflight
+                    and len(session_refresh_inflight) < 64
+                ):
+                    _ws = current_workspace_id()
+                    _root_id = conv.root_conversation_id if include_usage else None
+                    _cid = conv.id
+
+                    async def _refresh_session_hot_caches() -> None:
+                        try:
+                            with workspace_scope(_ws):
+                                await asyncio.to_thread(
+                                    refresh_fn, _cid, root_conversation_id=_root_id
+                                )
+                        except Exception:
+                            pass
+                        finally:
+                            session_refresh_inflight.pop(refresh_key, None)
+
+                    session_refresh_inflight[refresh_key] = asyncio.create_task(
+                        _refresh_session_hot_caches()
+                    )
+        else:
+            access, conv, agent, side_chat_ok, extras = await asyncio.to_thread(_read_inputs)
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
@@ -3016,6 +3245,21 @@ def register_core_routes(
         return agent_store.get_many(
             list({conv.agent_id for conv in conversations if conv.agent_id is not None})
         )
+
+    def _try_session_agent_metadata_cached(
+        conversations: Sequence[Conversation],
+        agents: dict[str, Agent],
+    ) -> tuple[dict[str, str], dict[str, str | None]] | None:
+        """Resolve list agent names and harnesses inline when every harness is cached."""
+        harnesses_by_id: dict[str, str | None] = {}
+        for conv in conversations:
+            hit, harness = try_resolve_harness_cached(
+                conv, agent_cache=agent_cache, agents_by_id=agents
+            )
+            if not hit:
+                return None
+            harnesses_by_id[conv.id] = harness
+        return {agent.id: agent.name for agent in agents.values()}, harnesses_by_id
 
     def _session_agent_metadata(
         conversations: Sequence[Conversation],
@@ -3215,11 +3459,15 @@ def register_core_routes(
             is _SQL_LIST_CONVERSATIONS
         )
 
-        def _list_store_page(page_limit: int) -> PagedList[Conversation]:
+        def _list_store_page(
+            page_limit: int, *, refresh_cache: bool = False
+        ) -> PagedList[Conversation]:
             list_kwargs: dict[str, Any] = {}
             if use_sql_list_fast_path:
                 list_kwargs["exclude_side_chats"] = not include_side_chats
                 list_kwargs["include_detail_blobs"] = False
+                if refresh_cache:
+                    list_kwargs["refresh_cache"] = True
             return conversation_store.list_conversations(
                 limit=page_limit,
                 after=after,
@@ -3249,13 +3497,37 @@ def register_core_routes(
                 **list_kwargs,
             )
 
-        def _read_page() -> _SessionPageReads:
+        def _read_page_and_serialize(
+            *, refresh_cache: bool = False
+        ) -> tuple[
+            bytes | None,
+            list[str],
+            _SessionPageReads | None,
+            _CachedListPage | None,
+        ]:
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
+            pre_structural_gen = (
+                _state_generation(
+                    include_liveness=False, require_sql_list=True, structural_only=True
+                )
+                if normalized_query is None and updated_after is None
+                else None
+            )
+            pre_live_global_gen = get_global_live_state_generation()
+            pre_live_seq = get_live_state_generation()
+            sql_conv_store = (
+                conversation_store
+                if isinstance(conversation_store, SqlAlchemyConversationStore)
+                else None
+            )
+            pre_row_seq = (
+                sql_conv_store.current_row_content_seq() if sql_conv_store is not None else 0
+            )
             with shared_read_scope():
                 page = (
-                    _list_store_page(limit)
+                    _list_store_page(limit, refresh_cache=refresh_cache)
                     if include_side_chats or use_sql_list_fast_path
                     else _list_page_without_side_chats(
                         _list_store_page, limit, allow_reread=before is None
@@ -3312,7 +3584,7 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                return _SessionPageReads(
+                reads = _SessionPageReads(
                     page=page,
                     page_boundary=page_boundary,
                     family_info=family_info,
@@ -3320,96 +3592,391 @@ def register_core_routes(
                     batches=batches,
                 )
 
-        reads = await asyncio.to_thread(_read_page)
-        page = reads.page
-        family_info = reads.family_info
-        user_is_admin = reads.user_is_admin
-        items: list[SessionListItem] = []
-        for batch in reads.batches:
-            list_batch = batch.conversations
-            conv_ids = batch.conv_ids
-            perms_by_conv = batch.perms_by_conv
-            child_ids_by_parent = batch.child_ids_by_parent
-            comments_fingerprints = batch.comments_fingerprints
-            # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-                _session_agent_metadata, list_batch, batch.agents_by_id
-            )
-            # In-memory lookup — no I/O, so batching avoids re-acquiring
-            # the index's lock per row but otherwise has no DB cost.
-            open_questions.restore(list_batch)
-            pending_counts = pending_elicitations.counts_for(conv_ids)
-            pull_requests = _pull_requests_from_summaries(
-                batch.pull_request_summaries, conversations=list_batch
-            )
-            # Settle orphaned running/waiting rows only after stale heartbeats
-            # and a missing local cache entry justify a cross-replica probe.
-            await _settle_orphaned_running_rows(
-                list_batch,
-                conversation_store=conversation_store,
-                liveness_lookup=liveness_lookup,
-                host_store=getattr(request.app.state, "host_store", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                # Only an owner's read may settle a row.
-                may_settle=lambda conv, perms=perms_by_conv: (
-                    permission_store is None
-                    or _permission_level_from_grants(
-                        user_id, perms.get(conv.id, []), user_is_admin
+            # Check if any batch contains an orphan suspect that requires an async probe.
+            if liveness_lookup is not None:
+                from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+                for batch in reads.batches:
+                    perms_by_conv = batch.perms_by_conv
+                    for conv in batch.conversations:
+                        if (
+                            conv.agent_id is not None
+                            and conv.runner_id is not None
+                            and conv.live_status in ("running", "waiting")
+                            and _session_status_cache.get(conv.id) is None
+                            and not runner_seen_is_fresh(conv.runner_last_seen)
+                            and (
+                                permission_store is None
+                                or _permission_level_from_grants(
+                                    user_id, perms_by_conv.get(conv.id, []), user_is_admin
+                                )
+                                == LEVEL_OWNER
+                            )
+                        ):
+                            return None, [], reads, None
+
+            # Common path (no orphan suspects): finish metadata resolution, item
+            # construction, and Rust JSON encoding inside the worker thread so
+            # the asyncio event loop stays completely unblocked.
+            pr_refresh_ids: list[str] = []
+            serialized_items: list[dict[str, Any]] = []
+            row_metas: list[_CachedListRowMeta] = []
+            for batch in reads.batches:
+                list_batch = batch.conversations
+                conv_ids = batch.conv_ids
+                perms_by_conv = batch.perms_by_conv
+                child_ids_by_parent = batch.child_ids_by_parent
+                comments_fingerprints = batch.comments_fingerprints
+                cached_meta = _try_session_agent_metadata_cached(list_batch, batch.agents_by_id)
+                if cached_meta is not None:
+                    agent_names_by_id, harnesses_by_id = cached_meta
+                else:
+                    agent_names_by_id, harnesses_by_id = _session_agent_metadata(
+                        list_batch, batch.agents_by_id
                     )
-                    == LEVEL_OWNER
-                ),
-            )
-            # Build items after reconciliation so each settled row reads its new
-            # status straight from the (now-updated) cache.
-            items.extend(
-                [
-                    _build_session_list_item(
-                        conv,
-                        agent_names_by_id=agent_names_by_id,
-                        harness=harnesses_by_id.get(conv.id),
-                        grants=perms_by_conv.get(conv.id, []),
-                        user_id=user_id,
-                        user_is_admin=user_is_admin,
-                        permissions_enabled=permission_store is not None,
-                        pending_count=pending_counts.get(conv.id, 0),
-                        child_session_ids=child_ids_by_parent[conv.id],
-                        comments_fingerprint=comments_fingerprints.get(conv.id),
-                        pull_request=pull_requests.get(conv.id, (None, None))[0],
-                        pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                open_questions.restore(list_batch)
+                pending_counts = pending_elicitations.counts_for(conv_ids)
+                pull_requests, batch_refresh_ids = _shape_pull_requests_from_summaries(
+                    batch.pull_request_summaries, conversations=list_batch
+                )
+                if batch_refresh_ids:
+                    pr_refresh_ids.extend(batch_refresh_ids)
+                for conv in list_batch:
+                    if conv.agent_id is None:
+                        continue
+                    pr_entry = pull_requests.get(conv.id, (None, None))
+                    grants = perms_by_conv.get(conv.id, [])
+                    harness = harnesses_by_id.get(conv.id)
+                    child_ids = child_ids_by_parent[conv.id]
+                    cfp = comments_fingerprints.get(conv.id)
+                    fam = family_info.get(conv.id)
+                    row_gen = (
+                        min(sql_conv_store.row_content_generation(conv.id), pre_row_seq)
+                        if sql_conv_store is not None
+                        else 0
                     )
-                    for conv in list_batch
-                    if conv.agent_id is not None
-                ]
+                    row_live_gen = min(get_conv_live_state_generation(conv.id), pre_live_seq)
+                    serialized_items.append(
+                        _build_session_list_item_dict(
+                            conv,
+                            agent_names_by_id=agent_names_by_id,
+                            harness=harness,
+                            grants=grants,
+                            user_id=user_id,
+                            user_is_admin=user_is_admin,
+                            permissions_enabled=permission_store is not None,
+                            pending_count=pending_counts.get(conv.id, 0),
+                            child_session_ids=child_ids,
+                            comments_fingerprint=cfp,
+                            pull_request=pr_entry[0],
+                            pull_requests_synced=pr_entry[1],
+                            family=fam,
+                            exclude_none=True,
+                        )
+                    )
+                    if pre_structural_gen is not None and sql_conv_store is not None:
+                        row_metas.append(
+                            _CachedListRowMeta(
+                                conv_id=conv.id,
+                                row_gen=row_gen,
+                                live_gen=row_live_gen,
+                                agent_names_by_id=agent_names_by_id,
+                                harness=harness,
+                                grants=grants,
+                                child_session_ids=child_ids,
+                                comments_fingerprint=cfp,
+                                pull_request=pr_entry[0],
+                                pull_requests_synced=pr_entry[1],
+                                family=fam,
+                            )
+                        )
+            result = {
+                "object": "list",
+                "data": serialized_items,
+                "first_id": page.first_id,
+                "last_id": page.last_id,
+                "has_more": page.has_more,
+                "page_boundary": reads.page_boundary,
+            }
+            cached_page: _CachedListPage | None = None
+            ttl = hot_read_cache_ttl_s()
+            if (
+                pre_structural_gen is not None
+                and sql_conv_store is not None
+                and not pr_refresh_ids
+                and ttl > 0
+            ):
+                cached_page = _CachedListPage(
+                    structural_gen=pre_structural_gen,
+                    live_global_gen=pre_live_global_gen,
+                    expiry=time.monotonic() + min(2.0, ttl),
+                    user_is_admin=user_is_admin,
+                    rows=row_metas,
+                    items=serialized_items,
+                    envelope=result,
+                )
+            return pydantic_core.to_json(result), pr_refresh_ids, None, cached_page
+
+        def _maybe_schedule_list_page_refresh(entry: _CachedListPage) -> None:
+            """Refresh a warm page asynchronously before TTL expiry so readers never stall."""
+            ttl = hot_read_cache_ttl_s()
+            if ttl <= 0.0:
+                return
+            effective_ttl = min(2.0, ttl)
+            if (entry.expiry - time.monotonic()) >= 0.45 * effective_ttl:
+                return
+            if cache_key in list_page_refresh_inflight or len(list_page_refresh_inflight) >= 32:
+                return
+
+            async def _refresh_page() -> None:
+                try:
+                    _, _, _, refreshed = await asyncio.to_thread(
+                        _read_page_and_serialize, refresh_cache=True
+                    )
+                    if refreshed is not None:
+                        post_gen = _state_generation(
+                            include_liveness=False, require_sql_list=True, structural_only=True
+                        )
+                        if post_gen == refreshed.structural_gen:
+                            list_page_cache[cache_key] = refreshed
+                            list_page_cache.move_to_end(cache_key)
+                            while len(list_page_cache) > 128:
+                                list_page_cache.popitem(last=False)
+                except Exception:
+                    pass
+                finally:
+                    list_page_refresh_inflight.pop(cache_key, None)
+
+            list_page_refresh_inflight[cache_key] = asyncio.create_task(_refresh_page())
+
+        def _try_incremental_page_patch() -> bytes | None:
+            """Patch only changed rows in memory when only row-local state changed."""
+            if (
+                normalized_query is not None
+                or updated_after is not None
+                or hot_read_cache_ttl_s() <= 0
+                or not isinstance(conversation_store, SqlAlchemyConversationStore)
+            ):
+                return None
+            entry = list_page_cache.get(cache_key)
+            if entry is None:
+                return None
+            if time.monotonic() > entry.expiry:
+                list_page_cache.pop(cache_key, None)
+                return None
+            structural_gen = _state_generation(
+                include_liveness=False, require_sql_list=True, structural_only=True
             )
-        for item in items:
-            item.family = family_info.get(item.id)
-            if item.family and item.family.pinned and item.family.representative_id == item.id:
-                item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        # Apart from the bounded orphan-suspect probe above, the list does not
-        # compute per-item liveness
-        # (runner_online / host_online). No list consumer reads it: the
-        # sidebar no longer surfaces connection state, and the only live
-        # consumer — the open-session view — sources liveness from the
-        # single-session snapshot, the WS stream, and the /health poll, not
-        # from list rows. Skipping it here removes the session-connectivity
-        # and hosts-table queries from every GET /v1/sessions.
-        result = {
-            "object": "list",
-            "data": [
-                {
-                    **item.model_dump(mode="json", exclude_none=True),
-                    # Explicit null: "nothing recorded" stays distinct from a missing key.
-                    "input_tokens": item.input_tokens,
-                    "output_tokens": item.output_tokens,
-                }
-                for item in items
-            ],
-            "first_id": page.first_id,
-            "last_id": page.last_id,
-            "has_more": page.has_more,
-            "page_boundary": reads.page_boundary,
-        }
-        return _fast_json_response(result)
+            if structural_gen is None or structural_gen != entry.structural_gen:
+                list_page_cache.pop(cache_key, None)
+                return None
+            cur_live_global_gen = get_global_live_state_generation()
+            global_live_changed = cur_live_global_gen != entry.live_global_gen
+            dirty_indices: list[tuple[int, _CachedListRowMeta, int, int]] = []
+            for idx, meta in enumerate(entry.rows):
+                cur_row_gen = conversation_store.row_content_generation(meta.conv_id)
+                cur_live_gen = get_conv_live_state_generation(meta.conv_id)
+                if (
+                    global_live_changed
+                    or cur_row_gen != meta.row_gen
+                    or cur_live_gen != meta.live_gen
+                ):
+                    dirty_indices.append((idx, meta, cur_row_gen, cur_live_gen))
+            if dirty_indices:
+                from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+                rebuilt: list[tuple[int, dict[str, Any], int, int]] = []
+                for idx, meta, cur_row_gen, cur_live_gen in dirty_indices:
+                    conv = conversation_store.try_get_list_conversation_cached(meta.conv_id)
+                    if conv is None or conv.agent_id is None:
+                        list_page_cache.pop(cache_key, None)
+                        return None
+                    if (
+                        liveness_lookup is not None
+                        and conv.runner_id is not None
+                        and conv.live_status in ("running", "waiting")
+                        and _session_status_cache.get(conv.id) is None
+                        and not runner_seen_is_fresh(conv.runner_last_seen)
+                        and (
+                            permission_store is None
+                            or _permission_level_from_grants(
+                                user_id, meta.grants, entry.user_is_admin
+                            )
+                            == LEVEL_OWNER
+                        )
+                    ):
+                        list_page_cache.pop(cache_key, None)
+                        return None
+                    open_questions.restore([conv])
+                    pending_count = pending_elicitations.counts_for([conv.id]).get(conv.id, 0)
+                    rebuilt.append(
+                        (
+                            idx,
+                            _build_session_list_item_dict(
+                                conv,
+                                agent_names_by_id=meta.agent_names_by_id,
+                                harness=meta.harness,
+                                grants=meta.grants,
+                                user_id=user_id,
+                                user_is_admin=entry.user_is_admin,
+                                permissions_enabled=permission_store is not None,
+                                pending_count=pending_count,
+                                child_session_ids=meta.child_session_ids,
+                                comments_fingerprint=meta.comments_fingerprint,
+                                pull_request=meta.pull_request,
+                                pull_requests_synced=meta.pull_requests_synced,
+                                family=meta.family,
+                                exclude_none=True,
+                            ),
+                            cur_row_gen,
+                            cur_live_gen,
+                        )
+                    )
+                for idx, item_dict, cur_row_gen, cur_live_gen in rebuilt:
+                    entry.items[idx] = item_dict
+                    entry.rows[idx].row_gen = cur_row_gen
+                    entry.rows[idx].live_gen = cur_live_gen
+                entry.live_global_gen = cur_live_global_gen
+            list_page_cache.move_to_end(cache_key)
+            _maybe_schedule_list_page_refresh(entry)
+            return pydantic_core.to_json(entry.envelope)
+
+        async def _load_list_payload() -> tuple[bytes, bool]:
+            patched = _try_incremental_page_patch()
+            if patched is not None:
+                return patched, True
+            encoded, pr_refresh_ids, fallback_reads, cached_page = await asyncio.to_thread(
+                _read_page_and_serialize
+            )
+            if encoded is not None:
+                if cached_page is not None:
+                    post_structural_gen = _state_generation(
+                        include_liveness=False, require_sql_list=True, structural_only=True
+                    )
+                    if post_structural_gen == cached_page.structural_gen:
+                        list_page_cache[cache_key] = cached_page
+                        list_page_cache.move_to_end(cache_key)
+                        while len(list_page_cache) > 128:
+                            list_page_cache.popitem(last=False)
+                if pr_refresh_ids and pull_request_refresher is not None:
+                    for cid in pr_refresh_ids:
+                        pull_request_refresher.request(cid)
+                return encoded, not pr_refresh_ids
+
+            assert fallback_reads is not None
+            page = fallback_reads.page
+            family_info = fallback_reads.family_info
+            user_is_admin = fallback_reads.user_is_admin
+            items: list[SessionListItem] = []
+            for batch in fallback_reads.batches:
+                list_batch = batch.conversations
+                conv_ids = batch.conv_ids
+                perms_by_conv = batch.perms_by_conv
+                child_ids_by_parent = batch.child_ids_by_parent
+                comments_fingerprints = batch.comments_fingerprints
+                cached_meta = _try_session_agent_metadata_cached(list_batch, batch.agents_by_id)
+                if cached_meta is not None:
+                    agent_names_by_id, harnesses_by_id = cached_meta
+                else:
+                    agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
+                        _session_agent_metadata, list_batch, batch.agents_by_id
+                    )
+                open_questions.restore(list_batch)
+                pending_counts = pending_elicitations.counts_for(conv_ids)
+                pull_requests = _pull_requests_from_summaries(
+                    batch.pull_request_summaries, conversations=list_batch
+                )
+                await _settle_orphaned_running_rows(
+                    list_batch,
+                    conversation_store=conversation_store,
+                    liveness_lookup=liveness_lookup,
+                    host_store=getattr(request.app.state, "host_store", None),
+                    host_session_recoverer=getattr(
+                        request.app.state, "host_session_recoverer", None
+                    ),
+                    may_settle=lambda conv, perms=perms_by_conv: (
+                        permission_store is None
+                        or _permission_level_from_grants(
+                            user_id, perms.get(conv.id, []), user_is_admin
+                        )
+                        == LEVEL_OWNER
+                    ),
+                )
+                items.extend(
+                    [
+                        _build_session_list_item(
+                            conv,
+                            agent_names_by_id=agent_names_by_id,
+                            harness=harnesses_by_id.get(conv.id),
+                            grants=perms_by_conv.get(conv.id, []),
+                            user_id=user_id,
+                            user_is_admin=user_is_admin,
+                            permissions_enabled=permission_store is not None,
+                            pending_count=pending_counts.get(conv.id, 0),
+                            child_session_ids=child_ids_by_parent[conv.id],
+                            comments_fingerprint=comments_fingerprints.get(conv.id),
+                            pull_request=pull_requests.get(conv.id, (None, None))[0],
+                            pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                        )
+                        for conv in list_batch
+                        if conv.agent_id is not None
+                    ]
+                )
+            for item in items:
+                item.family = family_info.get(item.id)
+                if item.family and item.family.pinned and item.family.representative_id == item.id:
+                    item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
+            serialized_items: list[dict[str, Any]] = []
+            for item in items:
+                dumped = item.model_dump(exclude_none=True)
+                dumped["input_tokens"] = item.input_tokens
+                dumped["output_tokens"] = item.output_tokens
+                serialized_items.append(dumped)
+            result = {
+                "object": "list",
+                "data": serialized_items,
+                "first_id": page.first_id,
+                "last_id": page.last_id,
+                "has_more": page.has_more,
+                "page_boundary": fallback_reads.page_boundary,
+            }
+            return pydantic_core.to_json(result), False
+
+        state_gen = (
+            _state_generation(include_liveness=False, require_sql_list=True)
+            if normalized_query is None
+            else None
+        )
+        cache_key = (
+            current_workspace_id(),
+            user_id,
+            admin_view_enabled(),
+            limit,
+            after,
+            before,
+            agent_id,
+            agent_name,
+            order,
+            sort_by,
+            normalized_query,
+            search_scope,
+            include_archived_param,
+            archived_only_param,
+            include_side_chats,
+            kind,
+            project,
+            pinned,
+            expand_families,
+            effective_visibility,
+            normalized_host_id,
+            updated_after,
+        )
+        payload = await list_sessions_cache.get_or_load(
+            cache_key,
+            generation=state_gen,
+            loader=_load_list_payload,
+        )
+        return Response(content=payload, media_type="application/json")
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],
@@ -3476,6 +4043,35 @@ def register_core_routes(
             and host_registry.get(conv.host_id) is not None
         )
 
+    def _shape_pull_requests_from_summaries(
+        summaries: dict[str, SessionSummary],
+        *,
+        conversations: Sequence[Conversation] | None = None,
+    ) -> tuple[dict[str, tuple[SessionPullRequestSummary | None, bool]], list[str]]:
+        """Thread-safe PR summary shaping; returns ``(shaped_map, ids_to_refresh)``."""
+        now = time.time()
+        refresh_ids: list[str] = []
+        if pull_request_refresher is not None:
+            convs_by_id = {conv.id: conv for conv in conversations} if conversations else {}
+            gate_on_local_tunnel = _has_local_tunnel_registry()
+            for conv_id, summary in summaries.items():
+                if not server_prs.needs_refresh(summary, now=now):
+                    continue
+                conv = convs_by_id.get(conv_id)
+                if conv is not None and gate_on_local_tunnel and not _tunnel_is_local(conv):
+                    continue
+                refresh_ids.append(conv_id)
+        shaped = {
+            conv_id: (
+                SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
+                if summary.primary is not None
+                else None,
+                summary.synced,
+            )
+            for conv_id, summary in summaries.items()
+        }
+        return shaped, refresh_ids
+
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
         *,
@@ -3490,27 +4086,13 @@ def register_core_routes(
         :returns: Map from session id to its first PR (or ``None``) and whether
             it is synced.
         """
-        now = time.time()
-        if pull_request_refresher is not None:
-            convs_by_id = {conv.id: conv for conv in conversations} if conversations else {}
-            gate_on_local_tunnel = _has_local_tunnel_registry()
-            for conv_id, summary in summaries.items():
-                if not server_prs.needs_refresh(summary, now=now):
-                    continue
-                conv = convs_by_id.get(conv_id)
-                if conv is not None and gate_on_local_tunnel and not _tunnel_is_local(conv):
-                    continue
-                # Synced sessions without PRs (including non-git ones) already skipped by needs_refresh.
+        shaped, refresh_ids = _shape_pull_requests_from_summaries(
+            summaries, conversations=conversations
+        )
+        if refresh_ids and pull_request_refresher is not None:
+            for conv_id in refresh_ids:
                 pull_request_refresher.request(conv_id)
-        return {
-            conv_id: (
-                SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
-                if summary.primary is not None
-                else None,
-                summary.synced,
-            )
-            for conv_id, summary in summaries.items()
-        }
+        return shaped
 
     # ── WS /sessions/updates ────────────────────────────────────
 
@@ -3545,22 +4127,10 @@ def register_core_routes(
         if not watched:
             return []
 
-        def _read_watched() -> (
-            tuple[
-                list[Conversation],
-                dict[str, SessionFamily],
-                dict[str, list[SessionPermission]],
-                bool,
-                dict[str, Agent],
-                dict[str, list[str]],
-                dict[str, CommentsFingerprint],
-                dict[str, SessionSummary],
-                dict[str, SessionLiveness] | None,
-            ]
-            | None
-        ):
+        def _read_and_build_watched() -> tuple[list[dict[str, Any]], list[str]]:
             # One read-only burst over a single pool checkout per engine for the
-            # whole watch-set rescan (access, rows, families, enrichments, liveness).
+            # whole watch-set rescan (access, rows, families, enrichments, liveness),
+            # followed by off-loop metadata + Pydantic projection.
             with shared_read_scope():
                 if permission_store is not None:
                     perms_by_conv = permission_store.list_for_sessions(watched)
@@ -3580,7 +4150,7 @@ def register_core_routes(
                     user_is_admin = False
                     accessible = list(watched)
                 if not accessible:
-                    return None
+                    return [], []
                 use_sql_get_fast_path = (
                     isinstance(conversation_store, SqlAlchemyConversationStore)
                     and getattr(conversation_store.get_conversations, "__func__", None)
@@ -3597,7 +4167,7 @@ def register_core_routes(
                     if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
                 ]
                 if not convs:
-                    return None
+                    return [], []
                 from omnigent.server.session_families import project_families
 
                 convs, family_info = project_families(
@@ -3611,79 +4181,67 @@ def register_core_routes(
                 comments_fingerprints = _comments_fingerprints_sync(conv_ids)
                 pull_request_summaries = _pull_request_summaries_sync(conv_ids)
                 liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
-                return (
-                    convs,
-                    family_info,
-                    perms_by_conv,
-                    user_is_admin,
-                    agents_by_id,
-                    child_ids_by_parent,
-                    comments_fingerprints,
-                    pull_request_summaries,
-                    liveness,
-                )
 
-        watched_reads = await asyncio.to_thread(_read_watched)
-        if watched_reads is None:
-            return []
-        (
-            convs,
-            family_info,
-            perms_by_conv,
-            user_is_admin,
-            agents_by_id,
-            child_ids_by_parent,
-            comments_fingerprints,
-            pull_request_summaries,
-            liveness,
-        ) = watched_reads
-        conv_ids = [c.id for c in convs]
-        # Harness resolution may load agent bundles, so it runs after the scope closes.
-        agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-            _session_agent_metadata, convs, agents_by_id
-        )
-        pull_requests = _pull_requests_from_summaries(pull_request_summaries, conversations=convs)
-        open_questions.restore(convs)
-        pending_counts = pending_elicitations.counts_for(conv_ids)
-        items = [
-            _build_session_list_item(
-                conv,
-                agent_names_by_id=agent_names_by_id,
-                harness=harnesses_by_id.get(conv.id),
-                grants=perms_by_conv.get(conv.id, []),
-                user_id=user_id,
-                user_is_admin=user_is_admin,
-                permissions_enabled=permission_store is not None,
-                pending_count=pending_counts.get(conv.id, 0),
-                child_session_ids=child_ids_by_parent[conv.id],
-                comments_fingerprint=comments_fingerprints.get(conv.id),
-                pull_request=pull_requests.get(conv.id, (None, None))[0],
-                pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+            # Harness resolution may load agent bundles, so it runs after shared_read_scope closes.
+            cached_meta = _try_session_agent_metadata_cached(convs, agents_by_id)
+            if cached_meta is not None:
+                agent_names_by_id, harnesses_by_id = cached_meta
+            else:
+                agent_names_by_id, harnesses_by_id = _session_agent_metadata(convs, agents_by_id)
+            pull_requests, pr_refresh_ids = _shape_pull_requests_from_summaries(
+                pull_request_summaries, conversations=convs
             )
-            for conv in convs
-        ]
-        for item in items:
-            item.family = family_info.get(item.id)
-            if item.family and item.family.pinned and item.family.representative_id == item.id:
-                item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        await _apply_liveness_to_items(items, liveness_lookup, prefetched=liveness)
-        # Full-row dumps (every field, nulls included) — NOT exclude_none. The
-        # stream is a diff source: the client overlays these onto its cached
-        # rows, so a field that cleared to null must arrive as an explicit null
-        # (an absent key would leave the stale value in the cache). The client
-        # converts null → undefined on apply, so a cleared field lands in the
-        # same shape GET /v1/sessions produces (absent), and the
-        # ``permission_level === null`` full-access sentinel in the web sidebar
-        # is never tripped by a streamed null. The GET list endpoint keeps
-        # exclude_none — it replaces whole pages, so it has nothing to clear.
-        #
-        # search_snippet is excluded: it is search-only (populated just by
-        # GET /v1/sessions?search_query=), so this no-query path always has it
-        # None. Dumping it as an explicit null would overwrite a snippet the
-        # search response put in the client cache, making the palette's match
-        # preview flicker away on the next stream tick. Omitting the key leaves
-        # the cached snippet untouched.
-        return [item.model_dump(exclude={"search_snippet"}) for item in items]
+            open_questions.restore(convs)
+            pending_counts = pending_elicitations.counts_for(conv_ids)
+            dumped_items: list[dict[str, Any]] = []
+            from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX
+
+            for conv in convs:
+                pr_entry = pull_requests.get(conv.id, (None, None))
+                runner_online: bool | None = None
+                host_online: bool | None = None
+                override_pending: int | None = None
+                if liveness is not None:
+                    result = liveness[conv.id]
+                    runner_online = result.runner_online
+                    host_online = result.host_online
+                    if not result.runner_online:
+                        override_pending = sum(
+                            1
+                            for event in pending_elicitations.snapshot_for(conv.id)
+                            if str(event.get("elicitation_id") or "").startswith(
+                                QUESTION_ID_PREFIX
+                            )
+                        )
+                dumped_items.append(
+                    _build_session_list_item_dict(
+                        conv,
+                        agent_names_by_id=agent_names_by_id,
+                        harness=harnesses_by_id.get(conv.id),
+                        grants=perms_by_conv.get(conv.id, []),
+                        user_id=user_id,
+                        user_is_admin=user_is_admin,
+                        permissions_enabled=permission_store is not None,
+                        pending_count=pending_counts.get(conv.id, 0),
+                        child_session_ids=child_ids_by_parent[conv.id],
+                        comments_fingerprint=comments_fingerprints.get(conv.id),
+                        pull_request=pr_entry[0],
+                        pull_requests_synced=pr_entry[1],
+                        family=family_info.get(conv.id),
+                        runner_online=runner_online,
+                        host_online=host_online,
+                        override_pending_elicitations_count=override_pending,
+                        exclude_none=False,
+                        include_search_snippet=False,
+                    )
+                )
+            return dumped_items, pr_refresh_ids
+
+        dumped_items, pr_refresh_ids = await asyncio.to_thread(_read_and_build_watched)
+        if pr_refresh_ids and pull_request_refresher is not None:
+            for conv_id in pr_refresh_ids:
+                pull_request_refresher.request(conv_id)
+        return dumped_items
 
     @router.websocket("/sessions/updates")
     async def session_updates(websocket: WebSocket) -> None:
@@ -3741,13 +4299,12 @@ def register_core_routes(
         )
 
         watched: list[str] = []
-        # Last SessionListItem dump sent per id, used to diff. Keyed only
-        # by currently-watched ids; pruned when the watch-set narrows.
-        last_sent: dict[str, dict[str, Any]] = {}
+        # Last revision sent per currently-watched accessible id for O(1) delta diffing.
+        last_sent_rev: dict[str, int] = {}
         last_send_monotonic = time.monotonic()
         # Serializes the read-diff-send-update critical section between the
         # reader (snapshot on watch) and the ticker (interval deltas) so
-        # they never interleave updates to ``last_sent``.
+        # they never interleave updates to ``last_sent_rev``.
         emit_lock = asyncio.Lock()
 
         async def _send(frame: dict[str, Any]) -> None:
@@ -3768,38 +4325,90 @@ def register_core_routes(
 
             telemetry.record_message_payload(frame)
             telemetry.inject_trace_context(frame)
-            await websocket.send_text(json.dumps(frame))
+            await websocket.send_text(serialize_ws_frame(frame))
             last_send_monotonic = time.monotonic()
 
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
-            items = await _fetch_watched_items(watched, user_id)
-            dumps = {item["id"]: item for item in items}
-            last_sent.clear()
-            last_sent.update(dumps)
-            await _send({"type": "snapshot", "items": list(dumps.values())})
+            nonlocal last_send_monotonic
+            from omnigent.runtime import telemetry
+            from omnigent.server.routes import sessions as _sf
+
+            ws_id = current_workspace_id()
+            is_admin_view = admin_view_enabled()
+            state_gen = _state_generation(include_liveness=True, require_sql_get=True)
+            rows = await updates_hub.get_watched_rows(
+                workspace_id=ws_id,
+                user_id=user_id,
+                admin_view=is_admin_view,
+                watched_ids=watched,
+                poll_interval_s=_sf._SESSION_UPDATES_RESCAN_INTERVAL_S,
+                fetcher=lambda ids: _fetch_watched_items(ids, user_id),
+                fresh=True,
+                state_generation=state_gen,
+            )
+            trace_probe: dict[str, Any] = {}
+            telemetry.inject_trace_context(trace_probe)
+            if not trace_probe:
+                # No active trace span: reuse cached snapshot JSON across tabs.
+                text, next_rev = updates_hub.serialize_snapshot_cached(
+                    workspace_id=ws_id,
+                    user_id=user_id,
+                    admin_view=is_admin_view,
+                    watched_ids=watched,
+                    rows=rows,
+                )
+                last_sent_rev.clear()
+                last_sent_rev.update(next_rev)
+                await websocket.send_text(text)
+                last_send_monotonic = time.monotonic()
+                return
+            last_sent_rev.clear()
+            snapshot_items: list[dict[str, Any]] = []
+            for cid in watched:
+                row = rows.get(cid)
+                if row is not None and row.dump is not None:
+                    last_sent_rev[cid] = row.revision
+                    snapshot_items.append(row.dump)
+            await _send({"type": "snapshot", "items": snapshot_items})
 
         async def _emit_deltas() -> None:
             """Diff the watched ids against the last frame and send only the
             changes; emit a heartbeat when nothing changed but the link has
             been idle."""
             nonlocal last_send_monotonic
+            from omnigent.server.routes import sessions as _sf
+
             if watched:
-                items = await _fetch_watched_items(watched, user_id)
-                current = {item["id"]: item for item in items}
-                changed = [dump for cid, dump in current.items() if last_sent.get(cid) != dump]
-                # Removed = a still-watched id that no longer resolves (lost
-                # access or deleted). De-watched ids are pruned silently
-                # below, not reported as removed.
-                removed = [cid for cid in watched if cid not in current and cid in last_sent]
-                last_sent.clear()
-                last_sent.update(current)
+                state_gen = _state_generation(include_liveness=True, require_sql_get=True)
+                rows = await updates_hub.get_watched_rows(
+                    workspace_id=current_workspace_id(),
+                    user_id=user_id,
+                    admin_view=admin_view_enabled(),
+                    watched_ids=watched,
+                    poll_interval_s=_sf._SESSION_UPDATES_RESCAN_INTERVAL_S,
+                    fetcher=lambda ids: _fetch_watched_items(ids, user_id),
+                    fresh=False,
+                    state_generation=state_gen,
+                )
+                changed: list[dict[str, Any]] = []
+                removed: list[str] = []
+                next_rev: dict[str, int] = {}
+                for cid in watched:
+                    row = rows.get(cid)
+                    if row is not None and row.dump is not None:
+                        next_rev[cid] = row.revision
+                        if last_sent_rev.get(cid) != row.revision:
+                            changed.append(row.dump)
+                    elif cid in last_sent_rev:
+                        removed.append(cid)
+                last_sent_rev.clear()
+                last_sent_rev.update(next_rev)
                 if changed:
                     await _send({"type": "changed", "items": changed})
                 if removed:
                     await _send({"type": "removed", "ids": removed})
-            from omnigent.server.routes import sessions as _sf
 
             if time.monotonic() - last_send_monotonic >= _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S:
                 await _send({"type": "heartbeat"})
@@ -3858,8 +4467,8 @@ def register_core_routes(
                         watched = deduped
                         # Drop baselines for ids no longer watched so they
                         # can't surface as spurious "removed" later.
-                        for stale in [cid for cid in last_sent if cid not in watched_set]:
-                            del last_sent[stale]
+                        for stale in [cid for cid in last_sent_rev if cid not in watched_set]:
+                            del last_sent_rev[stale]
                         await _emit_snapshot()
 
         async def _ticker() -> None:
@@ -3912,6 +4521,7 @@ def register_core_routes(
                         continue
                     async with emit_lock:
                         try:
+                            updates_hub.invalidate_session(current_workspace_id(), sid)
                             items = await _fetch_watched_items([sid], user_id)
                             if items and sid in watched:
                                 # The interval diff covers the row, but a grant
@@ -3936,6 +4546,7 @@ def register_core_routes(
                                 exc_info=True,
                             )
                 elif evt_type == "hosts_changed":
+                    updates_hub.invalidate_user(current_workspace_id(), user_id)
                     async with emit_lock:
                         try:
                             await _send({"type": "hosts_changed"})
@@ -5555,9 +6166,97 @@ def register_core_routes(
                 )
                 return fresh_conv, agent, side_chat_ok, extras
 
-        fresh_conv, fresh_agent, side_chat_ok, extras = await asyncio.to_thread(
-            _read_patch_snapshot
-        )
+        def _try_read_patch_snapshot_cached() -> (
+            tuple[Conversation, Agent | None, bool, SnapshotReads] | None
+        ):
+            if sandbox_config is not None and host_store is not None:
+                return None
+            try_get_conv = getattr(conversation_store, "try_get_conversation_cached", None)
+            if not callable(try_get_conv):
+                return None
+            fresh_conv = cast(Conversation | None, try_get_conv(session_id))
+            if fresh_conv is None:
+                return None
+            for pending_sid in pending_elicitations.pending_session_ids():
+                if pending_sid != fresh_conv.id:
+                    return None
+            fresh_agent: Agent | None = None
+            if fresh_conv.agent_id is not None:
+                try_get_agent = getattr(agent_store, "try_get_cached", None)
+                if not callable(try_get_agent):
+                    return None
+                fresh_agent = cast(Agent | None, try_get_agent(fresh_conv.agent_id))
+                if fresh_agent is None:
+                    return None
+            liveness: dict[str, SessionLiveness] | None = None
+            if liveness_lookup is not None:
+                try_liveness = getattr(liveness_lookup, "try_cached", None)
+                if not callable(try_liveness):
+                    return None
+                liveness = cast(dict[str, SessionLiveness] | None, try_liveness([fresh_conv.id]))
+                if liveness is None:
+                    return None
+            subtree_usage: dict[str, Any] | None = None
+            if include_usage:
+                subtree_usage = try_load_session_usage_cached(
+                    fresh_conv.id,
+                    conversation_store,
+                    root_conversation_id=fresh_conv.root_conversation_id,
+                )
+                if subtree_usage is None:
+                    return None
+            has_root_grant = (
+                permission_store is not None and fresh_conv.parent_conversation_id is None
+            )
+            if permission_store is not None and not has_root_grant:
+                return None
+            side_chat_ok = (
+                _side_chat_allowed_sync(
+                    user_id,
+                    fresh_conv,
+                    known_user_grant_level=access.user_grant_level,
+                )
+                if has_root_grant
+                else _side_chat_allowed_sync(user_id, fresh_conv)
+            )
+            known_viewer_is_owner = (
+                (access.user_grant_level == LEVEL_OWNER) if has_root_grant else None
+            )
+            known_ownership = (
+                {fresh_conv.id: known_viewer_is_owner}
+                if known_viewer_is_owner is not None
+                else None
+            )
+            families = try_project_families_cached(
+                conversation_store,
+                permission_store,
+                [fresh_conv],
+                user_id,
+                known_ownership=known_ownership,
+            )
+            if families is None:
+                return None
+            open_questions.restore([fresh_conv])
+            pending_events = pending_elicitations.snapshot_for(fresh_conv.id)
+            extras = SnapshotReads(
+                items_page=None,
+                liveness=liveness,
+                subtree_usage=subtree_usage,
+                host_for_resume=None,
+                host_for_resume_loaded=True,
+                pending_events=pending_events,
+                families=families,
+                families_loaded=True,
+            )
+            return fresh_conv, fresh_agent, side_chat_ok, extras
+
+        cached_patch_snapshot = _try_read_patch_snapshot_cached()
+        if cached_patch_snapshot is not None:
+            fresh_conv, fresh_agent, side_chat_ok, extras = cached_patch_snapshot
+        else:
+            fresh_conv, fresh_agent, side_chat_ok, extras = await asyncio.to_thread(
+                _read_patch_snapshot
+            )
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,

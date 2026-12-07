@@ -20,13 +20,14 @@ import json
 import logging
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Literal, TypeGuard, cast
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Select, select, update
+from sqlalchemy import Engine, Select, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db import compression
@@ -43,6 +44,27 @@ from omnigent.db.utils import (
     now_epoch_us,
     run_write_transaction,
 )
+from omnigent.server.hot_read_cache import TtlLruCache
+from omnigent.util.uuid import normalize_uuid
+
+_LIVE_PR_STORES_LOCK = threading.Lock()
+_LIVE_PR_STORES: weakref.WeakSet[SessionPullRequestStore] = weakref.WeakSet()
+
+
+def invalidate_pr_summary_cache(engine: Engine, *conversation_ids: str) -> None:
+    """Evict cached PR summaries for *conversation_ids* on stores sharing *engine*."""
+    if not conversation_ids:
+        return
+    ws_id = current_workspace_id()
+    with _LIVE_PR_STORES_LOCK:
+        stores = [store for store in _LIVE_PR_STORES if store._engine is engine]
+    for store in stores:
+        for cid in conversation_ids:
+            store._summaries_cache.invalidate((ws_id, cid))
+            norm = normalize_uuid(cid)
+            if norm and norm != cid:
+                store._summaries_cache.invalidate((ws_id, norm))
+
 
 _logger = logging.getLogger(__name__)
 
@@ -542,6 +564,7 @@ class SessionPullRequestStore:
         """
         self.storage_location = storage_location
         engine = get_or_create_engine(storage_location)
+        self._engine = engine
         self._session = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.session_pull_request_store"
         )
@@ -557,6 +580,11 @@ class SessionPullRequestStore:
             query_name_prefix="omnigent.session_pull_request_store",
         )
         self._watermarks = _Watermarks()
+        self._summaries_cache: TtlLruCache[tuple[int, str], SessionSummary | None] = TtlLruCache(
+            max_entries=4096
+        )
+        with _LIVE_PR_STORES_LOCK:
+            _LIVE_PR_STORES.add(self)
 
     def _rows(self, conversation_ids: Sequence[str]) -> Select[tuple[str, str | None]]:
         return select(SqlConversationMetadata.id, SqlConversationMetadata.pull_requests).where(
@@ -673,6 +701,7 @@ class SessionPullRequestStore:
         written = cast(
             "_Document | None", run_write_transaction(self._session_immediate, operation, write)
         )
+        invalidate_pr_summary_cache(self._engine, conversation_id)
         return None if written is None else _result(written)
 
     def list_page(
@@ -728,20 +757,39 @@ class SessionPullRequestStore:
         """
         if not conversation_ids:
             return {}
-        stmt = self._rows(list(dict.fromkeys(conversation_ids)))
-        with self._session("list_session_pull_request_summaries") as session:
-            rows = session.execute(stmt).all()
-        summaries: dict[str, SessionSummary] = {}
-        for row in rows:
-            try:
-                document = _decode(row.pull_requests)
-            except UnreadablePullRequestsError:
-                _logger.warning("Unreadable session pull request document", exc_info=True)
-                document = _Document()
-            summaries[row.id] = SessionSummary(
-                primary=document.prs[0] if document.prs else None,
-                synced=document.synced_at is not None,
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        ws_id = current_workspace_id()
+        norm_by_cid = {cid: normalize_uuid(cid) or cid for cid in unique_ids}
+        unique_norms = list(dict.fromkeys(norm_by_cid.values()))
+        hits, miss_keys = self._summaries_cache.get_many([(ws_id, norm) for norm in unique_norms])
+        by_norm: dict[str, SessionSummary | None] = {key[1]: val for key, val in hits.items()}
+        if miss_keys:
+            miss_norms = [key[1] for key in miss_keys]
+            gen = self._summaries_cache.generation()
+            stmt = self._rows(miss_norms)
+            with self._session("list_session_pull_request_summaries") as session:
+                rows = session.execute(stmt).all()
+            fetched: dict[str, SessionSummary | None] = dict.fromkeys(miss_norms)
+            for row in rows:
+                try:
+                    document = _decode(row.pull_requests)
+                except UnreadablePullRequestsError:
+                    _logger.warning("Unreadable session pull request document", exc_info=True)
+                    document = _Document()
+                fetched[row.id] = SessionSummary(
+                    primary=document.prs[0] if document.prs else None,
+                    synced=document.synced_at is not None,
+                )
+            self._summaries_cache.put_many(
+                {(ws_id, norm): val for norm, val in fetched.items()},
+                generation=gen,
             )
+            by_norm.update(fetched)
+        summaries: dict[str, SessionSummary] = {}
+        for cid in unique_ids:
+            summary = by_norm.get(norm_by_cid[cid])
+            if summary is not None:
+                summaries[cid] = summary
         return summaries
 
     def apply_report(
