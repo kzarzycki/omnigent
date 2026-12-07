@@ -5285,9 +5285,10 @@ def server(
 
     from omnigent.process_logging import configure_process_logging
 
+    _server_logger_names = ("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access")
     server_log_path = configure_process_logging(
         "server",
-        logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
+        logger_names=_server_logger_names,
     )
 
     app = create_app(
@@ -5395,6 +5396,9 @@ def server(
         **uvicorn_tunnel_kwargs(),
         timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
+    # uvicorn.Config applies dictConfig, resetting uvicorn.* handlers with
+    # propagate=False; re-attach the OTel log bridge before serving.
+    telemetry.attach_log_bridge((*_server_logger_names, "omnigent_ui_sdk"))
     try:
         server_instance = ShutdownSignalingServer(_config)
         if listener is not None:
