@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from typing import cast
 
 from fastapi import Request
 
@@ -42,7 +43,7 @@ from omnigent.server.permissions import (
     resolved_level,
 )
 from omnigent.stores import ConversationStore
-from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.permission_store import PermissionStore, ResolvedAccess
 
 _LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
 _UNSET = object()
@@ -457,6 +458,63 @@ def require_access_and_level_sync(
     raise OmnigentError(
         "Conversation not found",
         code=ErrorCode.NOT_FOUND,
+    )
+
+
+def try_require_access_and_level_cached(
+    user_id: str | None,
+    conversation_id: str,
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+) -> tuple[SessionAccess, Conversation] | None:
+    """Non-blocking cache-only fast path for :func:`require_access_and_level_sync`.
+
+    Returns ``(SessionAccess, Conversation)`` when both the conversation row and
+    the caller's authorization decision are warm in memory and satisfy
+    *required_level*. Returns ``None`` on any cache miss, sub-agent parent
+    delegation, unauthenticated request, or denial so the authoritative sync
+    path runs and produces the exact error status.
+    """
+    try_get_conv = getattr(conversation_store, "try_get_conversation_cached", None)
+    if not callable(try_get_conv):
+        return None
+    conv = cast(Conversation | None, try_get_conv(conversation_id))
+    if conv is None:
+        return None
+    if permission_store is None:
+        return SessionAccess(level=None, conversation=conv, conversation_verified=True), conv
+    if user_id is None:
+        return None
+    try_resolve = getattr(permission_store, "try_resolve_access_cached", None)
+    if not callable(try_resolve):
+        return None
+    resolved = cast(ResolvedAccess | None, try_resolve(user_id, conversation_id))
+    if resolved is None:
+        return None
+    level = resolved_level(resolved)
+    if session_admin(resolved.is_admin):
+        return (
+            SessionAccess(
+                level=level,
+                conversation=conv,
+                user_grant_level=resolved.user_grant_level,
+                conversation_verified=True,
+            ),
+            conv,
+        )
+    if conv.parent_conversation_id is not None:
+        return None
+    if not resolved_allows(resolved, required_level):
+        return None
+    return (
+        SessionAccess(
+            level=level,
+            conversation=conv,
+            user_grant_level=resolved.user_grant_level,
+            conversation_verified=True,
+        ),
+        conv,
     )
 
 
