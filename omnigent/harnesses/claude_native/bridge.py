@@ -2080,6 +2080,43 @@ def claude_global_config_path(
     return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
 
 
+_CLAUDE_GLOBAL_CONFIG_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _claude_global_config_lock(config_path: Path) -> Iterator[None]:
+    """
+    Serialize global-config read-modify-write cycles across threads and processes.
+
+    Acquires an in-process lock and, where POSIX ``fcntl`` is available, an
+    exclusive ``flock`` on a sibling ``0o600`` lockfile (never unlinked so
+    concurrent openers contend on the same inode).
+
+    :param config_path: Resolved path to Claude's global config file.
+    :returns: Context manager holding the config's lock.
+    """
+    with _CLAUDE_GLOBAL_CONFIG_LOCK:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - Windows has no flock.
+            yield
+            return
+        lock_path = config_path.with_name(f"{config_path.name}.omnigent.lock")
+        fd = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2094,17 +2131,18 @@ def ensure_claude_workspace_trusted(
     top-level ``hasCompletedOnboarding`` key in its global config
     (:func:`claude_global_config_path`, usually ``~/.claude.json``), a
     per-directory "Do you trust the files in this folder?" dialog gated
-    by ``projects["<abs cwd>"].hasTrustDialogAccepted``, an "Adding a new
-    directory" question (2.1.326+) for each ``--add-dir`` gated by the same
-    key, and a "Make auto mode your default permission mode?" question gated
-    by ``hasSeenAutoDefaultNudge``. None fires a
-    ``PermissionRequest`` hook, so on a host-spawned (web-UI-driven)
-    session there is nobody at the terminal to answer them: Claude hangs
-    and the web UI shows nothing. This is acute with
-    per-session git worktrees, which hand Claude a brand-new —
-    therefore untrusted — directory on every session, and for the home
-    directory and added directories, whose interactively accepted trust
-    Claude keeps for that session only.
+    by ``projects["<abs cwd>"].hasTrustDialogAccepted`` (including the
+    hooks warning variant for workspaces with ``.claude/settings.json``
+    hooks), an "Adding a new directory" question (2.1.326+) for each
+    ``--add-dir`` gated by the same key, and a "Make auto mode your
+    default permission mode?" question gated by
+    ``hasSeenAutoDefaultNudge``. None fires a ``PermissionRequest`` hook,
+    so on a host-spawned (web-UI-driven) session there is nobody at the
+    terminal to answer them: Claude hangs and the web UI shows nothing.
+    This is acute with per-session git worktrees, which hand Claude a
+    brand-new — therefore untrusted — directory on every session, and for
+    the home directory and added directories, whose interactively accepted
+    trust Claude keeps for that session only.
 
     Seed the gating keys idempotently so the launch never blocks. Only
     those keys are written; all other global config state (the
@@ -2114,13 +2152,11 @@ def ensure_claude_workspace_trusted(
     prompts — those still route to the web UI via the ``PermissionRequest``
     hook; only the unhookable startup gates are pre-accepted.
 
-    Concurrency: this is a read-modify-write of a file Claude itself also
-    rewrites. It runs once, before the terminal is launched (so Claude is
-    not yet writing for this session), and uses an atomic replace. Two
-    runners starting on the same host within the same instant could still
-    race on last-writer-wins; the only consequence is that one session may
-    re-show the trust prompt, which a relaunch clears. Matching this to
-    Claude's own lock-free writes keeps the helper simple.
+    Concurrency: serialized across concurrent threads and processes on the
+    same host via :func:`_claude_global_config_lock` (an in-process lock
+    plus POSIX ``fcntl.flock`` on a sibling ``0o600`` lockfile) around the
+    entire read-modify-write and atomic replace, so parallel launches
+    never clobber each other's ``hasTrustDialogAccepted`` entries.
 
     :param workspace: The runner workspace Claude will launch in, e.g.
         ``Path("/home/user/repo-worktrees/feature-x")``. Resolved to an
@@ -2149,48 +2185,53 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
-    if config_path.exists():
-        if not config_path.is_file():
-            raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(f"{config_path} is not a JSON object; refusing to overwrite.")
-    else:
-        data = {}
+    if config_path.exists() and not config_path.is_file():
+        raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
 
-    changed = False
-    # Global onboarding gate (theme / login). Absent on a machine that
-    # has never run Claude Code interactively.
-    if data.get("hasCompletedOnboarding") is not True:
-        data["hasCompletedOnboarding"] = True
-        changed = True
-    # Startup question offering to make auto the default mode, asked when the
-    # user's own settings pin another default. Declining it sets only this key.
-    if data.get("hasSeenAutoDefaultNudge") is not True:
-        data["hasSeenAutoDefaultNudge"] = True
-        changed = True
+    with _claude_global_config_lock(config_path):
+        if config_path.exists():
+            if not config_path.is_file():
+                raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"{config_path} is not a JSON object; refusing to overwrite.")
+        else:
+            data = {}
 
-    # Per-directory trust gate. Claude keys its ``projects`` map by the
-    # resolved absolute path, so match that exactly.
-    projects = data.setdefault("projects", {})
-    if not isinstance(projects, dict):
-        raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
-    for directory in (workspace, *added_dirs):
-        project_key = str(directory.resolve())
-        project = projects.setdefault(project_key, {})
-        if not isinstance(project, dict):
-            raise ValueError(
-                f"{config_path} projects[{project_key!r}] is not a JSON object; "
-                "refusing to overwrite."
-            )
-        if project.get("hasTrustDialogAccepted") is not True:
-            project["hasTrustDialogAccepted"] = True
+        changed = False
+        # Global onboarding gate (theme / login). Absent on a machine that
+        # has never run Claude Code interactively.
+        if data.get("hasCompletedOnboarding") is not True:
+            data["hasCompletedOnboarding"] = True
+            changed = True
+        # Startup question offering to make auto the default mode, asked when the
+        # user's own settings pin another default. Declining it sets only this key.
+        if data.get("hasSeenAutoDefaultNudge") is not True:
+            data["hasSeenAutoDefaultNudge"] = True
             changed = True
 
-    if not changed:
-        return
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_user_json(config_path, data)
+        # Per-directory trust gate. Claude keys its ``projects`` map by the
+        # resolved absolute path, so match that exactly.
+        projects = data.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError(
+                f"{config_path} 'projects' is not a JSON object; refusing to overwrite."
+            )
+        for directory in (workspace, *added_dirs):
+            project_key = str(directory.resolve())
+            project = projects.setdefault(project_key, {})
+            if not isinstance(project, dict):
+                raise ValueError(
+                    f"{config_path} projects[{project_key!r}] is not a JSON object; "
+                    "refusing to overwrite."
+                )
+            if project.get("hasTrustDialogAccepted") is not True:
+                project["hasTrustDialogAccepted"] = True
+                changed = True
+
+        if not changed:
+            return
+        _atomic_write_user_json(config_path, data)
 
 
 def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
