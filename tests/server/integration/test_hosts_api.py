@@ -2463,3 +2463,39 @@ async def test_update_progress_ends_when_host_reconnects(
     else:
         assert update["progress"]["state"] == "failed"
         assert "still runs 1a2b3c4d5" in update["progress"]["message"]
+
+
+async def test_update_progress_failure_names_the_hosts_release_version(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A restart that misses the target names the build by its release tag, not its hash."""
+    changelog = tmp_path / "changelog.json"
+    changelog.write_text(
+        json.dumps(
+            {
+                "commits": [
+                    {"sha": "1a2b3c4d5ffff", "title": "fix: a", "version": "v0.24.0-mine.79"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
+    monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
+    app, registry, _hs, _cs = host_api_app
+    registry.record_update_progress(
+        _UPDATER_HOST_ID,
+        {"state": "updating", "target": "c25ddceb8", "request_id": "r1", "at": time.time() - 5},
+    )
+
+    _comm = await _connect_host(
+        app, registry, _UPDATER_HOST_ID, capabilities=[CAP_SELF_UPDATE], commit="1a2b3c4d5"
+    )
+
+    update = (await _updater_host_listing(app))["update"]
+    assert update["progress"]["state"] == "failed"
+    assert "still runs v0.24.0-mine.79" in update["progress"]["message"]
+    assert update["current"] == "1a2b3c4d5"
+    assert update["current_label"] == "v0.24.0-mine.79"
