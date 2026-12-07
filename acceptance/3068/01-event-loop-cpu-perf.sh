@@ -15,6 +15,7 @@ uv run --no-sync pytest -q -p no:cacheprovider \
   tests/runtime/test_agent_cache.py \
   tests/server/test_audit_logging_middleware.py \
   tests/server/routes/test_session_updates_ws.py \
+  tests/server/integration/test_session_conversation_read_budget.py \
   tests/test_tunnel_limits.py
 
 uv run --no-sync python dev/benchmarks/omnigent/bench_sessions_routes.py --quick --check

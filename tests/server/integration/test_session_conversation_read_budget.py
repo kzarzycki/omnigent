@@ -309,12 +309,22 @@ async def test_usage_flush_reads_conversation_twice(
 
     assert resp.status_code == 202, resp.text
     point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 2, (
-        f"usage flush issued {len(point_reads)} conversation point reads "
-        f"(expected 2: the access check + the persist's fresh clamp "
-        f"baseline); the subtree roll-up and the ancestor publish must "
-        f"reuse the access-check row's root instead of re-reading the row. "
-        f"statements={point_reads}"
+    assert len(point_reads) == 0, (
+        f"warm usage flush issued {len(point_reads)} full conversation point reads "
+        f"(expected 0: access check hits hot-read cache, subtree roll-up and "
+        f"ancestor publish reuse root_conversation_id). statements={point_reads}"
+    )
+    usage_baseline_reads = [
+        " ".join(raw.split())
+        for raw in statements
+        if "SELECT" in raw.upper()
+        and "omnigent_conversation_metadata.session_usage" in raw
+        and "FROM omnigent_conversation_metadata" in raw
+    ]
+    assert len(usage_baseline_reads) == 1, (
+        f"usage flush issued {len(usage_baseline_reads)} fresh usage baseline reads "
+        f"(expected 1: monotonic clamp must bypass hot-read cache and read "
+        f"session_usage directly from SQL). all_statements={statements}"
     )
 
 

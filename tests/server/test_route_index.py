@@ -131,27 +131,47 @@ def test_compiled_route_index_rebuilds_when_routes_change() -> None:
 
     routes: list[BaseRoute] = [Route("/a", endpoint=endpoint, methods=["GET"], name="route_a")]
     index = CompiledRouteIndex()
+    rebuild_count = 0
+    real_rebuild = index._rebuild
+
+    def _counting_rebuild(current_routes: list[BaseRoute]) -> None:
+        nonlocal rebuild_count
+        rebuild_count += 1
+        real_rebuild(current_routes)
+
+    index._rebuild = _counting_rebuild  # type: ignore[method-assign]
+
     assert index.resolve(routes, _http_scope("GET", "/a")) == ("route_a", "/a", None)
+    assert rebuild_count == 1
+    # Repeated lookups against unchanged routes must reuse the compiled index.
     assert index.resolve(routes, _http_scope("GET", "/b")) == (
         _UNMATCHED_OPERATION,
         _UNMATCHED_ROUTE_TEMPLATE,
         None,
     )
+    assert rebuild_count == 1
 
     routes.append(Route("/b", endpoint=endpoint, methods=["GET"], name="route_b"))
     assert index.resolve(routes, _http_scope("GET", "/b")) == ("route_b", "/b", None)
+    assert rebuild_count == 2
 
-    # Same-length in-place swap in the middle of the route list must rebuild.
+    # Same-length in-place swap in the middle of the route list must rebuild once.
     routes.append(Route("/c", endpoint=endpoint, methods=["GET"], name="route_c"))
     assert index.resolve(routes, _http_scope("GET", "/b")) == ("route_b", "/b", None)
+    assert rebuild_count == 3
+    assert index.resolve(routes, _http_scope("GET", "/c")) == ("route_c", "/c", None)
+    assert rebuild_count == 3
+
     routes[1] = Route("/b_swapped", endpoint=endpoint, methods=["GET"], name="route_b_swapped")
     assert index.resolve(routes, _http_scope("GET", "/b")) == (
         _UNMATCHED_OPERATION,
         _UNMATCHED_ROUTE_TEMPLATE,
         None,
     )
+    assert rebuild_count == 4
     assert index.resolve(routes, _http_scope("GET", "/b_swapped")) == (
         "route_b_swapped",
         "/b_swapped",
         None,
     )
+    assert rebuild_count == 4
