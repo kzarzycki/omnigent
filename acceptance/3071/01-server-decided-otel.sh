@@ -10,4 +10,4 @@ uv run --no-sync pytest -q -p no:cacheprovider \
   tests/test_host_daemon_telemetry_helpers.py
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
-PYTHONPATH=. uv run --no-sync python acceptance/3071/server_decided_otel.py "$root"
+PYTHONPATH=. uv run --no-sync python acceptance/3071/driver/server_decided_otel.py "$root"
