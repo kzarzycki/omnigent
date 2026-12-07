@@ -872,11 +872,28 @@ def test_otel_sdk_http_duration_histogram_exports_second_scale_buckets() -> None
         assert len(data_points) == 1
         point = data_points[0]
         assert isinstance(point, HistogramDataPoint)
-        assert point.explicit_bounds == HTTP_REQUEST_DURATION_BUCKETS_SECONDS
+        expected_bounds = (
+            0.005,
+            0.01,
+            0.025,
+            0.05,
+            0.075,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+            2.5,
+            5.0,
+            7.5,
+            10.0,
+        )
+        assert expected_bounds == HTTP_REQUEST_DURATION_BUCKETS_SECONDS
+        assert point.explicit_bounds == expected_bounds
         assert point.count == 4
         # Samples: 0.008 in (0.005, 0.01], 0.042 in (0.025, 0.05],
         # 0.35 in (0.25, 0.5], 1.2 in (1.0, 2.5].
-        expected_counts = [0] * (len(HTTP_REQUEST_DURATION_BUCKETS_SECONDS) + 1)
+        expected_counts = [0] * (len(expected_bounds) + 1)
         expected_counts[1] = 1
         expected_counts[3] = 1
         expected_counts[7] = 1
@@ -886,31 +903,106 @@ def test_otel_sdk_http_duration_histogram_exports_second_scale_buckets() -> None
         provider.shutdown()
 
 
-def test_skill_duration_histogram_uses_milliseconds_unit() -> None:
+def test_http_duration_histogram_falls_back_on_legacy_meter_without_advisory() -> None:
     """
-    Skill execution duration records milliseconds, matching OTel defaults.
+    Server startup still succeeds when an older opentelemetry-api lacks the advisory kwarg.
+    """
 
-    Confirms the audit of other histograms in ``omnigent``: no other
-    second-unit histogram is left on millisecond default boundaries.
+    class _LegacyMeter(_FakeMeter):
+        def create_histogram(
+            self, name: str, unit: str = "", description: str = ""
+        ) -> _FakeHistogram:
+            del description
+            histogram = _FakeHistogram(name=name, unit=unit)
+            self.histograms[name] = histogram
+            return histogram
+
+    legacy_meter = _LegacyMeter()
+    publisher = ServerMetricsOtelPublisher(meter=legacy_meter)  # type: ignore[arg-type]
+    publisher.record_request_duration(
+        duration_seconds=0.05,
+        failed=False,
+        method="GET",
+        route="/v1/sessions",
+        status_code=200,
+    )
+    histogram = legacy_meter.histograms["omnigent.server.http.request.duration"]
+    assert histogram.unit == "s"
+    assert histogram.explicit_bucket_boundaries_advisory is None
+    assert len(histogram.records) == 1
+    assert histogram.records[0].amount == 0.05
+
+
+def test_all_second_unit_histograms_specify_explicit_bounds() -> None:
     """
+    Audit every histogram in ``omnigent``: no ``unit="s"`` histogram uses OTel ms defaults.
+    """
+    import ast
+    from pathlib import Path
+
     from omnigent.runtime.skill_metrics import EXECUTION_DURATION_METRIC_NAME, SkillMetrics
 
+    repo_root = Path(__file__).resolve().parents[2]
+    package_root = repo_root / "omnigent"
+    missing_bounds: list[str] = []
+    for path in sorted(package_root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else node.func.id
+                if isinstance(node.func, ast.Name)
+                else None
+            )
+            if func_name not in {"create_histogram", "_create_histogram_with_advisory"}:
+                continue
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+            unit_node = kw_map.get("unit")
+            if isinstance(unit_node, ast.Constant) and unit_node.value == "s":
+                advisory_node = kw_map.get("explicit_bucket_boundaries_advisory")
+                if advisory_node is None or (
+                    isinstance(advisory_node, ast.Constant) and advisory_node.value is None
+                ):
+                    rel = path.relative_to(repo_root)
+                    missing_bounds.append(f"{rel}:{node.lineno}")
+    assert missing_bounds == [], f"unit='s' histograms missing explicit bounds: {missing_bounds}"
+
+    # Runtime check: every histogram exported by server and skill publishers either
+    # uses non-second units (e.g. ms) or exports explicit second-scale bounds.
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader])
     try:
-        metrics = SkillMetrics(meter=provider.get_meter("omnigent.skill"))
-        metrics.record_execution_duration("example-skill", 125.0)
+        server_publisher = ServerMetricsOtelPublisher(
+            meter=provider.get_meter("omnigent.server.performance")
+        )
+        server_publisher.record_request_duration(
+            duration_seconds=0.042,
+            failed=False,
+            method="GET",
+            route="/v1/sessions",
+            status_code=200,
+        )
+        skill_metrics = SkillMetrics(meter=provider.get_meter("omnigent.skill"))
+        skill_metrics.record_execution_duration("example-skill", 125.0)
         metrics_data = reader.get_metrics_data()
         assert metrics_data is not None
-        exported = [
+        exported_histograms = [
             metric
             for rm in metrics_data.resource_metrics
             for sm in rm.scope_metrics
             for metric in sm.metrics
-            if metric.name == EXECUTION_DURATION_METRIC_NAME
+            if any(isinstance(dp, HistogramDataPoint) for dp in metric.data.data_points)
         ]
-        assert len(exported) == 1
-        assert exported[0].unit == "ms"
+        by_name = {metric.name: metric for metric in exported_histograms}
+        assert by_name[EXECUTION_DURATION_METRIC_NAME].unit == "ms"
+        for metric in exported_histograms:
+            if metric.unit == "s":
+                for point in metric.data.data_points:
+                    assert isinstance(point, HistogramDataPoint)
+                    assert point.explicit_bounds == HTTP_REQUEST_DURATION_BUCKETS_SECONDS
     finally:
         provider.shutdown()
 

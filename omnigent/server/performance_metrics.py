@@ -818,6 +818,39 @@ class ServerPerformanceMetrics:
         return (cpu_delta / wall_delta) * 100.0
 
 
+def _create_histogram_with_advisory(
+    meter: MeterLike,
+    name: str,
+    *,
+    unit: str,
+    description: str,
+    explicit_bucket_boundaries_advisory: Sequence[float],
+) -> HistogramInstrument:
+    """
+    Create a histogram with advisory bucket boundaries, falling back on OTel < 1.30.
+
+    ``opentelemetry-api`` introduced ``explicit_bucket_boundaries_advisory`` in
+    1.30.0 while ``pyproject.toml`` allows ``>=1.20``. Fall back cleanly when
+    the installed meter rejects that keyword argument so server startup never
+    fails on older OpenTelemetry packages.
+    """
+    try:
+        return meter.create_histogram(
+            name,
+            unit=unit,
+            description=description,
+            explicit_bucket_boundaries_advisory=explicit_bucket_boundaries_advisory,
+        )
+    except TypeError as exc:
+        if "explicit_bucket_boundaries_advisory" not in str(exc):
+            raise
+        return meter.create_histogram(
+            name,
+            unit=unit,
+            description=description,
+        )
+
+
 def _create_request_otel_instruments(meter: MeterLike) -> _RequestOtelInstruments:
     """
     Create OpenTelemetry instruments for request and WebSocket state.
@@ -841,7 +874,8 @@ def _create_request_otel_instruments(meter: MeterLike) -> _RequestOtelInstrument
             unit="{request}",
             description="HTTP requests failed by exception or 5xx status.",
         ),
-        duration=meter.create_histogram(
+        duration=_create_histogram_with_advisory(
+            meter,
             "omnigent.server.http.request.duration",
             unit="s",
             description="HTTP request processing duration.",
