@@ -279,9 +279,14 @@ class _OidcHarness:
 def oidc(
     request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[_OidcHarness]:
-    """An OIDC server; indirect param ``False`` turns passkeys off (SSO-only step-up)."""
-    passkeys = getattr(request, "param", True)
-    yield from _build_oidc(tmp_path, monkeypatch, _oidc_config(), passkeys=passkeys)
+    """An OIDC server; indirect param ``False`` turns passkeys off (SSO-only step-up).
+
+    A dict param also takes ``require_reauth`` (``OMNIGENT_OIDC_REQUIRE_REAUTH``).
+    """
+    param = getattr(request, "param", True)
+    options = param if isinstance(param, dict) else {"passkeys": param}
+    config = _oidc_config(require_reauth=options.get("require_reauth", True))
+    yield from _build_oidc(tmp_path, monkeypatch, config, passkeys=options.get("passkeys", True))
 
 
 # Runs a scenario with passkeys on (the default) and with OMNIGENT_APPROVAL_STEP_UP=oidc.
@@ -289,6 +294,13 @@ _WITH_AND_WITHOUT_PASSKEYS = pytest.mark.parametrize(
     "oidc", [True, False], ids=["passkeys", "sso-only"], indirect=True
 )
 _SSO_ONLY = pytest.mark.parametrize("oidc", [False], ids=["sso-only"], indirect=True)
+# The step-up checks auth_time itself, even where OMNIGENT_OIDC_REQUIRE_REAUTH=0 relaxes sign-in.
+_AUTH_TIME_CASES = pytest.mark.parametrize(
+    "oidc",
+    [True, False, {"passkeys": False, "require_reauth": False}],
+    ids=["passkeys", "sso-only", "sso-only-reauth-unchecked"],
+    indirect=True,
+)
 
 
 @pytest.fixture
@@ -409,7 +421,7 @@ def test_oidc_step_up_approves_and_mints_a_grant(oidc: _OidcHarness) -> None:
     assert future2.result(timeout=5).status == "denied"
 
 
-@_WITH_AND_WITHOUT_PASSKEYS
+@_AUTH_TIME_CASES
 def test_oidc_step_up_rejects_stale_auth_time(oidc: _OidcHarness) -> None:
     """An id_token whose auth_time predates the demand (IdP reused its session) is refused."""
     future, req_id = oidc.park()
@@ -429,7 +441,7 @@ def test_oidc_step_up_rejects_stale_auth_time(oidc: _OidcHarness) -> None:
     future.result(timeout=5)
 
 
-@_WITH_AND_WITHOUT_PASSKEYS
+@_AUTH_TIME_CASES
 def test_oidc_step_up_rejects_missing_auth_time(oidc: _OidcHarness) -> None:
     """Without auth_time, fresh re-authentication is unproven, so the step-up fails closed."""
     future, req_id = oidc.park()
