@@ -2681,3 +2681,159 @@ def test_pid_listen_ports_empty_when_neither_source_attributes(
     monkeypatch.setattr(rpc.psutil, "Process", _Proc)
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda _pid: "")
     assert rpc._pid_listen_ports(72753) == []
+
+
+def test_resolve_language_server_port_prefers_pane_and_newest_over_lower_stale_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When stale and active agy both host a conversation, pane/bridge preference wins."""
+    from omnigent.harnesses.antigravity_native.bridge import agy_gemini_dir, write_tmux_target
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    sock = tmp_path / "tmux.sock"
+    sock.write_text("", encoding="utf-8")
+    write_tmux_target(bridge_dir, socket_path=sock, tmux_target="main")
+
+    stale_port = 40193
+    active_port = 45373
+    probed: list[int] = []
+
+    monkeypatch.setattr(rpc, "resolve_pane_agy_rpc_port", lambda _s, _t: active_port)
+    monkeypatch.setattr(rpc, "_agy_pids_for_bridge_dir", lambda _bd: [])
+    monkeypatch.setattr(rpc, "_bridge_dir_launch_log_ports", lambda _bd: [])
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [stale_port, active_port])
+
+    def _matches(port: int, conv_id: str) -> bool:
+        probed.append(port)
+        return conv_id == _CONVERSATION_ID and port in {stale_port, active_port}
+
+    monkeypatch.setattr(rpc, "_conversation_matches", _matches)
+
+    assert rpc.resolve_language_server_port(_CONVERSATION_ID, bridge_dir=bridge_dir) == active_port
+    assert probed == [active_port]
+    assert agy_gemini_dir(bridge_dir).parent.parent == bridge_dir
+
+
+def test_resolve_language_server_port_prefers_newest_bridge_launch_log_when_pane_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Newest bridge_dir/agy-*.log wins over an older lower-numbered stale port."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    older_log = bridge_dir / "agy-0001.log"
+    newer_log = bridge_dir / "agy-0002.log"
+    older_log.write_text(
+        "I0916 21:44:59.897510 67 server.go:1568] Starting language server process with pid 101\n"
+        "I0916 21:44:59.899314 67 server.go:629] "
+        "Language server listening on random port at 40193 for HTTPS (gRPC)\n",
+        encoding="utf-8",
+    )
+    newer_log.write_text(
+        "I0916 21:50:00.897510 67 server.go:1568] Starting language server process with pid 102\n"
+        "I0916 21:50:00.899314 67 server.go:629] "
+        "Language server listening on random port at 45373 for HTTPS (gRPC)\n",
+        encoding="utf-8",
+    )
+    os.utime(older_log, (1000.0, 1000.0))
+    os.utime(newer_log, (2000.0, 2000.0))
+
+    monkeypatch.setattr(rpc, "_list_agy_pids", list)
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port in {40193, 45373})
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [40193, 45373])
+    monkeypatch.setattr(
+        rpc,
+        "_conversation_matches",
+        lambda port, cid: cid == _CONVERSATION_ID and port in {40193, 45373},
+    )
+
+    assert rpc.resolve_language_server_port(_CONVERSATION_ID, bridge_dir=bridge_dir) == 45373
+
+
+def test_resolve_language_server_port_falls_back_when_preferred_port_hosts_other_conversation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A preferred port that does not match conversation_id falls back to matching candidate."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+
+    monkeypatch.setattr(rpc, "_preferred_ports_for_session", lambda **_kwargs: [45373])
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [45373, 52548])
+    monkeypatch.setattr(
+        rpc, "_conversation_matches", lambda port, cid: cid == _CONVERSATION_ID and port == 52548
+    )
+
+    assert rpc.resolve_language_server_port(_CONVERSATION_ID, bridge_dir=bridge_dir) == 52548
+
+
+def test_candidate_agy_rpc_ports_orders_newest_pid_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attributed ports are ordered newest agy PID first instead of lowest port number."""
+    older = Mock(pid=101, create_time=lambda: 1000.0)
+    newer = Mock(pid=102, create_time=lambda: 2000.0)
+    procs = {101: older, 102: newer}
+
+    monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [101, 102])
+    monkeypatch.setattr(rpc.psutil, "Process", lambda pid: procs[pid])
+    monkeypatch.setattr(
+        rpc,
+        "_pid_rpc_ports",
+        lambda pid: [40193, 40194] if pid == 101 else [45374, 45373],
+    )
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port in {40193, 45373})
+
+    # Newer PID's TLS port (45373) comes before older PID's lower-numbered port (40193).
+    assert rpc._candidate_agy_rpc_ports() == [45373, 40193]
+
+
+def test_resolve_language_server_port_prefers_newest_bridge_dir_pid_and_scopes_log_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Step (c) prefers newest bridge_dir-scoped agy PID and ignores foreign --log-file PIDs."""
+    from omnigent.harnesses.antigravity_native.bridge import agy_gemini_dir
+
+    bridge_dir = tmp_path / "bridge"
+    other_bridge_dir = tmp_path / "other-bridge"
+    bridge_dir.mkdir(mode=0o700)
+    other_bridge_dir.mkdir(mode=0o700)
+
+    older_pid = 201
+    newer_pid = 202
+    foreign_pid = 203
+    procs = {
+        older_pid: Mock(
+            pid=older_pid,
+            is_running=lambda: True,
+            create_time=lambda: 1000.0,
+            cmdline=lambda: ["/bin/agy", f"--gemini_dir={agy_gemini_dir(bridge_dir)}"],
+        ),
+        newer_pid: Mock(
+            pid=newer_pid,
+            is_running=lambda: True,
+            create_time=lambda: 2000.0,
+            cmdline=lambda: ["/bin/agy", f"--log-file={bridge_dir / 'agy-new.log'}"],
+        ),
+        foreign_pid: Mock(
+            pid=foreign_pid,
+            is_running=lambda: True,
+            create_time=lambda: 3000.0,
+            cmdline=lambda: ["/bin/agy", f"--log-file={other_bridge_dir / 'agy-foreign.log'}"],
+        ),
+    }
+    pid_to_port = {older_pid: 40193, newer_pid: 45373, foreign_pid: 49999}
+
+    monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [older_pid, newer_pid, foreign_pid])
+    monkeypatch.setattr(rpc.psutil, "Process", lambda pid: procs[pid])
+    monkeypatch.setattr(rpc, "discover_language_server_port", lambda pid: pid_to_port[pid])
+    monkeypatch.setattr(rpc, "_bridge_dir_launch_log_ports", lambda _bd: [])
+    # Deliberately give ascending candidate ports so only step (c) can prefer 45373 over 40193.
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [40193, 45373, 49999])
+    monkeypatch.setattr(
+        rpc,
+        "_conversation_matches",
+        lambda port, cid: cid == _CONVERSATION_ID and port in {40193, 45373, 49999},
+    )
+
+    assert rpc._agy_pids_for_bridge_dir(bridge_dir) == [newer_pid, older_pid]
+    assert rpc.resolve_language_server_port(_CONVERSATION_ID, bridge_dir=bridge_dir) == 45373
