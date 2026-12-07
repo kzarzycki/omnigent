@@ -79,8 +79,11 @@ class Memory:
             # the gate's own status under either name is never waited on
             "required_checks": lambda base: {"check", approvals.APPROVALS, approvals.GATEKEEPER},
             "default_branch": lambda: "main",
+            "repo_settings": lambda: {"allow_auto_merge": None},
             "viewer": lambda: "loop",
             "writer": lambda login: login == "loop",
+            "team_members": lambda team: None,
+            "collaborator_permission": lambda login: None,
             "github_repo": lambda url: None,
             "one_repo": lambda: None,
             "ready": lambda n, undo=False: None,
@@ -94,6 +97,7 @@ class Memory:
             "run_artifact": lambda run, name: None,
             "compare": lambda base, head: {"status": "identical", "ahead_by": 0, "behind_by": 0},
             "job_log": lambda job: "",
+            "flaky_issue_ids": lambda: set(),
             "commit_tree": lambda sha: sha,
             "repo_tags": lambda repo: {},
             "tag_tree": lambda repo, tag: None,
@@ -158,7 +162,7 @@ def test_check_merge_runs_end_to_end_through_an_in_memory_tracker_forge_and_evid
     assert HELD in out
     memory.statuses[HEAD] = [status("owner", f"The owner's go on {HEAD[:12]}")]
     assert approvals.main(["check", "merge", "7"]) == 0
-    assert capsys.readouterr().out == f"PR #7: the go on {HEAD} is the owner's\n"
+    assert capsys.readouterr().out == f"PR #7: the go on {HEAD} is an approver's\n"
     called = {op for op, _args in memory.calls}
     assert {"one_repo", "pull_request", "issues", "required_checks", "statuses"} <= called
     assert ("issues", ([1],)) in memory.calls
@@ -170,8 +174,10 @@ def test_a_port_the_policy_names_no_adapter_for_is_refused_naming_it() -> None:
     assert str(refused.value) == (
         "gatekeeper.md's `adapters.forge` names 'gitlab', which no adapter implements: github"
     )
-    with pytest.raises(approvals.Refused, match="unknown setting `adapters.board`"):
-        approvals.settings(approvals.Policy(gatekeeper_md("adapters:\n  board: github\n")))
+    # a port no pack knows is a warning (#2475): a newer pack's, merged to main
+    assert approvals.settings(approvals.Policy(gatekeeper_md("adapters:\n  board: github\n"))) == {
+        "adapters": {}
+    }
 
 
 def test_every_port_defaults_to_github_and_an_adapter_lacking_an_operation_is_refused(
@@ -215,7 +221,7 @@ def test_report_json_gives_the_reports_facts(
                 "path": "app.py",
                 "line": "12",
                 "title": "a draft merges on its skipped checks",
-                "body": "- Failing input: a draft.",
+                "body": "- Failing input: a draft.\nBreaks: Acceptance line 1\nOrigin: new",
             },
             {
                 "id": "C2",
@@ -272,8 +278,8 @@ def test_report_json_refuses_an_unfinished_report_as_report_does(
     ("today", "contract", "called"),
     [
         (
-            ["approve", "spec", "3", "--by", "owner"],
-            ["record", "approval", "spec", "3", "--by", "owner"],
+            ["approve", "spec", "3"],
+            ["record", "approval", "spec", "3"],
             "approve",
         ),
         (["verdict", "7", "r.md"], ["record", "verdict", "7", "r.md"], "verdict"),

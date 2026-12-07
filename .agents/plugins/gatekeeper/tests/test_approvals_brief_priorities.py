@@ -21,7 +21,9 @@ def test_the_brief_quotes_the_priorities_file_as_written(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(approvals, "pull_request", lambda _n: pull(body="Closes #12.\n"))
+    monkeypatch.setattr(
+        approvals, "pull_request", lambda _n: pull(body="Closes #12.\nSpec deviations: none\n")
+    )
     monkeypatch.setattr(approvals, "merge_base", lambda base, head: "b" * 40)
     monkeypatch.setattr(approvals, "project", lambda: (None, LOOP))
     priorities = tmp_path / "priorities.md"
@@ -36,12 +38,5 @@ def test_the_roles_state_the_step_with_the_file_named_once() -> None:
     lead, worker = flat("lead.md"), flat("worker.md")
     assert len(re.findall(r"priorities-<pr>\.md", lead)) == 1
     assert "priorities-<pr>" not in worker
-    assert "write the verifier's priority checks once, from the spec and its comments" in lead
-    assert "Before the first worker starts, write the verifier's priority checks once" in lead
-    assert 'under "the verifier will check" (text, not a path' in lead
-    assert "the priorities file from step 4 (it exists only in your checkout" in lead
-    assert "and the priorities file already in that checkout" in lead
-    assert "never a verdict, review text or the verifier's report" in lead
-    assert 'A brief with "the verifier will check"' in worker
-    assert "run each on your own head before you report" in worker
-    assert "Read the spec's comments as well as its body" in worker
+    # the step itself, in the lead's and the worker's words: tests/test_loop_rule_registry.py's priorities-file and
+    # spec-comments

@@ -61,7 +61,7 @@ def ccr(state: dict[str, Any], inner: Any) -> Any:
 
 @pytest.fixture
 def cloud_queue(queue: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """`queue` run in a cloud session: the cloud marker set, loop.md's `land` section with `where: cloud` and no
+    """`queue` run in a cloud session: the cloud marker set, loop.md's `land` section with `needs: [env:loop-work]` and no
     landing key, and GitHub behind the proxy (ccr), GraphQL refused from the run's start. A PR's queue state is
     REST's alone: its `timeline` events, its group's readonly ref (`readonly`, the group's commit, made at `made`
     with `suites` check suites) and the repo's `merge_group` runs (`group_runs`), read through the adapter's rest_queue,
@@ -73,7 +73,7 @@ def cloud_queue(queue: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[
     state.update(timeline={}, readonly={}, made={}, suites={}, group_runs=[], moved={}, methods=[])
     monkeypatch.setenv(approvals.CLOUD, "true")
     loop = state["work"] / "docs" / "agents" / "loop.md"
-    loop.write_text(add(loop.read_text(), "land", "where: cloud\n"))
+    loop.write_text(add(loop.read_text(), "land", "needs: [env:loop-work]\n"))
     monkeypatch.setattr(approvals.github, "_rest_only", True)
     monkeypatch.setattr(approvals.github, "required_checks", lambda _base: state["rules"])
 

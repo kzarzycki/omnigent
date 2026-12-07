@@ -1,5 +1,5 @@
 """`brief` checks the PR's head merges into its own base before writing anything (#1034): a head that conflicts exits 1
-naming the files and writes no brief, `--allow-conflict` writes it anyway, and a clean head's brief is unchanged. Each
+naming the files and writes no brief, `--allow-conflict` writes it anyway, and a clean head's brief is unchanged (the lead's action on exit 1: tests/test_loop_rule_registry.py, brief-refusals). Each
 test runs the real check against real repos: an origin, and a clone the lead works in."""
 
 from __future__ import annotations
@@ -9,8 +9,6 @@ from pathlib import Path
 
 import pytest
 from approvals_harness import LOOP, approvals, pull
-
-ROLES = Path(__file__).resolve().parents[2] / "loop" / "skills" / "engineering-loop"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -61,7 +59,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     monkeypatch.setattr(approvals, "project", lambda: (None, LOOP))
 
     def pr(base: str = "trunk") -> None:
-        found = pull(body="Closes #12.\n")
+        found = pull(body="Closes #12.\nSpec deviations: none\n")
         found["headRefOid"], found["baseRefName"] = head, base
         monkeypatch.setattr(approvals, "pull_request", lambda _n: found)
 
@@ -96,7 +94,7 @@ def test_every_conflicted_file_is_named_and_a_clean_one_is_not(
     git(seed, "checkout", "-q", "feature")
     head = commit(seed, "other.txt", "head other\n")
     git(seed, "push", "-q", "-f", "origin", f"{head}:refs/pull/7/head")
-    found = pull(body="Closes #12.\n")
+    found = pull(body="Closes #12.\nSpec deviations: none\n")
     found["headRefOid"], found["baseRefName"] = head, "trunk"
     monkeypatch.setattr(approvals, "pull_request", lambda _n: found)
     advance(repo, "shared.txt", "base edit\n")
@@ -165,17 +163,10 @@ def test_a_stale_base_ref_is_fetched_before_the_check(
     assert "shared.txt" in capsys.readouterr().out
 
 
-def test_lead_md_says_what_to_do_on_exit_1() -> None:
-    lead = " ".join((ROLES / "lead.md").read_text().split())
-    assert "exits 1 naming the conflicted files and writes no brief" in lead
-    assert "merge the base in first" in lead
-    assert "`--allow-conflict`" in lead
-
-
 def test_a_git_error_in_the_merge_is_not_read_as_clean(
     repo: dict[str, object], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    found = pull(body="Closes #12.\n")
+    found = pull(body="Closes #12.\nSpec deviations: none\n")
     found["headRefOid"], found["baseRefName"] = "f" * 40, "trunk"  # a commit git doesn't have
     monkeypatch.setattr(approvals, "pull_request", lambda _n: found)
     assert approvals.main(["brief", "7"]) == 1

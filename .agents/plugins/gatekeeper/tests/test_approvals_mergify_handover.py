@@ -26,7 +26,7 @@ def risky(state: dict[str, Any], number: int, **fields: Any) -> str:
 
 
 def go(number: int, head: str) -> int:
-    return approvals.main(["approve", "merge", str(number), "--head", head, "--by", "owner"])
+    return approvals.main(["approve", "merge", str(number), "--head", head])
 
 
 def report(tmp_path: Path, head: str) -> Path:
@@ -86,7 +86,7 @@ def test_a_pr_missing_the_go_or_the_verdict_is_not_queued_and_says_what(
     capsys.readouterr()
     assert approvals.main(["record", "verdict", "7", str(report(tmp_path, no_go))]) == 0
     out = capsys.readouterr().out
-    assert "waits for the owner's go" in out and "PR #7 is not queued" in out
+    assert "waits for an approver's go" in out and "PR #7 is not queued" in out
     # a go with no verdict
     assert go(8, no_verdict) == 0
     out = capsys.readouterr().out
@@ -100,7 +100,7 @@ def test_a_withdrawn_go_queues_nothing(
     mergify: dict[str, Any], hub: dict[str, list[dict[str, Any]]]
 ) -> None:
     head = risky(mergify, 7)
-    code = approvals.main(["approve", "merge", "7", "--head", head, "--by", "owner", "--withdraw"])
+    code = approvals.main(["approve", "merge", "7", "--head", head, "--withdraw"])
     assert code == 0
     assert land_statuses(hub, head) == []
     assert "loop:queued" not in labels_of(mergify, 7)

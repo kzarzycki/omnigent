@@ -16,7 +16,7 @@ import pytest
 from approvals_harness import BASE, HEAD, add, approvals, loop_md, pull
 
 DATA = json.loads((Path(__file__).parent / "fixtures" / "breakglass_runs.json").read_text())
-LOOP = add(loop_md("loop:\n  owner: octocat\n"), "breakglass", "max_commits: 20\n")
+LOOP = add(loop_md(), "breakglass", "max_commits: 20\n")
 SLOW, FLAKY = "tests/test_a.py::test_slow", "tests/test_b.py::test_flaky"
 
 

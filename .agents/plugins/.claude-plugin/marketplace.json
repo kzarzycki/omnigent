@@ -7,10 +7,6 @@
     {
       "name": "gatekeeper",
       "source": "./gatekeeper"
-    },
-    {
-      "name": "omnigent",
-      "source": "./omnigent"
     }
   ]
 }

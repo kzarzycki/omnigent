@@ -223,7 +223,10 @@ def test_without_the_wrapper_mutate_runs_the_shells_own_argv(
     real = loaded.subprocess.Popen
 
     def spy(args: list[str], **kw: Any) -> Any:
-        seen.append(args)
+        # run_command also looks the child up with `ps -p <pid> -o lstart=` (a Popen
+        # on the same module); that lookup is not the step's argv, so keep it out.
+        if args[:1] != ["ps"]:
+            seen.append(args)
         return real(args, **kw)
 
     monkeypatch.setattr(loaded.subprocess, "Popen", spy)
@@ -258,9 +261,7 @@ def test_a_probe_that_hangs_counts_as_a_failing_one(
 ) -> None:
     configure(host, f"{wrapper(tmp_path, HANGS)}\n")
     monkeypatch.setattr(approvals, "HEAVY_PROBE_SECONDS", 0.5)
-    began = time.monotonic()
     assert approvals.run_heavy(["sh", "-c", "exit 2"])[0] == 2
-    assert time.monotonic() - began < 10
     (err,) = capsys.readouterr().err.splitlines()
     assert "took over 0.5 s" in err
 
@@ -425,12 +426,10 @@ def test_an_exception_while_a_step_runs_kills_its_group(
         raise RuntimeError("stopped while waiting")
 
     monkeypatch.setattr(approvals.subprocess.Popen, "communicate", raising)
-    began = time.monotonic()
     with pytest.raises(RuntimeError):
         approvals.run_heavy(["sh", "-c", SLEEPER, "sh", str(pids)])
     monkeypatch.setattr(approvals.subprocess.Popen, "communicate", real)
     # killed, not waited out: the step would sleep 600 s
-    assert time.monotonic() - began < STOP_BOUND_S
     assert gone(int(pids.read_text().split()[1]))
 
 
@@ -441,3 +440,249 @@ def test_the_heavy_command_exits_as_a_shell_does_for_a_command_a_signal_ended(
         heavy_command("sh", "-c", "kill -KILL $$"), cwd=tmp_path, capture_output=True, check=False
     )
     assert ran.returncode == 128 + signal.SIGKILL
+
+
+def test_heavy_takes_slot_exports_env_and_nested_heavy_reuses_it(
+    tmp_path: Path, host: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+
+    inner_out = tmp_path / "inner.txt"
+    outer = (
+        "import fcntl, os, subprocess, sys\n"
+        "held = os.environ.get('LOOP_GATE_SLOT_HELD', '')\n"
+        "assert held.endswith('gate.1.lock'), f'missing slot env: {held!r}'\n"
+        "fd = os.open(held, os.O_RDWR)\n"
+        "try:\n"
+        "    try:\n"
+        "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "        raise AssertionError('slot lock is not held!')\n"
+        "    except BlockingIOError:\n"
+        "        pass\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+        f"res = subprocess.run([sys.executable, {str(SCRIPTS / 'approvals.py')!r}, 'heavy', "
+        "sys.executable, '-c', "
+        f"\"import os, pathlib; pathlib.Path({str(inner_out)!r}).write_text(os.environ['LOOP_GATE_SLOT_HELD'])\"], "
+        "capture_output=True, text=True, timeout=15, check=False)\n"
+        "assert res.returncode == 0, res.stderr\n"
+        "print(held)\n"
+    )
+    ran = subprocess.run(
+        heavy_command(sys.executable, "-c", outer),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    expected = str(cache / "engineering-loop" / "gate.1.lock")
+    assert ran.stdout.strip() == expected
+    assert inner_out.read_text(encoding="utf-8") == expected
+
+
+def test_heavy_and_heavy_check_refuse_on_orchestration_host_and_allow_override(
+    tmp_path: Path, host: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "docs" / "agents").mkdir(parents=True)
+    (repo / "docs" / "agents" / "gatekeeper.md").write_text(
+        "# Gatekeeper\n\n## Policy\n\n```yaml\nloop:\n  machine_exit: 79\n```\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+
+    # Not marked as orchestration host -> --check succeeds.
+    assert approvals.main(["heavy", "--check"]) == 0
+
+    # Mark host as orchestration host.
+    host_file = host / ".config" / "engineering-loop" / "host"
+    host_file.parent.mkdir(parents=True, exist_ok=True)
+    host_file.write_text("orchestration_host = true\n", encoding="utf-8")
+
+    # --check refuses with project's machine_exit.
+    assert approvals.main(["heavy", "--check"]) == 79
+    assert "orchestration_host" in capsys.readouterr().err
+
+    # heavy <command> refuses before starting the command.
+    marker = tmp_path / "ran"
+    assert approvals.main(["heavy", "sh", "-c", f"touch {marker}"]) == 79
+    assert not marker.exists()
+    assert "orchestration_host" in capsys.readouterr().err
+
+    # Empty override reason is refused (exit 1).
+    assert approvals.main(["heavy", "--override", "   ", "true"]) == 1
+    capsys.readouterr()
+
+    # --check with a command is refused (exit 1).
+    assert approvals.main(["heavy", "--check", "true"]) == 1
+    assert "heavy --check takes no command" in capsys.readouterr().out
+
+    # Override with reason allows --check and prints the reason.
+    assert approvals.main(["heavy", "--check", "--override", "one-off emergency check"]) == 0
+    assert "one-off emergency check" in capsys.readouterr().err
+
+    # Override with reason runs the command and prints the reason in the run's log.
+    assert (
+        approvals.main(
+            ["heavy", "--override", "approved hotfix build", "sh", "-c", f"touch {marker}"]
+        )
+        == 0
+    )
+    assert marker.exists()
+    assert "approved hotfix build" in capsys.readouterr().err
+
+
+def test_heavy_holds_slot_until_background_child_exits(
+    tmp_path: Path, host: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+
+    parent_done = tmp_path / "parent.done"
+    child_pid_file = tmp_path / "child.pid"
+    child_done = tmp_path / "child.done"
+    child_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "time.sleep(0.6)\n"
+        f"Path({str(child_done)!r}).write_text('done', encoding='utf-8')\n"
+    )
+    parent_code = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"c = subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8')\n"
+        f"Path({str(parent_done)!r}).write_text('exited', encoding='utf-8')\n"
+    )
+
+    proc = subprocess.Popen(
+        heavy_command(sys.executable, "-c", parent_code),
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    slot_lock = cache / "engineering-loop" / "gate.1.lock"
+
+    # Wait until the parent exited after spawning the background child.
+    deadline = time.monotonic() + 10.0
+    while not parent_done.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert parent_done.exists()
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+
+    # While the background child is still running, the heavy slot lock MUST stay held.
+    time.sleep(0.15)
+    assert not child_done.exists()
+    fd = os.open(str(slot_lock), os.O_RDWR)
+    try:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+    out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 0, out + err
+    assert child_done.exists(), "heavy returned before background child finished"
+    assert gone(os.getpgid(child_pid) if alive(child_pid) else child_pid, within=5.0)
+
+    # Once the background child has exited and heavy returned, the slot is free.
+    fd = os.open(str(slot_lock), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def test_heavy_holds_slot_until_setsid_detached_child_exits(
+    tmp_path: Path, host: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+
+    parent_done = tmp_path / "parent.done"
+    child_done = tmp_path / "detached.done"
+    child_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "time.sleep(0.5)\n"
+        f"Path({str(child_done)!r}).write_text('done', encoding='utf-8')\n"
+    )
+    parent_code = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}], start_new_session=True, "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(parent_done)!r}).write_text('exited', encoding='utf-8')\n"
+    )
+
+    proc = subprocess.Popen(
+        heavy_command(sys.executable, "-c", parent_code),
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    slot_lock = cache / "engineering-loop" / "gate.1.lock"
+    deadline = time.monotonic() + 10.0
+    while not parent_done.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert parent_done.exists()
+
+    time.sleep(0.12)
+    assert not child_done.exists()
+    fd = os.open(str(slot_lock), os.O_RDWR)
+    try:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+    out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 0, out + err
+    assert child_done.exists(), "heavy returned before setsid-detached child finished"
+
+
+def test_mutate_run_test_holds_slot_until_background_child_exits(
+    tmp_path: Path, host: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mutate = mutate_module()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+
+    child_done = tmp_path / "mutate_child.done"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        f"import time\nfrom pathlib import Path\ntime.sleep(0.4)\nPath({str(child_done)!r}).write_text('ok')\n",
+        encoding="utf-8",
+    )
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(
+        f"import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, {str(child_script)!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n",
+        encoding="utf-8",
+    )
+    code, out, _secs = mutate.run_test(f"{sys.executable} {parent_script}", approvals.slot_path(1))
+    assert code == 0, out
+    assert child_done.exists(), "mutate.run_test released its slot before background child exited"

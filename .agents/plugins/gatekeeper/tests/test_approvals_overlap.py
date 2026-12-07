@@ -186,7 +186,7 @@ def test_files_lists_the_open_pulls_hunks_with_no_merge_test(
 def briefed(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> Repo:
     repo.open(1, {5: "mine"})
     repo.open(2, {5: "theirs"})
-    found = pull(body="Closes #12.\n")
+    found = pull(body="Closes #12.\nSpec deviations: none\n")
     found["headRefOid"], found["baseRefName"] = repo.listed[0]["headRefOid"], "trunk"
     monkeypatch.setattr(approvals, "pull_request", lambda _n: found)
     monkeypatch.setattr(approvals, "merge_base", lambda base, head: repo.start)
