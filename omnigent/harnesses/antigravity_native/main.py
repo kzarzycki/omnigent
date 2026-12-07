@@ -116,6 +116,9 @@ from omnigent.harnesses.antigravity_native.launch import (
     build_agy_launch,
     resolve_native_antigravity_launch,
 )
+from omnigent.harnesses.antigravity_native.process_cleanup import (
+    reap_stale_antigravity_processes,
+)
 from omnigent.harnesses.antigravity_native.reader import run_reader_with_bridge
 from omnigent.harnesses.antigravity_native.rpc import (
     AntigravityRpcError,
@@ -1051,6 +1054,13 @@ async def _launch_and_record(
     :raises click.ClickException: If the terminal launch fails.
     """
     bridge_dir = prepare_bridge_dir(bridge_id)
+    # Terminate any prior orphaned agy process and private tmux server for this
+    # session BEFORE clear_bridge_state removes tmux.json.
+    await asyncio.to_thread(
+        reap_stale_antigravity_processes,
+        bridge_dir,
+        conversation_id=conversation_id if resume else None,
+    )
     # Clear stale turn/conversation state so a fresh launch rediscovers this run's
     # real agy conversation id instead of binding to the previous run's.
     await asyncio.to_thread(clear_bridge_state, bridge_dir)

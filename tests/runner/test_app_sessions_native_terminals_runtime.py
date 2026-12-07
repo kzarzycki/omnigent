@@ -4101,6 +4101,48 @@ async def test_auto_create_antigravity_forwards_snapshot_permission_mode(
 
 
 @pytest.mark.asyncio
+async def test_auto_create_antigravity_reaps_stale_processes_before_clearing_bridge_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relaunching antigravity-native reaps stale agy/tmux BEFORE clear_bridge_state."""
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.harnesses.antigravity_native import process_cleanup as cleanup_mod
+
+    order: list[tuple[str, str | None]] = []
+    orig_clear = bridge_mod.clear_bridge_state
+
+    def _spy_reap(
+        bridge_dir: Path,
+        *,
+        conversation_id: str | None = None,
+        **_kwargs: Any,
+    ) -> cleanup_mod.AntigravityCleanupResult:
+        order.append(("reap", conversation_id))
+        return cleanup_mod.AntigravityCleanupResult()
+
+    def _spy_clear(bridge_dir: Path) -> None:
+        order.append(("clear", None))
+        orig_clear(bridge_dir)
+
+    monkeypatch.setattr(cleanup_mod, "reap_stale_antigravity_processes", _spy_reap)
+    monkeypatch.setattr(bridge_mod, "clear_bridge_state", _spy_clear)
+
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id="c3d4e5f60718293a4b5c6d7e8f90a1b2",
+        snapshot={
+            "workspace": str(tmp_path / "workspace"),
+            "external_session_id": "resume-conv-uuid",
+        },
+        candidate_ports=[],
+    )
+
+    assert order == [("reap", "resume-conv-uuid"), ("clear", None)]
+
+
+@pytest.mark.asyncio
 async def test_auto_create_antigravity_stages_fork_preamble_from_copied_items(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

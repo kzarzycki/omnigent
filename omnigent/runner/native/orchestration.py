@@ -7493,6 +7493,9 @@ async def _auto_create_antigravity_terminal(
         build_agy_launch,
         resolve_antigravity_launch_model,
     )
+    from omnigent.harnesses.antigravity_native.process_cleanup import (
+        reap_stale_antigravity_processes,
+    )
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
     if server_client is None:
@@ -7566,6 +7569,13 @@ async def _auto_create_antigravity_terminal(
     # claude/codex auto-create teardown ordering).
     await _cancel_auto_forwarder_task(session_id)
     bridge_dir = prepare_bridge_dir(bridge_id)
+    # Terminate any prior orphaned agy process and private tmux server for this
+    # session BEFORE clear_bridge_state removes tmux.json.
+    await asyncio.to_thread(
+        reap_stale_antigravity_processes,
+        bridge_dir,
+        conversation_id=external_session_id if resume else None,
+    )
     # Clear stale turn/conversation state so the reader binds this run's real agy
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)

@@ -433,8 +433,9 @@ def test_interrupt_session_cancels_and_returns_true(
     _seed_state(tmp_path)
     seen: dict[str, object] = {}
 
-    def _resolve_port(conversation_id: str) -> int | None:
+    def _resolve_port(conversation_id: str, *, bridge_dir: Path | None = None) -> int | None:
         seen["resolved_for"] = conversation_id
+        seen["bridge_dir"] = bridge_dir
         return _PORT
 
     def _cancel(port: int, cascade_id: str) -> bool:
@@ -446,6 +447,7 @@ def test_interrupt_session_cancels_and_returns_true(
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is True
     assert seen["resolved_for"] == _CONVERSATION_ID
+    assert seen["bridge_dir"] == tmp_path
     assert seen["cancel"] == {"port": _PORT, "cascade_id": _CONVERSATION_ID}
 
 
@@ -460,7 +462,9 @@ def test_interrupt_session_rpc_failure_returns_false(
     rather than claiming success.
     """
     _seed_state(tmp_path)
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: _PORT)
+    monkeypatch.setattr(
+        executor_mod, "resolve_language_server_port", lambda _conv, **_kwargs: _PORT
+    )
     monkeypatch.setattr(executor_mod, "cancel_cascade_steps", lambda _port, _cid: False)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
@@ -482,7 +486,9 @@ def test_interrupt_session_no_port_returns_false(
         called["cancel"] = True
         return True
 
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: None)
+    monkeypatch.setattr(
+        executor_mod, "resolve_language_server_port", lambda _conv, **_kwargs: None
+    )
     monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
@@ -501,7 +507,7 @@ def test_interrupt_session_placeholder_returns_false(
     _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
     called = {"resolve": False, "cancel": False}
 
-    def _resolve_port(_conv: str) -> int | None:
+    def _resolve_port(_conv: str, **_kwargs: object) -> int | None:
         called["resolve"] = True
         return _PORT
 

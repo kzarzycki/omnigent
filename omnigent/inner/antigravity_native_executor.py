@@ -183,7 +183,11 @@ class AntigravityNativeExecutor(Executor):
         # ``agy_conv_*`` placeholder.
         if is_placeholder_conversation_id(cascade_id):
             return False
-        port = await asyncio.to_thread(resolve_language_server_port, cascade_id)
+        port = await asyncio.to_thread(
+            resolve_language_server_port,
+            cascade_id,
+            bridge_dir=self._bridge_dir,
+        )
         if port is None:
             _logger.warning(
                 "antigravity native interrupt: no connect-RPC port for conversation=%s",

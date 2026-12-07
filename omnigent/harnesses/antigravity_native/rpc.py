@@ -76,6 +76,7 @@ from urllib.parse import urlparse
 import httpx
 import psutil
 
+from omnigent.harnesses.antigravity_native.bridge import agy_gemini_dir, read_tmux_info
 from omnigent.harnesses.antigravity_native.launch import AGY_CSRF_TOKEN_ENV
 
 _logger = logging.getLogger(__name__)
@@ -233,6 +234,58 @@ def _namespace_pid(pid: int) -> int:
     return pid
 
 
+_LAUNCH_LOG_PREFIX = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
+_LAUNCH_LOG_HTTPS_PORT_RE = re.compile(
+    _LAUNCH_LOG_PREFIX + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)"
+)
+
+
+def _parse_launch_log_https_port(
+    lines: list[str],
+    *,
+    expected_pid: int | None = None,
+) -> int | None:
+    """Parse the HTTPS connect-RPC port from an ``agy`` launch log header."""
+    if not lines:
+        return None
+    if expected_pid is not None:
+        if not re.fullmatch(
+            _LAUNCH_LOG_PREFIX + rf"Starting language server process with pid {expected_pid}",
+            lines[0],
+        ):
+            return None
+        scan_lines = lines[1:]
+    else:
+        scan_lines = lines
+    for line in scan_lines:
+        match = _LAUNCH_LOG_HTTPS_PORT_RE.fullmatch(line)
+        if match:
+            port = int(match[1])
+            return port if 0 < port < 65536 else None
+    return None
+
+
+def _read_private_launch_log_lines(
+    path: Path,
+    *,
+    min_mtime: float | None = None,
+) -> list[str] | None:
+    """Safely read the header of a private, user-owned regular launch log."""
+    if not path.is_absolute():
+        return None
+    parent = path.parent.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as log:
+        info = os.fstat(log.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if min_mtime is not None and info.st_mtime < min_mtime:
+            return None
+        return log.read(4096).splitlines()
+
+
 def _logged_rpc_ports(pid: int) -> list[int]:
     """Read the HTTPS bind announcement from this process's private launch log."""
     try:
@@ -243,29 +296,12 @@ def _logged_rpc_ports(pid: int) -> list[int]:
         filename = _flag_value(args, "--log-file")
         if not filename:
             return []
-        path = Path(filename)
-        parent = path.parent.stat()
-        if not path.is_absolute() or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        lines = _read_private_launch_log_lines(Path(filename), min_mtime=process.create_time())
+        if lines is None:
             return []
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as log:
-            info = os.fstat(log.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_mtime < process.create_time():
-                return []
-            lines = log.read(4096).splitlines()
-        prefix = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
-        if not lines or not re.fullmatch(
-            prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
-        ):
-            return []
-        for line in lines[1:]:
-            match = re.fullmatch(
-                prefix + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)",
-                line,
-            )
-            if match and process.is_running():
-                port = int(match[1])
-                return [port] if 0 < port < 65536 else []
+        port = _parse_launch_log_https_port(lines, expected_pid=_namespace_pid(pid))
+        if port is not None and process.is_running():
+            return [port]
     except (OSError, psutil.Error):
         pass
     return []
@@ -1667,23 +1703,173 @@ def _can_attribute_any_agy_port() -> bool:
     return any(_pid_rpc_ports(pid) for pid in _list_agy_pids())
 
 
+def _pid_create_time(pid: int) -> float:
+    """Best-effort process creation timestamp for newest-first tie-breaking."""
+    try:
+        value = psutil.Process(pid).create_time()
+    except (psutil.Error, OSError):
+        return 0.0
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def _agy_pids_newest_first(pids: Iterable[int]) -> list[int]:
+    """Order ``agy`` PIDs newest start time first (breaking ties by higher PID)."""
+    return sorted(pids, key=lambda pid: (_pid_create_time(pid), pid), reverse=True)
+
+
+def _resolved_path_str(path: Path | str) -> str:
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return os.path.abspath(str(path))
+
+
+def _agy_cmdline_matches_bridge_dir(
+    args: list[str],
+    *,
+    bridge_dir: Path,
+    expected_gemini_dir: str | None = None,
+) -> bool:
+    """Return True when an ``agy`` argv belongs to *bridge_dir*."""
+    if not args or Path(args[0]).name != "agy":
+        return False
+    target_gemini_dir = (
+        expected_gemini_dir
+        if expected_gemini_dir is not None
+        else _resolved_path_str(agy_gemini_dir(bridge_dir))
+    )
+    gemini_dir = _flag_value(args, "--gemini_dir")
+    if gemini_dir and _resolved_path_str(gemini_dir) == target_gemini_dir:
+        return True
+    log_file = _flag_value(args, "--log-file")
+    if log_file:
+        try:
+            Path(log_file).resolve().relative_to(bridge_dir.resolve())
+        except (OSError, ValueError):
+            return False
+        return True
+    return False
+
+
+def _agy_pids_for_bridge_dir(bridge_dir: Path) -> list[int]:
+    """Return live ``agy`` PIDs scoped to *bridge_dir*, ordered newest first."""
+    expected_gemini_dir = _resolved_path_str(agy_gemini_dir(bridge_dir))
+    matched: list[int] = []
+    for pid in _list_agy_pids():
+        try:
+            process = psutil.Process(pid)
+            if not process.is_running():
+                continue
+            args = process.cmdline()
+        except (psutil.Error, OSError):
+            continue
+        if _agy_cmdline_matches_bridge_dir(
+            args,
+            bridge_dir=bridge_dir,
+            expected_gemini_dir=expected_gemini_dir,
+        ):
+            matched.append(pid)
+    return _agy_pids_newest_first(matched)
+
+
+def _bridge_dir_launch_log_ports(bridge_dir: Path) -> list[int]:
+    """Return Heartbeat-validated HTTPS ports from *bridge_dir*'s launch logs, newest first."""
+    try:
+        entries = list(bridge_dir.glob("agy-*.log"))
+    except OSError:
+        return []
+
+    def _mtime_desc(path: Path) -> float:
+        try:
+            return os.lstat(path).st_mtime
+        except OSError:
+            return 0.0
+
+    ports: list[int] = []
+    seen: set[int] = set()
+    for path in sorted(entries, key=_mtime_desc, reverse=True):
+        try:
+            lines = _read_private_launch_log_lines(path)
+        except OSError:
+            continue
+        if lines is None:
+            continue
+        port = _parse_launch_log_https_port(lines)
+        if port is not None and port not in seen and _heartbeat_ok(port):
+            seen.add(port)
+            ports.append(port)
+    return ports
+
+
+def _preferred_ports_for_session(
+    *,
+    bridge_dir: Path | None = None,
+    preferred_pid: int | None = None,
+) -> list[int]:
+    """
+    Return ordered, deduplicated Heartbeat-validated ports preferred for a session.
+
+    Preference order ensures the runner's active ``agy`` beats any older orphaned
+    ``agy`` hosting the same ``conversation_id``:
+
+    1. Explicit ``preferred_pid`` (if provided).
+    2. Live ``agy`` inside ``bridge_dir/tmux.json``'s tmux pane.
+    3. Live ``agy`` PIDs matching ``bridge_dir`` (``--gemini_dir`` / ``--log-file``),
+       newest process first.
+    4. ``bridge_dir/agy-*.log`` startup logs, newest mtime first.
+    """
+    if preferred_pid is None and bridge_dir is None:
+        return []
+    ordered: list[int] = []
+    seen: set[int] = set()
+
+    def _add(port: int | None) -> None:
+        if port is not None and port not in seen:
+            seen.add(port)
+            ordered.append(port)
+
+    if preferred_pid is not None:
+        _add(discover_language_server_port(preferred_pid))
+
+    if bridge_dir is not None:
+        tmux_info = read_tmux_info(bridge_dir)
+        if tmux_info is not None:
+            socket_path = Path(tmux_info["socket_path"])
+            if socket_path.exists():
+                _add(resolve_pane_agy_rpc_port(socket_path, tmux_info["tmux_target"]))
+
+        for pid in _agy_pids_for_bridge_dir(bridge_dir):
+            _add(discover_language_server_port(pid))
+
+        for port in _bridge_dir_launch_log_ports(bridge_dir):
+            _add(port)
+
+    return ordered
+
+
 def _candidate_agy_rpc_ports() -> list[int]:
     """
     Return every live agy connect-RPC port, validated by ``Heartbeat``.
 
-    Prefer process-owned sockets, then the process's private startup log.
-    Authenticated probes use only a token bound to the destination by one of
-    these sources. For legacy processes with neither source, scan the loopback
-    socket table without credentials. Callers still confirm conversation
-    ownership before writing to a discovered port.
+    Prefer process-owned sockets, then the process's private startup log, ordered
+    newest ``agy`` process first so a freshly relaunched instance precedes any
+    stale orphan. Within a single process, lower ports are probed first so the
+    TLS connect-RPC port precedes any higher plain-HTTP port. For legacy
+    processes with neither source, scan the loopback socket table without
+    credentials. Callers still confirm conversation ownership before writing to
+    a discovered port.
 
-    :returns: Sorted connect-RPC ports that answer ``Heartbeat`` with HTTP 200.
+    :returns: Heartbeat-validated connect-RPC ports ordered newest-PID first.
     """
-    agy_pids = _list_agy_pids()
-    ports: set[int] = set()
+    agy_pids = _agy_pids_newest_first(_list_agy_pids())
+    ordered_ports: list[int] = []
+    seen: set[int] = set()
     for pid in agy_pids:
-        ports.update(_pid_rpc_ports(pid))
-    if agy_pids and not ports:
+        for port in sorted(_pid_rpc_ports(pid)):
+            if port not in seen:
+                seen.add(port)
+                ordered_ports.append(port)
+    if agy_pids and not ordered_ports:
         loopback = _list_loopback_listen_ports()
         if len(loopback) > _MAX_FALLBACK_PROBE_PORTS:
             _logger.warning(
@@ -1694,8 +1880,8 @@ def _candidate_agy_rpc_ports() -> list[int]:
                 _MAX_FALLBACK_PROBE_PORTS,
             )
             loopback = loopback[:_MAX_FALLBACK_PROBE_PORTS]
-        ports.update(loopback)
-    return [port for port in sorted(ports) if _heartbeat_ok(port)]
+        ordered_ports = sorted(set(loopback))
+    return [port for port in ordered_ports if _heartbeat_ok(port)]
 
 
 def conversation_id_owned_by_pid(pid: int, candidate_ids: Iterable[str]) -> str | None:
@@ -1785,31 +1971,47 @@ def conversation_id_owned_by_pid(pid: int, candidate_ids: Iterable[str]) -> str 
     return None
 
 
-def resolve_language_server_port(conversation_id: str) -> int | None:
+def resolve_language_server_port(
+    conversation_id: str,
+    *,
+    bridge_dir: Path | None = None,
+    preferred_pid: int | None = None,
+) -> int | None:
     """
     Resolve agy's connect-RPC port for a conversation by validated discovery.
 
-    Enumerates candidate agy connect-RPC ports (:func:`_candidate_agy_rpc_ports`
-    — ``lsof`` per agy pid, or ``/proc/net/tcp`` where ``lsof`` cannot attribute
-    the socket to a pid) and returns the first that owns ``conversation_id`` via
-    ``GetConversationMetadata``. With one agy this is unambiguous; with several
-    the conversation check picks the one actually hosting this conversation.
-
-    Discovery is port-first (not pid-first): agy is launched under
-    ``tmux_start_on_attach`` so the launcher never captures a pid, and on some
-    hosts agy's listening socket is owned by a backend that is neither the agy
-    pid nor ``lsof``-attributable — so a pid is not a reliable key. The
-    ``GetConversationMetadata`` ownership check is what makes a port safe to use:
-    a recycled/foreign port (a different live agy) is rejected because it does
-    not host ``conversation_id``.
+    When *preferred_pid* or *bridge_dir* is provided, probes the session's active
+    ``agy`` port(s) first (explicit PID, tmux pane subtree, ``bridge_dir``-scoped
+    newest ``agy`` PIDs, and newest ``bridge_dir/agy-*.log``) before falling back
+    to :func:`_candidate_agy_rpc_ports` (ordered newest ``agy`` PID first). Every
+    candidate is confirmed via ``GetConversationMetadata`` so a foreign or stale
+    port is never bound.
 
     :param conversation_id: agy conversation id the turn targets, e.g.
         ``"90468e33-..."``. Used to disambiguate when multiple agy processes
         run.
+    :param bridge_dir: Optional session bridge directory used to prefer the
+        session's active tmux pane / ``agy`` process / latest startup log when
+        multiple processes report the same ``conversation_id``.
+    :param preferred_pid: Optional ``agy`` PID to probe first.
     :returns: A validated connect-RPC port that hosts ``conversation_id``, or
         ``None`` when no running agy could be resolved.
     """
+    tried: set[int] = set()
+    for port in _preferred_ports_for_session(bridge_dir=bridge_dir, preferred_pid=preferred_pid):
+        tried.add(port)
+        if _conversation_matches(port, conversation_id):
+            _logger.info(
+                "agy connect-RPC port resolved by preferred session match: "
+                "port=%s conversation=%s",
+                port,
+                conversation_id,
+            )
+            return port
     for port in _candidate_agy_rpc_ports():
+        if port in tried:
+            continue
+        tried.add(port)
         if _conversation_matches(port, conversation_id):
             _logger.info(
                 "agy connect-RPC port resolved by conversation match: port=%s conversation=%s",
