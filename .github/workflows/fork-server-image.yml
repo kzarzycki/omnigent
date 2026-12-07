@@ -38,8 +38,6 @@ jobs:
       packages: write # push the image to GHCR with GITHUB_TOKEN
     env:
       IMAGE: ghcr.io/kzarzycki/omnigent-server
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -86,12 +84,12 @@ jobs:
           docker tag omnigent-server:ci "$IMAGE:$GITHUB_SHA"
           docker push -q "$IMAGE:$GITHUB_SHA"
           digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "Pushed \`$IMAGE:$GITHUB_SHA\` (\`$digest\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # :mine points at the image of mine's newest commit. One run at a time, and the head check sits inside that run, so
-  # neither a rerun of an old run nor builds finishing out of order move it back; a run replaced in the queue is older
-  # than the one that replaced it. Only a push moves it: a dispatch builds its sha image only.
+  # :mine points at the image of mine's head. Each run points it at the image of the commit mine is at when the run
+  # starts, not at its own, and one run at a time does so; a head with no image yet gets one from its own build, whose
+  # run of this job comes later. So whichever run goes last, or replaces another in the queue, leaves :mine at the newest
+  # image, and a rerun of an old run cannot move it back. Only a push runs it: a dispatch builds its sha image only.
   mine:
     name: Move :mine
     needs: build
@@ -106,7 +104,6 @@ jobs:
       packages: write # retag within GHCR with GITHUB_TOKEN
     env:
       IMAGE: ghcr.io/kzarzycki/omnigent-server
-      DIGEST: ${{ needs.build.outputs.digest }}
     steps:
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
@@ -120,9 +117,9 @@ jobs:
           set -euo pipefail
           # Read without a credential: the repo is public.
           head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/mine | cut -f1)
-          if [ "$head" != "$GITHUB_SHA" ]; then
-            echo "mine is at $head now, not $GITHUB_SHA: :mine stays where the newer run puts it"
+          if ! docker buildx imagetools inspect "$IMAGE:$head" >/dev/null 2>&1; then
+            echo "mine is at $head, which has no image yet: its own run moves :mine"
             exit 0
           fi
-          docker buildx imagetools create -t "$IMAGE:mine" "$DIGEST"
-          echo "\`$IMAGE:mine\` -> \`$DIGEST\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools create -t "$IMAGE:mine" "$IMAGE:$head"
+          echo "\`$IMAGE:mine\` -> \`$IMAGE:$head\`" | tee -a "$GITHUB_STEP_SUMMARY"
