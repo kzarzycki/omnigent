@@ -11751,10 +11751,15 @@ def test_ensure_trusted_serializes_concurrent_processes(
     assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("without_fcntl", [False, True])
 def test_ensure_trusted_serializes_concurrent_threads(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    without_fcntl: bool,
 ) -> None:
-    """Concurrent threads in one process serialize cleanly without lost entries."""
+    """Concurrent threads in one process serialize cleanly with or without ``fcntl``."""
+    if without_fcntl:
+        monkeypatch.setitem(sys.modules, "fcntl", None)
     home = tmp_path / "home"
     home.mkdir()
     config_path = home / ".claude.json"
