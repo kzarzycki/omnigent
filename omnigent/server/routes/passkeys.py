@@ -10,12 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
-from omnigent.server.approval_broker import ApprovalBroker
+from omnigent.server.approval_broker import ApprovalBroker, ApprovalForbiddenError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.passwords import InvalidPasswordError, verify_password
 from omnigent.server.routes._auth_helpers import require_human_caller, require_user
 from omnigent.server.step_up import (
-    PASSKEYS_OFF_MESSAGE,
     StepUpError,
     bind_browser,
     browser_secret_from,
@@ -103,8 +102,10 @@ def create_passkeys_router(
 
     def _require_enrolment_allowed() -> None:
         """Refuse every passkey enrolment step on a server that confirms approvals by SSO only."""
-        if not broker.passkeys_allowed:
-            raise HTTPException(status_code=403, detail=PASSKEYS_OFF_MESSAGE)
+        try:
+            broker.require_passkeys_allowed()
+        except ApprovalForbiddenError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     router = APIRouter(dependencies=[Depends(require_enabled)])
 
