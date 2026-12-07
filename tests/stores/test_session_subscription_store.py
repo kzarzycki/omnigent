@@ -374,3 +374,112 @@ def test_a_concurrent_unsubscribe_cannot_leave_an_enqueued_notice_pending(
         conversation_store.claim_due_subscription_deliveries(now=10**9, lease_until=0, limit=1)
         == []
     )
+
+
+def test_list_session_subscription_settings_pages_with_quiet_seconds(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Settings listing paginates in target-id order and preserves quiet_seconds."""
+    watcher = conversation_store.create_conversation().id
+    targets = sorted(conversation_store.create_conversation().id for _ in range(4))
+    for index, target in enumerate(targets):
+        conversation_store.add_session_subscription(
+            watcher, target, quiet_seconds=30 * (index + 1) if index % 2 == 0 else None
+        )
+
+    page1 = conversation_store.list_session_subscription_settings(watcher, limit=2)
+    page2 = conversation_store.list_session_subscription_settings(
+        watcher, after=page1[-1].target_id, limit=2
+    )
+    assert [sub.target_id for sub in page1 + page2] == targets
+    assert [sub.quiet_seconds for sub in page1 + page2] == [30, None, 90, None]
+    assert all(isinstance(sub, SessionSubscription) for sub in page1 + page2)
+
+
+def test_get_conversation_parent_ids_preserves_caller_spellings_and_omits_missing(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Batched parent lookup preserves dashed UUID spellings and skips nonexistent rows."""
+    import uuid
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    dashed_child = str(uuid.UUID(child.id))
+    missing = uuid.uuid4().hex
+
+    parents = conversation_store.get_conversation_parent_ids([root.id, dashed_child, missing])
+    assert parents == {root.id: None, dashed_child: root.id}
+    assert missing not in parents
+
+
+def test_list_spawn_tree_usage_paginates_and_includes_archived(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Cursor-paginated spawn-tree usage covers every node including archived descendants."""
+    root = conversation_store.create_conversation()
+    child_a = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    child_b = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    conversation_store.set_session_usage(root.id, {"total_cost_usd": 1.0, "input_tokens": 100})
+    conversation_store.set_session_usage(child_a.id, {"total_cost_usd": 2.0, "input_tokens": 200})
+    conversation_store.set_session_usage(child_b.id, {"total_cost_usd": 3.0, "input_tokens": 300})
+    conversation_store.update_conversation(child_b.id, archived=True)
+
+    collected = []
+    after: str | None = None
+    while True:
+        page = conversation_store.list_spawn_tree_usage(root.id, limit=2, after=after)
+        collected.extend(page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    by_id = {node.id: node for node in collected}
+    assert set(by_id) == {root.id, child_a.id, child_b.id}
+    assert by_id[root.id].parent_conversation_id is None
+    assert by_id[child_a.id].parent_conversation_id == root.id
+    assert by_id[child_b.id].session_usage["total_cost_usd"] == 3.0
+
+
+def test_list_spawn_tree_usage_paginates_on_split_db(tmp_path: Any) -> None:
+    """Split-DB pagination of ``list_spawn_tree_usage`` advances ``after`` without repeats."""
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'omnigent.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}",
+    )
+    root = store.create_conversation()
+    child_a = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    child_b = store.create_conversation(kind="sub_agent", parent_conversation_id=child_a.id)
+    store.set_session_usage(root.id, {"total_cost_usd": 1.25})
+    store.set_session_usage(child_a.id, {"total_cost_usd": 2.5})
+    store.set_session_usage(child_b.id, {"total_cost_usd": 3.75})
+    store.update_conversation(child_b.id, archived=True)
+
+    seen_ids: list[str] = []
+    after: str | None = None
+    pages = 0
+    while True:
+        page = store.list_spawn_tree_usage(root.id, limit=1, after=after)
+        pages += 1
+        assert pages <= 5, "split-DB cursor pagination did not advance"
+        seen_ids.extend(node.id for node in page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    assert len(seen_ids) == 3
+    assert set(seen_ids) == {root.id, child_a.id, child_b.id}
+    by_id = {node.id: node for node in store.list_spawn_tree_usage(root.id, limit=10).data}
+    assert by_id[child_b.id].parent_conversation_id == child_a.id
+    assert by_id[child_b.id].session_usage["total_cost_usd"] == 3.75
+
+    # Deleted or nonexistent cursor raises StaleCursorError on split-DB pagination.
+    from omnigent.errors import StaleCursorError
+
+    with pytest.raises(StaleCursorError):
+        store.list_spawn_tree_usage(root.id, limit=1, after="ffffffffffffffffffffffffffffffff")
