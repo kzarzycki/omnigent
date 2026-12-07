@@ -6538,11 +6538,31 @@ async def test_subagent_mirror_follows_parent_port_rebind(
     child_cascade = "child-cascade-rebind"
     step_ports: list[int] = []
     idle_ports: list[int] = []
+    catalog_ports: list[int] = []
     sink = _PostSink()
     client, _captured = _subagent_client()
     state = reader._ReaderState(seen=set(), interacted=set(), port=dead_port)
 
-    user_step = _load("user_input")
+    user_step_before = _load("user_input")
+    user_step_before["metadata"] = {
+        **cast(dict[str, Any], user_step_before.get("metadata", {})),
+        "executionId": "exec-before",
+        "sourceTrajectoryStepInfo": {"stepIndex": 0},
+    }
+    user_step_before["userInput"] = {
+        **cast(dict[str, Any], user_step_before.get("userInput", {})),
+        "userConfig": {"plannerConfig": {"requestedModel": {"model": "MODEL_BEFORE"}}},
+    }
+    user_step_after = _load("user_input")
+    user_step_after["metadata"] = {
+        **cast(dict[str, Any], user_step_after.get("metadata", {})),
+        "executionId": "exec-after",
+        "sourceTrajectoryStepInfo": {"stepIndex": 1},
+    }
+    user_step_after["userInput"] = {
+        **cast(dict[str, Any], user_step_after.get("userInput", {})),
+        "userConfig": {"plannerConfig": {"requestedModel": {"model": "MODEL_AFTER"}}},
+    }
 
     def _fake_steps(port: int, cid: str) -> list[dict[str, object]]:
         assert cid == child_cascade
@@ -6550,11 +6570,12 @@ async def test_subagent_mirror_follows_parent_port_rebind(
         if port == dead_port:
             # First poll opens the turn, second sees ConnectError and parent rebinds.
             if len(step_ports) == 1:
-                return [user_step]
+                return [user_step_before]
             state.port = live_port
             raise httpx.ConnectError("[Errno 111] Connection refused")
-        # On live_port, return the same step so quiescent check fires on live_port.
-        return [user_step]
+        # On live_port, deliver a second model-bearing step so catalog re-fetches on live_port,
+        # then stay stable so quiescent check fires on live_port.
+        return [user_step_before, user_step_after]
 
     def _fake_trajectories(port: int) -> dict[str, object]:
         idle_ports.append(port)
@@ -6564,12 +6585,16 @@ async def test_subagent_mirror_follows_parent_port_rebind(
             }
         }
 
+    def _fake_models(port: int) -> dict[str, object]:
+        catalog_ports.append(port)
+        return {}
+
     async def _yielding_sleep(_seconds: float) -> None:
         await asyncio.sleep(0)
 
     monkeypatch.setattr(reader, "get_trajectory_steps", _fake_steps)
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _fake_trajectories)
-    monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
+    monkeypatch.setattr(reader, "get_available_models", _fake_models)
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
     monkeypatch.setattr(reader, "_sleep", _yielding_sleep)
     monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 1)
@@ -6589,4 +6614,5 @@ async def test_subagent_mirror_follows_parent_port_rebind(
     assert dead_port in step_ports
     assert live_port in step_ports
     assert idle_ports == [live_port]
+    assert catalog_ports == [dead_port, live_port]
     assert sink.statuses()[-1] == "idle"
