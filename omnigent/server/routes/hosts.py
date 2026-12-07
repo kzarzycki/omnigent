@@ -284,8 +284,8 @@ def _host_update(
     :returns: ``{"current": ..., "target": ..., "command": ..., "can_update": ...,
         "keeps_runners": ..., "progress": ...}`` — the short commit the host runs and
         should run (``current_label`` / ``target_label``: the release version when the
-        changelog names one, else the same), the deploy's update command (``None`` when it sets none), whether
-        the host's owner configured an updater the banner may trigger, whether its
+        changelog names one, else the same), the deploy's update command (``None`` when it sets
+        none), whether the host's owner configured an updater the banner may trigger, whether its
         runners survive a restart, and how the last click
         went (``None`` before one), plus ``changes`` (features and fixes between
         the two builds) when the deploy bakes a changelog — or ``None``.

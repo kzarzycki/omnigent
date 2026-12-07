@@ -5,14 +5,16 @@ The server image has no git, so the deploy bakes the list: a JSON file named by
 first) and, optionally, release entries::
 
     {
-        "commits": [{"sha": "c25ddceb8...", "title": "feat(web): ... (#12)",
-                     "version": "v0.24.0-mine.80"}, ...],
+        "commits": [
+            {"sha": "c25ddceb8...", "title": "feat(web): ... (#12)", "version": "v0.24.0-mine.80"},
+            ...,
+        ],
         "releases": [{"version": "0.20.0", "changes": ["fix: ...", ...]}, ...],
     }
 
 A commit's optional ``version`` is its release tag, which the banner shows in place
-of the short hash. ``releases`` is newest first too. Only conventional ``feat`` and ``fix`` titles are
-listed; other types (chore, docs, ...) are not user-visible changes. A missing,
+of the short hash. ``releases`` is newest first too. Only conventional ``feat`` and ``fix``
+titles are listed; other types (chore, docs, ...) are not user-visible changes. A missing,
 unreadable or malformed file, or a host build the list doesn't cover, yields no list.
 """
 
