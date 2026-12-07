@@ -78,6 +78,13 @@ class Origin:
             return "".join(f"{tips[ref]}\t{ref}\n" for ref in args[2:] if ref in tips)
         if args[0] == "fetch":
             return ""
+        if args[0] in (
+            "remote",
+            "rev-parse",
+            "symbolic-ref",
+            "config",
+        ):  # the forge remote's lookup: no fork here
+            raise subprocess.CalledProcessError(1, args)
         if args[0] == "log":
             return f"{self.titles[args[-1]]} [skip ci]\0{self.parents[args[-1]]}\n"
         raise AssertionError(args)
@@ -444,3 +451,60 @@ def test_the_ceiling_leaves_a_pr_a_queue_holds_waiting(
     monkeypatch.setattr(approvals, "landing", queued)
     approvals.land(7, wait=True)
     assert wait["events"][-1] == "waiting" and "needs-owner" not in wait["events"]
+
+
+def test_already_green_required_checks_run_the_next_round_on_the_first_poll(
+    wait: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When required checks are already green as the wait begins (e.g. a PR just readied whose checks already passed),
+    the wait runs the next round on the first poll instead of waiting for FULL (#3417)."""
+    wait["held"] = False
+    wait["hub"].runs = [{"name": "check", "status": "completed", "conclusion": "success"}]
+    landing = approvals.landing
+
+    def merge_on_second(pr: Any, only: bool = False) -> tuple[int, bool]:
+        if len(wait["rounds"]) == 1:
+            wait["rounds"].append(wait["now"])
+            return 0, False
+        return landing(pr, only)
+
+    monkeypatch.setattr(approvals, "landing", merge_on_second)
+    assert approvals.land(7, wait=True) == 0
+    assert wait["rounds"] == [0.0, float(approvals.POLL)]
+
+
+def test_already_green_draft_skip_does_not_wake_early(wait: dict[str, Any]) -> None:
+    """A draft's skipped check is not a green pass: it does not trigger the early wakeup."""
+    wait["held"] = False
+    wait["hub"].runs = [{"name": "check", "status": "completed", "conclusion": "skipped"}]
+    approvals.land(7, wait=True)
+    assert wait["rounds"][:2] == [0.0, float(approvals.FULL)]
+
+
+def test_already_green_checks_that_become_pending_before_first_poll_keep_waiting(
+    wait: dict[str, Any],
+) -> None:
+    """If ready_for_review starts a new pending run before the first poll, the wait does not wake early."""
+    wait["held"] = False
+    wait["hub"].runs = [{"name": "check", "status": "completed", "conclusion": "success"}]
+
+    def started() -> None:
+        wait["hub"].runs = [{"name": "check", "status": "in_progress", "conclusion": None}]
+
+    wait["ticks"].append((10, started))
+    approvals.land(7, wait=True)
+    assert wait["rounds"][:2] == [0.0, float(approvals.QUEUE_POLL)]
+
+
+def test_already_green_checks_back_off_if_the_next_round_still_waits_with_same_state(
+    wait: dict[str, Any],
+) -> None:
+    """If the round still waits with unchanged output despite green checks, Probe backs off instead of polling every POLL."""
+    wait["held"] = False
+    wait["hub"].runs = [{"name": "check", "status": "completed", "conclusion": "success"}]
+    approvals.land(7, wait=True)
+    assert wait["rounds"][:3] == [
+        0.0,
+        float(approvals.POLL),
+        float(approvals.POLL + approvals.FULL),
+    ]

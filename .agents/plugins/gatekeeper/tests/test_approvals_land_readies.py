@@ -199,7 +199,9 @@ def test_a_high_risk_draft_with_no_go_is_not_readied_and_waits_for_the_owner(
     code, lines = lands["land"]("7")
     assert (code, readied(lands), lands["pulls"][7]["isDraft"]) == (approvals.WAITING, [], True)
     # said once: the pre-lock check's verdict is the batch's, not asked again
-    assert sum(line.startswith("PR #7 waits for the owner's go on its head") for line in lines) == 1
+    assert (
+        sum(line.startswith("PR #7 waits for an approver's go on its head") for line in lines) == 1
+    )
 
 
 def test_a_draft_with_a_go_on_an_earlier_head_is_not_readied(
@@ -333,3 +335,75 @@ def test_a_held_lock_is_remembered_for_the_wait_to_poll_without_gh(
     lands["land"]("7")
     tip = git_in(lands["origin"], "for-each-ref", "--format=%(objectname)", REF).strip()
     assert approvals.held_tip == (REF, tip)
+
+
+def test_land_wait_on_a_ready_pr_with_green_checks_merges_without_a_second_poll(
+    lands: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An already-ready PR with green required checks skips the ready step and merges on the first poll (#3417)."""
+    monkeypatch.setattr(approvals, "required_checks", lambda _base: {"check"})
+    sleeps: list[float] = []
+    monkeypatch.setattr(approvals.time, "sleep", sleeps.append)
+    lands["open"](7, {"7.txt": "7\n"})
+    assert lands["pulls"][7]["isDraft"] is False
+    code, lines = lands["land"]("7", "--wait")
+    assert (code, readied(lands), lands["merged"](), sleeps) == (0, [], ["7"], [])
+    assert all("is ready now" not in line for line in lines), lines
+
+
+def test_land_wait_on_a_pr_with_pending_checks_waits_then_merges_when_they_pass(
+    lands: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ready PR with pending required checks waits, then merges once the checks pass (#3417)."""
+    monkeypatch.setattr(approvals, "required_checks", lambda _base: {"check"})
+    lands["open"](
+        7,
+        {"7.txt": "7\n"},
+        checks=(("check", "PENDING"),),
+    )
+    now = [0.0]
+    poll_sleeps: list[float] = []
+    probe_state = [(("check", "pending"),)]
+    monkeypatch.setattr(approvals, "ci_state", lambda _head, _req: probe_state[0])
+    monkeypatch.setattr(approvals, "poll_seconds", lambda *_: approvals.QUEUE_POLL)
+    monkeypatch.setattr(approvals.time, "monotonic", lambda: now[0])
+
+    def sleep(seconds: float) -> None:
+        if seconds == approvals.POLL:
+            now[0] += seconds
+            poll_sleeps.append(seconds)
+            if len(poll_sleeps) >= 2:
+                probe_state[0] = (("check", "success"),)
+                lands["pulls"][7]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"][
+                    "nodes"
+                ] = [{"name": "check", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+
+    monkeypatch.setattr(approvals.time, "sleep", sleep)
+    code, lines = lands["land"]("7", "--wait")
+    assert (code, readied(lands), lands["merged"]()) == (0, [], ["7"])
+    assert sum(poll_sleeps) == float(approvals.QUEUE_POLL)
+    assert all("is ready now" not in line for line in lines), lines
+
+
+def test_land_wait_on_a_draft_with_already_green_checks_merges_on_the_first_poll(
+    lands: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A draft PR whose required checks are already green is readied once and merges on the first poll (#3417)."""
+    monkeypatch.setattr(approvals, "required_checks", lambda _base: {"check"})
+    draft(lands, 7)
+    now = [0.0]
+    poll_sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        if seconds == approvals.POLL:
+            now[0] += seconds
+            poll_sleeps.append(seconds)
+
+    monkeypatch.setattr(approvals, "ci_state", lambda _head, _req: (("check", "success"),))
+    monkeypatch.setattr(approvals, "poll_seconds", lambda *_: approvals.QUEUE_POLL)
+    monkeypatch.setattr(approvals.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(approvals.time, "sleep", sleep)
+    code, lines = lands["land"]("7", "--wait")
+    assert (code, readied(lands), lands["merged"]()) == (0, ["7"], ["7"])
+    assert poll_sleeps == [approvals.POLL]
+    assert sum("is ready now" in line for line in lines) == 1, lines

@@ -5,6 +5,399 @@
 New entries are files in [changelog.d/](changelog.d/), one per issue, until a release moves
 them here.
 
+## 0.36.60 - 2026-12-06
+
+- `gatekeeper`: preserve existing spec approvals when trailing `Before merge:` / `After merge:` test-file checklists are appended to an approved spec, while still invalidating approval on prose edits, non-checklist additions, or edits to owner-approved checklist items (#3613).
+- `gatekeeper.py`: resolve `kin()` from the model word for multi-family harnesses such as `agy` (`agy/gemini-...` -> `gemini`, `agy/claude-...` -> `claude`, unknown or missing model -> `unknown`), so independent-family checks and route mapping treat agy-hosted models by their actual family (#3618).
+
+## 0.36.59 - 2026-12-05
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.58 - 2026-12-05
+
+Harmonize `Caught by:` parsing across `_reproduced_finding` and `verifier_metrics` (`test` source, leading-token detail matching, backtick handling, and lowercase/semicolon test coverage) (#3627).
+
+## 0.36.57 - 2026-12-05
+
+- `gatekeeper.py`: print the blocking run's arguments, pid, and `kill -- -<pid>` stop command when `local-ci` waits behind or follows a live detached run, key `--step` detached runs by `(head, steps)` so a hung step does not block other steps, and treat zombie processes as dead in `since()` (#3620).
+
+## 0.36.56 - 2026-12-05
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.55 - 2026-12-05
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.54 - 2026-12-05
+
+- gatekeeper: update `policy.md`'s `bot.<login>` row to document multi-pack `kzarzycki/agent-skills/<pack>` bumps (including `-dev` and legacy `-next` tags) and `exempting()`'s `pin_target` path (#3601).
+
+## 0.36.53 - 2026-12-05
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.52 - 2026-12-05
+
+- `gatekeeper`: `catch_up` carries a stacked PR's verdict across a clean rebase onto the base after its dependency squash-lands (including when the dependency contained merge commits of the base), once `git merge-tree` proves the dependency's changes are already absorbed into the new base and `git range-diff` marks every PR commit above it unchanged (#3614).
+
+## 0.36.51 - 2026-12-05
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.50 - 2026-12-05
+
+- `gatekeeper`: allow a delta-pass `(major)` or `(blocker)` finding with an unlisted `Mutant:` line when its unfenced body declares a failing-test or concrete-reproduction `Caught by:` source (`repro`, `test`, `acceptance`, `proof`), keeping the `"a new survivor is a minor"` refusal for un-reproduced mutation survivors (#3616).
+
+## 0.36.49 - 2026-12-05
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.48 - 2026-12-03
+
+- `claim` on a closed issue writes no `Assigned:` record and says the issue is closed (#2591).
+
+## 0.36.47 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.46 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.45 - 2026-12-03
+
+- gatekeeper: a removed policy key, section or value now warns on the base and is refused only by `check setup` on the working tree (#3428). Every loop step reads `origin/<base>`'s policy, so a PR that bumps the pins and deletes a removed key (such as `loop.delegate`) failed every step until it merged. Now each such read drops the key or section, or reads the value as its replacement (`levels.<level>.spec|merge: owner` as `approval`), with one `ignored: <file>'s `<key>` is gone (#<issue>): <fix>` line on stderr per run; `check setup` reads the working tree's policy strictly and exits 1 naming any removed key or value there, whatever the base sets, and still lists the base's other refusals (no block, off schema). The 0.36.8 note that a consumer deletes the #3181 keys "in the same PR that bumps its pins" now holds, and so does every later removal: none needs a two-step adoption. `affected-tests`' run budget and `omnigent_agent.py wait-for`'s gate stall limit now keep `timeouts.run` on a policy that still sets a removed key, where they fell back to the default.
+
+## 0.36.44 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.43 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.42 - 2026-12-03
+
+- `check merge` and `land` run from a PR's own checkout now say why they refuse and how to fix it: run from a clean checkout of `origin/<base>`, with the `git fetch` and `git checkout --detach` command (#2923).
+
+## 0.36.41 - 2026-12-03
+
+- Add `--breakdown` and `--json` to `scripts/verifier_metrics.py` for verifier ROI (addressed blockers/majors per verified PR), severity, pass-by-pass, pass-2+ `Origin:` (`missed`/`regression`/`repeat`/`new`), and detection-source (`review`/`repro`/`mutation`/`acceptance`/`proof`) metrics (#3521).
+
+## 0.36.40 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.39 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.38 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.37 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.36 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.35 - 2026-12-03
+
+- The pack's selector (`tools/affected_tests.py`) now selects the tests that import a changed script, directly or through other files of the repo (read from the AST), where the name match decides. A drift test that builds an app from its routes was skipped when only a route or schema module changed (#3262).
+
+## 0.36.34 - 2026-12-03
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.33 - 2026-12-03
+
+- The default branch is what origin says its HEAD is now (`git ls-remote --symref`), and the clone's recorded `origin/HEAD` answers only when origin can't be reached: `git fetch` never moves the recorded one, so a clone made while the default was another branch read the policy, `local-ci`'s base, `check build`'s changed files and the `forge_remote` setting from that branch. One lookup, `events.default_branch`, serves them all and asks origin once per run (#3197).
+- `mechanical()`'s docstring names the `-dev` pre-release refs, after their rename from `-next` (#3197).
+
+## 0.36.32 - 2026-12-02
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.31 - 2026-12-02
+
+- `scripts/acceptance.py <issue>` skips a `# acceptance: live` check as `--all` does, unless `--live` asks for it, so a spec's run before its change merges is not red for a check that needs the merged change (#3397).
+
+## 0.36.30 - 2026-12-02
+
+- `land` runs the loop's `env-sync` after a landing whose diff touches the cloud setup script (`.claude/claude-cloud-setup.sh`, or loop.md's `Cloud setup script:` line) and prints the stale line with its apply command; a diff that leaves the script alone makes no environment call, and a failed check never fails the landing (#989).
+- `local-ci --record --place` runs the gate on the Placement host with a free slot and the lowest load, as `omnigent_agent.py gate-host` picks it, and says in one line where it ran or why it stayed; the policy's `loop.gate_exclude_hosts` are never chosen, and a held gate slot now names its holder's pid in its lock file (#1139). `land` takes no `--place`: it runs no gate (the verifier's record on each head is its proof), so it has none to place.
+- gatekeeper: `scripts/verifier_metrics.py` (`verifier-metrics <owner/repo>... --since <date> [--days N]`) prints, per verifier family and tier, the findings by resolution (`ADDRESSED`, `WONT_FIX`, `INVALID`), the `INVALID` share, reverts after a satisfied verdict on the PR's final head and passes per landed PR, read-only from GitHub. The lead's and worker's thread replies now start with the reason word, which the report reads. The replay set of past bad changes stays open (#1252).
+- `durations --record` takes `--tests-out` for each test's time beside each file's, and `durations --check <durations.json> [--tests <file>]` lists the slowest files and tests and fails, naming the file, test, time and budget, for each one over `timeouts.file_budget` or `timeouts.test_budget`; both keys are optional in the policy's `timeouts` (#1400).
+- `forge_remote` asks git for the remotes alone when the checkout has only `origin` (or none), since every rule ends in `origin` there: one git call instead of six, which halves the git calls of a `land` (#1400).
+- loop.md's lines that scripts read move into one fenced `yaml` block under `## Loop settings` (`affected_tests`, `test_report`, `gate`, `gate_base`, `gate_cost`, `wall_clock_variable`, `acceptance`, `cloud_worker`, `placement`, `lead_autocompact`, `tools`, `verifier_session`, `orchestration_backend`), read by one loader, `loop_setting`, on the policy block's parser: an unknown key or a wrong type is refused naming the key, and a key set in the block and as its old line is refused. A loop.md with no block reads its lines as before. `approvals.py loop-migrate [<loop.md>] [--write]` writes the block from the old lines; policy.md, Loop settings, documents every key. `acceptance.py` reads its budget through the loader and now declares PyYAML (#2830). A second `yaml` block under `## Loop settings` is refused, naming it (#2830).
+- A pack bump to a `-dev` tag skips the spec gate as a `-next` one does: `-dev` is the dev line's new suffix, and the old `-next` tags stay accepted (#3334).
+- No changes in this package; bumped in lockstep.
+
+## 0.36.29 - 2026-12-02
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.28 - 2026-12-02
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.27 - 2026-12-02
+
+- `land --wait` on a base whose ruleset requires GitHub's merge queue is now `land` with no flag: it enqueues each PR, prints its queue position once and exits 0, and never sleeps or reads the queue again, so a waiting land no longer spends GraphQL quota; a later `land <pr>` still reads a removed entry (one comment, one enqueue, draft on the second red). The Mergify and local-queue waits are unchanged (#1287).
+
+## 0.36.26 - 2026-12-02
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.25 - 2026-12-02
+
+- `approvals.py check build` refuses an issue assigned to anyone but the account running the loop, not anyone but its spec's approver: since anyone can add `approved:spec`, an issue a teammate approved and its assignee builds now passes (#3282).
+
+## 0.36.24 - 2026-12-02
+
+- `acceptance.py` runs a `*.py` check as `uv run python <check>` from the repo root, executable or not, so it imports the project's packages; it prints a `SKIP` line with the reason for every file it does not run, so a check committed without its exec bit is seen, and never runs a dotfile, `.md`, `.txt` or `.json` file, whatever its mode (#3216).
+
+## 0.36.23 - 2026-12-02
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.22 - 2026-12-02
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.21 - 2026-12-01
+
+- `check merge` no longer refuses a high-risk PR for a verdict whose heading names a lower tier (`mid`, `small`), and a pin bump's verdicts are no longer judged by the tag's own tier rule: per-risk models in `agents.yml` replace the tier word (#2979).
+
+## 0.36.20 - 2026-12-01
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.19 - 2026-12-01
+
+- gatekeeper: `verifier_pass.py` is the one predicate of a Codex verifier pass on a head, read from a PR's REST reviews and comments by the rules of `passes()`: the verifier heading is the start of the body and the author is the PR's author, the account running the guard or a collaborator with write permission. A comment of `cloud_verifier.py`'s own (its `## Verifier report`, or a thread's `Head:` first) counts from such an author (#3003)
+- `check merge` (and `land`) refuses an issue whose native parent carries an approver's stale `approved:spec`, with the parent's "an approver adds it again" line, whatever `spec.auto` says for the child (#3097).
+
+## 0.36.18 - 2026-12-01
+
+- `gatekeeper.py hold <n> [--why <reason>] [--release]`: sets (or lifts) the `loop:hold` label on an issue or PR with a comment naming who and why, the manager's stop or hold command; the pre-push and PR-create check in engineering-hooks refuse a held number's push and PR (#2998)
+
+## 0.36.17 - 2026-12-01
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.16 - 2026-12-01
+
+- `local-ci --record` (and `affected-tests --record`, `--rerun`, `--step`, `--head-proof`) on a checkout with changes is refused at once, naming the changed files, before it detaches, reads a step name's plan or a narrowed base, or takes the host's heavy slot, instead of running the whole gate and then recording nothing (#3006).
+
+## 0.36.15 - 2026-12-01
+
+- `check merge`'s second risk line names only the sources that gave a rating (the label, the verdict or both), and conflicting labels with no verdict no longer "disagree" with a verdict (#2962).
+
+## 0.36.14 - 2026-12-01
+
+- gatekeeper: `check merge` reports a verifier pass with no blocker or major whose only unrun items are `Not run: <step>, owner action: <what>` lines as `waits for the owner: <each action>` (exit 3), not `not satisfied`; `approvals.py verdict` posts a report's `Not run:` lines in the review's visible block so the gate can read them; the lead posts one owner card listing the actions (#994).
+
+## 0.36.13 - 2026-12-01
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.12 - 2026-12-01
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.11 - 2026-12-01
+
+- gatekeeper: tests pin one `inputs` reuse rule for `local-ci --record`, `gate-record <head>` and `land`'s read (`reusable`): a step reused for unchanged `paths` (two keyed steps), an input change ending the reuse in all three, and `approvals/local-ci` shared by every worktree of the clone through `git rev-parse --git-common-dir`, on purpose. The refusal reported by a consuming project came from a pack older than #2042, which made `gate-record` read a keyed step by its tree alone; no code change was needed (#3277).
+
+## 0.36.10 - 2026-12-01
+
+- gatekeeper: a required check whose name holds spaces, such as a called workflow's `loop / check`, is read as one check, so `loop:approvals merge` no longer waits on `loop` and `/` (#3246).
+
+## 0.36.9 - 2026-12-01
+
+- **Breaking for `loop.required: false`: a PR outside the loop exits 4 at `check merge` (#3218).** A person's PR with no loop trail now exits 4, not 1, so it can pass a required `loop:approvals` status; `land` still refuses it. A consumer repo's `ci:approvals` task (or whatever posts `loop:approvals` from `check merge`) must map exit 4 to `success` and keep 1 as `failure`, in the same PR that bumps its pins: left as it is, every person's PR reads 4 as a failure, as it read 1 before. Repos with the default `required: true` see no change.
+- A loop trail is only what the loop leaves: a verifier review, or on the PR or an issue it links a claim (`Assigned:` or `Handover:` record), an `Approved: spec` or `Approved: plan` record, or a `loop:*` label. A bare `approved:spec` label no longer puts a PR into the loop, since a team may label every issue that way as its own approval; it is still the approval a loop PR needs.
+- An outside PR that matches a risk rule (`risk.paths`, `risk:high`, or another risk term) exits 1 at `check merge`, naming the rule, until a person adds `approved:merge` after the head's last push: the same label rule as a feature branch's merge, so a later push voids it and a bot's label never counts.
+
+## 0.36.8 - 2026-12-01
+
+- **Breaking: no setting names who approves (#3181).** `loop.owner`, `loop.delegate`, `loop.delegate_spec` and `loop.approvers` are gone: an approval is the label itself (`approved:spec`, `approved:plan`, `approved:merge`), or the go and the record someone writes. Any labeler's approval counts once the keys are gone (labelling takes triage access), with the freshness rule unchanged (an `approved:spec` label counts when added after the spec's last edit) and the head-pinned go still the only go into the default branch. A bot or an app never approves: a label, status, go or record written by an account GitHub types as a bot, or whose login ends in `[bot]`, counts for nothing; the type is now fetched for label events, comment authors and commit statuses.
+- **What a consumer repo changes, in the same PR that bumps its pins** (the old pinned scripts refuse the new names and the new ones refuse the old): delete `owner`, `delegate`, `delegate_spec` and `approvers` from its policy file (a policy that still sets one is refused, naming the key, and `check setup` prints that refusal); rename the `owner` value of `levels.<level>.spec` and `levels.<level>.merge` to `approval` (`owner` is refused, naming the rename); and drop `--by` from any script that calls `approve spec|plan|merge|breakglass` (the record is written the same, `By: owner` stays its wire format so records already on open issues stay valid, and a script still passing `--by` is refused, naming the fix). `approve ... --by delegate` and the `delegate <pr>` verb are removed.
+- `approval` means an explicit approval by someone, never a bot; it keeps the record with its text digest beside the label for specs and plans. Break-glass is recorded by any non-bot account with write access, its status and record staying as the audit trail; there is no login to name.
+- gatekeeper: `check build` no longer reads the lead's session labels or prints the `inherit.work_items` advice line (#3235).
+
+## 0.36.7 - 2026-12-01
+
+- gatekeeper: under Omnigent, `check build` prints one advice line when the lead's session doesn't name the issues the PR builds in its `inherit.work_items` label. It reads the labels with the host's Omnigent login, prints nothing without a login or a server (as in a cloud VM), and never fails the check (#3226).
+
+## 0.36.6 - 2026-11-30
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.5 - 2026-11-30
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.4 - 2026-11-30
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.3 - 2026-11-30
+
+- `check setup` warns, under its `on GitHub` group, when the repository's `allow_auto_merge` is off, and prints its findings under the same two group names as the new policy.md section "Where each setting lives", which lists every GitHub setting and every `docs/agents/gatekeeper.md` key the loop depends on and what happens when each is off (#3182).
+
+## 0.36.2 - 2026-11-30
+
+- gatekeeper: `loop.required` replaces `loop.opt_out`, inverted: `required: true` (the default) holds a PR with no loop trail, `required: false` lets it pass. A policy that still sets `opt_out` is refused at once, with no deprecation period, naming `required` (`check setup` prints the refusal). A consumer repo whose `docs/agents/gatekeeper.md` sets `loop.opt_out: true` must write `loop.required: false` before it bumps its pins; one that never set `opt_out` changes nothing (#3183).
+
+## 0.36.1 - 2026-11-30
+
+- No changes in this package; bumped in lockstep.
+
+## 0.36.0 - 2026-11-30
+
+- gatekeeper: `land.needs` (capability tags such as `env:loop-work`, `net:forge-direct`) replaces `land.where`, which is gone and refused with a pointer to it: `land` refuses, naming the missing tags, the host config key and the matching environments, where the host or cloud route's offers (`offers`, `offers.<owner>/<repo>`, `host.<name>.offers*`, `cloud.<kind>.offers` in `${XDG_CONFIG_HOME:-~/.config}/engineering-loop/host`, defaults `os:<platform>` plus `net:forge-direct` on a host and `os:linux` plus `env:loop-work` in a cloud session) lack one; a malformed tag or unreadable host config is refused; new read-only `match-hosts [--repo] [--needs] [--json]` verb lists the matching environments (#3133).
+
+## 0.1.43 - 2026-11-30
+
+- gatekeeper: `verifier.same_family` adds `when_unavailable`, landing a same-family verdict at any risk level only when the verdict's `Routes:` record (read from `<report>.routes` and posted by `record verdict`) shows every other-family route from `${XDG_CONFIG_HOME:-~/.config}/engineering-loop/host` (`verifier_routes`) off or unavailable at verifier start, refusing otherwise and naming the route that was available; removes the dated same-family policy override (#3132).
+
+## 0.1.42 - 2026-11-29
+
+- `heavy <command>` now runs inside `heavy_slot()`, exports `LOOP_GATE_SLOT_HELD` so nested `heavy` calls reuse the slot, and holds the slot until the command's process group and tracked detached descendants exit via `scripts/job.py` (moved to `gatekeeper` so `gatekeeper` needs no upward dependency on `loop`); `take_slot()` adds host-config load-ceiling (`max_load_1m`, `load_wait_seconds`) and concurrent-job memory/swap admission (`min_available_mb`, `max_swap_used_mb`) that free the slot and exit with `loop.machine_exit` on timeout; and `orchestration_host = true` makes `heavy` and `heavy --check` refuse with `machine_exit` before starting unless `--override <reason>` is supplied and logged (#3128).
+
+## 0.1.41 - 2026-11-29
+
+- `record verdict` skips posting a duplicate PR review and inline threads when an identical verdict (same head, review body and inline findings) is already on the PR (#3101).
+
+## 0.1.40 - 2026-11-29
+
+- `check merge` accepts a not-satisfied verdict on an unchanged head when a spec approval newer than it closes every finding in it by name (`Closes: F1 of the pass-<n> verdict on <sha>`, written by the new `approve spec --closes`), printing each finding with its approval and running no new pass; a finding left open, an earlier approval or one naming nothing still blocks (#2992).
+
+## 0.1.39 - 2026-11-29
+
+- `land` from a cloud session whose proxy refuses the REST merge with a path rule ("not permitted through this proxy") now names both fixes: attach the repo with push access (`add_repo`), or land from a host checkout (#1789).
+
+## 0.1.38 - 2026-11-28
+
+- gatekeeper: `write-pending`, run on the host that lands, writes the `gate` status of each open PR head whose pass record is on origin and pushes a cloud verifier's event branch to its `refs/loop/` ref, since a cloud session's proxy refuses both writes; it runs no gate and writes nothing no record backs. The refusal lines of `local-ci --record` and the events push name it (#3053).
+
+## 0.1.37 - 2026-11-28
+
+- `approvals.py report` and `verdict` refuse a blocker or major with a `Sibling: … not run` line unless the report's `Budget:` line says why (#3033).
+
+## 0.1.36 - 2026-11-28
+
+- `approvals.py verdict` (and `report --prior <previous report>`) refuses a delta pass's major whose `Mutant:` isn't on the previous pass's `Mutants:` lines (#3032).
+
+## 0.1.35 - 2026-11-28
+
+- The verifier-report `Path:` check reads a `Path:` line at the start of a line, in any case, outside a code fence, and the `present at` refusal reads the parsed `Origin:` value, so any spacing after `Origin:` is refused (#3051).
+
+## 0.1.34 - 2026-11-28
+
+- `loop.required_checks` in the policy lists check names that must be green on the head even when the forge requires none: `check merge` and `land` hold the merge on a listed check that is missing or not green, and name it. Where the forge does require checks, the list adds to them; a policy without the key behaves as before (#3023)
+
+## 0.1.33 - 2026-11-28
+
+- `approvals.py report` and `verdict` refuse a blocker or major with no `Breaks:` line (and no `Path:` line for a standing bar), refuse a delta finding with no `Origin:` line or a `present at` major that breaks no Acceptance line, and read `SATISFIED:` from the counts (#3031).
+
+## 0.1.32 - 2026-11-28
+
+- The `reviewed()`, `carries()` and `rerun_tests()` docstrings and `engineering-loop`'s R5 say what the code does: a clean merge of the base or a clean rebase carries a verdict with no setting, and only a failed test the change did not select again is a flake candidate (#2966).
+
+## 0.1.31 - 2026-11-28
+
+- `check merge` and `land` read loop.md's new `verifier.same_family` (`never`, the default, `low` or `high`): the highest risk level at which a verdict from the author's own family may land (a heading naming `same-family`, the family of the PR body's `Impl:` signature, or none), refusing above it and naming the setting; `verifier.same_family_until` (a quoted `YYYY-MM-DD`, checked when the policy loads) lifts it to `high` through that day for an outage and falls back after (#609).
+
+## 0.1.30 - 2026-11-28
+
+- `carry_over_main`, `loop.ci` and `loop.batch_queue` are gone: a policy that sets one is refused, naming the key. A merge of the base into a PR head keeps the verdict only when git shows it added nothing (same tree, or a clean merge with an empty `--remerge-diff`). `check queue` and `batch` were already gone; the narrowed `local-ci` of a repo with no CI and its rerun warning go with `ci`. (#654)
+
+## 0.1.29 - 2026-11-28
+
+- `gatekeeper.py --help`, `SKILL.md` and `verbs.md` say what the code does, in six places: check setup's Mergify drift check is named among the reads of the checkout's policy (and the differing-copy warning only where the base's copy is read); the verifier-review paragraph states its two exceptions; the `check`, `rerun-tests`, `gate-record` and `record approval` listings and usages say when the whole selection reruns, how a step is found by its inputs, what a head with no tree prints, and that a breakglass withdrawal still takes `--head`. Tests pin the wording (#2952).
+
+## 0.1.28 - 2026-11-28
+
+- `check merge`, `land` and `record verdict` print the risk a PR's `risk:*` label and the verifier's `Risk:` line state (`risk: medium`) instead of `risk: low` when no gate rule rates it higher, and name both when they disagree; `land` no longer reports "the PR closes no open issue" for a merged PR whose `Closes #n` issue the merge closed (#2876).
+
+## 0.1.27 - 2026-11-28
+
+- `gatekeeper.py`'s module docstring, and so `gatekeeper.py --help`, is a short summary (72 KB before); each verb has its own `--help`, and the full usage lines and prose it held are in the new `verbs.md` (#2834).
+
+## 0.1.26 - 2026-11-28
+
+- A generated bump of any pack of this repository counts as a mechanical pack bump: its `apm.yml` may change the `ref:` lines of several `kzarzycki/agent-skills/<pack>` dependencies at once, each to a stable or `-next` tag of its own pack (`omnigent-v0.1.34-next`), and its spec needs no approval (#2926).
+
+## 0.1.25 - 2026-11-28
+
+- `check merge` accepts a pass at the cap or later with only minors open once the PR body carries the lead's `Cap: #<follow-up>` line, as it does for majors; a blocker, a pass below the cap, a verdict with nothing open, or a verdict whose posted summary carries a `Not run:` line (a run never made) still refuses. `verdict` now keeps that `Not run:` line in the posted summary (#2925).
+
+## 0.1.24 - 2026-11-28
+
+- `approvals.py land --json` prints, after its usual output, one JSON line per PR it judged: `pr`, `head`, `state` (`merged`, `queued`, `waiting`, `needs-owner`, `refused`), `cause` and `url`, so a caller that routes on the exit code can tell a queued PR from a merged one, a red base from a PR's fault, and a running check from a wait on a person. Exit codes and the output without `--json` are unchanged (#2829).
+
+## 0.1.23 - 2026-11-27
+
+- `land` under `land.queue: mergify` tries a hand-over call GitHub answers with a 5xx again (after 2, 10 and 30 seconds); one that still fails ends `land` (and `land --wait`) with exit 1 and one line naming the error, so exit 0 means queued or merged (#2405).
+
+## 0.1.22 - 2026-11-27
+
+- `approvals.py check session <pr>` fails a PR body whose `Impl:` line has no `Session: <server>/c/<id>` part, and `check merge` runs the same check; a body with no `Impl:` line passes. A lead's `Impl:` signature carries its session link, and `lead.md` step 1 runs `claim <issue>` when it takes the issue (#2825).
+
+## 0.1.21 - 2026-11-27
+
+- Gate records and loop events move off `refs/heads/`: a host publishes a record at `refs/loop/gate/<tree>-<key>` and an event at `refs/loop/<kind>/<branch>`, and a cloud session whose push is refused still pushes the `loop-gate/` or `loop-event/` branch, which the new `loop-refs.yml` workflow moves and deletes. Every reader reads `refs/loop/` first, then the branch, and `drop_records` sweeps both names. The first `land` after the upgrade (and `prune-records`) runs one sweep that moves the old branches and deletes `claude/*` branches whose PR is merged or closed (#2821).
+
+## 0.1.20 - 2026-11-26
+
+- The `land` docstring now says the GitHub merge queue path still sweeps `loop-gate/` record branches (#2785).
+
+## 0.1.19 - 2026-11-26
+
+- The first claim from a cloud session now sets the issue `Session` field where no issue holds a value yet: `check setup` reads the field's id over GraphQL (else REST) and records it as `loop.session_field_id` in `docs/agents/gatekeeper.md` (commit it), and a claim where GraphQL is refused reads it first. A repo with no recorded id behaves as before (#2690).
+
+## 0.1.18 - 2026-11-26
+
+- gatekeeper: the forge's remote is the current branch's upstream's remote, else `forge_remote` in the policy's `loop` section, else `origin`, one helper (`events.forge_remote`) every fetch, push and policy read of `approvals.py` and the loop events goes through, so a worktree whose branch tracks a fork judges and lands against the fork's repo and base (#2710).
+
+## 0.1.17 - 2026-11-26
+
+gatekeeper: a cloud session's loop event is also pushed as the branch `loop-event/<kind>/<branch>`, which its proxy lets a VM write, so a supervisor reading `events.py read` sees a cloud lead's `wait-on`, `end-on done` and `end-on needs-owner`; `read`, `wait` and `clear` take the branch form (either `loop-event/` or `claude/loop-event/`) beside `refs/loop/`, so `land` and `reap` remove it with the PR's other refs (#1603).
+- `loop-gate/<tree>-<key>` record branches no longer pile up on origin (#1869). Only `land`'s own merge deleted them, so a PR merged through Mergify or a merge queue, merged by hand, or closed unmerged left its records behind, and a cloud session cannot delete a ref. Now every `land` ends with the same sweep (new `approvals.py prune-records [--head <sha>...]` runs it by hand): it deletes the records of each named PR that is merged by then, and any record over a day old whose tree is no open PR's head. A refused delete or unreadable PR list is one warning line and never fails the land. A consuming repo gets this with the release, with no workflow to add.
+- gatekeeper: a queue red on a diff no test can reach is retried, never counted against the head (#2146). When the PR's changed files hold no `select.build_inputs` file and touch no `select.checks` path (the cut `affected-tests` runs by), a `failed_checks` removal from GitHub's merge queue, or a dequeue by Mergify, leaves the PR ready and enqueues it again, so a flaky test or a loaded runner no longer turns an unrelated PR back to draft on its second red. After 3 such reds at one head the next counts as any other, so a suite broken everywhere still stops the PR; a diff that reaches a test, and a project with no `select`, count every red as before. The GitHub queue also retries a red whose every failed test (the `FAILED <id>` lines of the failing job's log) has an open `Flaky: <test id>` issue, counting it against the same 3 retries; a log with no such line, or one test without an issue, counts as before (Mergify's dequeue reads the failed jobs its status comment links for the last attempt, and retries on the same two grounds, only from a comment whose `left_at` is after the head's push, the last ready and the last retry record at the head; every red required check must be a known flake). A pre-push hook calls `affected-tests` for the same cut: a CI-only diff selects no product test.
+gatekeeper: `land` writes the landed head's record into its `land` status before it deletes the record ref (`Landed: record <tree>-<key>`, or `Landed: no record`), and `loop-metrics` reads that status per merged PR and prints `merged with no record N of M` again, in place of `not measured yet (#2310)` (#2310).
+- tests: the queue's select test (`test_the_floor_finds_a_select_prs_record_from_a_batch_checkout`) sets `GATE_SLOTS=off` and a cache of its own, so a bare run takes none of the host's real gate slots and no longer fails after 60 s on a host whose slots are all held (#2339).
+gatekeeper: a `select.checks` command that `affected-tests` runs for a non-product change is stopped at `timeouts.run` with its process group, all the checks together, exiting 124 with one line naming the budget; it ran unbounded and held the host's heavy slot (#2346).
+gatekeeper: a timed-out `affected-tests` run with no `Affected tests:` line names the missing line ("the whole suite (no `Affected tests:` line)"), not `Gate: full`, which the project may never have set (#2361). engineering-loop: worker.md says what `affected-tests --record` records nothing for (a run that fails, one with no `Affected tests:` line, the opt-out's full check, a gate with `gate_steps`), and SKILL.md says a selection over half the suite runs as picked, with a skill-text test against drifting back.
+- `check merge` under `GITHUB_ACTIONS` refuses a checked-out commit only when it is not on the base's history (`git merge-base --is-ancestor`), not when it is no longer the base's tip: a base that moved during the job leaves an older base commit, which the drift check then judges by its script and rule files (#2464).
+- `levels.<level>.rerun` now defaults to `false` at every level; `high` and `critical` used to default to `true`. A repo that has a workflow pushing the rerun record opts in with `levels: {high: {rerun: true}, critical: {rerun: true}}` in `docs/agents/gatekeeper.md`; until then a high-rated head merges on the worker's record (#2472).
+- `check merge`, `land` and `check setup` name a missing rerun workflow: where `levels.<level>.rerun` is on, the repo has CI and no workflow runs `local-ci --record --rerun` (directly or through a mise task), the refusal says the rerun record can't come and gives both fixes, instead of reading as a wait; `check setup` prints the same line for each such level and exits as before (#2473).
+- A setting or section the gatekeeper doesn't know, under `levels` too, now prints one line (`<file> sets <key>, which this gatekeeper (<version>) doesn't know: this repo's policy needs a newer pack; merge main`) and the run goes on as if the key were absent, instead of refusing every command: a repo's main may set a key only a newer pack knows. A key within a small edit distance of a known key in the same section (`rerunn`) is still refused, naming the key it probably meant, and so is a wrong type on a known key (#2475).
+- gatekeeper: finds the `omnigent-agents` script in the installed copy of the pack, never a developer checkout: a checkout (a git tree holding the marketplace file) is searched only where `AGENT_SKILLS_CHECKOUT` is set, as the pack's own tests set it (#2485).
+- `check build` writes an `Owner: <session link>` record on the PR whenever the run has a session to name, and exits 1 when it cannot write it; a run with no session writes none and is not refused (#2494).
+- `session_link` reads the lead's own link from `OMNIGENT_SESSION_LINK` (a `<server>/c/<id>` link, with no query, fragment or credentials) when the server variables are absent, so a cloud lead's `Owner:` record and claim carry its link (#2495).
+- `claim <issue>` leaves an early claim as an `Assigned: @` record on the issue with the lead's session link, `--takeover` a `Handover:` record and `--release` a `Released:` one; `check build` exits 1 naming the holder when another session holds an unreleased claim, whenever the run has a session to name; a run with no session writes and reads no claim and is not refused (#2498).
+- `record waiting <pr> --on <what> [--within <span>]` writes a `Waiting on:` record with a `Deadline:` (default 24h) on a PR that waits on another agent tree's go, and `--clear` ends it; the gate reads nothing of it, so a project that never writes one changes nothing (#2501).
+gatekeeper: `select.non_product` lists globs of config that no build or test reads; such a path is non-product as `docs/*` is, so a docs and config diff selects no suite (`0 selected: non-product`) and only the checks its files can fail. A `build_inputs` glob or a check's `paths` still wins, and a project without the setting keeps the old rule that an unclear path tests (#2511).
+- gatekeeper: `land` hands a PR whose test selection is the whole suite (loop.md's `Gate: full`, no `Affected tests:` selector, or a build input under `select.build_inputs_in_queue: full`) to the merge queue with a `loop:solo` label, which the rendered `.mergify.yml`'s `solo` queue rule (`batch_size: 1`) takes, so it is tested and merged in a batch of its own and affected-tests PRs batch as before; `timeouts --check` fails when the file drifts from it (#2553).
+- gatekeeper: the pack's own CI finds its scripts in the checkout it runs in: a checkout counts when it is the `GITHUB_WORKSPACE` of the job running there, so main's push run, the nightly and the tag check run `nightly.py moved` again (#2560).
+- gatekeeper: `check merge` and `land` print one line per required check that failed on the base's tip (its latest push run), with the run's link, and go on: a warning, since a flaky test must not block every landing. A run that failed before any test ran (no failed-test artifact) is refused instead, and a forge read that fails is said, not silent (#2565).
+gatekeeper: the deny list (`LOOP_DENY_LIST`) lets an Omnigent session link (`<scheme>://<host>[:port]/c/<32 hex id>`) through, so a listed host name inside one no longer refuses a post, and still refuses the same name anywhere else; `gatekeeper.py`, engineering-loop's `nightly.py` and `omnigent_agent.py` now share the one check in `scripts/denylist.py`, and engineering-loop's public-repo rule says session links may be posted (#2571).
+gatekeeper: two tests pin that a cloud session's green `local-ci --record` records and pushes the head's pass, and a failing gate records and pushes nothing (#2579).
+- `session_link` takes the lead's own `OMNIGENT_SESSION_LINK` before the runner's primary session, which names the root of the session tree and so a manager, not the lead, when the lead was started under one (#2583).
+- engineering-loop: `affected-tests` runs no test for a change that selects the whole suite (a declared `select.whole_suite` file; `select.checks` still run) when the project's CI is the merge proof (`loop.ci` not false): it records `whole suite selected; CI runs it` as the head's tests pass, and `--local` runs the suite here (#2621).
+gatekeeper: `installed_scripts()` also finds a skill installed at user level (`~/.agents/skills/<skill>`, `~/.claude/skills/<skill>`), after the existing layouts, so a gatekeeper run from a checkout's source tree reaps worker sessions and starts `own-pr` instead of reporting `omnigent_agent.py is not installed` (#2664).
+- a cloud claim that cannot find the `Session` field's id says the supervisor sets the field from the claim's record, not that a person should set it by hand (#2677).
+- gatekeeper: the queue-only variant of `mergify.yml` names an always-on `lint` job beside the gated gate, and ships `queue-only-ci.yml`, the CI it describes, so a lint failure no longer first shows in the merge queue (#2687). policy.md tells a project whose `docs/agents/gatekeeper.md` says a PR head runs nothing to rewrite it to the lint rule.
+
 ## 0.1.16 - 2026-11-25
 
 - A `gate_steps` step may set `on_demand: true`: `local-ci` and `local-ci --record` skip it, saying so in one line, `land` never needs it, and a `gate_steps` with every step on demand is refused; `local-ci --record --step <name>` runs only the named steps and records, publishes and reuses each pass by its inputs key, writing no `gate` status (#2295).

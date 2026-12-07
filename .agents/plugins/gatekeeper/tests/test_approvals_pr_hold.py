@@ -6,10 +6,8 @@ from typing import Any
 
 import pytest
 from approvals_harness import (
-    HEAD,
     approvals,
     lands,  # noqa: F401
-    pull,
 )
 
 HELD = "#7 waits for the owner (needs-owner)"
@@ -52,26 +50,13 @@ def test_the_owners_go_removes_needs_owner_from_the_pr_and_land_takes_it_again(
         )
 
     monkeypatch.setattr(approvals, "label", label)
-    assert approvals.main(["approve", "merge", "7", "--head", head, "--by", "owner"]) == 0
+    assert approvals.main(["approve", "merge", "7", "--head", head]) == 0
     assert (7, "needs-owner", False) in added
     assert "needs-owner" not in approvals.names(pr)
     code, lines = lands["land"]("7", "--only")
     assert code == 0, lines
     assert HELD not in lines
     assert lands["merged"]() == ["7"]
-
-
-def test_the_delegates_go_leaves_needs_owner_on_the_pr(
-    added: list[tuple[int, str, bool]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Into a feature branch, where the delegate's go is a go: the hold is still the owner's to lift."""
-    pr = pull(labels=("needs-owner",))
-    pr["baseRefName"] = "feature-base"
-    monkeypatch.setattr(approvals, "pull_request", lambda _n: pr)
-    monkeypatch.setattr(approvals, "comment", lambda _n, _body: None)
-    assert approvals.main(["approve", "merge", "7", "--head", HEAD, "--by", "delegate"]) == 0
-    assert (7, "needs-owner", False) not in added
 
 
 def test_needs_owner_on_the_pr_holds_its_merge_never_its_build(lands: dict[str, Any]) -> None:

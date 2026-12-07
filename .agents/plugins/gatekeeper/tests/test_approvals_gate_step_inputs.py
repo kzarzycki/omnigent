@@ -358,7 +358,7 @@ def test_a_pushed_pass_is_reused_by_inputs_only_when_its_own_tree_holds_them(
         "push",
         "-q",
         "origin",
-        f":{approvals.RECORD_BRANCH.format(approvals.record_name(a_tree, command))}",
+        f":{approvals.RECORD_REF.format(approvals.record_name(a_tree, command))}",
     )
     assert approvals.step_pass(b_head, b_tree, lint, show=False) is None
     # origin unreachable: no candidate, and the reason said
@@ -437,3 +437,75 @@ def test_a_step_select_unkeyed_lists_runs_on_a_tree_with_its_pass(
     assert inputs["ran"]() == ["lint", "unit", "apple", "lint", "apple"]
     assert approvals.reusable(inputs["head"]()) is None
     assert "`select.unkeyed` lists it" in approvals.no_pass(inputs["head"]())
+
+
+def test_a_step_local_ci_reuses_by_its_inputs_is_one_gate_record_and_the_land_read_accept(
+    inputs: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3277: `local-ci --record` reusing `lint` and `apple` by their inputs (two keyed steps) leaves a head that
+    `gate-record <head>` accepts, naming the record branch it reused, and that the read `land` makes (reusable)
+    finds whole, with this clone's record files gone: origin's record branches alone answer, the same rule for all three."""
+    assert approvals.main(["local-ci", "--record"]) == 0
+    inputs["commit"]({"docs/readme.md": "# docs only\n"})
+    capsys.readouterr()
+    assert approvals.main(["local-ci", "--record"]) == 0
+    out = capsys.readouterr().out
+    for name in ("lint", "apple"):
+        assert f"{name}: reused, inputs unchanged since {inputs['first']}" in out
+    head = inputs["head"]()
+    for path in approvals.local_ci_dir().glob("*.json"):
+        path.unlink()
+    assert approvals.main(["gate-record", head]) == 0
+    said = capsys.readouterr().out
+    for name in ("lint", "apple"):
+        key = approvals.inputs_key(inputs["tree"](), step(name))
+        assert f"reused on tree {inputs['tree']()}, inputs key {key}" in said
+    assert "no record" not in said
+    assert approvals.reusable(head) is not None
+
+
+def test_a_change_to_a_steps_inputs_ends_its_reuse_in_local_ci_gate_record_and_land(
+    inputs: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One step's input moves (ios/), the other's (app.py) does not: `apple` runs again under `local-ci --record`,
+    `lint` stays reused; before that run `gate-record` and `reusable` refuse the head, naming `apple` alone."""
+    assert approvals.main(["local-ci", "--record"]) == 0
+    inputs["commit"]({"ios/App.swift": "let x = 2\n"})
+    head = inputs["head"]()
+    capsys.readouterr()
+    assert approvals.main(["gate-record", head]) == 1
+    said = capsys.readouterr().out
+    assert f"no record of `{inputs['commands']['apple']}` with inputs" in said
+    assert f"no record of `{inputs['commands']['lint']}`" not in said
+    assert approvals.reusable(head) is None
+    ran = len(inputs["ran"]())
+    assert approvals.main(["local-ci", "--record"]) == 0
+    assert inputs["ran"]()[ran:] == ["unit", "apple"]
+    assert "lint: reused, inputs unchanged since" in capsys.readouterr().out
+    assert approvals.main(["gate-record", head]) == 0
+    assert approvals.reusable(head) is not None
+
+
+def test_local_records_are_shared_by_every_worktree_of_the_clone(
+    inputs: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3277's worktree question: `local_ci_dir()` is the clone's git common dir whichever worktree runs, on purpose
+    (its docstring), so a pass recorded in a linked worktree is the main checkout's and a run there reuses it."""
+    repo = inputs["repo"]
+    shared = repo / ".git" / "approvals" / "local-ci"
+    assert approvals.local_ci_dir().resolve() == shared.resolve()
+    work = tmp_path / "wt"
+    git_in(repo, "worktree", "add", "-q", "--detach", str(work))
+    monkeypatch.chdir(work)
+    assert approvals.local_ci_dir().resolve() == shared.resolve()
+    assert approvals.main(["local-ci", "--record"]) == 0
+    monkeypatch.chdir(repo)
+    capsys.readouterr()
+    assert approvals.reusable(inputs["head"]()) is not None
+    ran = len(inputs["ran"]())
+    assert approvals.main(["local-ci", "--record"]) == 0
+    assert inputs["ran"]()[ran:] == []
+    assert "Reused by tree" in capsys.readouterr().out

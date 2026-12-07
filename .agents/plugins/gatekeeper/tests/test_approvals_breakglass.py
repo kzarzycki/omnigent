@@ -11,7 +11,7 @@ from approvals_harness import HEAD, add, approvals, loop_md, note, pull
 
 OWNER = "octocat"
 SHA = "c" * 40
-LOOP = add(loop_md("loop:\n  owner: octocat\n"), "breakglass", "max_commits: 20\n")
+LOOP = add(loop_md(), "breakglass", "max_commits: 20\n")
 RED = "PR #7: `qualify` is FAILURE on the head commit"
 
 
@@ -21,6 +21,12 @@ def unproved(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(approvals, "breakglass_verify", lambda *_a: approvals.Proved([], []))
     monkeypatch.setattr(approvals, "project", lambda **_k: (None, LOOP))
     monkeypatch.setattr(approvals, "policy_from", lambda _base: contextlib.nullcontext())
+
+
+@pytest.fixture(autouse=True)
+def writers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`octocat` can write to the repo and `agent` can't; no list names who approves."""
+    monkeypatch.setattr(approvals, "writer", lambda login: login == OWNER)
 
 
 @pytest.fixture
@@ -70,19 +76,6 @@ def test_the_proof_comment_names_run_ids_only(posted: dict[str, Any]) -> None:
     ]
 
 
-def test_a_delegate_cannot_approve_break_glass_with_or_without_delegate_all(
-    posted: dict[str, Any], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(approvals, "one_repo", lambda: None)
-    for argv in (
-        ["approve", "breakglass", "7", "--head", HEAD, "--by", "delegate", "--reason", "x"],
-        ["approve", "breakglass", "7", "--head", HEAD, "--by", "delegate", "--withdraw"],
-    ):
-        assert approvals.main(argv) == 1
-        assert "the owner's alone" in capsys.readouterr().out
-    assert posted["pull"]["comments"]["nodes"] == []
-
-
 def test_approval_needs_a_proof_a_future_expiry_and_the_pulls_current_head(
     posted: dict[str, Any], hub: dict[str, list[dict[str, Any]]]
 ) -> None:
@@ -123,7 +116,7 @@ def test_a_status_or_record_by_another_login_is_no_approval(
     assert "(the one there is agent's)" in standing(posted).why[0]
     hub[HEAD][0]["creator"] = {"login": OWNER}
     posted["pull"]["comments"]["nodes"][-1]["author"] = {"login": "agent"}
-    assert "is not the owner's (By: owner, comment by agent)" in standing(posted).why[0]
+    assert "is not an approver's (By: owner, comment by agent)" in standing(posted).why[0]
 
 
 def test_a_record_that_says_delegate_is_no_approval(
@@ -165,14 +158,7 @@ def test_a_proof_comment_edited_after_approval_voids_it(
 ) -> None:
     approved(posted, hub)
     posted["pull"]["comments"]["nodes"][0]["body"] += "\nEarlier-runs: 99\n"
-    assert "was edited after the owner approved it" in standing(posted).why[0]
-
-
-def test_without_loop_owner_no_login_is_the_owner(
-    posted: dict[str, Any], hub: dict[str, list[dict[str, Any]]]
-) -> None:
-    approved(posted, hub)
-    assert "sets no `loop.owner`" in standing(posted, loop_md()).why[0]
+    assert "was edited after the approver approved it" in standing(posted).why[0]
 
 
 def test_the_policy_names_the_windows_and_refuses_a_bad_age() -> None:
@@ -232,30 +218,3 @@ def test_waits_leave_only_what_the_cover_leaves(
     assert approvals.waits(posted["pull"], [], LOOP, checks=left) == approvals.owner_waits(
         posted["pull"], [], LOOP
     )
-
-
-NO_CI = add(LOOP, "loop", "ci: false\n")
-RED_CHECK = "PR #7: `check` is FAILURE on the head commit"
-
-
-def test_under_ci_false_a_break_glass_covers_no_red_required_check(
-    posted: dict[str, Any], hub: dict[str, list[dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#1872 changes no break-glass rule: under `ci: false`, on a base requiring `check` that is red on the head, a
-    current owner's break-glass clears nothing, so `check merge` (ran, the cover, then waits) and `land` (landable)
-    both still hold the PR; without `ci: false` the same record covers it."""
-    monkeypatch.setattr(approvals, "required_checks", lambda _base: {"check"})
-    posted["pull"] = pull(checks=(("check", "FAILURE"),))
-    approved(posted, hub)
-    pr = posted["pull"]
-    assert approvals.ran(pr) == [RED_CHECK]
-    assert approvals.breakglass_cover(pr, LOOP, [RED_CHECK]).lines == []  # the record holds
-    covered = approvals.breakglass_cover(pr, NO_CI, approvals.ran(pr))
-    assert covered == ([RED_CHECK], [])
-    assert RED_CHECK in approvals.waits(pr, [], NO_CI, checks=covered.lines)
-    monkeypatch.setattr(approvals, "proof_gaps", lambda *_a: ([], []))
-    monkeypatch.setattr(approvals, "flagged_as", lambda p, _i, _l: p)
-    monkeypatch.setattr(
-        approvals, "breakglass_held", lambda *_a: pytest.fail("land took the break-glass")
-    )
-    assert approvals.landable(pr, None, NO_CI, {"check"}, named=True).exit == (1, False)

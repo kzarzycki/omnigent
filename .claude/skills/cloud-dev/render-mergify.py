@@ -35,14 +35,14 @@ HEADER = """\
 
 # (old, new, expected occurrences) applied to the template's body
 EDITS = [
-    ("base = main", "base = mine", 2),
+    ("base = main", "base = mine", 4),
     ("batch_size: 3", "batch_size: 5", 1),
     (
         "      - -conflict\n      - check-success = queue-run\n",
         "      - check-success = gate\n",
-        1,
+        2,
     ),
-    ("      - -draft\n", "      - -draft\n      - -head ~= ^sync/\n", 2),
+    ("      - -draft\n", "      - -draft\n      - -head ~= ^sync/\n", 4),
 ]
 
 SYNC_QUEUE = """\
