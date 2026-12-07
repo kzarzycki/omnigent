@@ -5,22 +5,6 @@
       "hooks": [
         {
           "type": "command",
-          "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/engineering/hooks/heavy_run_guard.py\"",
-          "timeout": 10
-        },
-        {
-          "type": "command",
-          "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/engineering/hooks/secret_env_guard.py\"",
-          "timeout": 10
-        }
-      ],
-      "_apm_source": "kzarzycki/agent-skills/engineering"
-    },
-    {
-      "matcher": "Bash",
-      "hooks": [
-        {
-          "type": "command",
           "command": "f=\"${CLAUDE_PROJECT_DIR}/.claude/hooks/engineering-hooks/hooks/heavy_run_guard.py\"; [ -f \"$f\" ] || { echo \"engineering-hooks: $f is missing, hook skipped\" >&2; exit 0; }; exec python3 \"$f\"",
           "timeout": 10
         },
