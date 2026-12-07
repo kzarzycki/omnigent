@@ -223,6 +223,8 @@ class TestBannerNotice:
             "current": "0.19.0 (unknown commit)",
             "target": "c25ddceb8",
             "command": None,
+            "current_label": "0.19.0 (unknown commit)",
+            "target_label": "c25ddceb8",
             "can_update": False,
             "keeps_runners": False,
             "progress": None,
@@ -294,3 +296,33 @@ class TestLaunchPath:
     ) -> None:
         _configure(monkeypatch, from_date="2999-01-01")
         assert _launch(_Conn(_hello())) is not None
+
+
+def test_host_update_labels_builds_with_release_versions_from_the_changelog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Tagged commits get their version as label; an untagged one keeps its short hash."""
+    changelog = tmp_path / "changelog.json"
+    changelog.write_text(
+        json.dumps(
+            {
+                "commits": [
+                    {"sha": "42a91b8015a0", "title": "fix: b", "version": "v0.24.0-mine.80"},
+                    {"sha": "64ed30813bbb", "title": "fix: a"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
+    monkeypatch.setenv(_COMMIT_ENV, "42a91b8015a0")
+    hello = HostHelloFrame(
+        version="0.24.0.dev0", frame_protocol_version=1, name="laptop", commit="64ed30813bbb"
+    )
+    update = _host_update(hello)
+    assert update is not None
+    assert (update["current"], update["target"]) == ("64ed30813", "42a91b801")
+    assert (update["current_label"], update["target_label"]) == (
+        "64ed30813",
+        "v0.24.0-mine.80",
+    )

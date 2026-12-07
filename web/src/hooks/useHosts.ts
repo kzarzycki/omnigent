@@ -67,6 +67,10 @@ export interface HostUpdate {
   current: string;
   /** Short commit the deploy wants hosts on (`OMNIGENT_DEPLOY_COMMIT`). */
   target: string;
+  /** Display name of `current`: its release version when the server knows one. */
+  current_label?: string;
+  /** Display name of `target`: its release version when the server knows one. */
+  target_label?: string;
   /** The deploy's command that updates a host; null when it sets none. */
   command: string | null;
   /** Lowest host version the server accepts for new sessions; absent when it sets none

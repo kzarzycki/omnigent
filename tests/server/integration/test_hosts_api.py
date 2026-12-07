@@ -673,6 +673,8 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             {
                 "current": "1a2b3c4d5",
                 "target": "c25ddceb8",
+                "current_label": "1a2b3c4d5",
+                "target_label": "c25ddceb8",
                 "command": "update-host.sh",
                 "can_update": False,
                 "keeps_runners": False,
@@ -687,6 +689,8 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             {
                 "current": "0.1.0-test (unknown commit)",
                 "target": "c25ddceb8",
+                "current_label": "0.1.0-test (unknown commit)",
+                "target_label": "c25ddceb8",
                 "command": "update-host.sh",
                 "can_update": False,
                 "keeps_runners": False,
@@ -701,6 +705,8 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
             {
                 "current": "1a2b3c4d5",
                 "target": "c25ddceb8",
+                "current_label": "1a2b3c4d5",
+                "target_label": "c25ddceb8",
                 "command": None,
                 "can_update": False,
                 "keeps_runners": False,
