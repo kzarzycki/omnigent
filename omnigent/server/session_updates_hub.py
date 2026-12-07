@@ -17,6 +17,7 @@ user)`` coalesced cache + single-flight loader:
 from __future__ import annotations
 
 import asyncio
+import collections
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -24,10 +25,12 @@ from typing import Any
 
 import pydantic_core
 
+from omnigent.server.auth import admin_view_enabled
 from omnigent.server.hot_read_cache import hot_read_cache_ttl_s
 
 _MAX_COALESCE_WINDOW_S = 1.5
 _MAX_CACHED_ROWS_PER_USER = 2048
+_MAX_TRACKED_USERS = 1024
 
 
 def serialize_ws_frame(frame: dict[str, Any]) -> str:
@@ -73,17 +76,30 @@ class SessionUpdatesHub:
         *,
         clock: Callable[[], float] = time.monotonic,
         max_window_s: float = _MAX_COALESCE_WINDOW_S,
+        max_users: int = _MAX_TRACKED_USERS,
     ) -> None:
         self._clock = clock
         self._max_window_s = max_window_s
-        self._users: dict[tuple[int | str, str | None], _UserWatchState] = {}
+        self._max_users = max_users
+        # Keyed by (workspace_id, user_id, admin_view).
+        self._users: collections.OrderedDict[
+            tuple[int | str, str | None, bool], _UserWatchState
+        ] = collections.OrderedDict()
 
-    def _state_for(self, workspace_id: int | str, user_id: str | None) -> _UserWatchState:
-        key = (workspace_id, user_id)
+    def _state_for(
+        self, workspace_id: int | str, user_id: str | None, *, admin_view: bool | None = None
+    ) -> _UserWatchState:
+        effective_admin_view = admin_view_enabled() if admin_view is None else admin_view
+        key = (workspace_id, user_id, effective_admin_view)
         state = self._users.get(key)
         if state is None:
             state = _UserWatchState()
             self._users[key] = state
+            if self._max_users > 0:
+                while len(self._users) > self._max_users:
+                    self._users.popitem(last=False)
+        else:
+            self._users.move_to_end(key)
         return state
 
     def effective_window_s(self, poll_interval_s: float) -> float:
@@ -119,6 +135,7 @@ class SessionUpdatesHub:
         fetcher: Callable[[list[str]], Awaitable[list[dict[str, Any]]]],
         fresh: bool = False,
         state_generation: Any | None = None,
+        admin_view: bool | None = None,
     ) -> dict[str, CachedWatchedRow]:
         """Return ``session_id -> CachedWatchedRow`` for *watched_ids*, coalescing fetches.
 
@@ -146,7 +163,7 @@ class SessionUpdatesHub:
             window_s = base_window_s
             require_gen = None
 
-        state = self._state_for(workspace_id, user_id)
+        state = self._state_for(workspace_id, user_id, admin_view=admin_view)
 
         # Lock-free fast check when every watched id is still valid.
         if window_s > 0.0:
@@ -212,8 +229,11 @@ class SessionUpdatesHub:
                         )
                 # Keep per-user cache bounded if watch sets churn heavily.
                 if len(state.rows) > _MAX_CACHED_ROWS_PER_USER:
-                    oldest_keys = sorted(state.rows, key=lambda key: state.rows[key].fetched_at)[
-                        : len(state.rows) - _MAX_CACHED_ROWS_PER_USER
+                    watched_set = set(watched_ids)
+                    evictable = [key for key in state.rows if key not in watched_set]
+                    overflow = len(state.rows) - _MAX_CACHED_ROWS_PER_USER
+                    oldest_keys = sorted(evictable, key=lambda key: state.rows[key].fetched_at)[
+                        :overflow
                     ]
                     for key in oldest_keys:
                         state.rows.pop(key, None)
@@ -227,9 +247,10 @@ class SessionUpdatesHub:
         user_id: str | None,
         watched_ids: list[str],
         rows: dict[str, CachedWatchedRow],
+        admin_view: bool | None = None,
     ) -> tuple[str, dict[str, int]]:
         """Serialize a snapshot frame, reusing cached JSON text when revisions match."""
-        state = self._state_for(workspace_id, user_id)
+        state = self._state_for(workspace_id, user_id, admin_view=admin_view)
         revs: list[int] = []
         ids_included: list[str] = []
         last_sent: dict[str, int] = {}
@@ -250,7 +271,7 @@ class SessionUpdatesHub:
 
     def invalidate_session(self, workspace_id: int | str, session_id: str) -> None:
         """Force the next tick for any user watching *session_id* to re-read it."""
-        for (ws, _), state in self._users.items():
+        for (ws, _, _), state in self._users.items():
             if ws != workspace_id:
                 continue
             cached = state.rows.get(session_id)
@@ -261,12 +282,13 @@ class SessionUpdatesHub:
                 cached.generation = None
 
     def invalidate_user(self, workspace_id: int | str, user_id: str | None) -> None:
-        """Expire all cached rows for one ``(workspace_id, user_id)``."""
-        state = self._users.get((workspace_id, user_id))
-        if state is None:
-            return
-        for cached in state.rows.values():
-            cached.fetched_at = 0.0
-            cached.generation = None
-        state.last_snapshot_key = None
-        state.last_snapshot_text = None
+        """Expire all cached rows for one ``(workspace_id, user_id)`` across admin-view modes."""
+        for admin_view in (False, True):
+            state = self._users.get((workspace_id, user_id, admin_view))
+            if state is None:
+                continue
+            for cached in state.rows.values():
+                cached.fetched_at = 0.0
+                cached.generation = None
+            state.last_snapshot_key = None
+            state.last_snapshot_text = None

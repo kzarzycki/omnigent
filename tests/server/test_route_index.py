@@ -140,3 +140,18 @@ def test_compiled_route_index_rebuilds_when_routes_change() -> None:
 
     routes.append(Route("/b", endpoint=endpoint, methods=["GET"], name="route_b"))
     assert index.resolve(routes, _http_scope("GET", "/b")) == ("route_b", "/b", None)
+
+    # Same-length in-place swap in the middle of the route list must rebuild.
+    routes.append(Route("/c", endpoint=endpoint, methods=["GET"], name="route_c"))
+    assert index.resolve(routes, _http_scope("GET", "/b")) == ("route_b", "/b", None)
+    routes[1] = Route("/b_swapped", endpoint=endpoint, methods=["GET"], name="route_b_swapped")
+    assert index.resolve(routes, _http_scope("GET", "/b")) == (
+        _UNMATCHED_OPERATION,
+        _UNMATCHED_ROUTE_TEMPLATE,
+        None,
+    )
+    assert index.resolve(routes, _http_scope("GET", "/b_swapped")) == (
+        "route_b_swapped",
+        "/b_swapped",
+        None,
+    )

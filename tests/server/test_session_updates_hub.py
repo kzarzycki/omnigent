@@ -226,3 +226,88 @@ async def test_hub_snapshot_generation_reuse_leader_coalescing_and_frame_cache()
         )
     )
     assert len(fetch_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_hub_isolates_admin_view_mode_via_arg_and_contextvar() -> None:
+    from omnigent.server.auth import _admin_view_enabled
+
+    now = 400.0
+    hub = SessionUpdatesHub(clock=lambda: now)
+
+    async def fetcher(ids: list[str]) -> list[dict[str, Any]]:
+        if _admin_view_enabled.get():
+            return [{"id": cid, "permission_level": 4} for cid in ids]
+        return []
+
+    token_on = _admin_view_enabled.set(True)
+    try:
+        rows_on = await hub.get_watched_rows(
+            workspace_id="ws-1",
+            user_id="admin@example.test",
+            watched_ids=["s1"],
+            poll_interval_s=4.0,
+            fetcher=fetcher,
+            fresh=True,
+            state_generation=("g1",),
+        )
+        assert rows_on["s1"].dump == {"id": "s1", "permission_level": 4}
+    finally:
+        _admin_view_enabled.reset(token_on)
+
+    # Admin-view off tab for the same user MUST NOT receive admin-view rows.
+    token_off = _admin_view_enabled.set(False)
+    try:
+        rows_off = await hub.get_watched_rows(
+            workspace_id="ws-1",
+            user_id="admin@example.test",
+            watched_ids=["s1"],
+            poll_interval_s=4.0,
+            fetcher=fetcher,
+            fresh=False,
+            state_generation=("g1",),
+        )
+        assert rows_off["s1"].dump is None
+    finally:
+        _admin_view_enabled.reset(token_off)
+
+    # Explicit invalidate_user clears both admin_view=False and admin_view=True buckets.
+    hub.invalidate_user("ws-1", "admin@example.test")
+    assert all(
+        row.fetched_at == 0.0 and row.generation is None
+        for state in hub._users.values()
+        for row in state.rows.values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_hub_bounds_users_lru_and_preserves_watched_rows_under_eviction() -> None:
+    now = 500.0
+    hub = SessionUpdatesHub(clock=lambda: now, max_users=3)
+
+    async def fetcher(ids: list[str]) -> list[dict[str, Any]]:
+        return [{"id": cid} for cid in ids]
+
+    for idx in range(5):
+        await hub.get_watched_rows(
+            workspace_id="ws-1",
+            user_id=f"user-{idx}",
+            watched_ids=["s1"],
+            poll_interval_s=4.0,
+            fetcher=fetcher,
+            fresh=True,
+        )
+    assert len(hub._users) <= 3
+
+    # Requesting > _MAX_CACHED_ROWS_PER_USER watched_ids retains the active watched rows.
+    many_ids = [f"sess-{i}" for i in range(600)]
+    rows = await hub.get_watched_rows(
+        workspace_id="ws-1",
+        user_id="heavy-user",
+        watched_ids=many_ids,
+        poll_interval_s=4.0,
+        fetcher=fetcher,
+        fresh=True,
+    )
+    assert len(rows) == 600
+    assert "sess-0" in rows and "sess-599" in rows

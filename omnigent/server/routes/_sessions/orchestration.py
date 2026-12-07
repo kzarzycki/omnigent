@@ -530,6 +530,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    FAMILY_PIN_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
@@ -1440,6 +1441,11 @@ def _cancel_pending_archive_stop(session_id: str) -> None:
         task.cancel()
 
 
+_PINNED_LABEL_PREFIX = f"{PINNED_LABEL_KEY}."
+_MUTED_LABEL_PREFIX = f"{MUTED_LABEL_KEY}."
+_MANAGED_REPO_LABEL_PREFIX = f"{MANAGED_REPO_LABEL_KEY}."
+
+
 def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str, str]:
     """
     Collapse the dynamic-suffix label families to their canonical bare keys.
@@ -1464,10 +1470,9 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :returns: A copy with the pin and sandbox-repo families collapsed to their
         canonical bare keys.
     """
-    from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX
-
-    my_key = pinned_label_key(user_id)
-    my_pin = labels.get(my_key)
+    if not labels:
+        return {}
+    my_pin = labels.get(pinned_label_key(user_id))
     my_mute = labels.get(muted_label_key(user_id))
     repos = read_managed_repo_workspaces(labels)
     cleaned = {
@@ -1476,11 +1481,11 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
         and not k.startswith(PROFILE_LABEL_PREFIX)
         and k != PINNED_LABEL_KEY
-        and not k.startswith(f"{PINNED_LABEL_KEY}.")
+        and not k.startswith(_PINNED_LABEL_PREFIX)
         and k != MUTED_LABEL_KEY
-        and not k.startswith(f"{MUTED_LABEL_KEY}.")
+        and not k.startswith(_MUTED_LABEL_PREFIX)
         and k != MANAGED_REPO_LABEL_KEY
-        and not k.startswith(f"{MANAGED_REPO_LABEL_KEY}.")
+        and not k.startswith(_MANAGED_REPO_LABEL_PREFIX)
     }
     if my_pin is not None:
         cleaned[PINNED_LABEL_KEY] = my_pin
@@ -1628,6 +1633,248 @@ def _build_session_list_item(
         input_tokens=_recorded_token_count(conv.session_usage or {}, "input_tokens"),
         output_tokens=_recorded_token_count(conv.session_usage or {}, "output_tokens"),
     )
+
+
+def _dump_session_family_dict(
+    family: SessionFamily,
+    *,
+    exclude_none: bool,
+) -> dict[str, Any]:
+    """Serialize :class:`SessionFamily` directly to a plain JSON-ready dict."""
+    if not exclude_none:
+        return {
+            "id": family.id,
+            "representative_id": family.representative_id,
+            "representative_title": family.representative_title,
+            "pinned": family.pinned,
+            "pinned_at": family.pinned_at,
+        }
+    out: dict[str, Any] = {"id": family.id, "pinned": family.pinned}
+    if family.representative_id is not None:
+        out["representative_id"] = family.representative_id
+    if family.representative_title is not None:
+        out["representative_title"] = family.representative_title
+    if family.pinned_at is not None:
+        out["pinned_at"] = family.pinned_at
+    return out
+
+
+def _dump_pull_request_summary_dict(
+    pull_request: SessionPullRequestSummary,
+    *,
+    exclude_none: bool,
+) -> dict[str, Any]:
+    """Serialize :class:`SessionPullRequestSummary` directly to a plain JSON-ready dict."""
+    if not exclude_none:
+        return {
+            "url": pull_request.url,
+            "provider": pull_request.provider,
+            "provider_display": pull_request.provider_display,
+            "repository": pull_request.repository,
+            "number": pull_request.number,
+            "title": pull_request.title,
+            "state": pull_request.state,
+            "is_draft": pull_request.is_draft,
+            "state_checked_at": pull_request.state_checked_at,
+        }
+    out: dict[str, Any] = {
+        "url": pull_request.url,
+        "provider": pull_request.provider,
+        "repository": pull_request.repository,
+        "number": pull_request.number,
+        "is_draft": pull_request.is_draft,
+    }
+    if pull_request.provider_display is not None:
+        out["provider_display"] = pull_request.provider_display
+    if pull_request.title is not None:
+        out["title"] = pull_request.title
+    if pull_request.state is not None:
+        out["state"] = pull_request.state
+    if pull_request.state_checked_at is not None:
+        out["state_checked_at"] = pull_request.state_checked_at
+    return out
+
+
+def _build_session_list_item_dict(
+    conv: Conversation,
+    *,
+    agent_names_by_id: Mapping[str, str | None],
+    grants: list[SessionPermission],
+    user_id: str | None,
+    user_is_admin: bool,
+    permissions_enabled: bool,
+    pending_count: int,
+    child_session_ids: list[str],
+    comments_fingerprint: CommentsFingerprint | None,
+    harness: str | None = None,
+    pull_request: SessionPullRequestSummary | None = None,
+    pull_requests_synced: bool | None = None,
+    family: SessionFamily | None = None,
+    runner_online: bool | None = None,
+    host_online: bool | None = None,
+    override_pending_elicitations_count: int | None = None,
+    exclude_none: bool = True,
+    include_search_snippet: bool = True,
+) -> dict[str, Any]:
+    """Build the JSON-ready dict for one :class:`SessionListItem` without Pydantic overhead.
+
+    Matches :func:`_build_session_list_item` followed by ``model_dump(exclude_none=True)``
+    (preserving explicit ``input_tokens``/``output_tokens`` keys for ``GET /v1/sessions``)
+    or ``model_dump(exclude={"search_snippet"})`` (for ``WS /v1/sessions/updates``).
+    """
+    assert conv.agent_id is not None
+    level = _permission_level_from_grants(user_id, grants, user_is_admin)
+    owner = _owner_from_grants(grants) if permissions_enabled else None
+    shared_with_others = (
+        any(g.user_id not in (owner, RESERVED_USER_PUBLIC) for g in grants)
+        if owner is not None and owner == user_id
+        else None
+    )
+    viewer_last_seen, viewer_unread = _read_state_entry(user_id, conv.id)
+    labels = labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)
+    if family and family.pinned and family.representative_id == conv.id:
+        labels[PINNED_LABEL_KEY] = family.pinned_at or "1"
+
+    status = _list_status_with_starting(
+        _session_status_with_child_rollup(conv.id, child_session_ids, conv.live_status),
+        conv.id,
+    )
+    title = title_without_closed_marker(conv.title)
+    pending_elicitations_count = (
+        override_pending_elicitations_count
+        if override_pending_elicitations_count is not None
+        else (
+            max(pending_count, conv.pending_elicitation_count or 0)
+            if conv.runner_id is not None
+            else pending_count
+        )
+    )
+    background_work_running = conv.background_work_running is True
+    blocked_on = _blocked_on_for(conv.id, conv.blocked_on)
+    comments_count = comments_fingerprint.count if comments_fingerprint else 0
+    comments_updated_at = comments_fingerprint.last_updated_at if comments_fingerprint else None
+    usage = conv.session_usage or {}
+    input_tokens = _recorded_token_count(usage, "input_tokens")
+    output_tokens = _recorded_token_count(usage, "output_tokens")
+    agent_name = agent_names_by_id.get(conv.agent_id)
+    family_dict = (
+        _dump_session_family_dict(family, exclude_none=exclude_none)
+        if family is not None
+        else None
+    )
+    pr_dict = (
+        _dump_pull_request_summary_dict(pull_request, exclude_none=exclude_none)
+        if pull_request is not None
+        else None
+    )
+
+    if not exclude_none:
+        out: dict[str, Any] = {
+            "family": family_dict,
+            "id": conv.id,
+            "agent_id": conv.agent_id,
+            "agent_name": agent_name,
+            "harness": harness,
+            "status": status,
+            "created_at": conv.created_at,
+            "updated_at": conv.updated_at,
+            "title": title,
+            "labels": labels,
+            "runner_id": conv.runner_id,
+            "host_id": conv.host_id,
+            "runner_online": runner_online,
+            "host_online": host_online,
+            "reasoning_effort": conv.reasoning_effort,
+            "permission_level": level,
+            "owner": owner,
+            "external_session_id": conv.external_session_id,
+            "shared_with_others": shared_with_others,
+            "pending_elicitations_count": pending_elicitations_count,
+            "background_work_running": background_work_running,
+            "background_work_lost_at": conv.background_work_lost_at,
+            "blocked_on": blocked_on,
+            "workspace": conv.workspace,
+            "git_branch": conv.git_branch,
+            "archived": conv.archived,
+            "comments_count": comments_count,
+            "comments_updated_at": comments_updated_at,
+            "viewer_last_seen": viewer_last_seen,
+            "viewer_unread": viewer_unread,
+            "parent_session_id": conv.parent_conversation_id,
+            "project_id": conv.project_id,
+            "pull_request": pr_dict,
+            "pull_requests_synced": pull_requests_synced,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+        if include_search_snippet:
+            out["search_snippet"] = conv.search_snippet
+        return out
+
+    out = {
+        "id": conv.id,
+        "agent_id": conv.agent_id,
+        "status": status,
+        "created_at": conv.created_at,
+        "updated_at": conv.updated_at,
+        "labels": labels,
+        "pending_elicitations_count": pending_elicitations_count,
+        "background_work_running": background_work_running,
+        "archived": conv.archived,
+        "comments_count": comments_count,
+        "viewer_unread": viewer_unread,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    }
+    if family_dict is not None:
+        out["family"] = family_dict
+    if agent_name is not None:
+        out["agent_name"] = agent_name
+    if harness is not None:
+        out["harness"] = harness
+    if title is not None:
+        out["title"] = title
+    if conv.runner_id is not None:
+        out["runner_id"] = conv.runner_id
+    if conv.host_id is not None:
+        out["host_id"] = conv.host_id
+    if runner_online is not None:
+        out["runner_online"] = runner_online
+    if host_online is not None:
+        out["host_online"] = host_online
+    if conv.reasoning_effort is not None:
+        out["reasoning_effort"] = conv.reasoning_effort
+    if level is not None:
+        out["permission_level"] = level
+    if owner is not None:
+        out["owner"] = owner
+    if conv.external_session_id is not None:
+        out["external_session_id"] = conv.external_session_id
+    if shared_with_others is not None:
+        out["shared_with_others"] = shared_with_others
+    if conv.background_work_lost_at is not None:
+        out["background_work_lost_at"] = conv.background_work_lost_at
+    if blocked_on is not None:
+        out["blocked_on"] = blocked_on
+    if conv.workspace is not None:
+        out["workspace"] = conv.workspace
+    if conv.git_branch is not None:
+        out["git_branch"] = conv.git_branch
+    if comments_updated_at is not None:
+        out["comments_updated_at"] = comments_updated_at
+    if viewer_last_seen is not None:
+        out["viewer_last_seen"] = viewer_last_seen
+    if include_search_snippet and conv.search_snippet is not None:
+        out["search_snippet"] = conv.search_snippet
+    if conv.parent_conversation_id is not None:
+        out["parent_session_id"] = conv.parent_conversation_id
+    if conv.project_id is not None:
+        out["project_id"] = conv.project_id
+    if pr_dict is not None:
+        out["pull_request"] = pr_dict
+    if pull_requests_synced is not None:
+        out["pull_requests_synced"] = pull_requests_synced
+    return out
 
 
 def _publish_subtree_cost_to_ancestors(
@@ -3062,6 +3309,8 @@ def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
+    *,
+    conv: Conversation | None = None,
 ) -> float | None:
     """
     Persist cumulative cost / token usage reported by a native harness.
@@ -3185,10 +3434,15 @@ def _persist_native_cumulative_usage(
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     if isinstance(conversation_store, SqlAlchemyConversationStore):
-        conv = conversation_store.get_conversation(session_id, use_cache=False)
+        raw_usage = conversation_store.get_session_usage_raw(session_id, use_cache=False)
+        if conv is None:
+            conv = conversation_store.get_conversation(session_id)
+        baseline_usage: dict[str, Any] | None = raw_usage
+        current: dict[str, Any] = dict(raw_usage) if raw_usage else {}
     else:
         conv = conversation_store.get_conversation(session_id)
-    current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
+        baseline_usage = None
+        current = dict(conv.session_usage) if conv and conv.session_usage else {}
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
     # cumulative + enforcement costs before the fields below overwrite them.
@@ -3376,7 +3630,8 @@ def _persist_native_cumulative_usage(
             except Exception:  # noqa: BLE001 - the breaker must never fail a usage write
                 _logger.warning("burn-rate rate-limit observation failed", exc_info=True)
 
-    conversation_store.set_session_usage(session_id, current)
+    if baseline_usage is None or current != baseline_usage:
+        conversation_store.set_session_usage(session_id, current)
     growth: dict[str, Any] = {
         key: int(current[key]) - old_tokens[key] for key in _MODEL_TOKEN_KEYS if key in current
     }
@@ -3546,7 +3801,7 @@ async def _persist_external_session_usage(
 
     def _persist_and_load_usage() -> tuple[int | None, dict[str, Any] | None, Any]:
         nonlocal raw_window
-        _persist_native_cumulative_usage(session_id, body.data, conversation_store)
+        _persist_native_cumulative_usage(session_id, body.data, conversation_store, conv=conv)
         if raw_tokens is not None and raw_window is None:
             known = conv or conversation_store.get_conversation(session_id)
             stored_window = (
@@ -3562,7 +3817,11 @@ async def _persist_external_session_usage(
         if raw_window is not None:
             label_updates[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(raw_window)
         if label_updates:
-            conversation_store.set_labels(session_id, label_updates)
+            existing_labels = conv.labels if conv is not None and conv.labels else None
+            if existing_labels is None or any(
+                existing_labels.get(k) != v for k, v in label_updates.items()
+            ):
+                conversation_store.set_labels(session_id, label_updates)
         subtree, loaded_tree = load_session_usage_and_spawn_tree(
             session_id,
             conversation_store,

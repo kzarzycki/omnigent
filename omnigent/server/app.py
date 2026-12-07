@@ -16,11 +16,12 @@ from dataclasses import dataclass
 from importlib import import_module
 from itertools import batched, count, groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
+import pydantic_core
 import yaml
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -1127,9 +1128,15 @@ def _extract_raw_audit_headers(
         if attr is None:
             continue
         decoded = raw_val.decode("latin-1")
-        if lower == b"user-agent":
+        if lower == b"user-agent" and user_agent is None:
             user_agent = decoded
-        if decoded and len(decoded) <= 256 and decoded.isascii() and decoded.isprintable():
+        if (
+            attr not in attrs
+            and decoded
+            and len(decoded) <= 256
+            and decoded.isascii()
+            and decoded.isprintable()
+        ):
             attrs[attr] = decoded
     return user_agent, attrs
 
@@ -1220,14 +1227,19 @@ class _ServerMetricsMiddleware:
         failed = False
         status_code: int | None = None
         response_started = False
+        response_started_duration: float | None = None
         started_at = self._server_metrics.request_started()
         request_id_header = (b"x-request-id", request_id.encode("ascii"))
 
         async def send_with_request_id(message: Message) -> None:
-            nonlocal status_code, response_started
+            nonlocal status_code, response_started, response_started_duration
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = int(message["status"])
+                response_started_duration = self._server_metrics.elapsed_seconds(started_at)
+                # Populate the access-log duration ContextVar BEFORE uvicorn's
+                # send() writes the access line on http.response.start.
+                set_request_duration_for_access_log(response_started_duration)
                 raw_headers = list(message.get("headers") or ())
                 filtered = [pair for pair in raw_headers if pair[0].lower() != b"x-request-id"]
                 filtered.append(request_id_header)
@@ -1235,7 +1247,7 @@ class _ServerMetricsMiddleware:
             await send(message)
 
         async def _send_cancelled_499() -> None:
-            nonlocal status_code, response_started
+            nonlocal status_code, response_started, response_started_duration
             status_code = _HTTP_CLIENT_CLOSED_REQUEST
             _logger.info(
                 "Request cancelled before a response was sent "
@@ -1244,6 +1256,8 @@ class _ServerMetricsMiddleware:
                 path,
             )
             response_started = True
+            response_started_duration = self._server_metrics.elapsed_seconds(started_at)
+            set_request_duration_for_access_log(response_started_duration)
             await send(
                 {
                     "type": "http.response.start",
@@ -1255,6 +1269,8 @@ class _ServerMetricsMiddleware:
 
         try:
             await self._app(scope, receive, send_with_request_id)
+            if not response_started:
+                await _send_cancelled_499()
         except asyncio.CancelledError:
             current_task = asyncio.current_task()
             if response_started or (current_task is not None and current_task.cancelling() > 0):
@@ -1273,8 +1289,10 @@ class _ServerMetricsMiddleware:
             duration_seconds = self._server_metrics.request_finished(
                 started_at=started_at,
                 failed=request_failed,
+                duration_seconds=response_started_duration,
             )
-            set_request_duration_for_access_log(duration_seconds)
+            if response_started_duration is None:
+                set_request_duration_for_access_log(duration_seconds)
             matched_route = scope.get("route")
             route = (
                 matched_route.path
@@ -1310,7 +1328,7 @@ class _ServerMetricsMiddleware:
                         else None,
                     ),
                 )
-            if not (_bag.get("_suppress") and not request_failed) and debug_sink_enabled():
+            if not (_bag.get("_suppress") and not request_failed):
                 end_session_id = _bag.get("session_id") or audit_session_id
                 end_attributes = {k: v for k, v in _bag.items() if k not in _AUDIT_RESERVED_KEYS}
                 end_attributes.update(
@@ -4250,11 +4268,45 @@ def create_app(
 
     _bulk_session_liveness.try_cached = _try_bulk_session_liveness_cached  # type: ignore[attr-defined]
 
-    @app.get("/health")
-    async def health(
-        session_id: str | None = Query(default=None),
-        session_ids: str | None = Query(default=None),
-    ) -> dict[str, Any]:
+    _HEALTH_OK_BYTES = b'{"status":"ok"}'
+    _health_refresh_inflight: dict[tuple[int, tuple[str, ...]], asyncio.Task[None]] = {}
+
+    def _maybe_schedule_health_refresh(ids: list[str]) -> None:
+        """Proactively refresh warm connectivity entries before TTL expiry."""
+        from omnigent.db.db_models import current_workspace_id
+        from omnigent.server.hot_read_cache import hot_read_cache_ttl_s
+
+        ttl = hot_read_cache_ttl_s()
+        if ttl <= 0.0 or not ids:
+            return
+        min_rem_fn = getattr(conversation_store, "session_connectivity_min_remaining_ttl_s", None)
+        if min_rem_fn is None:
+            return
+        min_rem = min_rem_fn(ids)
+        if min_rem is None or min_rem >= 0.45 * ttl:
+            return
+        refresh_key = (current_workspace_id(), tuple(ids))
+        if refresh_key in _health_refresh_inflight or len(_health_refresh_inflight) >= 64:
+            return
+        ids_copy = list(ids)
+
+        async def _refresh() -> None:
+            try:
+                await asyncio.to_thread(
+                    lambda: cast(Any, conversation_store).get_session_connectivity(
+                        ids_copy, use_cache=False
+                    )
+                )
+            except Exception:  # noqa: BLE001 - best-effort pre-expiry refresh
+                pass
+            finally:
+                _health_refresh_inflight.pop(refresh_key, None)
+
+        task = asyncio.create_task(_refresh())
+        _health_refresh_inflight[refresh_key] = task
+
+    @app.get("/health", response_model=None)
+    async def health(request: Request) -> Response:
         """
         Liveness check with optional session-scoped runner status.
 
@@ -4269,20 +4321,14 @@ def create_app(
         runner reachability) and ``host_online`` (host tunnel live, or
         ``None`` when the session has no host binding) — see
         :class:`~omnigent.server.routes.sessions.SessionLiveness`.
-
-        :param session_id: Optional single session id, e.g.
-            ``"conv_abc123"``.
-        :param session_ids: Optional comma-separated session ids
-            for batch lookup, e.g.
-            ``"conv_abc,conv_def,conv_ghi"``.
-        :returns: ``{"status": "ok"}`` with optional ``session``
-            and/or ``sessions`` fields. Each session object has shape
-            ``{"runner_online": bool, "host_online": bool | None,
-            "host_version": str | None}`` (the single ``session``
-            object also includes its ``id``). ``host_version`` is the
-            bound host's reported version, or ``None`` when there's no
-            host binding / the version isn't resolvable on this replica.
         """
+        raw_qs = request.scope.get("query_string")
+        if not raw_qs:
+            return Response(content=_HEALTH_OK_BYTES, media_type="application/json")
+        session_id = request.query_params.get("session_id")
+        session_ids = request.query_params.get("session_ids")
+        if session_id is None and session_ids is None:
+            return Response(content=_HEALTH_OK_BYTES, media_type="application/json")
         result: dict[str, Any] = {"status": "ok"}
         batch_ids = [s.strip() for s in session_ids.split(",") if s.strip()] if session_ids else []
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
@@ -4292,6 +4338,7 @@ def create_app(
             cached_liveness = _try_bulk_session_liveness_cached(all_ids)
             if cached_liveness is not None:
                 liveness = cached_liveness
+                _maybe_schedule_health_refresh(all_ids)
             else:
                 liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids)
         # Missing ids default to reachable / no-host, matching the bulk
@@ -4319,7 +4366,7 @@ def create_app(
                 }
                 for sid in batch_ids
             }
-        return result
+        return Response(content=pydantic_core.to_json(result), media_type="application/json")
 
     @app.get("/api/version")
     async def version() -> dict[str, str]:

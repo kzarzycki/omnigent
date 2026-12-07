@@ -322,8 +322,11 @@ async def test_session_snapshot_overlays_without_prefetch_share_one_checkout(
     assert snapshot.id == session_id
     _assert_one_checkout(meter, "_get_session_snapshot overlays (no prefetch)")
 
+    # Disable hot-read caching on a fresh store so the cold DB checkout count is metered.
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
+    cold_agent_store = SqlAlchemyAgentStore(db_uri)
     with meter_engine(get_or_create_engine(db_uri), monkeypatch) as agent_meter:
-        fetched = agent_store.get(conv.agent_id)
+        fetched = cold_agent_store.get(conv.agent_id)
     assert fetched is not None
     _assert_one_checkout(agent_meter, "SqlAlchemyAgentStore.get")
 

@@ -59,7 +59,8 @@ from omnigent.server.hot_read_cache import bump_live_state_generation
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache(
-    on_mutate=bump_live_state_generation
+    on_mutate=bump_live_state_generation,
+    on_mutate_key=bump_live_state_generation,
 )
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
@@ -179,7 +180,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             count = len(ids)
-        bump_live_state_generation()
+        bump_live_state_generation(conversation_id)
         _notify_count_hook(conversation_id, count)
         _notify_observer(conversation_id, event)
         return
@@ -221,7 +222,7 @@ def restore(conversation_id: str, event: dict[str, Any]) -> bool:
             return False
         ids[elicitation_id] = copy.deepcopy(event)
         count = len(ids)
-    bump_live_state_generation()
+    bump_live_state_generation(conversation_id)
     _notify_count_hook(conversation_id, count)
     return True
 
@@ -279,7 +280,7 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         if not ids:
             _pending.pop(conversation_id, None)
     if removed:
-        bump_live_state_generation()
+        bump_live_state_generation(conversation_id)
     if removed:
         _notify_count_hook(conversation_id, count)
 

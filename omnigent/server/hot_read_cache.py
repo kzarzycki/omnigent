@@ -42,19 +42,52 @@ _SUMMABLE_USAGE_KEYS = (
 
 _LIVE_STATE_GEN_LOCK = threading.Lock()
 _LIVE_STATE_GENERATION = 0
+_LIVE_STATE_GLOBAL_GENERATION = 0
+# Bounded per-(workspace, conversation_id) live-state watermarks.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed explicitly by (workspace_id, conv_id)
+_LIVE_STATE_CONV_GENERATIONS: dict[tuple[int, str], int] = {}
+_LIVE_STATE_CONV_MAX = 8192
 
 
-def bump_live_state_generation() -> int:
-    """Increment the monotonic counter for in-memory live session state changes."""
-    global _LIVE_STATE_GENERATION
+def bump_live_state_generation(conversation_id: str | None = None) -> int:
+    """Increment the monotonic counter for in-memory live session state changes.
+
+    When *conversation_id* is given, records a per-conversation watermark so
+    page caches only re-render that single row; otherwise advances the global
+    live-state watermark as well.
+    """
+    global _LIVE_STATE_GENERATION, _LIVE_STATE_GLOBAL_GENERATION
+    from omnigent.db.db_models import current_workspace_id
+
     with _LIVE_STATE_GEN_LOCK:
         _LIVE_STATE_GENERATION += 1
-        return _LIVE_STATE_GENERATION
+        seq = _LIVE_STATE_GENERATION
+        if isinstance(conversation_id, str) and conversation_id:
+            if len(_LIVE_STATE_CONV_GENERATIONS) >= _LIVE_STATE_CONV_MAX:
+                _LIVE_STATE_CONV_GENERATIONS.clear()
+                _LIVE_STATE_GLOBAL_GENERATION = seq
+            _LIVE_STATE_CONV_GENERATIONS[(current_workspace_id(), conversation_id)] = seq
+        else:
+            _LIVE_STATE_GLOBAL_GENERATION = seq
+        return seq
 
 
 def get_live_state_generation() -> int:
     """Return the current monotonic counter for in-memory live session state."""
     return _LIVE_STATE_GENERATION
+
+
+def get_global_live_state_generation() -> int:
+    """Return the monotonic watermark for process/workspace-wide live state changes."""
+    return _LIVE_STATE_GLOBAL_GENERATION
+
+
+def get_conv_live_state_generation(conversation_id: str) -> int:
+    """Return the latest live-state watermark for *conversation_id* in this workspace."""
+    from omnigent.db.db_models import current_workspace_id
+
+    with _LIVE_STATE_GEN_LOCK:
+        return _LIVE_STATE_CONV_GENERATIONS.get((current_workspace_id(), conversation_id), 0)
 
 
 def hot_read_cache_ttl_s() -> float:
@@ -152,6 +185,24 @@ class TtlLruCache[K, V]:
                 hits[key] = value
         return hits, misses
 
+    def min_remaining_ttl_s(self, keys: Sequence[K]) -> float | None:
+        """Return the smallest remaining TTL across *keys*, or ``None`` if any misses."""
+        if self._ttl_s <= 0.0 or not keys:
+            return None
+        now = self._clock()
+        min_rem: float | None = None
+        with self._lock:
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is None:
+                    return None
+                rem = entry[0] - now
+                if rem <= 0.0:
+                    return None
+                if min_rem is None or rem < min_rem:
+                    min_rem = rem
+        return min_rem
+
     def put(self, key: K, value: V, *, generation: int | None = None) -> None:
         """Store *value* under *key* unless a newer invalidation superseded *generation*."""
         if self._ttl_s <= 0.0:
@@ -196,7 +247,9 @@ class TtlLruCache[K, V]:
             if now >= expiry:
                 del self._entries[key]
                 return False
-            self._entries[key] = (now + self._ttl_s, updater(value))
+            # Preserve original expiry so repeated write-through updates cannot
+            # postpone multi-replica convergence beyond the configured TTL.
+            self._entries[key] = (expiry, updater(value))
             self._entries.move_to_end(key)
             return True
 
@@ -363,6 +416,17 @@ class SpawnTreeUsageCache:
             entry = self._get_live_locked(workspace_id, root_id, now)
             return entry.rows_snapshot if entry is not None else None
 
+    def remaining_ttl_s(self, workspace_id: int | str, root_id: str) -> float | None:
+        """Return seconds remaining before ``(workspace_id, root_id)`` expires, or ``None``."""
+        if self._ttl_s <= 0.0:
+            return None
+        now = self._clock()
+        with self._lock:
+            entry = self._trees.get((workspace_id, root_id))
+            if entry is None or now >= entry.expiry:
+                return None
+            return entry.expiry - now
+
     def get_subtree_usage(
         self, workspace_id: int | str, root_id: str, conv_id: str
     ) -> tuple[bool, dict[str, Any], tuple[SpawnTreeUsage, ...] | None]:
@@ -457,7 +521,8 @@ class SpawnTreeUsageCache:
                 entry.subtree_sums.pop(cursor, None)
                 node = entry.nodes.get(cursor)
                 cursor = node.parent_conversation_id if node is not None else None
-            entry.expiry = now + self._ttl_s
+            # Preserve original tree expiry so continuous usage ticks still
+            # converge with external-replica changes within the TTL.
             return True
 
     def invalidate_root(self, workspace_id: int | str, root_id: str) -> None:

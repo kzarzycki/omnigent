@@ -41,7 +41,7 @@ class CompiledRouteIndex:
     """Lazily compiled, route-list-versioned index over Starlette/FastAPI routes."""
 
     def __init__(self) -> None:
-        self._signature: tuple[int, int, int] | None = None
+        self._signature: tuple[int, ...] = ()
         self._static: dict[tuple[str, str], _IndexedRoute] = {}
         self._dynamic: dict[tuple[str, int, str], list[_IndexedRoute]] = {}
         self._fallback: list[_IndexedRoute] = []
@@ -86,18 +86,10 @@ class CompiledRouteIndex:
         self._dynamic = dynamic
         self._fallback = fallback
         self._min_fallback_order = fallback[0].order if fallback else len(routes)
-        self._signature = (
-            len(routes),
-            id(routes[0]) if routes else 0,
-            id(routes[-1]) if routes else 0,
-        )
+        self._signature = tuple(id(route) for route in routes)
 
     def _ensure_built(self, routes: Sequence[BaseRoute]) -> None:
-        sig = (
-            len(routes),
-            id(routes[0]) if routes else 0,
-            id(routes[-1]) if routes else 0,
-        )
+        sig = tuple(id(route) for route in routes)
         if sig != self._signature:
             self._rebuild(routes)
 

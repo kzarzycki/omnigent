@@ -58,7 +58,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     session_admin,
 )
-from omnigent.server.hot_read_cache import TtlLruCache
+from omnigent.server.hot_read_cache import TtlLruCache, hot_read_cache_ttl_s
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.permission_store import (
     MAX_GRANTEE_ID_CHARS,
@@ -714,16 +714,17 @@ class SqlAlchemyPermissionStore(PermissionStore):
         self._resolve_single_flight: SingleFlightGroup[
             tuple[str, str, str | None], ResolvedAccess
         ] = SingleFlightGroup()
+        hot_ttl = min(self._resolve_cache_ttl_s, hot_read_cache_ttl_s())
         self._is_admin_cache: TtlLruCache[tuple[int, str, str | None], bool] = TtlLruCache(
             max_entries=4096,
-            ttl_s=self._resolve_cache_ttl_s,
+            ttl_s=hot_ttl,
             clock=lambda: self._resolve_cache_clock(),
         )
         self._list_for_sessions_cache: TtlLruCache[
             tuple[int, str, str | None], tuple[SessionPermission, ...]
         ] = TtlLruCache(
             max_entries=max(self._resolve_cache_max_entries, 4096),
-            ttl_s=self._resolve_cache_ttl_s,
+            ttl_s=hot_ttl,
             clock=lambda: self._resolve_cache_clock(),
         )
         with _LIVE_PERMISSION_STORES_LOCK:

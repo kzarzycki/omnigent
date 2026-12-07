@@ -69,6 +69,7 @@ class WorkspaceScopedCache(Generic[K, V]):
         *,
         reset_on_error: bool = False,
         on_mutate: Callable[[], Any] | None = None,
+        on_mutate_key: Callable[[K], Any] | None = None,
     ) -> None:
         """
         :param factory: Produces the backing mapping.
@@ -86,6 +87,13 @@ class WorkspaceScopedCache(Generic[K, V]):
         self._lock = threading.Lock()
         self._reset_on_error = reset_on_error
         self._on_mutate = on_mutate
+        self._on_mutate_key = on_mutate_key
+
+    def _notify_key_mutated(self, key: K) -> None:
+        if self._on_mutate_key is not None:
+            self._on_mutate_key(key)
+        elif self._on_mutate is not None:
+            self._on_mutate()
 
     def _scoped(self, key: K) -> tuple[int, K]:
         return (current_workspace_id(), key)
@@ -108,19 +116,25 @@ class WorkspaceScopedCache(Generic[K, V]):
 
     def __setitem__(self, key: K, value: V) -> None:
         scoped = self._scoped(key)
+        changed = True
         with self._lock:
             try:
+                if scoped in self._backing:
+                    try:
+                        changed = self._backing[scoped] != value
+                    except Exception:  # noqa: BLE001
+                        changed = True
                 self._backing[scoped] = value
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("set", error)
-        if self._on_mutate is not None:
-            self._on_mutate()
+                changed = True
+        if changed:
+            self._notify_key_mutated(key)
 
     def __delitem__(self, key: K) -> None:
         with self._lock:
             del self._backing[self._scoped(key)]
-        if self._on_mutate is not None:
-            self._on_mutate()
+        self._notify_key_mutated(key)
 
     def __contains__(self, key: object) -> bool:
         scoped = (current_workspace_id(), key)
@@ -164,8 +178,8 @@ class WorkspaceScopedCache(Generic[K, V]):
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("setdefault", error)
                 return default
-        if inserted and self._on_mutate is not None:
-            self._on_mutate()
+        if inserted:
+            self._notify_key_mutated(key)
         return result
 
     def update(self, other: Mapping[K, V]) -> None:
@@ -179,8 +193,12 @@ class WorkspaceScopedCache(Generic[K, V]):
                     self._backing[(ws, key)] = value
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("update", error)
-        if entries and self._on_mutate is not None:
-            self._on_mutate()
+        if entries:
+            if self._on_mutate_key is not None:
+                for key, _ in entries:
+                    self._on_mutate_key(key)
+            elif self._on_mutate is not None:
+                self._on_mutate()
 
     @overload
     def pop(self, key: K) -> V:
@@ -207,8 +225,8 @@ class WorkspaceScopedCache(Generic[K, V]):
                 except Exception as error:  # noqa: BLE001
                     self._handle_backing_error("pop", error)
                     return default
-        if removed and self._on_mutate is not None:
-            self._on_mutate()
+        if removed:
+            self._notify_key_mutated(key)
         return result
 
     def keys(self) -> list[K]:

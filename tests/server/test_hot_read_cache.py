@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from pathlib import Path
 
 import pytest
@@ -193,12 +194,13 @@ def test_ttl_lru_cache_update_if_present() -> None:
     assert cache.generation() > gen_before
     assert cache.get("a") == (True, {"k": "2"})
 
-    # Refresh extended expiry past original 12.0 deadline to 13.0.
-    now += 1.5
+    # Refresh preserves original expiry (12.0), never extending past TTL.
+    now += 0.5
     assert cache.get("a") == (True, {"k": "2"})
 
-    # Expired entry is evicted rather than updated.
-    now += 1.0
+    # Past original 12.0 deadline -> expired rather than extended to 13.0.
+    now += 0.6
+    assert cache.get("a") == (False, None)
     assert cache.update_if_present("a", lambda d: {**d, "k": "3"}) is False
     assert cache.get("a") == (False, None)
 
@@ -259,3 +261,196 @@ async def test_async_response_cache_coalescing_generation_and_cancellation() -> 
     assert (
         await cache.get_or_load("k2", generation=(2,), loader=uncacheable_loader) == b'{"call":4}'
     )
+
+
+def test_spawn_tree_usage_cache_generation_guard_and_non_extending_ttl() -> None:
+    now = 10.0
+    cache = SpawnTreeUsageCache(ttl_s=2.0, clock=lambda: now)
+    row_v1 = [
+        SpawnTreeUsage(id="root", parent_conversation_id=None, session_usage={"input_tokens": 10})
+    ]
+    row_v2 = [
+        SpawnTreeUsage(id="root", parent_conversation_id=None, session_usage={"input_tokens": 20})
+    ]
+
+    # Capture generation before an invalidation/write; stale put_tree MUST be dropped.
+    stale_gen = cache.generation()
+    cache.put_tree("ws1", "root", row_v2)
+    cache.invalidate_root("ws1", "root")
+    cache.put_tree("ws1", "root", row_v1, generation=stale_gen)
+    hit, _, _ = cache.get_subtree_usage("ws1", "root", "root")
+    assert hit is False
+
+    # Fresh put_tree succeeds, and update_node_usage preserves original expiry (12.0).
+    fresh_gen = cache.generation()
+    cache.put_tree("ws1", "root", row_v1, generation=fresh_gen)
+    now += 1.0
+    assert cache.update_node_usage("ws1", "root", {"input_tokens": 99}, root_id="root") is True
+    hit_mid, usage_mid, _ = cache.get_subtree_usage("ws1", "root", "root")
+    assert hit_mid is True and usage_mid["input_tokens"] == 99
+
+    # Advancing past original 12.0 deadline expires the tree (was NOT extended to 13.0).
+    now += 1.1
+    hit_expired, _, _ = cache.get_subtree_usage("ws1", "root", "root")
+    assert hit_expired is False
+
+
+def test_store_hot_read_caches_invalidation_deep_copy_and_ttl_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    db_uri = f"sqlite:///{tmp_path / 'cache.db'}"
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "5")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+
+    aid = uuid.uuid4().hex
+    agent_store.create_user_agent(aid, "demo", f"{aid}/x", owner="alice")
+    # Warm agent cache before binding conversation -> Agent.session_id must refresh.
+    assert agent_store.get(aid).session_id is None
+    conv = conv_store.create_conversation(
+        agent_id=aid,
+        title="hello",
+        inference_snapshot={"model": {"id": "m1"}},
+    )
+    conv_store.set_session_state(conv.id, {"nested": {"count": 1}})
+    assert agent_store.get(aid).session_id == conv.id
+
+    # Deep copy isolation: mutating returned nested dicts must not poison cache.
+    c1 = conv_store.get_conversation(conv.id)
+    assert c1 is not None
+    c1.session_state["nested"]["count"] = 999
+    assert c1.inference_snapshot is not None
+    c1.inference_snapshot["model"]["id"] = "mutated"
+    c2 = conv_store.get_conversation(conv.id)
+    assert c2 is not None
+    assert c2.session_state["nested"]["count"] == 1
+    assert c2.inference_snapshot is not None
+    assert c2.inference_snapshot["model"]["id"] == "m1"
+
+    # add_open_question / remove_open_question must invalidate conversation cache.
+    conv_store.add_open_question(conv.id, "q1", {"elicitation_id": "q1"})
+    c3 = conv_store.get_conversation(conv.id)
+    assert c3 is not None and "q1" in c3.open_questions
+    conv_store.remove_open_question(conv.id, "q1")
+    c4 = conv_store.get_conversation(conv.id)
+    assert c4 is not None and c4.open_questions == {}
+
+    # OMNIGENT_HOT_READ_CACHE_TTL_S=0 disables permission hot-read caches too.
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    assert perm_store._is_admin_cache.enabled is False
+    assert perm_store._list_for_sessions_cache.enabled is False
+
+
+def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.routes._sessions.orchestration import (
+        _build_session_list_item,
+        _build_session_list_item_dict,
+    )
+    from omnigent.server.schemas import SessionFamily, SessionPullRequestSummary
+    from omnigent.stores.comment_store import CommentsFingerprint
+    from omnigent.stores.permission_store import SessionPermission
+
+    conv = Conversation(
+        id="conv_1",
+        root_conversation_id="conv_1",
+        created_at=100,
+        updated_at=200,
+        agent_id="ag_1",
+        title="Demo Session",
+        labels={"status.line": "ok"},
+        live_status="running",
+        runner_id="r1",
+        host_id="h1",
+        workspace="/workspace/demo",
+        git_branch="feat/test",
+        session_usage={"input_tokens": 123, "output_tokens": 45},
+    )
+    grants = [
+        SessionPermission(conversation_id="conv_1", user_id="owner@example.test", level=3),
+        SessionPermission(conversation_id="conv_1", user_id="peer@example.test", level=1),
+    ]
+    family = SessionFamily(
+        id="fam_1",
+        representative_id="conv_1",
+        representative_title="Demo Session",
+        pinned=True,
+        pinned_at="1700000000",
+    )
+    pr = SessionPullRequestSummary(
+        url="https://github.com/example/repo/pull/1",
+        provider="github",
+        repository="example/repo",
+        number=1,
+        title="Fix",
+        state="OPEN",
+        is_draft=False,
+    )
+    fp = CommentsFingerprint(count=2, last_updated_at=999999)
+
+    model = _build_session_list_item(
+        conv,
+        agent_names_by_id={"ag_1": "demo-agent"},
+        harness="claude-native",
+        grants=grants,
+        user_id="owner@example.test",
+        user_is_admin=False,
+        permissions_enabled=True,
+        pending_count=1,
+        child_session_ids=[],
+        comments_fingerprint=fp,
+        pull_request=pr,
+        pull_requests_synced=True,
+    )
+    model.family = family
+    model.labels["omnigent.pinned"] = "1700000000"
+    expected_http = model.model_dump(exclude_none=True)
+    expected_http["input_tokens"] = model.input_tokens
+    expected_http["output_tokens"] = model.output_tokens
+
+    actual_http = _build_session_list_item_dict(
+        conv,
+        agent_names_by_id={"ag_1": "demo-agent"},
+        harness="claude-native",
+        grants=grants,
+        user_id="owner@example.test",
+        user_is_admin=False,
+        permissions_enabled=True,
+        pending_count=1,
+        child_session_ids=[],
+        comments_fingerprint=fp,
+        pull_request=pr,
+        pull_requests_synced=True,
+        family=family,
+        exclude_none=True,
+    )
+    assert actual_http == expected_http
+
+    model.runner_online = True
+    model.host_online = True
+    expected_ws = model.model_dump(exclude={"search_snippet"})
+    actual_ws = _build_session_list_item_dict(
+        conv,
+        agent_names_by_id={"ag_1": "demo-agent"},
+        harness="claude-native",
+        grants=grants,
+        user_id="owner@example.test",
+        user_is_admin=False,
+        permissions_enabled=True,
+        pending_count=1,
+        child_session_ids=[],
+        comments_fingerprint=fp,
+        pull_request=pr,
+        pull_requests_synced=True,
+        family=family,
+        runner_online=True,
+        host_online=True,
+        exclude_none=False,
+        include_search_snippet=False,
+    )
+    assert actual_ws == expected_ws

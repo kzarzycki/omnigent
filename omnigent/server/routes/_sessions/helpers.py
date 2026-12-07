@@ -760,7 +760,7 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
         unread_set = _read_explicit_unread.get(key)
         if unread_set is not None:
             unread_set.discard(session_id)
-    bump_live_state_generation()
+    bump_live_state_generation(session_id)
 
 
 def _prune_session_read_state(session_id: str) -> None:

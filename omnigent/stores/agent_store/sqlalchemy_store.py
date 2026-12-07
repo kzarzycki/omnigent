@@ -7,7 +7,7 @@ import threading
 import weakref
 from typing import cast
 
-from sqlalchemy import CursorResult, and_, asc, case, desc, or_, select, update
+from sqlalchemy import CursorResult, Engine, and_, asc, case, desc, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,17 @@ from omnigent.stores.agent_store import _UNSET, AgentStore
 
 _LIVE_AGENT_STORES_LOCK = threading.Lock()
 _LIVE_AGENT_STORES: weakref.WeakSet[SqlAlchemyAgentStore] = weakref.WeakSet()
+
+
+def invalidate_agent_cache_for_engine(engine: Engine, agent_id: str) -> None:
+    """Evict *agent_id* from all live agent stores sharing *engine*."""
+    key = (current_workspace_id(), agent_id)
+    with _LIVE_AGENT_STORES_LOCK:
+        stores = [store for store in _LIVE_AGENT_STORES if store._engine is engine]
+    for store in stores:
+        store._agent_cache.invalidate(key)
+        store._agent_many_cache.invalidate(key)
+
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later

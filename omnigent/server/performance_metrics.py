@@ -605,7 +605,17 @@ class ServerPerformanceMetrics:
             self._prune_locked(now)
         return now
 
-    def request_finished(self, *, started_at: float, failed: bool = False) -> float:
+    def elapsed_seconds(self, started_at: float) -> float:
+        """Return non-negative elapsed seconds since *started_at* using the metrics clock."""
+        return max(0.0, self._clock() - started_at)
+
+    def request_finished(
+        self,
+        *,
+        started_at: float,
+        failed: bool = False,
+        duration_seconds: float | None = None,
+    ) -> float:
         """
         Record that one HTTP request left the server.
 
@@ -613,28 +623,34 @@ class ServerPerformanceMetrics:
             :meth:`request_started`.
         :param failed: Whether the request failed, e.g. raised an
             exception or returned a 5xx response.
+        :param duration_seconds: Optional pre-computed request duration
+            (e.g. time-to-response-headers for streaming/SSE responses).
         :returns: Request processing duration in seconds.
         """
         now = self._clock()
-        duration_seconds = max(0.0, now - started_at)
+        resolved_duration = (
+            max(0.0, duration_seconds)
+            if duration_seconds is not None
+            else max(0.0, now - started_at)
+        )
         with self._lock:
             self._in_flight = max(0, self._in_flight - 1)
             self._total_completed += 1
             if failed:
                 self._total_failed += 1
-            self._total_processing_seconds += duration_seconds
+            self._total_processing_seconds += resolved_duration
             self._max_processing_seconds = max(
                 self._max_processing_seconds,
-                duration_seconds,
+                resolved_duration,
             )
             self._request_timings.append(
                 CompletedRequestTiming(
                     completed_at=now,
-                    duration_seconds=duration_seconds,
+                    duration_seconds=resolved_duration,
                 )
             )
             self._prune_locked(now)
-        return duration_seconds
+        return resolved_duration
 
     def record_route(self, method: str, route: str) -> None:
         """

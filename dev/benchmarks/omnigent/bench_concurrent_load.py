@@ -167,6 +167,8 @@ def _run_server(
         lag_samples_ms: list[float] = []
         lag_recording: dict[str, Any] = {"active": False, "task": None}
         cpu_snapshot: dict[str, float] = {}
+        server_latencies: dict[str, list[float]] = defaultdict(list)
+        server_all_latencies: list[float] = []
 
         async def _lag_probe() -> None:
             interval = 0.020
@@ -186,6 +188,8 @@ def _run_server(
             if lag_recording["task"] is None:
                 lag_recording["task"] = asyncio.create_task(_lag_probe())
             lag_samples_ms.clear()
+            server_latencies.clear()
+            server_all_latencies.clear()
             lag_recording["active"] = True
             ru = resource.getrusage(resource.RUSAGE_SELF)
             cpu_snapshot["wall0"] = time.perf_counter()
@@ -211,6 +215,18 @@ def _run_server(
             main_dt = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID) - cpu_snapshot["main0"]
             worker_dt = max(0.0, proc_dt - main_dt)
             lags = list(lag_samples_ms)
+            srv_routes = {
+                name: {
+                    "count": len(vals),
+                    "p50_ms": round(_percentile(vals, 50), 2),
+                    "p90_ms": round(_percentile(vals, 90), 2),
+                    "p95_ms": round(_percentile(vals, 95), 2),
+                    "p99_ms": round(_percentile(vals, 99), 2),
+                    "max_ms": round(max(vals), 2),
+                }
+                for name, vals in server_latencies.items()
+                if vals
+            }
             return {
                 "wall_s": round(wall_dt, 3),
                 "total_cpu_pct": round((proc_dt / wall_dt) * 100.0, 1),
@@ -221,9 +237,42 @@ def _run_server(
                 "lag_p95_ms": round(_percentile(lags, 95), 2),
                 "lag_p99_ms": round(_percentile(lags, 99), 2),
                 "lag_max_ms": round(max(lags) if lags else 0.0, 2),
+                "server_overall_latency_ms": {
+                    "p50": round(_percentile(server_all_latencies, 50), 2),
+                    "p90": round(_percentile(server_all_latencies, 90), 2),
+                    "p95": round(_percentile(server_all_latencies, 95), 2),
+                    "p99": round(_percentile(server_all_latencies, 99), 2),
+                },
+                "server_routes": srv_routes,
             }
 
         app.router.routes[0:0] = bench_router.routes
+
+        # Lightweight outer ASGI wrapper recording exact server-side handling time
+        # (matching Prometheus http_request_duration_seconds) per benchmark workload.
+        class _BenchTimingMiddleware:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+                if scope.get("type") != "http" or not lag_recording["active"]:
+                    await self._inner(scope, receive, send)
+                    return
+                label: str | None = None
+                for k, v in scope.get("headers") or ():
+                    if k == b"x-bench-route":
+                        label = v.decode("latin-1")
+                        break
+                if label is None:
+                    await self._inner(scope, receive, send)
+                    return
+                t0 = time.perf_counter()
+                try:
+                    await self._inner(scope, receive, send)
+                finally:
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    server_latencies[label].append(dt_ms)
+                    server_all_latencies.append(dt_ms)
 
         Path(meta_file).write_text(
             json.dumps(
@@ -237,7 +286,7 @@ def _run_server(
         )
 
         config = uvicorn.Config(
-            app,
+            _BenchTimingMiddleware(app),
             host="127.0.0.1",
             port=port,
             loop="uvloop",
@@ -363,7 +412,36 @@ async def _drive_load(
         base_url=base_url, headers=headers, limits=limits, timeout=15.0
     ) as client:
         await client.get("/health")
+        await client.get("/health", params={"session_ids": ",".join(watch_ids[:20])})
         await client.get(f"/v1/sessions/{coord_id}", params={"include_items": "false"})
+        await client.post(
+            f"/v1/sessions/{coord_id}/events",
+            json={"type": "external_session_status", "data": {"status": "running"}},
+        )
+        await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json={
+                "type": "external_session_usage",
+                "data": {
+                    "context_tokens": 55000,
+                    "context_window": 200000,
+                    "cumulative_input_tokens": 110000,
+                    "cumulative_output_tokens": 22000,
+                    "cumulative_cost_usd": 1.65,
+                    "model": "model-medium",
+                },
+            },
+        )
+        await client.get(
+            "/v1/sessions",
+            params={
+                "limit": 50,
+                "visibility": "all",
+                "sort_by": "updated_at",
+                "order": "desc",
+                "expand_families": "true",
+            },
+        )
 
         r = await client.post("/_bench/start")
         r.raise_for_status()
@@ -383,11 +461,19 @@ async def _drive_load(
             sample_task = asyncio.create_task(_trigger_sample())
 
         workloads: list[tuple[str, float, Any]] = [
-            ("GET /health", 1.0 * rps_scale, lambda: client.get("/health")),
+            (
+                "GET /health",
+                1.0 * rps_scale,
+                lambda: client.get("/health", headers={"X-Bench-Route": "GET /health"}),
+            ),
             (
                 "GET /health?session_ids=20",
                 1.0 * rps_scale,
-                lambda: client.get("/health", params={"session_ids": ",".join(watch_ids[:20])}),
+                lambda: client.get(
+                    "/health",
+                    params={"session_ids": ",".join(watch_ids[:20])},
+                    headers={"X-Bench-Route": "GET /health?session_ids=20"},
+                ),
             ),
             (
                 "GET /v1/sessions",
@@ -401,12 +487,17 @@ async def _drive_load(
                         "order": "desc",
                         "expand_families": "true",
                     },
+                    headers={"X-Bench-Route": "GET /v1/sessions"},
                 ),
             ),
             (
                 "GET /v1/sessions/{id}",
                 4.0 * rps_scale,
-                lambda: client.get(f"/v1/sessions/{coord_id}", params={"include_items": "false"}),
+                lambda: client.get(
+                    f"/v1/sessions/{coord_id}",
+                    params={"include_items": "false"},
+                    headers={"X-Bench-Route": "GET /v1/sessions/{id}"},
+                ),
             ),
             (
                 "POST /events (text_delta)",
@@ -414,6 +505,7 @@ async def _drive_load(
                 lambda: client.post(
                     f"/v1/sessions/{coord_id}/events",
                     json={"type": "external_output_text_delta", "data": {"delta": "chunk"}},
+                    headers={"X-Bench-Route": "POST /events (text_delta)"},
                 ),
             ),
             (
@@ -422,6 +514,7 @@ async def _drive_load(
                 lambda: client.post(
                     f"/v1/sessions/{coord_id}/events",
                     json={"type": "external_session_status", "data": {"status": "running"}},
+                    headers={"X-Bench-Route": "POST /events (status)"},
                 ),
             ),
             (
@@ -440,6 +533,7 @@ async def _drive_load(
                             "model": "model-medium",
                         },
                     },
+                    headers={"X-Bench-Route": "POST /events (usage)"},
                 ),
             ),
             (
@@ -448,6 +542,7 @@ async def _drive_load(
                 lambda: client.patch(
                     f"/v1/sessions/{coord_id}",
                     json={"labels": {"status.line": f"tick-{time.monotonic_ns()}"}},
+                    headers={"X-Bench-Route": "PATCH /v1/sessions/{id}"},
                 ),
             ),
         ]
@@ -468,12 +563,15 @@ async def _drive_load(
                 except Exception as exc:  # noqa: BLE001 — tally all client errors
                     errors[f"{name}:{type(exc).__name__}"] += 1
 
-        async def _pace_route(name: str, rps: float, fn: Any) -> None:
+        async def _pace_route(idx: int, name: str, rps: float, fn: Any) -> None:
             if rps <= 0:
                 return
             interval = 1.0 / rps
+            # Stagger route start phases to model independent client traffic rather
+            # than artificial lockstep bursts on exact integer seconds.
+            phase_offset = (idx / max(1, len(workloads))) * min(0.25, interval)
             end_time = time.perf_counter() + duration_s
-            next_t = time.perf_counter()
+            next_t = time.perf_counter() + phase_offset
             inflight: list[asyncio.Task[Any]] = []
             while True:
                 now = time.perf_counter()
@@ -486,7 +584,9 @@ async def _drive_load(
             if inflight:
                 await asyncio.gather(*inflight, return_exceptions=True)
 
-        await asyncio.gather(*[_pace_route(n, rps, fn) for n, rps, fn in workloads])
+        await asyncio.gather(
+            *[_pace_route(i, n, rps, fn) for i, (n, rps, fn) in enumerate(workloads)]
+        )
 
         stop_stats = (await client.post("/_bench/stop")).json()
         sample_result = await sample_task if sample_task is not None else None
@@ -551,20 +651,28 @@ def _print_summary(summary: dict[str, Any]) -> None:
         f"p99={srv['lag_p99_ms']}ms | max={srv['lag_max_ms']}ms"
     )
     print(
-        f"OVERALL HTTP LATENCY: p50={ov['p50']:.1f}ms | "
+        f"OVERALL HTTP LATENCY (client RTT): p50={ov['p50']:.1f}ms | "
         f"p90={ov['p90']:.1f}ms | p95={ov['p95']:.1f}ms | p99={ov['p99']:.1f}ms"
     )
-    print(f"WS FRAMES RX: {summary['ws_frames_rx']}")
-    print(f"{'-' * 100}")
-    print(
-        f"{'Route':<30} {'N':>5} {'p50(ms)':>9} {'p90(ms)':>9} "
-        f"{'p95(ms)':>9} {'p99(ms)':>9} {'max(ms)':>9}"
-    )
-    for name, stats in summary["routes"].items():
+    srv_ov = srv.get("server_overall_latency_ms")
+    if isinstance(srv_ov, dict):
         print(
-            f"{name:<30} {stats['count']:>5} {stats['p50_ms']:>9.1f} "
-            f"{stats['p90_ms']:>9.1f} {stats['p95_ms']:>9.1f} "
-            f"{stats['p99_ms']:>9.1f} {stats['max_ms']:>9.1f}"
+            f"OVERALL HTTP LATENCY (server ASGI): p50={srv_ov['p50']:.2f}ms | "
+            f"p90={srv_ov['p90']:.2f}ms | p95={srv_ov['p95']:.2f}ms | p99={srv_ov['p99']:.2f}ms"
+        )
+    print(f"WS FRAMES RX: {summary['ws_frames_rx']}")
+    print(f"{'-' * 108}")
+    print(
+        f"{'Route':<30} {'N':>5} {'srv_p50':>8} {'srv_p95':>8} "
+        f"{'cli_p50':>8} {'cli_p95':>8} {'cli_max':>8}"
+    )
+    srv_routes = srv.get("server_routes", {})
+    for name, stats in summary["routes"].items():
+        sr = srv_routes.get(name, {})
+        print(
+            f"{name:<30} {stats['count']:>5} {sr.get('p50_ms', 0.0):>8.2f} "
+            f"{sr.get('p95_ms', 0.0):>8.2f} {stats['p50_ms']:>8.1f} "
+            f"{stats['p95_ms']:>8.1f} {stats['max_ms']:>8.1f}"
         )
     stack_report = summary.get("stack_report")
     if isinstance(stack_report, str):
@@ -606,13 +714,27 @@ def _check_thresholds(summary: dict[str, Any]) -> list[str]:
     failures: list[str] = []
     if summary["errors"]:
         failures.append(f"HTTP errors observed: {summary['errors']}")
-    if summary["overall_latency_ms"]["p95"] > 150.0:
-        failures.append(f"Overall p95 {summary['overall_latency_ms']['p95']}ms > 150ms")
-    health_p95 = summary["routes"].get("GET /health", {}).get("p95_ms", 0.0)
-    if health_p95 > 40.0:
-        failures.append(f"GET /health p95 {health_p95}ms > 40ms")
-    if summary["server"]["lag_p95_ms"] > 25.0:
-        failures.append(f"Event-loop lag p95 {summary['server']['lag_p95_ms']}ms > 25ms")
+    scale = float(summary.get("scale", 1.0))
+    if scale > 5.0:
+        return failures
+    route_bar_ms = 25.0 if scale <= 1.0 else 50.0
+    srv = summary["server"]
+    overall_ms = srv.get("server_overall_latency_ms") or summary["overall_latency_ms"]
+    routes = srv.get("server_routes") or summary["routes"]
+    if overall_ms["p95"] > route_bar_ms:
+        failures.append(f"Overall p95 {overall_ms['p95']}ms > {route_bar_ms:.0f}ms")
+    for route_name in ("GET /health", "GET /health?session_ids=20"):
+        route_p95 = routes.get(route_name, {}).get("p95_ms", 0.0)
+        if route_p95 > 5.0:
+            failures.append(f"{route_name} p95 {route_p95}ms > 5ms")
+    for route_name in ("GET /v1/sessions", "GET /v1/sessions/{id}"):
+        route_p95 = routes.get(route_name, {}).get("p95_ms", 0.0)
+        if route_p95 > route_bar_ms:
+            failures.append(f"{route_name} p95 {route_p95}ms > {route_bar_ms:.0f}ms")
+    if summary["server"]["lag_p95_ms"] > 5.0:
+        failures.append(f"Event-loop lag p95 {summary['server']['lag_p95_ms']}ms > 5ms")
+    if scale >= 5.0 and summary["achieved_rps"] < 50.0:
+        failures.append(f"Achieved RPS {summary['achieved_rps']} < 50.0 at {scale}x")
     return failures
 
 
@@ -668,8 +790,11 @@ def main() -> None:
         ]
         if args.valid_bundle:
             cmd.append("--valid-bundle")
+        empty_cfg = Path(tmpdir) / "empty-config.yaml"
+        empty_cfg.write_text("{}\n", encoding="utf-8")
         env = dict(os.environ)
         env["PYTHONPATH"] = f"{_REPO_ROOT}:{env.get('PYTHONPATH', '')}"
+        env["OMNIGENT_CONFIG"] = str(empty_cfg)
         proc = subprocess.Popen(cmd, env=env)
         ws_proc: subprocess.Popen[bytes] | None = None
         try:

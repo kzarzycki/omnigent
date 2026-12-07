@@ -1262,6 +1262,8 @@ def _is_serialization_failure(exc: DBAPIError) -> bool:
 _DB_WRITE_GENERATION_LOCK = threading.Lock()
 # custom-lint: disable-next=workspace-scoped-cache -- monotonic write counter keyed by engine URL
 _DB_WRITE_GENERATIONS: dict[str, int] = {}
+# custom-lint: disable-next=workspace-scoped-cache -- structural write counter keyed by engine URL
+_DB_STRUCTURAL_GENERATIONS: dict[str, int] = {}
 
 
 def _engine_generation_key(engine: Any) -> str:
@@ -1276,12 +1278,14 @@ def _engine_generation_key(engine: Any) -> str:
     return str(url.render_as_string(hide_password=True))
 
 
-def bump_db_write_generation(engine: Any) -> int:
+def bump_db_write_generation(engine: Any, *, structural: bool = True) -> int:
     """Increment and return the monotonic write generation for *engine*'s database."""
     key = _engine_generation_key(engine)
     with _DB_WRITE_GENERATION_LOCK:
         nxt = _DB_WRITE_GENERATIONS.get(key, 0) + 1
         _DB_WRITE_GENERATIONS[key] = nxt
+        if structural:
+            _DB_STRUCTURAL_GENERATIONS[key] = _DB_STRUCTURAL_GENERATIONS.get(key, 0) + 1
         return nxt
 
 
@@ -1292,6 +1296,13 @@ def get_db_write_generation(engine: Any) -> int:
         return _DB_WRITE_GENERATIONS.get(key, 0)
 
 
+def get_structural_db_write_generation(engine: Any) -> int:
+    """Return the monotonic counter for structural/ordering writes on *engine*'s database."""
+    key = _engine_generation_key(engine)
+    with _DB_WRITE_GENERATION_LOCK:
+        return _DB_STRUCTURAL_GENERATIONS.get(key, 0)
+
+
 def run_write_transaction(
     session_maker: NamedManagedSessionMaker,
     operation_name: str,
@@ -1300,6 +1311,7 @@ def run_write_transaction(
     max_retries: int = 3,
     sleep: Callable[[float], None] = time.sleep,
     random_value: Callable[[], float] = random.random,
+    structural: bool = True,
 ) -> _T:
     """Replay CRDB serialization failures and MySQL deadlock victims.
 
@@ -1317,7 +1329,7 @@ def run_write_transaction(
         try:
             with session_maker(operation_name) as session:
                 result = callback(session)
-            bump_db_write_generation(session_maker.engine)
+            bump_db_write_generation(session_maker.engine, structural=structural)
             return result
         except DBAPIError as exc:
             retryable = (is_cockroachdb(dialect) and _is_serialization_failure(exc)) or (
