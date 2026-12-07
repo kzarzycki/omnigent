@@ -2152,3 +2152,77 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
     ]
 
     assert ancestor_ids_from_tree(tree, "a") == [], shape
+
+
+def test_load_session_usage_tree_matches_full_tree_and_paginates(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lightweight usage-tree rollup matches full tree loading across paginated trees,
+    archived descendants, and minimal stores lacking ``list_spawn_tree_usage``."""
+    from omnigent.runtime.policies import builder as builder_mod
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    for conv, cost, tokens in ((root, 1.5, 100), (child, 2.5, 250), (grandchild, 0.75, 50)):
+        conversation_store.set_session_usage(
+            conv.id,
+            {
+                "input_tokens": tokens,
+                "output_tokens": 10,
+                "total_cost_usd": cost,
+                "by_model": {
+                    "claude-sonnet": {
+                        "input_tokens": tokens,
+                        "output_tokens": 10,
+                        "total_cost_usd": cost,
+                    }
+                },
+            },
+        )
+    conversation_store.update_conversation(grandchild.id, archived=True)
+
+    # Force pagination (page size = 1) to exercise cursor advancement.
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 1)
+
+    usage_light, nodes_light = builder_mod.load_session_usage_and_spawn_tree(
+        child.id, conversation_store, root_conversation_id=root.id
+    )
+    usage_full, nodes_full = builder_mod.load_session_usage_and_tree(
+        child.id, conversation_store, root_conversation_id=root.id
+    )
+    assert usage_light == usage_full
+    assert usage_light["total_cost_usd"] == pytest.approx(3.25)
+    assert builder_mod.ancestor_ids_from_tree(nodes_light, grandchild.id) == [child.id, root.id]
+    assert {n.id for n in nodes_light} == {n.id for n in nodes_full}
+
+    # Stale root hint (e.g. session belongs to a different tree) must re-resolve from the DB.
+    unrelated = conversation_store.create_conversation()
+    conversation_store.set_session_usage(
+        unrelated.id, {"input_tokens": 999, "output_tokens": 9, "total_cost_usd": 99.0}
+    )
+    stale_usage, stale_nodes = builder_mod.load_session_usage_and_spawn_tree(
+        child.id, conversation_store, root_conversation_id=unrelated.id
+    )
+    assert stale_usage == usage_full
+    assert {n.id for n in stale_nodes} == {n.id for n in nodes_full}
+
+    # Custom store without list_spawn_tree_usage falls back cleanly to load_session_tree.
+    class _LegacyStore:
+        def get_conversation(self, cid: str):
+            return conversation_store.get_conversation(cid)
+
+        def list_conversations(self, **kwargs):
+            return conversation_store.list_conversations(**kwargs)
+
+    fallback_usage, _ = builder_mod.load_session_usage_and_spawn_tree(
+        root.id,
+        _LegacyStore(),  # type: ignore[arg-type]
+        root_conversation_id=root.id,
+    )
+    assert fallback_usage["total_cost_usd"] == pytest.approx(4.75)

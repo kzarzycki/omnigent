@@ -1261,3 +1261,50 @@ def test_find_catalog_models_prices_fireworks_gateway_id() -> None:
     assert matches[0].provider == "fireworks_ai"
     assert matches[0].input_price == pytest.approx(0.3)
     assert matches[0].output_price == pytest.approx(1.2)
+
+
+def test_get_models_memoizes_per_catalog_and_invalidates_on_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``get_models`` caches parsed ``ModelInfo`` tuples per catalog dict and copies on read."""
+    catalog_v1 = {
+        "schema_version": "1.0",
+        "models": {
+            "claude-sonnet-4-6": {
+                "mode": "chat",
+                "capabilities": {"function_calling": True},
+                "context_window": {"max_input": 200000, "max_output": 8192},
+            }
+        },
+    }
+    catalog_v2 = {
+        "schema_version": "1.0",
+        "models": {
+            "claude-opus-4-8": {
+                "mode": "chat",
+                "capabilities": {"function_calling": True},
+                "context_window": {"max_input": 200000, "max_output": 32000},
+            }
+        },
+    }
+    current = {"catalog": catalog_v1}
+    monkeypatch.setattr(_providers_mod, "_list_provider_names", lambda: ["anthropic"])
+    monkeypatch.setattr(_providers_mod, "_fetch_provider_catalog", lambda _p: current["catalog"])
+    monkeypatch.setattr(_providers_mod, "_models_cache", {})
+
+    first = get_models("anthropic")
+    second = get_models("anthropic")
+    assert len(first) == 1
+    assert first[0].name == "claude-sonnet-4-6"
+    assert first is not second
+    assert first[0] is second[0]
+
+    # Mutating the caller's list must not corrupt the cached tuple.
+    first.clear()
+    third = get_models("anthropic")
+    assert [m.name for m in third] == ["claude-sonnet-4-6"]
+
+    # Replacing the catalog dict invalidates the memoized entry automatically.
+    current["catalog"] = catalog_v2
+    refreshed = get_models("anthropic")
+    assert [m.name for m in refreshed] == ["claude-opus-4-8"]

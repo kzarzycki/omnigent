@@ -37,6 +37,7 @@ from omnigent.server.auth import (
 from omnigent.server.permissions import (
     check_is_manager,
     check_session_access,
+    filter_accessible_sessions,
     resolved_allows,
     resolved_level,
 )
@@ -961,3 +962,166 @@ def test_resolved_level_none_when_no_access() -> None:
     access = ResolvedAccess(is_admin=False, user_grant_level=None, public_grant_level=None)
     assert resolved_level(access) is None
     assert resolved_allows(access, LEVEL_READ) is False
+
+
+class _BatchPermissionStore(_StubPermissionStore):
+    """Stub implementing ``list_for_sessions`` to exercise the batched filter path."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.batch_calls: list[list[str]] = []
+
+    def list_for_sessions(
+        self, conversation_ids: list[str], *, user_id: str | None = None
+    ) -> dict[str, list[SessionPermission]]:
+        self.batch_calls.append(list(conversation_ids))
+        grouped: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
+        for (grant_user, cid), perm in self._grants.items():
+            if cid in grouped and (user_id is None or grant_user == user_id):
+                grouped[cid].append(perm)
+        return grouped
+
+
+class _BatchConversationStore(_StubConversationStore):
+    """Stub implementing ``get_conversation_parent_ids`` to exercise depth-batched walks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parent_batch_calls: list[list[str]] = []
+
+    def get_conversation_parent_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
+        ids = list(conversation_ids)
+        self.parent_batch_calls.append(ids)
+        return {
+            cid: self._conversations[cid].parent_conversation_id
+            for cid in ids
+            if cid in self._conversations
+        }
+
+
+def test_filter_accessible_sessions_matches_single_check_and_handles_edges() -> None:
+    """Batched access filtering matches ``check_session_access`` across direct, public,
+    inherited, missing, and cyclic graphs while keeping store calls bounded."""
+    perm = _BatchPermissionStore()
+    convs = _BatchConversationStore()
+
+    root_owned = _make_conversation("root_owned")
+    child_owned = _make_conversation("child_owned", parent_conversation_id="root_owned")
+    grandchild_owned = _make_conversation("grandchild_owned", parent_conversation_id="child_owned")
+    root_public = _make_conversation("root_public")
+    root_denied = _make_conversation("root_denied")
+    child_orphan = _make_conversation("child_orphan", parent_conversation_id="missing_parent")
+    cycle_a = _make_conversation("cycle_a", parent_conversation_id="cycle_b")
+    cycle_b = _make_conversation("cycle_b", parent_conversation_id="cycle_a")
+    for conv in (
+        root_owned,
+        child_owned,
+        grandchild_owned,
+        root_public,
+        root_denied,
+        child_orphan,
+        cycle_a,
+        cycle_b,
+    ):
+        convs.add(conv)
+
+    perm.add_grant("alice@example.com", "root_owned", LEVEL_EDIT)
+    perm.add_grant(RESERVED_USER_PUBLIC, "root_public", LEVEL_MANAGE)
+
+    candidates = [
+        "root_owned",
+        "child_owned",
+        "grandchild_owned",
+        "root_public",
+        "root_denied",
+        "missing_conv",
+        "child_orphan",
+        "cycle_a",
+    ]
+
+    # Read level: direct, inherited, and public all allowed; missing/orphan/cycle/denied excluded.
+    allowed_read = filter_accessible_sessions(
+        "alice@example.com",
+        candidates,
+        LEVEL_READ,
+        perm,  # type: ignore[arg-type]
+        convs,  # type: ignore[arg-type]
+    )
+    assert allowed_read == {"root_owned", "child_owned", "grandchild_owned", "root_public"}
+    assert len(perm.batch_calls) == 1
+
+    # Edit level: corrupt public MANAGE grant is capped below EDIT, matching resolved_allows.
+    allowed_edit = filter_accessible_sessions(
+        "alice@example.com",
+        candidates,
+        LEVEL_EDIT,
+        perm,  # type: ignore[arg-type]
+        convs,  # type: ignore[arg-type]
+    )
+    assert allowed_edit == {"root_owned", "child_owned", "grandchild_owned"}
+
+    # Unauthenticated user is always denied.
+    assert (
+        filter_accessible_sessions(
+            None,
+            candidates,
+            LEVEL_READ,
+            perm,  # type: ignore[arg-type]
+            convs,  # type: ignore[arg-type]
+        )
+        == set()
+    )
+
+    # Admin bypasses per-target queries and returns all unique candidates.
+    perm.add_admin("admin@example.com")
+    prev_batches = len(perm.batch_calls)
+    assert filter_accessible_sessions(
+        "admin@example.com",
+        candidates,
+        LEVEL_OWNER,
+        perm,  # type: ignore[arg-type]
+        convs,  # type: ignore[arg-type]
+    ) == set(candidates)
+    assert len(perm.batch_calls) == prev_batches
+
+
+def test_filter_accessible_sessions_canonicalizes_store_returned_dashed_ids() -> None:
+    """Stores returning dashed parent IDs or dashed grant map keys still match compact inputs."""
+    import uuid
+
+    root_uuid = uuid.uuid4()
+    child_uuid = uuid.uuid4()
+    root_compact, root_dashed = root_uuid.hex, str(root_uuid)
+    child_compact, child_dashed = child_uuid.hex, str(child_uuid)
+
+    class _DashedParentConversationStore(_StubConversationStore):
+        def get_conversation_parent_ids(
+            self, conversation_ids: list[str]
+        ) -> dict[str, str | None]:
+            mapping = {child_compact: root_dashed, root_compact: None}
+            return {cid: mapping[cid] for cid in conversation_ids if cid in mapping}
+
+    class _DashedKeyPermissionStore(_BatchPermissionStore):
+        def list_for_sessions(
+            self, conversation_ids: list[str], *, user_id: str | None = None
+        ) -> dict[str, list[SessionPermission]]:
+            if root_compact in conversation_ids:
+                return {
+                    root_dashed: [
+                        SessionPermission(
+                            user_id="alice@example.com",
+                            conversation_id=root_dashed,
+                            level=LEVEL_EDIT,
+                        )
+                    ]
+                }
+            return {}
+
+    allowed = filter_accessible_sessions(
+        "alice@example.com",
+        [child_compact, child_dashed],
+        LEVEL_READ,
+        _DashedKeyPermissionStore(),  # type: ignore[arg-type]
+        _DashedParentConversationStore(),  # type: ignore[arg-type]
+    )
+    assert allowed == {child_compact, child_dashed}
