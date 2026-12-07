@@ -6,17 +6,21 @@ import asyncio
 import contextlib
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import httpx
 import pytest
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, Request
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
 from opentelemetry.util.types import Attributes
 from starlette.types import Scope
 
 from omnigent.process_logging import DEFAULT_LOG_DATEFMT, DEFAULT_LOG_PREFIX_FORMAT
 from omnigent.server.performance_metrics import (
+    HTTP_REQUEST_DURATION_BUCKETS_SECONDS,
     RequestDurationAccessFormatter,
     ServerMetricsOtelPublisher,
     ServerMetricsSnapshot,
@@ -158,10 +162,15 @@ class _FakeHistogram:
 
     :param name: Instrument name, e.g.
         ``"omnigent.server.http.request.duration"``.
+    :param unit: Metric unit passed at instrument creation.
+    :param explicit_bucket_boundaries_advisory: Optional advisory bucket
+        boundaries passed at instrument creation.
     :param records: Values recorded in the histogram.
     """
 
     name: str
+    unit: str = ""
+    explicit_bucket_boundaries_advisory: tuple[float, ...] | None = None
     records: list[_MetricRecord] = field(default_factory=list)
 
     def record(self, amount: int | float, attributes: Attributes = None) -> None:
@@ -229,6 +238,8 @@ class _FakeMeter:
         name: str,
         unit: str = "",
         description: str = "",
+        *,
+        explicit_bucket_boundaries_advisory: Sequence[float] | None = None,
     ) -> _FakeHistogram:
         """
         Create and record a fake histogram.
@@ -236,9 +247,20 @@ class _FakeMeter:
         :param name: Metric name.
         :param unit: Metric unit.
         :param description: Metric description.
+        :param explicit_bucket_boundaries_advisory: Optional advisory
+            bucket boundaries.
         :returns: Fake histogram instrument.
         """
-        histogram = _FakeHistogram(name)
+        boundaries = (
+            tuple(explicit_bucket_boundaries_advisory)
+            if explicit_bucket_boundaries_advisory is not None
+            else None
+        )
+        histogram = _FakeHistogram(
+            name,
+            unit=unit,
+            explicit_bucket_boundaries_advisory=boundaries,
+        )
         self.histograms[name] = histogram
         return histogram
 
@@ -794,7 +816,10 @@ def test_otel_publisher_records_request_duration_histogram() -> None:
         status_code=500,
     )
 
-    records = meter.histograms["omnigent.server.http.request.duration"].records
+    histogram = meter.histograms["omnigent.server.http.request.duration"]
+    assert histogram.unit == "s"
+    assert histogram.explicit_bucket_boundaries_advisory == HTTP_REQUEST_DURATION_BUCKETS_SECONDS
+    records = histogram.records
     assert records == [
         _MetricRecord(
             amount=0.125,
@@ -806,6 +831,88 @@ def test_otel_publisher_records_request_duration_histogram() -> None:
             },
         ),
     ]
+
+
+def test_otel_sdk_http_duration_histogram_exports_second_scale_buckets() -> None:
+    """
+    The real OpenTelemetry SDK exports second-scale buckets for HTTP duration.
+
+    Without explicit second-scale bucket boundaries, OTel falls back to
+    millisecond defaults ``[0, 5, 10, ..., 10000]``, collapsing all
+    sub-5s requests into ``le=5``.
+    """
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        publisher = ServerMetricsOtelPublisher(
+            meter=provider.get_meter("omnigent.server.performance")
+        )
+        for sample_seconds in (0.008, 0.042, 0.35, 1.2):
+            publisher.record_request_duration(
+                duration_seconds=sample_seconds,
+                failed=False,
+                method="GET",
+                route="/v1/sessions",
+                status_code=200,
+            )
+
+        metrics_data = reader.get_metrics_data()
+        assert metrics_data is not None
+        exported_histograms = [
+            metric
+            for rm in metrics_data.resource_metrics
+            for sm in rm.scope_metrics
+            for metric in sm.metrics
+            if metric.name == "omnigent.server.http.request.duration"
+        ]
+        assert len(exported_histograms) == 1
+        metric = exported_histograms[0]
+        assert metric.unit == "s"
+        data_points = list(metric.data.data_points)
+        assert len(data_points) == 1
+        point = data_points[0]
+        assert isinstance(point, HistogramDataPoint)
+        assert point.explicit_bounds == HTTP_REQUEST_DURATION_BUCKETS_SECONDS
+        assert point.count == 4
+        # Samples: 0.008 in (0.005, 0.01], 0.042 in (0.025, 0.05],
+        # 0.35 in (0.25, 0.5], 1.2 in (1.0, 2.5].
+        expected_counts = [0] * (len(HTTP_REQUEST_DURATION_BUCKETS_SECONDS) + 1)
+        expected_counts[1] = 1
+        expected_counts[3] = 1
+        expected_counts[7] = 1
+        expected_counts[10] = 1
+        assert list(point.bucket_counts) == expected_counts
+    finally:
+        provider.shutdown()
+
+
+def test_skill_duration_histogram_uses_milliseconds_unit() -> None:
+    """
+    Skill execution duration records milliseconds, matching OTel defaults.
+
+    Confirms the audit of other histograms in ``omnigent``: no other
+    second-unit histogram is left on millisecond default boundaries.
+    """
+    from omnigent.runtime.skill_metrics import EXECUTION_DURATION_METRIC_NAME, SkillMetrics
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        metrics = SkillMetrics(meter=provider.get_meter("omnigent.skill"))
+        metrics.record_execution_duration("example-skill", 125.0)
+        metrics_data = reader.get_metrics_data()
+        assert metrics_data is not None
+        exported = [
+            metric
+            for rm in metrics_data.resource_metrics
+            for sm in rm.scope_metrics
+            for metric in sm.metrics
+            if metric.name == EXECUTION_DURATION_METRIC_NAME
+        ]
+        assert len(exported) == 1
+        assert exported[0].unit == "ms"
+    finally:
+        provider.shutdown()
 
 
 @pytest.mark.asyncio
