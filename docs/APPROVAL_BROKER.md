@@ -65,8 +65,12 @@ OMNIGENT_FEATURES=approval_broker
   approval requests (default `300`).
 - `OMNIGENT_APPROVAL_STEP_UP` — Unset by default (passkeys alongside the
   deployment's sign-in). `oidc` confirms approvals by a fresh SSO sign-in only:
-  see [SSO-only step-up](#sso-only-step-up). Any other value stops the server
-  at startup.
+  see [SSO-only step-up](#sso-only-step-up). The value is trimmed and
+  case-insensitive, and blank counts as unset. It is read once at startup, and
+  only on a server where the approval broker is set up (see
+  [Enabling and configuring](#enabling-and-configuring)); there an unknown
+  value stops the server. A server without the broker never reads it, since it
+  has no approvals or passkeys to turn off.
 
 ### SSO-only step-up
 
@@ -84,11 +88,12 @@ approval and for enrolment, even for owners who enrolled one before:
 
 The OIDC step-up is unchanged: `prompt=login` with `max_age`, an `auth_time`
 that is present and not older than the demand, bound by signed state, PKCE and
-the single-use step-up ticket. On a server whose sign-in cannot force a fresh
-OIDC login (GitHub OAuth, `OMNIGENT_OIDC_REAUTH_PROMPT=0`), the setting leaves
-only the account password (`accounts` auth) or no method, and approvals fail
-closed. Check that your IdP's id_token carries `auth_time`, since a step-up
-without it is refused.
+the single-use step-up ticket. The setting removes only the passkey: on a
+server whose sign-in cannot force a fresh OIDC login (GitHub OAuth,
+`OMNIGENT_OIDC_REAUTH_PROMPT=0`), an `accounts` deployment still confirms
+approvals with the account password, and any other deployment has no method
+left, so its approvals fail closed. Check that your IdP's id_token carries
+`auth_time`, since a step-up without it is refused.
 
 ### Passkey enrolment
 
