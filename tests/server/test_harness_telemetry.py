@@ -272,12 +272,11 @@ def server_export():
     spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(
-        SimpleSpanProcessor(telemetry._session_filtering_span_exporter(spans))
+        telemetry._session_filtering_span_processor(SimpleSpanProcessor(spans))
     )
     logger_provider = LoggerProvider()
-    logger_provider.add_log_record_processor(telemetry._session_binding_log_processor())
     logger_provider.add_log_record_processor(
-        SimpleLogRecordProcessor(telemetry._session_filtering_log_exporter(logs))
+        telemetry._session_filtering_log_processor(SimpleLogRecordProcessor(logs))
     )
     handler = LoggingHandler(logger_provider=logger_provider)
     exported_logger = logging.getLogger("tests.server_export")
@@ -375,3 +374,29 @@ def test_without_a_setting_the_servers_export_drops_nothing(
     tracer.start_span("GET", attributes={"session.id": conv.id}).end()
 
     assert len(spans.get_finished_spans()) == 1
+
+
+def test_the_exclusion_check_runs_in_the_records_own_workspace_and_context(
+    server_export,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.runtime import telemetry
+
+    tracer, exported_logger, spans, logs = server_export
+    checked: list[tuple[str, int]] = []
+
+    def excluded(session_id: str) -> bool:
+        checked.append((session_id, current_workspace_id()))
+        # The lookup's own records are dropped, never checked again.
+        tracer.start_span("lookup", attributes={"session.id": session_id}).end()
+        exported_logger.info("lookup", extra={"session_id": session_id})
+        return session_id == "conv_excluded"
+
+    telemetry.set_session_export_filter(excluded)
+    with workspace_scope(7):
+        tracer.start_span("GET", attributes={"session.id": "conv_included"}).end()
+        exported_logger.info("excluded", extra={"session_id": "conv_excluded"})
+
+    assert checked == [("conv_included", 7), ("conv_excluded", 7)]
+    assert [span.name for span in spans.get_finished_spans()] == ["GET"]
+    assert logs.get_finished_logs() == ()
