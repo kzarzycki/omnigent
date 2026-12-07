@@ -568,7 +568,8 @@ banner. Point `OMNIGENT_DEPLOY_CHANGELOG` at a JSON file and the banner also lis
 the features and fixes between the host's build and the target. The image has no
 git, so bake the file where git is: `deploy/docker/make-changelog.sh > changelog.json`
 (squashed-PR titles; only `feat`/`fix` are listed). A host whose commit isn't in the
-file, or no file, leaves the banner as it was.
+file, or no file, leaves the banner as it was. A commit a `v*-mine.*` release tag points at
+carries that `version`, which the banner names the build by instead of its hash.
 
 ## Related design docs
 
