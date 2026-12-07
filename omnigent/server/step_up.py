@@ -6,7 +6,8 @@ authentication first. Which proof is available depends on how the deployment
 authenticates and on what the user has set up:
 
 * ``passkey``: a WebAuthn assertion from an enrolled passkey (verified by the
-  approval broker or the passkeys routes, as before).
+  approval broker or the passkeys routes, as before); off with
+  ``OMNIGENT_APPROVAL_STEP_UP=oidc`` (:func:`passkeys_allowed`).
 * ``password``: the account password (``accounts`` auth), checked on the request.
 * ``oidc``: a fresh OIDC login (``prompt=login`` + ``max_age``) whose id_token
   ``auth_time`` postdates the demand, for the same identity.
@@ -29,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import threading
 import time
@@ -50,6 +52,27 @@ STEP_UP_BROWSER_COOKIE = "omnigent_step_up_browser"
 # Over HTTPS the cookie takes the ``__Host-`` prefix (like ``__Host-ap_session``): the browser
 # then refuses it unless it is Secure, host-only and Path=/, which blocks subdomain cookie tossing.
 STEP_UP_BROWSER_COOKIE_SECURE = "__Host-" + STEP_UP_BROWSER_COOKIE
+# ``oidc``: approvals are confirmed by a fresh SSO sign-in only; passkey approval and
+# passkey enrolment are off. Unset keeps passkeys alongside the deployment's sign-in.
+APPROVAL_STEP_UP_ENV = "OMNIGENT_APPROVAL_STEP_UP"
+PASSKEYS_OFF_MESSAGE = (
+    f"Passkeys are turned off on this server ({APPROVAL_STEP_UP_ENV}=oidc); "
+    "confirm with a fresh sign-in instead"
+)
+
+
+def passkeys_allowed(environ: dict[str, str] | None = None) -> bool:
+    """Whether passkey approval and enrolment are on, from :data:`APPROVAL_STEP_UP_ENV`.
+
+    :param environ: The environment to read, ``os.environ`` when ``None``.
+    :returns: ``False`` when it is ``oidc``, ``True`` when unset or blank.
+    :raises RuntimeError: For any other value, so a typo cannot leave passkeys on.
+    """
+    raw = (os.environ if environ is None else environ).get(APPROVAL_STEP_UP_ENV, "")
+    value = raw.strip().lower()
+    if value not in {"", "oidc"}:
+        raise RuntimeError(f"{APPROVAL_STEP_UP_ENV} must be unset or 'oidc', not {raw!r}")
+    return value != "oidc"
 
 
 class StepUpError(Exception):

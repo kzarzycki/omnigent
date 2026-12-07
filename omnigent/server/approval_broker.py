@@ -39,6 +39,7 @@ from omnigent.server.approval_signing import (
 )
 from omnigent.server.passwords import InvalidPasswordError, verify_password
 from omnigent.server.step_up import (
+    PASSKEYS_OFF_MESSAGE,
     StepUpError,
     StepUpMethod,
     StepUpService,
@@ -322,6 +323,7 @@ class ApprovalBroker:
         self.step_up = StepUpService(clock=self._clock)
         self._oidc_step_up = False
         self._password_hash_lookup: Callable[[str], str | None] | None = None
+        self._passkeys_allowed = True
 
     def now(self) -> int:
         return int(self._clock())
@@ -1287,7 +1289,7 @@ class ApprovalBroker:
         when the account has one. An empty list means approvals fail closed.
         """
         methods: list[StepUpMethod] = []
-        if self.store.count_passkeys(user_id) > 0:
+        if self._passkeys_allowed and self.store.count_passkeys(user_id) > 0:
             methods.append("passkey")
         if self._oidc_step_up:
             methods.append("oidc")
@@ -1300,6 +1302,7 @@ class ApprovalBroker:
         *,
         oidc: bool = False,
         password_hash_lookup: Callable[[str], str | None] | None = None,
+        passkeys: bool = True,
     ) -> None:
         """Enable the auth-layer step-up methods this deployment offers besides passkeys.
 
@@ -1307,9 +1310,25 @@ class ApprovalBroker:
             (see :func:`omnigent.server.step_up.oidc_step_up_available`).
         :param password_hash_lookup: Returns a user's account password hash, or
             ``None`` when the account has no password (``accounts`` auth).
+        :param passkeys: ``False`` turns passkey approval and enrolment off
+            (see :func:`omnigent.server.step_up.passkeys_allowed`).
         """
         self._oidc_step_up = oidc
         self._password_hash_lookup = password_hash_lookup
+        self._passkeys_allowed = passkeys
+
+    @property
+    def passkeys_allowed(self) -> bool:
+        """Whether this server offers passkey approval and passkey enrolment."""
+        return self._passkeys_allowed
+
+    def require_passkeys_allowed(self) -> None:
+        """Refuse a passkey challenge, assertion or enrolment when passkeys are off.
+
+        :raises ApprovalForbiddenError: When the server confirms approvals by SSO only.
+        """
+        if not self._passkeys_allowed:
+            raise ApprovalForbiddenError(PASSKEYS_OFF_MESSAGE)
 
     def _password_hash_for(self, user_id: str) -> str | None:
         if self._password_hash_lookup is None:
@@ -1416,6 +1435,7 @@ class ApprovalBroker:
 
         if has_passkey_proof:
             assert challenge_id is not None and credential is not None
+            self.require_passkeys_allowed()
             proof_id = self._verify_passkey_proof(
                 req,
                 user_id=user_id,
