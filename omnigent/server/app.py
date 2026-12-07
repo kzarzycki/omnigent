@@ -7,16 +7,16 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from importlib import import_module
-from itertools import batched, groupby
+from itertools import batched, count, groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import yaml
@@ -30,7 +30,7 @@ from sqlalchemy.exc import StatementError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
-from starlette.routing import Match, Mount, Route
+from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
@@ -73,7 +73,6 @@ from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
 )
-from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.host_capabilities import CLOUD_KIND_CAPABILITIES
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
@@ -103,6 +102,7 @@ from omnigent.server import (
     turn_wedged,
     workflows,
 )
+from omnigent.server._route_index import CompiledRouteIndex
 from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.approval_signing import (
     GrantSigner,
@@ -1021,21 +1021,6 @@ _POLLY_BUNDLE_SOURCE = resolve_repo_symlink(Path(_examples_resources.__file__).p
 _PROACTIVE_BUNDLE_SOURCE = Path(_proactive_resources.__file__).parent / "bundle"
 
 
-class _FastAPICallNext(Protocol):
-    """
-    Protocol for FastAPI's middleware continuation callable.
-    """
-
-    def __call__(self, request: Request) -> Awaitable[Response]:
-        """
-        Execute the next middleware or route handler.
-
-        :param request: Incoming FastAPI request.
-        :returns: Awaitable that resolves to the downstream response.
-        """
-        ...
-
-
 class _WebSocketMetricsMiddleware:
     """
     ASGI middleware that tracks accepted WebSocket connections.
@@ -1106,6 +1091,255 @@ def request_route_template_for_metrics(request: Request) -> str:
     return _UNMATCHED_ROUTE_TEMPLATE
 
 
+_AUDIT_RESERVED_KEYS = frozenset(
+    {
+        "_suppress",
+        "session_id",
+        "phase",
+        "route",
+        "method",
+        "request_id",
+        "status",
+        "duration_ms",
+    }
+)
+
+
+_AUDIT_HEADER_FIELDS: dict[bytes, str] = {
+    b"x-omnigent-launch-id": "client_launch_id",
+    b"x-omnigent-launch-mode": "client_launch_mode",
+    b"x-omnigent-launch-command": "client_launch_command",
+    b"x-omnigent-caller-host-id": "client_host_id",
+    b"user-agent": "client_user_agent",
+    OMNIGENT_SLICE_KEY_HEADER.lower().encode("ascii"): "request_slice_key",
+}
+
+
+def _extract_raw_audit_headers(
+    raw_headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...],
+) -> tuple[str | None, dict[str, str]]:
+    """Extract user-agent and bounded audit hints directly from raw ASGI headers."""
+    user_agent: str | None = None
+    attrs: dict[str, str] = {}
+    for raw_name, raw_val in raw_headers:
+        lower = raw_name.lower()
+        attr = _AUDIT_HEADER_FIELDS.get(lower)
+        if attr is None:
+            continue
+        decoded = raw_val.decode("latin-1")
+        if lower == b"user-agent":
+            user_agent = decoded
+        if decoded and len(decoded) <= 256 and decoded.isascii() and decoded.isprintable():
+            attrs[attr] = decoded
+    return user_agent, attrs
+
+
+_REQUEST_ID_PREFIX = secrets.token_hex(8)
+_REQUEST_ID_COUNTER = count(1)
+
+
+class _ServerMetricsMiddleware:
+    """Pure ASGI middleware for HTTP request metrics, correlation IDs, and audit logs.
+
+    Avoids Starlette's ``BaseHTTPMiddleware`` per-request TaskGroup/stream overhead
+    and uses :class:`CompiledRouteIndex` for O(1) pre-routing audit resolution.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        fastapi_app: FastAPI,
+        server_metrics: ServerPerformanceMetrics,
+        server_metrics_otel: ServerMetricsOtelPublisher,
+        auth_provider: AuthProvider | None,
+        route_index: CompiledRouteIndex,
+    ) -> None:
+        self._app = app
+        self._fastapi_app = fastapi_app
+        self._server_metrics = server_metrics
+        self._server_metrics_otel = server_metrics_otel
+        self._auth_provider = auth_provider
+        self._route_index = route_index
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        request_id = f"{_REQUEST_ID_PREFIX}{next(_REQUEST_ID_COUNTER):016x}"
+        scope_state = scope.get("state")
+        if scope_state is None:
+            scope_state = {}
+            scope["state"] = scope_state
+        scope_state["audit_request_id"] = request_id
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+
+        set_request_id_for_access_log(request_id)
+        set_current_request_id(request_id)
+        set_current_runner_id(None)
+        user_agent, client_audit = _extract_raw_audit_headers(scope.get("headers") or ())
+        set_request_user_agent_for_access_log(user_agent)
+        session_match = _SESSION_PATH_RE.search(path)
+        set_request_session_id_for_access_log(
+            session_match.group(1) if session_match else None,
+        )
+        if self._auth_provider is not None:
+            try:
+                set_current_user_id(self._auth_provider.get_user_id(Request(scope)))
+            except Exception:  # noqa: BLE001 — attribution is best-effort
+                set_current_user_id(None)
+        else:
+            set_current_user_id(None)
+
+        operation, audit_route, audit_session_id = self._route_index.resolve(
+            self._fastapi_app.router.routes,
+            scope,
+        )
+        set_current_session_id(audit_session_id)
+        reset_request_audit_attrs()
+        if client_audit:
+            add_audit_attrs(**client_audit)
+        if operation == "create_session":
+            _logger.info(
+                "Session creation requested",
+                extra=debug_event("session_creation_started", operation="create"),
+            )
+        if operation != "post_event":
+            _emit_audit_event(
+                operation,
+                "start",
+                session_id=audit_session_id,
+                route=audit_route,
+                method=method,
+                request_id=request_id,
+                **client_audit,
+            )
+
+        failed = False
+        status_code: int | None = None
+        response_started = False
+        started_at = self._server_metrics.request_started()
+        request_id_header = (b"x-request-id", request_id.encode("ascii"))
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal status_code, response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = int(message["status"])
+                raw_headers = list(message.get("headers") or ())
+                filtered = [pair for pair in raw_headers if pair[0].lower() != b"x-request-id"]
+                filtered.append(request_id_header)
+                message = {**message, "headers": filtered}
+            await send(message)
+
+        async def _send_cancelled_499() -> None:
+            nonlocal status_code, response_started
+            status_code = _HTTP_CLIENT_CLOSED_REQUEST
+            _logger.info(
+                "Request cancelled before a response was sent "
+                "(client disconnect / request teardown): %s %s",
+                method,
+                path,
+            )
+            response_started = True
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": _HTTP_CLIENT_CLOSED_REQUEST,
+                    "headers": [request_id_header],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+        try:
+            await self._app(scope, receive, send_with_request_id)
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if response_started or (current_task is not None and current_task.cancelling() > 0):
+                raise
+            await _send_cancelled_499()
+        except RuntimeError as exc:
+            if str(exc) != _NO_RESPONSE_RETURNED or response_started:
+                failed = True
+                raise
+            await _send_cancelled_499()
+        except Exception:
+            failed = True
+            raise
+        finally:
+            request_failed = failed or (status_code is not None and status_code >= 500)
+            duration_seconds = self._server_metrics.request_finished(
+                started_at=started_at,
+                failed=request_failed,
+            )
+            set_request_duration_for_access_log(duration_seconds)
+            matched_route = scope.get("route")
+            route = (
+                matched_route.path
+                if isinstance(matched_route, Route | Mount)
+                else _UNMATCHED_ROUTE_TEMPLATE
+            )
+            _bag = current_request_audit_attrs()
+            if operation == "create_session":
+                creation_failed = failed or status_code is None or status_code >= 400
+                creation_log = _logger.error if creation_failed else _logger.info
+                creation_log(
+                    "Session creation request finished",
+                    extra=debug_event(
+                        "session_creation_failed"
+                        if creation_failed
+                        else "session_creation_accepted",
+                        session_id=_bag.get("session_id"),
+                        runner_id=_bag.get("runner_id"),
+                        operation="create",
+                        creation_kind=_bag.get("creation_kind", "unknown"),
+                        host_type=_bag.get("host_type", "unknown"),
+                        create_persistence_ms=_bag.get("create_persistence_ms"),
+                        create_identity_ms=_bag.get("create_identity_ms"),
+                        create_acl_ms=_bag.get("create_acl_ms"),
+                        create_host_launch_ms=_bag.get("create_host_launch_ms"),
+                        stage="create_request",
+                        status_code=status_code,
+                        error_code=(
+                            _bag.get("code")
+                            or (f"http_{status_code}" if status_code else "request_interrupted")
+                        )
+                        if creation_failed
+                        else None,
+                    ),
+                )
+            if not (_bag.get("_suppress") and not request_failed) and debug_sink_enabled():
+                end_session_id = _bag.get("session_id") or audit_session_id
+                end_attributes = {k: v for k, v in _bag.items() if k not in _AUDIT_RESERVED_KEYS}
+                end_attributes.update(
+                    route=audit_route,
+                    method=method,
+                    request_id=request_id,
+                    status=str(status_code) if status_code is not None else "none",
+                    duration_ms=str(round(duration_seconds * 1000)),
+                )
+                _emit_audit_event(
+                    operation,
+                    "error" if request_failed else "ok",
+                    session_id=end_session_id,
+                    **end_attributes,
+                )
+            self._server_metrics.record_route(method, route)
+            metrics_status_code = _request_status_code_for_metrics(
+                status_code,
+                failed=failed,
+            )
+            self._server_metrics_otel.record_request_duration(
+                duration_seconds=duration_seconds,
+                failed=request_failed,
+                method=method,
+                route=route,
+                status_code=metrics_status_code,
+            )
+
+
 def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     """Resolve ``(operation, route_template, session_id)`` before routing.
 
@@ -1118,17 +1352,11 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     route (or ``/v1/sessions`` list) resolves to a null session id. Returns
     ``("unmatched", "<unmatched>", None)`` when nothing matches.
     """
-    for route in request.app.router.routes:
-        try:
-            match, child_scope = route.matches(request.scope)
-        except Exception:  # noqa: BLE001 — route matching must never fail a request
-            continue
-        if match is Match.FULL:
-            name = getattr(route, "name", None) or "unmatched"
-            template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
-            session_id = child_scope.get("path_params", {}).get("session_id")
-            return name, template, session_id
-    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None
+    index = getattr(request.app.state, "_audit_route_index", None)
+    if index is None:
+        index = CompiledRouteIndex()
+        request.app.state._audit_route_index = index
+    return index.resolve(request.app.router.routes, request.scope)
 
 
 def _emit_audit_event(
@@ -3518,203 +3746,16 @@ def create_app(
     managed_host_keepalive.configure(conversation_store, host_store, sandbox_config)
     pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
 
-    @app.middleware("http")
-    async def _record_server_metrics(
-        request: Request,
-        call_next: _FastAPICallNext,
-    ) -> Response:
-        """
-        Count each HTTP request and enrich access logs.
-
-        Generates a per-request correlation ID, captures the
-        ``User-Agent`` header and session ID from the URL path, and
-        stores them in context variables for the Uvicorn access
-        formatter.
-
-        :param request: Incoming FastAPI request, e.g. ``GET /health``.
-        :param call_next: FastAPI middleware continuation that executes
-            the matched route and returns its response.
-        :returns: The downstream route response.
-        """
-        request_id = uuid.uuid4().hex
-        request.state.audit_request_id = request_id
-        set_request_id_for_access_log(request_id)
-        set_current_request_id(request_id)
-        set_current_runner_id(None)
-        set_request_user_agent_for_access_log(
-            request.headers.get("user-agent"),
-        )
-        session_match = _SESSION_PATH_RE.search(request.url.path)
-        set_request_session_id_for_access_log(
-            session_match.group(1) if session_match else None,
-        )
-        # Bind the request's authenticated user so debug-log records emitted
-        # while handling it are attributed. Request-scoped: each request runs in
-        # its own task/context, so concurrent users never see each other's id.
-        # Best-effort — attribution must never fail a request. The raw identity
-        # (incl. the "local" single-user sentinel) is kept; it is a meaningful
-        # queryable value in the debug table.
-        try:
-            set_current_user_id(
-                auth_provider.get_user_id(request) if auth_provider is not None else None
-            )
-        except Exception:  # noqa: BLE001 — attribution is best-effort
-            set_current_user_id(None)
-
-        # Resolve the operation + session id from the matched route up front so
-        # the audit ``start`` event is named and records emitted while handling a
-        # session-scoped request inherit the session id (ambient, from the route
-        # ``{session_id}`` param — set to None for non-session routes so no stale
-        # value leaks and no non-session route is mis-attributed).
-        operation, audit_route, audit_session_id = _resolve_audit_route(request)
-        set_current_session_id(audit_session_id)
-        reset_request_audit_attrs()
-        client_audit = request_client_audit_attributes(request.headers)
-        add_audit_attrs(**client_audit)
-        if operation == "create_session":
-            _logger.info(
-                "Session creation requested",
-                extra=debug_event("session_creation_started", operation="create"),
-            )
-        # ``post_event`` is hit per streamed chunk (the harness echoes its own
-        # output back), so a per-call ``start`` row is pure noise — emit only the
-        # end row for it (and the handler suppresses even that for transient
-        # types). Every other operation keeps its real-time ``start``.
-        if operation != "post_event":
-            _emit_audit_event(
-                operation,
-                "start",
-                session_id=audit_session_id,
-                route=audit_route,
-                method=request.method,
-                request_id=request_id,
-                **client_audit,
-            )
-
-        failed = False
-        status_code: int | None = None
-        started_at = server_metrics.request_started()
-        try:
-            response = await call_next(request)
-            status_code = response.status_code
-            response.headers["X-Request-Id"] = request_id
-            return response
-        except RuntimeError as exc:
-            if str(exc) != _NO_RESPONSE_RETURNED:
-                failed = True
-                raise
-            # The downstream app was cancelled mid-flight (client disconnect /
-            # request teardown) before sending anything: BaseHTTPMiddleware
-            # captures every Exception it raises, so an empty response stream
-            # means a bare CancelledError escaped. A client-gone teardown, not
-            # a server fault — book a benign 499 instead of letting the
-            # catch-all log it as an unhandled UNKNOWN 500.
-            status_code = _HTTP_CLIENT_CLOSED_REQUEST
-            _logger.info(
-                "Request cancelled before a response was sent "
-                "(client disconnect / request teardown): %s %s",
-                request.method,
-                request.url.path,
-            )
-            return Response(
-                status_code=_HTTP_CLIENT_CLOSED_REQUEST,
-                headers={"X-Request-Id": request_id},
-            )
-        except Exception:
-            failed = True
-            raise
-        finally:
-            request_failed = failed or (status_code is not None and status_code >= 500)
-            duration_seconds = server_metrics.request_finished(
-                started_at=started_at,
-                failed=request_failed,
-            )
-            set_request_duration_for_access_log(duration_seconds)
-            route = request_route_template_for_metrics(request)
-            # Handler-attached attributes ride the end event. A handler that
-            # learns the session id mid-request (create_session, launch_runner —
-            # routes with no {session_id} path param) puts it in the bag; the
-            # BaseHTTPMiddleware runs the handler in a child context, so a
-            # ContextVar it sets there would not be visible here, but the bag is a
-            # shared dict, so it is. The bag's session_id becomes the row's column
-            # (not an attribute). Other reserved keys are dropped so a handler can
-            # never shadow an envelope field or collide with an _emit_audit_event
-            # argument (session_id / phase would raise TypeError).
-            _bag = current_request_audit_attrs()
-            if operation == "create_session":
-                creation_failed = failed or status_code is None or status_code >= 400
-                creation_log = _logger.error if creation_failed else _logger.info
-                creation_log(
-                    "Session creation request finished",
-                    extra=debug_event(
-                        "session_creation_failed"
-                        if creation_failed
-                        else "session_creation_accepted",
-                        session_id=_bag.get("session_id"),
-                        runner_id=_bag.get("runner_id"),
-                        operation="create",
-                        creation_kind=_bag.get("creation_kind", "unknown"),
-                        host_type=_bag.get("host_type", "unknown"),
-                        create_persistence_ms=_bag.get("create_persistence_ms"),
-                        create_identity_ms=_bag.get("create_identity_ms"),
-                        create_acl_ms=_bag.get("create_acl_ms"),
-                        create_host_launch_ms=_bag.get("create_host_launch_ms"),
-                        stage="create_request",
-                        status_code=status_code,
-                        error_code=(
-                            _bag.get("code")
-                            or (f"http_{status_code}" if status_code else "request_interrupted")
-                        )
-                        if creation_failed
-                        else None,
-                    ),
-                )
-            # A handler can suppress the whole envelope for this request (e.g. a
-            # transient POST /events echo). An error still logs — a failure is
-            # never noise, and the exception handler carries the detail.
-            if _bag.get("_suppress") and not request_failed:
-                pass
-            else:
-                end_session_id = _bag.get("session_id") or audit_session_id
-                _reserved = {
-                    "_suppress",
-                    "session_id",
-                    "phase",
-                    "route",
-                    "method",
-                    "request_id",
-                    "status",
-                    "duration_ms",
-                }
-                end_attributes = {k: v for k, v in _bag.items() if k not in _reserved}
-                end_attributes.update(
-                    route=audit_route,
-                    method=request.method,
-                    request_id=request_id,
-                    status=str(status_code) if status_code is not None else "none",
-                    duration_ms=str(round(duration_seconds * 1000)),
-                )
-                _emit_audit_event(
-                    operation,
-                    "error" if request_failed else "ok",
-                    session_id=end_session_id,
-                    **end_attributes,
-                )
-            # Per-route tally (low-cardinality template key) for offline
-            # request-breakdown analysis, e.g. the benchmark harness's
-            # per-journey network appendix. Cheap; independent of the OTel path.
-            server_metrics.record_route(request.method, route)
-            metrics_status_code = _request_status_code_for_metrics(
-                status_code,
-                failed=failed,
-            )
-            server_metrics_otel.record_request_duration(
-                duration_seconds=duration_seconds,
-                failed=request_failed,
-                method=request.method,
-                route=route,
-                status_code=metrics_status_code,
-            )
+    route_index = CompiledRouteIndex()
+    app.state._audit_route_index = route_index
+    app.add_middleware(
+        _ServerMetricsMiddleware,
+        fastapi_app=app,
+        server_metrics=server_metrics,
+        server_metrics_otel=server_metrics_otel,
+        auth_provider=auth_provider,
+        route_index=route_index,
+    )
 
     @app.exception_handler(OmnigentError)
     async def _handle_omnigent_error(
@@ -4118,53 +4159,12 @@ def create_app(
             sid, SessionLiveness(runner_online=True, host_online=None)
         )
 
-    def _bulk_session_liveness_reads(ids: list[str]) -> dict[str, SessionLiveness]:
-        """
-        Bulk strict-liveness check with a fixed, small number of SQL
-        queries.
-
-        Resolves every session's connectivity in two batch reads —
-        one over the conversations table (runner/host binding, via
-        :meth:`ConversationStore.get_session_connectivity`) and one
-        over the hosts table (:meth:`HostStore.online_host_ids`) —
-        rather than the per-session ``get_conversation`` + per-host
-        ``is_online`` fan-out the sidebar poll used to drive. That
-        fan-out was ``O(n)`` synchronous Lakebase round-trips per
-        ``/health`` call (~3 per offline session); for the sidebar's
-        20-session batch it serialized ~60 queries on the request,
-        and because ``/health`` ran them on the event loop it blocked
-        every other in-flight request. See :func:`_session_liveness`
-        for the single-id wrapper.
-
-        ``runner_online`` is **strict**: ``True`` iff a runner tunnel
-        is currently registered for the session — on THIS replica's
-        registry, or (when another replica holds the tunnel) per the
-        fresh ``runner_last_seen`` stamp that replica persists on the
-        row (:func:`_runner_up`). It deliberately does **not** fold in
-        host-relaunch optimism — a dead runner on a live host reads
-        ``runner_online=False`` here, paired with ``host_online=True``
-        so the open-session view can offer "send a message to wake
-        the runner" without misreporting reachability. ``host_online``
-        is populated from the same online-hosts batch: ``True`` when
-        the session's ``host_id`` is online and fresh, ``False`` when
-        a ``host_id`` is set but offline/stale, and ``None`` when the
-        session has no ``host_id`` (CLI / local). Liveness is purely
-        "is the tunnel up / is the host fresh" — there is no longer a
-        deliberate-stop marker that forces a session offline (Stop is
-        non-sticky: it drops the runner tunnel, which is reflected here
-        as ``runner_online=False``, and the next message relaunches on
-        a live host).
-
-        :param ids: Session/conversation ids to check, e.g.
-            ``["conv_abc123", "conv_def456"]``.
-        :returns: Mapping ``session_id -> SessionLiveness``. Ids with
-            no conversation row default to
-            ``SessionLiveness(runner_online=True, host_online=None)``
-            (mirrors the legacy single-session path, which treated a
-            missing row as reachable).
-        """
-        connectivity = conversation_store.get_session_connectivity(ids)
-        # One consistent clock for the whole batch's freshness checks.
+    def _assemble_session_liveness(
+        ids: list[str],
+        connectivity: dict[str, SessionConnectivity],
+        online_hosts: set[str],
+        host_versions: dict[str, str],
+    ) -> dict[str, SessionLiveness]:
         liveness_now = int(time.time())
 
         def _runner_up(conn: SessionConnectivity) -> bool:
@@ -4173,26 +4173,12 @@ def create_app(
                 return False
             if tunnel_registry.get(conn.runner_id) is not None:
                 return True
-            # Another replica may hold the tunnel: it stamps
-            # ``runner_last_seen`` on connect + a periodic sweep, and
-            # clears it on graceful disconnect; an ungraceful death goes
-            # stale and self-corrects after the TTL.
             return runner_seen_is_fresh(conn.runner_last_seen, now=liveness_now)
 
-        # Resolve host liveness for every bound host in one query, so
-        # ``host_online`` can be reported even when the runner tunnel is
-        # up (the open-session view shows host state regardless).
-        host_ids_to_check = {
-            conn.host_id for conn in connectivity.values() if conn.host_id is not None
-        }
-        online_hosts = _bulk_hosts_online(list(host_ids_to_check))
-        host_versions = _bulk_host_versions(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
         for sid in ids:
             conn = connectivity.get(sid)
             if conn is None:
-                # No conversation row — treat as reachable with no host
-                # binding, matching the legacy single-session behavior.
                 result[sid] = SessionLiveness(runner_online=True, host_online=None)
                 continue
             if conn.host_id is None:
@@ -4202,17 +4188,8 @@ def create_app(
                 host_online = conn.host_id in online_hosts
                 host_version = host_versions.get(conn.host_id)
             if conn.runner_id is None:
-                # No runner binding: an in-process executor (or a session
-                # not yet dispatched) is reachable — EXCEPT sessions that have
-                # no executor to reach and must launch a runner on a host
-                # first: an unbound fork (needs a workspace) or an imported
-                # transcript (no live executor anywhere). Reporting those
-                # offline routes the first message into the resume picker
-                # instead of dropping it against a runner that can't start.
                 runner_online = not (conn.needs_workspace or conn.imported)
             else:
-                # Strict: reachable only if the runner tunnel is up. No
-                # host-relaunch optimism — host state lives in host_online.
                 runner_online = _runner_up(conn)
             result[sid] = SessionLiveness(
                 runner_online=runner_online,
@@ -4221,10 +4198,57 @@ def create_app(
             )
         return result
 
+    def _try_bulk_session_liveness_cached(ids: list[str]) -> dict[str, SessionLiveness] | None:
+        """Non-blocking cache-only fast path for :func:`_bulk_session_liveness`.
+
+        Avoids ``asyncio.to_thread`` and DB pool checkouts when both session
+        connectivity and bound-host liveness hit warm in-memory caches.
+        """
+        if not ids:
+            return {}
+        try_conn = getattr(conversation_store, "try_get_session_connectivity_cached", None)
+        if try_conn is None:
+            return None
+        connectivity = try_conn(ids)
+        if connectivity is None:
+            return None
+        host_ids_to_check = list(
+            {conn.host_id for conn in connectivity.values() if conn.host_id is not None}
+        )
+        if not host_ids_to_check:
+            online_hosts: set[str] = set()
+        elif host_store is None:
+            online_hosts = {h for h in host_ids_to_check if host_registry.get(h) is not None}
+        else:
+            try_hosts = getattr(host_store, "try_online_host_ids_cached", None)
+            if try_hosts is None:
+                return None
+            cached_hosts = try_hosts(host_ids_to_check)
+            if cached_hosts is None:
+                return None
+            online_hosts = cached_hosts
+        host_versions = _bulk_host_versions(host_ids_to_check)
+        return _assemble_session_liveness(ids, connectivity, online_hosts, host_versions)
+
+    def _bulk_session_liveness_reads(ids: list[str]) -> dict[str, SessionLiveness]:
+        """Bulk strict-liveness check with a fixed, small number of SQL queries."""
+        connectivity = conversation_store.get_session_connectivity(ids)
+        host_ids_to_check = list(
+            {conn.host_id for conn in connectivity.values() if conn.host_id is not None}
+        )
+        online_hosts = _bulk_hosts_online(host_ids_to_check)
+        host_versions = _bulk_host_versions(host_ids_to_check)
+        return _assemble_session_liveness(ids, connectivity, online_hosts, host_versions)
+
     def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
         """Run :func:`_bulk_session_liveness_reads` over one pool checkout."""
+        cached = _try_bulk_session_liveness_cached(ids)
+        if cached is not None:
+            return cached
         with shared_read_scope():
             return _bulk_session_liveness_reads(ids)
+
+    _bulk_session_liveness.try_cached = _try_bulk_session_liveness_cached  # type: ignore[attr-defined]
 
     @app.get("/health")
     async def health(
@@ -4261,17 +4285,15 @@ def create_app(
         """
         result: dict[str, Any] = {"status": "ok"}
         batch_ids = [s.strip() for s in session_ids.split(",") if s.strip()] if session_ids else []
-        # Resolve every requested id (single + batch) in ONE lookup. The
-        # online-dot lookups hit the database (conversations + hosts
-        # tables) and MUST run in a worker thread, not inline on the
-        # event loop: the sidebar polls this endpoint every 1-2s with
-        # every visible session id, and a single-worker uvicorn deploy
-        # shares one event loop across all requests. Running the blocking
-        # psycopg calls inline serialized every concurrent request behind
-        # them (a trivial conversation load queued for seconds). See
-        # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
-        liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids) if all_ids else {}
+        if not all_ids:
+            liveness: dict[str, SessionLiveness] = {}
+        else:
+            cached_liveness = _try_bulk_session_liveness_cached(all_ids)
+            if cached_liveness is not None:
+                liveness = cached_liveness
+            else:
+                liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids)
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)

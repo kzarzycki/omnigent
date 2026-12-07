@@ -995,6 +995,36 @@ class HostStore:
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
 
+    def try_online_host_ids_cached(self, host_ids: list[str]) -> set[str] | None:
+        """Non-blocking cache-only variant of :meth:`online_host_ids`.
+
+        Returns the online subset when every requested host id hits a fresh
+        cache entry, or ``None`` if caching is disabled or any id misses.
+        """
+        if not host_ids:
+            return set()
+        ttl = self._online_cache_ttl_s
+        if ttl <= 0:
+            return None
+        ws_id = current_workspace_id()
+        fresh_cutoff = now_epoch() - HOST_LIVENESS_TTL_S
+        now_mono = self._online_cache_clock()
+        result: set[str] = set()
+        with self._online_cache_lock:
+            for hid in set(host_ids):
+                key = (ws_id, hid)
+                cached = self._online_cache.get(key)
+                if cached is None:
+                    return None
+                expiry, is_online_status, updated_at = cached
+                if now_mono >= expiry:
+                    self._online_cache.pop(key, None)
+                    return None
+                self._online_cache.move_to_end(key)
+                if is_online_status and updated_at >= fresh_cutoff:
+                    result.add(hid)
+        return result
+
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
         """
         Return the subset of ``host_ids`` that are currently live.

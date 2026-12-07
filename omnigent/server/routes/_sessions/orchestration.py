@@ -3182,7 +3182,12 @@ def _persist_native_cumulative_usage(
     # ``set_session_usage`` rewrites the whole usage JSON; a row read earlier
     # in the request would widen the forged-low-report race window and could
     # overwrite a concurrent report's growth with stale state.
-    conv = conversation_store.get_conversation(session_id)
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    if isinstance(conversation_store, SqlAlchemyConversationStore):
+        conv = conversation_store.get_conversation(session_id, use_cache=False)
+    else:
+        conv = conversation_store.get_conversation(session_id)
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
@@ -3515,16 +3520,8 @@ async def _persist_external_session_usage(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    # Native harnesses report cumulative cost / tokens (SET semantics) — distinct
-    # from the Omnigent relay's per-response accumulation. Persist this session's
-    # own cumulative usage (its priced own-cost return is unused — the badge shows
-    # the subtree total computed below, not own cost).
-    await asyncio.to_thread(
-        _persist_native_cumulative_usage,
-        session_id,
-        body.data,
-        conversation_store,
-    )
+    # Coalesce own cumulative usage persist, optional context-window label upsert,
+    # and cached spawn-tree usage load into a single worker-thread hop.
     _n_in = body.data.get("cumulative_input_tokens")
     _n_out = body.data.get("cumulative_output_tokens")
     _n_cost = body.data.get("cumulative_cost_usd")
@@ -3546,41 +3543,38 @@ async def _persist_external_session_usage(
                 model=_n_model,
             )
         )
-    # A harness that reports fill but no window (agy/Gemini) would otherwise get
-    # no ring: size the window from the reported model when none is known yet.
-    if raw_tokens is not None and raw_window is None:
-        known = conv or await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        stored_window = (known.labels or {}).get(_LAST_CONTEXT_WINDOW_LABEL_KEY) if known else None
-        if not (isinstance(stored_window, str) and stored_window.isdigit()):
-            raw_window = fallback_context_window(
-                body.data.get("model") or (known.reported_model if known else None)
+
+    def _persist_and_load_usage() -> tuple[int | None, dict[str, Any] | None, Any]:
+        nonlocal raw_window
+        _persist_native_cumulative_usage(session_id, body.data, conversation_store)
+        if raw_tokens is not None and raw_window is None:
+            known = conv or conversation_store.get_conversation(session_id)
+            stored_window = (
+                (known.labels or {}).get(_LAST_CONTEXT_WINDOW_LABEL_KEY) if known else None
             )
-    label_updates: dict[str, str] = {}
-    if raw_tokens is not None:
-        label_updates[_LAST_CONTEXT_TOKENS_LABEL_KEY] = str(raw_tokens)
-    if raw_window is not None:
-        label_updates[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(raw_window)
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        session_id,
-        label_updates,
+            if not (isinstance(stored_window, str) and stored_window.isdigit()):
+                raw_window = fallback_context_window(
+                    body.data.get("model") or (known.reported_model if known else None)
+                )
+        label_updates: dict[str, str] = {}
+        if raw_tokens is not None:
+            label_updates[_LAST_CONTEXT_TOKENS_LABEL_KEY] = str(raw_tokens)
+        if raw_window is not None:
+            label_updates[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(raw_window)
+        if label_updates:
+            conversation_store.set_labels(session_id, label_updates)
+        subtree, loaded_tree = load_session_usage_and_spawn_tree(
+            session_id,
+            conversation_store,
+            root_conversation_id=conv.root_conversation_id if conv is not None else None,
+        )
+        return raw_window, subtree, loaded_tree
+
+    raw_window, subtree_usage, tree = await asyncio.to_thread(_persist_and_load_usage)
+    subtree_cost = _priced_cost_for_display(subtree_usage) if subtree_usage is not None else None
+    usage_by_model = (
+        _usage_by_model_for_display(subtree_usage) if subtree_usage is not None else None
     )
-    # The displayed cost is this session's SUBTREE total (itself + its
-    # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
-    # its own child conversation, so broadcasting only this session's own cost
-    # would drop a parent's badge back to own-cost on every parent flush and
-    # hide in-flight sub-agent spend until the next child flush (the badge would
-    # oscillate own ⇄ subtree). For a childless session the subtree is just
-    # itself, so this equals own cost — one indexed tree query per flush. The
-    # caller's row supplies the root so the tree scan needs no extra row read.
-    subtree_usage, tree = await asyncio.to_thread(
-        load_session_usage_and_spawn_tree,
-        session_id,
-        conversation_store,
-        root_conversation_id=conv.root_conversation_id if conv is not None else None,
-    )
-    subtree_cost = _priced_cost_for_display(subtree_usage)
-    usage_by_model = _usage_by_model_for_display(subtree_usage)
     # Only include fields that were sent; the client treats absent
     # fields as "no change" so a window-only update doesn't zero tokens.
     # ``total_cost_usd`` is included only when the subtree is priced
@@ -3603,12 +3597,13 @@ async def _persist_external_session_usage(
         event_payload["usage_by_model"] = usage_by_model
     event = SessionUsageEvent(**event_payload)
     session_stream.publish(session_id, event.model_dump(exclude_none=True))
-    # This session's usage also moves its ANCESTORS' subtree cost (its spend
-    # rolls up into every ancestor), so re-publish each ancestor's subtree cost
-    # too — otherwise a grandparent's badge wouldn't reflect a deep descendant.
-    # Reuses the tree summed above, so a flush loads it once. No-op for a
-    # top-level session (no ancestors). Threaded: it sums the tree per ancestor.
-    await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
+    # Skip the ancestor-publish thread hop for top-level sessions (no ancestors).
+    if tree and (conv is None or conv.parent_conversation_id is not None):
+        has_parent = any(
+            row.id == session_id and row.parent_conversation_id is not None for row in tree
+        )
+        if has_parent:
+            await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
     return raw_tokens
 
 
@@ -17577,20 +17572,39 @@ async def _get_session_snapshot(
     runner_client: httpx.AsyncClient | None = None
     runner_router = get_runner_router()
     if runner_router is not None:
-        try:
-            # Pass the authorized row: the router's own point read would be a
-            # second read of the conversation this snapshot already holds, and on
-            # a split-DB deployment that is one round trip per backend.
-            routed = await asyncio.to_thread(
-                runner_router.client_for_session_resources, session_id, conversation=conv
+        # Fast-skip offline or unbound runners on real RunnerRouter instances:
+        # the exception handler below treats offline/unbound runners as runner_client=None.
+        has_online_check = hasattr(type(runner_router), "runner_is_online")
+        if not has_online_check or (
+            conv.runner_id is not None and runner_router.runner_is_online(conv.runner_id)
+        ):
+            # When the bound agent and spec are already in memory, routing and
+            # runtime-compatibility checks perform zero I/O and skip to_thread.
+            warm_routing = (
+                has_online_check
+                and agent is not None
+                and agent_cache is not None
+                and hasattr(type(agent_cache), "try_get_cached_spec")
+                and (
+                    agent.bundle_location is None
+                    or agent_cache.try_get_cached_spec(agent.id, agent.bundle_location) is not None
+                )
             )
-            runner_client = routed.client
-        except (LookupError, httpx.HTTPError, OmnigentError):
-            _logger.debug(
-                "No runner bound for session=%s on snapshot build",
-                session_id,
-                extra={"session_id": session_id},
-            )
+            try:
+                routed = (
+                    runner_router.client_for_session_resources(session_id, conversation=conv)
+                    if warm_routing
+                    else await asyncio.to_thread(
+                        runner_router.client_for_session_resources, session_id, conversation=conv
+                    )
+                )
+                runner_client = routed.client
+            except (LookupError, httpx.HTTPError, OmnigentError):
+                _logger.debug(
+                    "No runner bound for session=%s on snapshot build",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
     if runner_client is None:
         runner_client = get_runner_client()
 
@@ -17681,19 +17695,26 @@ async def _get_session_snapshot(
             if agent is not None:
                 agent_name = agent.name
                 if agent.bundle_location is not None:
-                    # Offload to a worker thread: on a cold cache this fetches
-                    # the bundle from the artifact store and parses the spec —
-                    # blocking IO that would otherwise stall the single-worker
-                    # event loop on every page-load snapshot.
-                    loaded = await asyncio.to_thread(
-                        agent_cache.load,
-                        agent.id,
-                        agent.bundle_location,
-                        expand_env=agent.operator_authored,
+                    # Snapshot only reads parsed spec metadata (never workdir);
+                    # hit Tier-1 in memory without a thread-pool hop when warm.
+                    cached_spec = (
+                        agent_cache.try_get_cached_spec(agent.id, agent.bundle_location)
+                        if hasattr(type(agent_cache), "try_get_cached_spec")
+                        else None
                     )
-                    resolved_spec: AgentSpec | None = loaded.spec
+                    if cached_spec is not None:
+                        loaded_spec = cached_spec
+                    else:
+                        loaded = await asyncio.to_thread(
+                            agent_cache.load,
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                        loaded_spec = loaded.spec
+                    resolved_spec: AgentSpec | None = loaded_spec
                     if conv.sub_agent_name:
-                        _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
+                        _sub_spec = _find_spec_by_name(loaded_spec, conv.sub_agent_name)
                         if _sub_spec is None:
                             # Unresolvable sub_agent_name — fall back to parent spec. A native
                             # sub-agent (e.g. Claude Code's general-purpose) is named by the
@@ -17725,13 +17746,28 @@ async def _get_session_snapshot(
                             agent_name = resolved_spec.name
                         llm_model = None if harness_owns_model else resolved_spec.executor.model
 
-                        # Offload: may fetch a provider catalog (blocking IO).
-                        context_window = await asyncio.to_thread(
-                            resolve_effective_context_window,
-                            None if harness_owns_model else resolved_spec.executor.context_window,
+                        spec_ctx_window = (
+                            None if harness_owns_model else resolved_spec.executor.context_window
+                        )
+                        from omnigent.llms.context_window import (
+                            try_resolve_effective_context_window_cached,
+                        )
+
+                        ctx_hit, cached_ctx = try_resolve_effective_context_window_cached(
+                            spec_ctx_window,
                             llm_model,
                             model_override=conv.model_override,
                         )
+                        if ctx_hit:
+                            context_window = cached_ctx
+                        else:
+                            # Offload: may fetch a provider catalog (blocking IO).
+                            context_window = await asyncio.to_thread(
+                                resolve_effective_context_window,
+                                spec_ctx_window,
+                                llm_model,
+                                model_override=conv.model_override,
+                            )
         except Exception:  # noqa: BLE001
             pass
     # The harness's own report is the display authority: when a session has
@@ -17748,16 +17784,21 @@ async def _get_session_snapshot(
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
     inference_error = None
-    # Resolved once, off the event loop: the model picker and the response
-    # both need it, and resolving reads the agent row and its bundle.
-    harness = await asyncio.to_thread(
-        _resolve_harness,
-        conv,
-        agent_store=agent_store,
-        agent_cache=agent_cache,
-        agent=agent,
-        agents_by_id=agents_read,
+    # Resolved once: serve inline on Tier-1 harness cache hit, otherwise offload.
+    from omnigent.server.routes._sessions.helpers import try_resolve_harness_cached
+
+    _cached_harness_hit, harness = try_resolve_harness_cached(
+        conv, agent_cache=agent_cache, agent=agent, agents_by_id=agents_read
     )
+    if not _cached_harness_hit:
+        harness = await asyncio.to_thread(
+            _resolve_harness,
+            conv,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            agent=agent,
+            agents_by_id=agents_read,
+        )
     if inference_configured and conv.inference_snapshot is not None:
         catalog = (
             await inference_service(request).catalog(conv.inference_snapshot)

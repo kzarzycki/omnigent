@@ -26,6 +26,7 @@ from typing import Any
 
 import cachetools
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
@@ -1359,6 +1360,33 @@ def _merge_by_model(
                 agg_bucket[key] = agg_bucket.get(key, 0.0) + value
 
 
+def _usage_tree_cache(conversation_store: ConversationStore) -> Any | None:
+    """Return the store's SpawnTreeUsageCache when available on its class."""
+    getter = getattr(type(conversation_store), "get_spawn_tree_usage_cache", None)
+    if getter is None:
+        return None
+    cache = conversation_store.get_spawn_tree_usage_cache()  # type: ignore[attr-defined]
+    return cache if getattr(cache, "enabled", False) else None
+
+
+def try_load_session_usage_cached(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    *,
+    root_conversation_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Non-blocking cache-only variant of :func:`load_session_usage`."""
+    if root_conversation_id is None:
+        return None
+    cache = _usage_tree_cache(conversation_store)
+    if cache is None:
+        return None
+    hit, cached_sum, _ = cache.get_subtree_usage(
+        current_workspace_id(), root_conversation_id, conversation_id
+    )
+    return cached_sum if hit else None
+
+
 def load_session_usage(
     conversation_id: str,
     conversation_store: ConversationStore,
@@ -1408,7 +1436,18 @@ def load_session_usage(
         the policy seed (:func:`_policy_usage_seed`) reads
         ``policy_cost_usd`` (both unaffected by ``by_model``).
     """
+    cached = try_load_session_usage_cached(
+        conversation_id, conversation_store, root_conversation_id=root_conversation_id
+    )
+    if cached is not None:
+        return cached
     tree = load_session_usage_tree(conversation_id, conversation_store, root_conversation_id)
+    if root_conversation_id is not None:
+        cached = try_load_session_usage_cached(
+            conversation_id, conversation_store, root_conversation_id=root_conversation_id
+        )
+        if cached is not None:
+            return cached
     return _sum_subtree_usage(tree, conversation_id)
 
 
@@ -1422,10 +1461,24 @@ def load_session_usage_and_spawn_tree(
     Load subtree usage together with the lightweight spawn-tree rows it came from.
 
     Uses :meth:`ConversationStore.list_spawn_tree_usage` (no ORM hydration, detail
-    blobs, or labels) so high-frequency usage flushes and ancestor roll-ups avoid
-    loading full conversation objects.
+    blobs, or labels) and the store's in-memory :class:`SpawnTreeUsageCache` so
+    high-frequency usage flushes and ancestor roll-ups avoid rescanning SQL and
+    decompressing every sibling's usage blob.
     """
+    cache = _usage_tree_cache(conversation_store)
+    if cache is not None and root_conversation_id is not None:
+        hit, cached_sum, rows = cache.get_subtree_usage(
+            current_workspace_id(), root_conversation_id, conversation_id
+        )
+        if hit and rows is not None:
+            return cached_sum, rows
     tree = load_session_usage_tree(conversation_id, conversation_store, root_conversation_id)
+    if cache is not None and root_conversation_id is not None:
+        hit, cached_sum, rows = cache.get_subtree_usage(
+            current_workspace_id(), root_conversation_id, conversation_id
+        )
+        if hit and rows is not None:
+            return cached_sum, rows
     return _sum_subtree_usage(tree, conversation_id), tree
 
 
@@ -1442,13 +1495,28 @@ def load_session_usage_tree(
     """
     if not callable(getattr(conversation_store, "list_spawn_tree_usage", None)):
         return load_session_tree(conversation_id, conversation_store, root_conversation_id)
+
+    cache = _usage_tree_cache(conversation_store)
+    ws = current_workspace_id()
+
+    def _load_and_cache(root_id: str) -> Sequence[SpawnTreeUsage]:
+        if cache is not None:
+            cached_rows = cache.get_tree(ws, root_id)
+            if cached_rows is not None:
+                return cached_rows
+            gen = cache.generation()
+            rows = _load_usage_tree_pages(root_id, conversation_store)
+            cache.put_tree(ws, root_id, rows, generation=gen)
+            return rows
+        return _load_usage_tree_pages(root_id, conversation_store)
+
     if root_conversation_id is None:
         conv = conversation_store.get_conversation(conversation_id)
         if conv is None:
             return []
-        return _load_usage_tree_pages(conv.root_conversation_id, conversation_store)
+        return _load_and_cache(conv.root_conversation_id)
 
-    rows = _load_usage_tree_pages(root_conversation_id, conversation_store)
+    rows = _load_and_cache(root_conversation_id)
     if any(row.id == conversation_id for row in rows):
         return rows
     conv = conversation_store.get_conversation(conversation_id)
@@ -1456,7 +1524,7 @@ def load_session_usage_tree(
         return []
     if conv.root_conversation_id == root_conversation_id:
         return rows
-    return _load_usage_tree_pages(conv.root_conversation_id, conversation_store)
+    return _load_and_cache(conv.root_conversation_id)
 
 
 def load_session_usage_and_tree(

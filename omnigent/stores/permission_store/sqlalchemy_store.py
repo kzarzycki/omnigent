@@ -6,6 +6,7 @@ import collections
 import os
 import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from functools import partial
 from typing import TypeVar, cast
@@ -57,6 +58,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     session_admin,
 )
+from omnigent.server.hot_read_cache import TtlLruCache
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.permission_store import (
     MAX_GRANTEE_ID_CHARS,
@@ -67,6 +69,9 @@ from omnigent.stores.permission_store import (
     require_grantee_id_fits,
 )
 from omnigent.util.single_flight import SingleFlightGroup
+
+_LIVE_PERMISSION_STORES_LOCK = threading.Lock()
+_LIVE_PERMISSION_STORES: weakref.WeakSet[SqlAlchemyPermissionStore] = weakref.WeakSet()
 
 # Sentinel rows excluded from list_users() — never real, actionable
 # actors. Mirrors accounts_store._HIDDEN_LIST_USERS so the admin user
@@ -709,6 +714,20 @@ class SqlAlchemyPermissionStore(PermissionStore):
         self._resolve_single_flight: SingleFlightGroup[
             tuple[str, str, str | None], ResolvedAccess
         ] = SingleFlightGroup()
+        self._is_admin_cache: TtlLruCache[tuple[int, str, str | None], bool] = TtlLruCache(
+            max_entries=4096,
+            ttl_s=self._resolve_cache_ttl_s,
+            clock=lambda: self._resolve_cache_clock(),
+        )
+        self._list_for_sessions_cache: TtlLruCache[
+            tuple[int, str, str | None], tuple[SessionPermission, ...]
+        ] = TtlLruCache(
+            max_entries=max(self._resolve_cache_max_entries, 4096),
+            ttl_s=self._resolve_cache_ttl_s,
+            clock=lambda: self._resolve_cache_clock(),
+        )
+        with _LIVE_PERMISSION_STORES_LOCK:
+            _LIVE_PERMISSION_STORES.add(self)
 
     def grant(
         self,
@@ -962,41 +981,72 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 after_user_id=after_user_id,
             )
 
+    def try_list_for_sessions_cached(
+        self, conversation_ids: list[str], *, user_id: str | None = None
+    ) -> dict[str, list[SessionPermission]] | None:
+        """Non-blocking cache-only variant of :meth:`list_for_sessions`."""
+        if not conversation_ids:
+            return {}
+        if not self._list_for_sessions_cache.enabled:
+            return None
+        ws_id = current_workspace_id()
+        norm_by_caller = {cid: normalize_uuid(cid) or cid for cid in conversation_ids}
+        keys = [(ws_id, norm, user_id) for norm in dict.fromkeys(norm_by_caller.values())]
+        hits, misses = self._list_for_sessions_cache.get_many(keys)
+        if misses:
+            return None
+        return {cid: list(hits[(ws_id, norm, user_id)]) for cid, norm in norm_by_caller.items()}
+
     def list_for_sessions(
         self, conversation_ids: list[str], *, user_id: str | None = None
     ) -> dict[str, list[SessionPermission]]:
         """Return all grants for multiple sessions.  See base class for contract."""
         if not conversation_ids:
             return {}
-        with self._session("list_permissions_for_sessions") as session:
-            # Core column tuple read avoids ORM InstanceState hydration on hot list paths.
-            rows = session.execute(
-                select(
-                    SqlSessionPermission.user_id,
-                    SqlSessionPermission.conversation_id,
-                    SqlSessionPermission.level,
-                ).where(
-                    SqlSessionPermission.workspace_id == current_workspace_id(),
-                    SqlSessionPermission.conversation_id.in_(conversation_ids),
-                    *([SqlSessionPermission.user_id == user_id] if user_id is not None else []),
+        ws_id = current_workspace_id()
+        norm_by_caller = {cid: normalize_uuid(cid) or cid for cid in conversation_ids}
+        unique_norms = list(dict.fromkeys(norm_by_caller.values()))
+        hits, miss_keys = self._list_for_sessions_cache.get_many(
+            [(ws_id, norm, user_id) for norm in unique_norms]
+        )
+        by_norm: dict[str, list[SessionPermission]] = {
+            key[1]: list(perms) for key, perms in hits.items()
+        }
+        if miss_keys:
+            miss_norms = [key[1] for key in miss_keys]
+            gen = self._list_for_sessions_cache.generation()
+            with self._session("list_permissions_for_sessions") as session:
+                # Core column tuple read avoids ORM InstanceState hydration on hot list paths.
+                rows = session.execute(
+                    select(
+                        SqlSessionPermission.user_id,
+                        SqlSessionPermission.conversation_id,
+                        SqlSessionPermission.level,
+                    ).where(
+                        SqlSessionPermission.workspace_id == ws_id,
+                        SqlSessionPermission.conversation_id.in_(miss_norms),
+                        *(
+                            [SqlSessionPermission.user_id == user_id]
+                            if user_id is not None
+                            else []
+                        ),
+                    )
+                ).all()
+            fetched: dict[str, list[SessionPermission]] = {norm: [] for norm in miss_norms}
+            for row_user_id, row_conversation_id, row_level in rows:
+                fetched[row_conversation_id].append(
+                    SessionPermission(
+                        user_id=row_user_id,
+                        conversation_id=row_conversation_id,
+                        level=row_level,
+                    )
                 )
-            ).all()
-        result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
-        # A Uuid16 column accepts dashed and legacy-prefixed ids on the way in
-        # but always reads back bare hex, so row.conversation_id need not be
-        # spelled the way the caller asked. Re-key to the caller's spelling —
-        # they look grants up by the id they passed. Every row came from the
-        # ``IN`` above, so its canonical form is always one of theirs.
-        caller_spelling = {normalize_uuid(cid): cid for cid in conversation_ids}
-        for row_user_id, row_conversation_id, row_level in rows:
-            result[caller_spelling[row_conversation_id]].append(
-                SessionPermission(
-                    user_id=row_user_id,
-                    conversation_id=row_conversation_id,
-                    level=row_level,
-                )
+            self._list_for_sessions_cache.put_many(
+                {(ws_id, norm, user_id): tuple(perms) for norm, perms in fetched.items()},
+                generation=gen,
             )
-        return result
+            by_norm.update(fetched)
+        return {cid: list(by_norm.get(norm, ())) for cid, norm in norm_by_caller.items()}
 
     def list_for_user(self, user_id: str, *, limit: int = 1000) -> list[SessionPermission]:
         """Return all grants for a user. See base class for contract."""
@@ -1045,6 +1095,13 @@ class SqlAlchemyPermissionStore(PermissionStore):
             session.execute(stmt)
 
         run_write_transaction(self._session_immediate, "ensure_user", write)
+        ws_id = current_workspace_id()
+        with _LIVE_PERMISSION_STORES_LOCK:
+            stores = [s for s in _LIVE_PERMISSION_STORES if s._engine is self._engine]
+        for store in stores:
+            store._is_admin_cache.invalidate_where(
+                lambda key: key[0] == ws_id and key[1] == user_id
+            )
 
     def get_user(self, user_id: str) -> Account | None:
         """Read the target identity without creating it. See base class."""
@@ -1155,11 +1212,25 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 if r.id not in _HIDDEN_LIST_USERS and r.deleted_at is None
             ]
 
+    def try_is_admin_cached(self, user_id: str) -> bool | None:
+        """Non-blocking cache lookup for :meth:`is_admin`, returning ``None`` on miss."""
+        key = (current_workspace_id(), user_id, account_generation(user_id))
+        hit, value = self._is_admin_cache.get(key)
+        return value if hit else None
+
     def is_admin(self, user_id: str) -> bool:
         """Check the admin flag. See base class for contract."""
+        ws_id = current_workspace_id()
+        key = (ws_id, user_id, account_generation(user_id))
+        hit, cached = self._is_admin_cache.get(key)
+        if hit and cached is not None:
+            return cached
+        gen = self._is_admin_cache.generation()
         with self._session("select_user_admin_status") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None and row.is_admin
+            row = session.get(SqlUser, (ws_id, user_id))
+            result = row is not None and row.deleted_at is None and row.is_admin
+        self._is_admin_cache.put(key, result, generation=gen)
+        return result
 
     def set_admin(self, user_id: str, is_admin: bool) -> None:
         """Set the admin flag on an existing user. See base class for contract."""
@@ -1278,19 +1349,49 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 while len(self._resolve_cache) > max_entries:
                     self._resolve_cache.popitem(last=False)  # drop least-recently used
 
+    def try_resolve_access_cached(
+        self,
+        user_id: str | None,
+        conversation_id: str,
+    ) -> ResolvedAccess | None:
+        """Non-blocking cache-only variant of :meth:`resolve_access`."""
+        if user_id is None:
+            return ResolvedAccess(
+                is_admin=False,
+                user_grant_level=None,
+                public_grant_level=None,
+            )
+        if self._resolve_cache_ttl_s <= 0:
+            return None
+        return self._resolve_cache_lookup(conversation_id, user_id)
+
     def _invalidate_resolve_cache_for_session(self, conversation_id: str) -> None:
         """Drop every cached decision for one session (all users + ``__public__``)."""
-        with self._resolve_cache_lock:
-            self._resolve_cache_generation += 1
-            stale = [key for key in self._resolve_cache if key[0] == conversation_id]
-            for key in stale:
-                del self._resolve_cache[key]
+        norm_cid = normalize_uuid(conversation_id) or conversation_id
+        with _LIVE_PERMISSION_STORES_LOCK:
+            stores = [s for s in _LIVE_PERMISSION_STORES if s._engine is self._engine]
+        for store in stores:
+            with store._resolve_cache_lock:
+                store._resolve_cache_generation += 1
+                stale = [
+                    key
+                    for key in store._resolve_cache
+                    if key[0] == conversation_id or normalize_uuid(key[0]) == norm_cid
+                ]
+                for key in stale:
+                    del store._resolve_cache[key]
+            store._list_for_sessions_cache.invalidate_where(lambda key: key[1] == norm_cid)
 
     def _invalidate_resolve_cache_all(self) -> None:
         """Drop the whole cache — for admin-flag or bulk-grant changes."""
-        with self._resolve_cache_lock:
-            self._resolve_cache_generation += 1
-            self._resolve_cache.clear()
+        with _LIVE_PERMISSION_STORES_LOCK:
+            stores = [s for s in _LIVE_PERMISSION_STORES if s._engine is self._engine]
+        for store in stores:
+            with store._resolve_cache_lock:
+                store._resolve_cache_generation += 1
+                store._resolve_cache.clear()
+            store._is_admin_cache.clear()
+            store._list_for_sessions_cache.clear()
 
     def resolve_access(
         self,

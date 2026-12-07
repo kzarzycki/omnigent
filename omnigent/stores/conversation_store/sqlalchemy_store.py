@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager, suppress
@@ -16,6 +17,7 @@ from itertools import batched
 from pathlib import PureWindowsPath
 from typing import Any, Literal, Protocol, cast
 
+import pydantic_core
 from sqlalchemy import (
     ColumnElement,
     LargeBinary,
@@ -85,6 +87,7 @@ from omnigent.db.utils import (
     _is_serialization_failure,
     _supports_fts5,
     build_search_snippet,
+    bump_db_write_generation,
     delete_fts_by_conversation_ids,
     ensure_fts_table,
     extract_search_text,
@@ -112,6 +115,12 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.server.hot_read_cache import (
+    FamilyMemberSummary,
+    SpawnTreeUsageCache,
+    TtlLruCache,
+    _copy_usage_dict,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_recovery import (
     RECOVERY_LABEL_PREFIX,
@@ -221,11 +230,33 @@ _SESSION_QUESTIONS_STATE_KEY = "_omnigent_open_questions_v1"
 _RESERVED_SESSION_STATE_KEYS = (_SESSION_TODOS_STATE_KEY, _SESSION_QUESTIONS_STATE_KEY)
 
 
+_LIVE_CONVERSATION_STORES_LOCK = threading.Lock()
+_LIVE_CONVERSATION_STORES: weakref.WeakSet[SqlAlchemyConversationStore] = weakref.WeakSet()
+
+
+def _clone_conversation(conv: Conversation) -> Conversation:
+    """Return a defensive copy of a cached Conversation so callers cannot mutate cache state."""
+    return replace(
+        conv,
+        labels=dict(conv.labels),
+        session_state=dict(conv.session_state),
+        session_usage=_copy_usage_dict(conv.session_usage) if conv.session_usage else {},
+        session_todos=[dict(item) for item in conv.session_todos],
+        open_questions={k: dict(v) for k, v in conv.open_questions.items()},
+        inference_snapshot=(
+            dict(conv.inference_snapshot) if conv.inference_snapshot is not None else None
+        ),
+        terminal_launch_args=(
+            list(conv.terminal_launch_args) if conv.terminal_launch_args is not None else None
+        ),
+    )
+
+
 def _decode_session_state(
     value: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split policy state from the reserved keys the server stores beside it."""
-    state = json.loads(value) if value else {}
+    state = pydantic_core.from_json(value) if value else {}
     if not isinstance(state, dict):
         raise TypeError("session_state must decode to an object")
     reserved = {key: state.pop(key) for key in _RESERVED_SESSION_STATE_KEYS if key in state}
@@ -543,7 +574,7 @@ def _to_conversation(
     session_state, reserved_state = _decode_session_state(meta.session_state if meta else None)
     session_usage: dict[str, Any] = {}
     if meta and meta.session_usage:
-        session_usage = json.loads(meta.session_usage)
+        session_usage = pydantic_core.from_json(meta.session_usage)
     overrides = _decode_session_overrides(row.session_overrides)
     return Conversation(
         id=row.id,
@@ -568,7 +599,7 @@ def _to_conversation(
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
         inference_snapshot=(
-            json.loads(meta.inference_snapshot)
+            pydantic_core.from_json(meta.inference_snapshot)
             if include_detail_blobs and meta and meta.inference_snapshot is not None
             else None
         ),
@@ -586,7 +617,7 @@ def _to_conversation(
         # non-empty, truthy string, so an explicitly-empty arg list
         # round-trips as ``[]`` and stays distinct from NULL/None.
         terminal_launch_args=(
-            json.loads(meta.terminal_launch_args)
+            pydantic_core.from_json(meta.terminal_launch_args)
             if include_detail_blobs and meta and meta.terminal_launch_args is not None
             else None
         ),
@@ -1366,6 +1397,147 @@ class SqlAlchemyConversationStore(ConversationStore):
             else cast(ColumnElement[Any], SqlConversation.id)
         )
         ensure_fts_table(self._conv_engine)
+        self._conv_cache: TtlLruCache[tuple[int, str], Conversation] = TtlLruCache(
+            max_entries=2048
+        )
+        self._connectivity_cache: TtlLruCache[tuple[int, str], SessionConnectivity | None] = (
+            TtlLruCache(max_entries=4096)
+        )
+        self._family_summary_cache: TtlLruCache[
+            tuple[int, str], tuple[FamilyMemberSummary, ...]
+        ] = TtlLruCache(max_entries=2048)
+        self._has_subscribers_cache: TtlLruCache[tuple[int, str], bool] = TtlLruCache(
+            max_entries=4096
+        )
+        self._usage_tree_cache: SpawnTreeUsageCache = SpawnTreeUsageCache(max_trees=512)
+        with _LIVE_CONVERSATION_STORES_LOCK:
+            _LIVE_CONVERSATION_STORES.add(self)
+
+    def _bump_write_generations(self) -> None:
+        bump_db_write_generation(self._conv_engine)
+        if self._engine is not self._conv_engine:
+            bump_db_write_generation(self._engine)
+
+    def _matching_stores(self) -> list[SqlAlchemyConversationStore]:
+        with _LIVE_CONVERSATION_STORES_LOCK:
+            return [
+                store
+                for store in _LIVE_CONVERSATION_STORES
+                if store._engine is self._engine or store._conv_engine is self._conv_engine
+            ]
+
+    def _invalidate_conv(
+        self,
+        *conversation_ids: str,
+        connectivity: bool = False,
+        family: bool = False,
+        usage_tree: bool = False,
+    ) -> None:
+        self._bump_write_generations()
+        ws = current_workspace_id()
+        stores = self._matching_stores()
+        for store in stores:
+            for cid in conversation_ids:
+                if not cid:
+                    continue
+                norm = normalize_uuid(cid) or cid
+                store._conv_cache.invalidate((ws, cid))
+                if norm != cid:
+                    store._conv_cache.invalidate((ws, norm))
+                if connectivity:
+                    store._connectivity_cache.invalidate((ws, cid))
+                    if norm != cid:
+                        store._connectivity_cache.invalidate((ws, norm))
+                if usage_tree:
+                    store._usage_tree_cache.invalidate_conversation(ws, cid)
+                    if norm != cid:
+                        store._usage_tree_cache.invalidate_conversation(ws, norm)
+            if family:
+                store._family_summary_cache.invalidate_where(lambda key: key[0] == ws)
+
+    def _apply_labels_to_conv_cache(
+        self, conversation_id: str, prepared_updates: dict[str, str]
+    ) -> None:
+        """Write-through label updates into ``_conv_cache`` without evicting hydrated blobs."""
+        self._bump_write_generations()
+        ws = current_workspace_id()
+        norm = normalize_uuid(conversation_id) or conversation_id
+
+        def _merge(cached: Conversation) -> Conversation:
+            merged_labels = dict(cached.labels)
+            merged_labels.update(prepared_updates)
+            return replace(cached, labels=merged_labels)
+
+        for store in self._matching_stores():
+            store._conv_cache.update_if_present((ws, conversation_id), _merge)
+            if norm != conversation_id:
+                store._conv_cache.update_if_present((ws, norm), _merge)
+
+    def _invalidate_subscribers(self, *target_ids: str, clear_workspace: bool = False) -> None:
+        ws = current_workspace_id()
+        for store in self._matching_stores():
+            if clear_workspace:
+                store._has_subscribers_cache.invalidate_where(lambda key: key[0] == ws)
+            else:
+                for tid in target_ids:
+                    if tid:
+                        store._has_subscribers_cache.invalidate((ws, tid))
+
+    def try_has_session_subscribers_cached(self, target_id: str) -> bool | None:
+        """Non-blocking cache lookup for whether *target_id* has any subscribers."""
+        hit, value = self._has_subscribers_cache.get((current_workspace_id(), target_id))
+        return value if hit else None
+
+    def _invalidate_all_connectivity(self) -> None:
+        self._bump_write_generations()
+        ws = current_workspace_id()
+        for store in self._matching_stores():
+            store._connectivity_cache.invalidate_where(lambda key: key[0] == ws)
+            store._conv_cache.invalidate_where(lambda key: key[0] == ws)
+
+    def _update_usage_cache(self, conversation_id: str, new_usage: dict[str, Any]) -> None:
+        self._bump_write_generations()
+        ws = current_workspace_id()
+        norm = normalize_uuid(conversation_id) or conversation_id
+        for store in self._matching_stores():
+            store._conv_cache.invalidate((ws, conversation_id))
+            if norm != conversation_id:
+                store._conv_cache.invalidate((ws, norm))
+            updated = store._usage_tree_cache.update_node_usage(ws, conversation_id, new_usage)
+            if not updated and norm != conversation_id:
+                store._usage_tree_cache.update_node_usage(ws, norm, new_usage)
+
+    def get_spawn_tree_usage_cache(self) -> SpawnTreeUsageCache:
+        """Return this store's bounded in-memory spawn-tree usage projection cache."""
+        return self._usage_tree_cache
+
+    def try_get_conversation_cached(self, conversation_id: str) -> Conversation | None:
+        """Non-blocking cache lookup for :meth:`get_conversation`, returning ``None`` on miss."""
+        ws = current_workspace_id()
+        hit, cached = self._conv_cache.get((ws, conversation_id))
+        if hit and cached is not None:
+            return _clone_conversation(cached)
+        norm = normalize_uuid(conversation_id) or conversation_id
+        if norm != conversation_id:
+            hit, cached = self._conv_cache.get((ws, norm))
+            if hit and cached is not None:
+                return _clone_conversation(cached)
+        return None
+
+    def get_session_usage_raw(self, conversation_id: str) -> dict[str, Any]:
+        """Read just one session's ``session_usage`` JSON dict without full ORM hydration."""
+        ws = current_workspace_id()
+        hit, cached = self._conv_cache.get((ws, conversation_id))
+        if hit and cached is not None:
+            return _copy_usage_dict(cached.session_usage) if cached.session_usage else {}
+        with self._session("select_session_usage") as session:
+            raw = session.execute(
+                select(SqlConversationMetadata.session_usage).where(
+                    SqlConversationMetadata.workspace_id == ws,
+                    SqlConversationMetadata.id == conversation_id,
+                )
+            ).scalar_one_or_none()
+        return pydantic_core.from_json(raw) if raw else {}
 
     def _invalidate_runner_liveness_debounce(self, runner_id: str | None) -> None:
         self.runner_liveness_debouncer.invalidate(current_workspace_id(), runner_id)
@@ -1686,6 +1858,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise
             if runner_id is not None:
                 self._invalidate_runner_liveness_debounce(runner_id)
+            self._invalidate_conv(
+                new_id,
+                *([parent_conversation_id, root_id] if parent_conversation_id is not None else []),
+                connectivity=True,
+                usage_tree=parent_conversation_id is not None,
+            )
             return _to_conversation(row, meta, creation_labels)
         except IntegrityError as exc:
             # Translate a caller-supplied-id PK collision into a clean exception
@@ -1751,30 +1929,46 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "discard_unbound_conversation", write
         ):
             pass
+        self._invalidate_conv(conversation_id, connectivity=True, family=True, usage_tree=True)
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self,
+        conversation_id: str,
+        *,
+        use_cache: bool = True,
+    ) -> Conversation | None:
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
-        binding + per-session override blob), the Omnigent-DB metadata row, and
-        a label fetch on ``conversation_labels``. They run inside a
+        Issues three queries on cache miss: the conversation row (which carries the
+        agent binding + per-session override blob), the Omnigent-DB metadata row,
+        and a label fetch on ``conversation_labels``. They run inside a
         :func:`shared_read_scope` so the whole read costs one pool checkout per
-        engine — one in single-DB mode, where the metadata table would otherwise
-        force a second checkout (and, with ``pool_pre_ping``, a second network
-        round trip) for every session read in the product.
+        engine.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param use_cache: Set ``False`` to force a fresh database read (for
+            example, monotonic-clamp baselines before a write).
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        ws = current_workspace_id()
+        if use_cache:
+            cached = self.try_get_conversation_cached(conversation_id)
+            if cached is not None:
+                return cached
+        gen = self._conv_cache.generation()
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-            row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            row = session.get(SqlConversation, (ws, conversation_id))
             if row is None:
                 return None
             meta = self._get_meta(conversation_id)
-            return _to_conversation(row, meta, _fetch_labels(session, conversation_id))
+            entity = _to_conversation(row, meta, _fetch_labels(session, conversation_id))
+        self._conv_cache.put((ws, entity.id), entity, generation=gen)
+        if conversation_id != entity.id:
+            self._conv_cache.put((ws, conversation_id), entity, generation=gen)
+        return _clone_conversation(entity)
 
     def get_conversation_parent_id(self, conversation_id: str) -> tuple[bool, str | None]:
         """Return ``(exists, parent_conversation_id)`` via a single PK lookup."""
@@ -1875,17 +2069,30 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).one_or_none()
         return (row.runner_id, row.runner_last_seen) if row is not None else None
 
+    def try_get_session_connectivity_cached(
+        self, conversation_ids: list[str]
+    ) -> dict[str, SessionConnectivity] | None:
+        """Non-blocking cache-only variant of :meth:`get_session_connectivity`."""
+        if not conversation_ids:
+            return {}
+        if not self._connectivity_cache.enabled:
+            return None
+        ws = current_workspace_id()
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        hits, misses = self._connectivity_cache.get_many([(ws, cid) for cid in unique_ids])
+        if misses:
+            return None
+        return {key[1]: conn for key, conn in hits.items() if conn is not None}
+
     def get_session_connectivity(
         self, conversation_ids: list[str]
     ) -> dict[str, SessionConnectivity]:
         """
         Return connectivity fields for a batch of sessions in one query.
 
-        Two bulk ``SELECT`` s — one over ``conversations`` for the
-        runner/host binding, one over ``conversation_labels`` for the
-        fork-source connectivity marker — instead of the per-id
-        ``get_conversation`` + labels fan-out the sidebar online-dot used
-        to drive. See the abstract method for the contract.
+        Two bulk ``SELECT`` s on cache miss — one over ``omnigent_conversation_metadata``
+        for the runner/host binding, one over ``conversation_labels`` for the
+        fork/import connectivity markers.
 
         :param conversation_ids: Session/conversation IDs to look up,
             e.g. ``["conv_abc123", "conv_def456"]``.
@@ -1894,7 +2101,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not conversation_ids:
             return {}
-        unique_ids = list(set(conversation_ids))
+        ws = current_workspace_id()
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        hits, miss_keys = self._connectivity_cache.get_many([(ws, cid) for cid in unique_ids])
+        result: dict[str, SessionConnectivity] = {
+            key[1]: conn for key, conn in hits.items() if conn is not None
+        }
+        if not miss_keys:
+            return result
+        miss_ids = [key[1] for key in miss_keys]
+        gen = self._connectivity_cache.generation()
         # runner_id and host_id are in the Omnigent DB (metadata).
         with self._session("get_session_connectivity") as session:
             meta_rows = session.execute(
@@ -1904,8 +2120,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.host_id,
                     SqlConversationMetadata.runner_last_seen,
                 ).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(unique_ids),
+                    SqlConversationMetadata.workspace_id == ws,
+                    SqlConversationMetadata.id.in_(miss_ids),
                 )
             ).all()
         # Connectivity markers are in the AP DB. Both signal on presence:
@@ -1918,8 +2134,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel.key,
                     SqlConversationLabel.value,
                 ).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(unique_ids),
+                    SqlConversationLabel.workspace_id == ws,
+                    SqlConversationLabel.conversation_id.in_(miss_ids),
                     SqlConversationLabel.key.in_([FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]),
                 )
             ).all()
@@ -1929,7 +2145,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         imported_ids = {
             row.conversation_id for row in label_rows if row.key == IMPORT_SOURCE_LABEL_KEY
         }
-        return {
+        fetched = {
             row.id: SessionConnectivity(
                 runner_id=row.runner_id,
                 host_id=row.host_id,
@@ -1939,6 +2155,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             for row in meta_rows
         }
+        norm_to_fetched = {normalize_uuid(k) or k: v for k, v in fetched.items()}
+        to_cache: dict[tuple[int, str], SessionConnectivity | None] = {}
+        for cid in miss_ids:
+            conn = fetched.get(cid)
+            if conn is None:
+                conn = norm_to_fetched.get(normalize_uuid(cid) or cid)
+            to_cache[(ws, cid)] = conn
+            if conn is not None:
+                result[cid] = conn
+        self._connectivity_cache.put_many(to_cache, generation=gen)
+        return result
 
     def get_session_activity(self, conversation_ids: list[str]) -> dict[str, SessionActivity]:
         """One ``SELECT`` per database for the ids' activity and usage."""
@@ -2278,20 +2505,29 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not updates:
             return
         stamp = updated_at if updated_at is not None else now_epoch()
-        stable_updates = dict(updates)
+        prepared_updates = _prepare_label_updates(dict(updates))
+        closes_session = prepared_updates.get("omnigent.closed") == "true"
 
         def write(session: Session) -> None:
-            if stable_updates.get("omnigent.closed") == "true":
+            if closes_session:
                 self._lock_conversation(session, conversation_id)
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
                     _write_session_recovery(
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
-            _upsert_labels(session, conversation_id, stable_updates, stamp)
+            _upsert_prepared_labels(session, conversation_id, prepared_updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "set_labels", write)
         _invalidate_activity_context(conversation_id)
+        touches_connectivity = (
+            FORK_SOURCE_LABEL_KEY in prepared_updates
+            or IMPORT_SOURCE_LABEL_KEY in prepared_updates
+        )
+        if closes_session or touches_connectivity:
+            self._invalidate_conv(conversation_id, connectivity=touches_connectivity)
+        else:
+            self._apply_labels_to_conv_cache(conversation_id, prepared_updates)
 
     def set_session_state(
         self,
@@ -2322,6 +2558,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.session_state = _encode_session_state(state, reserved)
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
+        self._invalidate_conv(conversation_id)
 
     def set_session_usage(
         self,
@@ -2346,9 +2583,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             snapshot taken before a child post, stale copy included, cannot
             erase or revert it.
         """
-        import json
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> dict[str, Any]:
             q = select(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == conversation_id,
@@ -2358,10 +2594,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta = session.scalars(q).first()
             merged = {key: value for key, value in usage.items() if key != "child_usage"}
             if meta is not None and meta.session_usage:
-                stored = json.loads(meta.session_usage)
+                stored = pydantic_core.from_json(meta.session_usage)
                 if isinstance(stored, dict) and stored.get("child_usage"):
                     merged["child_usage"] = stored["child_usage"]
-            encoded_usage = json.dumps(merged)
+            encoded_usage = pydantic_core.to_json(merged).decode("utf-8")
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
@@ -2370,8 +2606,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=encoded_usage)
             )
+            return merged
 
-        run_write_transaction(self._session_immediate, "set_session_usage", write)
+        merged = run_write_transaction(self._session_immediate, "set_session_usage", write)
+        self._update_usage_cache(conversation_id, merged)
 
     def set_session_todos(
         self,
@@ -2400,7 +2638,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta.session_state = _encode_session_state(state, reserved)
             return SessionTodosUpdate(id=uuid.uuid4().hex, previous=previous)
 
-        return run_write_transaction(self._session_immediate, "set_session_todos", write)
+        result = run_write_transaction(self._session_immediate, "set_session_todos", write)
+        self._invalidate_conv(conversation_id)
+        return result
 
     def _lock_session_family(self, session: Session, family_id: str) -> SqlPreference:
         """Keep the family lock after its original session is deleted."""
@@ -2502,6 +2742,128 @@ class SqlAlchemyConversationStore(ConversationStore):
             if len(family) > MAX_SESSION_FAMILY_MEMBERS:
                 raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
             family.sort(key=lambda member: (member.id != family_id, member.created_at, member.id))
+        return families
+
+    def try_get_session_family_summaries_cached(
+        self, family_ids: list[str]
+    ) -> dict[str, list[FamilyMemberSummary]] | None:
+        """Non-blocking cache-only variant of :meth:`get_session_family_summaries`."""
+        if not family_ids:
+            return {}
+        if not self._family_summary_cache.enabled:
+            return None
+        ws = current_workspace_id()
+        unique_ids = list(dict.fromkeys(family_ids))
+        hits, misses = self._family_summary_cache.get_many([(ws, fid) for fid in unique_ids])
+        if misses:
+            return None
+        return {fid: list(hits[(ws, fid)]) for fid in unique_ids}
+
+    def get_session_family_summaries(
+        self, family_ids: list[str]
+    ) -> dict[str, list[FamilyMemberSummary]]:
+        """Lightweight Core projection of family members without ORM/label/blob hydration."""
+        if not family_ids:
+            return {}
+        ws = current_workspace_id()
+        unique_ids = list(dict.fromkeys(family_ids))
+        hits, miss_keys = self._family_summary_cache.get_many([(ws, fid) for fid in unique_ids])
+        families: dict[str, list[FamilyMemberSummary]] = {
+            key[1]: list(members) for key, members in hits.items()
+        }
+        if not miss_keys:
+            return families
+        miss_ids = [key[1] for key in miss_keys]
+        gen = self._family_summary_cache.generation()
+        fetched: dict[str, list[FamilyMemberSummary]] = {fid: [] for fid in miss_ids}
+        for family_batch in batched(miss_ids, _FAMILY_READ_BATCH_SIZE):
+            if self._conv_engine is self._engine:
+                with self._session("read_session_family_summaries") as session:
+                    joined = session.execute(
+                        select(
+                            SqlConversation.id,
+                            SqlConversationMetadata.family_id,
+                            SqlConversation.title,
+                            SqlConversation.archived,
+                            SqlConversation.created_at,
+                        )
+                        .join(
+                            SqlConversation,
+                            (SqlConversation.workspace_id == SqlConversationMetadata.workspace_id)
+                            & (SqlConversation.id == SqlConversationMetadata.id),
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == ws,
+                            SqlConversationMetadata.family_id.in_(family_batch),
+                        )
+                        .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
+                        .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
+                    ).all()
+                for row in joined:
+                    fid = row.family_id
+                    if fid is not None and fid in fetched:
+                        fetched[fid].append(
+                            FamilyMemberSummary(
+                                id=row.id,
+                                family_id=fid,
+                                title=row.title or None,
+                                archived=bool(row.archived),
+                                created_at=row.created_at,
+                            )
+                        )
+            else:
+                with self._session("read_session_family_summaries") as session:
+                    meta_rows = session.execute(
+                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == ws,
+                            SqlConversationMetadata.family_id.in_(family_batch),
+                        )
+                        .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
+                        .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
+                    ).all()
+                member_ids = [row.id for row in meta_rows]
+                conv_by_id: dict[str, tuple[str | None, bool, int]] = {}
+                if member_ids:
+                    with self._conv_session("read_session_family_summaries") as ap_sess:
+                        for id_batch in batched(member_ids, 500):
+                            for crow in ap_sess.execute(
+                                select(
+                                    SqlConversation.id,
+                                    SqlConversation.title,
+                                    SqlConversation.archived,
+                                    SqlConversation.created_at,
+                                ).where(
+                                    SqlConversation.workspace_id == ws,
+                                    SqlConversation.id.in_(id_batch),
+                                )
+                            ).all():
+                                conv_by_id[crow.id] = (
+                                    crow.title or None,
+                                    bool(crow.archived),
+                                    crow.created_at,
+                                )
+                for row in meta_rows:
+                    info = conv_by_id.get(row.id)
+                    if info is not None and row.family_id is not None and row.family_id in fetched:
+                        fetched[row.family_id].append(
+                            FamilyMemberSummary(
+                                id=row.id,
+                                family_id=row.family_id,
+                                title=info[0],
+                                archived=info[1],
+                                created_at=info[2],
+                            )
+                        )
+        for family_id, members in fetched.items():
+            if len(members) > MAX_SESSION_FAMILY_MEMBERS:
+                raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
+            members.sort(key=lambda member: (member.id != family_id, member.created_at, member.id))
+            families[family_id] = members
+        self._family_summary_cache.put_many(
+            {(ws, fid): tuple(members) for fid, members in fetched.items()},
+            generation=gen,
+        )
         return families
 
     def add_new_sibling(
@@ -2669,6 +3031,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
         _invalidate_activity_context(*affected_ids)
+        self._invalidate_conv(*affected_ids, family=True)
 
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None
@@ -2713,6 +3076,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "move_session_nest", write)
         _invalidate_activity_context(session_id)
+        self._invalidate_conv(session_id, family=True)
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         value = _prepare_label_updates({PINNED_LABEL_KEY: value})[PINNED_LABEL_KEY]
@@ -2747,6 +3111,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "pin_session_family", write)
         _invalidate_activity_context(*(pinned_ids or [session_id]))
+        self._invalidate_conv(*(pinned_ids or [session_id]))
 
     def _require_family_representative(
         self, session: Session, ids: list[str], source_id: str, family_id: str
@@ -2879,6 +3244,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             moved = run_write_transaction(self._session_immediate, "move_session", move_standalone)
             if moved:
                 _invalidate_activity_context(conversation_id)
+                self._invalidate_conv(conversation_id)
             return moved
         family_id = source.family_id
 
@@ -2930,6 +3296,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed:
             _invalidate_activity_context(*(moved_ids or [conversation_id]))
+            self._invalidate_conv(*(moved_ids or [conversation_id]))
         if changed and self._conv_engine is not self._engine:
             # Commit filing before deleting the only legacy copy in another database.
             def clear_labels(session: Session) -> None:
@@ -2997,11 +3364,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return current
 
-        return run_write_transaction(
+        updated = run_write_transaction(
             self._session_immediate,
             "increment_session_usage",
             write,
         )
+        self._update_usage_cache(conversation_id, updated)
+        return updated
 
     def record_child_usage(
         self,
@@ -3017,9 +3386,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         Same locking as :meth:`increment_session_usage`; see
         :meth:`ConversationStore.record_child_usage`.
         """
-        import json
 
-        def write(session: Session) -> bool | None:
+        def write(session: Session) -> tuple[bool | None, dict[str, Any] | None]:
             q = select(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == conversation_id,
@@ -3028,14 +3396,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q = q.with_for_update()
             meta = session.scalars(q).first()
             if meta is None:
-                return None
-            current: dict[str, Any] = dict(json.loads(meta.session_usage or "{}"))
+                return None, None
+            current: dict[str, Any] = dict(pydantic_core.from_json(meta.session_usage or "{}"))
             children = current.get("child_usage")
             if not isinstance(children, dict):
                 children = {}
             existed = key in children
             if not existed and len(children) >= max_entries:
-                return None
+                return None, None
             children[key] = entry
             current["child_usage"] = children
             session.execute(
@@ -3044,11 +3412,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id == conversation_id,
                 )
-                .values(session_usage=json.dumps(current))
+                .values(session_usage=pydantic_core.to_json(current).decode("utf-8"))
             )
-            return existed
+            return existed, current
 
-        return run_write_transaction(self._session_immediate, "record_child_usage", write)
+        existed, updated_usage = run_write_transaction(
+            self._session_immediate, "record_child_usage", write
+        )
+        if updated_usage is not None:
+            self._update_usage_cache(conversation_id, updated_usage)
+        return existed
 
     def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:
         """
@@ -3651,6 +4024,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if replaced:
             _invalidate_activity_context(conversation_id)
+            self._invalidate_conv(conversation_id)
         return replaced
 
     def admit_session_recovery(self, conversation_id: str, expected: SessionRecovery) -> bool:
@@ -4655,6 +5029,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if mutated:
             _invalidate_activity_context(conversation_id)
+        self._invalidate_conv(conversation_id)
         return persisted_items
 
     @staticmethod
@@ -4890,6 +5265,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "delete_label", write)
         _invalidate_activity_context(conversation_id)
+        self._invalidate_conv(
+            conversation_id,
+            connectivity=key in (FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY),
+        )
 
     def replace_label_if(
         self,
@@ -4929,6 +5308,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Another writer set the label first.
                 return False
             _invalidate_activity_context(conversation_id)
+            self._invalidate_conv(
+                conversation_id,
+                connectivity=key in (FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY),
+            )
             return True
         match = (
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -4951,6 +5334,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         replaced = run_write_transaction(self._conv_session_immediate, "replace_label_if", write)
         if replaced:
             _invalidate_activity_context(conversation_id)
+            self._invalidate_conv(conversation_id)
         return replaced
 
     def clear_scheduled_run_label(
@@ -4986,6 +5370,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if cleared:
             _invalidate_activity_context(conversation_id)
+            self._invalidate_conv(conversation_id)
         return cleared
 
     def update_scheduled_run_label(
@@ -5072,6 +5457,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "update_scheduled_run_label", write)
         _invalidate_activity_context(conversation_id)
+        self._invalidate_conv(conversation_id)
 
     def list_conversations(
         self,
@@ -5760,7 +6146,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     parent_conversation_id=(
                         str(row.parent_conversation_id) if row.parent_conversation_id else None
                     ),
-                    session_usage=json.loads(row.session_usage) if row.session_usage else {},
+                    session_usage=(
+                        pydantic_core.from_json(row.session_usage) if row.session_usage else {}
+                    ),
                 )
                 for row in joined
             ]
@@ -5807,7 +6195,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         str(row.parent_conversation_id) if row.parent_conversation_id else None
                     ),
                     session_usage=(
-                        json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {}
+                        pydantic_core.from_json(usage)
+                        if (usage := usage_by_id.get(str(row.id)))
+                        else {}
                     ),
                 )
                 for row in members
@@ -6151,6 +6541,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             or _unset_harness_override
         ):
             _invalidate_activity_context(conversation_id)
+        self._invalidate_conv(
+            conversation_id,
+            family=(title is not None or archived is not None),
+        )
         return ConversationUpdateResult(
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
@@ -6238,6 +6632,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         run_write_transaction(
             self._conv_session_immediate, "restore_session_settings_if_matches", restore
         )
+        self._invalidate_conv(conversation_id)
 
     def clear_model_override_if_matches(
         self,
@@ -6277,7 +6672,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .values(session_overrides=encoded, updated_at=now_epoch())
                 ),
             )
-            return result.rowcount == 1
+            cleared = result.rowcount == 1
+        if cleared:
+            self._invalidate_conv(conversation_id)
+        return cleared
 
     def rename_conversation_if_title_matches(
         self,
@@ -6312,6 +6710,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             write,
         ):
             return None
+        self._invalidate_conv(conversation_id, family=True)
         # Bulk UPDATE leaves no in-session ORM row to reuse; re-read.
         return self.get_conversation(conversation_id)
 
@@ -6334,6 +6733,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         if not run_write_transaction(self._session_immediate, "set_task_summary", write):
             return None
+        self._invalidate_conv(conversation_id)
         return self.get_conversation(conversation_id)
 
     def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
@@ -6380,6 +6780,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         bound = run_write_transaction(self._session_immediate, "set_runner_id", write)
         if bound:
             self._invalidate_runner_liveness_debounce(runner_id)
+            self._invalidate_conv(conversation_id, connectivity=True)
         return bound
 
     def touch_runner_liveness(
@@ -6422,6 +6823,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         self.runner_liveness_debouncer.mark_written(
             ws_id, due_ids, now, expected_generation=generation
         )
+        self._invalidate_all_connectivity()
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
         """
@@ -6453,6 +6855,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
         self._invalidate_runner_liveness_debounce(runner_id)
+        self._invalidate_all_connectivity()
 
     def set_session_live_status(self, conversation_id: str, status: str) -> None:
         """
@@ -6479,6 +6882,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "set_session_live_status", write)
+        self._invalidate_conv(conversation_id)
 
     def settle_intentionally_stopped_session(self, conversation_id: str, runner_id: str) -> bool:
         """Settle stop intent without overwriting a replacement runner or failure."""
@@ -6508,9 +6912,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(
+        settled = run_write_transaction(
             self._session_immediate, "settle_intentionally_stopped_session", write
         )
+        if settled:
+            self._invalidate_conv(conversation_id)
+        return settled
 
     def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
         """Settle a stale running row with one conditional update."""
@@ -6540,7 +6947,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(self._session_immediate, "settle_orphaned_live_status", write)
+        settled = run_write_transaction(
+            self._session_immediate, "settle_orphaned_live_status", write
+        )
+        if settled:
+            self._invalidate_conv(conversation_id)
+        return settled
 
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """
@@ -6565,6 +6977,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        self._invalidate_conv(conversation_id)
 
     def set_background_work_running(
         self,
@@ -6623,6 +7036,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.execute(update(SqlConversationMetadata).where(*conditions).values(**values))
 
         run_write_transaction(self._session_immediate, "set_background_work_running", write)
+        self._invalidate_conv(conversation_id)
 
     def clear_background_work_lost(self, conversation_id: str, lost_at: int | None) -> None:
         """
@@ -6649,6 +7063,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "clear_background_work_lost", write)
+        self._invalidate_conv(conversation_id)
 
     def set_blocked_on(self, conversation_id: str, blocked_on: str | None) -> None:
         """
@@ -6673,6 +7088,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "set_blocked_on", write)
+        self._invalidate_conv(conversation_id)
 
     def replace_runner_id(
         self,
@@ -6747,6 +7163,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
         self._invalidate_runner_liveness_debounce(runner_id)
+        self._invalidate_conv(conversation_id, connectivity=True)
         with self._conv_session("replace_runner_id") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
@@ -6797,6 +7214,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_runner_id", write)
+        self._invalidate_conv(conversation_id, connectivity=True)
         with self._conv_session("clear_runner_id") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
@@ -6881,6 +7299,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_host_binding", write)
+        self._invalidate_conv(conversation_id, connectivity=True)
         with self._conv_session("clear_host_binding") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
@@ -6975,6 +7394,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
         run_write_transaction(self._session_immediate, "admit_profile_runner", write)
+        self._invalidate_all_connectivity()
 
     @staticmethod
     def _runner_binding_candidates(session: Session, runner_id: str | None) -> list[Any]:
@@ -7032,6 +7452,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             "accept_sandbox_profile",
             lambda session: self._accept_profile_labels(session, conversation_id, snapshot),
         )
+        self._invalidate_conv(conversation_id)
 
     @staticmethod
     def _can_bind_profile_host(session: Session, previous_host: str | None, host_id: str) -> bool:
@@ -7097,6 +7518,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             _bind_runner(meta, runner_id)
 
         run_write_transaction(self._session_immediate, "rotate_profiled_runner", write)
+        self._invalidate_conv(conversation_id, connectivity=True)
 
     @staticmethod
     def _profile_host_binding(
@@ -7180,7 +7602,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.runner_last_seen = None
             return previous
 
-        return run_write_transaction(self._session_immediate, "bind_profiled_host", write)
+        previous = run_write_transaction(self._session_immediate, "bind_profiled_host", write)
+        self._invalidate_conv(conversation_id, connectivity=True)
+        return previous
 
     def rollback_profiled_host(
         self, previous: ProfileHostBinding, *, expected_host_id: str, expected_runner_id: str
@@ -7241,6 +7665,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if rolled_back:
             _invalidate_activity_context(previous.session_id)
+            self._invalidate_conv(previous.session_id, connectivity=True)
         return rolled_back
 
     def rollback_runner_reassignment(
@@ -7286,7 +7711,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             _bind_runner(meta, previous.runner_id)
             return True
 
-        return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
+        rolled = run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
+        if rolled:
+            self._invalidate_conv(previous.id, connectivity=True)
+        return rolled
 
     def list_conversations_by_runner_id(
         self,
@@ -7421,6 +7849,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return meta
 
         meta = run_write_transaction(self._session_immediate, "set_host_id", write)
+        self._invalidate_conv(conversation_id, connectivity=True)
         with self._conv_session("set_host_id") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
@@ -7501,6 +7930,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             "set_external_session_id_conversation",
             update_ap,
         )
+        self._invalidate_conv(conversation_id)
         return _to_conversation(ap_row, meta, labels)
 
     def create_session_with_agent(
@@ -7720,6 +8150,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._discard_unbound_conversation(conversation_id)
             raise
 
+        self._invalidate_conv(
+            conversation_id,
+            *([parent_conversation_id] if parent_conversation_id is not None else []),
+            connectivity=True,
+            usage_tree=parent_conversation_id is not None,
+        )
         return _created_session_from_rows(
             conversation_row,
             meta_row,
@@ -8597,7 +9033,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             "insert_fork_metadata",
             insert_metadata,
         )
-
+        self._invalidate_conv(new_conv.id, connectivity=True)
         return _to_conversation(new_conv, fork_meta, fork_labels)
 
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:
@@ -8770,9 +9206,11 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         for attempt in range(_SUBSCRIPTION_SERIALIZATION_RETRIES + 1):
             try:
-                return run_write_transaction(
+                added = run_write_transaction(
                     self._session_immediate, "add_session_subscription", write
                 )
+                self._invalidate_subscribers(target_id)
+                return added
             except IntegrityError:
                 # A concurrent subscribe inserted the same pair first; the
                 # next attempt finds it and sets this call's settings on it.
@@ -8834,7 +9272,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return cast(Any, result).rowcount > 0
 
-        return run_write_transaction(self._session_immediate, "delete_session_subscription", write)
+        removed = run_write_transaction(
+            self._session_immediate, "delete_session_subscription", write
+        )
+        self._invalidate_subscribers(target_id)
+        return removed
 
     def has_session_subscription(self, subscriber_id: str, target_id: str) -> bool:
         """Whether one session watches another. See base class."""
@@ -8956,16 +9398,26 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, target_id: str, *, after: str | None = None, limit: int = 100
     ) -> list[str]:
         """One page of the sessions watching *target_id*. See base class."""
+        ws = current_workspace_id()
+        cache_eligible = after is None and limit >= 1
+        if cache_eligible:
+            hit, has_subs = self._has_subscribers_cache.get((ws, target_id))
+            if hit and has_subs is False:
+                return []
+        gen = self._has_subscribers_cache.generation() if cache_eligible else None
         query = select(SqlSessionSubscription.subscriber_id).where(
-            SqlSessionSubscription.workspace_id == current_workspace_id(),
+            SqlSessionSubscription.workspace_id == ws,
             SqlSessionSubscription.target_id == target_id,
         )
         if after is not None:
             query = query.where(SqlSessionSubscription.subscriber_id > after)
         with self._session("list_session_subscribers") as session:
-            return list(
+            result = list(
                 session.scalars(query.order_by(SqlSessionSubscription.subscriber_id).limit(limit))
             )
+        if cache_eligible and gen is not None:
+            self._has_subscribers_cache.put((ws, target_id), bool(result), generation=gen)
+        return result
 
     def list_session_subscriber_settings(
         self, target_id: str, *, after: str | None = None, limit: int = 100
@@ -9035,6 +9487,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 count = run_write_transaction(
                     self._session_immediate, "delete_session_subscriptions_for", write
                 )
+                if count:
+                    self._invalidate_subscribers(clear_workspace=True)
                 removed += count
                 if count < _SESSION_SUBSCRIPTION_DELETE_BATCH:
                     break
@@ -9603,6 +10057,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         for subtree_id in subtree_ids:
             self.delete_session_subscriptions_for(subtree_id, including_watchers=True)
         self._delete_session_journals(subtree_ids)
+        self._invalidate_conv(*subtree_ids, connectivity=True, family=True, usage_tree=True)
 
         return True
 

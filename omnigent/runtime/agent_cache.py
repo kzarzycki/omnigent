@@ -9,6 +9,8 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -112,6 +114,64 @@ class AgentCache:
         self._cache_root = cache_dir.resolve(strict=False)
         # agent_id → (location, spec, workdir); the workdir was path-checked when stored.
         self._specs: dict[str, tuple[str, AgentSpec, Path]] = {}
+        # Memoized metadata harness resolutions + short-TTL negative cache for broken
+        # metadata loads so repeated sidebar/session reads never hammer disk/tarfile.
+        self._meta_lock = threading.Lock()
+        self._harness_cache: dict[tuple[str, str, str | None], str | None] = {}
+        self._negative_spec_loads: dict[tuple[str, str], float] = {}
+
+    def _clear_metadata_cache(self, agent_id: str) -> None:
+        with self._meta_lock:
+            for key in [k for k in self._harness_cache if k[0] == agent_id]:
+                del self._harness_cache[key]
+            for key in [k for k in self._negative_spec_loads if k[0] == agent_id]:
+                del self._negative_spec_loads[key]
+
+    def try_get_cached_spec(self, agent_id: str, bundle_location: str) -> AgentSpec | None:
+        """Return the Tier-1 in-memory spec without touching disk, or ``None`` on miss."""
+        cached = self._specs.get(agent_id)
+        if cached is not None and cached[0] == bundle_location:
+            return cached[1]
+        return None
+
+    def try_get_cached_harness(
+        self, agent_id: str, bundle_location: str, sub_agent_name: str | None = None
+    ) -> tuple[bool, str | None]:
+        """Return ``(hit, harness)`` for a previously resolved metadata harness."""
+        key = (agent_id, bundle_location, sub_agent_name)
+        with self._meta_lock:
+            if key in self._harness_cache:
+                return True, self._harness_cache[key]
+            neg_expiry = self._negative_spec_loads.get((agent_id, bundle_location))
+            if neg_expiry is not None:
+                if time.monotonic() < neg_expiry:
+                    return True, None
+                del self._negative_spec_loads[(agent_id, bundle_location)]
+        return False, None
+
+    def cache_harness(
+        self,
+        agent_id: str,
+        bundle_location: str,
+        sub_agent_name: str | None,
+        harness: str | None,
+    ) -> None:
+        """Memoize a resolved metadata harness for ``(agent_id, bundle_location, sub_agent)``."""
+        with self._meta_lock:
+            if len(self._harness_cache) >= 4096:
+                self._harness_cache.clear()
+            self._harness_cache[(agent_id, bundle_location, sub_agent_name)] = harness
+
+    def record_spec_load_failure(
+        self, agent_id: str, bundle_location: str, *, ttl_s: float = 15.0
+    ) -> None:
+        """Negatively cache a failed metadata spec load for *ttl_s* seconds."""
+        if ttl_s <= 0:
+            return
+        with self._meta_lock:
+            if len(self._negative_spec_loads) >= 2048:
+                self._negative_spec_loads.clear()
+            self._negative_spec_loads[(agent_id, bundle_location)] = time.monotonic() + ttl_s
 
     def _load_spec(
         self, source: Path | bytes, *, expand_env: bool, dest: Path | None = None
@@ -354,6 +414,7 @@ class AgentCache:
                 ):
                     _cleanup_staging_dir(backup_dir)
         self._specs[agent_id] = (bundle_location, spec, workdir)
+        self._clear_metadata_cache(agent_id)
         return LoadedAgent(spec=spec, workdir=workdir)
 
     def evict(self, agent_id: str) -> None:
@@ -366,6 +427,7 @@ class AgentCache:
         """
         workdir = self._cache_path(agent_id)
         self._specs.pop(agent_id, None)
+        self._clear_metadata_cache(agent_id)
         if workdir.is_dir():
             shutil.rmtree(workdir)
 

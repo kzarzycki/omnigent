@@ -9,9 +9,16 @@ that dials in, and the host. It lives outside ``server/``, ``runner/`` and
 
 from __future__ import annotations
 
+import os
 from typing import TypedDict
 
 RUNNER_TUNNEL_MAX_MESSAGE_BYTES = 100 * 1024 * 1024
+
+# Uvicorn enables RFC 7692 permessage-deflate by default, running synchronous
+# zlib compression on the asyncio event loop for every outbound WS frame.
+# Disable it by default to keep WS fanout off the event loop; opt back in via
+# OMNIGENT_WS_PER_MESSAGE_DEFLATE=1 when bandwidth outweighs CPU.
+_WS_PER_MESSAGE_DEFLATE_ENV = "OMNIGENT_WS_PER_MESSAGE_DEFLATE"
 
 # Protocol-level WebSocket keepalive budget for the runner<->server tunnel —
 # the websockets library's own PING/PONG (set on the runner's ``connect`` and the
@@ -36,6 +43,12 @@ class UvicornTunnelKwargs(TypedDict):
     ws_max_size: int
     ws_ping_interval: float
     ws_ping_timeout: float
+    ws_per_message_deflate: bool
+
+
+def _ws_per_message_deflate_enabled() -> bool:
+    raw = os.environ.get(_WS_PER_MESSAGE_DEFLATE_ENV, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
@@ -44,9 +57,10 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
 
     Every launcher that serves :func:`omnigent.server.app.create_app` must spread
     these into its ``uvicorn.run`` / ``uvicorn.Config``, or uvicorn's defaults
-    apply: a 16 MiB frame cap and a 20 s/20 s keepalive that closes a
+    apply: a 16 MiB frame cap, a 20 s/20 s keepalive that closes a
     busy-but-healthy tunnel with ``1011 keepalive ping timeout`` after a ~20 s
-    client-path stall, while the runner and host tolerate 90 s.
+    client-path stall while the runner and host tolerate 90 s, and synchronous
+    permessage-deflate compression on the asyncio event loop.
 
     Uvicorn reads none of this from the environment (``UVICORN_WS_*`` resolves
     only through its own click CLI, which these launchers bypass), so passing
@@ -54,10 +68,11 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
 
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
         ``{"ws_max_size": 104857600, "ws_ping_interval": 30.0,
-        "ws_ping_timeout": 90.0}``.
+        "ws_ping_timeout": 90.0, "ws_per_message_deflate": False}``.
     """
     return UvicornTunnelKwargs(
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         ws_ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        ws_per_message_deflate=_ws_per_message_deflate_enabled(),
     )
