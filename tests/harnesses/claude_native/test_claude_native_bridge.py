@@ -11641,6 +11641,191 @@ def test_ensure_trusted_refuses_a_non_file_config(
         ensure_claude_workspace_trusted(home)
 
     assert (home / ".claude" / ".config.json").is_dir()
+    assert not (home / ".claude" / ".config.json.omnigent.lock").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl.flock serialization test")
+def test_ensure_trusted_serializes_concurrent_processes(
+    tmp_path: Path,
+) -> None:
+    """
+    Parallel runners seeding distinct workspaces never clobber ``~/.claude.json``.
+
+    Spawns multiple subprocesses synchronized on a barrier file, each seeding
+    multiple hooks-bearing workspaces against the same ``HOME`` config file,
+    and asserts every workspace's ``hasTrustDialogAccepted`` and pre-existing
+    top-level state survive without loss.
+    """
+    import stat
+
+    home = tmp_path / "home"
+    home.mkdir()
+    config_path = home / ".claude.json"
+    config_path.write_text(json.dumps({"oauthAccount": {"emailAddress": "user@example.com"}}))
+
+    worker_count = 6
+    workspaces_per_worker = 4
+    ready_dir = tmp_path / "ready"
+    ready_dir.mkdir()
+    go_file = tmp_path / "go"
+
+    worker_workspaces: list[list[Path]] = []
+    all_workspaces: list[Path] = []
+    for worker_idx in range(worker_count):
+        batch: list[Path] = []
+        for ws_idx in range(workspaces_per_worker):
+            ws = tmp_path / f"ws-{worker_idx}-{ws_idx}"
+            (ws / ".claude").mkdir(parents=True)
+            (ws / ".claude" / "settings.json").write_text(
+                json.dumps({"hooks": {"PreToolUse": [{"command": "true"}]}})
+            )
+            batch.append(ws)
+            all_workspaces.append(ws)
+        worker_workspaces.append(batch)
+
+    worker_script = (
+        "import json, pathlib, sys, time\n"
+        "from omnigent.harnesses.claude_native.bridge import ensure_claude_workspace_trusted\n"
+        "ready_path = pathlib.Path(sys.argv[1])\n"
+        "go_path = pathlib.Path(sys.argv[2])\n"
+        "home_dir = sys.argv[3]\n"
+        "workspaces = [pathlib.Path(p) for p in json.loads(sys.argv[4])]\n"
+        "ready_path.write_text('ready')\n"
+        "deadline = time.monotonic() + 15.0\n"
+        "while not go_path.exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise TimeoutError('go file not created')\n"
+        "    time.sleep(0.005)\n"
+        "env = {'HOME': home_dir}\n"
+        "for ws in workspaces:\n"
+        "    ensure_claude_workspace_trusted(ws, env=env)\n"
+    )
+
+    procs: list[subprocess.Popen[str]] = []
+    try:
+        for worker_idx, batch in enumerate(worker_workspaces):
+            ready_file = ready_dir / f"worker-{worker_idx}"
+            procs.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        worker_script,
+                        str(ready_file),
+                        str(go_file),
+                        str(home),
+                        json.dumps([str(ws) for ws in batch]),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+
+        deadline = time.monotonic() + 20.0
+        while len(list(ready_dir.iterdir())) < worker_count:
+            if time.monotonic() > deadline:
+                raise AssertionError("Timed out waiting for worker subprocesses to initialize")
+            time.sleep(0.01)
+
+        go_file.write_text("go")
+
+        for proc in procs:
+            stdout, stderr = proc.communicate(timeout=30)
+            assert proc.returncode == 0, f"worker failed: {stderr or stdout}"
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    assert data["oauthAccount"] == {"emailAddress": "user@example.com"}
+    assert data["hasCompletedOnboarding"] is True
+    assert data["hasSeenAutoDefaultNudge"] is True
+    for ws in all_workspaces:
+        assert data["projects"][str(ws.resolve())]["hasTrustDialogAccepted"] is True
+
+    lock_path = home / ".claude.json.omnigent.lock"
+    assert lock_path.is_file()
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("without_fcntl", [False, True])
+def test_ensure_trusted_serializes_concurrent_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    without_fcntl: bool,
+) -> None:
+    """Concurrent threads in one process serialize cleanly with or without ``fcntl``."""
+    if without_fcntl:
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+    home = tmp_path / "home"
+    home.mkdir()
+    config_path = home / ".claude.json"
+    config_path.write_text(json.dumps({"oauthAccount": {"emailAddress": "user@example.com"}}))
+
+    thread_count = 8
+    workspaces_per_thread = 4
+    barrier = threading.Barrier(thread_count)
+    all_workspaces: list[Path] = []
+    batches: list[list[Path]] = []
+    for t_idx in range(thread_count):
+        batch: list[Path] = []
+        for ws_idx in range(workspaces_per_thread):
+            ws = tmp_path / f"thread-{t_idx}-{ws_idx}"
+            ws.mkdir()
+            batch.append(ws)
+            all_workspaces.append(ws)
+        batches.append(batch)
+
+    env = {"HOME": str(home)}
+
+    def _run_batch(batch: list[Path]) -> None:
+        barrier.wait(timeout=10)
+        for ws in batch:
+            ensure_claude_workspace_trusted(ws, env=env)
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_run_batch, batch) for batch in batches]
+        for fut in futures:
+            fut.result(timeout=20)
+
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    assert data["oauthAccount"] == {"emailAddress": "user@example.com"}
+    for ws in all_workspaces:
+        assert data["projects"][str(ws.resolve())]["hasTrustDialogAccepted"] is True
+
+
+def test_ensure_trusted_locks_symlink_target_and_releases_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Symlinked configs lock beside the resolved target, and errors release the lock.
+    """
+    home = tmp_path / "home"
+    _redirect_home(monkeypatch, home)
+    target = tmp_path / "dotfiles" / "claude-config.json"
+    target.parent.mkdir()
+    target.write_text("{not valid json")
+    link = home / ".claude" / ".config.json"
+    link.parent.mkdir()
+    link.symlink_to(target)
+
+    with pytest.raises(json.JSONDecodeError):
+        ensure_claude_workspace_trusted(home)
+
+    # Lock was created beside the resolved target, not beside the symlink.
+    if sys.platform != "win32":
+        assert (target.parent / "claude-config.json.omnigent.lock").is_file()
+        assert not (link.parent / ".config.json.omnigent.lock").exists()
+
+    # Fixing the JSON and retrying succeeds (proving the lock was released).
+    target.write_text(json.dumps({"oauthAccount": {"emailAddress": "user@example.com"}}))
+    ensure_claude_workspace_trusted(home)
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data["projects"][str(home.resolve())]["hasTrustDialogAccepted"] is True
 
 
 @pytest.mark.parametrize("cowork", [False, True])
