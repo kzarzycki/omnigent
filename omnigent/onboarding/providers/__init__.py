@@ -154,6 +154,9 @@ _catalog_cache: cachetools.TTLCache[str, _DiskCatalogEntry | None] = cachetools.
     maxsize=64, ttl=_CATALOG_TTL_SECONDS
 )
 _catalog_cache_lock = threading.Lock()
+# Memoized parsed ModelInfo tuples per provider, keyed by catalog dict identity
+# so refreshes and test monkeypatches invalidate automatically without ABA risk.
+_models_cache: dict[str, tuple[tuple[dict[str, Any], ...], tuple[ModelInfo, ...]]] = {}
 
 
 def _catalog_source_url(provider: str) -> str:
@@ -582,12 +585,22 @@ def get_models(provider: str) -> list[ModelInfo]:
         for p in _list_provider_names()
         if _normalize_provider(p) == provider and p not in _EXCLUDED_PROVIDERS
     ]
+    catalogs = tuple(_fetch_provider_catalog(file_provider) for file_provider in matching_files)
+    if not any(catalogs):
+        return []
+    with _catalog_cache_lock:
+        cached = _models_cache.get(provider)
+        if cached is not None:
+            cached_catalogs, cached_models = cached
+            if len(cached_catalogs) == len(catalogs) and all(
+                prev is curr for prev, curr in zip(cached_catalogs, catalogs, strict=True)
+            ):
+                return list(cached_models)
 
     models: list[ModelInfo] = []
     seen: set[str] = set()
 
-    for file_provider in matching_files:
-        catalog = _fetch_provider_catalog(file_provider)
+    for catalog in catalogs:
         for model_name, entry in catalog.get("models", {}).items():
             # Strip provider prefix if present (e.g. "gemini/gemini-2.5-flash")
             if model_name.startswith(f"{provider}/"):
@@ -623,7 +636,10 @@ def get_models(provider: str) -> list[ModelInfo]:
                 )
             )
 
-    return models
+    built = tuple(models)
+    with _catalog_cache_lock:
+        _models_cache[provider] = (catalogs, built)
+    return list(built)
 
 
 _MODEL_PROVIDER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

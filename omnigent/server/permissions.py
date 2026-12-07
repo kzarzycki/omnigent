@@ -8,11 +8,20 @@ this single function.
 
 from __future__ import annotations
 
-from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, session_admin
+from collections.abc import Sequence
+from itertools import batched
+
+from omnigent.entities import Conversation, ResolvedAccess, SessionPermission
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, RESERVED_USER_PUBLIC, session_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import normalize_uuid
+
+
+def _canonical_session_id(conversation_id: str) -> str:
+    """Return compact UUID hex when parseable, otherwise preserve the raw identifier."""
+    return normalize_uuid(conversation_id) or conversation_id
 
 
 def conversation_parent_id(
@@ -26,6 +35,132 @@ def conversation_parent_id(
     if conv is None:
         return False, None
     return True, conv.parent_conversation_id
+
+
+def conversation_parent_ids(
+    conversation_store: ConversationStore, conversation_ids: Sequence[str]
+) -> dict[str, str | None]:
+    """Batch variant of :func:`conversation_parent_id`, falling back for minimal stubs."""
+    lookup = getattr(conversation_store, "get_conversation_parent_ids", None)
+    if lookup is not None:
+        return lookup(conversation_ids)
+    result: dict[str, str | None] = {}
+    for cid in dict.fromkeys(conversation_ids):
+        exists, parent_id = conversation_parent_id(conversation_store, cid)
+        if exists:
+            result[cid] = parent_id
+    return result
+
+
+def filter_accessible_sessions(
+    user_id: str | None,
+    conversation_ids: Sequence[str],
+    required_level: int,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+) -> set[str]:
+    """Return the subset of *conversation_ids* accessible at *required_level*.
+
+    Batched equivalent of :func:`check_session_access`: resolves admin bypass
+    once, walks sub-agent parent chains in depth-batched queries (rejecting
+    missing rows and cycles), and checks direct plus capped public grants in
+    one batched permission read.
+    """
+    unique_ids = list(dict.fromkeys(conversation_ids))
+    if not unique_ids or user_id is None:
+        return set()
+    if session_admin(permission_store.is_admin(user_id)):
+        return set(unique_ids)
+    if not callable(getattr(permission_store, "list_for_sessions", None)):
+        return {
+            cid
+            for cid in unique_ids
+            if check_session_access(
+                user_id, cid, required_level, permission_store, conversation_store
+            )
+        }
+
+    canonical_by_input = {cid: _canonical_session_id(cid) for cid in unique_ids}
+    canonical_ids = list(dict.fromkeys(canonical_by_input.values()))
+
+    known_parents: dict[str, str | None] = {}
+    missing: set[str] = set()
+    frontier: list[str] = list(canonical_ids)
+    while frontier:
+        raw_fetched = conversation_parent_ids(conversation_store, frontier)
+        fetched = {
+            _canonical_session_id(cid): (
+                _canonical_session_id(parent_id) if parent_id is not None else None
+            )
+            for cid, parent_id in raw_fetched.items()
+        }
+        next_frontier: list[str] = []
+        seen_next: set[str] = set()
+        for cid in frontier:
+            if cid not in fetched:
+                missing.add(cid)
+            else:
+                parent_id = fetched[cid]
+                known_parents[cid] = parent_id
+                if (
+                    parent_id is not None
+                    and parent_id not in known_parents
+                    and parent_id not in missing
+                    and parent_id not in seen_next
+                ):
+                    seen_next.add(parent_id)
+                    next_frontier.append(parent_id)
+        frontier = next_frontier
+
+    root_by_cid: dict[str, str] = {}
+    for cid in canonical_ids:
+        if cid in missing:
+            continue
+        cur = cid
+        visited = {cid}
+        valid = True
+        while (parent_id := known_parents.get(cur)) is not None:
+            if parent_id in missing or parent_id in visited:
+                valid = False
+                break
+            visited.add(parent_id)
+            cur = parent_id
+        if valid:
+            root_by_cid[cid] = cur
+
+    if not root_by_cid:
+        return set()
+
+    top_level_ids = list(dict.fromkeys(root_by_cid.values()))
+    grants_by_root: dict[str, list[SessionPermission]] = {}
+    for batch in batched(top_level_ids, 500):
+        for root_key, grants in permission_store.list_for_sessions(list(batch)).items():
+            grants_by_root[_canonical_session_id(root_key)] = grants
+
+    allowed_roots: set[str] = set()
+    for root_id in top_level_ids:
+        user_level: int | None = None
+        public_level: int | None = None
+        for grant in grants_by_root.get(root_id, ()):
+            if grant.user_id == user_id:
+                user_level = grant.level
+            elif grant.user_id == RESERVED_USER_PUBLIC:
+                public_level = grant.level
+        if resolved_allows(
+            ResolvedAccess(
+                is_admin=False,
+                user_grant_level=user_level,
+                public_grant_level=public_level,
+            ),
+            required_level,
+        ):
+            allowed_roots.add(root_id)
+
+    return {
+        cid
+        for cid, canonical_id in canonical_by_input.items()
+        if root_by_cid.get(canonical_id) in allowed_roots
+    }
 
 
 def check_session_access(

@@ -9,6 +9,7 @@ from fastapi import (
     APIRouter,
     Query,
     Request,
+    Response,
 )
 
 from omnigent.db.utils import shared_read_scope
@@ -49,7 +50,7 @@ from omnigent.server.routes._sessions.common import (
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness
+from omnigent.server.routes._sessions.helpers import SessionLiveness, _fast_json_response
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -186,7 +187,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List items in a session with cursor-based pagination.
 
@@ -237,12 +238,14 @@ def register_items_routes(
                 )
 
         page = await asyncio.to_thread(_read_page)
-        data = [m.to_api_dict() for m in page.data]
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        return _fast_json_response(
+            {
+                "object": "list",
+                "data": [m.to_api_dict() for m in page.data],
+                "first_id": page.first_id,
+                "last_id": page.last_id,
+                "has_more": page.has_more,
+            }
         )
 
     @router.get("/sessions/{session_id}/search", response_model=None)

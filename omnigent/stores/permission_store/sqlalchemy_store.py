@@ -969,33 +969,33 @@ class SqlAlchemyPermissionStore(PermissionStore):
         if not conversation_ids:
             return {}
         with self._session("list_permissions_for_sessions") as session:
-            # Convert to entities inside the session so ORM attributes are
-            # accessed while the session is still open (avoids DetachedInstanceError).
-            entities = [
-                _to_entity(r)
-                for r in session.execute(
-                    select(SqlSessionPermission).where(
-                        SqlSessionPermission.workspace_id == current_workspace_id(),
-                        SqlSessionPermission.conversation_id.in_(conversation_ids),
-                        *(
-                            [SqlSessionPermission.user_id == user_id]
-                            if user_id is not None
-                            else []
-                        ),
-                    )
+            # Core column tuple read avoids ORM InstanceState hydration on hot list paths.
+            rows = session.execute(
+                select(
+                    SqlSessionPermission.user_id,
+                    SqlSessionPermission.conversation_id,
+                    SqlSessionPermission.level,
+                ).where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.conversation_id.in_(conversation_ids),
+                    *([SqlSessionPermission.user_id == user_id] if user_id is not None else []),
                 )
-                .scalars()
-                .all()
-            ]
+            ).all()
         result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
         # A Uuid16 column accepts dashed and legacy-prefixed ids on the way in
-        # but always reads back bare hex, so entity.conversation_id need not be
+        # but always reads back bare hex, so row.conversation_id need not be
         # spelled the way the caller asked. Re-key to the caller's spelling —
-        # they look grants up by the id they passed. Every entity came from the
+        # they look grants up by the id they passed. Every row came from the
         # ``IN`` above, so its canonical form is always one of theirs.
         caller_spelling = {normalize_uuid(cid): cid for cid in conversation_ids}
-        for entity in entities:
-            result[caller_spelling[entity.conversation_id]].append(entity)
+        for row_user_id, row_conversation_id, row_level in rows:
+            result[caller_spelling[row_conversation_id]].append(
+                SessionPermission(
+                    user_id=row_user_id,
+                    conversation_id=row_conversation_id,
+                    level=row_level,
+                )
+            )
         return result
 
     def list_for_user(self, user_id: str, *, limit: int = 1000) -> list[SessionPermission]:
