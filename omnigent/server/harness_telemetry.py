@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 import urllib.parse
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+import cachetools
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.server_config import config_str_list, load_server_config
 
 if TYPE_CHECKING:
@@ -336,8 +338,10 @@ def usage_metrics_excluded(
 # How long the server's export trusts one session's exclusion before reading it again.
 _EXPORT_EXCLUSION_TTL_S = 60.0
 _EXPORT_EXCLUSION_MAX = 4096
-_export_exclusions: dict[str, tuple[float, bool]] = {}
-_export_exclusions_lock = threading.Lock()
+# Session id -> (monotonic expiry, excluded).
+_export_exclusions: WorkspaceScopedCache[str, tuple[float, bool]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=_EXPORT_EXCLUSION_MAX), reset_on_error=True
+)
 
 
 def export_excluded(session_id: str, conversation_store: ConversationStore | None = None) -> bool:
@@ -354,22 +358,17 @@ def export_excluded(session_id: str, conversation_store: ConversationStore | Non
     :returns: ``True`` to drop the record.
     """
     now = time.monotonic()
-    with _export_exclusions_lock:
-        cached = _export_exclusions.get(session_id)
+    cached = _export_exclusions.get(session_id)
     if cached is not None and cached[0] > now:
         return cached[1]
     excluded = _read_export_excluded(session_id, conversation_store)
-    with _export_exclusions_lock:
-        if len(_export_exclusions) >= _EXPORT_EXCLUSION_MAX:
-            _export_exclusions.pop(next(iter(_export_exclusions)))
-        _export_exclusions[session_id] = (now + _EXPORT_EXCLUSION_TTL_S, excluded)
+    _export_exclusions[session_id] = (now + _EXPORT_EXCLUSION_TTL_S, excluded)
     return excluded
 
 
 def forget_export_exclusion(session_id: str) -> None:
     """Read *session_id*'s exclusion afresh at its next export, e.g. once its host reported."""
-    with _export_exclusions_lock:
-        _export_exclusions.pop(session_id, None)
+    _export_exclusions.pop(session_id, None)
 
 
 def _read_export_excluded(session_id: str, store: ConversationStore | None) -> bool:
