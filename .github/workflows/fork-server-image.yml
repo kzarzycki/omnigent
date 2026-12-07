@@ -15,14 +15,14 @@ on:
   pull_request:
     paths:
       - .github/workflows/fork-server-image.yml
-  # Builds another ref, for example a rollback branch whose commit has no image yet; only mine's head moves :mine.
+  # Builds another ref, for example a rollback branch whose commit has no image yet. Only a push to mine moves :mine.
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# No concurrency group: every push to mine gets its own sha image, since a group's queue would drop all but the newest
-# pending run. Parallel runs share the layer cache; the :mine guard in Push keeps the newest commit there.
+# No concurrency group on the build: every push to mine gets its own sha image, since a group's queue drops all but the
+# newest pending run. Parallel builds share the layer cache. Only the :mine job below is serialized.
 
 jobs:
   build:
@@ -38,6 +38,8 @@ jobs:
       packages: write # push the image to GHCR with GITHUB_TOKEN
     env:
       IMAGE: ghcr.io/kzarzycki/omnigent-server
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -77,17 +79,50 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push
+        id: push
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           docker tag omnigent-server:ci "$IMAGE:$GITHUB_SHA"
           docker push -q "$IMAGE:$GITHUB_SHA"
-          # :mine moves only to mine's current head, so a rerun of an old run or runs finishing out of order never
-          # move it back. Read without a credential: the repo is public.
-          head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/mine | cut -f1)
-          if [ "$GITHUB_REF" = refs/heads/mine ] && [ "$head" = "$GITHUB_SHA" ]; then
-            docker tag omnigent-server:ci "$IMAGE:mine"
-            docker push -q "$IMAGE:mine"
-          fi
           digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "Pushed \`$IMAGE:$GITHUB_SHA\` (\`$digest\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # :mine points at the image of mine's newest commit. One run at a time, and the head check sits inside that run, so
+  # neither a rerun of an old run nor builds finishing out of order move it back; a run replaced in the queue is older
+  # than the one that replaced it. Only a push moves it: a dispatch builds its sha image only.
+  mine:
+    name: Move :mine
+    needs: build
+    if: github.repository == 'kzarzycki/omnigent' && github.event_name == 'push' && github.ref == 'refs/heads/mine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: fork-server-image-mine
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write # retag within GHCR with GITHUB_TOKEN
+    env:
+      IMAGE: ghcr.io/kzarzycki/omnigent-server
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Retag
+        run: |
+          set -euo pipefail
+          # Read without a credential: the repo is public.
+          head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/mine | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "mine is at $head now, not $GITHUB_SHA: :mine stays where the newer run puts it"
+            exit 0
+          fi
+          docker buildx imagetools create -t "$IMAGE:mine" "$DIGEST"
+          echo "\`$IMAGE:mine\` -> \`$DIGEST\`" | tee -a "$GITHUB_STEP_SUMMARY"
