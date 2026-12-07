@@ -5144,6 +5144,10 @@ def server(
     from omnigent.runtime import telemetry
 
     telemetry.init("omni-server")
+    from omnigent.server.harness_telemetry import export_excluded
+
+    # An excluded session's spans and logs stay out of the server's own export.
+    telemetry.set_session_export_filter(export_excluded)
 
     # Read a pre-shared tunnel token from the environment if the
     # caller (e.g. _start_local_server) spawns the runner externally
