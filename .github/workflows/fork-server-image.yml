@@ -1,0 +1,93 @@
+name: Fork server image
+
+# Fork only. Builds the server image (deploy/docker/Dockerfile) on each push to mine and publishes it as
+# ghcr.io/kzarzycki/omnigent-server:<full commit sha>, plus :mine for the newest. The team server
+# (xebia/agentic-eng, infra/server/provision.sh) pulls the image of the commit it deploys instead of building it on
+# its small VM, and builds there as before when this image is missing.
+# Its own file rather than a change to docker-build.yml or oss-publish-images.yml: both are upstream's, so a change
+# there conflicts on every upstream sync, and the publish one runs only in omnigent-ai/omnigent.
+# The package is public, so the server pulls with no credential. GitHub creates a package private on its first
+# push, and only the package's settings page changes that: there is no REST API for it.
+on:
+  push:
+    branches: [mine]
+  # A PR that changes this file builds and smoke-tests the image without pushing it, so the change is proven first.
+  pull_request:
+    paths:
+      - .github/workflows/fork-server-image.yml
+  # Builds another ref, for example a rollback branch whose commit has no image yet; only mine moves :mine.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One build per ref at a time: a burst of merges keeps only the newest waiting, and it reuses the layers the
+# running one writes.
+concurrency:
+  group: fork-server-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Server image (arm64)
+    if: github.repository == 'kzarzycki/omnigent'
+    # The team server is a t4g (Graviton, arm64). A native arm64 runner, free on a public repo, builds it without
+    # QEMU. ponytail: arm64 only; an x86 server finds no image and builds on its VM. Add a linux/amd64 leg and a
+    # manifest list if one ever runs x86.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write # push the image to GHCR with GITHUB_TOKEN
+    env:
+      IMAGE: ghcr.io/kzarzycki/omnigent-server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      # load: the smoke below runs the very image the push step publishes. Its own cache scope, so the amd64 PR
+      # build (docker-build.yml) and this one don't evict each other's layers.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: omnigent-server:ci
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=fork-server-arm64
+          cache-to: type=gha,scope=fork-server-arm64,mode=max
+          provenance: false
+
+      - name: CLI smoke
+        run: docker run --rm omnigent-server:ci omnigent --help
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker tag omnigent-server:ci "$IMAGE:$GITHUB_SHA"
+          docker push -q "$IMAGE:$GITHUB_SHA"
+          if [ "$GITHUB_REF" = refs/heads/mine ]; then
+            docker tag omnigent-server:ci "$IMAGE:mine"
+            docker push -q "$IMAGE:mine"
+          fi
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")
+          echo "Pushed \`$IMAGE:$GITHUB_SHA\` (\`$digest\`)" | tee -a "$GITHUB_STEP_SUMMARY"
