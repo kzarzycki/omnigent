@@ -1544,12 +1544,21 @@ def _run_tmux(socket_path: str, *args: str) -> None:
     """
     Invoke ``tmux -S <socket> <args...>`` and raise on failure.
 
+    A ``send-keys`` or ``paste-buffer`` targeting a pane first leaves any pane
+    mode (``copy-mode -q``, tmux 3.1a+) in the same tmux invocation so keys and
+    pastes reach the live agy TUI instead of a scrolled-back copy-mode view.
+
     :param socket_path: tmux server socket path.
     :param args: tmux subcommand and arguments, e.g.
         ``("send-keys", "-t", "main", "Enter")``.
     :returns: None.
     :raises RuntimeError: On a non-zero exit or a timeout.
     """
+    operation = args[0] if args else ""
+    if operation in {"send-keys", "paste-buffer"} and "-t" in args:
+        target_index = args.index("-t") + 1
+        if target_index < len(args):
+            args = ("copy-mode", "-q", "-t", args[target_index], ";", *args)
     try:
         proc = subprocess.run(
             ["tmux", "-S", socket_path, *args],
@@ -1565,6 +1574,57 @@ def _run_tmux(socket_path: str, *args: str) -> None:
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or "<no output>"
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
+
+
+def _pane_in_mode(socket_path: str, tmux_target: str) -> bool:
+    """
+    Return whether the tmux pane is currently in a pane mode (e.g. copy-mode).
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: ``True`` when ``#{pane_in_mode}`` reports ``1``; ``False`` otherwise.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{pane_in_mode}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == "1"
+
+
+def _exit_copy_mode(socket_path: str, tmux_target: str) -> bool:
+    """
+    Exit tmux copy-mode if active so subsequent captures read the live viewport.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: ``True`` when the pane was in a mode and ``copy-mode -q`` was run.
+    """
+    if not _pane_in_mode(socket_path, tmux_target):
+        return False
+    _logger.info("antigravity-native: exiting tmux copy-mode before TUI delivery")
+    _run_tmux(socket_path, "copy-mode", "-q", "-t", tmux_target)
+    return True
+
+
+def _clear_composer_draft(socket_path: str, tmux_target: str) -> None:
+    """Clear any draft text in agy's composer: Home (C-a) + kill-to-end (C-k)."""
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
 
 
 def _capture_pane(socket_path: str, tmux_target: str) -> str:
@@ -2034,8 +2094,7 @@ def _paste_and_submit(
         pasted draft never renders, or the submit never starts a turn.
     """
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
+    _clear_composer_draft(socket_path, tmux_target)
     baseline_region = _agy_input_region(_capture_pane(socket_path, tmux_target))
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
@@ -2070,24 +2129,39 @@ def _paste_and_submit(
     needles = _submit_needles(content)
     needle = needles[0] if needles else ""
     extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
+
     # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
     # queues it as the next turn and may not surface the draft in the composer the
     # same way an idle turn does, so a non-render is NOT a swallowed message here.
     # The render hard-fail below is for the idle/sequential case, where a paste
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
-    mid_turn = _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target)
-    draft_seen = False
-    last_commit_pane = ""
-    commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
-    while time.monotonic() < commit_deadline:
-        pane = _capture_pane(socket_path, tmux_target)
-        last_commit_pane = pane or last_commit_pane
-        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
-            draft_seen = True
-            break
-        time.sleep(_TMUX_POLL_INTERVAL_S)
+    def _poll_paste_commit() -> tuple[bool, bool, str]:
+        """Poll the live composer until the pasted draft renders or timeout expires."""
+        seen = False
+        active_turn = _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target)
+        last_pane = ""
+        commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+        while time.monotonic() < commit_deadline:
+            pane = _capture_pane(socket_path, tmux_target)
+            last_pane = pane or last_pane
+            if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+                seen = True
+                break
+            time.sleep(_TMUX_POLL_INTERVAL_S)
+        return seen, active_turn, last_pane
+
+    draft_seen, mid_turn, last_commit_pane = _poll_paste_commit()
+    if not draft_seen and not mid_turn and _exit_copy_mode(socket_path, tmux_target):
+        # The pane re-entered copy-mode after paste-buffer, so capture-pane was
+        # reading scrolled-back history instead of the live composer. Re-check
+        # the live viewport once copy-mode is cancelled before failing.
+        draft_seen, mid_turn, recovered_pane = _poll_paste_commit()
+        last_commit_pane = recovered_pane or last_commit_pane
     if not draft_seen and not mid_turn:
+        if _session_alive(socket_path, tmux_target):
+            with contextlib.suppress(RuntimeError):
+                _clear_composer_draft(socket_path, tmux_target)
         raise RuntimeError(
             "agy did not render the pasted message in its input box before submit; "
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
@@ -2160,6 +2234,7 @@ def inject_user_message_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
+    _exit_copy_mode(socket_path, tmux_target)
     _dismiss_agy_overlay(
         socket_path,
         tmux_target,
@@ -2187,6 +2262,7 @@ def inject_user_message_via_tui(
             _VERIFY_RETRY_INTERVAL_S,
         )
         time.sleep(_VERIFY_RETRY_INTERVAL_S)
+        _exit_copy_mode(socket_path, tmux_target)
         _dismiss_agy_overlay(socket_path, tmux_target)
 
 
