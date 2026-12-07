@@ -181,3 +181,28 @@ def test_changelog_reloads_when_file_changes_in_size(
     assert hc.changes_for_host("bbbbbbb", None, "eeeeeee") is not None
     path.write_text(json.dumps({"commits": []}))
     assert hc.changes_for_host("bbbbbbb", None, "eeeeeee") is None
+
+
+def test_build_label_is_the_release_version_else_the_short_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tagged commit shows its version, on a full or short sha; others the short hash."""
+    commits = [
+        {"sha": "eeeeeee1111aaaa", "title": "feat: new", "version": "v0.24.0-mine.80"},
+        {"sha": "ddddddd1111aaaa", "title": "fix: untagged"},
+    ]
+    path = tmp_path / "changelog.json"
+    path.write_text(json.dumps({"commits": commits}), encoding="utf-8")
+    monkeypatch.setenv(hc.CHANGELOG_ENV, str(path))
+    assert hc.build_label("eeeeeee1111aaaa") == "v0.24.0-mine.80"
+    assert hc.build_label("eeeeeee") == "v0.24.0-mine.80"
+    assert hc.build_label("ddddddd1111aaaa") == "ddddddd11"
+    assert hc.build_label("zzzzzzz1111aaaa") == "zzzzzzz11"
+
+
+def test_build_label_without_a_changelog_is_the_short_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No changelog file configured: the short hash."""
+    monkeypatch.delenv(hc.CHANGELOG_ENV, raising=False)
+    assert hc.build_label("eeeeeee1111aaaa") == "eeeeeee11"

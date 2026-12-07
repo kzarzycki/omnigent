@@ -93,7 +93,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
 )
 from omnigent.server.harness_telemetry import harness_telemetry_launch
-from omnigent.server.host_changelog import changes_for_host, same_commit
+from omnigent.server.host_changelog import build_label, changes_for_host, same_commit
 from omnigent.server.host_registry import (
     HarnessLoginState,
     HostConnection,
@@ -261,7 +261,7 @@ def _settle_update_progress(
             {
                 **progress,
                 "state": "failed",
-                "message": f"The host restarted but still runs {update['current']}.",
+                "message": f"The host restarted but still runs {update['current_label']}.",
                 "at": time.time(),
             },
         )
@@ -283,8 +283,9 @@ def _host_update(
     :param now: Epoch seconds; defaults to the clock.
     :returns: ``{"current": ..., "target": ..., "command": ..., "can_update": ...,
         "keeps_runners": ..., "progress": ...}`` — the short commit the host runs and
-        should run, the deploy's update command (``None`` when it sets none), whether
-        the host's owner configured an updater the banner may trigger, whether its
+        should run (``current_label`` / ``target_label``: the release version when the
+        changelog names one, else the same), the deploy's update command (``None`` when it sets
+        none), whether the host's owner configured an updater the banner may trigger, whether its
         runners survive a restart, and how the last click
         went (``None`` before one), plus ``changes`` (features and fixes between
         the two builds) when the deploy bakes a changelog — or ``None``.
@@ -303,6 +304,8 @@ def _host_update(
             "current": current,
             "target": target_commit[:9],
             "command": command,
+            "current_label": build_label(hello.commit) if hello.commit else current,
+            "target_label": build_label(target_commit),
         }
         target_version = str(minimum["minimum"]) if minimum is not None else None
         changes = changes_for_host(hello.commit, hello.version, target_commit, target_version)
@@ -310,7 +313,13 @@ def _host_update(
             update["changes"] = changes
     elif minimum is not None:
         target_commit = str(minimum["minimum"])
-        update = {"current": hello.version, "target": target_commit, "command": command}
+        update = {
+            "current": hello.version,
+            "target": target_commit,
+            "command": command,
+            "current_label": build_label(hello.commit) if hello.commit else hello.version,
+            "target_label": target_commit,
+        }
         changes = changes_for_host(None, hello.version, None, target_commit)
         if changes:
             update["changes"] = changes

@@ -5,12 +5,16 @@ The server image has no git, so the deploy bakes the list: a JSON file named by
 first) and, optionally, release entries::
 
     {
-        "commits": [{"sha": "c25ddceb8...", "title": "feat(web): ... (#12)"}, ...],
+        "commits": [
+            {"sha": "c25ddceb8...", "title": "feat(web): ... (#12)", "version": "v0.24.0-mine.80"},
+            ...,
+        ],
         "releases": [{"version": "0.20.0", "changes": ["fix: ...", ...]}, ...],
     }
 
-``releases`` is newest first too. Only conventional ``feat`` and ``fix`` titles are
-listed; other types (chore, docs, ...) are not user-visible changes. A missing,
+A commit's optional ``version`` is its release tag, which the banner shows in place
+of the short hash. ``releases`` is newest first too. Only conventional ``feat`` and ``fix``
+titles are listed; other types (chore, docs, ...) are not user-visible changes. A missing,
 unreadable or malformed file, or a host build the list doesn't cover, yields no list.
 """
 
@@ -42,6 +46,24 @@ def same_commit(left: str, right: str) -> bool:
     if min(len(left), len(right)) < _MIN_COMMIT_PREFIX:
         return False
     return left.startswith(right) or right.startswith(left)
+
+
+def build_label(commit: str) -> str:
+    """The banner's name for a build: its release ``version``, else the short commit.
+
+    :param commit: Full or abbreviated commit the host runs or the deploy targets.
+    :returns: The ``version`` of the changelog entry for ``commit``, or its first
+        nine characters when the entry has none or the changelog is not available.
+    """
+    path = (os.environ.get(CHANGELOG_ENV) or "").strip()
+    data = _load(path) if path else None
+    commits = data.get("commits") if data else None
+    for entry in commits if isinstance(commits, list) else []:
+        sha = str(entry.get("sha") or "") if isinstance(entry, dict) else ""
+        version = str(entry.get("version") or "").strip() if sha else ""
+        if version and same_commit(sha, commit):
+            return version
+    return commit[:9]
 
 
 def _load(path: str) -> dict[str, Any] | None:

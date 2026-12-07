@@ -88,6 +88,23 @@ describe("HostUpdateBanner", () => {
     expect(screen.getByRole("button", { name: "Copy update-host.sh" })).toBeTruthy();
   });
 
+  it("names builds by release version when the server sends labels", () => {
+    state.hosts = [
+      host({
+        update: {
+          current: "1a2b3c4d5",
+          target: "c25ddceb8",
+          current_label: "v0.24.0-mine.79",
+          target_label: "v0.24.0-mine.80",
+          command: "update-host.sh",
+        },
+      }),
+    ];
+    render(<Banner />);
+    expect(screen.getByText("Omnigent v0.24.0-mine.80 is available for zarz-mbp.")).toBeTruthy();
+    expect(screen.getByText(/It runs v0\.24\.0-mine\.79/)).toBeTruthy();
+  });
+
   it("says from when the update is required, before the date", () => {
     state.hosts = [
       host({
