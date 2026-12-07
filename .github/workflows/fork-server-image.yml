@@ -54,6 +54,8 @@ jobs:
         with:
           context: .
           file: deploy/docker/Dockerfile
+          # The team server's telemetry needs the OpenTelemetry SDK, which the base install leaves out.
+          build-args: OMNIGENT_EXTRAS=tracing
           platforms: linux/arm64
           push: false
           load: true
@@ -67,6 +69,9 @@ jobs:
 
       - name: CLI smoke
         run: docker run --rm omnigent-server:ci omnigent --help
+
+      - name: Telemetry SDK smoke
+        run: docker run --rm omnigent-server:ci python -c "import opentelemetry.sdk, opentelemetry.exporter.otlp.proto.http, opentelemetry.instrumentation.fastapi"
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
