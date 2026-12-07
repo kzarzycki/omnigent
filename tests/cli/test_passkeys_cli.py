@@ -9,7 +9,10 @@ from omnigent.cli_passkeys import passkeys_group
 from omnigent.stores.approval_store import SqlAlchemyApprovalStore
 
 
-def test_passkeys_enroll_code_mints_redeemable_single_use_code(tmp_path) -> None:
+def test_passkeys_enroll_code_mints_redeemable_single_use_code(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_APPROVAL_STEP_UP", raising=False)
     db_uri = f"sqlite:///{tmp_path / 'cli_passkeys.db'}"
     runner = CliRunner()
     result = runner.invoke(
