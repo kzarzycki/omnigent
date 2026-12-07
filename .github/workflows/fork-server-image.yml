@@ -15,17 +15,14 @@ on:
   pull_request:
     paths:
       - .github/workflows/fork-server-image.yml
-  # Builds another ref, for example a rollback branch whose commit has no image yet; only mine moves :mine.
+  # Builds another ref, for example a rollback branch whose commit has no image yet; only mine's head moves :mine.
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One build per ref at a time: a burst of merges keeps only the newest waiting, and it reuses the layers the
-# running one writes.
-concurrency:
-  group: fork-server-image-${{ github.ref }}
-  cancel-in-progress: false
+# No concurrency group: every push to mine gets its own sha image, since a group's queue would drop all but the newest
+# pending run. Parallel runs share the layer cache; the :mine guard in Push keeps the newest commit there.
 
 jobs:
   build:
@@ -85,7 +82,10 @@ jobs:
           set -euo pipefail
           docker tag omnigent-server:ci "$IMAGE:$GITHUB_SHA"
           docker push -q "$IMAGE:$GITHUB_SHA"
-          if [ "$GITHUB_REF" = refs/heads/mine ]; then
+          # :mine moves only to mine's current head, so a rerun of an old run or runs finishing out of order never
+          # move it back. Read without a credential: the repo is public.
+          head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/mine | cut -f1)
+          if [ "$GITHUB_REF" = refs/heads/mine ] && [ "$head" = "$GITHUB_SHA" ]; then
             docker tag omnigent-server:ci "$IMAGE:mine"
             docker push -q "$IMAGE:mine"
           fi
