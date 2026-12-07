@@ -1237,6 +1237,62 @@ def _build_runner_env(
     return env
 
 
+_OTLP_EXPORTER_ENV_PREFIX = "OTEL_EXPORTER_OTLP_"
+
+
+def _apply_omnigent_telemetry_env(
+    env: dict[str, str], decision: Mapping[str, object], workspace: Path, host_name: str
+) -> None:
+    """
+    Set the runner's own OTel export from the server's harness telemetry *decision*.
+
+    An excluded session (on the server or by repository, the rule the harnesses
+    use) gets Omnigent's export off and no inherited OTLP exporter settings. With
+    ``omnigent`` on, the decision's endpoint, headers and resource attributes
+    plus ``host.name`` replace whatever the host inherited. Otherwise *env* is
+    left alone, as for a server that sends no ``omnigent``.
+
+    :param env: Runner environment, changed in place.
+    :param decision: The launch frame's ``harness_telemetry``.
+    :param workspace: Session workspace whose checkout the repositories match.
+    :param host_name: This host's Omnigent name, e.g. ``"build-box"``.
+    """
+    from omnigent.config import otel_key_values, server_telemetry_excluded
+
+    excluded = server_telemetry_excluded(decision, workspace)
+    if not excluded and decision.get("omnigent") is not True:
+        return
+    for name in [name for name in env if name.startswith(_OTLP_EXPORTER_ENV_PREFIX)]:
+        del env[name]
+    if excluded:
+        env["OMNIGENT_TELEMETRY_ENABLED"] = "0"
+        return
+    headers = decision.get("headers")
+    attributes = decision.get("resource_attributes")
+    resource = {
+        **(
+            {str(k): str(v) for k, v in attributes.items()} if isinstance(attributes, dict) else {}
+        ),
+        "host.name": host_name,
+    }
+    env.update(
+        {
+            "OMNIGENT_TELEMETRY_ENABLED": "1",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": str(decision["endpoint"]).rstrip("/"),
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_LOGS_EXPORTER": "otlp" if decision.get("omnigent_logs") is True else "none",
+            "OMNIGENT_OTEL_CAPTURE_CONTENT": (
+                "1" if decision.get("capture_content") is True else "0"
+            ),
+            "OTEL_RESOURCE_ATTRIBUTES": otel_key_values(resource),
+        }
+    )
+    if isinstance(headers, dict) and headers:
+        env["OTEL_EXPORTER_OTLP_HEADERS"] = otel_key_values(
+            {str(k): str(v) for k, v in headers.items()}
+        )
+
+
 def _plan_mcp_secrets(
     base_env: Mapping[str, str],
     workspace: Path,
@@ -2561,6 +2617,13 @@ class HostProcess:
                     frame, f"Cannot install session telemetry config: {exc}"
                 )
             env[HARNESS_TELEMETRY_ENV_VAR] = str(telemetry_path)
+            await asyncio.to_thread(
+                _apply_omnigent_telemetry_env,
+                env,
+                frame.harness_telemetry,
+                workspace,
+                self._identity.name,
+            )
         # The runner serves one primary session (plus any co-located subagents);
         # pass it so runner-level log records can be attributed to that session.
         if frame.session_id:

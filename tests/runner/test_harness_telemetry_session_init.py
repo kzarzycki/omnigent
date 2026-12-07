@@ -112,8 +112,9 @@ async def test_a_co_located_sub_session_applies_its_own_decision_not_its_parents
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("defaults", ["", "  defaults: {harness: false}\n"])
 async def test_the_runner_tells_the_server_whether_a_sessions_repository_is_excluded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defaults: str
 ) -> None:
     """Only the host reads the checkout's origin; the server saves its answer per session."""
     import subprocess
@@ -129,6 +130,8 @@ async def test_the_runner_tells_the_server_whether_a_sessions_repository_is_excl
         "harness_telemetry:\n"
         "  endpoint: https://otlp.example.test\n"
         "  exclude:\n    repos: [git.example.test/team/private]\n"
+        # ``harness: false`` silences the harness, but excludes nothing.
+        f"{defaults}"
     )
     monkeypatch.setenv("OMNIGENT_CONFIG", str(server_config))
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "home"))

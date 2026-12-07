@@ -4712,6 +4712,9 @@ def test_augment_claude_args_applies_the_servers_telemetry_decision(
     assert env(None) == {}  # no setting: the user's own settings decide
     # The invocation settings outrank the user's settings.json, which turns it on.
     assert env({"enabled": False}) == {"CLAUDE_CODE_ENABLE_TELEMETRY": "0"}
+    # ``harness: false`` is off as an exclusion is, whatever ``omnigent`` says.
+    quiet = {"enabled": True, "endpoint": "https://otlp.example.test", "harness": False}
+    assert env({**quiet, "omnigent": True}) == {"CLAUDE_CODE_ENABLE_TELEMETRY": "0"}
     assert env(
         {
             "enabled": True,
