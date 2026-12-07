@@ -2335,6 +2335,7 @@ async def _mirror_subagent_cascade(
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
+    get_port: Callable[[], int] | None = None,
 ) -> None:
     """
     Mirror one sub-agent cascade into its Omnigent child session until it ends.
@@ -2379,14 +2380,24 @@ async def _mirror_subagent_cascade(
         """A sub-agent has no terminal to prompt in; nothing to bridge."""
         return
 
-    child_state = _ReaderState(seen=set(), interacted=set(), port=port)
+    child_state = _ReaderState(
+        seen=set(),
+        interacted=set(),
+        port=get_port() if get_port is not None else port,
+    )
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
     try:
         while True:
+            active_port = get_port() if get_port is not None else port
+            if active_port != child_state.port:
+                child_state.port = active_port
+                child_state.model_catalog = None
             try:
-                steps = await asyncio.to_thread(get_trajectory_steps, port, child_cascade_id)
+                steps = await asyncio.to_thread(
+                    get_trajectory_steps, active_port, child_cascade_id
+                )
             except (httpx.HTTPError, ValueError) as exc:
                 _logger.warning(
                     "agy sub-agent poll failed; retrying: child=%s error=%r",
@@ -2420,7 +2431,8 @@ async def _mirror_subagent_cascade(
                 continue
             quiet_polls += 1
             if turn_opened and quiet_polls >= quiescent_window:
-                if await _subagent_cascade_is_idle(port, child_cascade_id):
+                idle_port = get_port() if get_port is not None else port
+                if await _subagent_cascade_is_idle(idle_port, child_cascade_id):
                     _logger.info(
                         "agy sub-agent went quiet with its turn open and agy reports it "
                         "idle; closing it: child=%s session=%s",
@@ -2515,6 +2527,7 @@ async def _maybe_mirror_subagents(
                 child_cascade_id=child_cascade_id,
                 client=client,
                 child_session_id=child_session_id,
+                get_port=lambda: state.port,
             )
         )
         state.subagent_mirrors[child_cascade_id] = task

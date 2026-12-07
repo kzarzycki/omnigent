@@ -6344,7 +6344,12 @@ async def test_poll_loop_backs_off_while_port_lost_and_recovers_when_new_port_ap
     monkeypatch.setattr(reader, "get_trajectory_steps", _fake_steps)
     monkeypatch.setattr(reader, "_sleep", _record_sleep)
 
-    state = reader._ReaderState(seen=set(), interacted=set(), port=dead_port)
+    state = reader._ReaderState(
+        seen=set(),
+        interacted=set(),
+        port=dead_port,
+        model_catalog={"cached": True},
+    )
     async with httpx.AsyncClient(base_url="http://omnigent.test") as client:
         rebound = await reader._poll_loop(
             port=dead_port,
@@ -6361,11 +6366,54 @@ async def test_poll_loop_backs_off_while_port_lost_and_recovers_when_new_port_ap
 
     assert rebound == recovered_port
     assert state.port == recovered_port
+    assert state.model_catalog is None
     # Dead port was only queried until port_lost flipped (2 attempts), never during lost-port wait.
     assert poll_calls == [dead_port, dead_port]
     # Backoff escalated while waiting for a live replacement port.
     assert len(sleeps) >= 3
     assert sleeps[-1] > 0.25
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_stays_in_poll_when_rebind_returns_same_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When resolve_port still returns the same port, stay in poll mode (no stream ping-pong)."""
+    same_port = 40193
+    poll_calls: list[int] = []
+    resolve_calls = 0
+
+    def _fake_steps(port: int, _cascade: str) -> list[dict[str, object]]:
+        poll_calls.append(port)
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+
+    async def _resolve_port() -> int | None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return same_port
+
+    monkeypatch.setattr(reader, "get_trajectory_steps", _fake_steps)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    state = reader._ReaderState(seen=set(), interacted=set(), port=same_port)
+    async with httpx.AsyncClient(base_url="http://omnigent.test") as client:
+        rebound = await reader._poll_loop(
+            port=same_port,
+            cascade_id=_CASCADE_ID,
+            client=client,
+            session_id=_SESSION_ID,
+            on_pending_interaction=_noop_pending_interaction,
+            state=state,
+            poll_interval_s=0.0,
+            stop=_stop_after(4),
+            resolve_port=_resolve_port,
+            connect_error_rebind_threshold=2,
+        )
+
+    assert rebound is None
+    assert resolve_calls == 2
+    assert poll_calls == [same_port, same_port, same_port, same_port]
+    assert state.port == same_port
 
 
 @pytest.mark.asyncio
@@ -6384,6 +6432,8 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
     rotation_ports_seen: list[int] = []
     active_port_holder = {"port": stale_port}
     stop_flag = {"done": False}
+    loop = asyncio.get_running_loop()
+    saw_live_rotation = asyncio.Event()
 
     def _resolve_port(cascade_id: str, *, bridge_dir: Path | None = None) -> int | None:
         assert cascade_id == _CASCADE_ID
@@ -6399,6 +6449,8 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
             raise httpx.ConnectError("[Errno 111] Connection refused")
         # Re-upgraded stream replays step_before + new step_after.
         yield {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": [step_before, step_after]}}}
+        # Wait deterministically for the rotation detector to poll on the rebound live_port.
+        await asyncio.wait_for(saw_live_rotation.wait(), timeout=2.0)
         stop_flag["done"] = True
 
     def _fake_steps(port: int, _cascade: str) -> list[dict[str, object]]:
@@ -6407,7 +6459,12 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
 
     def _fake_trajectories(port: int) -> dict[str, object]:
         rotation_ports_seen.append(port)
+        if port == live_port:
+            loop.call_soon_threadsafe(saw_live_rotation.set)
         return {"trajectorySummaries": {}}
+
+    async def _yielding_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
 
     monkeypatch.setattr(reader, "_resolve_rpc_port", _resolve_port)
     monkeypatch.setattr(reader, "stream_agent_state_updates", _fake_stream)
@@ -6415,7 +6472,7 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _fake_trajectories)
     monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
-    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_sleep", _yielding_sleep)
     monkeypatch.setattr(reader, "_POLL_CONNECT_ERROR_REBIND_THRESHOLD", 2)
 
     result = await reader.supervise_reader(
@@ -6430,6 +6487,7 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
 
     assert result is None
     assert stream_ports_seen == [stale_port, live_port]
+    assert live_port in rotation_ports_seen
     # step_before was NOT duplicated across stream -> poll -> stream re-upgrade.
     texts = [
         cast(list[dict[str, Any]], cast(dict[str, Any], data["item_data"])["content"])[0]["text"]
@@ -6468,3 +6526,67 @@ async def test_watch_for_rotation_follows_get_port_updates(
         )
 
     assert seen_ports == [40193, 45373]
+
+
+@pytest.mark.asyncio
+async def test_subagent_mirror_follows_parent_port_rebind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Running sub-agent mirrors follow state.port updates across parent rebinds."""
+    dead_port = 40193
+    live_port = 45373
+    child_cascade = "child-cascade-rebind"
+    step_ports: list[int] = []
+    idle_ports: list[int] = []
+    sink = _PostSink()
+    client, _captured = _subagent_client()
+    state = reader._ReaderState(seen=set(), interacted=set(), port=dead_port)
+
+    user_step = _load("user_input")
+
+    def _fake_steps(port: int, cid: str) -> list[dict[str, object]]:
+        assert cid == child_cascade
+        step_ports.append(port)
+        if port == dead_port:
+            # First poll opens the turn, second sees ConnectError and parent rebinds.
+            if len(step_ports) == 1:
+                return [user_step]
+            state.port = live_port
+            raise httpx.ConnectError("[Errno 111] Connection refused")
+        # On live_port, return the same step so quiescent check fires on live_port.
+        return [user_step]
+
+    def _fake_trajectories(port: int) -> dict[str, object]:
+        idle_ports.append(port)
+        return {
+            "trajectorySummaries": {
+                child_cascade: {"status": "CASCADE_RUN_STATUS_IDLE"},
+            }
+        }
+
+    async def _yielding_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "get_trajectory_steps", _fake_steps)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _fake_trajectories)
+    monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _yielding_sleep)
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 1)
+
+    invoke_step = _invoke_subagent_step(results=[{"conversationId": child_cascade}])
+    async with client:
+        await reader._maybe_mirror_subagents(
+            invoke_step,
+            client=client,
+            session_id=_SESSION_ID,
+            cascade_id=_CASCADE_ID,
+            state=state,
+        )
+        task = state.subagent_mirrors[child_cascade]
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert dead_port in step_ports
+    assert live_port in step_ports
+    assert idle_ports == [live_port]
+    assert sink.statuses()[-1] == "idle"

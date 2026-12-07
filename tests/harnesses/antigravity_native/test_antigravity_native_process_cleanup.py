@@ -244,7 +244,13 @@ def test_reap_respects_exclude_socket_symlink_and_own_pgrp_guards(
     monkeypatch.setattr(cleanup, "_list_agy_pids", lambda: list(procs))
     monkeypatch.setattr(cleanup.psutil, "Process", lambda pid: procs[pid])
     monkeypatch.setattr(cleanup.subprocess, "run", _unexpected_run)
-    monkeypatch.setattr(cleanup.os, "getpgid", lambda _pid: os.getpgrp())
+    # Give p_in_excluded its OWN process group so ONLY the exclude_socket_path skip
+    # protects it, while p_own_pgrp exercises the own-pgrp guard independently.
+    monkeypatch.setattr(
+        cleanup.os,
+        "getpgid",
+        lambda pid: os.getpgrp() if pid == p_own_pgrp.pid else pid,
+    )
     monkeypatch.setattr(cleanup.os, "kill", _unexpected_kill)
     monkeypatch.setattr(cleanup.os, "killpg", _unexpected_kill)
 
@@ -256,3 +262,32 @@ def test_reap_respects_exclude_socket_symlink_and_own_pgrp_guards(
 
     assert result == cleanup.AntigravityCleanupResult()
     assert called == {"tmux": 0, "kill": 0}
+
+
+def test_reap_refuses_foreign_uid_unix_socket(
+    tmp_path: Path, short_sock_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sockets owned by a different UID must never be killed."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    foreign_sock = _make_unix_socket(short_sock_dir / "omnigent-terminal-foreign" / "tmux.sock")
+    write_tmux_target(bridge_dir, socket_path=foreign_sock, tmux_target="main")
+
+    # Pretend our euid differs from the socket file's st_uid.
+    actual_uid = os.lstat(foreign_sock).st_uid
+    monkeypatch.setattr(cleanup.os, "geteuid", lambda: actual_uid + 1)
+    assert cleanup._is_owned_unix_socket(foreign_sock) is False
+
+    tmux_calls = 0
+
+    def _unexpected_run(*_a: Any, **_k: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal tmux_calls
+        tmux_calls += 1
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(cleanup, "_list_agy_pids", list)
+    monkeypatch.setattr(cleanup.subprocess, "run", _unexpected_run)
+
+    result = cleanup.reap_stale_antigravity_processes(bridge_dir, grace_s=0.0)
+    assert result == cleanup.AntigravityCleanupResult()
+    assert tmux_calls == 0

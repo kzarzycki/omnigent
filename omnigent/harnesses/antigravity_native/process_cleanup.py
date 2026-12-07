@@ -20,10 +20,12 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_tmux_info,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
+    _agy_cmdline_matches_bridge_dir,
     _agy_pid_in_pane_subtree,
     _flag_value,
     _list_agy_pids,
     _pane_pid,
+    _resolved_path_str,
 )
 
 _logger = logging.getLogger(__name__)
@@ -43,13 +45,6 @@ class AntigravityCleanupResult:
     force_killed_pids: tuple[int, ...] = ()
 
 
-def _resolved_str(path: Path | str) -> str:
-    try:
-        return str(Path(path).resolve())
-    except OSError:
-        return os.path.abspath(str(path))
-
-
 def _is_owned_unix_socket(socket_path: Path) -> bool:
     """Return True when *socket_path* is a non-symlink Unix socket owned by our euid."""
     try:
@@ -64,17 +59,6 @@ def _is_owned_unix_socket(socket_path: Path) -> bool:
     return True
 
 
-def _path_is_within(candidate: str, root: Path) -> bool:
-    """Return True when *candidate* resolves inside *root*."""
-    try:
-        resolved_candidate = Path(candidate).resolve()
-        resolved_root = root.resolve()
-        resolved_candidate.relative_to(resolved_root)
-    except (OSError, ValueError):
-        return False
-    return True
-
-
 def _agy_cmdline_matches_session(
     args: list[str],
     *,
@@ -83,18 +67,14 @@ def _agy_cmdline_matches_session(
     conversation_id: str | None,
 ) -> bool:
     """Return True when an ``agy`` command line belongs to this session's launch state."""
-    if not args or Path(args[0]).name != "agy":
-        return False
-
-    gemini_dir = _flag_value(args, "--gemini_dir")
-    if gemini_dir and _resolved_str(gemini_dir) == expected_gemini_dir:
+    if _agy_cmdline_matches_bridge_dir(
+        args,
+        bridge_dir=bridge_dir,
+        expected_gemini_dir=expected_gemini_dir,
+    ):
         return True
 
-    log_file = _flag_value(args, "--log-file")
-    if log_file and _path_is_within(log_file, bridge_dir):
-        return True
-
-    if conversation_id:
+    if conversation_id and args and Path(args[0]).name == "agy":
         conv_flag = _flag_value(args, "--conversation")
         if conv_flag == conversation_id:
             return True
@@ -218,9 +198,9 @@ def reap_stale_antigravity_processes(
         else None
     )
     excluded_socket = (
-        _resolved_str(exclude_socket_path) if exclude_socket_path is not None else None
+        _resolved_path_str(exclude_socket_path) if exclude_socket_path is not None else None
     )
-    expected_gemini_dir = _resolved_str(agy_gemini_dir(bridge_dir))
+    expected_gemini_dir = _resolved_path_str(agy_gemini_dir(bridge_dir))
     own_pid = os.getpid()
     own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
 
@@ -228,7 +208,7 @@ def reap_stale_antigravity_processes(
     victims: dict[int, psutil.Process] = {}
 
     def _add_socket(candidate: Path) -> None:
-        key = _resolved_str(candidate)
+        key = _resolved_path_str(candidate)
         if excluded_socket is not None and key == excluded_socket:
             return
         if _is_owned_unix_socket(candidate):
@@ -253,7 +233,7 @@ def reap_stale_antigravity_processes(
     tmux_info = read_tmux_info(bridge_dir)
     if tmux_info is not None:
         socket_path = Path(tmux_info["socket_path"])
-        socket_key = _resolved_str(socket_path)
+        socket_key = _resolved_path_str(socket_path)
         if excluded_socket is None or socket_key != excluded_socket:
             if _is_owned_unix_socket(socket_path):
                 _add_socket(socket_path)
@@ -283,7 +263,10 @@ def reap_stale_antigravity_processes(
             continue
         ancestor_socket = _private_tmux_socket_from_ancestors(process)
         if ancestor_socket is not None:
-            if excluded_socket is not None and _resolved_str(ancestor_socket) == excluded_socket:
+            if (
+                excluded_socket is not None
+                and _resolved_path_str(ancestor_socket) == excluded_socket
+            ):
                 # Skip a live process inside an explicitly excluded tmux server.
                 continue
             _add_socket(ancestor_socket)

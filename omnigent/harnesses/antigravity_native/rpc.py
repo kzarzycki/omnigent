@@ -1724,13 +1724,36 @@ def _resolved_path_str(path: Path | str) -> str:
         return os.path.abspath(str(path))
 
 
+def _agy_cmdline_matches_bridge_dir(
+    args: list[str],
+    *,
+    bridge_dir: Path,
+    expected_gemini_dir: str | None = None,
+) -> bool:
+    """Return True when an ``agy`` argv belongs to *bridge_dir*."""
+    if not args or Path(args[0]).name != "agy":
+        return False
+    target_gemini_dir = (
+        expected_gemini_dir
+        if expected_gemini_dir is not None
+        else _resolved_path_str(agy_gemini_dir(bridge_dir))
+    )
+    gemini_dir = _flag_value(args, "--gemini_dir")
+    if gemini_dir and _resolved_path_str(gemini_dir) == target_gemini_dir:
+        return True
+    log_file = _flag_value(args, "--log-file")
+    if log_file:
+        try:
+            Path(log_file).resolve().relative_to(bridge_dir.resolve())
+        except (OSError, ValueError):
+            return False
+        return True
+    return False
+
+
 def _agy_pids_for_bridge_dir(bridge_dir: Path) -> list[int]:
     """Return live ``agy`` PIDs scoped to *bridge_dir*, ordered newest first."""
     expected_gemini_dir = _resolved_path_str(agy_gemini_dir(bridge_dir))
-    try:
-        resolved_bridge_dir = bridge_dir.resolve()
-    except OSError:
-        resolved_bridge_dir = bridge_dir
     matched: list[int] = []
     for pid in _list_agy_pids():
         try:
@@ -1740,18 +1763,11 @@ def _agy_pids_for_bridge_dir(bridge_dir: Path) -> list[int]:
             args = process.cmdline()
         except (psutil.Error, OSError):
             continue
-        if not args or Path(args[0]).name != "agy":
-            continue
-        gemini_dir = _flag_value(args, "--gemini_dir")
-        if gemini_dir and _resolved_path_str(gemini_dir) == expected_gemini_dir:
-            matched.append(pid)
-            continue
-        log_file = _flag_value(args, "--log-file")
-        if log_file:
-            try:
-                Path(log_file).resolve().relative_to(resolved_bridge_dir)
-            except (OSError, ValueError):
-                continue
+        if _agy_cmdline_matches_bridge_dir(
+            args,
+            bridge_dir=bridge_dir,
+            expected_gemini_dir=expected_gemini_dir,
+        ):
             matched.append(pid)
     return _agy_pids_newest_first(matched)
 
