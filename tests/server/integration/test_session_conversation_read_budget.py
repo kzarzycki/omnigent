@@ -645,15 +645,30 @@ async def test_patch_session_and_fast_json_routes_preserve_headers_and_schema(
     sid = (await _create_session(client, agent["id"]))["id"]
 
     # Warm caches before measuring.
+    await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "external_assistant_message",
+            "data": {"agent": "alias-check-model", "text": "hello alias"},
+        },
+    )
     await client.get(f"/v1/sessions/{sid}")
     await client.patch(f"/v1/sessions/{sid}", json={"title": "warmed"})
 
-    # GET /v1/sessions/{id} preserves Cache-Control: no-store and SessionResponse schema.
+    # GET /v1/sessions/{id} preserves Cache-Control: no-store, by_alias=True, and schema.
     get_resp = await client.get(f"/v1/sessions/{sid}")
     assert get_resp.status_code == 200, get_resp.text
     assert get_resp.headers.get("cache-control") == "no-store"
     assert get_resp.headers.get("content-type", "").startswith("application/json")
-    SessionResponse.model_validate(get_resp.json())
+    get_body = get_resp.json()
+    SessionResponse.model_validate({**get_body, "items": []})
+    assistant_items = [
+        item
+        for item in get_body["items"]
+        if item["type"] == "message" and item["data"]["role"] == "assistant"
+    ]
+    assert len(assistant_items) == 1
+    assert assistant_items[0]["data"]["model"] == "alias-check-model"
 
     # GET /v1/sessions preserves explicit null token fields and page_boundary.
     list_resp = await client.get("/v1/sessions?limit=20")

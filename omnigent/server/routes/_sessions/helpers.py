@@ -5395,9 +5395,9 @@ def _fast_json_response(
     """Serialize a hot-route response in Rust, bypassing FastAPI's ``jsonable_encoder``."""
     content: bytes | str
     if isinstance(payload, BaseModel):
-        content = payload.model_dump_json()
+        content = payload.model_dump_json(by_alias=True)
     else:
-        content = pydantic_core.to_json(payload, fallback=jsonable_encoder)
+        content = pydantic_core.to_json(payload, by_alias=True, fallback=jsonable_encoder)
     return Response(content=content, media_type="application/json", headers=headers)
 
 

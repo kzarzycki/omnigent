@@ -5741,6 +5741,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             if after is not None:
                 query = query.where(SqlConversation.id > after)
             with self._conv_session("list_spawn_tree_usage") as session:
+                if after is not None:
+                    cursor_exists = session.execute(
+                        select(SqlConversation.id).where(
+                            SqlConversation.workspace_id == ws,
+                            SqlConversation.root_conversation_id == root_conversation_id,
+                            SqlConversation.id == after,
+                        )
+                    ).scalar_one_or_none()
+                    if cursor_exists is None:
+                        raise StaleCursorError(after)
                 joined = session.execute(query.order_by(SqlConversation.id).limit(limit + 1)).all()
             has_more = len(joined) > limit
             joined = joined[:limit]
@@ -5762,6 +5772,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             if after is not None:
                 conv_query = conv_query.where(SqlConversation.id > after)
             with self._conv_session("list_spawn_tree_usage") as session:
+                if after is not None:
+                    cursor_exists = session.execute(
+                        select(SqlConversation.id).where(
+                            SqlConversation.workspace_id == ws,
+                            SqlConversation.root_conversation_id == root_conversation_id,
+                            SqlConversation.id == after,
+                        )
+                    ).scalar_one_or_none()
+                    if cursor_exists is None:
+                        raise StaleCursorError(after)
                 members = session.execute(
                     conv_query.order_by(SqlConversation.id).limit(limit + 1)
                 ).all()

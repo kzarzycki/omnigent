@@ -477,3 +477,9 @@ def test_list_spawn_tree_usage_paginates_on_split_db(tmp_path: Any) -> None:
     by_id = {node.id: node for node in store.list_spawn_tree_usage(root.id, limit=10).data}
     assert by_id[child_b.id].parent_conversation_id == child_a.id
     assert by_id[child_b.id].session_usage["total_cost_usd"] == 3.75
+
+    # Deleted or nonexistent cursor raises StaleCursorError on split-DB pagination.
+    from omnigent.errors import StaleCursorError
+
+    with pytest.raises(StaleCursorError):
+        store.list_spawn_tree_usage(root.id, limit=1, after="ffffffffffffffffffffffffffffffff")

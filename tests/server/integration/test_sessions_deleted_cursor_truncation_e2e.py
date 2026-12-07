@@ -143,6 +143,13 @@ class _DeleteCursorBetweenPages:
             assert asyncio.run(self._inner.delete_conversation(self.deleted_id))
         return page
 
+    def list_spawn_tree_usage(self, *args: Any, **kwargs: Any) -> Any:
+        page = self._inner.list_spawn_tree_usage(*args, **kwargs)
+        if self.deleted_id is None and page.has_more and page.last_id is not None:
+            self.deleted_id = page.last_id
+            assert asyncio.run(self._inner.delete_conversation(self.deleted_id))
+        return page
+
 
 def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     db_uri: str,
