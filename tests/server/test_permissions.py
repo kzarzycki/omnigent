@@ -1083,3 +1083,45 @@ def test_filter_accessible_sessions_matches_single_check_and_handles_edges() -> 
         convs,  # type: ignore[arg-type]
     ) == set(candidates)
     assert len(perm.batch_calls) == prev_batches
+
+
+def test_filter_accessible_sessions_canonicalizes_store_returned_dashed_ids() -> None:
+    """Stores returning dashed parent IDs or dashed grant map keys still match compact inputs."""
+    import uuid
+
+    root_uuid = uuid.uuid4()
+    child_uuid = uuid.uuid4()
+    root_compact, root_dashed = root_uuid.hex, str(root_uuid)
+    child_compact, child_dashed = child_uuid.hex, str(child_uuid)
+
+    class _DashedParentConversationStore(_StubConversationStore):
+        def get_conversation_parent_ids(
+            self, conversation_ids: list[str]
+        ) -> dict[str, str | None]:
+            mapping = {child_compact: root_dashed, root_compact: None}
+            return {cid: mapping[cid] for cid in conversation_ids if cid in mapping}
+
+    class _DashedKeyPermissionStore(_BatchPermissionStore):
+        def list_for_sessions(
+            self, conversation_ids: list[str], *, user_id: str | None = None
+        ) -> dict[str, list[SessionPermission]]:
+            if root_compact in conversation_ids:
+                return {
+                    root_dashed: [
+                        SessionPermission(
+                            user_id="alice@example.com",
+                            conversation_id=root_dashed,
+                            level=LEVEL_EDIT,
+                        )
+                    ]
+                }
+            return {}
+
+    allowed = filter_accessible_sessions(
+        "alice@example.com",
+        [child_compact, child_dashed],
+        LEVEL_READ,
+        _DashedKeyPermissionStore(),  # type: ignore[arg-type]
+        _DashedParentConversationStore(),  # type: ignore[arg-type]
+    )
+    assert allowed == {child_compact, child_dashed}

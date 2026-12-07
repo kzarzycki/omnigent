@@ -855,3 +855,40 @@ async def test_filter_accessible_sessions_handles_mixed_uuid_spellings(
                 assert actual == expected, (
                     f"mismatch for user={user} level={level} candidates={candidates}"
                 )
+
+
+async def test_project_families_passes_include_detail_blobs_false(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``project_families`` requests summary family rows with ``include_detail_blobs=False``."""
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.session_families import project_families
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    owner = "owner@example.com"
+    permissions.ensure_user(owner)
+
+    source = conversations.create_conversation(title="source")
+    sibling = conversations.create_conversation(title="sibling")
+    permissions.grant(owner, source.id, LEVEL_OWNER)
+    permissions.grant(owner, sibling.id, LEVEL_OWNER)
+    conversations.add_new_sibling(source.id, sibling.id, user_id=owner)
+    refreshed = conversations.get_conversation(source.id)
+    assert refreshed is not None and refreshed.family_id is not None
+
+    seen_flags: list[bool | None] = []
+    original = conversations.get_session_families
+
+    def _spy(family_ids: list[str], *, include_detail_blobs: bool = True) -> dict[str, Any]:
+        seen_flags.append(include_detail_blobs)
+        return original(family_ids, include_detail_blobs=include_detail_blobs)
+
+    monkeypatch.setattr(conversations, "get_session_families", _spy)
+    rows, families = project_families(conversations, permissions, [refreshed], owner, expand=True)
+    assert seen_flags == [False]
+    assert {row.id for row in rows} == {source.id, sibling.id}
+    assert source.id in families and sibling.id in families

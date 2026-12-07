@@ -13,6 +13,10 @@ Run examples::
 
     # Fast acceptance sanity run with SQL-budget assertions:
     uv run --no-sync python dev/benchmarks/omnigent/bench_sessions_routes.py --quick --check
+
+    # Reproduce "before" numbers against a base commit (e.g. git merge-base HEAD mine):
+    #   tmp=$(mktemp -d) && git archive <base-sha> omnigent | tar -x -C "$tmp"
+    #   PYTHONPATH="$tmp" uv run --no-sync python dev/benchmarks/omnigent/bench_sessions_routes.py
 """
 
 from __future__ import annotations
@@ -71,6 +75,22 @@ SQL_BUDGETS: dict[str, float] = {
     "POST /v1/sessions/{coord_id}/events (external_session_status idle)": 18.0,
     "POST /v1/sessions/{child_id}/events (external_session_usage leaf)": 40.0,
 }
+
+
+async def _drain_background_tasks() -> None:
+    """Wait for route tasks and ordered live-state background writes to settle."""
+    from omnigent.server import session_live_state
+
+    current = asyncio.current_task()
+    for _ in range(10):
+        pending = [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5.0)
+        # FIFO barrier on session_live_state's single-worker executor ensures
+        # fire-and-forget status/telemetry writes finish before the next window.
+        session_live_state.submit("bench-drain", lambda: None).result(timeout=5.0)
+        if not [task for task in asyncio.all_tasks() if task is not current and not task.done()]:
+            return
 
 
 def _seed_corpus(db_path: Path, owner: str, other_user: str) -> tuple[str, str]:
@@ -378,6 +398,7 @@ async def run_benchmark(*, iterations: int = 10) -> list[RouteBenchResult]:
                         warmup.status_code,
                         warmup.text[:200],
                     )
+                    await _drain_background_tasks()
                     sql_log.clear()
                     to_thread_count = 0
                     wall_times: list[float] = []
@@ -393,6 +414,7 @@ async def run_benchmark(*, iterations: int = 10) -> list[RouteBenchResult]:
                                 resp.text[:200],
                             )
                             wall_times.append((time.perf_counter() - t0) * 1000.0)
+                            await _drain_background_tasks()
                     finally:
                         asyncio.to_thread = orig_to_thread  # type: ignore[assignment]
                     cpu_ms = (time.process_time() - cpu0) * 1000.0 / iterations
