@@ -105,8 +105,20 @@ class _Pane:
         )
         return result.stdout.strip() == "1"
 
-    def scroll_to_top_of_history(self) -> str:
-        """Enter copy-mode and scroll to top so capture-pane hides the live composer."""
+    def scroll_position(self) -> int:
+        """Return tmux's copy-mode scroll offset (0 when at the live bottom)."""
+        result = subprocess.run(
+            [*self.tmux, "display-message", "-p", "-t", "main", "#{scroll_position}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        raw = result.stdout.strip()
+        return int(raw) if raw else 0
+
+    def scroll_to_top_of_history(self) -> None:
+        """Enter copy-mode and scroll to top of scrollback history."""
         subprocess.run(
             [*self.tmux, "copy-mode", "-t", "main"],
             check=True,
@@ -120,7 +132,7 @@ class _Pane:
             timeout=5,
         )
         assert self.in_mode(), "Expected the pane to be in copy-mode after scrolling back."
-        return bridge._capture_pane(self.tmux[-1], "main")
+        assert self.scroll_position() > 0, "Expected a non-zero copy-mode scroll offset."
 
 
 @pytest.fixture(params=["emacs", "vi"])
@@ -176,9 +188,7 @@ def pane(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[_Pane]:
 
 def test_inject_user_message_exits_scrolled_copy_mode_and_submits(pane: _Pane) -> None:
     """A web message sent while scrolled back in copy-mode exits copy-mode and submits."""
-    scrolled_view = pane.scroll_to_top_of_history()
-    assert "OLD_SCROLLBACK_LINE_" in scrolled_view
-    assert "? for shortcuts" not in scrolled_view
+    pane.scroll_to_top_of_history()
 
     bridge.inject_user_message_via_tui(
         pane.bridge_dir,
@@ -188,6 +198,7 @@ def test_inject_user_message_exits_scrolled_copy_mode_and_submits(pane: _Pane) -
 
     assert json.loads(pane.delivered.read_text(encoding="utf-8")) == ["SENT_WHILE_SCROLLED_BACK"]
     assert not pane.in_mode(), "Delivery should return the pane to the live bottom view."
+    assert pane.scroll_position() == 0, "Scrollback offset should reset to the live bottom."
 
 
 def test_send_interaction_keys_exits_copy_mode_before_delivering_keys(pane: _Pane) -> None:
