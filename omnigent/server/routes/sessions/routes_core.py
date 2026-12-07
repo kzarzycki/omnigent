@@ -5103,7 +5103,8 @@ def register_core_routes(
             updated = update_result.conversation
             effort_changed = update_result.reasoning_effort_changed
         else:
-            assert conv is not None
+            if conv is None:
+                raise _session_not_found()
             updated = conv
             effort_changed = False
         saved = live_change.position() if live_change is not None else 0

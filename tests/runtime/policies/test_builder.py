@@ -2201,6 +2201,17 @@ def test_load_session_usage_tree_matches_full_tree_and_paginates(
     assert builder_mod.ancestor_ids_from_tree(nodes_light, grandchild.id) == [child.id, root.id]
     assert {n.id for n in nodes_light} == {n.id for n in nodes_full}
 
+    # Stale root hint (e.g. session belongs to a different tree) must re-resolve from the DB.
+    unrelated = conversation_store.create_conversation()
+    conversation_store.set_session_usage(
+        unrelated.id, {"input_tokens": 999, "output_tokens": 9, "total_cost_usd": 99.0}
+    )
+    stale_usage, stale_nodes = builder_mod.load_session_usage_and_spawn_tree(
+        child.id, conversation_store, root_conversation_id=unrelated.id
+    )
+    assert stale_usage == usage_full
+    assert {n.id for n in stale_nodes} == {n.id for n in nodes_full}
+
     # Custom store without list_spawn_tree_usage falls back cleanly to load_session_tree.
     class _LegacyStore:
         def get_conversation(self, cid: str):

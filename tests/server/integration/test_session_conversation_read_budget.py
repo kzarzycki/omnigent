@@ -556,8 +556,10 @@ async def test_subscriptions_list_stays_within_sql_and_checkout_budget(
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     owner = "owner@example.com"
     other = "other@example.com"
+    admin = "admin@example.com"
     permissions.ensure_user(owner)
     permissions.ensure_user(other)
+    permissions.ensure_user(admin, is_admin=True)
     agent = agents.create(
         agent_id="9f12a7b4c3d841a08e6e21c012345678", name="sub-agent", bundle_location="unused"
     )
@@ -610,8 +612,14 @@ async def test_subscriptions_list_stays_within_sql_and_checkout_budget(
             resp = await auth_client.get(
                 f"/v1/sessions/{watcher.id}/subscriptions?limit=100", headers=headers
             )
+        # Admin caller bypasses grant lookup; route must still return 404 for a missing subscriber.
+        missing_resp = await auth_client.get(
+            "/v1/sessions/ffffffffffffffffffffffffffffffff/subscriptions",
+            headers={"X-Forwarded-Email": admin},
+        )
 
     assert resp.status_code == 200, resp.text
+    assert missing_resp.status_code == 404, missing_resp.text
     body = resp.json()
     returned = {item["session_id"]: item.get("quiet_seconds") for item in body["data"]}
     assert returned == expected_targets
@@ -623,6 +631,7 @@ async def test_subscriptions_list_stays_within_sql_and_checkout_budget(
 async def test_patch_session_and_fast_json_routes_preserve_headers_and_schema(
     client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Fast JSON serialization and PATCH consolidation preserve exact response
@@ -630,6 +639,7 @@ async def test_patch_session_and_fast_json_routes_preserve_headers_and_schema(
     and bounded SQL queries (including skipping redundant writes on label-only PATCH).
     """
     from omnigent.server.schemas import SessionResponse
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     agent = await create_test_agent(client)
     sid = (await _create_session(client, agent["id"]))["id"]
@@ -659,6 +669,19 @@ async def test_patch_session_and_fast_json_routes_preserve_headers_and_schema(
     assert items_resp.status_code == 200, items_resp.text
     assert items_resp.json()["object"] == "list"
 
+    # Spy on update_conversation_with_changes so label-only skip is directly verified.
+    update_calls = 0
+    original_update = SqlAlchemyConversationStore.update_conversation_with_changes
+
+    def _counting_update(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal update_calls
+        update_calls += 1
+        return original_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "update_conversation_with_changes", _counting_update
+    )
+
     # Label-only PATCH skips update_conversation_with_changes and stays within SQL budget.
     with _capture_sql(db_uri) as label_sql:
         patch_resp = await client.patch(
@@ -668,16 +691,19 @@ async def test_patch_session_and_fast_json_routes_preserve_headers_and_schema(
     assert patch_resp.status_code == 200, patch_resp.text
     parsed = SessionResponse.model_validate(patch_resp.json())
     assert parsed.labels.get("status.line") == "working"
-    # No UPDATE conversations statement on a label-only PATCH.
-    conv_updates = [s for s in label_sql if s.lstrip().upper().startswith("UPDATE CONVERSATIONS")]
-    assert conv_updates == [], (
-        f"label-only PATCH unexpectedly updated conversations: {conv_updates}"
-    )
+    assert update_calls == 0, "label-only PATCH must skip update_conversation_with_changes"
     assert len(label_sql) <= 25, f"label-only PATCH ran {len(label_sql)} SQL statements"
+
+    # Title PATCH still invokes update_conversation_with_changes exactly once.
+    title_resp = await client.patch(f"/v1/sessions/{sid}", json={"title": "renamed"})
+    assert title_resp.status_code == 200, title_resp.text
+    assert SessionResponse.model_validate(title_resp.json()).title == "renamed"
+    assert update_calls == 1
 
 
 async def test_latest_assistant_text_from_store_scans_incrementally(
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``_latest_assistant_text_from_store`` reads a small initial batch first and
@@ -767,3 +793,65 @@ async def test_latest_assistant_text_from_store_scans_incrementally(
         _latest_assistant_text_from_store(store, conv.id, stop_at_user_message=False)
         == "first reply"
     )
+
+    # Case 5: scan stops at _EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT without reading past the cap.
+    from omnigent.server.routes._sessions import helpers as session_helpers
+
+    monkeypatch.setattr(session_helpers, "_EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT", 12)
+    assert _latest_assistant_text_from_store(store, conv.id, stop_at_user_message=False) is None
+
+
+async def test_filter_accessible_sessions_handles_mixed_uuid_spellings(
+    db_uri: str,
+) -> None:
+    """
+    ``filter_accessible_sessions`` matches ``check_session_access`` on real SQLite
+    stores when candidates use dashed, compact, or mixed UUID spellings.
+    """
+    import uuid
+
+    from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+    from omnigent.server.permissions import check_session_access, filter_accessible_sessions
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    owner = "owner@example.com"
+    stranger = "stranger@example.com"
+    permissions.ensure_user(owner)
+    permissions.ensure_user(stranger)
+
+    root = conversations.create_conversation(title="root")
+    child = conversations.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title="child"
+    )
+    grandchild = conversations.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, title="grandchild"
+    )
+    other = conversations.create_conversation(title="other")
+    permissions.grant(owner, root.id, LEVEL_OWNER)
+    permissions.grant(stranger, other.id, LEVEL_OWNER)
+
+    dashed_root = str(uuid.UUID(root.id))
+    dashed_child = str(uuid.UUID(child.id))
+    dashed_grandchild = str(uuid.UUID(grandchild.id))
+    dashed_other = str(uuid.UUID(other.id))
+
+    for candidates in (
+        [dashed_root, dashed_child, dashed_grandchild, dashed_other],
+        [dashed_root, root.id, dashed_child, grandchild.id, other.id],
+    ):
+        for user in (owner, stranger):
+            for level in (LEVEL_READ, LEVEL_EDIT):
+                expected = {
+                    cid
+                    for cid in candidates
+                    if check_session_access(user, cid, level, permissions, conversations)
+                }
+                actual = filter_accessible_sessions(
+                    user, candidates, level, permissions, conversations
+                )
+                assert actual == expected, (
+                    f"mismatch for user={user} level={level} candidates={candidates}"
+                )

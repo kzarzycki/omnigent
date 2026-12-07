@@ -444,3 +444,36 @@ def test_list_spawn_tree_usage_paginates_and_includes_archived(
     assert by_id[root.id].parent_conversation_id is None
     assert by_id[child_a.id].parent_conversation_id == root.id
     assert by_id[child_b.id].session_usage["total_cost_usd"] == 3.0
+
+
+def test_list_spawn_tree_usage_paginates_on_split_db(tmp_path: Any) -> None:
+    """Split-DB pagination of ``list_spawn_tree_usage`` advances ``after`` without repeats."""
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'omnigent.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}",
+    )
+    root = store.create_conversation()
+    child_a = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    child_b = store.create_conversation(kind="sub_agent", parent_conversation_id=child_a.id)
+    store.set_session_usage(root.id, {"total_cost_usd": 1.25})
+    store.set_session_usage(child_a.id, {"total_cost_usd": 2.5})
+    store.set_session_usage(child_b.id, {"total_cost_usd": 3.75})
+    store.update_conversation(child_b.id, archived=True)
+
+    seen_ids: list[str] = []
+    after: str | None = None
+    pages = 0
+    while True:
+        page = store.list_spawn_tree_usage(root.id, limit=1, after=after)
+        pages += 1
+        assert pages <= 5, "split-DB cursor pagination did not advance"
+        seen_ids.extend(node.id for node in page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    assert len(seen_ids) == 3
+    assert set(seen_ids) == {root.id, child_a.id, child_b.id}
+    by_id = {node.id: node for node in store.list_spawn_tree_usage(root.id, limit=10).data}
+    assert by_id[child_b.id].parent_conversation_id == child_a.id
+    assert by_id[child_b.id].session_usage["total_cost_usd"] == 3.75

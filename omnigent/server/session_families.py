@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Mapping
 from itertools import batched
@@ -170,12 +171,14 @@ def project_families(
         )
     )
     if family_ids:
-        try:
-            members_by_family = conversations.get_session_families(
-                family_ids, include_detail_blobs=False
-            )
-        except TypeError:
-            members_by_family = conversations.get_session_families(family_ids)
+        get_families = conversations.get_session_families
+        params = inspect.signature(get_families).parameters
+        if "include_detail_blobs" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            members_by_family = get_families(family_ids, include_detail_blobs=False)
+        else:
+            members_by_family = get_families(family_ids)
     else:
         members_by_family = {}
     member_owners = owned_ids(

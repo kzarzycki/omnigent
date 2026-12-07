@@ -16,6 +16,12 @@ from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, RESERVED_USER_PUBLIC
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import normalize_uuid
+
+
+def _canonical_session_id(conversation_id: str) -> str:
+    """Return compact UUID hex when parseable, otherwise preserve the raw identifier."""
+    return normalize_uuid(conversation_id) or conversation_id
 
 
 def conversation_parent_id(
@@ -74,11 +80,20 @@ def filter_accessible_sessions(
             )
         }
 
+    canonical_by_input = {cid: _canonical_session_id(cid) for cid in unique_ids}
+    canonical_ids = list(dict.fromkeys(canonical_by_input.values()))
+
     known_parents: dict[str, str | None] = {}
     missing: set[str] = set()
-    frontier: list[str] = list(unique_ids)
+    frontier: list[str] = list(canonical_ids)
     while frontier:
-        fetched = conversation_parent_ids(conversation_store, frontier)
+        raw_fetched = conversation_parent_ids(conversation_store, frontier)
+        fetched = {
+            _canonical_session_id(cid): (
+                _canonical_session_id(parent_id) if parent_id is not None else None
+            )
+            for cid, parent_id in raw_fetched.items()
+        }
         next_frontier: list[str] = []
         seen_next: set[str] = set()
         for cid in frontier:
@@ -98,7 +113,7 @@ def filter_accessible_sessions(
         frontier = next_frontier
 
     root_by_cid: dict[str, str] = {}
-    for cid in unique_ids:
+    for cid in canonical_ids:
         if cid in missing:
             continue
         cur = cid
@@ -119,19 +134,18 @@ def filter_accessible_sessions(
     top_level_ids = list(dict.fromkeys(root_by_cid.values()))
     grants_by_root: dict[str, list[SessionPermission]] = {}
     for batch in batched(top_level_ids, 500):
-        grants_by_root.update(permission_store.list_for_sessions(list(batch)))
+        for root_key, grants in permission_store.list_for_sessions(list(batch)).items():
+            grants_by_root[_canonical_session_id(root_key)] = grants
 
     allowed_roots: set[str] = set()
     for root_id in top_level_ids:
         user_level: int | None = None
         public_level: int | None = None
         for grant in grants_by_root.get(root_id, ()):
-            grant_user = getattr(grant, "user_id", None)
-            grant_level = getattr(grant, "level", None)
-            if grant_user == user_id:
-                user_level = grant_level
-            elif grant_user == RESERVED_USER_PUBLIC:
-                public_level = grant_level
+            if grant.user_id == user_id:
+                user_level = grant.level
+            elif grant.user_id == RESERVED_USER_PUBLIC:
+                public_level = grant.level
         if resolved_allows(
             ResolvedAccess(
                 is_admin=False,
@@ -142,7 +156,11 @@ def filter_accessible_sessions(
         ):
             allowed_roots.add(root_id)
 
-    return {cid for cid, root_id in root_by_cid.items() if root_id in allowed_roots}
+    return {
+        cid
+        for cid, canonical_id in canonical_by_input.items()
+        if root_by_cid.get(canonical_id) in allowed_roots
+    }
 
 
 def check_session_access(
