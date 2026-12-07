@@ -85,6 +85,7 @@ from omnigent.harnesses.antigravity_native.rpc import (
     ColdStartPortLog,
     _candidate_agy_rpc_ports,
     _conversation_matches,
+    _preferred_ports_for_session,
     get_all_cascade_trajectories,
     get_available_models,
     get_trajectory_steps,
@@ -162,6 +163,15 @@ _DEFAULT_ROTATION_INTERVAL_S = 3.0
 # launcher placeholder. Coarse like the rotation interval: each scan does a
 # pane-scoped port resolve plus a ``GetAllCascadeTrajectories`` fetch.
 _PLACEHOLDER_RECOVERY_INTERVAL_S = 3.0
+
+# Consecutive ``httpx.ConnectError`` failures in :func:`_poll_loop` before
+# re-resolving the live connect-RPC port (and re-upgrading to streaming once a
+# new port is bound).
+_POLL_CONNECT_ERROR_REBIND_THRESHOLD = 3
+
+# Upper bound for exponential backoff sleep in :func:`_poll_loop` while no live
+# connect-RPC port can be resolved (prevents dead-port log/CPU spin).
+_POLL_DEAD_PORT_MAX_BACKOFF_S = 2.0
 
 # Backoff between connect-stream re-entries in :func:`_stream_loop`. In steady
 # state the re-opened stream blocks awaiting frames, so this delay is paid only
@@ -907,21 +917,34 @@ def _resolve_cascade_id(bridge_dir: Path) -> str | None:
     return state.conversation_id
 
 
-def _resolve_rpc_port(cascade_id: str) -> int | None:
+def _resolve_rpc_port(
+    cascade_id: str,
+    *,
+    bridge_dir: Path | None = None,
+) -> int | None:
     """
     Return the agy connect-RPC port that hosts ``cascade_id``, or ``None``.
 
-    Mirrors :func:`omnigent.harnesses.antigravity_native.rpc.resolve_language_server_port`'s
-    port-first discipline: enumerate every live agy connect-RPC port and bind the
-    one whose ``GetConversationMetadata`` confirms it hosts this cascade id. A
-    recycled/foreign port (a different live agy) is rejected because it cannot
-    echo this id.
+    When *bridge_dir* is provided, prefers the session's active tmux pane /
+    ``bridge_dir``-scoped newest ``agy`` PID / newest launch log before falling
+    back to :func:`_candidate_agy_rpc_ports`. Every candidate is confirmed via
+    ``GetConversationMetadata`` so a recycled or foreign port is never bound.
 
     :param cascade_id: agy cascade id (equal to the conversation id) to locate.
+    :param bridge_dir: Optional bridge directory for session-scoped preference.
     :returns: A validated connect-RPC port hosting ``cascade_id``, or ``None``
         when no running agy could be matched yet.
     """
+    tried: set[int] = set()
+    if bridge_dir is not None:
+        for port in _preferred_ports_for_session(bridge_dir=bridge_dir):
+            tried.add(port)
+            if _conversation_matches(port, cascade_id):
+                return port
     for port in _candidate_agy_rpc_ports():
+        if port in tried:
+            continue
+        tried.add(port)
         if _conversation_matches(port, cascade_id):
             return port
     return None
@@ -1071,7 +1094,7 @@ async def _discover(
             if cascade_id is not None and on_adopted is not None:
                 await on_adopted(cascade_id)
         if cascade_id is not None:
-            port = await asyncio.to_thread(_resolve_rpc_port, cascade_id)
+            port = await asyncio.to_thread(_resolve_rpc_port, cascade_id, bridge_dir=bridge_dir)
             if port is not None:
                 _logger.info(
                     "agy RPC reader bound: bridge_dir=%s cascade=%s port=%s",
@@ -1093,6 +1116,7 @@ async def _watch_for_rotation(
     skip_cascade_ids: frozenset[str],
     on_rotation: Callable[[str], None],
     on_quiescent: Callable[[], Awaitable[None]] | None = None,
+    get_port: Callable[[], int] | None = None,
 ) -> None:
     """
     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
@@ -1140,8 +1164,9 @@ async def _watch_for_rotation(
     idle_ticks = 0
     while True:
         await _sleep(interval_s)
+        active_port = get_port() if get_port is not None else port
         try:
-            body = await asyncio.to_thread(get_all_cascade_trajectories, port)
+            body = await asyncio.to_thread(get_all_cascade_trajectories, active_port)
         except httpx.ConnectError as exc:
             # Connection refused is benign here: the agy port is gone because the
             # terminal is being torn down / rotated / shut down before this
@@ -1152,7 +1177,7 @@ async def _watch_for_rotation(
                 "(port likely gone during teardown); retrying: "
                 "bound_cascade=%s port=%s error=%r",
                 bound_cascade_id,
-                port,
+                active_port,
                 exc,
             )
             continue
@@ -1161,7 +1186,7 @@ async def _watch_for_rotation(
                 "agy rotation detector: GetAllCascadeTrajectories failed; retrying: "
                 "bound_cascade=%s port=%s error=%r",
                 bound_cascade_id,
-                port,
+                active_port,
                 exc,
             )
             continue
@@ -1371,44 +1396,53 @@ async def supervise_reader(
         # a stream blocked mid-read is interrupted by ``_on_rotation``'s cancel.
         return should_stop() or bool(rotation_holder)
 
+    async def _rebind_port() -> int | None:
+        return await asyncio.to_thread(_resolve_rpc_port, cascade_id, bridge_dir=bridge_dir)
+
     async def _run_body() -> None:
         # STREAM-primary (Task T-D): consume the connect server-stream for live
         # ``output_text_delta`` typing parity. On a stream error (transport
         # ``httpx.HTTPError`` or a connect-trailer ``AntigravityRpcError``) fall
         # back to the committed-only poll loop — graceful degradation to Phase-1
-        # behaviour — rather than letting the error kill the reader. The shared
-        # ``state`` makes the fallback idempotent against whatever the stream
-        # already delivered. Both paths consult ``_body_should_stop`` so a detected
-        # rotation ends them cooperatively; a rotation that lands while the stream
-        # is blocked instead cancels this task.
-        try:
-            await _stream_loop(
-                port=port,
-                cascade_id=cascade_id,
-                client=client,
-                session_id=session_id,
-                on_pending_interaction=on_pending_interaction,
-                state=state,
-                stop=_body_should_stop,
-            )
-        except (httpx.HTTPError, AntigravityRpcError) as exc:
-            _logger.warning(
-                "agy RPC reader stream failed; falling back to poll (committed-only, "
-                "no live deltas): cascade=%s port=%s error=%r",
-                cascade_id,
-                port,
-                exc,
-            )
-            await _poll_loop(
-                port=port,
-                cascade_id=cascade_id,
-                client=client,
-                session_id=session_id,
-                on_pending_interaction=on_pending_interaction,
-                state=state,
-                poll_interval_s=poll_interval_s,
-                stop=_body_should_stop,
-            )
+        # behaviour — rather than letting the error kill the reader. When the
+        # bound port dies, ``_poll_loop`` re-resolves the live port and returns
+        # it so this loop re-upgrades back to ``_stream_loop`` with the same
+        # ``state`` (preserving ``state.seen`` to prevent duplicate posts).
+        while True:
+            active_port = state.port
+            try:
+                await _stream_loop(
+                    port=active_port,
+                    cascade_id=cascade_id,
+                    client=client,
+                    session_id=session_id,
+                    on_pending_interaction=on_pending_interaction,
+                    state=state,
+                    stop=_body_should_stop,
+                )
+                return
+            except (httpx.HTTPError, AntigravityRpcError) as exc:
+                _logger.warning(
+                    "agy RPC reader stream failed; falling back to poll (committed-only, "
+                    "no live deltas): cascade=%s port=%s error=%r",
+                    cascade_id,
+                    active_port,
+                    exc,
+                )
+                rebound_port = await _poll_loop(
+                    port=active_port,
+                    cascade_id=cascade_id,
+                    client=client,
+                    session_id=session_id,
+                    on_pending_interaction=on_pending_interaction,
+                    state=state,
+                    poll_interval_s=poll_interval_s,
+                    stop=_body_should_stop,
+                    resolve_port=_rebind_port,
+                )
+                if rebound_port is None:
+                    return
+                state.port = rebound_port
 
     body_task = asyncio.create_task(_run_body(), name="antigravity-reader-body")
     body_holder.append(body_task)
@@ -1423,6 +1457,7 @@ async def supervise_reader(
             skip_cascade_ids=skip_cascade_ids,
             on_rotation=_on_rotation,
             on_quiescent=_close_turn_if_stranded,
+            get_port=lambda: state.port,
         ),
         name="antigravity-rotation-detector",
     )
@@ -1772,7 +1807,9 @@ async def _poll_loop(
     state: _ReaderState,
     poll_interval_s: float,
     stop: StopPredicate,
-) -> None:
+    resolve_port: Callable[[], Awaitable[int | None]] | None = None,
+    connect_error_rebind_threshold: int = _POLL_CONNECT_ERROR_REBIND_THRESHOLD,
+) -> int | None:
     """
     Poll ``GetCascadeTrajectorySteps`` and mirror new committed steps.
 
@@ -1783,7 +1820,12 @@ async def _poll_loop(
 
     A poll failure — ``httpx.HTTPError`` (transport AND non-2xx) or ``ValueError``
     (a non-JSON 200 body) — is logged and swallowed so a transient fault never
-    kills the loop; the next poll recovers.
+    kills the loop; the next poll recovers. After *connect_error_rebind_threshold*
+    consecutive ``httpx.ConnectError`` failures, invokes *resolve_port* (when
+    supplied) to re-discover a live ``agy`` port instead of spinning forever on a
+    dead port. When a live port is found, updates ``state.port``, clears the cached
+    model catalog, and returns the new port so the caller can re-upgrade back to
+    :func:`_stream_loop`.
 
     :param port: Validated connect-RPC port.
     :param cascade_id: agy cascade id (equal to the conversation id).
@@ -1794,12 +1836,90 @@ async def _poll_loop(
     :param state: Per-run shared trackers (de-dup, turn, interactions).
     :param poll_interval_s: Seconds between polls.
     :param stop: Predicate consulted once per iteration; ``True`` exits.
-    :returns: None.
+    :param resolve_port: Optional async port re-resolver called after consecutive
+        ``httpx.ConnectError`` failures.
+    :param connect_error_rebind_threshold: Number of consecutive
+        ``httpx.ConnectError`` failures before re-resolving the port.
+    :returns: A newly resolved live port to re-upgrade to streaming, or ``None``
+        when ``stop`` ends the loop.
     """
+    threshold = max(1, connect_error_rebind_threshold)
+    consecutive_connect_errors = 0
+    port_lost = False
+    rebind_misses = 0
+
     while not stop():
+        if port_lost and resolve_port is not None:
+            new_port = await resolve_port()
+            if new_port is not None:
+                state.port = new_port
+                state.model_catalog = None
+                _logger.info(
+                    "agy RPC reader re-resolved live port after loss; re-upgrading to stream: "
+                    "cascade=%s old_port=%s new_port=%s",
+                    cascade_id,
+                    port,
+                    new_port,
+                )
+                return new_port
+            rebind_misses += 1
+            _logger.debug(
+                "agy RPC reader waiting for live port: cascade=%s dead_port=%s attempts=%d",
+                cascade_id,
+                port,
+                rebind_misses,
+            )
+            backoff_s = min(
+                max(poll_interval_s, _POLL_DEAD_PORT_MAX_BACKOFF_S),
+                poll_interval_s * (2 ** min(rebind_misses - 1, 4)),
+            )
+            await _sleep(backoff_s)
+            continue
+
         try:
             steps = await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
+        except httpx.ConnectError as exc:
+            consecutive_connect_errors += 1
+            _logger.warning(
+                "agy RPC reader poll failed (connect error %d/%d); retrying: "
+                "cascade=%s port=%s error=%r",
+                consecutive_connect_errors,
+                threshold,
+                cascade_id,
+                port,
+                exc,
+            )
+            if resolve_port is not None and consecutive_connect_errors >= threshold:
+                new_port = await resolve_port()
+                if new_port is not None and new_port != port:
+                    state.port = new_port
+                    state.model_catalog = None
+                    _logger.info(
+                        "agy RPC reader re-resolved live port; re-upgrading to stream: "
+                        "cascade=%s old_port=%s new_port=%s",
+                        cascade_id,
+                        port,
+                        new_port,
+                    )
+                    return new_port
+                if new_port is not None:
+                    # Resolver still points at the same port; stay in poll mode
+                    # rather than ping-ponging back to a failing stream.
+                    consecutive_connect_errors = 0
+                    await _sleep(poll_interval_s)
+                    continue
+                port_lost = True
+                rebind_misses = 1
+                _logger.warning(
+                    "agy RPC reader lost port %s and found no live replacement yet; "
+                    "backing off re-discovery: cascade=%s",
+                    port,
+                    cascade_id,
+                )
+            await _sleep(poll_interval_s)
+            continue
         except httpx.HTTPError as exc:
+            consecutive_connect_errors = 0
             _logger.warning(
                 "agy RPC reader poll failed (transport/status); retrying: "
                 "cascade=%s port=%s error=%r",
@@ -1810,6 +1930,7 @@ async def _poll_loop(
             await _sleep(poll_interval_s)
             continue
         except ValueError as exc:
+            consecutive_connect_errors = 0
             # A 2xx whose body was not valid JSON. Treat as transient like an
             # HTTP error: log and keep polling rather than crash the loop.
             _logger.warning(
@@ -1821,6 +1942,8 @@ async def _poll_loop(
             )
             await _sleep(poll_interval_s)
             continue
+
+        consecutive_connect_errors = 0
 
         if state.resume_watermark_pending and steps:
             steps = await _seed_resume_state_from_snapshot(
@@ -1842,6 +1965,7 @@ async def _poll_loop(
             )
 
         await _sleep(poll_interval_s)
+    return None
 
 
 async def _stream_loop(

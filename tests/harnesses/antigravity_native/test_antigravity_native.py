@@ -543,6 +543,46 @@ async def test_launch_and_record_advertises_tmux_target_when_pane_exposed(
     assert info == {"socket_path": "/tmp/agy/tmux.sock", "tmux_target": "main"}
 
 
+async def test_launch_and_record_reaps_stale_processes_before_clearing_bridge_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CLI relaunch reaps prior agy/tmux BEFORE clear_bridge_state deletes tmux.json."""
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    order: list[tuple[str, str | None]] = []
+    orig_clear = _mod.clear_bridge_state
+
+    def _spy_reap(
+        _bridge_dir: Path,
+        *,
+        conversation_id: str | None = None,
+        **_kwargs: object,
+    ) -> object:
+        order.append(("reap", conversation_id))
+        return None
+
+    def _spy_clear(bridge_dir: Path) -> None:
+        order.append(("clear", None))
+        orig_clear(bridge_dir)
+
+    monkeypatch.setattr(_mod, "reap_stale_antigravity_processes", _spy_reap)
+    monkeypatch.setattr(_mod, "clear_bridge_state", _spy_clear)
+
+    async with _mock_client(_terminal_launch_handler_with_pane) as client:
+        await _mod._launch_and_record(
+            client,
+            session_id="conv_reap_cli",
+            bridge_id="bridge_reap_cli",
+            conversation_id="cli-resume-uuid",
+            resume=True,
+            antigravity_args=(),
+            command="agy",
+            model=None,
+            startup_progress=None,
+        )
+
+    assert order == [("reap", "cli-resume-uuid"), ("clear", None)]
+
+
 # ---------------------------------------------------------------------------
 # _launch_is_headless — attended vs unattended signal (phase 4 task 1)
 # ---------------------------------------------------------------------------
