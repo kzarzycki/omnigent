@@ -357,6 +357,7 @@ def test_attach_log_bridge_covers_non_propagating_loggers_without_duplication(
     monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: exporter)
 
     omnigent_logger = logging.getLogger("omnigent")
+    ui_sdk_logger = logging.getLogger("omnigent_ui_sdk")
     uvicorn_logger = logging.getLogger("uvicorn")
     uvicorn_error = logging.getLogger("uvicorn.error")
     uvicorn_access = logging.getLogger("uvicorn.access")
@@ -364,12 +365,21 @@ def test_attach_log_bridge_covers_non_propagating_loggers_without_duplication(
 
     saved = [
         (logger, logger.propagate, logger.level)
-        for logger in (root_logger, omnigent_logger, uvicorn_logger, uvicorn_error, uvicorn_access)
+        for logger in (
+            root_logger,
+            omnigent_logger,
+            ui_sdk_logger,
+            uvicorn_logger,
+            uvicorn_error,
+            uvicorn_access,
+        )
     ]
     try:
         root_logger.setLevel(logging.INFO)
         omnigent_logger.setLevel(logging.INFO)
         omnigent_logger.propagate = False
+        ui_sdk_logger.setLevel(logging.INFO)
+        ui_sdk_logger.propagate = False
         uvicorn_logger.setLevel(logging.INFO)
         uvicorn_logger.propagate = False
         uvicorn_error.setLevel(logging.INFO)
@@ -378,6 +388,10 @@ def test_attach_log_bridge_covers_non_propagating_loggers_without_duplication(
         uvicorn_access.propagate = False
 
         telemetry.init("omni-server")
+        # Immediately after init(), non-propagating package loggers already export.
+        logging.getLogger("omnigent.server.early").info("omnigent-early-record")
+        logging.getLogger("omnigent_ui_sdk.early").info("ui-sdk-early-record")
+
         # Re-attaching after uvicorn's dictConfig covers uvicorn.* without duplicates.
         telemetry.attach_log_bridge(("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"))
 
@@ -406,6 +420,8 @@ def test_attach_log_bridge_covers_non_propagating_loggers_without_duplication(
         for record in exporter.get_finished_logs()
     ]
     for body in (
+        "omnigent-early-record",
+        "ui-sdk-early-record",
         "omnigent-record",
         "uvicorn-error-via-parent",
         "uvicorn-access-record",
