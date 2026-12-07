@@ -62,7 +62,7 @@ PASSKEYS_OFF_MESSAGE = (
 
 
 def passkeys_allowed(environ: dict[str, str] | None = None) -> bool:
-    """Whether this server offers passkey approval and enrolment, from :data:`APPROVAL_STEP_UP_ENV`.
+    """Whether passkey approval and enrolment are on, from :data:`APPROVAL_STEP_UP_ENV`.
 
     :param environ: The environment to read, ``os.environ`` when ``None``.
     :returns: ``False`` when it is ``oidc``, ``True`` when unset or blank.

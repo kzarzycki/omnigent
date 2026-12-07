@@ -583,6 +583,7 @@ def test_approval_step_up_cannot_enrol_a_passkey(oidc: _OidcHarness) -> None:
     oidc.client.post(f"/v1/approvals/requests/{req_id}/deny")
     future.result(timeout=5)
 
+
 def _seed_passkey(broker: ApprovalBroker, user: str) -> VirtualPasskey:
     """Store a passkey for *user* through the WebAuthn service, bypassing the enrolment routes."""
     passkey = VirtualPasskey(name="Phone")
@@ -864,6 +865,25 @@ def test_step_up_ticket_expires() -> None:
             ticket.id, identity=_ALICE, auth_time=int(time.time()), browser_secret="b"
         )
     with pytest.raises(StepUpError):
+        service.consume(
+            ticket.id,
+            user_id=_ALICE,
+            purpose="passkey_enrol",
+            binding=binding,
+            browser_secret="b",
+        )
+
+
+def test_step_up_ticket_needs_an_auth_time() -> None:
+    """A ticket is never verified without auth_time, whatever its caller checked first."""
+    service = StepUpService()
+    binding = passkey_enrol_binding(_ALICE)
+    ticket = service.begin(
+        user_id=_ALICE, purpose="passkey_enrol", binding=binding, browser_secret="b"
+    )
+    with pytest.raises(StepUpError, match="did not report when"):
+        service.record_oidc_reauth(ticket.id, identity=_ALICE, auth_time=None, browser_secret="b")
+    with pytest.raises(StepUpError, match="has not completed"):
         service.consume(
             ticket.id,
             user_id=_ALICE,
