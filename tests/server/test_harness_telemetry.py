@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 import pytest
 
 from omnigent.host.frames import CAP_HARNESS_TELEMETRY
@@ -239,3 +240,121 @@ def test_unknown_defaults_and_include_keys_warn_and_are_ignored(
     for name in ("'traces'", "capture_content is not true/false", "'repos'", "'spans'"):
         assert name in warnings
     assert "include.omnigent_logs is not a mapping" in warnings
+
+
+class _CountingStore:
+    """Conversation store wrapper counting session reads."""
+
+    def __init__(self, store: SqlAlchemyConversationStore) -> None:
+        self.store = store
+        self.reads = 0
+
+    def get_conversation(self, conversation_id: str):
+        self.reads += 1
+        return self.store.get_conversation(conversation_id)
+
+    def get_session_owner(self, conversation_id: str) -> str | None:
+        return self.store.get_session_owner(conversation_id)
+
+
+@pytest.fixture
+def server_export():
+    """The server's own span and log export, into memory, with its exclusion filter."""
+    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from omnigent.runtime import telemetry
+    from omnigent.server import harness_telemetry
+
+    spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(
+        SimpleSpanProcessor(telemetry._session_filtering_span_exporter(spans))
+    )
+    logger_provider = LoggerProvider()
+    logger_provider.add_log_record_processor(telemetry._session_binding_log_processor())
+    logger_provider.add_log_record_processor(
+        SimpleLogRecordProcessor(telemetry._session_filtering_log_exporter(logs))
+    )
+    handler = LoggingHandler(logger_provider=logger_provider)
+    exported_logger = logging.getLogger("tests.server_export")
+    exported_logger.addHandler(handler)
+    exported_logger.setLevel(logging.INFO)
+    harness_telemetry._export_exclusions.clear()
+    try:
+        yield tracer_provider.get_tracer("test"), exported_logger, spans, logs
+    finally:
+        exported_logger.removeHandler(handler)
+        telemetry.set_session_export_filter(None)
+        harness_telemetry._export_exclusions.clear()
+
+
+def test_the_servers_export_drops_an_excluded_sessions_spans_and_logs(
+    db_uri: str, server_config, server_export
+) -> None:
+    from omnigent.debug_logging import current_session_id_scope
+    from omnigent.runtime import telemetry
+    from omnigent.server.harness_telemetry import (
+        HARNESS_TELEMETRY_LABEL_KEY,
+        export_excluded,
+        record_host_harness_telemetry,
+    )
+
+    tracer, exported_logger, spans, logs = server_export
+    server_config(_SETTING.replace("THREAD", "conv_other"))
+    sqlalchemy_store = SqlAlchemyConversationStore(db_uri)
+    store = _CountingStore(sqlalchemy_store)
+    by_project = sqlalchemy_store.create_conversation(project_id=_PROJECT)
+    included = sqlalchemy_store.create_conversation()
+    host_off = sqlalchemy_store.create_conversation()
+    telemetry.set_session_export_filter(lambda session_id: export_excluded(session_id, store))
+    # The host's runner reported this session's repository excluded.
+    response = httpx.Response(201, json={"harness_telemetry_enabled": False})
+    record_host_harness_telemetry(host_off, response, sqlalchemy_store)
+    assert (
+        sqlalchemy_store.get_conversation(host_off.id).labels[HARNESS_TELEMETRY_LABEL_KEY] == "off"
+    )
+
+    for conv in (by_project, included, host_off):
+        for _ in range(3):
+            tracer.start_span(
+                "GET /v1/sessions/{session_id}", attributes={"session.id": conv.id}
+            ).end()
+        exported_logger.info("explicit", extra={"session_id": conv.id})
+        with current_session_id_scope(conv.id):
+            exported_logger.info("bound")
+    tracer.start_span("startup").end()
+    exported_logger.info("sign-in")
+
+    def sessions_of(records: list[dict]) -> list[str | None]:
+        return [r.get("session.id") or r.get("session_id") for r in records]
+
+    span_sessions = sessions_of(
+        [dict(span.attributes or {}) for span in spans.get_finished_spans()]
+    )
+    log_sessions = sessions_of(
+        [dict(record.log_record.attributes or {}) for record in logs.get_finished_logs()]
+    )
+    assert span_sessions == [included.id] * 3 + [None]
+    assert log_sessions == [included.id, included.id, None]
+    assert store.reads == 3  # once per session, however many records
+
+
+def test_without_a_setting_the_servers_export_drops_nothing(
+    db_uri: str, server_config, server_export
+) -> None:
+    from omnigent.runtime import telemetry
+    from omnigent.server.harness_telemetry import export_excluded
+
+    tracer, _logger, spans, _logs = server_export
+    server_config("session_recaps: true\n")
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(project_id=_PROJECT)
+    telemetry.set_session_export_filter(lambda session_id: export_excluded(session_id, store))
+
+    tracer.start_span("GET", attributes={"session.id": conv.id}).end()
+
+    assert len(spans.get_finished_spans()) == 1
