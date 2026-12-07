@@ -317,7 +317,7 @@ def _host_update(
             "current": hello.version,
             "target": target_commit,
             "command": command,
-            "current_label": hello.version,
+            "current_label": build_label(hello.commit) if hello.commit else hello.version,
             "target_label": target_commit,
         }
         changes = changes_for_host(None, hello.version, None, target_commit)

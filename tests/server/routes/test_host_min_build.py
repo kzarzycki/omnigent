@@ -326,3 +326,37 @@ def test_host_update_labels_builds_with_release_versions_from_the_changelog(
         "64ed30813",
         "v0.24.0-mine.80",
     )
+    # A tagged host, behind the deploy commit.
+    tagged = HostHelloFrame(
+        version="0.24.0.dev0", frame_protocol_version=1, name="laptop", commit="42a91b8015a0"
+    )
+    monkeypatch.setenv(_COMMIT_ENV, "64ed30813bbb")
+    update = _host_update(tagged)
+    assert update is not None
+    assert update["current_label"] == "v0.24.0-mine.80"
+    assert update["current"] == "42a91b801"
+
+
+@pytest.mark.parametrize("deploy_commit", [None, "42a91b8015a0"])
+def test_minimum_notice_labels_a_tagged_host_with_its_release_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deploy_commit: str | None
+) -> None:
+    """Below the minimum version, with or without a deploy commit, a tagged host keeps its tag."""
+    changelog = tmp_path / "changelog.json"
+    changelog.write_text(
+        json.dumps(
+            {"commits": [{"sha": "42a91b8015a0", "title": "fix: a", "version": "v0.24.0-mine.80"}]}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
+    monkeypatch.setenv(MIN_HOST_VERSION_ENV, "0.25.0")
+    if deploy_commit:
+        monkeypatch.setenv(_COMMIT_ENV, deploy_commit)
+    hello = HostHelloFrame(
+        version="0.24.0.dev0", frame_protocol_version=1, name="laptop", commit="42a91b8015a0"
+    )
+    update = _host_update(hello)
+    assert update is not None
+    assert update["current"] == "0.24.0.dev0"
+    assert update["current_label"] == "v0.24.0-mine.80"
