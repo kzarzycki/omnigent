@@ -1184,6 +1184,23 @@ def _create_otlp_log_exporter() -> LogRecordExporter:
     return GrpcOTLPLogExporter()
 
 
+_LOG_BRIDGE_NAME = "omnigent-otel-log-bridge"
+# Package loggers the CLI may stop from propagating (``setup_cli_logging``), so
+# their records reach the handlers on them, never root's.
+_PACKAGE_LOGGER_NAMES = ("omnigent", "omnigent_ui_sdk")
+
+
+def _log_bridge_targets() -> list[logging.Logger]:
+    """
+    Root plus each package logger that keeps its records from root.
+
+    The bridge sits where a record is handled, as the process log file does
+    (:func:`omnigent.process_logging.configure_process_logging`).
+    """
+    package = [logging.getLogger(name) for name in _PACKAGE_LOGGER_NAMES]
+    return [logging.getLogger(), *(logger for logger in package if not logger.propagate)]
+
+
 def _init_otel_logs() -> None:
     """
     Initialize the OpenTelemetry LoggerProvider when configured.
@@ -1231,14 +1248,14 @@ def _init_otel_logs() -> None:
         set_logger_provider(provider)
 
         handler = LoggingHandler(logger_provider=provider)
-        root_logger = logging.getLogger()
         # Mark the handler so re-init does not stack duplicates on
-        # the root logger when init() runs again after a flag reset.
-        handler.set_name("omnigent-otel-log-bridge")
-        for existing in root_logger.handlers:
-            if existing.get_name() == "omnigent-otel-log-bridge":
-                root_logger.removeHandler(existing)
-        root_logger.addHandler(handler)
+        # a logger when init() runs again after a flag reset.
+        handler.set_name(_LOG_BRIDGE_NAME)
+        for target in _log_bridge_targets():
+            for existing in list(target.handlers):
+                if existing.get_name() == _LOG_BRIDGE_NAME:
+                    target.removeHandler(existing)
+            target.addHandler(handler)
         _logs_initialized = True
     except Exception:
         _logger.exception("failed to initialize OpenTelemetry logs")

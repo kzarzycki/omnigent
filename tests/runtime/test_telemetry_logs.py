@@ -39,15 +39,16 @@ def _remove_bridge_handlers() -> None:
 
     :returns: ``None``.
     """
-    root_logger = logging.getLogger()
-    for handler in list(root_logger.handlers):
-        if handler.get_name() != _BRIDGE_NAME:
-            continue
-        provider = getattr(handler, "_logger_provider", None)
-        root_logger.removeHandler(handler)
-        if provider is not None and hasattr(provider, "shutdown"):
-            with contextlib.suppress(Exception):
-                provider.shutdown()
+    for name in ("", "omnigent", "omnigent_ui_sdk"):
+        holder = logging.getLogger(name)
+        for handler in list(holder.handlers):
+            if handler.get_name() != _BRIDGE_NAME:
+                continue
+            provider = getattr(handler, "_logger_provider", None)
+            holder.removeHandler(handler)
+            if provider is not None and hasattr(provider, "shutdown"):
+                with contextlib.suppress(Exception):
+                    provider.shutdown()
 
 
 @pytest.fixture(autouse=True)
@@ -280,3 +281,70 @@ def test_log_emitted_in_span_carries_trace_and_span_ids(
         f"log span_id {log_record.span_id:016x} does not match "
         f"span span_id {expected_span_id:016x}"
     )
+
+
+def test_the_servers_own_info_records_reach_the_log_exporter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    reset_log_state: None,
+) -> None:
+    """
+    Through the server's startup order, an ``omnigent`` INFO record is exported.
+
+    ``setup_cli_logging`` stops the ``omnigent`` logger from propagating to root,
+    then ``telemetry.init``, the server's process log and uvicorn's log config
+    follow, as ``omnigent server`` runs them.
+    """
+    import logging.config
+
+    from omnigent import cli, cli_diagnostics
+    from omnigent.process_logging import DATA_DIR_ENV_VAR, configure_process_logging
+    from tests.cli.test_cli_diagnostics import (
+        _capture_logger_snapshots,
+        _restore_logger_snapshots,
+    )
+
+    exporter = InMemoryLogRecordExporter()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(DATA_DIR_ENV_VAR, str(tmp_path / "data"))
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otlp.example.test")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "operator-chosen")
+    monkeypatch.delenv("OTEL_LOGS_EXPORTER", raising=False)
+    monkeypatch.setattr(telemetry, "_initialized", False)
+    monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: exporter)
+    for step in ("_init_otel_traces", "_init_otel_metrics", "_instrument_httpx"):
+        monkeypatch.setattr(telemetry, step, lambda *_args: None)
+    snapshots = _capture_logger_snapshots()
+    uvicorn_loggers = {
+        name: (list(logging.getLogger(name).handlers), logging.getLogger(name).propagate)
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access")
+    }
+    try:
+        cli_diagnostics.setup_cli_logging(["server"])
+        assert logging.getLogger("omnigent").propagate is False
+        telemetry.init("omni-server")
+        log_path = configure_process_logging(
+            "server",
+            logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
+        )
+        logging.config.dictConfig(cli._server_uvicorn_log_config(log_path))
+
+        logging.getLogger("omnigent.server.routes").info("served a request")
+        handler = next(
+            h for h in logging.getLogger("omnigent").handlers if h.get_name() == _BRIDGE_NAME
+        )
+        handler._logger_provider.force_flush()  # type: ignore[attr-defined]
+    finally:
+        cli_diagnostics.restore_stderr()
+        _restore_logger_snapshots(snapshots)
+        for name, (handlers, propagate) in uvicorn_loggers.items():
+            logger = logging.getLogger(name)
+            for extra in [h for h in logger.handlers if h not in handlers]:
+                logger.removeHandler(extra)
+                extra.close()
+            logger.propagate = propagate
+
+    served = [r for r in exporter.get_finished_logs() if r.log_record.body == "served a request"]
+    assert len(served) == 1
+    assert served[0].resource.attributes["service.name"] == "omni-server"
+    assert served[0].instrumentation_scope.name == "omnigent.server.routes"
