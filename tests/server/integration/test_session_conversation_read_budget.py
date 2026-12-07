@@ -531,3 +531,239 @@ async def test_health_batch_liveness_reads_share_one_checkout(
     assert resp.json()["sessions"][session.id]["host_online"] is True
 
     assert health_read[0] <= 1, f"health read took {health_read[0]} pool checkouts (max 1)"
+
+
+async def test_subscriptions_list_stays_within_sql_and_checkout_budget(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """
+    ``GET /v1/sessions/{id}/subscriptions`` must stay O(1) in SQL queries and
+    pool checkouts as target count scales (batched parent + permission reads).
+    """
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    agents = SqlAlchemyAgentStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    owner = "owner@example.com"
+    other = "other@example.com"
+    permissions.ensure_user(owner)
+    permissions.ensure_user(other)
+    agent = agents.create(
+        agent_id="9f12a7b4c3d841a08e6e21c012345678", name="sub-agent", bundle_location="unused"
+    )
+    watcher = conversations.create_conversation(agent_id=agent.id, title="watcher")
+    permissions.grant(owner, watcher.id, LEVEL_OWNER)
+
+    expected_targets: dict[str, int | None] = {}
+    for index in range(25):
+        target = conversations.create_conversation(agent_id=agent.id, title=f"t-{index}")
+        permissions.grant(owner, target.id, LEVEL_OWNER)
+        quiet = 60 if index % 3 == 0 else None
+        conversations.add_session_subscription(watcher.id, target.id, quiet_seconds=quiet)
+        expected_targets[target.id] = quiet
+    # Sub-agent children inherit permission from watcher (exercises batched parent walk).
+    for index in range(15):
+        child = conversations.create_conversation(
+            agent_id=agent.id,
+            kind="sub_agent",
+            parent_conversation_id=watcher.id,
+            title=f"child-{index}",
+        )
+        conversations.add_session_subscription(watcher.id, child.id)
+        expected_targets[child.id] = None
+    # Unaccessible target owned by another user must be filtered out.
+    foreign = conversations.create_conversation(agent_id=agent.id, title="foreign")
+    permissions.grant(other, foreign.id, LEVEL_OWNER)
+    conversations.add_session_subscription(watcher.id, foreign.id)
+
+    app = create_app(
+        agent_store=agents,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=conversations,
+        artifact_store=artifact_store,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(
+            source="header",
+            local_single_user=False,
+            header_name="X-Forwarded-Email",
+            header_strip_prefix="",
+        ),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+    headers = {"X-Forwarded-Email": owner}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as auth_client:
+        await auth_client.get(
+            f"/v1/sessions/{watcher.id}/subscriptions?limit=100", headers=headers
+        )
+        with _capture_sql(db_uri) as statements, _count_checkouts(db_uri) as checkouts:
+            resp = await auth_client.get(
+                f"/v1/sessions/{watcher.id}/subscriptions?limit=100", headers=headers
+            )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    returned = {item["session_id"]: item.get("quiet_seconds") for item in body["data"]}
+    assert returned == expected_targets
+    assert foreign.id not in returned
+    assert len(statements) <= 12, f"40-target subscriptions list ran {len(statements)} SQL queries"
+    assert checkouts[0] <= 1, f"subscriptions list took {checkouts[0]} pool checkouts"
+
+
+async def test_patch_session_and_fast_json_routes_preserve_headers_and_schema(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    Fast JSON serialization and PATCH consolidation preserve exact response
+    headers (``Cache-Control: no-store``), schema fields, explicit null tokens,
+    and bounded SQL queries (including skipping redundant writes on label-only PATCH).
+    """
+    from omnigent.server.schemas import SessionResponse
+
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+
+    # Warm caches before measuring.
+    await client.get(f"/v1/sessions/{sid}")
+    await client.patch(f"/v1/sessions/{sid}", json={"title": "warmed"})
+
+    # GET /v1/sessions/{id} preserves Cache-Control: no-store and SessionResponse schema.
+    get_resp = await client.get(f"/v1/sessions/{sid}")
+    assert get_resp.status_code == 200, get_resp.text
+    assert get_resp.headers.get("cache-control") == "no-store"
+    assert get_resp.headers.get("content-type", "").startswith("application/json")
+    SessionResponse.model_validate(get_resp.json())
+
+    # GET /v1/sessions preserves explicit null token fields and page_boundary.
+    list_resp = await client.get("/v1/sessions?limit=20")
+    assert list_resp.status_code == 200, list_resp.text
+    list_body = list_resp.json()
+    assert list_body["object"] == "list"
+    assert "page_boundary" in list_body
+    row = next(item for item in list_body["data"] if item["id"] == sid)
+    assert "input_tokens" in row and "output_tokens" in row
+
+    # GET /v1/sessions/{id}/items returns valid PaginatedList shape.
+    items_resp = await client.get(f"/v1/sessions/{sid}/items?limit=10")
+    assert items_resp.status_code == 200, items_resp.text
+    assert items_resp.json()["object"] == "list"
+
+    # Label-only PATCH skips update_conversation_with_changes and stays within SQL budget.
+    with _capture_sql(db_uri) as label_sql:
+        patch_resp = await client.patch(
+            f"/v1/sessions/{sid}",
+            json={"labels": {"status.line": "working"}},
+        )
+    assert patch_resp.status_code == 200, patch_resp.text
+    parsed = SessionResponse.model_validate(patch_resp.json())
+    assert parsed.labels.get("status.line") == "working"
+    # No UPDATE conversations statement on a label-only PATCH.
+    conv_updates = [s for s in label_sql if s.lstrip().upper().startswith("UPDATE CONVERSATIONS")]
+    assert conv_updates == [], (
+        f"label-only PATCH unexpectedly updated conversations: {conv_updates}"
+    )
+    assert len(label_sql) <= 25, f"label-only PATCH ran {len(label_sql)} SQL statements"
+
+
+async def test_latest_assistant_text_from_store_scans_incrementally(
+    db_uri: str,
+) -> None:
+    """
+    ``_latest_assistant_text_from_store`` reads a small initial batch first and
+    only expands when newer items are non-assistant, while preserving
+    ``stop_at_user_message`` and ``response_id`` semantics.
+    """
+    from omnigent.entities import (
+        MessageData,
+        NewConversationItem,
+    )
+    from omnigent.server.routes._sessions.helpers import _latest_assistant_text_from_store
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+
+    # Case 1: assistant message is the newest item — single small batch (limit=10).
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+                response_id="resp_user_0",
+            ),
+            NewConversationItem(
+                type="message",
+                data=MessageData(
+                    role="assistant",
+                    agent="assistant",
+                    content=[{"type": "output_text", "text": "first reply"}],
+                ),
+                response_id="resp_1",
+            ),
+        ],
+    )
+    limits_seen: list[int] = []
+    original_list_items = store.list_items
+
+    def _recording_list_items(*args: Any, **kwargs: Any):
+        limit = kwargs.get("limit", args[1] if len(args) > 1 else 100)
+        limits_seen.append(limit)
+        return original_list_items(*args, **kwargs)
+
+    store.list_items = _recording_list_items  # type: ignore[method-assign]
+    assert _latest_assistant_text_from_store(store, conv.id) == "first reply"
+    assert limits_seen == [10]
+
+    # Case 2: 14 empty-content assistant messages appended after the text reply —
+    # expands from the first small batch (limit=10) to the second batch (limit=100).
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                data=MessageData(
+                    role="assistant",
+                    agent="assistant",
+                    content=[],
+                ),
+                response_id=f"resp_blank_{i}",
+            )
+            for i in range(14)
+        ],
+    )
+    limits_seen.clear()
+    assert _latest_assistant_text_from_store(store, conv.id) == "first reply"
+    assert limits_seen == [10, 100]
+
+    # Case 3: response_id filter ignores non-matching assistant messages.
+    assert _latest_assistant_text_from_store(store, conv.id, response_id="resp_other") is None
+    assert _latest_assistant_text_from_store(store, conv.id, response_id="resp_1") == "first reply"
+
+    # Case 4: stop_at_user_message stops before older assistant replies.
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "next"}]),
+                response_id="resp_user_2",
+            )
+        ],
+    )
+    assert _latest_assistant_text_from_store(store, conv.id, stop_at_user_message=True) is None
+    assert (
+        _latest_assistant_text_from_store(store, conv.id, stop_at_user_message=False)
+        == "first reply"
+    )

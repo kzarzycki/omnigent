@@ -169,7 +169,15 @@ def project_families(
             if item.family_id is not None and item.id in candidate_owners
         )
     )
-    members_by_family = conversations.get_session_families(family_ids) if family_ids else {}
+    if family_ids:
+        try:
+            members_by_family = conversations.get_session_families(
+                family_ids, include_detail_blobs=False
+            )
+        except TypeError:
+            members_by_family = conversations.get_session_families(family_ids)
+    else:
+        members_by_family = {}
     member_owners = owned_ids(
         [member.id for members in members_by_family.values() for member in members]
     )

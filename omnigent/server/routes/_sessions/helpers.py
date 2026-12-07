@@ -34,13 +34,15 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import httpx
+import pydantic_core
 from fastapi import (
     HTTPException,
     Request,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
@@ -5385,6 +5387,20 @@ def _response_agent_name_from_store(
     return next(iter(names)) if len(names) == 1 else None
 
 
+def _fast_json_response(
+    payload: Any,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> Response:
+    """Serialize a hot-route response in Rust, bypassing FastAPI's ``jsonable_encoder``."""
+    content: bytes | str
+    if isinstance(payload, BaseModel):
+        content = payload.model_dump_json()
+    else:
+        content = pydantic_core.to_json(payload, fallback=jsonable_encoder)
+    return Response(content=content, media_type="application/json", headers=headers)
+
+
 def _latest_assistant_text_from_store(
     conversation_store: ConversationStore,
     session_id: str,
@@ -5409,26 +5425,44 @@ def _latest_assistant_text_from_store(
     :returns: Latest assistant text, or ``None`` when none is
         persisted yet.
     """
-    page = conversation_store.list_items(
-        session_id,
-        limit=_EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT,
-        order="desc",
-        type="message",
-    )
-    for item in page.data:
-        if not isinstance(item.data, MessageData):
-            continue
-        if item.data.is_meta:
-            continue
-        if response_id is not None and item.response_id != response_id:
-            continue
-        if stop_at_user_message and response_id is None and item.data.role == "user":
-            return None
-        if item.data.role != "assistant":
-            continue
-        text = _message_text(item.data.content)
-        if text is not None:
-            return text
+    # Scan newest messages in small incremental batches first (item #0 is almost
+    # always the latest assistant reply) before falling back up to the full cap.
+    remaining = _EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT
+    after: str | None = None
+    batch_sizes = (10, 100)
+    batch_index = 0
+    while remaining > 0:
+        page_limit = (
+            min(batch_sizes[batch_index], remaining)
+            if batch_index < len(batch_sizes)
+            else remaining
+        )
+        batch_index += 1
+        page = conversation_store.list_items(
+            session_id,
+            limit=page_limit,
+            after=after,
+            order="desc",
+            type="message",
+        )
+        for item in page.data:
+            if not isinstance(item.data, MessageData):
+                continue
+            if item.data.is_meta:
+                continue
+            if response_id is not None and item.response_id != response_id:
+                continue
+            if stop_at_user_message and response_id is None and item.data.role == "user":
+                return None
+            if item.data.role != "assistant":
+                continue
+            text = _message_text(item.data.content)
+            if text is not None:
+                return text
+        if not page.data or not page.has_more or page.last_id is None or page.last_id == after:
+            break
+        remaining -= len(page.data)
+        after = page.last_id
     return None
 
 
