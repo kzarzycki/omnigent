@@ -7,11 +7,18 @@ import asyncio
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_live_state, session_subscriptions, session_wait_telemetry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import (
+    conversation_parent_id,
+    filter_accessible_sessions,
+)
 from omnigent.server.routes._auth_helpers import require_access as _require_access
+from omnigent.server.routes._auth_helpers import (
+    require_access_and_level_sync as _require_access_and_level_sync,
+)
 from omnigent.server.routes._auth_helpers import require_user as _require_user
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.schemas import (
@@ -22,6 +29,7 @@ from omnigent.server.schemas import (
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     MAX_SUBSCRIPTIONS_PER_SESSION,
+    SessionSubscription,
     SubscriptionCycleError,
     SubscriptionLimitError,
 )
@@ -165,53 +173,80 @@ def register_subscriptions_routes(
         cannot read are left out, and never show up as a continuation key.
         """
         user_id = _require_user(request, auth_provider)
-        await _require_access(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        if await asyncio.to_thread(conversation_store.get_conversation, session_id) is None:
-            raise _session_not_found()
-        page, has_more = await asyncio.to_thread(_readable_page, user_id, session_id, after, limit)
-        settings = await asyncio.to_thread(
-            conversation_store.get_session_subscriptions, session_id, page
-        )
+
+        def _read_subscriptions() -> tuple[list[SessionSubscription], bool]:
+            # Authorization, existence, page scan, and target access share one checkout.
+            with shared_read_scope():
+                access = _require_access_and_level_sync(
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    load_conversation=False,
+                )
+                if (
+                    not access.conversation_verified
+                    and not conversation_parent_id(conversation_store, session_id)[0]
+                ):
+                    raise _session_not_found()
+                return _readable_page(user_id, session_id, after, limit)
+
+        page, has_more = await asyncio.to_thread(_read_subscriptions)
         return SessionSubscriptionList(
             data=[
                 SessionSubscriptionObject(
                     subscriber_id=session_id,
-                    session_id=target_id,
-                    quiet_seconds=(
-                        settings[target_id].quiet_seconds if target_id in settings else None
-                    ),
+                    session_id=sub.target_id,
+                    quiet_seconds=sub.quiet_seconds,
                 )
-                for target_id in page
+                for sub in page
             ],
-            last_id=page[-1] if page else None,
+            last_id=page[-1].target_id if page else None,
             has_more=has_more,
         )
 
     def _readable_page(
         user_id: str | None, session_id: str, after: str | None, limit: int
-    ) -> tuple[list[str], bool]:
+    ) -> tuple[list[SessionSubscription], bool]:
         """Up to *limit* watched sessions the caller can read, and whether more follow."""
-        page: list[str] = []
+        page: list[SessionSubscription] = []
+        list_settings = getattr(conversation_store, "list_session_subscription_settings", None)
         while True:
             # Skipping unreadable targets may scan all of them: at most
             # MAX_SUBSCRIPTIONS_PER_SESSION rows, the cap on creating them.
-            batch = conversation_store.list_session_subscriptions(
-                session_id, after=after, limit=_LIST_SCAN
-            )
-            for target_id in batch:
-                if (
-                    user_id is not None
-                    and permission_store is not None
-                    and not check_session_access(
-                        user_id, target_id, LEVEL_READ, permission_store, conversation_store
-                    )
-                ):
+            batch: list[SessionSubscription]
+            if list_settings is not None:
+                batch = list_settings(session_id, after=after, limit=_LIST_SCAN)
+            else:
+                target_ids = conversation_store.list_session_subscriptions(
+                    session_id, after=after, limit=_LIST_SCAN
+                )
+                settings = (
+                    conversation_store.get_session_subscriptions(session_id, target_ids)
+                    if target_ids
+                    else {}
+                )
+                batch = [
+                    settings.get(target_id, SessionSubscription(session_id, target_id, None))
+                    for target_id in target_ids
+                ]
+            if user_id is not None and permission_store is not None and batch:
+                readable = filter_accessible_sessions(
+                    user_id,
+                    [sub.target_id for sub in batch],
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                )
+            else:
+                readable = None
+            for sub in batch:
+                if readable is not None and sub.target_id not in readable:
                     continue
                 if len(page) == limit:
                     return page, True
-                page.append(target_id)
+                page.append(sub)
             if len(batch) < _LIST_SCAN:
                 return page, False
-            after = batch[-1]
+            after = batch[-1].target_id
