@@ -1124,6 +1124,20 @@ class ConversationStore(ABC):
             return False, None
         return True, conv.parent_conversation_id
 
+    def get_conversation_parent_ids(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, str | None]:
+        """Return ``conversation_id -> parent_conversation_id`` for existing conversations.
+
+        Missing ids are omitted from the returned mapping.
+        """
+        result: dict[str, str | None] = {}
+        for cid in dict.fromkeys(conversation_ids):
+            exists, parent_id = self.get_conversation_parent_id(cid)
+            if exists:
+                result[cid] = parent_id
+        return result
+
     @abstractmethod
     def find_conversation_by_external_session_id(
         self,
@@ -2071,7 +2085,9 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, include_detail_blobs: bool = True
+    ) -> dict[str, list[Conversation]]:
         """Batch-load bounded families in stable creation order, including archived members."""
         raise NotImplementedError
 
@@ -2761,7 +2777,7 @@ class ConversationStore(ABC):
         )
 
     def list_spawn_tree_usage(
-        self, root_conversation_id: str, *, limit: int
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
     ) -> PagedList[SpawnTreeUsage]:
         """Read one spawn tree's hierarchy and usage in a single bounded read.
 
@@ -2771,10 +2787,12 @@ class ConversationStore(ABC):
 
         :param root_conversation_id: Root of the spawn tree.
         :param limit: Maximum conversations to return.
+        :param after: Optional continuation cursor (the previous page's ``last_id``).
         :returns: The tree's members with their parent and own usage.
         """
         page = self.list_conversations(
             limit=limit,
+            after=after,
             kind=None,
             include_archived=True,
             root_conversation_id=root_conversation_id,
@@ -3285,6 +3303,19 @@ class ConversationStore(ABC):
         :param limit: Page size.
         """
         ...
+
+    def list_session_subscription_settings(
+        self, subscriber_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[SessionSubscription]:
+        """:meth:`list_session_subscriptions` with each subscription's settings."""
+        target_ids = self.list_session_subscriptions(subscriber_id, after=after, limit=limit)
+        if not target_ids:
+            return []
+        settings = self.get_session_subscriptions(subscriber_id, target_ids)
+        return [
+            settings.get(target_id, SessionSubscription(subscriber_id, target_id, None))
+            for target_id in target_ids
+        ]
 
     @abstractmethod
     def list_session_subscribers(

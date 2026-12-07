@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -61,6 +62,7 @@ from omnigent.stores.conversation_store import (
     SPAWN_TREE_READ_CAP,
     ConversationStore,
     DailyCostState,
+    SpawnTreeUsage,
 )
 from omnigent.stores.policy_store import PolicyStore
 
@@ -1406,8 +1408,55 @@ def load_session_usage(
         the policy seed (:func:`_policy_usage_seed`) reads
         ``policy_cost_usd`` (both unaffected by ``by_model``).
     """
-    tree = load_session_tree(conversation_id, conversation_store, root_conversation_id)
+    tree = load_session_usage_tree(conversation_id, conversation_store, root_conversation_id)
     return _sum_subtree_usage(tree, conversation_id)
+
+
+def load_session_usage_and_spawn_tree(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    *,
+    root_conversation_id: str | None = None,
+) -> tuple[dict[str, Any], Sequence[SpawnTreeUsage | Conversation]]:
+    """
+    Load subtree usage together with the lightweight spawn-tree rows it came from.
+
+    Uses :meth:`ConversationStore.list_spawn_tree_usage` (no ORM hydration, detail
+    blobs, or labels) so high-frequency usage flushes and ancestor roll-ups avoid
+    loading full conversation objects.
+    """
+    tree = load_session_usage_tree(conversation_id, conversation_store, root_conversation_id)
+    return _sum_subtree_usage(tree, conversation_id), tree
+
+
+def load_session_usage_tree(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    root_conversation_id: str | None = None,
+) -> Sequence[SpawnTreeUsage | Conversation]:
+    """
+    Load the lightweight usage tree for *conversation_id*, verifying the root.
+
+    Mirrors :func:`load_verified_session_tree` root-verification semantics while
+    reading only ``(id, parent_conversation_id, session_usage)``.
+    """
+    if not callable(getattr(conversation_store, "list_spawn_tree_usage", None)):
+        return load_session_tree(conversation_id, conversation_store, root_conversation_id)
+    if root_conversation_id is None:
+        conv = conversation_store.get_conversation(conversation_id)
+        if conv is None:
+            return []
+        return _load_usage_tree_pages(conv.root_conversation_id, conversation_store)
+
+    rows = _load_usage_tree_pages(root_conversation_id, conversation_store)
+    if any(row.id == conversation_id for row in rows):
+        return rows
+    conv = conversation_store.get_conversation(conversation_id)
+    if conv is None:
+        return []
+    if conv.root_conversation_id == root_conversation_id:
+        return rows
+    return _load_usage_tree_pages(conv.root_conversation_id, conversation_store)
 
 
 def load_session_usage_and_tree(
@@ -1532,7 +1581,7 @@ def load_verified_session_tree(
 
 
 def _sum_subtree_usage(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> dict[str, Any]:
     """
@@ -1725,8 +1774,29 @@ def _load_tree_pages(
     return convs, pages > 1
 
 
+@restart_on_stale_cursor
+def _load_usage_tree_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> list[SpawnTreeUsage]:
+    """Page through a spawn tree's lightweight usage rows without dropping pages."""
+    rows: list[SpawnTreeUsage] = []
+    after: str | None = None
+    while True:
+        page = conversation_store.list_spawn_tree_usage(
+            root_conversation_id,
+            limit=_SUBTREE_USAGE_PAGE_SIZE,
+            after=after,
+        )
+        rows.extend(page.data)
+        if not page.has_more or page.last_id is None or page.last_id == after:
+            break
+        after = page.last_id
+    return rows
+
+
 def _subtree_conversation_ids(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> set[str]:
     """
@@ -1763,7 +1833,7 @@ def _subtree_conversation_ids(
 
 
 def ancestor_ids_from_tree(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> list[str]:
     """
