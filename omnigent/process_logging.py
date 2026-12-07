@@ -1037,6 +1037,12 @@ def configure_process_logging(
     # the debug-log table above; a no-op when the env var is not truthy.
     attach_sse_file_sink(source=destination, level=resolved_level)
 
+    # Preserve the OTel log bridge after force=True root resets and on
+    # non-propagating loggers configured here.
+    from omnigent.runtime import telemetry
+
+    telemetry.attach_log_bridge(logger_names)
+
     logging.captureWarnings(True)
     return path
 

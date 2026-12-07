@@ -34,7 +34,7 @@ import functools
 import logging
 import os
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -59,6 +59,8 @@ _capture_content: bool = False
 _initialized: bool = False
 _metrics_initialized: bool = False
 _logs_initialized: bool = False
+_OTEL_LOG_BRIDGE_HANDLER_NAME = "omnigent-otel-log-bridge"
+_otel_log_bridge_handler: logging.Handler | None = None
 
 # Session (conversation) id for the current execution context. Set once at a
 # session boundary (request hook, executor turn, forwarder task); the
@@ -1184,7 +1186,52 @@ def _create_otlp_log_exporter() -> LogRecordExporter:
     return GrpcOTLPLogExporter()
 
 
-def _init_otel_logs() -> None:
+def _detach_log_bridge_from_logger(logger: logging.Logger) -> None:
+    """Remove any OTel log bridge handlers currently attached to *logger*."""
+    for existing in list(logger.handlers):
+        if existing.get_name() == _OTEL_LOG_BRIDGE_HANDLER_NAME:
+            logger.removeHandler(existing)
+
+
+def _attach_log_bridge_to_logger(logger: logging.Logger, handler: logging.Handler) -> None:
+    """Ensure *handler* is attached once to *logger*, replacing any stale bridge."""
+    for existing in list(logger.handlers):
+        if existing.get_name() == _OTEL_LOG_BRIDGE_HANDLER_NAME:
+            if existing is handler:
+                return
+            logger.removeHandler(existing)
+    logger.addHandler(handler)
+
+
+def attach_log_bridge(logger_names: Iterable[str] = ()) -> None:
+    """
+    Attach the active OTel log bridge to root and non-propagating loggers.
+
+    No-op when OTel log export is inactive. Keeps the bridge installed on
+    the root logger (for propagating loggers) and attaches it directly to
+    each named logger whose ``propagate`` is ``False`` (such as
+    ``omnigent`` under CLI diagnostics or ``uvicorn.*`` after
+    ``dictConfig``) so records reach OTLP once without double-exporting
+    propagating loggers.
+
+    :param logger_names: Logger names to mirror onto when they do not
+        propagate to root, e.g. ``("omnigent", "uvicorn", "uvicorn.access")``.
+    """
+    handler = _otel_log_bridge_handler
+    if handler is None or not _logs_initialized:
+        return
+    _attach_log_bridge_to_logger(logging.getLogger(), handler)
+    for name in logger_names:
+        if not name:
+            continue
+        logger = logging.getLogger(name)
+        if not logger.propagate:
+            _attach_log_bridge_to_logger(logger, handler)
+        else:
+            _detach_log_bridge_from_logger(logger)
+
+
+def _init_otel_logs(service_name: str | None = None) -> None:
     """
     Initialize the OpenTelemetry LoggerProvider when configured.
 
@@ -1196,16 +1243,21 @@ def _init_otel_logs() -> None:
     Mirrors :func:`_init_otel_metrics`: a ``LoggerProvider`` is
     registered globally, an OTLP log exporter is attached via a
     ``BatchLogRecordProcessor``, and a ``LoggingHandler`` is
-    installed on the root logger so any ``logging.getLogger`` call
-    in the runtime flows through the bridge.
+    installed on the root logger (and any non-propagating package
+    loggers) so ``logging.getLogger`` calls flow through the bridge.
+
+    :param service_name: Process ``service.name`` for the log provider
+        resource, e.g. ``"omni-server"``. Falls back to
+        ``OTEL_SERVICE_NAME`` or ``"omnigent"`` when omitted.
     """
-    global _logs_initialized
+    global _logs_initialized, _otel_log_bridge_handler
 
     if _logs_initialized:
         return
 
     exporter_name = _logs_exporter_name()
     if exporter_name == "none":
+        _otel_log_bridge_handler = None
         _logs_initialized = True
         return
     if exporter_name != "otlp":
@@ -1213,6 +1265,7 @@ def _init_otel_logs() -> None:
             "unsupported OTEL_LOGS_EXPORTER=%s; log bridge disabled",
             exporter_name,
         )
+        _otel_log_bridge_handler = None
         _logs_initialized = True
         return
 
@@ -1222,26 +1275,22 @@ def _init_otel_logs() -> None:
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
-        service_name = os.environ.get("OTEL_SERVICE_NAME", "omnigent")
+        resolved_service_name = service_name or os.environ.get("OTEL_SERVICE_NAME") or "omnigent"
         provider = LoggerProvider(
-            resource=Resource.create({SERVICE_NAME: service_name}),
+            resource=Resource.create({SERVICE_NAME: resolved_service_name}),
         )
         exporter = _create_otlp_log_exporter()
         provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
         set_logger_provider(provider)
 
         handler = LoggingHandler(logger_provider=provider)
-        root_logger = logging.getLogger()
-        # Mark the handler so re-init does not stack duplicates on
-        # the root logger when init() runs again after a flag reset.
-        handler.set_name("omnigent-otel-log-bridge")
-        for existing in root_logger.handlers:
-            if existing.get_name() == "omnigent-otel-log-bridge":
-                root_logger.removeHandler(existing)
-        root_logger.addHandler(handler)
+        handler.set_name(_OTEL_LOG_BRIDGE_HANDLER_NAME)
+        _otel_log_bridge_handler = handler
         _logs_initialized = True
+        attach_log_bridge(("omnigent", "omnigent_ui_sdk"))
     except Exception:
         _logger.exception("failed to initialize OpenTelemetry logs")
+        _otel_log_bridge_handler = None
         _logs_initialized = True
 
 
@@ -1299,14 +1348,13 @@ def init(service_name: str | None = None) -> None:
     # passed name wins over an inherited one so each process (server /
     # runner / harness / host) is attributable in the trace backend
     # instead of collapsing to one anonymous service.
-    os.environ["OTEL_SERVICE_NAME"] = (
-        service_name or os.environ.get("OTEL_SERVICE_NAME") or "omnigent"
-    )
+    resolved_service_name = service_name or os.environ.get("OTEL_SERVICE_NAME") or "omnigent"
+    os.environ["OTEL_SERVICE_NAME"] = resolved_service_name
 
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
     _init_otel_traces(endpoint)
     _init_otel_metrics()
-    _init_otel_logs()
+    _init_otel_logs(resolved_service_name)
     _instrument_httpx()
 
     # NOTE: FastAPI server instrumentation is installed by the app
