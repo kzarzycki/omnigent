@@ -75,7 +75,10 @@ from omnigent.server.scheduled.schedule import (
     occurrence_host_id,
     scheduled_trigger_key,
 )
-from omnigent.stores.host_store import delete_unused_host_in_session
+from omnigent.stores.host_store import (
+    delete_unused_host_in_session,
+    invalidate_online_cache_for_engine,
+)
 from omnigent.stores.scheduled_task_store import (
     AdoptOutcome,
     AutomationFailure,
@@ -817,7 +820,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     def delete(self, scheduled_task_id: str) -> bool:
         """Hide the task, then remove history in bounded transactions, preserving live claims."""
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> tuple[bool, bool]:
             # Match admission and session deletion's host-before-task lock order.
             host_id = continued_sandbox_host_id(scheduled_task_id, current_workspace_id())
             host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
@@ -839,11 +842,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 row.state = encode_scheduled_task_state("deleted")
                 row.next_run_at = None
                 row.updated_at = now_epoch()
+            deleted_host = False
             if host is not None and retained is not None and retained.value == scheduled_task_id:
-                delete_unused_host_in_session(session, host)
-            return removed
+                deleted_host = delete_unused_host_in_session(session, host) is not None
+            return removed, deleted_host
 
-        removed = run_write_transaction(self._session_immediate, "delete_task", write)
+        removed, deleted_host = run_write_transaction(
+            self._session_immediate, "delete_task", write
+        )
+        if deleted_host:
+            invalidate_online_cache_for_engine(self._engine)
         cursor = None
         try:
             while True:

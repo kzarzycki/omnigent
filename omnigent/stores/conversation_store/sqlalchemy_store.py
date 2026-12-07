@@ -193,7 +193,11 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
-from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_binding
+from omnigent.stores.host_store import (
+    delete_unused_host_in_session,
+    invalidate_online_cache_for_engine,
+    lock_host_for_binding,
+)
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
     PROFILE_LABEL_PREFIX,
@@ -235,6 +239,26 @@ _RESERVED_SESSION_STATE_KEYS = (_SESSION_TODOS_STATE_KEY, _SESSION_QUESTIONS_STA
 
 _LIVE_CONVERSATION_STORES_LOCK = threading.Lock()
 _LIVE_CONVERSATION_STORES: weakref.WeakSet[SqlAlchemyConversationStore] = weakref.WeakSet()
+
+
+def invalidate_conversation_connectivity_caches(engine: Engine) -> None:
+    """Evict cached conversation and connectivity rows for stores sharing *engine*."""
+    bump_db_write_generation(engine, structural=True)
+    ws = current_workspace_id()
+    with _LIVE_CONVERSATION_STORES_LOCK:
+        stores = [
+            store
+            for store in _LIVE_CONVERSATION_STORES
+            if store._engine is engine or store._conv_engine is engine
+        ]
+    for store in stores:
+        if store._conv_engine is not engine:
+            bump_db_write_generation(store._conv_engine, structural=True)
+        store._connectivity_cache.invalidate_where(lambda key: key[0] == ws)
+        store._conv_cache.invalidate_where(lambda key: key[0] == ws)
+        store._list_conv_cache.invalidate_where(lambda key: key[0] == ws)
+
+
 _ROW_CONTENT_GEN_LOCK = threading.Lock()
 _ROW_CONTENT_GEN: weakref.WeakKeyDictionary[Engine, dict[tuple[int, str], int]] = (
     weakref.WeakKeyDictionary()
@@ -3334,36 +3358,44 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "create_sibling_membership", write)
         affected_ids: set[str] = {source_id, session_id}
-        if self._conv_engine is not self._engine:
-            # Commit membership before moving pins in a separate database.
-            def finish_labels(session: Session) -> None:
-                family_lock = self._lock_session_family(session, family_id)
-                source_meta = session.get(
-                    SqlConversationMetadata, (current_workspace_id(), source_id)
-                )
-                members = self._family_member_ids(session, family_id)
-                if source_meta is None or source_id not in members or session_id not in members:
-                    raise OmnigentError(
-                        "Sibling source is no longer available", code=ErrorCode.CONFLICT
+        try:
+            if self._conv_engine is not self._engine:
+                # Commit membership before moving pins in a separate database.
+                def finish_labels(session: Session) -> None:
+                    family_lock = self._lock_session_family(session, family_id)
+                    source_meta = session.get(
+                        SqlConversationMetadata, (current_workspace_id(), source_id)
                     )
-                initialize_labels = family_lock.value == "pending_initial_labels"
-                with self._profile_label_session(session) as labels_session:
-                    copy_labels(
-                        labels_session,
-                        members if initialize_labels else [session_id],
-                        label_source_id=family_id
-                        if initialize_labels and family_id in members
-                        else source_id,
-                        promote_pin=initialize_labels,
-                        project_id=source_meta.project_id,
-                    )
-                affected_ids.update(members)
-                # Clear only after the separate label transaction commits.
-                family_lock.value = "{}"
+                    members = self._family_member_ids(session, family_id)
+                    if (
+                        source_meta is None
+                        or source_id not in members
+                        or session_id not in members
+                    ):
+                        raise OmnigentError(
+                            "Sibling source is no longer available", code=ErrorCode.CONFLICT
+                        )
+                    initialize_labels = family_lock.value == "pending_initial_labels"
+                    with self._profile_label_session(session) as labels_session:
+                        copy_labels(
+                            labels_session,
+                            members if initialize_labels else [session_id],
+                            label_source_id=family_id
+                            if initialize_labels and family_id in members
+                            else source_id,
+                            promote_pin=initialize_labels,
+                            project_id=source_meta.project_id,
+                        )
+                    affected_ids.update(members)
+                    # Clear only after the separate label transaction commits.
+                    family_lock.value = "{}"
 
-            run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
-        _invalidate_activity_context(*affected_ids)
-        self._invalidate_conv(*affected_ids, family=True)
+                run_write_transaction(
+                    self._session_immediate, "copy_sibling_labels", finish_labels
+                )
+        finally:
+            _invalidate_activity_context(*affected_ids)
+            self._invalidate_conv(*affected_ids, family=True)
 
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None
@@ -3633,6 +3665,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             _invalidate_activity_context(*(moved_ids or [conversation_id]))
             self._invalidate_conv(*(moved_ids or [conversation_id]))
         if changed and self._conv_engine is not self._engine:
+            cleared_ids: list[str] = []
+
             # Commit filing before deleting the only legacy copy in another database.
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)
@@ -3640,10 +3674,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if ids:
                     with self._profile_label_session(session) as labels_session:
                         clear_legacy_labels(labels_session, ids)
+                    cleared_ids.clear()
+                    cleared_ids.extend(ids)
 
-            run_write_transaction(
-                self._session_immediate, "clear_family_project_labels", clear_labels
-            )
+            try:
+                run_write_transaction(
+                    self._session_immediate, "clear_family_project_labels", clear_labels
+                )
+            finally:
+                invalidation_ids = cleared_ids or moved_ids or [conversation_id]
+                _invalidate_activity_context(*invalidation_ids)
+                self._invalidate_conv(*invalidation_ids)
         return changed
 
     def increment_session_usage(
@@ -6915,51 +6956,53 @@ class SqlAlchemyConversationStore(ConversationStore):
         if ap_result is None:
             return None
         row, labels, reasoning_effort_changed, model_override_changed = ap_result
-        if terminal_launch_args is not None:
-            recreated_metadata_kind = encode_conversation_kind(
-                "sub_agent" if row.parent_conversation_id else "default"
-            )
-
-            def update_metadata(meta_sess: Session) -> SqlConversationMetadata:
-                meta = meta_sess.get(
-                    SqlConversationMetadata, (current_workspace_id(), conversation_id)
+        try:
+            if terminal_launch_args is not None:
+                recreated_metadata_kind = encode_conversation_kind(
+                    "sub_agent" if row.parent_conversation_id else "default"
                 )
-                if meta is None:
-                    # Orphaned conversation (a crash between the AP and
-                    # metadata transactions during creation left no metadata
-                    # row). Recreate it rather than silently dropping the
-                    # update; kind derives from the parent pointer, same as
-                    # at creation.
-                    _logger.warning(
-                        "conversation %s has no metadata row; recreating it",
-                        conversation_id,
-                    )
-                    meta = SqlConversationMetadata(
-                        id=conversation_id,
-                        kind=recreated_metadata_kind,
-                    )
-                    meta_sess.add(meta)
-                meta.terminal_launch_args = encoded_terminal_launch_args
-                return meta
 
-            meta = run_write_transaction(
-                self._session_immediate,
-                "update_conversation_metadata",
-                update_metadata,
+                def update_metadata(meta_sess: Session) -> SqlConversationMetadata:
+                    meta = meta_sess.get(
+                        SqlConversationMetadata, (current_workspace_id(), conversation_id)
+                    )
+                    if meta is None:
+                        # Orphaned conversation (a crash between the AP and
+                        # metadata transactions during creation left no metadata
+                        # row). Recreate it rather than silently dropping the
+                        # update; kind derives from the parent pointer, same as
+                        # at creation.
+                        _logger.warning(
+                            "conversation %s has no metadata row; recreating it",
+                            conversation_id,
+                        )
+                        meta = SqlConversationMetadata(
+                            id=conversation_id,
+                            kind=recreated_metadata_kind,
+                        )
+                        meta_sess.add(meta)
+                    meta.terminal_launch_args = encoded_terminal_launch_args
+                    return meta
+
+                meta = run_write_transaction(
+                    self._session_immediate,
+                    "update_conversation_metadata",
+                    update_metadata,
+                )
+            else:
+                meta = self._get_meta(conversation_id)
+        finally:
+            if (
+                label_updates
+                or archived is not None
+                or harness_override is not None
+                or _unset_harness_override
+            ):
+                _invalidate_activity_context(conversation_id)
+            self._invalidate_conv(
+                conversation_id,
+                family=(title is not None or archived is not None),
             )
-        else:
-            meta = self._get_meta(conversation_id)
-        if (
-            label_updates
-            or archived is not None
-            or harness_override is not None
-            or _unset_harness_override
-        ):
-            _invalidate_activity_context(conversation_id)
-        self._invalidate_conv(
-            conversation_id,
-            family=(title is not None or archived is not None),
-        )
         return ConversationUpdateResult(
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
@@ -8400,12 +8443,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             labels = _fetch_labels(ap_sess, conversation_id)
             return ap_row, labels
 
-        ap_row, labels = run_write_transaction(
-            self._conv_session_immediate,
-            "set_external_session_id_conversation",
-            update_ap,
-        )
-        self._invalidate_conv(conversation_id)
+        try:
+            ap_row, labels = run_write_transaction(
+                self._conv_session_immediate,
+                "set_external_session_id_conversation",
+                update_ap,
+            )
+        finally:
+            self._invalidate_conv(conversation_id)
         return _to_conversation(ap_row, meta, labels)
 
     def create_session_with_agent(
@@ -10441,7 +10486,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         subtree_ids, retained_tasks, deleted_agent_id = ap_result
         _invalidate_activity_context(*subtree_ids)
 
-        def delete_metadata(session: Session, batch_ids: tuple[str, ...]) -> None:
+        def delete_metadata(session: Session, batch_ids: tuple[str, ...]) -> bool:
             host_ids = session.scalars(
                 select(SqlConversationMetadata.host_id)
                 .where(
@@ -10525,21 +10570,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                     else:
                         marker.value = task_id
             session.flush()
+            deleted_any_host = False
             for host in hosts:
-                delete_unused_host_in_session(session, host)
+                if delete_unused_host_in_session(session, host) is not None:
+                    deleted_any_host = True
+            return deleted_any_host
 
+        deleted_any_host = False
         for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
-            run_write_transaction(
+            if run_write_transaction(
                 self._session_immediate,
                 "delete_conversation_metadata",
                 lambda session, batch=batch_ids: delete_metadata(session, batch),
-            )
+            ):
+                deleted_any_host = True
         for subtree_id in subtree_ids:
             self.delete_session_subscriptions_for(subtree_id, including_watchers=True)
         self._delete_session_journals(subtree_ids)
         self._invalidate_conv(
             *subtree_ids, connectivity=True, family=True, usage_tree=True, children=True
         )
+        if deleted_any_host:
+            invalidate_online_cache_for_engine(self._engine)
         if deleted_agent_id is not None:
             invalidate_agent_cache_for_engine(self._engine, deleted_agent_id)
 

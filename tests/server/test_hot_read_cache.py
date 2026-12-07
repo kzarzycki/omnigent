@@ -310,14 +310,16 @@ def test_store_hot_read_caches_invalidation_deep_copy_and_ttl_zero(
     aid = uuid.uuid4().hex
     agent_store.create_user_agent(aid, "demo", f"{aid}/x", owner="alice")
     # Warm agent cache before binding conversation -> Agent.session_id must refresh.
-    assert agent_store.get(aid).session_id is None
+    agent_before = agent_store.get(aid)
+    assert agent_before is not None and agent_before.session_id is None
     conv = conv_store.create_conversation(
         agent_id=aid,
         title="hello",
         inference_snapshot={"model": {"id": "m1"}},
     )
     conv_store.set_session_state(conv.id, {"nested": {"count": 1}})
-    assert agent_store.get(aid).session_id == conv.id
+    agent_after = agent_store.get(aid)
+    assert agent_after is not None and agent_after.session_id == conv.id
 
     # Deep copy isolation: mutating returned nested dicts must not poison cache.
     c1 = conv_store.get_conversation(conv.id)
@@ -454,3 +456,35 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         include_search_snippet=False,
     )
     assert actual_ws == expected_ws
+
+
+def test_host_store_mutations_invalidate_conversation_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+
+    db_uri = f"sqlite:///{tmp_path / 'host_cache.db'}"
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "30")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    host_store = HostStore(db_uri)
+
+    old_host_id = "1" * 32
+    new_host_id = "2" * 32
+    host_store.upsert_on_connect(host_id=old_host_id, user_id="alice", name="workstation")
+    conv = conv_store.create_conversation(
+        title="bound", host_id=old_host_id, workspace="/workspace/demo"
+    )
+    # Warm conversation cache with old_host_id.
+    cached = conv_store.get_conversation(conv.id)
+    assert cached is not None and cached.host_id == old_host_id
+
+    # Rotating the host's ID under the same (user_id, name) must invalidate conversation caches.
+    host_store.upsert_on_connect(host_id=new_host_id, user_id="alice", name="workstation")
+    rotated = conv_store.get_conversation(conv.id)
+    assert rotated is not None and rotated.host_id == new_host_id
+
+    # Deleting the host clears conversations.host_id and must invalidate conversation caches.
+    host_store.delete_host(new_host_id)
+    detached = conv_store.get_conversation(conv.id)
+    assert detached is not None and detached.host_id is None

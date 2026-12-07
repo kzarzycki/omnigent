@@ -94,6 +94,15 @@ def invalidate_online_cache_for_engine(engine: Engine) -> None:
         store.clear_online_cache()
 
 
+def _invalidate_conversation_host_bindings(engine: Engine) -> None:
+    """Evict conversation caches when host mutations rewrite ``conversations.host_id``."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        invalidate_conversation_connectivity_caches,
+    )
+
+    invalidate_conversation_connectivity_caches(engine)
+
+
 class _HostOwnershipError(IntegrityError):
     """An ownership refusal, not a retryable insert conflict."""
 
@@ -450,7 +459,11 @@ class HostStore:
             else None
         )
 
+        rotated_from_host_id: str | None = None
+
         def write(session: Session) -> Host:
+            nonlocal rotated_from_host_id
+            rotated_from_host_id = None
             generation = require_active_account(session, user_id)
             if managed_token is not None:
                 # Revalidate either a managed-sandbox launch token (requires
@@ -563,6 +576,7 @@ class HostStore:
                 # host_id is now part of the PK, so we can't UPDATE it via the
                 # ORM — delete the old row and insert a fresh one that carries
                 # the new host_id while preserving created_at.
+                rotated_from_host_id = existing_by_name.host_id
                 row = self._rotate_host_id(
                     session,
                     existing_by_name,
@@ -600,7 +614,11 @@ class HostStore:
             result = run_write_transaction(
                 self._session_immediate, "upsert_host_on_connect", write
             )
-        self._invalidate_online_cache(host_id, result.host_id)
+        if rotated_from_host_id is not None:
+            self._invalidate_online_cache(host_id, result.host_id, rotated_from_host_id)
+            _invalidate_conversation_host_bindings(self._engine)
+        else:
+            self._invalidate_online_cache(host_id, result.host_id)
         return result
 
     @staticmethod
@@ -2134,6 +2152,8 @@ class HostStore:
 
         deleted = run_write_transaction(self._lifecycle_session, "delete_host", write)
         self._invalidate_online_cache(host_id)
+        if deleted is not None:
+            _invalidate_conversation_host_bindings(self._engine)
         return deleted
 
     def detach_stale_managed_sandbox(
