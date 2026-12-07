@@ -73,9 +73,17 @@ from omnigent.terminals.ws_common import (
 _logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DEFAULT_ATTACH_SCROLLBACK_LINES",
     "bridge_tmux_control_to_websocket",
     "unescape_control_output",
 ]
+
+# Default number of scrollback lines above the visible pane captured on initial
+# attach for primary-screen panes. Keeps tab-switch attach fast even when tmux's
+# history-limit is 100k lines. Overridable via env var or bridge parameter
+# (0 = visible pane only, negative = unbounded ``-S -``).
+DEFAULT_ATTACH_SCROLLBACK_LINES: Final[int] = 2000
+_ATTACH_SCROLLBACK_ENV_VAR: Final[str] = "OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES"
 
 # tmux octal-escapes bytes < 0x20 and backslash in %output values as ``\ooo``.
 _OCTAL_ESCAPE_RE: Final = re.compile(rb"\\([0-7]{3})")
@@ -363,7 +371,39 @@ def _hex_send_keys_commands(target: str, data: bytes) -> list[bytes]:
     return commands
 
 
-async def _run_tmux_capture(socket_path: str, tmux_target: str) -> bytes | None:
+def _resolve_attach_scrollback_lines(attach_scrollback_lines: int | None = None) -> int:
+    """Resolve the initial attach scrollback line cap for primary-screen panes.
+
+    :param attach_scrollback_lines: Explicit override (``> 0`` passes
+        ``-S -<N>``, ``0`` captures visible rows only, ``< 0`` captures full
+        unbounded history via ``-S -``). When ``None``, reads
+        :data:`_ATTACH_SCROLLBACK_ENV_VAR` and falls back to
+        :data:`DEFAULT_ATTACH_SCROLLBACK_LINES`.
+    :returns: Resolved scrollback line cap.
+    """
+    if attach_scrollback_lines is not None:
+        return attach_scrollback_lines
+    raw = os.environ.get(_ATTACH_SCROLLBACK_ENV_VAR)
+    if raw is None or not raw.strip():
+        return DEFAULT_ATTACH_SCROLLBACK_LINES
+    try:
+        return int(raw.strip())
+    except ValueError:
+        _logger.warning(
+            "Ignoring invalid %s=%r; falling back to %d",
+            _ATTACH_SCROLLBACK_ENV_VAR,
+            raw,
+            DEFAULT_ATTACH_SCROLLBACK_LINES,
+        )
+        return DEFAULT_ATTACH_SCROLLBACK_LINES
+
+
+async def _run_tmux_capture(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    attach_scrollback_lines: int | None = None,
+) -> bytes | None:
     """Capture the current pane screen (with escapes) to seed the browser view.
 
     A control client only receives ``%output`` produced after it attaches, so
@@ -394,13 +434,16 @@ async def _run_tmux_capture(socket_path: str, tmux_target: str) -> bytes | None:
 
     **Scrollback**, conditioned on the screen mode:
 
-    - **Primary screen** (a shell, the polly REPL): capture from the start of
-      history (``-S -``) so the browser recovers the full scrollback, not just
-      the visible screen. The extra history lines scroll into xterm's own
-      scrollback as they're written; the cursor CUP is screen-relative so it
-      still lands correctly on the visible grid.
+    - **Primary screen** (a shell, the polly REPL): capture a bounded recent
+      tail of history (default ``-S -2000``, configurable via
+      *attach_scrollback_lines* or ``OMNIGENT_TERMINAL_ATTACH_SCROLLBACK_LINES``;
+      ``0`` = visible screen only, ``< 0`` = unbounded ``-S -``) so attaching
+      to a 100k-line session completes in milliseconds instead of transferring
+      megabytes of ANSI escapes. The extra history lines scroll into xterm's
+      own scrollback as they're written; the cursor CUP is screen-relative so
+      it still lands correctly on the visible grid.
     - **Alternate screen** (claude, codex, vim): capture the visible screen
-      only. The alternate buffer has no scrollback, and ``-S -`` would leak the
+      only. The alternate buffer has no scrollback, and ``-S`` would leak the
       stale *primary*-screen history from before the app switched buffers —
       lines that were never part of the app's UI — corrupting the seed. tmux's
       ``#{alternate_on}`` distinguishes the two.
@@ -412,6 +455,8 @@ async def _run_tmux_capture(socket_path: str, tmux_target: str) -> bytes | None:
 
     :param socket_path: tmux server socket path.
     :param tmux_target: The ``-t`` target, e.g. ``"main"``.
+    :param attach_scrollback_lines: Optional override for primary-screen
+        scrollback capture depth.
     :returns: The captured bytes to write into xterm, or ``None`` on failure
         (the caller proceeds without a seed rather than aborting the attach).
     """
@@ -420,11 +465,15 @@ async def _run_tmux_capture(socket_path: str, tmux_target: str) -> bytes | None:
         return None
     meta = await _capture_pane_metadata(tmux, socket_path, tmux_target)
     # Only extend the capture into history when on the primary screen; on the
-    # alternate screen ``-S -`` leaks stale primary history (see docstring).
+    # alternate screen ``-S`` leaks stale primary history (see docstring).
     # ``-J`` joins soft-wrapped rows into logical lines (see docstring).
     capture_args = ["capture-pane", "-e", "-p", "-J", "-t", tmux_target]
     if meta is not None and not meta.alternate_on:
-        capture_args += ["-S", "-"]
+        scrollback_lines = _resolve_attach_scrollback_lines(attach_scrollback_lines)
+        if scrollback_lines < 0:
+            capture_args += ["-S", "-"]
+        elif scrollback_lines > 0:
+            capture_args += ["-S", f"-{scrollback_lines}"]
     try:
         proc = await asyncio.create_subprocess_exec(
             tmux,
@@ -632,6 +681,7 @@ async def bridge_tmux_control_to_websocket(
     tmux_target: str,
     read_only: bool,
     on_client_interaction: Callable[[], None] | None = None,
+    attach_scrollback_lines: int | None = None,
     reader_done: asyncio.Event | None = None,
     forward_done: asyncio.Event | None = None,
 ) -> None:
@@ -681,7 +731,11 @@ async def bridge_tmux_control_to_websocket(
     # Seed the browser terminal with the current screen BEFORE attaching so no
     # pre-attach content is missing. Failure is non-fatal — a live pane redraw
     # will repaint it shortly.
-    seed = await _run_tmux_capture(socket_path, tmux_target)
+    seed = await _run_tmux_capture(
+        socket_path,
+        tmux_target,
+        attach_scrollback_lines=attach_scrollback_lines,
+    )
     if seed:
         with contextlib.suppress(RuntimeError, WebSocketDisconnect):
             await websocket.send_bytes(seed)
