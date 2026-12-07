@@ -135,7 +135,8 @@ async def test_server_metrics_middleware_access_log_duration_and_request_id(
     capture = _LogCapture()
     capture.setFormatter(RequestDurationAccessFormatter("%(message)s"))
     access_logger = logging.getLogger("uvicorn.access")
-    access_logger.addHandler(capture)
+    prev_handlers = list(access_logger.handlers)
+    access_logger.handlers = [capture]
     prev_level = access_logger.level
     prev_propagate = access_logger.propagate
     access_logger.setLevel(logging.INFO)
@@ -174,7 +175,7 @@ async def test_server_metrics_middleware_access_log_duration_and_request_id(
             capture.lines
         )
     finally:
-        access_logger.removeHandler(capture)
+        access_logger.handlers = prev_handlers
         access_logger.setLevel(prev_level)
         access_logger.propagate = prev_propagate
 

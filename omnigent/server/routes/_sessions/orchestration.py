@@ -1176,7 +1176,15 @@ async def _archive_stop(
     conv: Any = None
     for _attempt in range(_ARCHIVE_STOP_LOOKUP_ATTEMPTS):
         try:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+
+            def _read_fresh_conv() -> Any:
+                get_conv: Any = conversation_store.get_conversation
+                try:
+                    return get_conv(session_id, use_cache=False)
+                except TypeError:
+                    return get_conv(session_id)
+
+            conv = await asyncio.to_thread(_read_fresh_conv)
             break
         except Exception:  # noqa: BLE001
             if _attempt + 1 >= _ARCHIVE_STOP_LOOKUP_ATTEMPTS:
@@ -3857,7 +3865,9 @@ async def _persist_external_session_usage(
     event = SessionUsageEvent(**event_payload)
     session_stream.publish(session_id, event.model_dump(exclude_none=True))
     # Skip the ancestor-publish thread hop for top-level sessions (no ancestors).
-    if tree and (conv is None or conv.parent_conversation_id is not None):
+    # Check the freshly loaded tree (not the caller's possibly stale row) so a
+    # stale row claiming parent_conversation_id=None cannot skip ancestor updates.
+    if tree:
         has_parent = any(
             row.id == session_id and row.parent_conversation_id is not None for row in tree
         )

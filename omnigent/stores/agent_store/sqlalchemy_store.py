@@ -229,19 +229,22 @@ class SqlAlchemyAgentStore(AgentStore):
         self._invalidate_agent(agent_id)
         return created
 
-    def get(self, agent_id: str) -> Agent | None:
+    def get(self, agent_id: str, *, use_cache: bool = True) -> Agent | None:
         """
         Fetch an agent by its unique ID.
 
         :param agent_id: Unique agent identifier,
             e.g. ``"agent_abc123"``.
+        :param use_cache: Set ``False`` to bypass the in-memory hot-read cache
+            (used by mutation ownership checks).
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
         ws_id = current_workspace_id()
         key = (ws_id, agent_id)
-        hit, cached = self._agent_cache.get(key)
-        if hit:
-            return cached
+        if use_cache:
+            hit, cached = self._agent_cache.get(key)
+            if hit:
+                return cached
         gen = self._agent_cache.generation()
         with shared_read_scope():
             with self._session("select_agent_by_id") as session:

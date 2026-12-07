@@ -147,7 +147,17 @@ def create_session_mcp_servers_router(
             raise session_not_found()
         if conv.agent_id is None:
             raise OmnigentError("Session has no agent binding", code=ErrorCode.INVALID_INPUT)
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+        agent_id = conv.agent_id
+
+        def _get_agent() -> Agent | None:
+            if required_level >= LEVEL_OWNER:
+                try:
+                    return agent_store.get(agent_id, use_cache=False)  # type: ignore[call-arg]
+                except TypeError:
+                    return agent_store.get(agent_id)
+            return agent_store.get(agent_id)
+
+        agent = await asyncio.to_thread(_get_agent)
         if agent is None:
             raise OmnigentError("Agent not found", code=ErrorCode.NOT_FOUND)
         return agent

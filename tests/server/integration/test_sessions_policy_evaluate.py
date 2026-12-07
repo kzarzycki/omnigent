@@ -1607,21 +1607,13 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 #
 # Measured (both dialects) for the seed below: one owner grant, one agent
 # declaring one tool_call policy, one conversation, no declared labels, no
-# children. Composition: the handler's conversation load 3, session-policy
-# lookup, agent row, spawn-tree scan 3.
+# children. Composition: spawn-tree scan 3.
 #
-# ACL resolution used to add 3 more (users + the user and public grants). The
-# warm-up request below now also warms the permission store's resolve_access
-# cache, so the steady-state route serves the access decision from memory —
-# which is the production hot path, since the check re-runs on every event of a
-# turn. A cold process still pays those 3.
-#
-# This is the number the PR must quote — an earlier description claimed 6.
-# It is also the oracle for the preload optimisation: dropping the
-# ``conversation=`` argument makes the builder re-read the conversation and
-# pushes this up, which no behavioural assertion can see because both
-# variants return the same verdict.
-_EVALUATE_ROUTE_SQL_BUDGET = 8
+# ACL resolution (3), the handler's conversation load (3), session-policy
+# lookup (1), and agent row (1) are all served from write-invalidated hot-read
+# caches once warmed by the warm-up request below, leaving only the fresh
+# 3-statement spawn-tree scan in steady state. A cold process still pays them.
+_EVALUATE_ROUTE_SQL_BUDGET = 3
 
 
 @pytest.mark.asyncio

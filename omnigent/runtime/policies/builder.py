@@ -781,7 +781,10 @@ def build_policy_engine(
     # that is actually the case — single-page trees, which is nearly all of
     # them, pay nothing.
     if conv is not None and verified.paged:
-        confirmed = conversation_store.get_conversation(conversation_id)
+        try:
+            confirmed = conversation_store.get_conversation(conversation_id, use_cache=False)  # type: ignore[call-arg]
+        except TypeError:
+            confirmed = conversation_store.get_conversation(conversation_id)
         if (
             confirmed is None
             or confirmed.root_conversation_id != root_conversation_id
