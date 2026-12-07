@@ -827,6 +827,9 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
 
 
+_LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", "main", ";"]
+
+
 def test_inject_user_message_via_tui_happy_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -850,8 +853,8 @@ def test_inject_user_message_via_tui_happy_path(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Record delivery calls; drive the simulated agy input box."""
         del kwargs
-        if "has-session" in cmd:
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "has-session" in cmd or "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
@@ -885,6 +888,7 @@ def test_inject_user_message_via_tui_happy_path(
         "tmux",
         "-S",
         "/tmp/ex/tmux.sock",
+        *_LEAVE_COPY_MODE,
         "paste-buffer",
         "-p",
         "-d",
@@ -893,7 +897,16 @@ def test_inject_user_message_via_tui_happy_path(
         "-t",
         "main",
     ]
-    assert submit == ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Enter"]
+    assert submit == [
+        "tmux",
+        "-S",
+        "/tmp/ex/tmux.sock",
+        *_LEAVE_COPY_MODE,
+        "send-keys",
+        "-t",
+        "main",
+        "Enter",
+    ]
 
 
 def test_inject_user_message_via_tui_resends_enter_when_coalesced(
@@ -1141,6 +1154,196 @@ def test_inject_user_message_via_tui_raises_when_paste_never_renders(
     with pytest.raises(RuntimeError, match="did not render the pasted message"):
         inject_user_message_via_tui(bridge_dir, content="draft message", timeout_s=0.5)
     assert not enters
+
+
+def test_inject_user_message_via_tui_exits_copy_mode_before_readiness_and_submits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A pane scrolled back in tmux copy-mode exits copy-mode before reading readiness."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "deliver past scrollback"
+    state = {"in_mode": True, "live_pane": "> \n? for shortcuts"}
+    copy_mode_exits: list[list[str]] = []
+    enters = {"n": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "display-message" in cmd and "#{pane_in_mode}" in cmd:
+            return SimpleNamespace(
+                returncode=0, stdout="1\n" if state["in_mode"] else "0\n", stderr=""
+            )
+        if "copy-mode" in cmd and "-q" in cmd:
+            copy_mode_exits.append(cmd)
+            state["in_mode"] = False
+        if "capture-pane" in cmd:
+            pane = (
+                "old scrollback line 1\nold scrollback line 2"
+                if state["in_mode"]
+                else state["live_pane"]
+            )
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        if "paste-buffer" in cmd:
+            state["live_pane"] = f"> {content}\n? for shortcuts"
+        if cmd[-1] == "Enter":
+            enters["n"] += 1
+            state["live_pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert not state["in_mode"]
+    assert enters["n"] == 1
+    assert any(
+        cmd == ["tmux", "-S", "/tmp/ex/tmux.sock", "copy-mode", "-q", "-t", "main"]
+        for cmd in copy_mode_exits
+    )
+
+
+def test_inject_user_message_via_tui_recovers_if_copy_mode_entered_after_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """If the pane re-enters copy-mode after paste-buffer, delivery exits it and submits."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "recover mid-verify"
+    state = {"in_mode": False, "live_pane": "> \n? for shortcuts"}
+    enters = {"n": 0}
+    explicit_exits = {"n": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "display-message" in cmd and "#{pane_in_mode}" in cmd:
+            return SimpleNamespace(
+                returncode=0, stdout="1\n" if state["in_mode"] else "0\n", stderr=""
+            )
+        if cmd == ["tmux", "-S", "/tmp/ex/tmux.sock", "copy-mode", "-q", "-t", "main"]:
+            explicit_exits["n"] += 1
+            state["in_mode"] = False
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            pane = "scrolled up history" if state["in_mode"] else state["live_pane"]
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        if "paste-buffer" in cmd:
+            # Draft lands in live composer, then user scrolls up into copy-mode
+            # before paste-commit verification captures the pane.
+            state["live_pane"] = f"> {content}\n? for shortcuts"
+            state["in_mode"] = True
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[-1] == "Enter":
+            enters["n"] += 1
+            state["in_mode"] = False
+            state["live_pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert explicit_exits["n"] == 1
+    assert enters["n"] == 1
+    assert not state["in_mode"]
+
+
+def test_inject_user_message_via_tui_clears_draft_on_render_failure_without_enter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """When paste verification fails, composer is cleared and Enter is never sent."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    sep = "─" * 60
+    pane = f"{sep}\n> \n{sep}\n? for shortcuts"
+    keys_after_paste: list[str] = []
+    pasted = {"done": False}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        if "paste-buffer" in cmd:
+            pasted["done"] = True
+        if pasted["done"] and "send-keys" in cmd:
+            keys_after_paste.append(cmd[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="never rendered", timeout_s=0.5)
+
+    assert keys_after_paste == ["C-a", "C-k"]
+
+
+def test_inject_user_message_via_tui_skips_cleanup_when_exited_and_keeps_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """Failed render verification skips dead-pane cleanup and preserves the error."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    sep = "─" * 60
+    pane = f"{sep}\n> \n{sep}\n? for shortcuts"
+    has_session_calls = {"n": 0}
+    keys_after_paste: list[str] = []
+    pasted = {"done": False}
+
+    def _fake_run_dead(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            has_session_calls["n"] += 1
+            return SimpleNamespace(
+                returncode=0 if has_session_calls["n"] == 1 else 1, stdout="", stderr=""
+            )
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        if "paste-buffer" in cmd:
+            pasted["done"] = True
+        if pasted["done"] and "send-keys" in cmd:
+            keys_after_paste.append(cmd[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run_dead)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="dead during paste", timeout_s=0.5)
+    assert keys_after_paste == []
+
+    # Cleanup send-keys failing must not hide the primary render verification error.
+    pasted["done"] = False
+
+    def _fake_run_cleanup_fails(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        if "paste-buffer" in cmd:
+            pasted["done"] = True
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if pasted["done"] and "send-keys" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="pane gone")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run_cleanup_fails)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="cleanup fails", timeout_s=0.5)
 
 
 @pytest.mark.parametrize("wrapped_tail", [False, True])
@@ -1753,8 +1956,8 @@ def test_inject_user_message_via_tui_dismisses_open_overlay_before_paste(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Close the overlay shortly after Escape, then model normal paste + submit."""
         del kwargs
-        if "has-session" in cmd:
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "has-session" in cmd or "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
         if "capture-pane" in cmd:
             if state["escape_captures_left"] > 0:
                 state["escape_captures_left"] -= 1
@@ -1774,9 +1977,14 @@ def test_inject_user_message_via_tui_dismisses_open_overlay_before_paste(
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
     escapes = [cmd for cmd in captured if cmd[-1] == "Escape"]
-    assert escapes == [["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Escape"]]
+    assert escapes == [
+        ["tmux", "-S", "/tmp/ex/tmux.sock", *_LEAVE_COPY_MODE, "send-keys", "-t", "main", "Escape"]
+    ]
     # Escape must precede draft-clear (C-a/C-k), load-buffer, paste-buffer, and Enter.
-    assert [cmd[-1] if "send-keys" in cmd else cmd[3] for cmd in captured] == [
+    assert [
+        cmd[-1] if "send-keys" in cmd else ("paste-buffer" if "paste-buffer" in cmd else cmd[3])
+        for cmd in captured
+    ] == [
         "Escape",
         "C-a",
         "C-k",
@@ -3177,7 +3385,17 @@ def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
     send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
 
     assert captured == [
-        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "1", "Enter"]
+        [
+            "tmux",
+            "-S",
+            "/tmp/ex/tmux.sock",
+            *_LEAVE_COPY_MODE,
+            "send-keys",
+            "-t",
+            "main",
+            "1",
+            "Enter",
+        ]
     ]
 
 
@@ -3201,7 +3419,17 @@ def test_send_interaction_keys_via_tui_reject_sequence(
     send_interaction_keys_via_tui(bridge_dir, "4", "Enter")
 
     assert captured == [
-        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "4", "Enter"]
+        [
+            "tmux",
+            "-S",
+            "/tmp/ex/tmux.sock",
+            *_LEAVE_COPY_MODE,
+            "send-keys",
+            "-t",
+            "main",
+            "4",
+            "Enter",
+        ]
     ]
 
 
