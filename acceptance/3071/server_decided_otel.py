@@ -290,7 +290,11 @@ def main(root: Path) -> None:
             f"omni-server: {len(server_spans)} spans and {len(server_logs)} log records "
             "of the included session"
         )
-        assert server_logs, "no omni-server log records of the included session"
+        all_server_logs = receiver.select("omni-server", "log")
+        assert server_logs, (
+            f"no omni-server log records of the included session among "
+            f"{len(all_server_logs)}: {[(r['name'][:60], session_of(r)) for r in all_server_logs[:40]]}"
+        )
         for session_id in (by_label, by_project):
             leaked = of_session(server_rows, session_id)
             assert not leaked, f"omni-server exported records of {session_id}: {leaked[:3]}"
