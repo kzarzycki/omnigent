@@ -400,3 +400,23 @@ def test_the_exclusion_check_runs_in_the_records_own_workspace_and_context(
     assert checked == [("conv_included", 7), ("conv_excluded", 7)]
     assert [span.name for span in spans.get_finished_spans()] == ["GET"]
     assert logs.get_finished_logs() == ()
+
+
+def test_a_label_or_project_commit_drops_the_cached_export_exclusion(
+    db_uri: str, server_config, server_export
+) -> None:
+    """A session newly filed into an excluded project, or labelled, stops exporting at once."""
+    from omnigent.server.harness_telemetry import export_excluded
+
+    server_config(_SETTING.replace("THREAD", "conv_other"))
+    store = SqlAlchemyConversationStore(db_uri)
+    labelled = store.create_conversation()
+    filed = store.create_conversation()
+    assert not export_excluded(labelled.id, store)
+    assert not export_excluded(filed.id, store)
+
+    store.set_labels(labelled.id, {"omni.role": "verifier"})
+    assert store.set_conversation_project(filed.id, _PROJECT)
+
+    assert export_excluded(labelled.id, store)
+    assert export_excluded(filed.id, store)

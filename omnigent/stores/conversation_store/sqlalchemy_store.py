@@ -789,13 +789,15 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
 
 
 def _invalidate_activity_context(*conversation_ids: str) -> None:
-    """Drop cached activity telemetry context after a label or project commit."""
+    """Drop cached telemetry context and export exclusion after a label or project commit."""
     if not conversation_ids:
         return
     from omnigent.runtime import activity_metrics
+    from omnigent.server.harness_telemetry import forget_export_exclusion
 
     for conversation_id in dict.fromkeys(conversation_ids):
         activity_metrics.invalidate_session_context(conversation_id)
+        forget_export_exclusion(conversation_id)
 
 
 def _upsert_labels(
