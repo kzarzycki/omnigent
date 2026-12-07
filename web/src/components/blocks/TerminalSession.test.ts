@@ -1191,7 +1191,7 @@ describe("TerminalSession", () => {
     const data = new ArrayBuffer(5);
     new Uint8Array(data).set([104, 101, 108, 108, 111]); // "hello"
     socket.emit("message", { data });
-    expect(writeSpy).toHaveBeenCalledWith(expect.any(Uint8Array));
+    expect(writeSpy).toHaveBeenCalledWith(expect.any(Uint8Array), expect.any(Function));
     expect(onActivity).toHaveBeenCalledTimes(1);
 
     socket.emit("message", { data: "text frame" });
@@ -1405,5 +1405,61 @@ describe("TerminalSession", () => {
     const observer = FakeResizeObserver.instances[0];
     expect(observer.observed).toContain(container);
     session.dispose();
+  });
+
+  it("scrolls to bottom after parsing the initial attach snapshot, not on later frames", async () => {
+    // WHY: attaching to a terminal with scrollback must land cleanly at the
+    // live bottom once xterm finishes parsing the initial seed frame, while
+    // later live output frames must preserve a user's manual scroll position.
+    const { socket, session } = makeSession();
+    const { term } = session as unknown as { term: Terminal };
+    const scrollToBottom = vi.spyOn(term, "scrollToBottom");
+    const emitBinary = async (text: string) => {
+      const bytes = new TextEncoder().encode(text);
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      socket.emit("message", { data });
+      await new Promise<void>((resolve) => {
+        term.write("", resolve);
+      });
+    };
+
+    // An empty binary frame must not consume the initial snapshot landing hook.
+    socket.emit("message", { data: new ArrayBuffer(0) });
+    await new Promise<void>((resolve) => {
+      term.write("", resolve);
+    });
+    expect(scrollToBottom).not.toHaveBeenCalled();
+
+    // First non-empty binary frame (the attach seed) scrolls to bottom on parse completion.
+    await emitBinary("line 1\r\nline 2\r\nline 3");
+    expect(scrollToBottom).toHaveBeenCalledTimes(1);
+
+    // Subsequent live output frames do not force scrollToBottom.
+    await emitBinary("live output\r\n");
+    expect(scrollToBottom).toHaveBeenCalledTimes(1);
+    session.dispose();
+  });
+
+  it("does not call scrollToBottom if disposed before the initial snapshot write completes", () => {
+    // WHY: xterm.write's completion callback is asynchronous; disposing the
+    // session before it fires must not invoke scrollToBottom on a torn-down terminal.
+    const { socket, session } = makeSession();
+    const { term } = session as unknown as { term: Terminal };
+    let pendingCallback: (() => void) | undefined;
+    vi.spyOn(term, "write").mockImplementation((_data, cb) => {
+      pendingCallback = cb;
+    });
+    const scrollToBottom = vi.spyOn(term, "scrollToBottom");
+
+    const bytes = new TextEncoder().encode("initial seed");
+    const data = new ArrayBuffer(bytes.length);
+    new Uint8Array(data).set(bytes);
+    socket.emit("message", { data });
+    expect(pendingCallback).toBeTypeOf("function");
+
+    session.dispose();
+    pendingCallback?.();
+    expect(scrollToBottom).not.toHaveBeenCalled();
   });
 });

@@ -814,12 +814,23 @@ export class TerminalSession {
     // Throttle activity notifications so rapid output (e.g. `yes`, large
     // `cat`) doesn't re-arm the 1.5 s idle timer on every WS frame.
     let lastActivityTs = 0;
+    // The first non-empty binary frame is the attach seed; land at the live
+    // bottom once xterm finishes parsing it without yanking later manual scroll.
+    let initialSnapshotPending = true;
     this.ws.addEventListener(
       "message",
       (ev) => {
         if (ev.data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(ev.data);
-          this.term.write(this.codexPalette?.write(bytes) ?? bytes);
+          const payload = this.codexPalette?.write(bytes) ?? bytes;
+          if (initialSnapshotPending && payload.byteLength > 0) {
+            initialSnapshotPending = false;
+            this.term.write(payload, () => {
+              if (!this.disposed) this.term.scrollToBottom();
+            });
+          } else {
+            this.term.write(payload);
+          }
           const now = performance.now();
           if (now - lastActivityTs > 300) {
             lastActivityTs = now;
