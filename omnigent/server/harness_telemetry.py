@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 import urllib.parse
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -303,6 +305,7 @@ def record_host_harness_telemetry(
     from omnigent.runtime import activity_metrics
 
     value = "on" if enabled else "off"
+    forget_export_exclusion(conv.id)
     if (conv.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == value:
         activity_metrics.invalidate_session_context(conv.id, excluded=not enabled)
         return
@@ -327,4 +330,59 @@ def usage_metrics_excluded(
         session_excluded(setting, conv, owner)
         or host == "off"
         or (bool(setting.repos) and host != "on")
+    )
+
+
+# How long the server's export trusts one session's exclusion before reading it again.
+_EXPORT_EXCLUSION_TTL_S = 60.0
+_EXPORT_EXCLUSION_MAX = 4096
+_export_exclusions: dict[str, tuple[float, bool]] = {}
+_export_exclusions_lock = threading.Lock()
+
+
+def export_excluded(session_id: str, conversation_store: ConversationStore | None = None) -> bool:
+    """
+    Whether the server's own span and log export drops *session_id*'s records.
+
+    The rule :func:`harness_telemetry_decision` applies (the server-side kinds),
+    plus a session whose host reported its harness telemetry ``off``. Cached
+    per session for :data:`_EXPORT_EXCLUSION_TTL_S`, so export reads the
+    database once per session, not per record. Without a setting, nothing.
+
+    :param session_id: The record's session, e.g. ``"conv_abc"``.
+    :param conversation_store: Store to read the session from; ``None`` is the server's.
+    :returns: ``True`` to drop the record.
+    """
+    now = time.monotonic()
+    with _export_exclusions_lock:
+        cached = _export_exclusions.get(session_id)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    excluded = _read_export_excluded(session_id, conversation_store)
+    with _export_exclusions_lock:
+        if len(_export_exclusions) >= _EXPORT_EXCLUSION_MAX:
+            _export_exclusions.pop(next(iter(_export_exclusions)))
+        _export_exclusions[session_id] = (now + _EXPORT_EXCLUSION_TTL_S, excluded)
+    return excluded
+
+
+def forget_export_exclusion(session_id: str) -> None:
+    """Read *session_id*'s exclusion afresh at its next export, e.g. once its host reported."""
+    with _export_exclusions_lock:
+        _export_exclusions.pop(session_id, None)
+
+
+def _read_export_excluded(session_id: str, store: ConversationStore | None) -> bool:
+    setting = harness_telemetry_setting()
+    if setting is None:
+        return False
+    if store is None:
+        from omnigent.runtime import _globals
+
+        store = _globals._conversation_store
+    conv = store.get_conversation(session_id) if store is not None else None
+    if store is None or conv is None:
+        return False
+    return (conv.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == "off" or session_excluded(
+        setting, conv, session_owner(conv, store)
     )
