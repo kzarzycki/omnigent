@@ -605,6 +605,7 @@ def create_approvals_router(
         """Issue a WebAuthn challenge bound to *request_id* and the selected grant options."""
         owner = _human_owner(request, "Approving a privileged request")
         try:
+            broker.require_passkeys_allowed()
             origin, rp_id = broker.webauthn.resolve_origin_and_rp_id(
                 request_origin=request.headers.get("origin"),
                 request_base_url=str(request.base_url),

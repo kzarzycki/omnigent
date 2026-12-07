@@ -14,8 +14,9 @@ fresh authentication bound to that card and its chosen duration, scope and
 target, with whichever method Omnigent's auth offers them (the card lists
 them in `step_up_methods`, fastest first):
 
-- **Passkey** (when one is enrolled): a 1-tap WebAuthn assertion over a
-  challenge derived from the card and the grant options.
+- **Passkey** (when one is enrolled, unless `OMNIGENT_APPROVAL_STEP_UP=oidc`):
+  a 1-tap WebAuthn assertion over a challenge derived from the card and the
+  grant options.
 - **OIDC / SSO** (`oidc` auth, not GitHub OAuth, not with
   `OMNIGENT_OIDC_REAUTH_PROMPT=0`): `POST /v1/approvals/requests/{id}/step-up/oidc`
   issues a single-use step-up ticket (5 minutes) bound to the user, the card and
@@ -62,10 +63,37 @@ OMNIGENT_FEATURES=approval_broker
   persists a `0600` key at `<data_dir>/approval-signing-key.pem` on first run.
 - `OMNIGENT_APPROVAL_TIMEOUT_SECONDS` — Optional timeout in seconds for pending
   approval requests (default `300`).
+- `OMNIGENT_APPROVAL_STEP_UP` — Unset by default (passkeys alongside the
+  deployment's sign-in). `oidc` confirms approvals by a fresh SSO sign-in only:
+  see [SSO-only step-up](#sso-only-step-up). Any other value stops the server
+  at startup.
+
+### SSO-only step-up
+
+With `OMNIGENT_APPROVAL_STEP_UP=oidc` the server turns passkeys off, for
+approval and for enrolment, even for owners who enrolled one before:
+
+- Cards never list `passkey` in `step_up_methods`; on an `oidc` server they
+  list only `oidc`.
+- `POST /v1/approvals/requests/{id}/challenge`, a passkey assertion on
+  `…/approve`, and `/v1/passkeys/enrol/step-up/oidc`, `…/proof-challenge`,
+  `…/begin` (including a one-time enrolment code) and `…/finish` answer `403`
+  naming the setting. Listing and removing passkeys still work.
+- `omnigent passkeys enroll-code` refuses to mint a code when the variable is
+  set in its environment.
+
+The OIDC step-up is unchanged: `prompt=login` with `max_age`, an `auth_time`
+that is present and not older than the demand, bound by signed state, PKCE and
+the single-use step-up ticket. On a server whose sign-in cannot force a fresh
+OIDC login (GitHub OAuth, `OMNIGENT_OIDC_REAUTH_PROMPT=0`), the setting leaves
+only the account password (`accounts` auth) or no method, and approvals fail
+closed. Check that your IdP's id_token carries `auth_time`, since a step-up
+without it is refused.
 
 ### Passkey enrolment
 
-Passkeys are optional: they make approvals a single tap. Owners enrol them via
+Passkeys are optional: they make approvals a single tap (unless
+`OMNIGENT_APPROVAL_STEP_UP=oidc` turns them off). Owners enrol them via
 **Settings → Passkeys** (`/settings/passkeys`) or manage them with
 `omnigent passkeys`. Enrolling one needs the same kind of proof: the account
 password, an existing passkey, a one-time enrolment code, or a fresh OIDC

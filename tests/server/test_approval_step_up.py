@@ -43,6 +43,7 @@ from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.auth import create_auth_router
 from omnigent.server.routes.passkeys import create_passkeys_router
 from omnigent.server.step_up import (
+    PASSKEYS_OFF_MESSAGE,
     STEP_UP_BROWSER_COOKIE,
     StepUpError,
     StepUpService,
@@ -51,6 +52,7 @@ from omnigent.server.step_up import (
     oidc_step_up_available,
     oidc_step_up_login_url,
     passkey_enrol_binding,
+    passkeys_allowed,
     step_up_cookies_secure,
 )
 from omnigent.server.webauthn_service import WebAuthnService
@@ -274,8 +276,19 @@ class _OidcHarness:
 
 
 @pytest.fixture
-def oidc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_OidcHarness]:
-    yield from _build_oidc(tmp_path, monkeypatch, _oidc_config())
+def oidc(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_OidcHarness]:
+    """An OIDC server; indirect param ``False`` turns passkeys off (SSO-only step-up)."""
+    passkeys = getattr(request, "param", True)
+    yield from _build_oidc(tmp_path, monkeypatch, _oidc_config(), passkeys=passkeys)
+
+
+# Runs a scenario with passkeys on (the default) and with OMNIGENT_APPROVAL_STEP_UP=oidc.
+_WITH_AND_WITHOUT_PASSKEYS = pytest.mark.parametrize(
+    "oidc", [True, False], ids=["passkeys", "sso-only"], indirect=True
+)
+_SSO_ONLY = pytest.mark.parametrize("oidc", [False], ids=["sso-only"], indirect=True)
 
 
 @pytest.fixture
@@ -286,7 +299,11 @@ def oidc_https(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Oid
 
 
 def _build_oidc(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: OIDCConfig
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: OIDCConfig,
+    *,
+    passkeys: bool = True,
 ) -> Iterator[_OidcHarness]:
     db_uri = f"sqlite:///{tmp_path / 'stepup.db'}"
     idp = _Idp()
@@ -297,7 +314,7 @@ def _build_oidc(
         WebAuthnService(origin=_ORIGIN, rp_id=_RP_ID),
         default_timeout_seconds=30.0,
     )
-    broker.configure_step_up(oidc=oidc_step_up_available(provider))
+    broker.configure_step_up(oidc=oidc_step_up_available(provider), passkeys=passkeys)
 
     original_post = httpx.AsyncClient.post
 
@@ -339,6 +356,7 @@ def _build_oidc(
 _ONCE = {"duration": "once", "scope": "session"}
 
 
+@_WITH_AND_WITHOUT_PASSKEYS
 def test_oidc_step_up_approves_and_mints_a_grant(oidc: _OidcHarness) -> None:
     """A fresh OIDC re-auth of the card's owner approves it and mints a verifiable grant."""
     future, req_id = oidc.park()
@@ -391,6 +409,7 @@ def test_oidc_step_up_approves_and_mints_a_grant(oidc: _OidcHarness) -> None:
     assert future2.result(timeout=5).status == "denied"
 
 
+@_WITH_AND_WITHOUT_PASSKEYS
 def test_oidc_step_up_rejects_stale_auth_time(oidc: _OidcHarness) -> None:
     """An id_token whose auth_time predates the demand (IdP reused its session) is refused."""
     future, req_id = oidc.park()
@@ -410,6 +429,7 @@ def test_oidc_step_up_rejects_stale_auth_time(oidc: _OidcHarness) -> None:
     future.result(timeout=5)
 
 
+@_WITH_AND_WITHOUT_PASSKEYS
 def test_oidc_step_up_rejects_missing_auth_time(oidc: _OidcHarness) -> None:
     """Without auth_time, fresh re-authentication is unproven, so the step-up fails closed."""
     future, req_id = oidc.park()
@@ -562,6 +582,119 @@ def test_approval_step_up_cannot_enrol_a_passkey(oidc: _OidcHarness) -> None:
     assert attempt.status_code == 403
     oidc.client.post(f"/v1/approvals/requests/{req_id}/deny")
     future.result(timeout=5)
+
+def _seed_passkey(broker: ApprovalBroker, user: str) -> VirtualPasskey:
+    """Store a passkey for *user* through the WebAuthn service, bypassing the enrolment routes."""
+    passkey = VirtualPasskey(name="Phone")
+    challenge_id, options = broker.webauthn.begin_registration(
+        user_id=user, name=passkey.name, existing_passkeys=[], origin=_ORIGIN, rp_id=_RP_ID
+    )
+    verified, name = broker.webauthn.finish_registration(
+        challenge_id=challenge_id,
+        user_id=user,
+        credential=passkey.register(options, origin=_ORIGIN),
+    )
+    broker.store.create_passkey(
+        user_id=user,
+        credential_id_b64=verified.credential_id_b64,
+        public_key=verified.public_key,
+        sign_count=verified.sign_count,
+        name=name,
+        now=broker.now(),
+    )
+    return passkey
+
+
+@_SSO_ONLY
+def test_sso_only_server_refuses_every_passkey_path(oidc: _OidcHarness) -> None:
+    """With OMNIGENT_APPROVAL_STEP_UP=oidc an enrolled passkey neither approves nor enrols."""
+    passkey = _seed_passkey(oidc.broker, _ALICE)
+    future, req_id = oidc.park()
+    assert oidc.client.get("/v1/approvals/requests").json()["data"][0]["step_up_methods"] == [
+        "oidc"
+    ]
+
+    challenge = oidc.client.post(f"/v1/approvals/requests/{req_id}/challenge", json=_ONCE)
+    assert challenge.status_code == 403
+    assert challenge.json()["detail"] == PASSKEYS_OFF_MESSAGE
+
+    # A genuine card-bound assertion (its challenge minted on the broker) still cannot approve.
+    minted = oidc.broker.begin_approve_challenge(
+        request_id=req_id, user_id=_ALICE, origin=_ORIGIN, rp_id=_RP_ID
+    )
+    by_passkey = oidc.client.post(
+        f"/v1/approvals/requests/{req_id}/approve",
+        json={
+            **_ONCE,
+            "challenge_id": minted["challenge_id"],
+            "credential": passkey.authenticate(minted["options"], origin=_ORIGIN),
+        },
+    )
+    assert by_passkey.status_code == 403
+    assert by_passkey.json()["detail"] == PASSKEYS_OFF_MESSAGE
+    assert oidc.broker.store.list_live_grants(_ALICE, now=oidc.broker.now()) == []
+
+    # Enrolment: no step-up, no proof challenge, no finish, even for a valid registration.
+    for path in ("/v1/passkeys/enrol/step-up/oidc", "/v1/passkeys/enrol/proof-challenge"):
+        refused = oidc.client.post(path, json={})
+        assert refused.status_code == 403, path
+        assert refused.json()["detail"] == PASSKEYS_OFF_MESSAGE
+    second = VirtualPasskey(name="Laptop")
+    registration_id, options = oidc.broker.webauthn.begin_registration(
+        user_id=_ALICE, name=second.name, existing_passkeys=[], origin=_ORIGIN, rp_id=_RP_ID
+    )
+    finish = oidc.client.post(
+        "/v1/passkeys/enrol/finish",
+        json={
+            "challenge_id": registration_id,
+            "credential": second.register(options, origin=_ORIGIN),
+        },
+    )
+    assert finish.status_code == 403
+    assert oidc.broker.store.count_passkeys(_ALICE) == 1
+
+    # An admin enrolment code is refused before it is redeemed.
+    oidc.sign_in(_BOB)
+    code, _expires = oidc.broker.store.create_enrolment_code(_BOB)
+    begin = oidc.client.post(
+        "/v1/passkeys/enrol/begin", json={"name": "Key", "enrolment_code": code}
+    )
+    assert begin.status_code == 403
+    assert begin.json()["detail"] == PASSKEYS_OFF_MESSAGE
+    assert oidc.broker.store.redeem_enrolment_code(_BOB, code) is True
+
+    # The SSO step-up still approves the card.
+    oidc.sign_in(_ALICE)
+    step_up_id, callback = oidc.reauth(
+        f"/v1/approvals/requests/{req_id}/step-up/oidc",
+        _ONCE,
+        email=_ALICE,
+        auth_time=int(time.time()),
+    )
+    assert callback.status_code == 302, callback.text
+    approved = oidc.client.post(
+        f"/v1/approvals/requests/{req_id}/approve", json={**_ONCE, "step_up_id": step_up_id}
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["grant"]["passkey_id"] == STEP_UP_OIDC_PROOF_ID
+    assert future.result(timeout=5).approved
+
+
+@pytest.mark.parametrize(
+    ("raw", "allowed"),
+    [(None, True), ("", True), ("  ", True), ("oidc", False), (" OIDC ", False)],
+)
+def test_passkeys_allowed_reads_the_approval_step_up_setting(
+    raw: str | None, allowed: bool
+) -> None:
+    environ = {} if raw is None else {"OMNIGENT_APPROVAL_STEP_UP": raw}
+    assert passkeys_allowed(environ) is allowed
+
+
+def test_passkeys_allowed_refuses_an_unknown_value() -> None:
+    """A typo fails at startup rather than silently leaving passkeys on."""
+    with pytest.raises(RuntimeError, match="OMNIGENT_APPROVAL_STEP_UP"):
+        passkeys_allowed({"OMNIGENT_APPROVAL_STEP_UP": "odic"})
 
 
 def test_osudo_submit_parks_for_an_oidc_user_without_a_passkey(oidc: _OidcHarness) -> None:

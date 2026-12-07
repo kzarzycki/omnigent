@@ -314,8 +314,18 @@ async def test_non_password_enrolment_requires_single_use_code(tmp_path) -> None
         assert reused.status_code == 403
 
 
-async def test_create_app_wires_approval_broker_from_storage_location(tmp_path) -> None:
-    """create_app mounts /v1/passkeys and /v1/approvals using store.storage_location."""
+@pytest.mark.parametrize(("step_up", "passkeys_on"), [(None, True), ("oidc", False)])
+async def test_create_app_wires_approval_broker_from_storage_location(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, step_up: str | None, passkeys_on: bool
+) -> None:
+    """create_app mounts /v1/passkeys and /v1/approvals using store.storage_location.
+
+    It reads OMNIGENT_APPROVAL_STEP_UP once: ``oidc`` turns passkey enrolment off.
+    """
+    if step_up is None:
+        monkeypatch.delenv("OMNIGENT_APPROVAL_STEP_UP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_APPROVAL_STEP_UP", step_up)
     db_uri = f"sqlite:///{tmp_path / 'autowired.db'}"
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     conversation_store = SqlAlchemyConversationStore(db_uri)
@@ -341,6 +351,11 @@ async def test_create_app_wires_approval_broker_from_storage_location(tmp_path) 
         assert passkeys_resp.status_code == 200
         grants_resp = await client.get("/v1/approvals/grants")
         assert grants_resp.status_code == 200
+        enrol = await client.post("/v1/passkeys/enrol/begin", json={"name": "Key"})
+        # Off: refused before any proof is checked; on: refused only for the missing code.
+        assert enrol.status_code == 403
+        assert ("OMNIGENT_APPROVAL_STEP_UP" in enrol.json()["detail"]) is not passkeys_on
+    assert app.state.approval_broker.passkeys_allowed is passkeys_on
 
 
 async def test_create_app_falls_back_to_permission_store_storage_location(tmp_path) -> None:
