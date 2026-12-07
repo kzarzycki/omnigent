@@ -280,3 +280,61 @@ def test_log_emitted_in_span_carries_trace_and_span_ids(
         f"log span_id {log_record.span_id:016x} does not match "
         f"span span_id {expected_span_id:016x}"
     )
+
+
+@pytest.fixture
+def no_export_filter() -> Iterator[None]:
+    """Clear the session export filter a test installs."""
+    yield
+    telemetry.set_session_export_filter(None)
+
+
+def test_init_otel_logs_drops_an_excluded_sessions_records(
+    monkeypatch: pytest.MonkeyPatch, reset_log_state: None, no_export_filter: None
+) -> None:
+    """The bridge binds each record to its session and the export filter drops excluded ones."""
+    from omnigent.debug_logging import current_session_id_scope
+
+    exporter = InMemoryLogRecordExporter()
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otlp.example.test")
+    monkeypatch.delenv("OTEL_LOGS_EXPORTER", raising=False)
+    monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: exporter)
+    telemetry._init_otel_logs()
+    telemetry.set_session_export_filter(lambda session_id: session_id == "conv_excluded")
+    handler = next(h for h in logging.getLogger().handlers if h.get_name() == _BRIDGE_NAME)
+    emitting = logging.getLogger("tests.runtime.export_filter")
+    emitting.setLevel(logging.INFO)
+
+    emitting.info("explicit excluded", extra={"session_id": "conv_excluded"})
+    with current_session_id_scope("conv_excluded"):
+        emitting.info("bound excluded")
+    with current_session_id_scope("conv_included"):
+        emitting.info("bound included")
+    emitting.info("no session")
+    handler._logger_provider.force_flush()  # type: ignore[attr-defined]
+
+    assert [record.log_record.body for record in exporter.get_finished_logs()] == [
+        "bound included",
+        "no session",
+    ]
+
+
+def test_init_otel_traces_drops_an_excluded_sessions_spans(
+    monkeypatch: pytest.MonkeyPatch, no_export_filter: None
+) -> None:
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    installed: list[TracerProvider] = []
+    monkeypatch.setattr(telemetry, "_create_otlp_span_exporter", lambda: exporter)
+    monkeypatch.setattr(otel_trace, "set_tracer_provider", installed.append)
+    telemetry._init_otel_traces("http://otlp.example.test")
+    telemetry.set_session_export_filter(lambda session_id: session_id == "conv_excluded")
+    tracer = installed[0].get_tracer("tests.runtime.export_filter")
+
+    tracer.start_span("excluded", attributes={"session.id": "conv_excluded"}).end()
+    tracer.start_span("included", attributes={"session.id": "conv_included"}).end()
+    installed[0].force_flush()
+
+    assert [span.name for span in exporter.get_finished_spans()] == ["included"]
+    installed[0].shutdown()
