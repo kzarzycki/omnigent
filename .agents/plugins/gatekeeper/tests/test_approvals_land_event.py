@@ -265,7 +265,7 @@ def test_land_waiting_on_the_owners_go_ends_needs_owner(
 ) -> None:
     """A named PR held for the owner's go ends `needs-owner`, the line `land` prints as the question."""
     lands = events_pushed
-    said = "PR #7 waits for the owner's go on its head (`approve merge 7`)"
+    said = "PR #7 waits for an approver's go on its head (`approve merge 7`)"
     monkeypatch.setattr(approvals, "owner_waits", lambda *_a: [said])
     lands["open"](7, {"7.txt": "7\n"})
     code, lines = lands["land"]("7")
@@ -436,7 +436,7 @@ def test_land_draft_held_for_the_owners_go_ends_needs_owner(
     """A draft is held before it is readied, so CI never starts ahead of the go: its event ends `needs-owner` and
     the draft stays a draft."""
     lands = events_pushed
-    said = "PR #7 waits for the owner's go on its head (`approve merge 7`)"
+    said = "PR #7 waits for an approver's go on its head (`approve merge 7`)"
     monkeypatch.setattr(approvals, "owner_waits", lambda *_a: [said])
     lands["open"](7, {"7.txt": "7\n"})
     lands["pulls"][7].update(isDraft=True, url=PULL_URL.format(7))

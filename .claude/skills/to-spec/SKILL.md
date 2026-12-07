@@ -10,7 +10,7 @@ Turn what the conversation and the codebase already establish into a spec. Don't
 
 `docs/agents/issue-tracker.md` names the tracker's realization file (for GitHub, the `github-tracker` skill's `github.md`), and the repo's agent instructions map the triage labels (default names otherwise). If that file is missing, tell the user to create it: the project template writes one.
 
-1. Explore the code as far as the spec needs. Use the `GLOSSARY.md` vocabulary and respect the ADRs in the area.
+1. Explore the code as far as the spec needs. Use the `GLOSSARY.md` vocabulary and respect the ADRs in the area. Before the spec proposes a new table, migration, route, config setting, storage mechanism or abstraction, or tells the owner an option "would need" one, search the existing models and schemas, preferences and config stores, routes and sibling features: an assumed absence makes a false trade-off. Name the mechanism the spec reuses, or the search that found none, in the spec and in any trade-off question put to the owner.
 2. Choose the test seams: existing before new, as high as possible, as few as possible (one is ideal). Confirm them with the user.
 3. Write the spec in the template below and publish it to the tracker following its realization file, labelled `ready-for-agent`; it needs no further triage. When the conversation starts from an existing issue, the spec goes into that issue instead of a new one, so one piece of work stays one issue: its body becomes the spec under the original text quoted in full, unless a tool owns the issue's body, in which case post the spec as a comment. With no existing issue, file a new one.
 

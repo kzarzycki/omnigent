@@ -72,7 +72,11 @@ def merged_pull(
     case: dict[str, str], at: str = "merge", on: str = "head", *comments: str | dict[str, Any]
 ) -> dict[str, Any]:
     """The PR with its head at `case[at]`, main's tip at the newest main commit, a satisfied verdict on `case[on]`."""
-    pr = pull(reviews=(verdict_on(case[on]),), comments=comments)
+    pr = pull(
+        body="## Evidence\n\nlog line\n\nSpec deviations: none\n",
+        reviews=(verdict_on(case[on]),),
+        comments=comments,
+    )
     pr.update(headRefOid=case[at], baseRefOid=case["base"])
     return pr
 

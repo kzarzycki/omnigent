@@ -87,7 +87,7 @@ def test_a_stacked_pr_is_skipped_with_a_line_and_the_prs_after_it_are_still_judg
         if base == "pr-base":  # as judge_with_base words it, from base_drift's list
             raise approvals.Drifted(
                 "gatekeeper/skills/gatekeeper/scripts/gatekeeper.py differs from origin/pr-base's: a PR's own copy"
-                " would judge it; run from the base's code (a checkout of origin/pr-base)",
+                " would judge it; run from a clean checkout of origin/pr-base, not the PR's own: `git fetch -q origin && git checkout -q --detach origin/pr-base`",
                 base,
             )
         stub(base, fetch, rules)
@@ -98,7 +98,7 @@ def test_a_stacked_pr_is_skipped_with_a_line_and_the_prs_after_it_are_still_judg
     assert lines == [
         (
             "PR #7 into pr-base is not judged here: gatekeeper/skills/gatekeeper/scripts/gatekeeper.py differs from"
-            " origin/pr-base's: a PR's own copy would judge it; run from the base's code (a checkout of origin/pr-base)"
+            " origin/pr-base's: a PR's own copy would judge it; run from a clean checkout of origin/pr-base, not the PR's own: `git fetch -q origin && git checkout -q --detach origin/pr-base`"
         ),
         f"PR #8 has its go and a satisfied verdict at {eight} and is not landed",
         f"PR #9 has its go and a satisfied verdict at {nine} and is not landed",

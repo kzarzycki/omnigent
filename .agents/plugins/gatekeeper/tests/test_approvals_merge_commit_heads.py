@@ -12,7 +12,7 @@ SYNC = loop_md("land:\n  merge_commit_heads:\n    - sync/*\n")
 BOTH = loop_md(
     "land:\n  signed_squash_to: main\n  allowed_signers: /dev/null\n  merge_commit_heads:\n    - sync/*\n"
 )
-UNSET = loop_md("land:\n  where: both\n")
+UNSET = loop_md("land:\n  needs: [env:loop-work]\n")
 
 
 def land(

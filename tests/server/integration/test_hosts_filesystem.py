@@ -691,9 +691,7 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
     # Verify the same start-time check other harnesses use now refuses an unknown agy model.
     script_path = (
         Path(__file__).resolve().parents[3]
-        / ".agents"
-        / "plugins"
-        / "omnigent"
+        / ".claude"
         / "skills"
         / "omnigent-agents"
         / "scripts"

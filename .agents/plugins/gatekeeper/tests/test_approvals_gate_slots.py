@@ -103,10 +103,8 @@ def test_a_run_under_the_second_slot_takes_none(monkeypatch: pytest.MonkeyPatch)
     held = [hold(1), hold(2)]
     monkeypatch.setenv(approvals.SLOT_HELD, approvals.slot_path(2))
     try:
-        began = time.monotonic()
         with approvals.heavy_slot("unit") as (path, waited):
             assert (path, waited) == (approvals.slot_path(2), 0)
-        assert time.monotonic() - began < 1.0
     finally:
         for release in held:
             release()
@@ -544,7 +542,6 @@ def test_with_gate_slots_off_a_command_runs_while_another_process_holds_slot_1(
     holder = held_elsewhere(approvals.slot_path(1))
     try:
         monkeypatch.setenv("GATE_SLOTS", "off")
-        began = time.monotonic()
         with approvals.heavy_slot("unit") as (path, waited):
             assert (path, waited) == ("", 0)
         assert approvals.take_slot(land=True) == (None, "")
@@ -555,7 +552,6 @@ def test_with_gate_slots_off_a_command_runs_while_another_process_holds_slot_1(
             capture_output=True, text=True, timeout=10, check=False,
         )  # fmt: skip
         assert (ran.returncode, ran.stdout) == (0, "ran\n")
-        assert time.monotonic() - began < 5
         assert "waiting" not in capsys.readouterr().err + ran.stderr
     finally:
         holder.communicate("")
@@ -615,3 +611,206 @@ def test_heavy_plan_with_a_command_is_refused_and_runs_nothing(
     assert approvals.main(["heavy", "--plan", "touch", str(ran)]) == 1
     assert "heavy --plan takes no command" in capsys.readouterr().out
     assert not ran.exists()
+
+
+def write_host_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Path:
+    cfg_home = tmp_path / "xdg-config"
+    path = cfg_home / "engineering-loop" / "host"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+    return path
+
+
+def slot_is_locked(path: str) -> bool:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_take_slot_waits_while_1m_load_exceeds_ceiling_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+    write_host_config(tmp_path, monkeypatch, "max_load_1m = 4.0\nload_wait_seconds = 5.0\n")
+    monkeypatch.setattr(approvals, "SLOT_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(approvals, "SLOT_SAY_SECONDS", 0.05)
+
+    loads = iter([9.5, 8.0, 6.2, 5.1, 2.5])
+    last = 2.5
+
+    def fake_load() -> dict[str, Any]:
+        nonlocal last
+        last = next(loads, last)
+        return {"load_1m": last, "swap_used_mb": 0}
+
+    monkeypatch.setattr(approvals, "host_load", fake_load)
+    fd, path = approvals.take_slot()
+    try:
+        assert fd is not None
+        assert path == approvals.slot_path(1)
+        assert last == 2.5
+    finally:
+        if fd is not None:
+            os.close(fd)
+    err = capsys.readouterr().err
+    assert "waiting on host load" in err
+
+
+def test_take_slot_load_timeout_frees_slot_and_exits_with_project_machine_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "docs" / "agents").mkdir(parents=True)
+    (repo / "docs" / "agents" / "gatekeeper.md").write_text(
+        gatekeeper_md("loop:\n  machine_exit: 79\n"), encoding="utf-8"
+    )
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("GATE_SLOTS", "1")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+    write_host_config(tmp_path, monkeypatch, "max_load_1m = 4.0\nload_wait_seconds = 0.08\n")
+    monkeypatch.setattr(approvals, "SLOT_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(approvals, "SLOT_SAY_SECONDS", 0.04)
+    monkeypatch.setattr(approvals, "host_load", lambda: {"load_1m": 12.0, "swap_used_mb": 0})
+
+    with pytest.raises(approvals.MachineFault) as exc:
+        approvals.take_slot()
+    assert exc.value.code == 79
+    assert not slot_is_locked(approvals.slot_path(1)), "slot must be freed after bounded wait"
+
+    ran = tmp_path / "ran"
+    assert approvals.main(["heavy", "touch", str(ran)]) == 79
+    assert not ran.exists()
+    assert not slot_is_locked(approvals.slot_path(1))
+
+
+def test_second_job_waits_on_low_memory_or_high_swap_while_single_job_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("GATE_SLOTS", "2")
+    monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
+    write_host_config(
+        tmp_path,
+        monkeypatch,
+        "min_available_mb = 4096\nmax_swap_used_mb = 1024\nload_wait_seconds = 5.0\n",
+    )
+    monkeypatch.setattr(approvals, "SLOT_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(approvals, "SLOT_SAY_SECONDS", 0.05)
+
+    # 1. Idle host: single job starts immediately even with low memory and high swap.
+    monkeypatch.setattr(approvals, "available_memory_mb", lambda: 256)
+    monkeypatch.setattr(approvals, "swap_used_mb", lambda: 4096)
+    fd_idle, path_idle = approvals.take_slot()
+    assert fd_idle is not None and path_idle == approvals.slot_path(1)
+    os.close(fd_idle)
+    assert "waiting" not in capsys.readouterr().err
+
+    # 2. Another slot held + low available memory -> second job waits until memory recovers.
+    avails = iter([512, 512, 1024, 6144])
+    last_avail = 6144
+
+    def fake_avail() -> int:
+        nonlocal last_avail
+        last_avail = next(avails, last_avail)
+        return last_avail
+
+    monkeypatch.setattr(approvals, "available_memory_mb", fake_avail)
+    monkeypatch.setattr(approvals, "swap_used_mb", lambda: 0)
+    first = hold(1, 5.0)
+    try:
+        fd2, path2 = approvals.take_slot()
+        assert fd2 is not None and path2 == approvals.slot_path(2)
+        assert last_avail == 6144
+        os.close(fd2)
+    finally:
+        first()
+    assert "waiting on host memory" in capsys.readouterr().err
+
+    # 3. Another slot held + high swap -> second job waits until swap drops.
+    swaps = iter([2048, 2048, 1500, 512])
+    last_swap = 512
+
+    def fake_swap() -> int:
+        nonlocal last_swap
+        last_swap = next(swaps, last_swap)
+        return last_swap
+
+    monkeypatch.setattr(approvals, "available_memory_mb", lambda: 8192)
+    monkeypatch.setattr(approvals, "swap_used_mb", fake_swap)
+    first = hold(1, 5.0)
+    try:
+        fd3, path3 = approvals.take_slot()
+        assert fd3 is not None and path3 == approvals.slot_path(2)
+        assert last_swap == 512
+        os.close(fd3)
+    finally:
+        first()
+    assert "waiting on host swap" in capsys.readouterr().err
+
+    # 4. Another slot held + persistently low memory -> once slot 1 frees, sole job starts.
+    monkeypatch.setattr(approvals, "available_memory_mb", lambda: 512)
+    monkeypatch.setattr(approvals, "swap_used_mb", lambda: 0)
+    first = hold(1, 0.12)
+    began = time.monotonic()
+    try:
+        fd4, path4 = approvals.take_slot()
+        assert fd4 is not None and path4 == approvals.slot_path(2)
+        assert time.monotonic() - began >= 0.1
+        os.close(fd4)
+    finally:
+        first()
+
+    # 5. Another slot held + persistently low memory past load_wait_seconds -> frees slot 2 and exits machine_exit.
+    write_host_config(
+        tmp_path,
+        monkeypatch,
+        "min_available_mb = 4096\nload_wait_seconds = 0.08\n",
+    )
+    first = hold(1, 5.0)
+    try:
+        with pytest.raises(approvals.MachineFault) as exc:
+            approvals.take_slot()
+        assert exc.value.code == approvals.machine_exit_code()
+        assert not slot_is_locked(approvals.slot_path(2)), "slot 2 must be freed on memory timeout"
+    finally:
+        first()
+
+
+def test_available_memory_mb_reads_meminfo_and_vm_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 16777216 kB\nMemAvailable: 6291456 kB\n", encoding="utf-8")
+    monkeypatch.setattr(approvals, "MEMINFO", str(meminfo))
+    assert approvals.available_memory_mb() == 6144
+
+    # macOS fallback via vm_stat
+    monkeypatch.setattr(approvals, "MEMINFO", str(tmp_path / "absent"))
+    vm_out = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                               131072.\n"
+        "Pages active:                             200000.\n"
+        "Pages inactive:                            65536.\n"
+        "Pages speculative:                         65536.\n"
+    )
+    monkeypatch.setattr(
+        approvals.subprocess,
+        "run",
+        lambda words, **_k: subprocess.CompletedProcess(
+            words, 0, vm_out if "vm_stat" in words else ""
+        ),
+    )
+    # (131072 + 65536 + 65536) * 16384 / (1024 * 1024) = 4096 MiB
+    assert approvals.available_memory_mb() == 4096

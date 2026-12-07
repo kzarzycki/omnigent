@@ -117,7 +117,7 @@ echo "gatekeeper policy: ok"
 python3 "$here/render-mergify.py" --check || exit 1
 mergify="$repo_root/.mergify.yml"
 count() { grep -c -F -- "$1" "$mergify"; }  # count <line text>: how often it appears in .mergify.yml
-[ "$(count '- -label = loop:hold')" = 4 ] || { echo "!! .mergify.yml: a queue or rule lacks -label = loop:hold"; exit 1; }
-[ "$(count '- -head ~= ^sync/')" = 2 ] && [ "$(count '- head ~= ^sync/')" = 2 ] \
-  || { echo "!! .mergify.yml: the default queue and rule must exclude sync/* heads, the sync ones select them"; exit 1; }
+[ "$(count '- -label = loop:hold')" = 6 ] || { echo "!! .mergify.yml: a queue or rule lacks -label = loop:hold"; exit 1; }
+[ "$(count '- -head ~= ^sync/')" = 4 ] && [ "$(count '- head ~= ^sync/')" = 2 ] \
+  || { echo "!! .mergify.yml: the default and solo queues/rules must exclude sync/* heads, the sync ones select them"; exit 1; }
 echo "cloud-dev .mergify.yml: ok"
