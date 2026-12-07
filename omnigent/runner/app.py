@@ -3201,7 +3201,9 @@ def create_runner_app(
 
         cwd = await _session_runtime_cwd(session_id) or Path.cwd()
         telemetry = await asyncio.to_thread(harness_telemetry_for, cwd, session_id)
-        return {"harness_telemetry_enabled": telemetry is not None and telemetry.enabled}
+        # ``harness: false`` keeps the harness quiet without excluding the session.
+        exporting = telemetry is not None and (telemetry.enabled or telemetry.harness_off)
+        return {"harness_telemetry_enabled": exporting}
 
     async def _load_session_init_context(
         body: _JsonObject,

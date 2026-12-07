@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from omnigent.host.frames import CAP_HARNESS_TELEMETRY
@@ -87,6 +89,11 @@ def test_launch_decision_for_an_allowed_session_carries_endpoint_headers_and_att
             "omnigent.root_session.id": root.id,
             "omnigent.project": _OTHER_PROJECT,
         },
+        # No ``defaults``: today's harness telemetry, none of Omnigent's own.
+        "harness": True,
+        "omnigent": False,
+        "omnigent_logs": False,
+        "capture_content": False,
     }
 
 
@@ -116,3 +123,119 @@ def test_no_setting_or_a_host_without_the_capability_gets_no_field(
 def test_a_setting_without_an_endpoint_is_ignored() -> None:
     assert harness_telemetry_setting({"harness_telemetry": {"exclude": {}}}) is None
     assert harness_telemetry_setting({"harness_telemetry": "https://otlp.example.test"}) is None
+
+
+_DEFAULTS_SETTING = f"""
+harness_telemetry:
+  endpoint: https://otlp.example.test
+  defaults:
+    omnigent: true
+  include:
+    capture_content: {{users: [chosen@example.test]}}
+    omnigent_logs: {{projects: [{_PROJECT}], threads: [THREAD], labels: ["omni.role=lead"]}}
+  exclude:
+    users: [excluded@example.test]
+"""
+
+
+def _switches(decision: dict | None) -> dict:
+    assert decision is not None
+    return {key: decision.get(key) for key in _SWITCH_KEYS}
+
+
+_SWITCH_KEYS = ("enabled", "harness", "omnigent", "omnigent_logs", "capture_content")
+
+
+def test_defaults_and_include_decide_each_sessions_switches(db_uri: str, server_config) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    thread = store.create_conversation()
+    server_config(_DEFAULTS_SETTING.replace("THREAD", thread.id))
+    chosen = store.create_conversation()
+    member = store.create_conversation()
+    excluded = store.create_conversation()
+    by_project = store.create_conversation(project_id=_PROJECT)
+    sub_session = store.create_conversation(parent_conversation_id=thread.id)
+    by_label = store.create_conversation()
+    store.set_labels(by_label.id, {"omni.role": "lead"})
+    by_label = store.get_conversation(by_label.id)
+    owners = _Owners(
+        {
+            chosen.id: "chosen@example.test",
+            member.id: "member@example.test",
+            excluded.id: "excluded@example.test",
+        }
+    )
+    plain = {
+        "enabled": True,
+        "harness": True,
+        "omnigent": True,
+        "omnigent_logs": False,
+        "capture_content": False,
+    }
+
+    assert _switches(harness_telemetry_launch(member, _CAPS, owners)) == plain
+    assert _switches(harness_telemetry_launch(chosen, _CAPS, owners)) == {
+        **plain,
+        "capture_content": True,
+    }
+    for conv in (by_project, sub_session, by_label):
+        assert conv is not None
+        assert _switches(harness_telemetry_launch(conv, _CAPS, owners)) == {
+            **plain,
+            "omnigent_logs": True,
+        }, conv.id
+    assert harness_telemetry_launch(excluded, _CAPS, owners) == {"enabled": False}
+
+
+def test_defaults_can_turn_harness_telemetry_off_and_an_include_back_on(
+    db_uri: str, server_config
+) -> None:
+    server_config(
+        """
+harness_telemetry:
+  endpoint: https://otlp.example.test
+  defaults: {harness: false, omnigent: true, omnigent_logs: true, capture_content: true}
+  include:
+    harness: {users: [chosen@example.test]}
+"""
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    chosen = store.create_conversation()
+    other = store.create_conversation()
+    owners = _Owners({chosen.id: "chosen@example.test"})
+
+    on = dict.fromkeys(_SWITCH_KEYS, True)
+    assert _switches(harness_telemetry_launch(other, _CAPS, owners)) == {**on, "harness": False}
+    assert _switches(harness_telemetry_launch(chosen, _CAPS, owners)) == on
+
+
+def test_unknown_defaults_and_include_keys_warn_and_are_ignored(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = {
+        "harness_telemetry": {
+            "endpoint": "https://otlp.example.test",
+            "defaults": {"omnigent": True, "traces": True, "capture_content": "yes"},
+            "include": {
+                "capture_content": {"users": ["chosen@example.test"], "repos": ["a/b/c"]},
+                "spans": {"users": ["chosen@example.test"]},
+                "omnigent_logs": ["chosen@example.test"],
+            },
+        }
+    }
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.harness_telemetry"):
+        setting = harness_telemetry_setting(config, environ={})
+
+    assert setting is not None
+    assert setting.defaults == {
+        "harness": True,
+        "omnigent": True,
+        "omnigent_logs": False,
+        "capture_content": False,
+    }
+    assert set(setting.include) == {"capture_content"}
+    assert setting.include["capture_content"].users == {"chosen@example.test"}
+    warnings = " ".join(record.getMessage() for record in caplog.records)
+    for name in ("'traces'", "capture_content is not true/false", "'repos'", "'spans'"):
+        assert name in warnings
+    assert "include.omnigent_logs is not a mapping" in warnings

@@ -565,5 +565,11 @@ def test_the_servers_harness_telemetry_decision_wins_and_checks_repo_exclusions_
     assert decide(on, no_origin) == off  # unreadable origin with repo exclusions: fail closed
     assert decide({**on, "exclude_repos": []}, no_origin).enabled  # nothing to check
     assert decide({"enabled": False}, public) == off
+    # ``harness: false`` keeps the harness quiet without excluding the session.
+    quiet = {**on, "harness": False, "omnigent": True}
+    assert decide(quiet, public) == HarnessTelemetry(
+        enabled=False, from_server=True, harness_off=True
+    )
+    assert decide(quiet, private) == off  # an exclusion still wins
     decision_path.write_text("{ not json")
     assert harness_telemetry_for(public) == off
