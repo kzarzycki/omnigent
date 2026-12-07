@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
-from omnigent.server.approval_broker import ApprovalBroker
+from omnigent.server.approval_broker import ApprovalBroker, ApprovalForbiddenError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.passwords import InvalidPasswordError, verify_password
 from omnigent.server.routes._auth_helpers import require_human_caller, require_user
@@ -100,6 +100,13 @@ def create_passkeys_router(
         if not enabled():
             raise HTTPException(status_code=404, detail="not found")
 
+    def _require_enrolment_allowed() -> None:
+        """Refuse every passkey enrolment step on a server that confirms approvals by SSO only."""
+        try:
+            broker.require_passkeys_allowed()
+        except ApprovalForbiddenError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
     router = APIRouter(dependencies=[Depends(require_enabled)])
 
     async def _password_hash_for(user_id: str) -> str | None:
@@ -136,6 +143,7 @@ def create_passkeys_router(
     ) -> dict[str, Any]:
         """Start a fresh OIDC re-authentication, bound to this browser, to enrol a passkey."""
         owner = _human_owner(request, "Enrolling a passkey")
+        _require_enrolment_allowed()
         if "oidc" not in await asyncio.to_thread(broker.step_up_methods, owner):
             raise HTTPException(
                 status_code=403,
@@ -165,6 +173,7 @@ def create_passkeys_router(
     async def create_add_passkey_proof_challenge(request: Request) -> dict[str, Any]:
         """Issue a WebAuthn assertion challenge from an existing passkey before adding another."""
         owner = _human_owner(request, "Enrolling a passkey")
+        _require_enrolment_allowed()
         existing = await asyncio.to_thread(broker.store.list_passkeys, owner)
         if not existing:
             raise HTTPException(
@@ -186,6 +195,7 @@ def create_passkeys_router(
     ) -> dict[str, Any]:
         """Verify enrolment proof and return WebAuthn registration options."""
         owner = _human_owner(request, "Enrolling a passkey")
+        _require_enrolment_allowed()
         existing = await asyncio.to_thread(broker.store.list_passkeys, owner)
         if body.step_up_id:
             # Fresh OIDC re-authentication of this user, issued for passkey enrolment
@@ -282,6 +292,7 @@ def create_passkeys_router(
     ) -> dict[str, Any]:
         """Verify a WebAuthn registration response and store the enrolled passkey."""
         owner = _human_owner(request, "Enrolling a passkey")
+        _require_enrolment_allowed()
         try:
             verified, final_name = broker.webauthn.finish_registration(
                 challenge_id=body.challenge_id,

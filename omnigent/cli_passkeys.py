@@ -41,7 +41,15 @@ def enroll_code_cmd(user_id: str, ttl_seconds: int, database_uri: str | None) ->
     import os
     from pathlib import Path
 
+    from omnigent.server.step_up import PASSKEYS_OFF_MESSAGE, passkeys_allowed
     from omnigent.stores.approval_store import SqlAlchemyApprovalStore
+
+    try:
+        allowed = passkeys_allowed()
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not allowed:
+        raise click.ClickException(PASSKEYS_OFF_MESSAGE)
 
     db_uri = (
         database_uri
