@@ -731,10 +731,14 @@ async def bridge_tmux_control_to_websocket(
     # Seed the browser terminal with the current screen BEFORE attaching so no
     # pre-attach content is missing. Failure is non-fatal — a live pane redraw
     # will repaint it shortly.
-    seed = await _run_tmux_capture(
-        socket_path,
-        tmux_target,
-        attach_scrollback_lines=attach_scrollback_lines,
+    seed = (
+        await _run_tmux_capture(
+            socket_path,
+            tmux_target,
+            attach_scrollback_lines=attach_scrollback_lines,
+        )
+        if attach_scrollback_lines is not None
+        else await _run_tmux_capture(socket_path, tmux_target)
     )
     if seed:
         with contextlib.suppress(RuntimeError, WebSocketDisconnect):

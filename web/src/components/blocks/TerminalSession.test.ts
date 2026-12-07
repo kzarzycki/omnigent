@@ -1191,7 +1191,7 @@ describe("TerminalSession", () => {
     const data = new ArrayBuffer(5);
     new Uint8Array(data).set([104, 101, 108, 108, 111]); // "hello"
     socket.emit("message", { data });
-    expect(writeSpy).toHaveBeenCalledWith(expect.any(Uint8Array));
+    expect(writeSpy).toHaveBeenCalledWith(expect.any(Uint8Array), expect.any(Function));
     expect(onActivity).toHaveBeenCalledTimes(1);
 
     socket.emit("message", { data: "text frame" });
