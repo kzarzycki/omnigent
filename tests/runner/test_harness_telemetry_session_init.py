@@ -62,6 +62,7 @@ async def test_a_co_located_sub_session_applies_its_own_decision_not_its_parents
     monkeypatch.setattr(config, "_session_harness_telemetry", {})
     store = SimpleNamespace(
         get_session_owner=lambda _session_id: "member@example.test",
+        get_conversation=lambda _session_id: None,
         set_labels=lambda _session_id, _labels: None,
     )
     parent = _session("conv_parent")
@@ -140,6 +141,7 @@ async def test_the_runner_tells_the_server_whether_a_sessions_repository_is_excl
     saved: dict[str, dict[str, str]] = {}
     store = SimpleNamespace(
         get_session_owner=lambda _session_id: None,
+        get_conversation=lambda _session_id: None,
         set_labels=lambda session_id, labels: saved.setdefault(session_id, {}).update(labels),
     )
     app = create_runner_app(
