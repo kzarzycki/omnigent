@@ -1166,7 +1166,12 @@ def _create_otlp_metric_exporter() -> MetricExporter:
     return GrpcOTLPMetricExporter()
 
 
-def _init_otel_traces(endpoint: str) -> None:
+def _resolve_service_name(service_name: str | None) -> str:
+    """The process ``service.name``: the one passed, else ``OTEL_SERVICE_NAME``, else omnigent."""
+    return service_name or os.environ.get("OTEL_SERVICE_NAME") or "omnigent"
+
+
+def _init_otel_traces(endpoint: str, service_name: str | None = None) -> None:
     """
     Initialize the OpenTelemetry SDK tracer provider.
 
@@ -1176,6 +1181,8 @@ def _init_otel_traces(endpoint: str) -> None:
     spans; the default no-op provider discards them silently.
 
     :param endpoint: ``OTEL_EXPORTER_OTLP_ENDPOINT`` value (may be empty).
+    :param service_name: Process ``service.name`` for the tracer provider
+        resource, e.g. ``"omni-runner"``; see :func:`_resolve_service_name`.
     """
     try:
         if endpoint:
@@ -1184,8 +1191,9 @@ def _init_otel_traces(endpoint: str) -> None:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-            service_name = os.environ.get("OTEL_SERVICE_NAME", "omnigent")
-            provider = TracerProvider(resource=Resource.create({SERVICE_NAME: service_name}))
+            provider = TracerProvider(
+                resource=Resource.create({SERVICE_NAME: _resolve_service_name(service_name)})
+            )
             # Enrich every span with session.id from the active context (set via
             # session_scope at the request hook / executor turn / forwarder).
             provider.add_span_processor(_make_session_id_processor())
@@ -1203,13 +1211,16 @@ def _init_otel_traces(endpoint: str) -> None:
         _logger.exception("failed to initialize OpenTelemetry tracing")
 
 
-def _init_otel_metrics() -> None:
+def _init_otel_metrics(service_name: str | None = None) -> None:
     """
     Initialize the OpenTelemetry SDK meter provider when configured.
 
     Metrics remain no-op unless the operator configures an OTLP
     endpoint or sets ``OTEL_METRICS_EXPORTER=otlp``. Setting
     ``OTEL_METRICS_EXPORTER=none`` explicitly disables metrics.
+
+    :param service_name: Process ``service.name`` for the meter provider
+        resource, e.g. ``"omni-runner"``; see :func:`_resolve_service_name`.
     """
     global _metrics_initialized
 
@@ -1236,10 +1247,9 @@ def _init_otel_metrics() -> None:
 
         exporter = _create_otlp_metric_exporter()
         reader = PeriodicExportingMetricReader(exporter)
-        service_name = os.environ.get("OTEL_SERVICE_NAME", "omnigent")
         provider = MeterProvider(
             metric_readers=[reader],
-            resource=Resource.create({SERVICE_NAME: service_name}),
+            resource=Resource.create({SERVICE_NAME: _resolve_service_name(service_name)}),
         )
         otel_metrics.set_meter_provider(provider)
         _metrics_initialized = True
@@ -1378,9 +1388,8 @@ def _init_otel_logs(service_name: str | None = None) -> None:
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
-        resolved_service_name = service_name or os.environ.get("OTEL_SERVICE_NAME") or "omnigent"
         provider = LoggerProvider(
-            resource=Resource.create({SERVICE_NAME: resolved_service_name}),
+            resource=Resource.create({SERVICE_NAME: _resolve_service_name(service_name)}),
         )
         exporter = _create_otlp_log_exporter()
         provider.add_log_record_processor(
@@ -1415,9 +1424,10 @@ def init(service_name: str | None = None) -> None:
     :param service_name: The OpenTelemetry ``service.name`` for this
         process, e.g. ``"omni-server"`` / ``"omni-runner"`` /
         ``"omni-harness"`` / ``"omni-host"``. Each entrypoint names
-        itself so the trace backend can attribute spans to a component;
-        a child process overrides the parent's inherited name with its
-        own. When ``None``, an operator-set ``OTEL_SERVICE_NAME`` is
+        itself so the trace backend can attribute spans to a component.
+        The name goes on this process's provider resources only, never
+        into ``os.environ``, so the harnesses and tools it starts keep
+        their own names. When ``None``, an operator-set ``OTEL_SERVICE_NAME`` is
         honored, otherwise it defaults to ``"omnigent"``. Deployment-
         level identity (environment, region) belongs in
         ``OTEL_RESOURCE_ATTRIBUTES``.
@@ -1438,8 +1448,8 @@ def init(service_name: str | None = None) -> None:
 
     if not telemetry_enabled():
         # Master opt-in off (the default): stay fully inert — no provider, no
-        # OTEL_SERVICE_NAME mutation, no httpx/metrics/logs instrumentation, no
-        # spans. Only operators who set OMNIGENT_TELEMETRY_ENABLED pay any cost.
+        # httpx/metrics/logs instrumentation, no spans. Only operators who set
+        # OMNIGENT_TELEMETRY_ENABLED pay any cost.
         return
 
     _capture_content = _env_bool("OMNIGENT_OTEL_CAPTURE_CONTENT")
@@ -1447,18 +1457,12 @@ def init(service_name: str | None = None) -> None:
     if _initialized:
         return
 
-    # Per-component service identity. The trace / metrics / logs
-    # providers below all read OTEL_SERVICE_NAME when they build their
-    # Resource, so this must run before any provider is created. A
-    # passed name wins over an inherited one so each process (server /
-    # runner / harness / host) is attributable in the trace backend
-    # instead of collapsing to one anonymous service.
-    resolved_service_name = service_name or os.environ.get("OTEL_SERVICE_NAME") or "omnigent"
-    os.environ["OTEL_SERVICE_NAME"] = resolved_service_name
-
+    # Named on the resources, not in os.environ: every child would inherit it,
+    # and a harness such as Claude Code would export under the runner's name.
+    resolved_service_name = _resolve_service_name(service_name)
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
-    _init_otel_traces(endpoint)
-    _init_otel_metrics()
+    _init_otel_traces(endpoint, resolved_service_name)
+    _init_otel_metrics(resolved_service_name)
     _init_otel_logs(resolved_service_name)
     _instrument_httpx()
 
