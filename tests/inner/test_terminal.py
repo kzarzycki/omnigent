@@ -4921,6 +4921,44 @@ async def test_launch_unwrapped_env_reaches_child_and_removes_env_file_real_tmux
         await instance.close()
 
 
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize("with_env", [False, True])
+@pytest.mark.asyncio
+async def test_launch_args_over_tmux_command_cap_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path, with_env: bool
+) -> None:
+    """Args past tmux's 16KB command cap still launch intact, via a script that removes itself."""
+    output = tmp_path / "argv.json"
+    prompt = "it's $(not expanded) \u00e9\n" * 4000  # ~100KB, like long startup instructions
+    script = (
+        "import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("
+        "json.dumps([sys.argv[2], os.environ.get('TEST_LONG_ENV')]))"
+    )
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command="env" if with_env else sys.executable,
+        args=[
+            *(["TEST_LONG_ENV=set", sys.executable] if with_env else []),
+            *["-c", script, str(output), prompt],
+        ],
+        keep_alive_after_exit=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        async with asyncio.timeout(5):
+            while await instance.is_alive():
+                await asyncio.sleep(0.01)
+
+        assert json.loads(output.read_text()) == [prompt, "set" if with_env else None]
+        assert not (tmp_path / terminal_mod._LAUNCH_SCRIPT_FILENAME).exists()
+        assert instance.last_exit_status() == 0
+    finally:
+        await instance.close()
+
+
 @pytest.mark.asyncio
 async def test_launch_removes_env_file_when_tmux_spawn_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
