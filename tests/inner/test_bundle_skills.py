@@ -25,7 +25,8 @@ from omnigent.inner.bundle_skills import (
 def test_ensure_bundle_plugin_manifest_writes_when_missing(tmp_path: Path) -> None:
     """
     With no ``.claude-plugin/plugin.json`` present, the helper writes one
-    with ``name = agent_name``.
+    named ``omnigent-<agent_name>``, so an agent named like an installed
+    plugin (e.g. ``code-mode``) can't shadow it.
 
     A regression that wrote the wrong name (or the bundle's basename)
     would mis-namespace every bundled skill in the model's listing
@@ -34,7 +35,7 @@ def test_ensure_bundle_plugin_manifest_writes_when_missing(tmp_path: Path) -> No
     ensure_bundle_plugin_manifest(tmp_path, "coding-supervisor")
     manifest = tmp_path / ".claude-plugin" / "plugin.json"
     assert manifest.is_file()
-    assert json.loads(manifest.read_text())["name"] == "coding-supervisor"
+    assert json.loads(manifest.read_text())["name"] == "omnigent-coding-supervisor"
 
 
 def test_ensure_bundle_plugin_manifest_is_idempotent(tmp_path: Path) -> None:
@@ -62,7 +63,7 @@ def test_ensure_bundle_plugin_manifest_falls_back_to_basename(tmp_path: Path) ->
     bundle.mkdir()
     ensure_bundle_plugin_manifest(bundle, None)
     data = json.loads((bundle / ".claude-plugin" / "plugin.json").read_text())
-    assert data["name"] == "my-bundle"
+    assert data["name"] == "omnigent-my-bundle"
 
 
 def _make_bundle_with_skill(root: Path) -> Path:

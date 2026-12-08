@@ -24,6 +24,10 @@ from omnigent.spec.skill_sources import (
 
 _log = logging.getLogger(__name__)
 
+# Claude Code lets a --plugin-dir plugin replace an installed plugin of the same
+# name, so a bundle named after its agent (e.g. ``code-mode``) could hide one.
+BUNDLE_PLUGIN_PREFIX = "omnigent-"
+
 
 def _copy_contained_skill(
     skills_root: Path,
@@ -126,7 +130,7 @@ def ensure_bundle_plugin_manifest(
     user-supplied richer manifest), it's left untouched. The
     manifest gives the bundle a stable plugin name so Claude's
     skill listing labels bundled skills as
-    ``<agent-name>:<skill-name>`` instead of falling back to the
+    ``omnigent-<agent-name>:<skill-name>`` instead of falling back to the
     bundle's auto-generated tmp-dir basename
     (e.g. ``omnigent-ap-chat-x9p606iz/bundle:researcher``).
 
@@ -142,12 +146,13 @@ def ensure_bundle_plugin_manifest(
     if manifest_path.exists():
         return
     manifest_dir.mkdir(parents=True, exist_ok=True)
-    name = agent_name or bundle_dir.name
+    agent = agent_name or bundle_dir.name
+    name = f"{BUNDLE_PLUGIN_PREFIX}{agent}"
     manifest_path.write_text(
         json.dumps(
             {
                 "name": name,
-                "description": f"Bundled skills for omnigent agent {name!r}",
+                "description": f"Bundled skills for omnigent agent {agent!r}",
             },
             indent=2,
         )
