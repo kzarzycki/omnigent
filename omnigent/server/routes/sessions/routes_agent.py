@@ -174,7 +174,15 @@ def register_agent_routes(
                 "Session has no agent binding",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+        agent_id = conv.agent_id
+
+        def _get_agent_fresh() -> Any:
+            try:
+                return agent_store.get(agent_id, use_cache=False)  # type: ignore[call-arg]
+            except TypeError:
+                return agent_store.get(agent_id)
+
+        agent = await asyncio.to_thread(_get_agent_fresh)
         if agent is None:
             raise OmnigentError(SESSION_AGENT_MISSING_MESSAGE, code=ErrorCode.NOT_FOUND)
         mcp_servers_editable = await asyncio.to_thread(
@@ -460,7 +468,15 @@ def register_agent_routes(
                 "Session has no agent binding",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+        agent_id = conv.agent_id
+
+        def _get_agent_fresh() -> Any:
+            try:
+                return agent_store.get(agent_id, use_cache=False)  # type: ignore[call-arg]
+            except TypeError:
+                return agent_store.get(agent_id)
+
+        agent = await asyncio.to_thread(_get_agent_fresh)
         if agent is None:
             raise OmnigentError(SESSION_AGENT_MISSING_MESSAGE, code=ErrorCode.NOT_FOUND)
 

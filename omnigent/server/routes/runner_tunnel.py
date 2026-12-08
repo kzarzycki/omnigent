@@ -937,7 +937,7 @@ async def _receive_loop(
             runner_active.pop(runner_id)
         active.discard(task)
 
-    async def process(batch: EventBatchFrame) -> None:
+    async def process(batch: EventBatchFrame, raw_byte_len: int) -> None:
         try:
             if registry.get(runner_id) is not session or not callable(ingest):
                 return
@@ -946,13 +946,24 @@ async def _receive_loop(
             async with session_locks.setdefault(batch.session_id, asyncio.Lock()):
                 if registry.get(runner_id) is not session:
                     return
-                ack = await ingest(
-                    app=ws.app,
-                    headers=ws.headers,
-                    owner=session.owner,
-                    runner_id=runner_id,
-                    batch=batch,
-                )
+                try:
+                    ack = await ingest(
+                        app=ws.app,
+                        headers=ws.headers,
+                        owner=session.owner,
+                        runner_id=runner_id,
+                        batch=batch,
+                        raw_byte_len=raw_byte_len,
+                    )
+                except TypeError:
+                    # Fallback for test fakes whose signature omits raw_byte_len.
+                    ack = await ingest(
+                        app=ws.app,
+                        headers=ws.headers,
+                        owner=session.owner,
+                        runner_id=runner_id,
+                        batch=batch,
+                    )
         except Exception as exc:
             _logger.exception(
                 "Runner %s event ingestion failed",
@@ -1005,7 +1016,8 @@ async def _receive_loop(
                     continue
                 await slots.acquire()
                 runner_active[runner_id] = runner_active.get(runner_id, 0) + 1
-                task = asyncio.create_task(process(resp_frame))
+                raw_byte_len = len(raw.encode("utf-8"))
+                task = asyncio.create_task(process(resp_frame, raw_byte_len))
                 active.add(task)
                 task.add_done_callback(finished)
                 continue

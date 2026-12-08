@@ -12,6 +12,7 @@ import importlib
 import logging
 import os
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -116,6 +117,10 @@ def find_model_context_window(model: str) -> int | None:
     return None
 
 
+_MODEL_CONTEXT_WINDOW_CACHE_TTL_S = 60.0
+_MODEL_CONTEXT_WINDOW_CACHE: dict[tuple[str | None, str], tuple[float, int]] = {}
+
+
 def get_model_context_window(model: str) -> int:
     """
     Look up the model's context window size in tokens.
@@ -136,10 +141,41 @@ def get_model_context_window(model: str) -> int:
         ``"databricks-gpt-5-5"``.
     :returns: Context window size in tokens.
     """
+    cache_key = (os.environ.get("AP_CONTEXT_WINDOW_OVERRIDE"), model)
+    now = time.monotonic()
+    cached = _MODEL_CONTEXT_WINDOW_CACHE.get(cache_key)
+    if cached is not None and now < cached[0]:
+        return cached[1]
     window = find_model_context_window(model)
-    if window is not None:
-        return window
-    return DEFAULT_CONTEXT_WINDOW
+    resolved = window if window is not None else DEFAULT_CONTEXT_WINDOW
+    if len(_MODEL_CONTEXT_WINDOW_CACHE) >= 1024:
+        _MODEL_CONTEXT_WINDOW_CACHE.clear()
+    _MODEL_CONTEXT_WINDOW_CACHE[cache_key] = (now + _MODEL_CONTEXT_WINDOW_CACHE_TTL_S, resolved)
+    return resolved
+
+
+_ORIG_GET_MODEL_CONTEXT_WINDOW = get_model_context_window
+
+
+def try_resolve_effective_context_window_cached(
+    spec_context_window: int | None,
+    model: str | None,
+    *,
+    model_override: str | None = None,
+) -> tuple[bool, int | None]:
+    """Non-blocking cache-only variant of :func:`resolve_effective_context_window`."""
+    effective_model = model_override if model_override is not None else model
+    if spec_context_window is not None and model_override is None:
+        return True, spec_context_window
+    if not effective_model:
+        return True, None
+    if get_model_context_window is not _ORIG_GET_MODEL_CONTEXT_WINDOW:
+        return False, None
+    cache_key = (os.environ.get("AP_CONTEXT_WINDOW_OVERRIDE"), effective_model)
+    cached = _MODEL_CONTEXT_WINDOW_CACHE.get(cache_key)
+    if cached is not None and time.monotonic() < cached[0]:
+        return True, cached[1]
+    return False, None
 
 
 def resolve_effective_context_window(

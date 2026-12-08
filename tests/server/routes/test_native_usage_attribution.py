@@ -620,9 +620,17 @@ async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> N
         sa_event.remove(engine, "before_cursor_execute", _on_exec)
 
     point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 1, (
+    assert len(point_reads) == 0, (
         f"flush issued {len(point_reads)} conversation point reads (expected "
-        f"1: the persist's fresh clamp baseline); statements={point_reads}"
+        f"0: the persist uses a single metadata usage read); statements={point_reads}"
+    )
+    usage_prefix = (
+        "SELECT omnigent_conversation_metadata.session_usage FROM omnigent_conversation_metadata"
+    )
+    usage_reads = [" ".join(s.split()) for s in statements if usage_prefix in " ".join(s.split())]
+    assert len(usage_reads) == 1, (
+        f"flush issued {len(usage_reads)} fresh session_usage baseline reads "
+        f"(expected 1); statements={usage_reads}"
     )
     # The subtree roll-up and the ancestor publish share one tree load; on a
     # large spawn tree each load pages the whole tree.

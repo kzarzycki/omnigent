@@ -59,6 +59,11 @@ ADMIN_VIEW_COOKIE = "omnigent_admin_view"
 _admin_view_enabled: ContextVar[bool] = ContextVar("admin_view_enabled", default=True)
 
 
+def admin_view_enabled() -> bool:
+    """Return whether admin-view mode is active for the current request/socket."""
+    return _admin_view_enabled.get()
+
+
 def effective_admin(eligible: bool) -> bool:
     """Apply the browser view without changing the account's admin role.
 

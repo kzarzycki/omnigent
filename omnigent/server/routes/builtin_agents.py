@@ -335,7 +335,14 @@ def create_builtin_agents_router(
     async def editable_agent(request: Request, agent_id: str) -> Agent:
         user_id = _require_user(request, auth_provider)
         require_user_agents()
-        agent = await asyncio.to_thread(agent_store.get, agent_id)
+
+        def _get_agent_fresh() -> Agent | None:
+            try:
+                return agent_store.get(agent_id, use_cache=False)  # type: ignore[call-arg]
+            except TypeError:
+                return agent_store.get(agent_id)
+
+        agent = await asyncio.to_thread(_get_agent_fresh)
         if agent is None or agent.kind != "user" or agent.created_by != user_id:
             raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
         if artifact_store is None or not agent_store.supports_config_edit:
@@ -603,7 +610,14 @@ def create_builtin_agents_router(
         """
         user_id = _require_user(request, auth_provider)
         require_user_agents()
-        agent = await asyncio.to_thread(agent_store.get, agent_id)
+
+        def _get_agent_fresh() -> Agent | None:
+            try:
+                return agent_store.get(agent_id, use_cache=False)  # type: ignore[call-arg]
+            except TypeError:
+                return agent_store.get(agent_id)
+
+        agent = await asyncio.to_thread(_get_agent_fresh)
         if agent is None or agent.operator_authored or agent.created_by != user_id:
             raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
         if not force and conversation_store is not None:

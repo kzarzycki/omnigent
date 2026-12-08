@@ -120,6 +120,99 @@ async def complete_sibling_creation(
         raise
 
 
+def try_project_families_cached(
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    sessions: list[Conversation],
+    user_id: str | None,
+    *,
+    known_ownership: Mapping[str, bool] | None = None,
+) -> dict[str, SessionFamily] | None:
+    """Non-blocking cache-only variant of :func:`project_families` for ``expand=False``."""
+    candidates = [item for item in sessions if item.family_id is not None]
+    if not candidates or (permissions is not None and user_id is None):
+        return {}
+
+    def try_owned_ids(session_ids: list[str]) -> set[str] | None:
+        if permissions is None:
+            return set(session_ids)
+        if not session_ids:
+            return set()
+        owned: set[str] = set()
+        unknown: list[str] = []
+        if known_ownership is not None:
+            for sid in session_ids:
+                known = known_ownership.get(sid)
+                if known is True:
+                    owned.add(sid)
+                elif known is None:
+                    unknown.append(sid)
+        else:
+            unknown = session_ids
+        if unknown:
+            try_list = getattr(type(permissions), "try_list_for_sessions_cached", None)
+            if try_list is None:
+                return None
+            cached_grants = permissions.try_list_for_sessions_cached(  # type: ignore[attr-defined]
+                unknown, user_id=user_id
+            )
+            if cached_grants is None:
+                return None
+            for grants in cached_grants.values():
+                for grant in grants:
+                    if grant.level == LEVEL_OWNER and grant.user_id == user_id:
+                        owned.add(grant.conversation_id)
+        return owned
+
+    candidate_owners = try_owned_ids([item.id for item in candidates])
+    if candidate_owners is None:
+        return None
+    family_ids = list(
+        dict.fromkeys(
+            item.family_id
+            for item in candidates
+            if item.family_id is not None and item.id in candidate_owners
+        )
+    )
+    if not family_ids:
+        return {}
+    try_summaries = getattr(type(conversations), "try_get_session_family_summaries_cached", None)
+    if try_summaries is None:
+        return None
+    summaries_by_family = conversations.try_get_session_family_summaries_cached(family_ids)  # type: ignore[attr-defined]
+    if summaries_by_family is None:
+        return None
+    member_owners = try_owned_ids(
+        [member.id for members in summaries_by_family.values() for member in members]
+    )
+    if member_owners is None:
+        return None
+
+    families: dict[str, SessionFamily] = {}
+    seen: set[str] = set()
+    pin_key = family_pinned_label_key(user_id)
+    for item in candidates:
+        family_id = item.family_id
+        assert family_id is not None
+        if family_id in seen or item.id not in candidate_owners:
+            continue
+        seen.add(family_id)
+        members = summaries_by_family.get(family_id, [])
+        owned = [member for member in members if member.id in member_owners]
+        active = [member for member in owned if not member.archived]
+        representative = (active or owned)[0] if owned else None
+        info = SessionFamily(
+            id=family_id,
+            representative_id=representative.id if representative else None,
+            representative_title=representative.title if representative else None,
+            pinned=pin_key in item.labels,
+            pinned_at=item.labels.get(pin_key),
+        )
+        for member in owned:
+            families[member.id] = info
+    return families
+
+
 def project_families(
     conversations: ConversationStore,
     permissions: PermissionStore | None,
@@ -170,6 +263,63 @@ def project_families(
             if item.family_id is not None and item.id in candidate_owners
         )
     )
+    use_summaries = bool(family_ids) and hasattr(
+        type(conversations), "get_session_family_summaries"
+    )
+    if use_summaries:
+        summaries_by_family = conversations.get_session_family_summaries(family_ids)  # type: ignore[attr-defined]
+        member_owners = owned_ids(
+            [member.id for members in summaries_by_family.values() for member in members]
+        )
+        result = {item.id: item for item in sessions}
+        families: dict[str, SessionFamily] = {}
+        seen: set[str] = set()
+        pin_key = family_pinned_label_key(user_id)
+        missing_expand_ids: list[str] = []
+        for item in candidates:
+            family_id = item.family_id
+            assert family_id is not None
+            if family_id in seen or item.id not in candidate_owners:
+                continue
+            seen.add(family_id)
+            members = summaries_by_family.get(family_id, [])
+            owned = [member for member in members if member.id in member_owners]
+            active = [member for member in owned if not member.archived]
+            representative = (active or owned)[0] if owned else None
+            info = SessionFamily(
+                id=family_id,
+                representative_id=representative.id if representative else None,
+                representative_title=representative.title if representative else None,
+                pinned=pin_key in item.labels,
+                pinned_at=item.labels.get(pin_key),
+            )
+            for member in owned:
+                families[member.id] = info
+                if (
+                    expand
+                    and member.id not in result
+                    and (
+                        member.archived
+                        if archived_only
+                        else (include_archived or not member.archived)
+                    )
+                ):
+                    missing_expand_ids.append(member.id)
+        if missing_expand_ids:
+            get_convs = conversations.get_conversations
+            params = inspect.signature(get_convs).parameters
+            if "include_detail_blobs" in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+            ):
+                expanded = get_convs(missing_expand_ids, include_detail_blobs=False)
+            else:
+                expanded = get_convs(missing_expand_ids)
+            for mid in missing_expand_ids:
+                conv = expanded.get(mid)
+                if conv is not None:
+                    result[mid] = conv
+        return list(result.values()), families
+
     if family_ids:
         get_families = conversations.get_session_families
         params = inspect.signature(get_families).parameters
@@ -185,8 +335,8 @@ def project_families(
         [member.id for members in members_by_family.values() for member in members]
     )
     result = {item.id: item for item in sessions}
-    families: dict[str, SessionFamily] = {}
-    seen: set[str] = set()
+    families = {}
+    seen = set()
     pin_key = family_pinned_label_key(user_id)
     for item in candidates:
         family_id = item.family_id

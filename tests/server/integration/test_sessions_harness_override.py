@@ -166,6 +166,7 @@ async def test_spec_permission_args_require_matching_effective_harness(
 
 
 async def test_create_without_harness_override_reports_spec_default(
+    app: Any,
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,6 +203,10 @@ async def test_create_without_harness_override_reports_spec_default(
     def unavailable_bundle(*args: object, **kwargs: object) -> None:
         raise httpx.ConnectError("Artifact service unavailable")
 
+    # Evict cached bundle metadata and bypass the hot-read list cache so the
+    # unavailable-bundle fallback actually hits the patched AgentCache loader.
+    app.state.agent_cache.evict(agent["id"])
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
     monkeypatch.setattr(AgentCache, "load", unavailable_bundle)
     monkeypatch.setattr(AgentCache, "load_spec", unavailable_bundle)
     response = await client.get("/v1/sessions")
