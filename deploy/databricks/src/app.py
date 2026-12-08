@@ -177,7 +177,7 @@ try:
 
     # OTel: the Databricks Apps platform auto-injects
     # OTEL_EXPORTER_OTLP_ENDPOINT when `telemetry_export_destinations`
-    # is set on the app — telemetry.init() picks that up and routes
+    # is set on the app — setup_server_telemetry() picks that up and routes
     # OTLP to the platform collector, which writes to the configured
     # UC tables. No-op if neither OTEL nor MLflow env vars are set.
     setup_server_telemetry()

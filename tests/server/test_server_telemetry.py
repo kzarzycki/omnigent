@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import sys
 from pathlib import Path
@@ -39,15 +40,28 @@ def test_setup_names_the_server_filters_excluded_sessions_and_bridges_its_logger
     ]
 
 
-@pytest.mark.parametrize("launcher", ["omnigent/cli.py", "deploy/docker/entrypoint.py"])
+def _calls(source: str) -> set[str]:
+    """Dotted names of every function call in *source*, comments aside."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                names.add(func.id)
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                names.add(f"{func.value.id}.{func.attr}")
+    return names
+
+
+@pytest.mark.parametrize(
+    "launcher", ["omnigent/cli.py", "deploy/docker/entrypoint.py", "deploy/databricks/src/app.py"]
+)
 def test_each_server_launcher_sets_telemetry_up_through_the_shared_function(launcher: str) -> None:
     """No launcher keeps its own copy of the setup, so the paths can't drift again."""
-    source = (_REPO_ROOT / launcher).read_text(encoding="utf-8")
+    calls = _calls((_REPO_ROOT / launcher).read_text(encoding="utf-8"))
 
-    assert "setup_server_telemetry()" in source
-    assert 'telemetry.init("omni-server")' not in source
-    assert "telemetry.init()" not in source
-    assert "set_session_export_filter(" not in source
+    assert "setup_server_telemetry" in calls
+    assert not calls & {"telemetry.init", "telemetry.set_session_export_filter"}
 
 
 def test_the_docker_entrypoint_still_imports_without_side_effects() -> None:
