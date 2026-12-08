@@ -92,3 +92,22 @@ def test_graceful_timeout_honours_the_env_override(
     finally:
         monkeypatch.delenv("OMNIGENT_SERVER_SHUTDOWN_TIMEOUT_S", raising=False)
         importlib.reload(graceful_shutdown)
+
+
+def test_run_reattaches_the_server_log_bridge_after_uvicorns_logging_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every launcher builds ``uvicorn.Config`` (its dictConfig) before the server runs."""
+    from omnigent.server import server_telemetry
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        server_telemetry, "attach_server_log_bridge", lambda: order.append("bridge")
+    )
+    monkeypatch.setattr(
+        uvicorn.server.Server, "run", lambda self, sockets=None: order.append("serve")
+    )
+
+    _server().run()
+
+    assert order == ["bridge", "serve"]

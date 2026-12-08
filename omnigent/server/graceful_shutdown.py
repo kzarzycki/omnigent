@@ -45,6 +45,13 @@ class ShutdownSignalingServer(uvicorn.server.Server):
     before step 2 lets them exit cleanly within the graceful window.
     """
 
+    def run(self, sockets: list[socket.socket] | None = None) -> None:
+        from omnigent.server.server_telemetry import attach_server_log_bridge
+
+        # uvicorn.Config's dictConfig reset the uvicorn loggers' handlers.
+        attach_server_log_bridge()
+        super().run(sockets=sockets)
+
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         import asyncio
 

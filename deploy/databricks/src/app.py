@@ -165,7 +165,6 @@ try:
     import uvicorn
 
     from omnigent.runtime import init as init_runtime
-    from omnigent.runtime import telemetry
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.runtime.caps import RuntimeCaps
     from omnigent.server.app import create_app
@@ -173,14 +172,15 @@ try:
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
     from omnigent.server.server_config import config_str_list, load_server_config
+    from omnigent.server.server_telemetry import setup_server_telemetry
     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
     # OTel: the Databricks Apps platform auto-injects
     # OTEL_EXPORTER_OTLP_ENDPOINT when `telemetry_export_destinations`
-    # is set on the app — telemetry.init() picks that up and routes
+    # is set on the app — setup_server_telemetry() picks that up and routes
     # OTLP to the platform collector, which writes to the configured
     # UC tables. No-op if neither OTEL nor MLflow env vars are set.
-    telemetry.init()
+    setup_server_telemetry()
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.databricks_volumes import (
         DatabricksVolumesArtifactStore,
