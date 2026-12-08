@@ -1,0 +1,28 @@
+[project]
+name = "omnigent"
+version = "0.1.0"
+description = "A new software/python project."
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{ name = "Your Name", email = "you@example.com" }]
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=83"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[dependency-groups]
+dev = ["pytest>=9.1", "pytest-cov>=7.1", "pytest-testmon>=2.2", "diff-cover>=10.3", "ruff>=0.15.22"]
+
+[tool.ruff]
+# The lint rules are the template's, kept current in .config/ruff-base.toml; a setting here wins over it.
+extend = ".config/ruff-base.toml"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src"]

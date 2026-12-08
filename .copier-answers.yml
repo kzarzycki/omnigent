@@ -1,0 +1,21 @@
+# Records the answers used to generate this project.
+# Do not edit by hand — `copier update` rewrites it. Edit the template instead.
+_commit: v0.19.0
+_src_path: gh:kzarzycki/project-templates
+author: Your Name
+default_branch: mine
+description: A new software/python project.
+email: you@example.com
+github_repository: kzarzycki/omnigent
+include_agent_layer: true
+include_ci: false
+include_engineering_workflow: true
+include_example: false
+include_fnox: true
+include_mise: true
+license: none
+loop: true
+merge_queue: false
+project_name: omnigent
+project_type: software/python
+python_version: '3.14'
