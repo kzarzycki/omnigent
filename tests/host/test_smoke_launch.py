@@ -761,7 +761,8 @@ def test_helper_outliving_its_dead_parent_chain_is_killed_by_start_time(
         assert time.monotonic() < deadline, "the runner never ran its probe"
         assert run.poll() is None
         time.sleep(0.1)
-    time.sleep(2)  # several poll intervals: the parent has seen the helper
+    # custom-lint: disable=sleep-then-assert -- the parent's 0.5 s poll shows no signal when it has seen the helper
+    time.sleep(2)
     (smoke_child,) = _smoke_children_of(run.pid)
     helper_pid = int(helper_file.read_text())
     assert _is_running(helper_pid)
