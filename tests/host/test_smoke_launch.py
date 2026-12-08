@@ -250,7 +250,7 @@ def test_helper_process_outside_the_childs_group_is_killed(
 def test_antigravity_gets_the_over_cap_prompt_through_its_rules_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """agy takes startup text as a rules file, not argv, so the 64 KB prompt passes without #3104."""
+    """agy takes startup text as a rules file, not argv, so the 64 KB prompt passes (no #3104)."""
     binary = tmp_path / "agybin" / "agy"
     binary.parent.mkdir()
     binary.write_text(_FAKE_AGY.format(python=sys.executable))
