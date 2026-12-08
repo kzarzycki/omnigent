@@ -222,6 +222,34 @@ def session_excluded(
     return _selects(setting, conv, owner)
 
 
+def session_or_root_excluded(
+    setting: HarnessTelemetrySetting, conv: Conversation, conversation_store: ConversationStore
+) -> bool:
+    """
+    Whether *conv*, or its root session, is kept off telemetry.
+
+    The one rule for both what hosts get and the server's own export: an
+    exclusion naming the session's or its root's owner, project, thread or
+    label, or a host that reported the session's or its root's telemetry off.
+    A sub-session's own project is often empty, so its root decides too.
+
+    :param setting: The server's harness telemetry setting.
+    :param conv: The session, e.g. a sub-agent's.
+    :param conversation_store: Store holding the root session and the owners.
+    :returns: ``True`` when the session is excluded.
+    """
+    sessions = [conv]
+    if conv.root_conversation_id != conv.id:
+        root = conversation_store.get_conversation(conv.root_conversation_id)
+        if root is not None:
+            sessions.append(root)
+    return any(
+        (session.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == "off"
+        or session_excluded(setting, session, session_owner(session, conversation_store))
+        for session in sessions
+    )
+
+
 def harness_telemetry_launch(
     conv: Conversation,
     capabilities: Collection[str],
@@ -263,9 +291,9 @@ def harness_telemetry_decision(
     setting = harness_telemetry_setting()
     if setting is None:
         return None
-    owner = session_owner(conv, conversation_store)
-    if session_excluded(setting, conv, owner):
+    if session_or_root_excluded(setting, conv, conversation_store):
         return {"enabled": False}
+    owner = session_owner(conv, conversation_store)
     switches = {
         key: default or (key in setting.include and _selects(setting.include[key], conv, owner))
         for key, default in setting.defaults.items()
@@ -338,8 +366,8 @@ def usage_metrics_excluded(
 # How long the server's export trusts one session's exclusion before reading it again.
 _EXPORT_EXCLUSION_TTL_S = 60.0
 _EXPORT_EXCLUSION_MAX = 4096
-# Session id -> (monotonic expiry, excluded).
-_export_exclusions: WorkspaceScopedCache[str, tuple[float, bool]] = WorkspaceScopedCache(
+# Session id -> (monotonic expiry, excluded, root session id).
+_export_exclusions: WorkspaceScopedCache[str, tuple[float, bool, str]] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=_EXPORT_EXCLUSION_MAX), reset_on_error=True
 )
 
@@ -361,27 +389,34 @@ def export_excluded(session_id: str, conversation_store: ConversationStore | Non
     cached = _export_exclusions.get(session_id)
     if cached is not None and cached[0] > now:
         return cached[1]
-    excluded = _read_export_excluded(session_id, conversation_store)
-    _export_exclusions[session_id] = (now + _EXPORT_EXCLUSION_TTL_S, excluded)
+    excluded, root = _read_export_excluded(session_id, conversation_store)
+    _export_exclusions[session_id] = (now + _EXPORT_EXCLUSION_TTL_S, excluded, root)
     return excluded
 
 
 def forget_export_exclusion(session_id: str) -> None:
-    """Read *session_id*'s exclusion afresh at its next export, e.g. once its host reported."""
+    """
+    Read *session_id*'s exclusion afresh at its next export, and its descendants'.
+
+    A sub-session's exclusion follows its root, so a root's label, project or
+    host report changing drops every cached session under that root too.
+    """
     _export_exclusions.pop(session_id, None)
+    for cached_id, (_expiry, _excluded, root) in _export_exclusions.items():
+        if root == session_id:
+            _export_exclusions.pop(cached_id, None)
 
 
-def _read_export_excluded(session_id: str, store: ConversationStore | None) -> bool:
+def _read_export_excluded(session_id: str, store: ConversationStore | None) -> tuple[bool, str]:
+    """The session's exclusion and its root session's id (itself when unknown)."""
     setting = harness_telemetry_setting()
     if setting is None:
-        return False
+        return False, session_id
     if store is None:
         from omnigent.runtime import _globals
 
         store = _globals._conversation_store
     conv = store.get_conversation(session_id) if store is not None else None
     if store is None or conv is None:
-        return False
-    return (conv.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == "off" or session_excluded(
-        setting, conv, session_owner(conv, store)
-    )
+        return False, session_id
+    return session_or_root_excluded(setting, conv, store), conv.root_conversation_id
