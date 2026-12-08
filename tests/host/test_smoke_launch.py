@@ -135,13 +135,19 @@ def _smoke_claude(
     return result
 
 
+def _is_running(pid: int) -> bool:
+    """Whether *pid* is a live process; a zombie awaiting its parent's wait is not."""
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
 def _assert_process_gone(pid: int) -> None:
     """The process is gone; a SIGKILLed one may take a moment to disappear."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not _is_running(pid):
             return
         time.sleep(0.05)
     pytest.fail(f"process {pid} is still running")
