@@ -628,6 +628,8 @@ _TERMINAL_FAILURE_TAIL_LINES = 12
 _TERMINAL_FAILURE_TAIL_CHARS = 800
 _TERMINAL_FAILURE_TAIL_PREFIX = " Last terminal output:\n"
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
+# Claude Code's own ``service.name``, which the Collector files its telemetry under.
+CLAUDE_CODE_SERVICE_NAME = "claude-code"
 # The session's ``--mcp-config`` file, owner-only, so a resolved header never reaches argv.
 _MCP_CONFIG_FILE = "claude-mcp.json"
 
@@ -3422,6 +3424,9 @@ def _claude_telemetry_env(telemetry: HarnessTelemetry) -> dict[str, str]:
     env = {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
         "OTEL_EXPORTER_OTLP_ENDPOINT": telemetry.endpoint,
+        # Claude Code reads OTEL_SERVICE_NAME, and settings can't unset an inherited
+        # one, so its own name is pinned: the Collector tells harnesses apart by it.
+        "OTEL_SERVICE_NAME": CLAUDE_CODE_SERVICE_NAME,
     }
     if telemetry.from_server:
         env |= {

@@ -353,7 +353,7 @@ def test_attach_log_bridge_covers_non_propagating_loggers_without_duplication(
     monkeypatch.setenv("OTEL_SERVICE_NAME", "ambient-override")
     monkeypatch.setattr(telemetry, "_initialized", False)
     monkeypatch.setattr(telemetry, "_metrics_initialized", False)
-    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda _endpoint: None)
+    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda *_args: None)
     monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: exporter)
 
     omnigent_logger = logging.getLogger("omnigent")
@@ -470,7 +470,7 @@ def test_configure_process_logging_preserves_otel_log_bridge(
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
     monkeypatch.setattr(telemetry, "_initialized", False)
     monkeypatch.setattr(telemetry, "_metrics_initialized", False)
-    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda _endpoint: None)
+    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda *_args: None)
     monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: exporter)
 
     root_logger = logging.getLogger()
