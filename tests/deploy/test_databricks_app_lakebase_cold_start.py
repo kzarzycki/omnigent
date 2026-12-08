@@ -169,9 +169,9 @@ def _stub_downstream_boot(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(runtime, "init", MagicMock())
 
-    import omnigent.runtime.telemetry as telemetry
+    import omnigent.server.server_telemetry as server_telemetry
 
-    monkeypatch.setattr(telemetry, "init", lambda: None)
+    monkeypatch.setattr(server_telemetry, "setup_server_telemetry", lambda: None)
 
     import omnigent.server.app as server_app
 
