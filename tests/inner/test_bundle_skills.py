@@ -104,7 +104,7 @@ def test_stage_contained_bundle_skills_excludes_bundle_credentials(
     assert staged_script.stat().st_mode & 0o777 == 0o755
     assert not os.path.samefile(staged_script, script)
     generated = json.loads((destination / ".claude-plugin/plugin.json").read_text())
-    assert generated["name"] == (agent_name or bundle.name)
+    assert generated["name"] == f"omnigent-{agent_name or bundle.name}"
     assert set(generated) == {"name", "description"}
     assert "mcpServers" in manifest.read_text()
     assert all(
