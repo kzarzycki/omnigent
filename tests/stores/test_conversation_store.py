@@ -8064,6 +8064,9 @@ def test_label_lookup_filters_by_owner_grant_before_its_limit(
     db_uri: str,
 ) -> None:
     """``owned_by`` keeps only owner-level grants, applied before ``limit``."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     perms = SqlAlchemyPermissionStore(db_uri)
@@ -8081,6 +8084,17 @@ def test_label_lookup_filters_by_owner_grant_before_its_limit(
     assert lookup("omni.role", "cos", limit=1) == [bob.id]
     assert lookup("omni.role", "cos", owned_by="alice@example.com", limit=1) == [alice.id]
     assert lookup("omni.role", "cos", owned_by="carol@example.com") == []
+
+    # The owner's most recently updated session comes first, whatever its id.
+    newer = conversation_store.create_conversation(conversation_id="1" * 32, labels=labels)
+    perms.grant("alice@example.com", newer.id, 4)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == newer.id)
+            .values(updated_at=alice.updated_at + 60)
+        )
+    assert lookup("omni.role", "cos", owned_by="alice@example.com") == [newer.id, alice.id]
 
 
 def test_get_session_owner_none_when_no_grants(
