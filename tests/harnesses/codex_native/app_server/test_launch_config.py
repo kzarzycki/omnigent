@@ -1254,6 +1254,15 @@ def test_the_servers_telemetry_decision_sets_codex_otel_overrides_and_resource_a
         {"otel.exporter": "none", "otel.metrics_exporter": "none", "otel.trace_exporter": "none"},
         "deployment.environment=dev,launch_mode=omni",
     )
+    # ``harness: false`` is off as an exclusion is, whatever ``omnigent`` says.
+    assert launch(
+        {
+            "enabled": True,
+            "endpoint": "https://otlp.example.test",
+            "harness": False,
+            "omnigent": True,
+        }
+    ) == launch({"enabled": False})
     otel, attributes = launch(
         {
             "enabled": True,

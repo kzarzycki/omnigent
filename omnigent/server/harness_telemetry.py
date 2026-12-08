@@ -4,7 +4,10 @@ An admin sets ``harness_telemetry`` in the server config YAML (see
 :mod:`omnigent.server.server_config`): an OTLP ``endpoint`` and ``exclude``
 lists of ``users``, ``projects``, ``threads`` (root session ids, covering every
 sub-session), ``repos`` (``host/owner/repo``, checked on the host against the
-checkout's ``origin``) and ``labels`` (``key=value``). The OTLP headers carry an
+checkout's ``origin``) and ``labels`` (``key=value``). ``defaults`` sets what a
+session no exclusion matches exports (see :data:`TELEMETRY_DEFAULTS`), and
+``include`` turns one of those settings on for the sessions a selector of
+``users``, ``projects``, ``threads`` or ``labels`` matches. The OTLP headers carry an
 ingest token, so they come from ``OMNIGENT_HARNESS_TELEMETRY_HEADERS`` in the
 OTLP ``k=v,k2=v2`` format rather than the file.
 """
@@ -13,11 +16,15 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import urllib.parse
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol
 
+import cachetools
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.server_config import config_str_list, load_server_config
 
 if TYPE_CHECKING:
@@ -32,6 +39,39 @@ HARNESS_TELEMETRY_KEY = "harness_telemetry"
 # Server-internal session label: ``on``/``off`` as the host applied the decision.
 HARNESS_TELEMETRY_LABEL_KEY = "omnigent.harness_telemetry"
 HARNESS_TELEMETRY_HEADERS_ENV_VAR = "OMNIGENT_HARNESS_TELEMETRY_HEADERS"
+# What a session no exclusion matches exports when ``defaults`` doesn't say:
+# Claude Code / Codex telemetry on, Omnigent's own spans, logs and content off.
+TELEMETRY_DEFAULTS: Mapping[str, bool] = {
+    "harness": True,
+    "omnigent": False,
+    "omnigent_logs": False,
+    "capture_content": False,
+}
+# ``include`` matches server-side facts only; ``repos`` is the host's, so exclude-only.
+_INCLUDE_SELECTOR_KINDS = ("users", "projects", "threads", "labels")
+
+
+class _Selector(Protocol):
+    """Sessions picked by owner, project, thread or label."""
+
+    @property
+    def users(self) -> frozenset[str]: ...
+    @property
+    def projects(self) -> frozenset[str]: ...
+    @property
+    def threads(self) -> frozenset[str]: ...
+    @property
+    def labels(self) -> frozenset[tuple[str, str]]: ...
+
+
+@dataclass(frozen=True)
+class SessionSelector:
+    """An ``include`` selector: the sessions one setting turns on for."""
+
+    users: frozenset[str] = frozenset()
+    projects: frozenset[str] = frozenset()
+    threads: frozenset[str] = frozenset()
+    labels: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -45,6 +85,8 @@ class HarnessTelemetrySetting:
     threads: frozenset[str]
     repos: tuple[str, ...]
     labels: frozenset[tuple[str, str]]
+    defaults: Mapping[str, bool] = field(default_factory=lambda: dict(TELEMETRY_DEFAULTS))
+    include: Mapping[str, SessionSelector] = field(default_factory=dict)
 
 
 def _parse_otlp_headers(raw: str) -> dict[str, str]:
@@ -81,13 +123,6 @@ def harness_telemetry_setting(
         return None
     exclude = raw.get("exclude")
     exclude = exclude if isinstance(exclude, dict) else {}
-    labels: set[tuple[str, str]] = set()
-    for item in config_str_list(exclude.get("labels")):
-        key, sep, value = item.partition("=")
-        if sep:
-            labels.add((key.strip(), value.strip()))
-        else:
-            logger.warning("harness_telemetry label exclusion %r is not key=value", item)
     env = os.environ if environ is None else environ
     return HarnessTelemetrySetting(
         endpoint=endpoint.strip().rstrip("/"),
@@ -96,8 +131,68 @@ def harness_telemetry_setting(
         projects=frozenset(config_str_list(exclude.get("projects"))),
         threads=frozenset(config_str_list(exclude.get("threads"))),
         repos=tuple(repo.lower().strip("/") for repo in config_str_list(exclude.get("repos"))),
-        labels=frozenset(labels),
+        labels=_parse_labels(exclude.get("labels"), "exclusion"),
+        defaults=_parse_defaults(raw.get("defaults")),
+        include=_parse_include(raw.get("include")),
     )
+
+
+def _parse_labels(raw: object, kind: str) -> frozenset[tuple[str, str]]:
+    """``key=value`` label selectors; another shape logs a warning and is skipped."""
+    labels: set[tuple[str, str]] = set()
+    for item in config_str_list(raw):
+        key, sep, value = item.partition("=")
+        if sep:
+            labels.add((key.strip(), value.strip()))
+        else:
+            logger.warning("harness_telemetry label %s %r is not key=value", kind, item)
+    return frozenset(labels)
+
+
+def _parse_defaults(raw: object) -> dict[str, bool]:
+    """``defaults`` over :data:`TELEMETRY_DEFAULTS`; an unknown key or non-boolean is ignored."""
+    defaults = dict(TELEMETRY_DEFAULTS)
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        logger.warning("harness_telemetry defaults is not a mapping — ignoring it")
+        return defaults
+    for key, value in raw.items():
+        if key not in TELEMETRY_DEFAULTS:
+            logger.warning("harness_telemetry defaults has unknown key %r — ignoring it", key)
+        elif not isinstance(value, bool):
+            logger.warning("harness_telemetry defaults.%s is not true/false — ignoring it", key)
+        else:
+            defaults[key] = value
+    return defaults
+
+
+def _parse_include(raw: object) -> dict[str, SessionSelector]:
+    """``include`` selectors per setting; an unknown setting or selector kind is ignored."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logger.warning("harness_telemetry include is not a mapping — ignoring it")
+        return {}
+    include: dict[str, SessionSelector] = {}
+    for key, selector in raw.items():
+        if key not in TELEMETRY_DEFAULTS:
+            logger.warning("harness_telemetry include has unknown key %r — ignoring it", key)
+            continue
+        if not isinstance(selector, dict):
+            logger.warning("harness_telemetry include.%s is not a mapping — ignoring it", key)
+            continue
+        for kind in selector.keys() - set(_INCLUDE_SELECTOR_KINDS):
+            logger.warning(
+                "harness_telemetry include.%s has unknown key %r — ignoring it", key, kind
+            )
+        include[key] = SessionSelector(
+            users=frozenset(config_str_list(selector.get("users"))),
+            projects=frozenset(config_str_list(selector.get("projects"))),
+            threads=frozenset(config_str_list(selector.get("threads"))),
+            labels=_parse_labels(selector.get("labels"), f"include.{key}"),
+        )
+    return include
 
 
 def session_owner(conv: Conversation, conversation_store: ConversationStore) -> str | None:
@@ -108,18 +203,23 @@ def session_owner(conv: Conversation, conversation_store: ConversationStore) -> 
     return owner
 
 
+def _selects(selector: _Selector, conv: Conversation, owner: str | None) -> bool:
+    """Whether *selector* names *conv* by its owner, project, thread or a label."""
+    labels = conv.labels or {}
+    return (
+        (owner is not None and owner in selector.users)
+        or (conv.project_id is not None and conv.project_id in selector.projects)
+        or conv.root_conversation_id in selector.threads
+        or conv.id in selector.threads
+        or any(labels.get(key) == value for key, value in selector.labels)
+    )
+
+
 def session_excluded(
     setting: HarnessTelemetrySetting, conv: Conversation, owner: str | None
 ) -> bool:
     """Whether the server-side facts exclude *conv*; the repository check is the host's."""
-    labels = conv.labels or {}
-    return (
-        (owner is not None and owner in setting.users)
-        or (conv.project_id is not None and conv.project_id in setting.projects)
-        or conv.root_conversation_id in setting.threads
-        or conv.id in setting.threads
-        or any(labels.get(key) == value for key, value in setting.labels)
-    )
+    return _selects(setting, conv, owner)
 
 
 def harness_telemetry_launch(
@@ -156,14 +256,20 @@ def harness_telemetry_decision(
     :param conv: The session being launched or initialized.
     :param conversation_store: Store used to resolve the session's owner.
     :returns: ``None`` when no setting exists; ``{"enabled": False}`` for an
-        excluded session; else the endpoint, headers, repository exclusions
-        and the ``omnigent.*`` resource attributes.
+        excluded session; else the endpoint, headers, repository exclusions,
+        the ``omnigent.*`` resource attributes and the ``harness``,
+        ``omnigent``, ``omnigent_logs`` and ``capture_content`` switches.
     """
     setting = harness_telemetry_setting()
     if setting is None:
         return None
-    if session_excluded(setting, conv, session_owner(conv, conversation_store)):
+    owner = session_owner(conv, conversation_store)
+    if session_excluded(setting, conv, owner):
         return {"enabled": False}
+    switches = {
+        key: default or (key in setting.include and _selects(setting.include[key], conv, owner))
+        for key, default in setting.defaults.items()
+    }
     attributes = {
         "omnigent.session.id": conv.id,
         "omnigent.root_session.id": conv.root_conversation_id,
@@ -176,6 +282,7 @@ def harness_telemetry_decision(
         "headers": dict(setting.headers),
         "exclude_repos": list(setting.repos),
         "resource_attributes": attributes,
+        **switches,
     }
 
 
@@ -200,6 +307,7 @@ def record_host_harness_telemetry(
     from omnigent.runtime import activity_metrics
 
     value = "on" if enabled else "off"
+    forget_export_exclusion(conv.id)
     if (conv.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == value:
         activity_metrics.invalidate_session_context(conv.id, excluded=not enabled)
         return
@@ -224,4 +332,56 @@ def usage_metrics_excluded(
         session_excluded(setting, conv, owner)
         or host == "off"
         or (bool(setting.repos) and host != "on")
+    )
+
+
+# How long the server's export trusts one session's exclusion before reading it again.
+_EXPORT_EXCLUSION_TTL_S = 60.0
+_EXPORT_EXCLUSION_MAX = 4096
+# Session id -> (monotonic expiry, excluded).
+_export_exclusions: WorkspaceScopedCache[str, tuple[float, bool]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=_EXPORT_EXCLUSION_MAX), reset_on_error=True
+)
+
+
+def export_excluded(session_id: str, conversation_store: ConversationStore | None = None) -> bool:
+    """
+    Whether the server's own span and log export drops *session_id*'s records.
+
+    The rule :func:`harness_telemetry_decision` applies (the server-side kinds),
+    plus a session whose host reported its harness telemetry ``off``. Cached
+    per session for :data:`_EXPORT_EXCLUSION_TTL_S`, so export reads the
+    database once per session, not per record. Without a setting, nothing.
+
+    :param session_id: The record's session, e.g. ``"conv_abc"``.
+    :param conversation_store: Store to read the session from; ``None`` is the server's.
+    :returns: ``True`` to drop the record.
+    """
+    now = time.monotonic()
+    cached = _export_exclusions.get(session_id)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    excluded = _read_export_excluded(session_id, conversation_store)
+    _export_exclusions[session_id] = (now + _EXPORT_EXCLUSION_TTL_S, excluded)
+    return excluded
+
+
+def forget_export_exclusion(session_id: str) -> None:
+    """Read *session_id*'s exclusion afresh at its next export, e.g. once its host reported."""
+    _export_exclusions.pop(session_id, None)
+
+
+def _read_export_excluded(session_id: str, store: ConversationStore | None) -> bool:
+    setting = harness_telemetry_setting()
+    if setting is None:
+        return False
+    if store is None:
+        from omnigent.runtime import _globals
+
+        store = _globals._conversation_store
+    conv = store.get_conversation(session_id) if store is not None else None
+    if store is None or conv is None:
+        return False
+    return (conv.labels or {}).get(HARNESS_TELEMETRY_LABEL_KEY) == "off" or session_excluded(
+        setting, conv, session_owner(conv, store)
     )

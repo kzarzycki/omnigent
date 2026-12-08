@@ -1886,7 +1886,18 @@ async def test_handle_launch_configured_harness_proceeds_to_spawn(
 
 
 @pytest.mark.parametrize(
-    "harness_telemetry", [None, {"enabled": True, "headers": {"x-ingest-token": "made-up"}}]
+    "harness_telemetry",
+    [
+        None,
+        {"enabled": True, "headers": {"x-ingest-token": "made-up"}},
+        {
+            "enabled": True,
+            "endpoint": "https://otlp.example.test",
+            "headers": {"x-ingest-token": "made-up"},
+            "resource_attributes": {"omnigent.session.id": "conv_telemetry"},
+            "omnigent": True,
+        },
+    ],
 )
 async def test_handle_launch_installs_the_servers_telemetry_decision_owner_only(
     tmp_path: Path,
@@ -1930,6 +1941,13 @@ async def test_handle_launch_installs_the_servers_telemetry_decision_owner_only(
             assert json.loads(path.read_text()) == harness_telemetry
             assert path.stat().st_mode & 0o777 == 0o600
             assert path.parent.stat().st_mode & 0o777 == 0o700
+        if harness_telemetry and harness_telemetry.get("omnigent"):
+            # The runner's own export follows the decision, named for this host.
+            assert spawned_env["OMNIGENT_TELEMETRY_ENABLED"] == "1"
+            assert spawned_env["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://otlp.example.test"
+            assert spawned_env["OTEL_RESOURCE_ATTRIBUTES"] == (
+                "omnigent.session.id=conv_telemetry,host.name=test-laptop"
+            )
     finally:
         _cleanup_host(host)
 
