@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a
 
 # Behaviour comes from FAKE_HARNESS_MODE: stay up, exit at once or later, or echo argv then exit.
 _FAKE_CLAUDE = """#!{python}
-import json, os, pathlib, sys, time
+import json, os, pathlib, subprocess, sys, time
 
 args = sys.argv[1:]
 if args[:1] == ["--version"]:
@@ -48,6 +48,14 @@ mode = os.environ.get("FAKE_HARNESS_MODE", "stay")
 if mode == "exit":
     print("fatal: unknown option --bogus", file=sys.stderr)
     sys.exit(2)
+if mode == "stay-with-detached-helper":
+    # A helper in its own session, as the codex app-server is: killing the group misses it.
+    settings = args[args.index("--settings") + 1]
+    helper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)", settings], start_new_session=True
+    )
+    pathlib.Path(os.environ["FAKE_HARNESS_HELPER_PID_FILE"]).write_text(str(helper.pid))
+    time.sleep(120)
 if mode == "late-exit":
     time.sleep(2)
     print("fatal: lost the model gateway", file=sys.stderr)
@@ -82,6 +90,7 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pid_file = tmp_path / "harness.pid"
     monkeypatch.setenv("FAKE_HARNESS_PID_FILE", str(pid_file))
     monkeypatch.setenv("FAKE_HARNESS_ARGV_FILE", str(tmp_path / "harness.argv"))
+    monkeypatch.setenv("FAKE_HARNESS_HELPER_PID_FILE", str(tmp_path / "helper.pid"))
     monkeypatch.setenv("FAKE_HARNESS_MODE", "stay")
     return pid_file
 
@@ -104,23 +113,26 @@ def _smoke_claude(
     return result
 
 
+def _assert_process_gone(pid: int) -> None:
+    """The process is gone; a SIGKILLed one may take a moment to disappear."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"process {pid} is still running")
+
+
 def _assert_nothing_left_behind(pid_file: Path) -> None:
-    """The smoke's child and the fake pane process are gone and no work directory remains."""
+    """The smoke child, the fake pane process and the attribution record are gone."""
     children = subprocess.run(
         ["pgrep", "-f", "omnigent.host.smoke_launch"], capture_output=True, text=True, check=False
     )
     assert children.stdout.strip() == "", "smoke child process still running"
     if pid_file.exists():
-        pid = int(pid_file.read_text())
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("fake harness process is still running")
+        _assert_process_gone(int(pid_file.read_text()))
     roots = Path.home() / ".omnigent" / "daemons" / "terminal-roots.json"
     if roots.exists():
         assert "omni-smoke-" not in roots.read_text(), "terminal attribution record left behind"
@@ -205,6 +217,17 @@ def test_launch_that_outlasts_the_timeout_fails_and_is_cleaned_up(fake_claude: P
     assert result == SmokeResult("claude-native", "failed", "timed out after 8s")
     assert time.monotonic() - started < 20
     _assert_nothing_left_behind(fake_claude)
+
+
+def test_helper_process_outside_the_childs_group_is_killed(
+    fake_claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "stay-with-detached-helper")
+
+    result = _smoke_claude(settle_seconds=2.0)
+
+    assert result.status == "ok", result.line()
+    _assert_process_gone(int((tmp_path / "helper.pid").read_text()))
 
 
 def test_command_prints_one_line_per_harness_and_exits_1_on_failure(

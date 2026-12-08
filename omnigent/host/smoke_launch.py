@@ -184,6 +184,8 @@ async def _smoke_in_child(
         "TMPDIR": str(work_dir),
         "OMNIGENT_DATA_DIR": str(work_dir / "data"),
         "CLAUDE_CONFIG_DIR": str(work_dir / "claude-config"),
+        # The runner's builders read the server address; nothing listens here.
+        "RUNNER_SERVER_URL": "http://127.0.0.1:9",
     }
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -233,7 +235,11 @@ def _kill_process_group(pid: int) -> None:
 
 
 def _reap_tmux_servers(root: Path) -> None:
-    """Kill every private tmux server whose socket sits under *root*, and forget its record."""
+    """Stop everything the smoke started under *root*: tmux servers, their panes, helpers.
+
+    The work directory is unique to this run, so a process whose command line names it
+    belongs to the run, including one that detached from the child's process group.
+    """
     _forget_terminal_roots(root)
     for socket_path in root.rglob("tmux.sock"):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -245,6 +251,24 @@ def _reap_tmux_servers(root: Path) -> None:
                 timeout=_TMUX_KILL_TIMEOUT_SECONDS,
                 check=False,
             )
+    _kill_processes_naming(root)
+
+
+def _kill_processes_naming(root: Path) -> None:
+    """SIGKILL every process whose command line contains *root*."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        listing = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_KILL_TIMEOUT_SECONDS,
+            check=False,
+        ).stdout
+        for line in listing.splitlines():
+            pid_text, _, command = line.strip().partition(" ")
+            if str(root) in command and pid_text.isdigit() and int(pid_text) != os.getpid():
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(int(pid_text), signal.SIGKILL)
 
 
 def _forget_terminal_roots(root: Path) -> None:
