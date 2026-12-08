@@ -8,9 +8,10 @@ no model turn runs.
 Each harness runs in a child process whose temp, data and Claude config
 directories sit under one private directory. The parent bounds the child's time,
 kills every process that names that directory (its tmux server included) and removes
-the directory, so a hang or a crash leaves nothing behind. The runner's ``_auto_create_*_terminal`` builder
-runs unchanged against a terminal registry that records the launch request
-instead of starting it; the child then starts exactly that request.
+the directory, so a hang or a crash leaves nothing behind. The runner's
+``_auto_create_*_terminal`` builder runs unchanged against a terminal registry that
+records the launch request instead of starting it; the child then starts exactly that
+request.
 """
 
 from __future__ import annotations
