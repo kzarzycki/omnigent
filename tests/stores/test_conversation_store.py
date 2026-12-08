@@ -8077,7 +8077,7 @@ def test_label_lookup_filters_by_owner_grant_before_its_limit(
     bob = conversation_store.create_conversation(conversation_id="0" * 32, labels=labels)
     perms.grant("bob@example.com", bob.id, 4)
     perms.grant("alice@example.com", bob.id, 2)
-    alice = conversation_store.create_conversation(conversation_id="f" * 32, labels=labels)
+    alice = conversation_store.create_conversation(conversation_id="e" * 32, labels=labels)
     perms.grant("alice@example.com", alice.id, 4)
 
     lookup = conversation_store.list_conversation_ids_by_label
@@ -8085,8 +8085,8 @@ def test_label_lookup_filters_by_owner_grant_before_its_limit(
     assert lookup("omni.role", "cos", owned_by="alice@example.com", limit=1) == [alice.id]
     assert lookup("omni.role", "cos", owned_by="carol@example.com") == []
 
-    # The owner's most recently updated session comes first, whatever its id.
-    newer = conversation_store.create_conversation(conversation_id="1" * 32, labels=labels)
+    # The owner's most recently updated session comes first, though its id sorts last.
+    newer = conversation_store.create_conversation(conversation_id="f" * 32, labels=labels)
     perms.grant("alice@example.com", newer.id, 4)
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
