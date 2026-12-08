@@ -7,6 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
+# The fakes below exec this interpreter. A version-manager shim (mise, pyenv) would look python3 up on PATH again,
+# find the fake first and loop, so resolve the real executable before the fake goes on PATH.
+python=$(python3 -c 'import sys; print(sys.executable)')
 # The selector prints one file, or nothing (SELECTS_NOTHING), or fails (FULL_FAILS).
 cat > "$tmp/bin/python3" <<EOF
 #!/bin/bash
@@ -14,7 +17,7 @@ case "\$1" in
   *affected_tests.py)
     [ -z "\${FULL_FAILS:-}" ] || exit 3
     if [ -n "\${WHOLE_SUITE:-}" ]; then echo tests; elif [ -z "\${SELECTS_NOTHING:-}" ]; then echo tests/example_test.py; fi ;;
-  *) exec $(command -v python3) "\$@" ;;
+  *) exec $python "\$@" ;;
 esac
 EOF
 # pytest: records its arguments, writes FAILED into the cache it is given, exits PYTEST_EXIT.
@@ -80,7 +83,7 @@ affected AFFECTED_TESTS_RECORD="$tmp/record" FULL_FAILS=1; rc=$?
 # at once with exit 70 (not pytest's 1, so a record never reads it as complete), names the worker and test, and
 # runs the killing test once (a restarted worker would run it again). Without the flag the same suite exits 1.
 mkdir "$tmp/suite" "$tmp/realbin"
-printf '#!/bin/bash\ncase "$1" in *affected_tests.py) echo "%s" ;; *) exec %s "$@" ;; esac\n' "$tmp/suite" "$(command -v python3)" > "$tmp/realbin/python3"
+printf '#!/bin/bash\ncase "$1" in *affected_tests.py) echo "%s" ;; *) exec %s "$@" ;; esac\n' "$tmp/suite" "$python" > "$tmp/realbin/python3"
 chmod +x "$tmp/realbin/python3"
 cat > "$tmp/suite/test_crash.py" <<EOF
 import os, signal
@@ -101,7 +104,7 @@ kills=$(wc -l < "$tmp/kills")  # BSD wc pads the count with spaces: compare it a
 [ -f "$tmp/record/failed-tests.json" ] || fail "a crashed run left no record: $(tail -5 "$tmp/real.out")"
 # A worker killed at import (during collection) makes pytest exit 5, which the empty-shard rule would pass: still 70.
 mkdir "$tmp/suite_import"
-printf '#!/bin/bash\ncase "$1" in *affected_tests.py) echo "%s" ;; *) exec %s "$@" ;; esac\n' "$tmp/suite_import" "$(command -v python3)" > "$tmp/realbin/python3"
+printf '#!/bin/bash\ncase "$1" in *affected_tests.py) echo "%s" ;; *) exec %s "$@" ;; esac\n' "$tmp/suite_import" "$python" > "$tmp/realbin/python3"
 printf 'import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\ndef test_x():\n    pass\n' > "$tmp/suite_import/test_import_crash.py"
 printf 'def test_other():\n    pass\n' > "$tmp/suite_import/test_other.py"
 real AFFECTED_TESTS_SHARDS=8 AFFECTED_TESTS_SHARD=0; rc=$?
