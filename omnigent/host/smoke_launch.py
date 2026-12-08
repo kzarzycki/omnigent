@@ -170,31 +170,20 @@ def run_smoke_launch(
     work_root = Path(tempfile.mkdtemp(prefix="omni-smoke-", dir=_short_temp_parent()))
 
     async def run_all() -> dict[str, SmokeResult]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + harness_timeout_seconds
-        timed_out = f"timed out after {harness_timeout_seconds:g}s"
-
-        async def smoke_harness(harness: str) -> SmokeResult:
-            try:
-                status, detail = await asyncio.wait_for(
-                    _discover_cli(harness), timeout=max(0.0, deadline - loop.time())
+        deadline = asyncio.get_running_loop().time() + harness_timeout_seconds
+        results = await asyncio.gather(
+            *(
+                _smoke_harness(
+                    harness,
+                    work_root / harness,
+                    deadline=deadline,
+                    bound_seconds=harness_timeout_seconds,
+                    settle_seconds=settle_seconds,
+                    prompt_bytes=MIN_PROMPT_BYTES if prompt_bytes is None else prompt_bytes,
                 )
-            except TimeoutError:
-                return SmokeResult(harness, "failed", timed_out)
-            if status == "absent":
-                return SmokeResult(harness, "skipped", "not installed")
-            if status == "incompatible":
-                return SmokeResult(harness, "failed", f"unsupported {detail}")
-            return await _smoke_in_child(
-                harness,
-                work_root / harness,
-                settle_seconds=settle_seconds,
-                timeout_seconds=max(0.0, deadline - loop.time()),
-                bound_seconds=harness_timeout_seconds,
-                prompt_bytes=MIN_PROMPT_BYTES if prompt_bytes is None else prompt_bytes,
+                for harness in harnesses
             )
-
-        results = await asyncio.gather(*(smoke_harness(harness) for harness in harnesses))
+        )
         return {result.harness: result for result in results}
 
     previous_sigterm = _stop_on_sigterm()
@@ -206,6 +195,38 @@ def run_smoke_launch(
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
     return [by_harness[harness] for harness in harnesses]
+
+
+async def _smoke_harness(
+    harness: str,
+    work_dir: Path,
+    *,
+    deadline: float,
+    bound_seconds: float,
+    settle_seconds: float,
+    prompt_bytes: int,
+) -> SmokeResult:
+    """Discover one harness's CLI and launch it, all before the loop-clock *deadline*."""
+    loop = asyncio.get_running_loop()
+    timed_out = SmokeResult(harness, "failed", f"timed out after {bound_seconds:g}s")
+    try:
+        status, detail = await asyncio.wait_for(
+            _discover_cli(harness), timeout=max(0.0, deadline - loop.time())
+        )
+    except TimeoutError:
+        return timed_out
+    if status == "absent":
+        return SmokeResult(harness, "skipped", "not installed")
+    if status == "incompatible":
+        return SmokeResult(harness, "failed", f"unsupported {detail}")
+    return await _smoke_in_child(
+        harness,
+        work_dir,
+        settle_seconds=settle_seconds,
+        timeout_seconds=max(0.0, deadline - loop.time()),
+        bound_seconds=bound_seconds,
+        prompt_bytes=prompt_bytes,
+    )
 
 
 async def _discover_cli(harness: str) -> tuple[str, str]:

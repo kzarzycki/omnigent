@@ -7,6 +7,7 @@ its child process exactly as the command does, so the runner's
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -46,13 +47,14 @@ record = pathlib.Path(os.environ["FAKE_HARNESS_DIR"])
 if args[:1] == ["--version"]:
     with (record / "versions.count").open("a") as counted:
         counted.write("probe\\n")
-    if mode == "old-then-hang" and (record / "versions.count").read_text().count("probe") > 1:
+    if mode.endswith("-then-hang") and (record / "versions.count").read_text().count("probe") > 1:
         time.sleep(120)
     if mode == "hang-version":
         time.sleep(120)
     versions = {{
         "old-version": "0.0.1 (Claude Code)",
         "old-then-hang": "0.0.1 (Claude Code)",
+        "garbled-then-hang": "not a version",
         "garbled-version": "not a version",
     }}
     print(versions.get(mode, "9.9.9 (Claude Code)"))
@@ -723,19 +725,72 @@ def test_harness_that_exits_silently_reports_its_exit_code(
     assert result == SmokeResult("claude-native", "failed", "exited with code 3")
 
 
+@pytest.mark.parametrize(
+    ("mode", "found"), [("old-then-hang", "0.0.1"), ("garbled-then-hang", "unknown")]
+)
 def test_cli_probes_each_version_once_and_stays_in_the_bound(
-    fake_claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake_claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, found: str
 ) -> None:
-    """One probe gives the classification and the text; a second would hang."""
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "old-then-hang")
+    """One probe gives the classification and the text; a second would hang.
+
+    An unparseable answer is not cached, so only the garbled case would probe twice.
+    """
+    monkeypatch.setenv("FAKE_HARNESS_MODE", mode)
     started = time.monotonic()
 
     result = _smoke_claude(settle_seconds=1.0, timeout_seconds=12.0)
 
     assert result.status == "failed"
-    assert result.detail.startswith("unsupported version 0.0.1 requires ")
+    assert result.detail.startswith(f"unsupported version {found} requires ")
     assert time.monotonic() - started < 8
     assert (tmp_path / "versions.count").read_text().count("probe") == 1
+
+
+def test_discovery_that_outlasts_the_deadline_fails_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The deadline is enforced by the parent, whatever a probe thread is doing."""
+
+    async def never_answers(_harness: str) -> tuple[str, str]:
+        await asyncio.sleep(60)
+        return "ready", ""
+
+    monkeypatch.setattr(smoke_launch, "_discover_cli", never_answers)
+    started = time.monotonic()
+
+    async def run() -> smoke_launch.SmokeResult:
+        loop = asyncio.get_running_loop()
+        return await smoke_launch._smoke_harness(
+            "claude-native",
+            tmp_path / "work",
+            deadline=loop.time() + 1.0,
+            bound_seconds=1.0,
+            settle_seconds=1.0,
+            prompt_bytes=_SMALL_PROMPT_BYTES,
+        )
+
+    result = asyncio.run(run())
+
+    assert result == SmokeResult("claude-native", "failed", "timed out after 1s")
+    assert time.monotonic() - started < 5
+    assert not (tmp_path / "work").exists(), "a child was started past the deadline"
+
+
+def test_kill_tracked_spares_a_reused_pid_with_another_start_time() -> None:
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        table = smoke_launch._process_table()
+        started = table[sleeper.pid][1]
+        unrelated_root = 2**22 + 1  # no such process: only the recorded pids are candidates
+
+        smoke_launch._kill_tracked(unrelated_root, {sleeper.pid: "another start time"})
+        assert sleeper.poll() is None, "a process with another start time was killed"
+
+        smoke_launch._kill_tracked(unrelated_root, {sleeper.pid: started})
+        assert sleeper.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        sleeper.kill()
+        sleeper.wait()
 
 
 def test_helper_outliving_its_dead_parent_chain_is_killed_by_start_time(
