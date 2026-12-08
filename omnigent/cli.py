@@ -5141,13 +5141,9 @@ def server(
     # Initialize OpenTelemetry observability. No-op when
     # OTEL_EXPORTER_OTLP_ENDPOINT is unset; see
     # designs/OBSERVABILITY.md for the env var reference.
-    from omnigent.runtime import telemetry
+    from omnigent.server.server_telemetry import setup_server_telemetry
 
-    telemetry.init("omni-server")
-    from omnigent.server.harness_telemetry import export_excluded
-
-    # An excluded session's spans and logs stay out of the server's own export.
-    telemetry.set_session_export_filter(export_excluded)
+    setup_server_telemetry()
 
     # Read a pre-shared tunnel token from the environment if the
     # caller (e.g. _start_local_server) spawns the runner externally
@@ -5400,9 +5396,6 @@ def server(
         **uvicorn_tunnel_kwargs(),
         timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
-    # uvicorn.Config applies dictConfig, resetting uvicorn.* handlers with
-    # propagate=False; re-attach the OTel log bridge before serving.
-    telemetry.attach_log_bridge((*_server_logger_names, "omnigent_ui_sdk"))
     try:
         server_instance = ShutdownSignalingServer(_config)
         if listener is not None:

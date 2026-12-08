@@ -343,10 +343,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     # ── Stores ───────────────────────────────────────────────
 
     from omnigent.runtime import init as init_runtime
-    from omnigent.runtime import telemetry
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.runtime.caps import RuntimeCaps
     from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.server_telemetry import setup_server_telemetry
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.comment_store.sqlalchemy_store import (
         SqlAlchemyCommentStore,
@@ -368,7 +368,8 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         SqlAlchemyScheduledTaskStore,
     )
 
-    telemetry.init()
+    # The server's own export: omni-server, without harness_telemetry's excluded sessions.
+    setup_server_telemetry()
 
     agent_store = SqlAlchemyAgentStore(database_url)
     file_store = SqlAlchemyFileStore(database_url)
