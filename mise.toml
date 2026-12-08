@@ -1,6 +1,6 @@
 [tools]
 python = "3.12"
-uv = "0.11.29"
+uv = "0.13.4"
 pre-commit = "4.6.0"
 # The lint: tasks' tools; each version lives only here.
 "pipx:pre-commit-hooks" = "6.0.0"
