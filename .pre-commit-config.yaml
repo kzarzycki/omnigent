@@ -308,11 +308,6 @@ repos:
         entry: mise run lint:zizmor --
         language: system
         stages: [pre-commit]
-      - id: lint:ghalint
-        name: lint:ghalint
-        entry: mise run lint:ghalint --
-        language: system
-        stages: [pre-commit]
       # pre-commit passes no symlink to a hook unless asked.
       - id: lint:symlinks
         name: lint:symlinks

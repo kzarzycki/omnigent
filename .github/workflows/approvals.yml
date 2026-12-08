@@ -49,7 +49,7 @@ jobs:
       ${{ github.repository == 'kzarzycki/omnigent' && ((github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.actor != 'dependabot[bot]')
       || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
       || (github.event_name == 'issue_comment' && github.event.issue.pull_request && (github.event.comment.body == 'Local check passed' || startsWith(github.event.comment.body, fromJSON('"Local check passed\n"')) || startsWith(github.event.comment.body, fromJSON('"Local check passed\r\n"'))))) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read

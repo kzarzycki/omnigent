@@ -587,6 +587,8 @@ target-version = "py312"
 #  - ``assistant-ui/``: assistant-ui.com React/Python suite imported as a
 #    vendored snapshot; tracked upstream, no in-tree edits.
 extend-exclude = [
+    # Template-owned (project-templates); updated by copier, not restyled here.
+    "scripts/affected_tests.py",
     "omnigent/inner/databricks_mcps/google",
     "assistant-ui",
     # Protobuf-generated code (DO NOT EDIT); not ours to restyle.

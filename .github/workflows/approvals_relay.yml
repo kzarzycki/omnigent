@@ -19,7 +19,7 @@ jobs:
     # Only a review on a PR into the loop's branch: `pull_request_review` takes no
     # branch filter, so the job checks the PR's base. A release PR between long-lived branches (dev to main) is not the loop's.
     if: ${{ github.repository == 'kzarzycki/omnigent' && github.event.pull_request.base.ref == 'mine' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - run: echo "relayed to the Approvals workflow"
