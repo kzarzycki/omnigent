@@ -685,6 +685,35 @@ def _all_harness_name_to_key() -> dict[str, str]:
     return merged
 
 
+def harness_cli_status(harness: str, timeout: float | None = None) -> tuple[str, str]:
+    """Classify a harness's CLI: absent, incompatible, usable, or answering too slowly.
+
+    Unlike :func:`missing_harness_cli`, an installed CLI outside its supported
+    version range (or with an unparseable version) is told apart from a missing one.
+
+    :param harness: An executor harness identifier, e.g. ``"claude-native"``.
+    :param timeout: Seconds to wait for the ``--version`` probe; ``None`` uses the default.
+    :returns: ``(status, detail)``. *status* is ``"not-required"`` (no CLI needed),
+        ``"absent"``, ``"incompatible"`` (*detail* names the version and the range),
+        ``"unverified"`` (the probe timed out; the launch decides) or ``"ready"``.
+    """
+    spec = required_cli_for_harness(harness)
+    install_key = _all_harness_name_to_key().get(harness)
+    if spec is None or install_key is None:
+        return "not-required", ""
+    if harness_cli_binary(install_key) is None:
+        return "absent", ""
+    probe_timeout = _DEFAULT_CLI_PROBE_TIMEOUT_S if timeout is None else timeout
+    try:
+        if harness_cli_installed(install_key, probe_timeout, raise_on_timeout=True):
+            return "ready", ""
+    except subprocess.TimeoutExpired:
+        return "unverified", ""
+    version, wanted = harness_cli_version(install_key)
+    found = version or "unknown"
+    return "incompatible", f"version {found}, requires {wanted or 'a supported version'}"
+
+
 def required_cli_for_harness(harness: str) -> HarnessInstallSpec | None:
     """Return the CLI a harness needs on ``PATH`` to launch, or ``None``.
 

@@ -30,7 +30,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,10 @@ MIN_PROMPT_BYTES = 64 * 1024
 
 _RESULT_PREFIX = "smoke-result: "
 _MAX_DETAIL_CHARS = 200
+# Launch environment values and argv elements this long are never printed.
+_MIN_REDACTED_VALUE_CHARS = 8
+# Seconds one CLI ``--version`` probe may take during discovery.
+_VERSION_PROBE_TIMEOUT_SECONDS = 5.0
 _CLEANUP_TIMEOUT_SECONDS = 5.0
 # Startup prompts carry this marker, so a line echoing one is never printed.
 _PROMPT_MARKER = "OMNIGENT-SMOKE-PROMPT"
@@ -87,10 +91,12 @@ def synthetic_startup_prompt(min_bytes: int | None = None) -> str:
     return _PROMPT_UNIT * repeats
 
 
-def first_error_line(text: str | None) -> str:
+def first_error_line(text: str | None, redact: Collection[str] = ()) -> str:
     """Return the first non-empty line of *text*, bounded, or ``""``.
 
-    A line echoing the startup prompt is dropped, so output never carries it.
+    A line echoing the startup prompt is dropped. Any substring equal to a
+    value in *redact* (the launch environment and argv) is replaced, so
+    output never carries them.
     """
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
@@ -98,6 +104,9 @@ def first_error_line(text: str | None) -> str:
             continue
         if _PROMPT_MARKER in line:
             return "<line withheld>"
+        for value in sorted(redact, key=len, reverse=True):
+            if len(value) >= _MIN_REDACTED_VALUE_CHARS:
+                line = line.replace(value, "<redacted>")
         return line[:_MAX_DETAIL_CHARS]
     return ""
 
@@ -113,30 +122,42 @@ def run_smoke_launch(
 
     :param harnesses: Harness names to check.
     :param settle_seconds: How long a pane process must stay up.
-    :param harness_timeout_seconds: Wall-clock bound for one harness. Harnesses
-        run concurrently, so it also bounds the whole run.
+    :param harness_timeout_seconds: Wall-clock bound for the whole run: CLI
+        discovery, every launch and the cleanup start. Harnesses run
+        concurrently, so one bound covers all.
     :param prompt_bytes: Least size of the startup prompt; ``None`` uses
         :data:`MIN_PROMPT_BYTES`. Tests shrink it to isolate other behavior.
     """
-    from omnigent.onboarding.harness_install import missing_harness_cli
-
-    installed = [h for h in harnesses if missing_harness_cli(h) is None]
     work_root = Path(tempfile.mkdtemp(prefix="omni-smoke-", dir=_short_temp_parent()))
 
     async def run_all() -> dict[str, SmokeResult]:
-        results = await asyncio.gather(
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + harness_timeout_seconds
+        statuses = await asyncio.gather(*(_discover_cli(harness) for harness in harnesses))
+        launchable = []
+        results: dict[str, SmokeResult] = {}
+        for harness, (status, detail) in zip(harnesses, statuses, strict=True):
+            if status == "absent":
+                results[harness] = SmokeResult(harness, "skipped", "not installed")
+            elif status == "incompatible":
+                results[harness] = SmokeResult(harness, "failed", f"unsupported {detail}")
+            else:
+                launchable.append(harness)
+        launched = await asyncio.gather(
             *(
                 _smoke_in_child(
                     harness,
                     work_root / harness,
                     settle_seconds=settle_seconds,
-                    timeout_seconds=harness_timeout_seconds,
+                    timeout_seconds=max(1.0, deadline - loop.time()),
+                    bound_seconds=harness_timeout_seconds,
                     prompt_bytes=MIN_PROMPT_BYTES if prompt_bytes is None else prompt_bytes,
                 )
-                for harness in installed
+                for harness in launchable
             )
         )
-        return {result.harness: result for result in results}
+        results.update({result.harness: result for result in launched})
+        return results
 
     previous_sigterm = _stop_on_sigterm()
     try:
@@ -146,10 +167,14 @@ def run_smoke_launch(
         shutil.rmtree(work_root, ignore_errors=True)
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
-    return [
-        by_harness.get(harness, SmokeResult(harness, "skipped", "not installed"))
-        for harness in harnesses
-    ]
+    return [by_harness[harness] for harness in harnesses]
+
+
+async def _discover_cli(harness: str) -> tuple[str, str]:
+    """Classify a harness's CLI without letting a hung ``--version`` stall the run."""
+    from omnigent.onboarding.harness_install import harness_cli_status
+
+    return await asyncio.to_thread(harness_cli_status, harness, _VERSION_PROBE_TIMEOUT_SECONDS)
 
 
 def _stop_on_sigterm() -> Any:
@@ -177,6 +202,7 @@ async def _smoke_in_child(
     *,
     settle_seconds: float,
     timeout_seconds: float,
+    bound_seconds: float,
     prompt_bytes: int,
 ) -> SmokeResult:
     """Run one harness's smoke in a child process the parent can always kill."""
@@ -206,8 +232,11 @@ async def _smoke_in_child(
     try:
         stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
     except TimeoutError:
-        return SmokeResult(harness, "failed", f"timed out after {timeout_seconds:g}s")
+        return SmokeResult(harness, "failed", f"timed out after {bound_seconds:g}s")
     finally:
+        # Before the child dies: its helpers (a hung ``auth status``) may sit in their
+        # own process groups, and after it dies nothing links them to it.
+        _kill_descendants(process.pid)
         _kill_process_group(process.pid)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(process.wait(), timeout=_CLEANUP_TIMEOUT_SECONDS)
@@ -229,6 +258,29 @@ def _parse_child_output(harness: str, output: str, returncode: int | None) -> Sm
                 return SmokeResult(harness, "ok")
             return SmokeResult(harness, "failed", error or "launch failed")
     return SmokeResult(harness, "failed", f"smoke process exited with status {returncode}")
+
+
+def _kill_descendants(pid: int) -> None:
+    """SIGKILL every process below *pid*, however deep and whatever its process group."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        listing = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            timeout=_CLEANUP_TIMEOUT_SECONDS,
+            check=False,
+        ).stdout
+        children: dict[int, list[int]] = {}
+        for line in listing.splitlines():
+            fields = line.split()
+            if len(fields) == 2 and all(field.isdigit() for field in fields):
+                children.setdefault(int(fields[1]), []).append(int(fields[0]))
+        pending = list(children.get(pid, []))
+        while pending:
+            descendant = pending.pop()
+            pending.extend(children.get(descendant, []))
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(descendant, signal.SIGKILL)
 
 
 def _kill_process_group(pid: int) -> None:
@@ -306,6 +358,7 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
         """
 
         async def launch(self, *args: Any, **kwargs: Any) -> Any:
+            _remember_launch_secrets(args, kwargs)
             try:
                 instance = await super().launch(*args, **kwargs)
             except TerminalExitedDuringLaunch as exited:
@@ -339,6 +392,15 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
         finally:
             if harness == "codex-native":
                 await _close_codex_app_server(session_id)
+
+
+def _remember_launch_secrets(args: Sequence[Any], kwargs: dict[str, Any]) -> None:
+    """Remember the launch's environment values and argv elements so output can omit them."""
+    spec = kwargs.get("spec") or next((a for a in args if hasattr(a, "env")), None)
+    if spec is not None:
+        _launch_secrets.update(str(value) for value in spec.env.values())
+        _launch_secrets.update(str(arg) for arg in spec.args)
+        _launch_secrets.add(str(spec.command))
 
 
 async def _run_runner_builder(
@@ -391,9 +453,15 @@ async def _close_codex_app_server(session_id: str) -> None:
             await app_server.close()
 
 
+#: What the child never prints: launch environment values and argv elements.
+_launch_secrets: set[str] = set()
+
+
 def _exit_reason(instance: Any) -> str:
     """Describe why a pane process exited: its first output line, else its status."""
-    text = first_error_line(instance.last_exit_text() or instance.last_pane_text())
+    text = first_error_line(
+        instance.last_exit_text() or instance.last_pane_text(), _launch_secrets
+    )
     if text:
         return text
     return f"exited with status {instance.last_exit_status()}"
@@ -416,11 +484,12 @@ def _child_main(argv: Sequence[str]) -> int:
     """Run one harness's smoke and print a single result line."""
     harness, settle_seconds, prompt_bytes = argv[0], float(argv[1]), int(argv[2])
     logging.disable(logging.CRITICAL)
+    _launch_secrets.update(os.environ.values())
     try:
         asyncio.run(_smoke_one_harness(harness, settle_seconds, prompt_bytes))
         payload: dict[str, Any] = {"ok": True}
     except BaseException as exc:  # noqa: BLE001 - every failure is a result line
-        message = first_error_line(str(exc)) or type(exc).__name__
+        message = first_error_line(str(exc), _launch_secrets) or type(exc).__name__
         payload = {"ok": False, "error": message}
     sys.stdout.write(_RESULT_PREFIX + json.dumps(payload) + "\n")
     sys.stdout.flush()
