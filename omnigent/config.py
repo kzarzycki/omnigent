@@ -124,6 +124,8 @@ class HarnessTelemetry:
     :param resource_attributes: OTel resource attributes, e.g. ``omnigent.session.id``.
     :param from_server: The server decided, so the harness gets complete exporter
         settings; the machine allowlist relies on the user's for the rest.
+    :param harness_off: The server's ``harness: false`` turned it off, not an
+        exclusion, so the session still counts as exporting.
     """
 
     enabled: bool
@@ -131,6 +133,7 @@ class HarnessTelemetry:
     headers: Mapping[str, str] = field(default_factory=dict)
     resource_attributes: Mapping[str, str] = field(default_factory=dict)
     from_server: bool = False
+    harness_off: bool = False
 
 
 def harness_telemetry_for(
@@ -142,9 +145,9 @@ def harness_telemetry_for(
     The server's decision wins: the session's own, from its session-init,
     else the one the host saved for the runner's primary session at
     :data:`HARNESS_TELEMETRY_ENV_VAR`, which another session in the runner
-    never inherits (off instead). Its repository exclusions are checked here
-    against the checkout's ``origin``; an ``origin`` that can't be read while
-    any exist means off, as does an unreadable decision. Without one,
+    never inherits (off instead). :func:`server_telemetry_excluded` applies
+    its exclusions, and ``harness: false`` turns it off too; an unreadable
+    decision means off. Without one,
     :func:`telemetry_endpoint_for` decides as before.
 
     :param workspace: Session workspace.
@@ -170,24 +173,42 @@ def harness_telemetry_for(
         if session_id and runner_session != session_id:
             return HarnessTelemetry(enabled=False, from_server=True)
         decision = loaded
-    endpoint = decision.get("endpoint")
-    if decision.get("enabled") is not True or not isinstance(endpoint, str) or not endpoint:
+    if server_telemetry_excluded(decision, workspace):
         return HarnessTelemetry(enabled=False, from_server=True)
-    listed = decision.get("exclude_repos")
-    excluded_repos = {
-        repo for repo in (listed if isinstance(listed, list) else ()) if isinstance(repo, str)
-    }
-    if excluded_repos:
-        repo = _origin_repo(workspace)
-        if repo is None or repo in excluded_repos:
-            return HarnessTelemetry(enabled=False, from_server=True)
+    if decision.get("harness") is False:
+        return HarnessTelemetry(enabled=False, from_server=True, harness_off=True)
     return HarnessTelemetry(
         enabled=True,
-        endpoint=endpoint.rstrip("/"),
+        endpoint=str(decision["endpoint"]).rstrip("/"),
         headers=_str_map(decision.get("headers")),
         resource_attributes=_str_map(decision.get("resource_attributes")),
         from_server=True,
     )
+
+
+def server_telemetry_excluded(decision: Mapping[str, object], workspace: Path) -> bool:
+    """
+    Whether the server's *decision* keeps a session in *workspace* off telemetry.
+
+    Excluded on the server, no endpoint, or a repository exclusion matching the
+    checkout's ``origin`` (an ``origin`` that can't be read while any exist counts).
+    The host's runner launch and the harnesses share this rule.
+
+    :param decision: A ``harness_telemetry`` decision from the server.
+    :param workspace: Session workspace whose checkout the repositories match.
+    :returns: ``True`` when nothing in the session may export.
+    """
+    endpoint = decision.get("endpoint")
+    if decision.get("enabled") is not True or not isinstance(endpoint, str) or not endpoint:
+        return True
+    listed = decision.get("exclude_repos")
+    excluded_repos = {
+        repo for repo in (listed if isinstance(listed, list) else ()) if isinstance(repo, str)
+    }
+    if not excluded_repos:
+        return False
+    repo = _origin_repo(workspace)
+    return repo is None or repo in excluded_repos
 
 
 def _str_map(value: object) -> dict[str, str]:

@@ -41,8 +41,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from opentelemetry.context import Context
+    from opentelemetry.sdk._logs import LogRecordProcessor
     from opentelemetry.sdk._logs.export import LogRecordExporter
     from opentelemetry.sdk.metrics.export import MetricExporter
+    from opentelemetry.sdk.trace import SpanProcessor
     from opentelemetry.sdk.trace.export import SpanExporter
     from opentelemetry.trace import Span
 
@@ -348,6 +350,105 @@ def make_span_attribute_processor(attribute_key: str, get_value: Callable[[], st
                 pass
 
     return _AttributeSpanProcessor()
+
+
+# Whether a session's records stay out of this process's span and log export;
+# the server installs its harness telemetry exclusion (None keeps everything).
+_session_export_filter: Callable[[str], bool] | None = None
+# Set while the filter runs: the records its own lookup makes are dropped, not checked.
+_in_export_filter: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "omnigent_in_export_filter", default=False
+)
+
+
+def set_session_export_filter(excluded: Callable[[str], bool] | None) -> None:
+    """
+    Drop the spans and log records of every session *excluded* names before export.
+
+    Checked as a span ends or a record is logged, in that request's context, against
+    its ``session.id`` (or ``session_id``) attribute; a record of no session is kept.
+
+    :param excluded: Called with a session id, e.g. ``"conv_abc"``; ``None`` drops nothing.
+    """
+    global _session_export_filter
+    _session_export_filter = excluded
+
+
+def _record_session_id(attributes: Mapping[str, Any] | None) -> str | None:
+    """The session a span's or log record's attributes bind it to, if any."""
+    for key in ("session.id", "session_id"):
+        value = (attributes or {}).get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _dropped_for_export(attributes: Mapping[str, Any] | None) -> bool:
+    """Whether a record of these attributes stays out of export; a failed check drops it."""
+    excluded = _session_export_filter
+    session_id = _record_session_id(attributes)
+    if excluded is None or session_id is None:
+        return False
+    if _in_export_filter.get():
+        return True
+    from opentelemetry import context as otel_context
+
+    token = _in_export_filter.set(True)
+    suppressed = otel_context.attach(
+        otel_context.set_value(otel_context._SUPPRESS_INSTRUMENTATION_KEY, True)
+    )
+    try:
+        return excluded(session_id)
+    except Exception:
+        return True
+    finally:
+        otel_context.detach(suppressed)
+        _in_export_filter.reset(token)
+
+
+def _session_filtering_span_processor(inner: SpanProcessor) -> SpanProcessor:
+    """*inner*, given only the ended spans :func:`set_session_export_filter` keeps."""
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    class SessionFilteringSpanProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Context | None = None) -> None:
+            inner.on_start(span, parent_context=parent_context)
+
+        def on_end(self, span: Any) -> None:
+            if not _dropped_for_export(span.attributes):
+                inner.on_end(span)
+
+        def shutdown(self) -> None:
+            inner.shutdown()
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return inner.force_flush(timeout_millis)
+
+    return SessionFilteringSpanProcessor()
+
+
+def _session_filtering_log_processor(inner: LogRecordProcessor) -> LogRecordProcessor:
+    """*inner*, given each record bound to its session, only those the filter keeps."""
+    from opentelemetry.sdk._logs import LogRecordProcessor
+
+    from omnigent.debug_logging import current_session_id as debug_session_id
+
+    class SessionFilteringLogProcessor(LogRecordProcessor):
+        def on_emit(self, log_record: Any) -> None:
+            attributes = log_record.log_record.attributes
+            if attributes is not None and _record_session_id(attributes) is None:
+                if session_id := _session_id_var.get() or debug_session_id():
+                    attributes["session.id"] = session_id
+            if not _dropped_for_export(attributes):
+                inner.on_emit(log_record)
+
+        def shutdown(self) -> None:
+            inner.shutdown()
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return inner.force_flush(timeout_millis)
+
+    return SessionFilteringLogProcessor()
 
 
 def _make_session_id_processor() -> Any:
@@ -1090,7 +1191,9 @@ def _init_otel_traces(endpoint: str) -> None:
             provider.add_span_processor(_make_session_id_processor())
             # Tag every span with the skill active in the turn, if any.
             provider.add_span_processor(_make_active_skill_processor())
-            provider.add_span_processor(BatchSpanProcessor(_create_otlp_span_exporter()))
+            provider.add_span_processor(
+                _session_filtering_span_processor(BatchSpanProcessor(_create_otlp_span_exporter()))
+            )
             trace.set_tracer_provider(provider)
 
         from omnigent.inner.tracing import enable_tracing
@@ -1280,7 +1383,9 @@ def _init_otel_logs(service_name: str | None = None) -> None:
             resource=Resource.create({SERVICE_NAME: resolved_service_name}),
         )
         exporter = _create_otlp_log_exporter()
-        provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
+        provider.add_log_record_processor(
+            _session_filtering_log_processor(BatchLogRecordProcessor(exporter))
+        )
         set_logger_provider(provider)
 
         handler = LoggingHandler(logger_provider=provider)
