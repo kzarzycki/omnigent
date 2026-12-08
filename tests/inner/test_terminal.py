@@ -4927,12 +4927,13 @@ async def test_launch_unwrapped_env_reaches_child_and_removes_env_file_real_tmux
 async def test_launch_args_over_tmux_command_cap_real_tmux(
     tmp_path: Path, short_tmp_parent: Path, with_env: bool
 ) -> None:
-    """Args past tmux's 16KB command cap still launch intact, via a script that removes itself."""
+    """Over-cap args launch via a self-removing script, intact and keeping the exit signal."""
     output = tmp_path / "argv.json"
     prompt = "it's $(not expanded) \u00e9\n" * 4000  # ~100KB, like long startup instructions
     script = (
         "import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text("
-        "json.dumps([sys.argv[2], os.environ.get('TEST_LONG_ENV')]))"
+        "json.dumps([sys.argv[2], os.environ.get('TEST_LONG_ENV')])); "
+        "os.kill(os.getpid(), 15)"
     )
     instance = TerminalInstance(
         name="claude",
@@ -4954,7 +4955,9 @@ async def test_launch_args_over_tmux_command_cap_real_tmux(
 
         assert json.loads(output.read_text()) == [prompt, "set" if with_env else None]
         assert not (tmp_path / terminal_mod._LAUNCH_SCRIPT_FILENAME).exists()
-        assert instance.last_exit_status() == 0
+        # The child is the pane process, so tmux reports its signal, not sh's 143.
+        assert instance.last_exit_status() is None
+        assert (instance.last_exit_signal() or "").upper().removeprefix("SIG") == "TERM"
     finally:
         await instance.close()
 

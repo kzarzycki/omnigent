@@ -2176,17 +2176,13 @@ class TerminalInstance:
         else:
             if self.tmux_start_on_attach:
                 inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
-            pane_script = inner_str
             pane_command = [inner_str]
+            # tmux's ``sh -c`` execs a lone command itself; a script needs it
+            # spelled out, or sh stays the pane process and masks exit signals.
+            pane_script = inner_str if self.tmux_start_on_attach else f"exec {inner_str}"
         launch_script: Path | None = None
         if len(pane_script.encode()) > _TMUX_INLINE_COMMAND_MAX_BYTES:
             launch_script = self.private_dir / _LAUNCH_SCRIPT_FILENAME
-            script_quoted = shlex.quote(str(launch_script))
-            # sh keeps reading the script through its open descriptor, so the
-            # file can go first; ``command -p`` survives a cleared PATH.
-            _write_private_launch_file(
-                launch_script, f"command -p rm -f {script_quoted}\n{pane_script}\n"
-            )
             pane_command = ["/bin/sh", str(launch_script)]
 
         option_commands = [
@@ -2255,6 +2251,13 @@ class TerminalInstance:
         ]
 
         try:
+            if launch_script is not None:
+                script_quoted = shlex.quote(str(launch_script))
+                # sh keeps reading the script through its open descriptor, so the
+                # file can go first; ``command -p`` survives a cleared PATH.
+                _write_private_launch_file(
+                    launch_script, f"command -p rm -f {script_quoted}\n{pane_script}\n"
+                )
             if self._clipboard_bridge is not None:
                 self._clipboard_bridge.start()
             proc = await asyncio.create_subprocess_exec(
