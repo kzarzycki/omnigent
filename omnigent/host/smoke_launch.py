@@ -189,6 +189,7 @@ async def _smoke_in_child(
     }
     process = await asyncio.create_subprocess_exec(
         sys.executable,
+        "-I",
         "-m",
         "omnigent.host.smoke_launch",
         harness,
