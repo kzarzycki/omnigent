@@ -292,3 +292,33 @@ async def test_threadsafe_sender_posts_from_a_worker_thread(caplog: Any) -> None
     done.clear()
     await asyncio.to_thread(send, "s1", "alice", "fail")
     await poll_until_async(lambda: "could not message supervisor session s1" in caplog.text)
+
+
+def test_a_listener_error_never_fails_the_run_write(db_uri: str) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    task = _create_task(store)
+
+    def broken(_run: Any) -> None:
+        raise RuntimeError("listener down")
+
+    store.run_finished_listener = broken
+    with account_checks_scope(False):
+        run = store.create_run(uuid.uuid4().hex, task.id, "failed", 1, error_code="x")
+    assert store.get_run(run.id) == run
+
+
+def test_card_of_a_run_with_a_session_links_it(db_uri: str) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    store.run_finished_listener = RunFailureNotifier(
+        inbox, store, _Sessions({}), single_user=False
+    )
+    task = _create_task(store)
+    session_id = uuid.uuid4().hex
+    with account_checks_scope(False):
+        store.create_run(
+            uuid.uuid4().hex, task.id, "failed", 1, conversation_id=session_id, error_code="x"
+        )
+    [card] = [i for i in inbox.list_for_user("alice")[0] if i.topic == CARD_TOPIC]
+    assert card.source_session_id == session_id
+    assert [(link["type"], link["ref"]) for link in card.links] == [("session", session_id)]
