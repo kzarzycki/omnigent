@@ -962,67 +962,89 @@ def test_telemetry_guarded_passes_through_when_enabled(
     assert calls == [5]
 
 
-def test_init_sets_service_name_from_argument(
+@pytest.mark.parametrize(
+    ("service_name", "inherited", "exported"),
+    [
+        ("omni-runner", None, "omni-runner"),
+        ("omni-runner", "my-deployment", "omni-runner"),
+        (None, None, "omnigent"),
+        (None, "my-deployment", "my-deployment"),
+    ],
+)
+def test_init_names_its_own_exports_and_leaves_the_env_its_children_inherit(
     monkeypatch: pytest.MonkeyPatch,
+    service_name: str | None,
+    inherited: str | None,
+    exported: str,
 ) -> None:
     """
-    A passed ``service_name`` becomes ``OTEL_SERVICE_NAME``, overriding
-    any inherited value — so a child process (e.g. the runner spawned by
-    the server) is attributable as its own component rather than
-    inheriting the parent's name.
+    ``init`` names its traces, metrics and logs without writing ``OTEL_SERVICE_NAME``,
+    so the Claude Code and Codex a runner launches never export as ``omni-runner``.
     """
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
-    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "none")
-    # Simulate an inherited value from a parent process.
-    monkeypatch.setenv("OTEL_SERVICE_NAME", "omni-server")
-    monkeypatch.setattr(telemetry, "_initialized", False)
-    monkeypatch.setattr(telemetry, "_metrics_initialized", False)
-    monkeypatch.setattr(telemetry, "_logs_initialized", False)
+    import io
 
-    telemetry.init("omni-runner")
+    from opentelemetry import _logs as otel_logs
+    from opentelemetry import metrics as otel_metrics
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+    from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, MetricsData
+    from opentelemetry.sdk.resources import SERVICE_NAME
 
-    assert os.environ["OTEL_SERVICE_NAME"] == "omni-runner"
+    from omnigent.config import HarnessTelemetry
+    from omnigent.harnesses.claude_native.bridge import _claude_telemetry_env
+    from omnigent.inner.codex_executor import _clean_codex_env
 
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otlp.example.test")
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp")
+    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "otlp")
+    if inherited is None:
+        monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_SERVICE_NAME", inherited)
+    for flag in ("_initialized", "_metrics_initialized", "_logs_initialized"):
+        monkeypatch.setattr(telemetry, flag, False)
+    monkeypatch.setattr(telemetry, "_otel_log_bridge_handler", None)
+    monkeypatch.setattr(telemetry, "attach_log_bridge", lambda *_args: None)
+    monkeypatch.setattr(telemetry, "_instrument_httpx", lambda: None)
+    spans, logs, metric_names = InMemorySpanExporter(), InMemoryLogRecordExporter(), []
 
-def test_init_defaults_service_name_when_unset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    With no argument and no operator-set ``OTEL_SERVICE_NAME``, the
-    service name defaults to ``omnigent`` so spans are never anonymous.
-    """
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)
-    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
-    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "none")
-    monkeypatch.setattr(telemetry, "_initialized", False)
-    monkeypatch.setattr(telemetry, "_metrics_initialized", False)
-    monkeypatch.setattr(telemetry, "_logs_initialized", False)
+    def metric_resource_names(data: MetricsData) -> str:
+        metric_names.extend(r.resource.attributes[SERVICE_NAME] for r in data.resource_metrics)
+        return ""
 
-    telemetry.init()
+    metrics = ConsoleMetricExporter(out=io.StringIO(), formatter=metric_resource_names)
+    monkeypatch.setattr(telemetry, "_create_otlp_span_exporter", lambda: spans)
+    monkeypatch.setattr(telemetry, "_create_otlp_metric_exporter", lambda: metrics)
+    monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: logs)
+    providers: list = []
+    monkeypatch.setattr(otel_trace, "set_tracer_provider", providers.append)
+    monkeypatch.setattr(otel_metrics, "set_meter_provider", providers.append)
+    monkeypatch.setattr(otel_logs, "set_logger_provider", providers.append)
 
-    assert os.environ["OTEL_SERVICE_NAME"] == "omnigent"
+    telemetry.init(service_name)
 
-
-def test_init_honors_operator_service_name_without_argument(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    With no argument but an operator-set ``OTEL_SERVICE_NAME``, the
-    operator's value is preserved.
-    """
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    monkeypatch.setenv("OTEL_SERVICE_NAME", "my-deployment")
-    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
-    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "none")
-    monkeypatch.setattr(telemetry, "_initialized", False)
-    monkeypatch.setattr(telemetry, "_metrics_initialized", False)
-    monkeypatch.setattr(telemetry, "_logs_initialized", False)
-
-    telemetry.init()
-
-    assert os.environ["OTEL_SERVICE_NAME"] == "my-deployment"
+    try:
+        tracer_provider, meter_provider, logger_provider = providers
+        tracer_provider.get_tracer("test").start_span("own").end()
+        meter_provider.get_meter("test").create_counter("own").add(1)
+        logger_provider.get_logger("test").emit(body="own")
+        for provider in providers:
+            provider.force_flush()
+        exported_names = [
+            spans.get_finished_spans()[0].resource.attributes[SERVICE_NAME],
+            *metric_names,
+            logs.get_finished_logs()[0].resource.attributes[SERVICE_NAME],
+        ]
+        assert exported_names == [exported] * 3
+        assert os.environ.get("OTEL_SERVICE_NAME") == inherited
+        claude_env = _claude_telemetry_env(
+            HarnessTelemetry(enabled=True, endpoint="https://otlp.example.test")
+        )
+        assert claude_env["OTEL_SERVICE_NAME"] == "claude-code"
+        # Codex names its own resource; its app-server env carries no service name.
+        assert "OTEL_SERVICE_NAME" not in _clean_codex_env()
+    finally:
+        for provider in providers:
+            provider.shutdown()
 
 
 def _stub_fastapi_instrumentor(monkeypatch: pytest.MonkeyPatch) -> list[FastAPI]:
