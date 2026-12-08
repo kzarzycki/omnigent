@@ -1,0 +1,400 @@
+"""Smoke-launch each native harness terminal from this build.
+
+``omnigent host smoke-launch`` starts one short terminal per installed native
+harness through the runner's own launch code, checks that its pane process stays
+up, and removes everything. It needs no server and sends nothing to the pane, so
+no model turn runs.
+
+Each harness runs in a child process whose temp, data and Claude config
+directories sit under one private directory. The parent bounds the child's time,
+kills the tmux server found there, and removes the directory, so a hang or a
+crash leaves nothing behind. The runner's ``_auto_create_*_terminal`` builder
+runs unchanged against a terminal registry that records the launch request
+instead of starting it; the child then starts exactly that request.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import json
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+#: Native harnesses the smoke covers, in output order.
+SMOKE_HARNESSES: tuple[str, ...] = ("claude-native", "codex-native", "antigravity-native")
+
+#: Seconds a pane process must stay up after launch.
+DEFAULT_SETTLE_SECONDS = 5.0
+#: Seconds one harness may take, build and settle included.
+DEFAULT_HARNESS_TIMEOUT_SECONDS = 25.0
+#: The synthetic startup prompt is at least this many bytes, past tmux's 16 KB cap.
+MIN_PROMPT_BYTES = 64 * 1024
+
+_RESULT_PREFIX = "smoke-result: "
+_MAX_DETAIL_CHARS = 200
+_TMUX_KILL_TIMEOUT_SECONDS = 5.0
+# Startup prompts carry this marker, so a line echoing one is never printed.
+_PROMPT_MARKER = "OMNIGENT-SMOKE-PROMPT"
+_PROMPT_UNIT = (
+    f'{_PROMPT_MARKER} it\'s "quoted" $(echo expanded) `backticks` ${{HOME}} '
+    "\\ back\\slash ünïcödé 日本語 🙂\n"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class SmokeResult:
+    """One harness's smoke outcome."""
+
+    harness: str
+    status: str  # "ok", "failed" or "skipped"
+    detail: str = ""
+
+    @property
+    def failed(self) -> bool:
+        """Whether this harness failed to come up."""
+        return self.status == "failed"
+
+    def line(self) -> str:
+        """Render ``<harness>: ok``, ``failed: <error>`` or ``skipped: <reason>``."""
+        return f"{self.harness}: {self.status}" + (f": {self.detail}" if self.detail else "")
+
+
+def synthetic_startup_prompt(min_bytes: int | None = None) -> str:
+    """Return a startup prompt with quotes, ``$(...)`` and non-ASCII text.
+
+    :param min_bytes: Least encoded size; defaults to :data:`MIN_PROMPT_BYTES`,
+        past tmux's 16 KB command cap.
+    """
+    repeats = (MIN_PROMPT_BYTES if min_bytes is None else min_bytes) // len(
+        _PROMPT_UNIT.encode()
+    ) + 1
+    return _PROMPT_UNIT * repeats
+
+
+def first_error_line(text: str | None) -> str:
+    """Return the first non-empty line of *text*, bounded, or ``""``.
+
+    A line echoing the startup prompt is dropped, so output never carries it.
+    """
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("Pane is dead ("):
+            continue
+        if _PROMPT_MARKER in line:
+            return "<line withheld>"
+        return line[:_MAX_DETAIL_CHARS]
+    return ""
+
+
+def run_smoke_launch(
+    harnesses: Sequence[str] = SMOKE_HARNESSES,
+    *,
+    settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    harness_timeout_seconds: float = DEFAULT_HARNESS_TIMEOUT_SECONDS,
+    prompt_bytes: int | None = None,
+) -> list[SmokeResult]:
+    """Smoke every harness concurrently and return one result per harness, in order.
+
+    :param harnesses: Harness names to check.
+    :param settle_seconds: How long a pane process must stay up.
+    :param harness_timeout_seconds: Wall-clock bound for one harness. Harnesses
+        run concurrently, so it also bounds the whole run.
+    :param prompt_bytes: Least size of the startup prompt; ``None`` uses
+        :data:`MIN_PROMPT_BYTES`. Tests shrink it to isolate other behavior.
+    """
+    from omnigent.onboarding.harness_install import missing_harness_cli
+
+    installed = [h for h in harnesses if missing_harness_cli(h) is None]
+    work_root = Path(tempfile.mkdtemp(prefix="omni-smoke-", dir=_short_temp_parent()))
+
+    async def run_all() -> dict[str, SmokeResult]:
+        results = await asyncio.gather(
+            *(
+                _smoke_in_child(
+                    harness,
+                    work_root / harness,
+                    settle_seconds=settle_seconds,
+                    timeout_seconds=harness_timeout_seconds,
+                    prompt_bytes=MIN_PROMPT_BYTES if prompt_bytes is None else prompt_bytes,
+                )
+                for harness in installed
+            )
+        )
+        return {result.harness: result for result in results}
+
+    try:
+        by_harness = asyncio.run(run_all())
+    finally:
+        _reap_tmux_servers(work_root)
+        shutil.rmtree(work_root, ignore_errors=True)
+    return [
+        by_harness.get(harness, SmokeResult(harness, "skipped", "not installed"))
+        for harness in harnesses
+    ]
+
+
+def _short_temp_parent() -> str:
+    """Parent for the work dir, short enough to keep unix socket paths under their limit."""
+    return "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+
+
+async def _smoke_in_child(
+    harness: str,
+    work_dir: Path,
+    *,
+    settle_seconds: float,
+    timeout_seconds: float,
+    prompt_bytes: int,
+) -> SmokeResult:
+    """Run one harness's smoke in a child process the parent can always kill."""
+    work_dir.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "TMPDIR": str(work_dir),
+        "OMNIGENT_DATA_DIR": str(work_dir / "data"),
+        "CLAUDE_CONFIG_DIR": str(work_dir / "claude-config"),
+    }
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "omnigent.host.smoke_launch",
+        harness,
+        str(settle_seconds),
+        str(prompt_bytes),
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
+    except TimeoutError:
+        return SmokeResult(harness, "failed", f"timed out after {timeout_seconds:g}s")
+    finally:
+        _kill_process_group(process.pid)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=_TMUX_KILL_TIMEOUT_SECONDS)
+        _reap_tmux_servers(work_dir)
+        shutil.rmtree(work_dir, ignore_errors=True)
+    return _parse_child_output(harness, stdout.decode(errors="replace"), process.returncode)
+
+
+def _parse_child_output(harness: str, output: str, returncode: int | None) -> SmokeResult:
+    """Read the child's single result line; anything else is a crash."""
+    for line in reversed(output.splitlines()):
+        if line.startswith(_RESULT_PREFIX):
+            try:
+                payload = json.loads(line[len(_RESULT_PREFIX) :])
+            except ValueError:
+                break
+            error = first_error_line(str(payload.get("error") or ""))
+            if payload.get("ok") is True:
+                return SmokeResult(harness, "ok")
+            return SmokeResult(harness, "failed", error or "launch failed")
+    return SmokeResult(harness, "failed", f"smoke process exited with status {returncode}")
+
+
+def _kill_process_group(pid: int) -> None:
+    """SIGKILL the child's process group, ignoring one that is already gone."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def _reap_tmux_servers(root: Path) -> None:
+    """Kill every private tmux server whose socket sits under *root*, and forget its record."""
+    _forget_terminal_roots(root)
+    for socket_path in root.rglob("tmux.sock"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["tmux", "-S", str(socket_path), "kill-server"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_TMUX_KILL_TIMEOUT_SECONDS,
+                check=False,
+            )
+
+
+def _forget_terminal_roots(root: Path) -> None:
+    """Drop the host's attribution records for terminals under *root*.
+
+    A terminal closed cleanly removes its own record; one the parent kills does not.
+    """
+    from omnigent.host.osudo.attribution import remove_terminal_root, terminal_roots_path
+
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        records = json.loads(terminal_roots_path().read_text(encoding="utf-8"))
+        for tmux_pid, record in records.items():
+            if str(record.get("socket_path", "")).startswith(f"{root}{os.sep}"):
+                remove_terminal_root(int(tmux_pid))
+
+
+# ---------------------------------------------------------------------------
+# Child process: build the harness's terminal with the runner's code, start it.
+# ---------------------------------------------------------------------------
+
+
+class _LaunchCaptured(Exception):
+    """Raised by the capturing registry once the runner asked for a terminal.
+
+    Carries no arguments, so a logged or printed traceback never shows the launch.
+    """
+
+
+async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: int) -> None:
+    """Build and start one harness's terminal; raise with the reason when it fails."""
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.terminals.registry import TerminalExitedDuringLaunch, TerminalRegistry
+
+    class CapturingTerminalRegistry(TerminalRegistry):
+        """Records the runner's launch request instead of starting it."""
+
+        captured: dict[str, Any] | None = None
+
+        async def launch(self, *args: Any, **kwargs: Any) -> Any:
+            self.captured = {"args": args, "kwargs": kwargs}
+            raise _LaunchCaptured()
+
+    session_id = f"smoke_{uuid.uuid4().hex[:12]}"
+    workspace = Path(tempfile.mkdtemp(prefix="ws-"))
+    terminals = CapturingTerminalRegistry()
+    resources = SessionResourceRegistry(terminal_registry=terminals)
+
+    def answer_any_request(_request: httpx.Request) -> httpx.Response:
+        """Stand in for the server: every session lookup finds a bare session."""
+        return httpx.Response(
+            200, json={"id": session_id, "workspace": str(workspace), "labels": {}}
+        )
+
+    transport = httpx.MockTransport(answer_any_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://smoke.invalid") as client:
+        try:
+            try:
+                await _run_runner_builder(
+                    harness, session_id, resources, client, synthetic_startup_prompt(prompt_bytes)
+                )
+            except _LaunchCaptured:
+                pass
+            else:
+                raise RuntimeError("the launch code did not request a terminal")
+            if terminals.captured is None:
+                raise RuntimeError("the launch code did not request a terminal")
+            try:
+                instance = await TerminalRegistry.launch(
+                    terminals, *terminals.captured["args"], **terminals.captured["kwargs"]
+                )
+            except TerminalExitedDuringLaunch as exited:
+                raise RuntimeError(_exit_reason(exited.instance)) from None
+            try:
+                await _require_alive_for(instance, settle_seconds)
+            finally:
+                await terminals.cleanup_conversation(session_id)
+        finally:
+            if harness == "codex-native":
+                await _close_codex_app_server(session_id)
+
+
+async def _run_runner_builder(
+    harness: str,
+    session_id: str,
+    resources: Any,
+    client: httpx.AsyncClient,
+    prompt: str,
+) -> None:
+    """Call the runner's ``_auto_create_*_terminal`` for *harness*.
+
+    It raises :class:`_LaunchCaptured` once the runner asks for the terminal.
+    """
+    from omnigent.runner.native import orchestration
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="smoke",
+        instructions=prompt,
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    def publish(_session_id: str, _event: Any) -> None:
+        """Drop events: no client is attached."""
+
+    if harness == "claude-native":
+        await orchestration._auto_create_claude_terminal(
+            session_id, resources, publish, server_client=client, agent_spec=agent_spec
+        )
+    elif harness == "codex-native":
+        await orchestration._auto_create_codex_terminal(
+            session_id, resources, publish, agent_spec=agent_spec, server_client=client
+        )
+    elif harness == "antigravity-native":
+        await orchestration._auto_create_antigravity_terminal(
+            session_id, resources, publish, server_client=client, agent_spec=agent_spec
+        )
+    else:
+        raise ValueError(f"no smoke launch for {harness}")
+
+
+async def _close_codex_app_server(session_id: str) -> None:
+    """Stop the app-server the codex builder starts before it launches the TUI."""
+    from omnigent.runner.native import orchestration
+
+    app_server = orchestration._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+    if app_server is not None:
+        with contextlib.suppress(Exception):
+            await app_server.close()
+
+
+def _exit_reason(instance: Any) -> str:
+    """Describe why a pane process exited: its first output line, else its status."""
+    text = first_error_line(instance.last_exit_text() or instance.last_pane_text())
+    if text:
+        return text
+    return f"exited with status {instance.last_exit_status()}"
+
+
+async def _require_alive_for(instance: Any, settle_seconds: float) -> None:
+    """Raise unless the pane process stays up for *settle_seconds*."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settle_seconds
+    while True:
+        if not await instance.is_alive():
+            raise RuntimeError(_exit_reason(instance))
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(0.25, remaining))
+
+
+def _child_main(argv: Sequence[str]) -> int:
+    """Run one harness's smoke and print a single result line."""
+    harness, settle_seconds, prompt_bytes = argv[0], float(argv[1]), int(argv[2])
+    logging.disable(logging.CRITICAL)
+    try:
+        asyncio.run(_smoke_one_harness(harness, settle_seconds, prompt_bytes))
+        payload: dict[str, Any] = {"ok": True}
+    except BaseException as exc:  # noqa: BLE001 - every failure is a result line
+        message = first_error_line(str(exc)) or type(exc).__name__
+        payload = {"ok": False, "error": message}
+    sys.stdout.write(_RESULT_PREFIX + json.dumps(payload) + "\n")
+    sys.stdout.flush()
+    return 0 if payload["ok"] else 1
+
+
+if __name__ == "__main__":
+    # Skip interpreter teardown: a stuck helper thread must not outlive the result line.
+    code = _child_main(sys.argv[1:])
+    os._exit(code)

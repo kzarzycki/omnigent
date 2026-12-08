@@ -1,0 +1,268 @@
+"""``omnigent host smoke-launch``: real tmux, a fake harness binary, the runner's launch code.
+
+The fake ``claude`` stands in for the installed CLI. Each test runs the smoke in
+its child process exactly as the command does, so the runner's
+``_auto_create_claude_terminal`` builds the terminal and real tmux runs it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from omnigent.cli import cli
+from omnigent.host.smoke_launch import (
+    MIN_PROMPT_BYTES,
+    SmokeResult,
+    first_error_line,
+    run_smoke_launch,
+    synthetic_startup_prompt,
+)
+from omnigent.onboarding import harness_install
+
+pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+
+# Behaviour comes from FAKE_HARNESS_MODE: stay up, exit at once, or echo argv then exit.
+_FAKE_CLAUDE = """#!{python}
+import json, os, pathlib, sys, time
+
+args = sys.argv[1:]
+if args[:1] == ["--version"]:
+    print("9.9.9 (Claude Code)")
+    sys.exit(0)
+if "-p" in args:  # the runner's model-catalog probe: no answer, exit
+    sys.exit(1)
+pathlib.Path(os.environ["FAKE_HARNESS_PID_FILE"]).write_text(str(os.getpid()))
+pathlib.Path(os.environ["FAKE_HARNESS_ARGV_FILE"]).write_text(json.dumps(args))
+mode = os.environ.get("FAKE_HARNESS_MODE", "stay")
+if mode == "exit":
+    print("fatal: unknown option --bogus", file=sys.stderr)
+    sys.exit(2)
+if mode == "echo-argv":
+    print(" ".join(args), file=sys.stderr)
+    sys.exit(2)
+time.sleep(120)
+"""
+
+
+@pytest.fixture
+def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install a fake ``claude`` that the runner's launch code resolves; return its pid file."""
+    binary = tmp_path / "bin" / "claude"
+    binary.parent.mkdir()
+    binary.write_text(_FAKE_CLAUDE.format(python=sys.executable))
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{binary.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(binary))
+    pid_file = tmp_path / "harness.pid"
+    monkeypatch.setenv("FAKE_HARNESS_PID_FILE", str(pid_file))
+    monkeypatch.setenv("FAKE_HARNESS_ARGV_FILE", str(tmp_path / "harness.argv"))
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "stay")
+    return pid_file
+
+
+# Under tmux's 16 KB command cap, so these tests do not depend on the launch-script path.
+_SMALL_PROMPT_BYTES = 1024
+
+
+def _smoke_claude(
+    settle_seconds: float = 1.0,
+    timeout_seconds: float = 40.0,
+    prompt_bytes: int | None = _SMALL_PROMPT_BYTES,
+) -> SmokeResult:
+    (result,) = run_smoke_launch(
+        ["claude-native"],
+        settle_seconds=settle_seconds,
+        harness_timeout_seconds=timeout_seconds,
+        prompt_bytes=prompt_bytes,
+    )
+    return result
+
+
+def _assert_nothing_left_behind(pid_file: Path) -> None:
+    """The fake pane process is gone and no smoke work directory remains."""
+    if pid_file.exists():
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("fake harness process is still running")
+    assert not list(Path("/tmp").glob("omni-smoke-*")), "smoke work directory left behind"
+    roots = Path.home() / ".omnigent" / "daemons" / "terminal-roots.json"
+    if roots.exists():
+        assert "omni-smoke-" not in roots.read_text(), "terminal attribution record left behind"
+
+
+def test_harness_that_stays_up_is_ok(fake_claude: Path) -> None:
+    result = _smoke_claude()
+
+    assert result == SmokeResult("claude-native", "ok")
+    assert fake_claude.exists(), "the fake harness was never launched"
+    _assert_nothing_left_behind(fake_claude)
+
+
+def test_launch_uses_the_runner_builder_and_config_wrapper(
+    fake_claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fake receives the flags only the runner's claude launch code composes."""
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    (config_home / "config.yaml").write_text(
+        "harness:\n  claude-native:\n    args: ['--smoke-config-flag']\n"
+    )
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+
+    result = _smoke_claude()
+
+    assert result.status == "ok", result.line()
+    argv = json.loads((tmp_path / "harness.argv").read_text())
+    assert "--smoke-config-flag" in argv, "host config's launch args did not reach the launch"
+    for runner_flag in ("--mcp-config", "--settings", "--append-system-prompt"):
+        assert runner_flag in argv, f"{runner_flag} missing: not the runner's launch code"
+
+
+def test_harness_that_exits_at_once_fails_with_its_first_error_line(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "exit")
+
+    result = _smoke_claude(settle_seconds=10.0)
+
+    assert result == SmokeResult("claude-native", "failed", "fatal: unknown option --bogus")
+    _assert_nothing_left_behind(fake_claude)
+
+
+def test_error_line_echoing_the_prompt_is_withheld(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "echo-argv")
+
+    result = _smoke_claude(settle_seconds=10.0)
+
+    assert result.status == "failed"
+    assert result.detail == "<line withheld>"
+    assert "OMNIGENT-SMOKE-PROMPT" not in result.line()
+
+
+def test_missing_binary_is_skipped_not_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness_install, "missing_harness_cli", lambda harness: object())
+
+    (result,) = run_smoke_launch(["claude-native"])
+
+    assert result == SmokeResult("claude-native", "skipped", "not installed")
+    assert not result.failed
+
+
+def test_launch_that_outlasts_the_timeout_fails_and_is_cleaned_up(fake_claude: Path) -> None:
+    """A harness still settling at the deadline is killed, with its tmux server and files."""
+    started = time.monotonic()
+
+    result = _smoke_claude(settle_seconds=60.0, timeout_seconds=8.0)
+
+    assert result == SmokeResult("claude-native", "failed", "timed out after 8s")
+    assert time.monotonic() - started < 20
+    _assert_nothing_left_behind(fake_claude)
+
+
+def test_command_prints_one_line_per_harness_and_exits_1_on_failure(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "exit")
+    monkeypatch.setattr("omnigent.host.smoke_launch.MIN_PROMPT_BYTES", _SMALL_PROMPT_BYTES)
+    monkeypatch.setattr(
+        harness_install,
+        "missing_harness_cli",
+        lambda harness: None if harness == "claude-native" else object(),
+    )
+
+    outcome = CliRunner().invoke(cli, ["host", "smoke-launch"])
+
+    assert outcome.exit_code == 1
+    assert outcome.output.splitlines() == [
+        "claude-native: failed: fatal: unknown option --bogus",
+        "codex-native: skipped: not installed",
+        "antigravity-native: skipped: not installed",
+    ]
+
+
+def test_command_exits_0_when_every_harness_is_ok_or_skipped(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        harness_install,
+        "missing_harness_cli",
+        lambda harness: None if harness == "claude-native" else object(),
+    )
+    monkeypatch.setattr("omnigent.host.smoke_launch.MIN_PROMPT_BYTES", _SMALL_PROMPT_BYTES)
+
+    outcome = CliRunner().invoke(cli, ["host", "smoke-launch"])
+
+    assert outcome.exit_code == 0, outcome.output
+    assert outcome.output.splitlines()[0] == "claude-native: ok"
+
+
+def test_over_cap_prompt_fails_with_tmux_command_too_long_without_launch_script(
+    fake_claude: Path,
+) -> None:
+    """The 64 KB prompt exercises tmux's 16 KB command cap; this build has no launch script.
+
+    Reference failure: the launch command passing tmux's cap. Once the launch-script
+    path (#3104) is in the build this case needs a switch that disables it.
+    """
+    result = _smoke_claude(prompt_bytes=None)
+
+    if result.status == "ok":
+        pytest.skip("launch-script path (#3104) is in this build: nothing exceeds the cap")
+    assert result.status == "failed"
+    assert "command too long" in result.detail
+
+
+def test_over_cap_prompt_reaches_the_harness_intact(fake_claude: Path, tmp_path: Path) -> None:
+    result = _smoke_claude(prompt_bytes=None)
+
+    if result.status == "failed" and "command too long" in result.detail:
+        pytest.skip(
+            "the launch-script path (#3104) is not in this build, so the over-cap "
+            "prompt cannot reach the harness"
+        )
+    assert result.status == "ok", result.line()
+    argv = json.loads((tmp_path / "harness.argv").read_text())
+    delivered = argv[argv.index("--append-system-prompt") + 1]
+    assert delivered.startswith(synthetic_startup_prompt()), "prompt arrived altered"
+
+
+def test_synthetic_prompt_is_over_the_tmux_cap_and_hostile() -> None:
+    prompt = synthetic_startup_prompt()
+
+    assert len(prompt.encode()) >= MIN_PROMPT_BYTES
+    assert MIN_PROMPT_BYTES > 16 * 1024
+    for fragment in ("'", '"', "$(", "`", "ü", "日本語"):
+        assert fragment in prompt
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("\n  \nfirst line\nsecond", "first line"),
+        ("Pane is dead (status 1)\nreal error", "real error"),
+        ("x" * 500, "x" * 200),
+        (f"error: {synthetic_startup_prompt()[:80]}", "<line withheld>"),
+    ],
+)
+def test_first_error_line(text: str | None, expected: str) -> None:
+    assert first_error_line(text) == expected
