@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -92,7 +93,11 @@ def _smoke_claude(
 
 
 def _assert_nothing_left_behind(pid_file: Path) -> None:
-    """The fake pane process is gone and no smoke work directory remains."""
+    """The smoke's child and the fake pane process are gone and no work directory remains."""
+    children = subprocess.run(
+        ["pgrep", "-f", "omnigent.host.smoke_launch"], capture_output=True, text=True, check=False
+    )
+    assert children.stdout.strip() == "", "smoke child process still running"
     if pid_file.exists():
         pid = int(pid_file.read_text())
         deadline = time.monotonic() + 5
