@@ -275,3 +275,11 @@ Upstream's triage and duplicate-check bots comment within about a minute of a
 new issue or PR. After filing, watch it for the first few minutes and answer any
 question with evidence (for example `git merge-base --is-ancestor <fix>
 upstream/main`) before reporting done.
+
+## Template conventions (project-templates)
+
+- **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`). Optional scope: `feat(api):`.
+- **Branches:** `feat/<kebab-case>`, `fix/<kebab-case>`.
+- **Before committing:** show the diff and the message. Hooks run each `lint:` task on the staged files on commit; `mise run check` is this fork's gate (`check:all`: pre-commit on the branch's changes plus the fork skills' tests), and `mise tasks` lists the rest.
+- **Secrets:** never commit `.env`. CI fails if `.env` is tracked. Add false positives to `.gitleaks.toml`.
+- **Decisions:** record architecture decisions as ADRs in `docs/adr/` (start from `docs/adr/0001-record-architecture-decisions.md`).
