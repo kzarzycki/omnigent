@@ -121,6 +121,49 @@ time.sleep(120)
 """
 
 
+# The fake codex serves the app-server protocol the runner's builder needs (initialize,
+# model/list, anything else answered empty) and, as the TUI, connects to its --remote url
+# and exits with codex's own error when refused.
+_FAKE_CODEX = """#!{python}
+import asyncio, json, os, pathlib, sys, time
+
+args = sys.argv[1:]
+if args[:1] == ["--version"]:
+    print("codex-cli 99.0.0")
+    sys.exit(0)
+if "app-server" in args:
+    import websockets
+
+    port = int(args[args.index("--listen") + 1].rsplit(":", 1)[1])
+
+    async def handle(connection):
+        async for raw in connection:
+            message = json.loads(raw)
+            if "id" in message:
+                models = [{{"id": "m", "model": "m", "isDefault": True, "hidden": False}}]
+                result = {{"data": models}} if message["method"] == "model/list" else {{}}
+                await connection.send(json.dumps({{"id": message["id"], "result": result}}))
+
+    async def serve():
+        async with websockets.serve(handle, "127.0.0.1", port):
+            await asyncio.Future()
+
+    asyncio.run(serve())
+if "--remote" in args:
+    from websockets.sync.client import connect
+
+    url = args[args.index("--remote") + 1]
+    try:
+        connect(url).close()
+    except OSError:
+        print(f"Error: failed to connect to remote app server at {{url}}: Connection refused",
+              file=sys.stderr)
+        sys.exit(1)
+    pathlib.Path(sys.argv[0]).with_name("tui.connected").write_text("yes")
+time.sleep(120)
+"""
+
+
 def _smoke_claude(
     settle_seconds: float = 1.0,
     timeout_seconds: float = 40.0,
@@ -283,6 +326,35 @@ def test_antigravity_gets_the_over_cap_prompt_through_its_rules_file(
 
     assert result == SmokeResult("antigravity-native", "ok")
     assert int((binary.parent / "rules.size").read_text()) >= MIN_PROMPT_BYTES
+
+
+def test_codex_pane_reaches_the_app_server_the_runner_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner keeps codex's app-server up for the pane; the smoke must not stop it first."""
+    binary = tmp_path / "codexbin" / "codex"
+    binary.parent.mkdir()
+    binary.write_text(_FAKE_CODEX.format(python=sys.executable))
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{binary.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(binary))
+
+    (result,) = run_smoke_launch(["codex-native"], settle_seconds=2.0, prompt_bytes=1024)
+
+    assert result == SmokeResult("codex-native", "ok")
+    assert (binary.parent / "tui.connected").read_text() == "yes"
+    assert _app_servers_running(binary) == [], "codex app-server left running"
+
+
+def _app_servers_running(binary: Path) -> list[str]:
+    listing = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=False
+    ).stdout
+    return [
+        line
+        for line in listing.splitlines()
+        if f"{binary} app-server" in line and "pytest" not in line
+    ]
 
 
 def test_command_prints_one_line_per_harness_and_exits_1_on_failure(

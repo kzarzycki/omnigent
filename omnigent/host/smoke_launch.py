@@ -10,8 +10,9 @@ directories sit under one private directory. The parent bounds the child's time,
 kills every process that names that directory (its tmux server included) and removes
 the directory, so a hang or a crash leaves nothing behind. The runner's
 ``_auto_create_*_terminal`` builder runs unchanged against a terminal registry that
-records the launch request instead of starting it; the child then starts exactly that
-request.
+starts the launch request it receives and checks the pane inside that call, so what the
+runner keeps alive for a pane (codex's app-server) is still up during the check and is
+torn down by the runner's own code.
 """
 
 from __future__ import annotations
@@ -283,8 +284,8 @@ def _forget_terminal_roots(root: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-class _LaunchCaptured(Exception):
-    """Raised by the capturing registry once the runner asked for a terminal.
+class _LaunchChecked(Exception):
+    """Raised by the checking registry once the pane check passed.
 
     Carries no arguments, so a logged or printed traceback never shows the launch.
     """
@@ -295,18 +296,29 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
     from omnigent.runner.resource_registry import SessionResourceRegistry
     from omnigent.terminals.registry import TerminalExitedDuringLaunch, TerminalRegistry
 
-    class CapturingTerminalRegistry(TerminalRegistry):
-        """Records the runner's launch request instead of starting it."""
+    class CheckingTerminalRegistry(TerminalRegistry):
+        """Starts the runner's launch request, checks the pane, then stops the builder.
 
-        captured: dict[str, Any] | None = None
+        The check runs inside the builder's own launch call, so whatever the
+        runner keeps alive for a real pane (codex's app-server) is still up
+        while the pane is checked. Raising afterwards makes the builder run
+        its own teardown for it.
+        """
 
         async def launch(self, *args: Any, **kwargs: Any) -> Any:
-            self.captured = {"args": args, "kwargs": kwargs}
-            raise _LaunchCaptured()
+            try:
+                instance = await super().launch(*args, **kwargs)
+            except TerminalExitedDuringLaunch as exited:
+                raise RuntimeError(_exit_reason(exited.instance)) from None
+            try:
+                await _require_alive_for(instance, settle_seconds)
+            finally:
+                await self.cleanup_conversation(session_id)
+            raise _LaunchChecked()
 
     session_id = f"smoke_{uuid.uuid4().hex[:12]}"
     workspace = Path(tempfile.mkdtemp(prefix="ws-"))
-    terminals = CapturingTerminalRegistry()
+    terminals = CheckingTerminalRegistry()
     resources = SessionResourceRegistry(terminal_registry=terminals)
 
     def answer_any_request(_request: httpx.Request) -> httpx.Response:
@@ -318,26 +330,12 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
     transport = httpx.MockTransport(answer_any_request)
     async with httpx.AsyncClient(transport=transport, base_url="http://smoke.invalid") as client:
         try:
-            try:
-                await _run_runner_builder(
-                    harness, session_id, resources, client, synthetic_startup_prompt(prompt_bytes)
-                )
-            except _LaunchCaptured:
-                pass
-            else:
-                raise RuntimeError("the launch code did not request a terminal")
-            if terminals.captured is None:
-                raise RuntimeError("the launch code did not request a terminal")
-            try:
-                instance = await TerminalRegistry.launch(
-                    terminals, *terminals.captured["args"], **terminals.captured["kwargs"]
-                )
-            except TerminalExitedDuringLaunch as exited:
-                raise RuntimeError(_exit_reason(exited.instance)) from None
-            try:
-                await _require_alive_for(instance, settle_seconds)
-            finally:
-                await terminals.cleanup_conversation(session_id)
+            await _run_runner_builder(
+                harness, session_id, resources, client, synthetic_startup_prompt(prompt_bytes)
+            )
+            raise RuntimeError("the launch code did not request a terminal")
+        except _LaunchChecked:
+            pass  # the pane stayed up
         finally:
             if harness == "codex-native":
                 await _close_codex_app_server(session_id)
@@ -352,7 +350,7 @@ async def _run_runner_builder(
 ) -> None:
     """Call the runner's ``_auto_create_*_terminal`` for *harness*.
 
-    It raises :class:`_LaunchCaptured` once the runner asks for the terminal.
+    It raises :class:`_LaunchChecked` once the pane check passes.
     """
     from omnigent.runner.native import orchestration
     from omnigent.spec.types import AgentSpec, ExecutorSpec
