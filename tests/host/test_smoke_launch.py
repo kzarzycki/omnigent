@@ -99,6 +99,23 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 _SMALL_PROMPT_BYTES = 1024
 
 
+# The fake agy reports its startup rules file, which is how agy receives the prompt.
+_FAKE_AGY = """#!{python}
+import pathlib, sys, time
+
+args = sys.argv[1:]
+if args[:1] == ["--version"]:
+    print("99.0.0")
+    sys.exit(0)
+if args[:1] == ["models"]:
+    sys.exit(1)
+gemini_dir = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--gemini_dir=")))
+rules = gemini_dir / "config" / "rules" / "omnigent_instructions.md"
+pathlib.Path(sys.argv[0]).with_name("rules.size").write_text(str(len(rules.read_bytes())))
+time.sleep(120)
+"""
+
+
 def _smoke_claude(
     settle_seconds: float = 1.0,
     timeout_seconds: float = 40.0,
@@ -228,6 +245,23 @@ def test_helper_process_outside_the_childs_group_is_killed(
 
     assert result.status == "ok", result.line()
     _assert_process_gone(int((tmp_path / "helper.pid").read_text()))
+
+
+def test_antigravity_gets_the_over_cap_prompt_through_its_rules_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy takes startup text as a rules file, not argv, so the 64 KB prompt passes without #3104."""
+    binary = tmp_path / "agybin" / "agy"
+    binary.parent.mkdir()
+    binary.write_text(_FAKE_AGY.format(python=sys.executable))
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{binary.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OMNIGENT_AGY_PATH", str(binary))
+
+    (result,) = run_smoke_launch(["antigravity-native"], settle_seconds=1.0)
+
+    assert result == SmokeResult("antigravity-native", "ok")
+    assert int((binary.parent / "rules.size").read_text()) >= MIN_PROMPT_BYTES
 
 
 def test_command_prints_one_line_per_harness_and_exits_1_on_failure(
