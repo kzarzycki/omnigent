@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import logging
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection
@@ -17,6 +18,8 @@ from typing import Any, Literal
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.errors import ErrorCode, OmnigentError
+
+_logger = logging.getLogger(__name__)
 
 # Sentinel meaning "caller did not supply this argument; leave the column unchanged."
 # Distinct from None, which means "set the column to NULL."
@@ -95,6 +98,19 @@ class ScheduledTaskStore(ABC):
             e.g. ``"sqlite:///chat.db"`` for SQLAlchemy.
         """
         self.storage_location = storage_location
+
+    #: Called with every run a write leaves ``succeeded`` or ``failed``, after it
+    #: commits; the server sets it to tell owners about failing automations.
+    run_finished_listener: Callable[[ScheduledTaskRun], None] | None = None
+
+    def _run_finished(self, run: ScheduledTaskRun | None) -> None:
+        """Pass a finished run to the listener; a listener failure never fails the write."""
+        listener = self.run_finished_listener
+        if listener is not None and run is not None and run.status in ("succeeded", "failed"):
+            try:
+                listener(run)
+            except Exception:
+                _logger.warning("run_finished_listener failed for run %s", run.id, exc_info=True)
 
     # ── Scheduled tasks ──────────────────────────────────────────
 
