@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,17 @@ if mode == "echo-argv":
     sys.exit(2)
 time.sleep(120)
 """
+
+
+@pytest.fixture(autouse=True)
+def _no_work_directory_left_behind() -> Iterator[None]:
+    """Every test leaves no smoke work directory behind, whether its run passed or timed out."""
+    before = set(Path("/tmp").glob("omni-smoke-*"))
+    yield
+    left = set(Path("/tmp").glob("omni-smoke-*")) - before
+    for directory in left:  # keep one failure from poisoning the next test
+        shutil.rmtree(directory, ignore_errors=True)
+    assert not left, "smoke work directory left behind"
 
 
 @pytest.fixture
@@ -109,7 +121,6 @@ def _assert_nothing_left_behind(pid_file: Path) -> None:
             time.sleep(0.05)
         else:
             pytest.fail("fake harness process is still running")
-    assert not list(Path("/tmp").glob("omni-smoke-*")), "smoke work directory left behind"
     roots = Path.home() / ".omnigent" / "daemons" / "terminal-roots.json"
     if roots.exists():
         assert "omni-smoke-" not in roots.read_text(), "terminal attribution record left behind"
@@ -231,6 +242,32 @@ def test_command_exits_0_when_every_harness_is_ok_or_skipped(
 
     assert outcome.exit_code == 0, outcome.output
     assert outcome.output.splitlines()[0] == "claude-native: ok"
+
+
+def test_sigterm_during_the_run_cleans_up_and_exits(fake_claude: Path) -> None:
+    """A caller's ``timeout`` sends SIGTERM: the work directory, tmux server and pane go too."""
+    command = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.host.smoke_launch import run_smoke_launch;"
+            "run_smoke_launch(['claude-native'], settle_seconds=60,"
+            f" prompt_bytes={_SMALL_PROMPT_BYTES})",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 30
+    while not fake_claude.exists():  # the pane process is up: the run is mid-settle
+        assert time.monotonic() < deadline, "the fake harness never launched"
+        assert command.poll() is None
+        time.sleep(0.1)
+
+    command.terminate()
+    command.wait(timeout=20)
+
+    assert command.returncode != 0
+    _assert_nothing_left_behind(fake_claude)
 
 
 def test_over_cap_prompt_fails_with_tmux_command_too_long_without_launch_script(

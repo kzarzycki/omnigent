@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -135,15 +136,32 @@ def run_smoke_launch(
         )
         return {result.harness: result for result in results}
 
+    previous_sigterm = _stop_on_sigterm()
     try:
         by_harness = asyncio.run(run_all())
     finally:
         _reap_tmux_servers(work_root)
         shutil.rmtree(work_root, ignore_errors=True)
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
     return [
         by_harness.get(harness, SmokeResult(harness, "skipped", "not installed"))
         for harness in harnesses
     ]
+
+
+def _stop_on_sigterm() -> Any:
+    """Make SIGTERM unwind like Ctrl-C, so a caller's timeout still cleans up.
+
+    :returns: The previous handler to restore, or ``None`` off the main thread.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return None
+
+    def interrupt(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    return signal.signal(signal.SIGTERM, interrupt)
 
 
 def _short_temp_parent() -> str:
