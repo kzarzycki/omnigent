@@ -2737,7 +2737,7 @@ class ClaudeSDKExecutor(Executor):
             agent_name: Optional agent display name. When *bundle_dir*
                 is set, used to write a one-line ``.claude-plugin/
                 plugin.json`` manifest so bundled skills get clean
-                ``<agent-name>:<skill-name>`` namespaced labels in
+                ``omnigent-<agent-name>:<skill-name>`` namespaced labels in
                 Claude's skill listing (instead of being labeled by
                 the bundle's tmp-dir basename).
             skills_filter: Host-skill filter (``"all"`` / ``"none"`` /
@@ -2792,7 +2792,7 @@ class ClaudeSDKExecutor(Executor):
         self._egress_ask_owner = egress_ask_owner
         # Write the bundle's plugin manifest now (idempotent) so that
         # ``--plugin-dir <bundle>`` produces clean
-        # ``<agent-name>:<skill-name>`` labels in Claude's skill
+        # ``omnigent-<agent-name>:<skill-name>`` labels in Claude's skill
         # listing instead of the auto-derived tmpdir basename.
         if self._bundle_dir is not None and (self._bundle_dir / "skills").is_dir():
             try:

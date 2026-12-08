@@ -54,6 +54,20 @@ def test_ensure_bundle_plugin_manifest_is_idempotent(tmp_path: Path) -> None:
     assert existing.read_text() == user_authored
 
 
+def test_ensure_bundle_plugin_manifest_renames_unprefixed_generated_manifest(
+    tmp_path: Path,
+) -> None:
+    """A manifest generated under the old bare agent name is renamed on reuse."""
+    manifest = tmp_path / ".claude-plugin" / "plugin.json"
+    manifest.parent.mkdir()
+    legacy = {"name": "code-mode", "description": "Bundled skills for omnigent agent 'code-mode'"}
+    manifest.write_text(json.dumps(legacy))
+
+    ensure_bundle_plugin_manifest(tmp_path, "code-mode")
+
+    assert json.loads(manifest.read_text())["name"] == "omnigent-code-mode"
+
+
 def test_ensure_bundle_plugin_manifest_falls_back_to_basename(tmp_path: Path) -> None:
     """
     When ``agent_name`` is ``None`` the manifest name falls back to the

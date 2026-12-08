@@ -118,6 +118,19 @@ def stage_contained_bundle_skills(
     return destination
 
 
+def _is_unprefixed_generated_manifest(manifest_path: Path) -> bool:
+    """True for a manifest this module wrote before bundle names were prefixed."""
+    try:
+        data = json.loads(manifest_path.read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.keys() == {"name", "description"}
+        and data["description"] == f"Bundled skills for omnigent agent {data['name']!r}"
+    )
+
+
 def ensure_bundle_plugin_manifest(
     bundle_dir: Path,
     agent_name: str | None,
@@ -127,7 +140,8 @@ def ensure_bundle_plugin_manifest(
     when one isn't already present.
 
     Idempotent — if the file already exists (including with a
-    user-supplied richer manifest), it's left untouched. The
+    user-supplied richer manifest), it's left untouched, except an unprefixed one this helper
+    wrote earlier, which is rewritten. The
     manifest gives the bundle a stable plugin name so Claude's
     skill listing labels bundled skills as
     ``omnigent-<agent-name>:<skill-name>`` instead of falling back to the
@@ -143,7 +157,7 @@ def ensure_bundle_plugin_manifest(
     """
     manifest_dir = bundle_dir / ".claude-plugin"
     manifest_path = manifest_dir / "plugin.json"
-    if manifest_path.exists():
+    if manifest_path.exists() and not _is_unprefixed_generated_manifest(manifest_path):
         return
     manifest_dir.mkdir(parents=True, exist_ok=True)
     agent = agent_name or bundle_dir.name
