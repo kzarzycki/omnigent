@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from omnigent.cli import cli
+from omnigent.host import smoke_launch
 from omnigent.host.smoke_launch import (
     MIN_PROMPT_BYTES,
     SmokeResult,
@@ -68,13 +70,16 @@ time.sleep(120)
 
 
 @pytest.fixture(autouse=True)
-def _no_work_directory_left_behind() -> Iterator[None]:
-    """Every test leaves no smoke work directory behind, whether its run passed or timed out."""
-    before = set(Path("/tmp").glob("omni-smoke-*"))
-    yield
-    left = set(Path("/tmp").glob("omni-smoke-*")) - before
-    for directory in left:  # keep one failure from poisoning the next test
-        shutil.rmtree(directory, ignore_errors=True)
+def smoke_parent(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Give each test its own work-directory parent, so parallel workers never share one.
+
+    The test fails if a run leaves a work directory in it, whether it passed or timed out.
+    """
+    parent = Path(tempfile.mkdtemp(prefix="smk-", dir="/tmp"))
+    monkeypatch.setattr(smoke_launch, "_short_temp_parent", lambda: str(parent))
+    yield parent
+    left = list(parent.iterdir())
+    shutil.rmtree(parent, ignore_errors=True)
     assert not left, "smoke work directory left behind"
 
 
@@ -142,25 +147,33 @@ def _assert_process_gone(pid: int) -> None:
     pytest.fail(f"process {pid} is still running")
 
 
-def _assert_nothing_left_behind(pid_file: Path) -> None:
-    """The smoke child, the fake pane process and the attribution record are gone."""
-    children = subprocess.run(
-        ["pgrep", "-f", "omnigent.host.smoke_launch"], capture_output=True, text=True, check=False
+def _smoke_children_of(parent_pid: int) -> list[int]:
+    """Pids of the smoke's per-harness child processes started by *parent_pid*."""
+    found = subprocess.run(
+        ["pgrep", "-P", str(parent_pid), "-f", "omnigent.host.smoke_launch"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    assert children.stdout.strip() == "", "smoke child process still running"
+    return [int(pid) for pid in found.stdout.split()]
+
+
+def _assert_nothing_left_behind(pid_file: Path, parent: Path) -> None:
+    """The smoke child, the fake pane process and the attribution record are gone."""
+    assert _smoke_children_of(os.getpid()) == [], "smoke child process still running"
     if pid_file.exists():
         _assert_process_gone(int(pid_file.read_text()))
     roots = Path.home() / ".omnigent" / "daemons" / "terminal-roots.json"
     if roots.exists():
-        assert "omni-smoke-" not in roots.read_text(), "terminal attribution record left behind"
+        assert str(parent) not in roots.read_text(), "terminal attribution record left behind"
 
 
-def test_harness_that_stays_up_is_ok(fake_claude: Path) -> None:
+def test_harness_that_stays_up_is_ok(fake_claude: Path, smoke_parent: Path) -> None:
     result = _smoke_claude()
 
     assert result == SmokeResult("claude-native", "ok")
     assert fake_claude.exists(), "the fake harness was never launched"
-    _assert_nothing_left_behind(fake_claude)
+    _assert_nothing_left_behind(fake_claude, smoke_parent)
 
 
 def test_launch_uses_the_runner_builder_and_config_wrapper(
@@ -184,14 +197,14 @@ def test_launch_uses_the_runner_builder_and_config_wrapper(
 
 
 def test_harness_that_exits_at_once_fails_with_its_first_error_line(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+    fake_claude: Path, smoke_parent: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_HARNESS_MODE", "exit")
 
     result = _smoke_claude(settle_seconds=10.0)
 
     assert result == SmokeResult("claude-native", "failed", "fatal: unknown option --bogus")
-    _assert_nothing_left_behind(fake_claude)
+    _assert_nothing_left_behind(fake_claude, smoke_parent)
 
 
 def test_harness_that_dies_during_the_settle_window_fails_with_its_error(
@@ -225,7 +238,9 @@ def test_missing_binary_is_skipped_not_failed(monkeypatch: pytest.MonkeyPatch) -
     assert not result.failed
 
 
-def test_launch_that_outlasts_the_timeout_fails_and_is_cleaned_up(fake_claude: Path) -> None:
+def test_launch_that_outlasts_the_timeout_fails_and_is_cleaned_up(
+    fake_claude: Path, smoke_parent: Path
+) -> None:
     """A harness still settling at the deadline is killed, with its tmux server and files."""
     started = time.monotonic()
 
@@ -233,7 +248,7 @@ def test_launch_that_outlasts_the_timeout_fails_and_is_cleaned_up(fake_claude: P
 
     assert result == SmokeResult("claude-native", "failed", "timed out after 8s")
     assert time.monotonic() - started < 20
-    _assert_nothing_left_behind(fake_claude)
+    _assert_nothing_left_behind(fake_claude, smoke_parent)
 
 
 def test_helper_process_outside_the_childs_group_is_killed(
@@ -301,14 +316,15 @@ def test_command_exits_0_when_every_harness_is_ok_or_skipped(
     assert outcome.output.splitlines()[0] == "claude-native: ok"
 
 
-def test_sigterm_during_the_run_cleans_up_and_exits(fake_claude: Path) -> None:
+def test_sigterm_during_the_run_cleans_up_and_exits(fake_claude: Path, smoke_parent: Path) -> None:
     """A caller's ``timeout`` sends SIGTERM: the work directory, tmux server and pane go too."""
     command = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "from omnigent.host.smoke_launch import run_smoke_launch;"
-            "run_smoke_launch(['claude-native'], settle_seconds=60,"
+            "from omnigent.host import smoke_launch;"
+            f"smoke_launch._short_temp_parent = lambda: {str(smoke_parent)!r};"
+            "smoke_launch.run_smoke_launch(['claude-native'], settle_seconds=60,"
             f" prompt_bytes={_SMALL_PROMPT_BYTES})",
         ],
         stdout=subprocess.DEVNULL,
@@ -319,12 +335,16 @@ def test_sigterm_during_the_run_cleans_up_and_exits(fake_claude: Path) -> None:
         assert time.monotonic() < deadline, "the fake harness never launched"
         assert command.poll() is None
         time.sleep(0.1)
+    smoke_children = _smoke_children_of(command.pid)
+    assert smoke_children, "no smoke child process to stop"
 
     command.terminate()
     command.wait(timeout=20)
 
     assert command.returncode != 0
-    _assert_nothing_left_behind(fake_claude)
+    for child in smoke_children:
+        _assert_process_gone(child)
+    _assert_nothing_left_behind(fake_claude, smoke_parent)
 
 
 def test_over_cap_prompt_fails_with_tmux_command_too_long_without_launch_script(
