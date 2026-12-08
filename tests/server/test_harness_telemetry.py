@@ -17,13 +17,17 @@ _CAPS = [CAP_HARNESS_TELEMETRY]
 
 
 class _Owners:
-    """Conversation-store stand-in answering only the owner lookup."""
+    """Conversation-store stand-in answering the owner lookup, and the session lookup if given."""
 
-    def __init__(self, owners: dict[str, str]) -> None:
+    def __init__(self, owners: dict[str, str], store: SqlAlchemyConversationStore | None = None):
         self.owners = owners
+        self.store = store
 
     def get_session_owner(self, conversation_id: str) -> str | None:
         return self.owners.get(conversation_id)
+
+    def get_conversation(self, conversation_id: str):
+        return self.store.get_conversation(conversation_id) if self.store else None
 
 
 @pytest.fixture
@@ -420,3 +424,47 @@ def test_a_label_or_project_commit_drops_the_cached_export_exclusion(
 
     assert export_excluded(labelled.id, store)
     assert export_excluded(filed.id, store)
+
+
+def test_a_sub_session_follows_its_roots_exclusion_for_hosts_and_the_servers_export(
+    db_uri: str, server_config
+) -> None:
+    """A sub-agent's own project is usually empty; its root's exclusion decides it."""
+    from omnigent.server.harness_telemetry import export_excluded, record_host_harness_telemetry
+
+    server_config(_SETTING.replace("THREAD", "conv_other"))
+    store = SqlAlchemyConversationStore(db_uri)
+    by_project = store.create_conversation(project_id=_PROJECT)
+    by_label = store.create_conversation()
+    store.set_labels(by_label.id, {"omni.role": "verifier"})
+    host_off = store.create_conversation()
+    record_host_harness_telemetry(
+        host_off, httpx.Response(201, json={"harness_telemetry_enabled": False}), store
+    )
+    included = store.create_conversation(project_id=_OTHER_PROJECT)
+    owners = _Owners({}, store)
+
+    for root in (by_project, by_label, host_off):
+        child = store.create_conversation(parent_conversation_id=root.id)
+        assert child.project_id is None and child.root_conversation_id == root.id
+        assert harness_telemetry_launch(child, _CAPS, owners) == {"enabled": False}, root.id
+        assert export_excluded(child.id, store), root.id
+    included_child = store.create_conversation(parent_conversation_id=included.id)
+    assert harness_telemetry_launch(included_child, _CAPS, owners)["enabled"] is True
+    assert not export_excluded(included_child.id, store)
+
+
+def test_a_roots_project_commit_drops_its_sub_sessions_cached_export_exclusion(
+    db_uri: str, server_config, server_export
+) -> None:
+    from omnigent.server.harness_telemetry import export_excluded
+
+    server_config(_SETTING.replace("THREAD", "conv_other"))
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=root.id)
+    assert not export_excluded(child.id, store)  # cached as exporting
+
+    assert store.set_conversation_project(root.id, _PROJECT)
+
+    assert export_excluded(child.id, store)
