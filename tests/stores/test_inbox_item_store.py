@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 from omnigent.stores.inbox_item_store import (
@@ -381,6 +383,21 @@ def test_server_posted_items_stay_outside_the_agents_session_allowance(
     store.create(_server_item(source_session_id=other, dedupe_key=f"{SERVER_ITEM_KEY_PREFIX}x"))
     for n in range(INBOX_ITEMS_PER_SESSION):
         store.create(_new(dedupe_key=f"v1:o{n}", source_session_id=other))
+
+
+def test_reopen_if_closed_reports_only_its_own_reopening(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    created = store.create(_server_item())
+    assert store.reopen_if_closed(created.id, "alice") is False, "an open item stays as it is"
+    store.update(created.id, "alice", status="done", resolution="already_done", now=50)
+    assert store.reopen_if_closed(created.id, "bob") is False, "another owner's item is missing"
+    assert store.reopen_if_closed(uuid.uuid4().hex, "alice") is False
+    assert store.reopen_if_closed(created.id, "alice") is True
+    reopened = store.get(created.id, "alice")
+    assert reopened is not None
+    assert (reopened.status, reopened.resolution, reopened.resolved_at) == ("unread", "none", None)
+    assert store.reopen_if_closed(created.id, "alice") is False, "only one call reopens it"
 
 
 def test_replace_content_rewrites_an_item_in_place_and_reopens_it(
