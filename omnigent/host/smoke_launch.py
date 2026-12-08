@@ -3,16 +3,41 @@
 ``omnigent host smoke-launch`` starts one short terminal per installed native
 harness through the runner's own launch code, checks that its pane process stays
 up, and removes everything. It needs no server and sends nothing to the pane, so
-no model turn runs.
+no model turn runs. The runner's ``_auto_create_*_terminal`` builder runs unchanged
+against a terminal registry that starts the launch request it receives and checks
+the pane inside that call, so what the runner keeps alive for a pane (codex's
+app-server) is still up during the check and is torn down by the runner's own code.
 
-Each harness runs in a child process whose temp, data and Claude config
-directories sit under one private directory. The parent bounds the child's time,
-kills every process that names that directory (its tmux server included) and removes
-the directory, so a hang or a crash leaves nothing behind. The runner's
-``_auto_create_*_terminal`` builder runs unchanged against a terminal registry that
-starts the launch request it receives and checks the pane inside that call, so what the
-runner keeps alive for a pane (codex's app-server) is still up during the check and is
-torn down by the runner's own code.
+Contract
+
+* **One deadline.** The parent enforces a single wall-clock deadline
+  (``harness_timeout_seconds``) over CLI discovery and every launch. Each CLI's
+  ``--version`` is probed once, with a short timeout, and that one answer gives both
+  the classification (absent, unsupported, usable) and the "unsupported version"
+  text. Past the deadline nothing new starts and the harness fails with
+  ``timed out after Ns``. Ceiling: cleanup after the deadline is bounded by fixed
+  per-step timeouts (seconds), not by the deadline, and a probe thread already
+  running ends within its own probe timeout.
+* **Output is safe by construction.** Per harness one line: ``ok``, ``skipped: not
+  installed``, or ``failed: <cause>``. A cause the smoke produces itself is one of a
+  fixed set printed verbatim (``tmux launch failed: command too long``, ``timed out
+  after Ns``, ``unsupported version V requires R``, ``exited with code N``). Any
+  other harness text is reduced to plain words: a token made only of letters (plus
+  trailing punctuation) of at most 24 characters survives, every other token (digits,
+  paths, URLs, ``key=value``, quotes, base64 or hex) becomes ``…``, and the line is
+  capped at 160 characters. Lines echoing the startup prompt are withheld and known
+  launch environment values and argv elements are replaced first, as a first pass.
+  Argv, prompt and environment are never printed.
+* **Cleanup does not depend on the child staying alive.** Each harness runs in a
+  child process whose temp, data and Claude config directories sit under one private
+  directory. While the child runs the parent records every process in its tree
+  (pid plus start time) at most every 0.5 s. Cleanup SIGKILLs each recorded process
+  still alive with the same start time, then the child's group, then every process
+  whose command line names the work directory (its tmux server included), drops the
+  host's terminal attribution record and removes the directory. Ceiling: a helper
+  that detaches and whose parent chain exits within one poll interval is not tracked
+  (the environment cannot serve as a marker: macOS does not let ``ps`` read another
+  process's environment).
 """
 
 from __future__ import annotations
@@ -23,6 +48,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -47,7 +73,12 @@ DEFAULT_HARNESS_TIMEOUT_SECONDS = 25.0
 MIN_PROMPT_BYTES = 64 * 1024
 
 _RESULT_PREFIX = "smoke-result: "
-_MAX_DETAIL_CHARS = 200
+_MAX_DETAIL_CHARS = 160
+# Harness text keeps only plain words of at most this many letters.
+_MAX_WORD_CHARS = 24
+_ELLIPSIS = "…"
+# Seconds between snapshots of the child's process tree.
+_TRACK_INTERVAL_SECONDS = 0.5
 # Launch environment values and argv elements this long are never printed.
 _MIN_REDACTED_VALUE_CHARS = 8
 # Seconds one CLI ``--version`` probe may take during discovery.
@@ -91,12 +122,17 @@ def synthetic_startup_prompt(min_bytes: int | None = None) -> str:
     return _PROMPT_UNIT * repeats
 
 
-def first_error_line(text: str | None, redact: Collection[str] = ()) -> str:
-    """Return the first non-empty line of *text*, bounded, or ``""``.
+_PLAIN_WORD = re.compile(rf"[A-Za-z]{{1,{_MAX_WORD_CHARS}}}[.,;:!?]*")
+_COMMAND_TOO_LONG = "tmux launch failed: command too long"
 
-    A line echoing the startup prompt is dropped. Any substring equal to a
-    value in *redact* (the launch environment and argv) is replaced, so
-    output never carries them.
+
+def first_error_line(text: str | None, redact: Collection[str] = ()) -> str:
+    """Return the first non-empty line of *text* as plain words, bounded, or ``""``.
+
+    The known fixed cause ``command too long`` is printed verbatim. A line echoing
+    the startup prompt is withheld. Any substring equal to a value in *redact* is
+    replaced first; then every token that is not a plain word becomes ``…``, so
+    arbitrary harness output cannot carry an argument, path, URL or secret.
     """
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
@@ -104,10 +140,13 @@ def first_error_line(text: str | None, redact: Collection[str] = ()) -> str:
             continue
         if _PROMPT_MARKER in line:
             return "<line withheld>"
+        if "command too long" in line:
+            return _COMMAND_TOO_LONG
         for value in sorted(redact, key=len, reverse=True):
             if len(value) >= _MIN_REDACTED_VALUE_CHARS:
-                line = line.replace(value, "<redacted>")
-        return line[:_MAX_DETAIL_CHARS]
+                line = line.replace(value, _ELLIPSIS)
+        words = [token if _PLAIN_WORD.fullmatch(token) else _ELLIPSIS for token in line.split()]
+        return " ".join(words)[:_MAX_DETAIL_CHARS]
     return ""
 
 
@@ -133,31 +172,30 @@ def run_smoke_launch(
     async def run_all() -> dict[str, SmokeResult]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + harness_timeout_seconds
-        statuses = await asyncio.gather(*(_discover_cli(harness) for harness in harnesses))
-        launchable = []
-        results: dict[str, SmokeResult] = {}
-        for harness, (status, detail) in zip(harnesses, statuses, strict=True):
-            if status == "absent":
-                results[harness] = SmokeResult(harness, "skipped", "not installed")
-            elif status == "incompatible":
-                results[harness] = SmokeResult(harness, "failed", f"unsupported {detail}")
-            else:
-                launchable.append(harness)
-        launched = await asyncio.gather(
-            *(
-                _smoke_in_child(
-                    harness,
-                    work_root / harness,
-                    settle_seconds=settle_seconds,
-                    timeout_seconds=max(1.0, deadline - loop.time()),
-                    bound_seconds=harness_timeout_seconds,
-                    prompt_bytes=MIN_PROMPT_BYTES if prompt_bytes is None else prompt_bytes,
+        timed_out = f"timed out after {harness_timeout_seconds:g}s"
+
+        async def smoke_harness(harness: str) -> SmokeResult:
+            try:
+                status, detail = await asyncio.wait_for(
+                    _discover_cli(harness), timeout=max(0.0, deadline - loop.time())
                 )
-                for harness in launchable
+            except TimeoutError:
+                return SmokeResult(harness, "failed", timed_out)
+            if status == "absent":
+                return SmokeResult(harness, "skipped", "not installed")
+            if status == "incompatible":
+                return SmokeResult(harness, "failed", f"unsupported {detail}")
+            return await _smoke_in_child(
+                harness,
+                work_root / harness,
+                settle_seconds=settle_seconds,
+                timeout_seconds=max(0.0, deadline - loop.time()),
+                bound_seconds=harness_timeout_seconds,
+                prompt_bytes=MIN_PROMPT_BYTES if prompt_bytes is None else prompt_bytes,
             )
-        )
-        results.update({result.harness: result for result in launched})
-        return results
+
+        results = await asyncio.gather(*(smoke_harness(harness) for harness in harnesses))
+        return {result.harness: result for result in results}
 
     previous_sigterm = _stop_on_sigterm()
     try:
@@ -229,14 +267,17 @@ async def _smoke_in_child(
         stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
     )
+    tracked: dict[int, str] = {}
+    tracker = asyncio.create_task(_track_process_tree(process.pid, tracked))
     try:
         stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
     except TimeoutError:
         return SmokeResult(harness, "failed", f"timed out after {bound_seconds:g}s")
     finally:
-        # Before the child dies: its helpers (a hung ``auth status``) may sit in their
-        # own process groups, and after it dies nothing links them to it.
-        _kill_descendants(process.pid)
+        tracker.cancel()
+        # What the tree held while the child ran, plus what it holds now: a helper that
+        # outlives its parent chain is no longer linked to the child.
+        _kill_tracked(process.pid, tracked)
         _kill_process_group(process.pid)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(process.wait(), timeout=_CLEANUP_TIMEOUT_SECONDS)
@@ -253,34 +294,70 @@ def _parse_child_output(harness: str, output: str, returncode: int | None) -> Sm
                 payload = json.loads(line[len(_RESULT_PREFIX) :])
             except ValueError:
                 break
-            error = first_error_line(str(payload.get("error") or ""))
             if payload.get("ok") is True:
                 return SmokeResult(harness, "ok")
+            # The child already reduced its text to plain words; only the bound applies.
+            error = str(payload.get("error") or "")[:_MAX_DETAIL_CHARS]
             return SmokeResult(harness, "failed", error or "launch failed")
-    return SmokeResult(harness, "failed", f"smoke process exited with status {returncode}")
+    return SmokeResult(harness, "failed", f"smoke process exited with code {returncode}")
 
 
-def _kill_descendants(pid: int) -> None:
-    """SIGKILL every process below *pid*, however deep and whatever its process group."""
+def _process_table() -> dict[int, tuple[int, str]]:
+    """Map every process id to ``(parent id, start time)`` from one ``ps`` snapshot."""
+    table: dict[int, tuple[int, str]] = {}
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         listing = subprocess.run(
-            ["ps", "-axo", "pid=,ppid="],
+            ["ps", "-axo", "pid=,ppid=,lstart="],
             capture_output=True,
             text=True,
             timeout=_CLEANUP_TIMEOUT_SECONDS,
             check=False,
         ).stdout
-        children: dict[int, list[int]] = {}
         for line in listing.splitlines():
-            fields = line.split()
-            if len(fields) == 2 and all(field.isdigit() for field in fields):
-                children.setdefault(int(fields[1]), []).append(int(fields[0]))
-        pending = list(children.get(pid, []))
-        while pending:
-            descendant = pending.pop()
-            pending.extend(children.get(descendant, []))
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(descendant, signal.SIGKILL)
+            fields = line.split(None, 2)
+            if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                table[int(fields[0])] = (int(fields[1]), " ".join(fields[2].split()))
+    return table
+
+
+def _tree_below(table: dict[int, tuple[int, str]], root_pid: int) -> dict[int, str]:
+    """The processes below *root_pid* in *table*, as ``{pid: start time}``."""
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _started) in table.items():
+        children.setdefault(parent, []).append(pid)
+    below: dict[int, str] = {}
+    pending = list(children.get(root_pid, []))
+    while pending:
+        pid = pending.pop()
+        below[pid] = table[pid][1]
+        pending.extend(children.get(pid, []))
+    return below
+
+
+async def _track_process_tree(root_pid: int, tracked: dict[int, str]) -> None:
+    """Record every process seen below *root_pid*, with its start time, until cancelled.
+
+    A pid is only ever matched with the start time it was seen with, so a pid the
+    system reuses later is not mistaken for a helper.
+    """
+    # ponytail: a helper that detaches and whose parent chain exits within one poll
+    # interval is never seen here; the work-directory sweep is the only thing left for it.
+    while True:
+        tracked.update(_tree_below(await asyncio.to_thread(_process_table), root_pid))
+        await asyncio.sleep(_TRACK_INTERVAL_SECONDS)
+
+
+def _kill_tracked(root_pid: int, tracked: dict[int, str]) -> None:
+    """SIGKILL each recorded process still running with its recorded start time.
+
+    Also kills whatever is below *root_pid* right now.
+    """
+    table = _process_table()
+    doomed = {pid for pid, started in tracked.items() if table.get(pid, (0, None))[1] == started}
+    doomed.update(_tree_below(table, root_pid))
+    for pid in doomed:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def _kill_process_group(pid: int) -> None:
@@ -336,6 +413,10 @@ def _forget_terminal_roots(root: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _SmokeFailure(RuntimeError):
+    """A failure whose message is already safe to print (see the module contract)."""
+
+
 class _LaunchChecked(Exception):
     """Raised by the checking registry once the pane check passed.
 
@@ -362,7 +443,7 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
             try:
                 instance = await super().launch(*args, **kwargs)
             except TerminalExitedDuringLaunch as exited:
-                raise RuntimeError(_exit_reason(exited.instance)) from None
+                raise _SmokeFailure(_exit_reason(exited.instance)) from None
             try:
                 await _require_alive_for(instance, settle_seconds)
             finally:
@@ -464,7 +545,7 @@ def _exit_reason(instance: Any) -> str:
     )
     if text:
         return text
-    return f"exited with status {instance.last_exit_status()}"
+    return f"exited with code {instance.last_exit_status()}"
 
 
 async def _require_alive_for(instance: Any, settle_seconds: float) -> None:
@@ -473,7 +554,7 @@ async def _require_alive_for(instance: Any, settle_seconds: float) -> None:
     deadline = loop.time() + settle_seconds
     while True:
         if not await instance.is_alive():
-            raise RuntimeError(_exit_reason(instance))
+            raise _SmokeFailure(_exit_reason(instance))
         remaining = deadline - loop.time()
         if remaining <= 0:
             return
@@ -489,7 +570,11 @@ def _child_main(argv: Sequence[str]) -> int:
         asyncio.run(_smoke_one_harness(harness, settle_seconds, prompt_bytes))
         payload: dict[str, Any] = {"ok": True}
     except BaseException as exc:  # noqa: BLE001 - every failure is a result line
-        message = first_error_line(str(exc), _launch_secrets) or type(exc).__name__
+        message = (
+            str(exc)
+            if isinstance(exc, _SmokeFailure)
+            else first_error_line(str(exc), _launch_secrets) or type(exc).__name__
+        )
         payload = {"ok": False, "error": message}
     sys.stdout.write(_RESULT_PREFIX + json.dumps(payload) + "\n")
     sys.stdout.flush()

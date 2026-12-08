@@ -689,7 +689,9 @@ def harness_cli_status(harness: str, timeout: float | None = None) -> tuple[str,
     """Classify a harness's CLI: absent, incompatible, usable, or answering too slowly.
 
     Unlike :func:`missing_harness_cli`, an installed CLI outside its supported
-    version range (or with an unparseable version) is told apart from a missing one.
+    version range (or with an unparseable version) is told apart from a missing
+    one. The CLI's ``--version`` is probed once; that one answer drives both the
+    classification and the detail text.
 
     :param harness: An executor harness identifier, e.g. ``"claude-native"``.
     :param timeout: Seconds to wait for the ``--version`` probe; ``None`` uses the default.
@@ -701,17 +703,20 @@ def harness_cli_status(harness: str, timeout: float | None = None) -> tuple[str,
     install_key = _all_harness_name_to_key().get(harness)
     if spec is None or install_key is None:
         return "not-required", ""
-    if harness_cli_binary(install_key) is None:
+    binary = harness_cli_binary(install_key)
+    if binary is None:
         return "absent", ""
+    if spec.min_version is None and spec.max_version_exclusive is None:
+        return "ready", ""
     probe_timeout = _DEFAULT_CLI_PROBE_TIMEOUT_S if timeout is None else timeout
     try:
-        if harness_cli_installed(install_key, probe_timeout, raise_on_timeout=True):
-            return "ready", ""
+        version = _harness_cli_version_string(spec, binary, probe_timeout, raise_on_timeout=True)
     except subprocess.TimeoutExpired:
         return "unverified", ""
-    version, wanted = harness_cli_version(install_key)
-    found = version or "unknown"
-    return "incompatible", f"version {found}, requires {wanted or 'a supported version'}"
+    if version is not None and _version_satisfies_range(spec, version):
+        return "ready", ""
+    wanted = _version_range_str(spec) or "a supported version"
+    return "incompatible", f"version {version or 'unknown'} requires {wanted}"
 
 
 def required_cli_for_harness(harness: str) -> HarnessInstallSpec | None:
@@ -952,6 +957,11 @@ def _harness_cli_version_satisfies(
     version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
     if version is None:
         return False
+    return _version_satisfies_range(spec, version)
+
+
+def _version_satisfies_range(spec: HarnessInstallSpec, version: str) -> bool:
+    """Whether an already-probed *version* string is inside *spec*'s declared range."""
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
         _warn_opencode_version_check_skipped(version, _version_range_str(spec))
         return True

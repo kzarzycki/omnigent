@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -43,9 +44,17 @@ args = sys.argv[1:]
 mode = os.environ.get("FAKE_HARNESS_MODE", "stay")
 record = pathlib.Path(os.environ["FAKE_HARNESS_DIR"])
 if args[:1] == ["--version"]:
+    with (record / "versions.count").open("a") as counted:
+        counted.write("probe\\n")
+    if mode == "old-then-hang" and (record / "versions.count").read_text().count("probe") > 1:
+        time.sleep(120)
     if mode == "hang-version":
         time.sleep(120)
-    versions = {{"old-version": "0.0.1 (Claude Code)", "garbled-version": "not a version"}}
+    versions = {{
+        "old-version": "0.0.1 (Claude Code)",
+        "old-then-hang": "0.0.1 (Claude Code)",
+        "garbled-version": "not a version",
+    }}
     print(versions.get(mode, "9.9.9 (Claude Code)"))
     sys.exit(0)
 if args[:2] == ["auth", "status"]:  # answers as the real CLI does: a JSON line, exit 0
@@ -56,6 +65,12 @@ if args[:2] == ["auth", "status"]:  # answers as the real CLI does: a JSON line,
     sys.exit(0)
 if "-p" in args:  # the runner's model-catalog probe: no answer, exit
     (record / "probe.pid").write_text(str(os.getpid()))
+    if mode == "probe-helper":  # a detached helper whose argv names nothing of the run
+        helper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True
+        )
+        (record / "helper.pid").write_text(str(helper.pid))
+        time.sleep(120)
     if mode == "hang-probe":
         time.sleep(120)
     sys.exit(1)
@@ -85,6 +100,8 @@ if mode == "echo-argv":
 if mode == "leak-env":  # a diagnostic naming an environment value, without the prompt marker
     print("config error: bad value " + os.environ["FAKE_LAUNCH_VALUE"], file=sys.stderr)
     sys.exit(2)
+if mode == "silent-exit":
+    sys.exit(3)
 if mode == "leak-runner-env":  # a value only the runner's launch code puts in the environment
     print("cannot source " + os.environ["CLAUDE_ENV_FILE"], file=sys.stderr)
     sys.exit(2)
@@ -280,7 +297,7 @@ def test_harness_that_exits_at_once_fails_with_its_first_error_line(
 
     result = _smoke_claude(settle_seconds=10.0)
 
-    assert result == SmokeResult("claude-native", "failed", "fatal: unknown option --bogus")
+    assert result == SmokeResult("claude-native", "failed", "fatal: unknown option …")
     _assert_nothing_left_behind(fake_claude, smoke_parent)
 
 
@@ -404,7 +421,7 @@ def test_command_prints_one_line_per_harness_and_exits_1_on_failure(
 
     assert outcome.exit_code == 1
     assert outcome.output.splitlines() == [
-        "claude-native: failed: fatal: unknown option --bogus",
+        "claude-native: failed: fatal: unknown option …",
         "codex-native: skipped: not installed",
         "antigravity-native: skipped: not installed",
     ]
@@ -598,7 +615,7 @@ def test_installed_cli_outside_the_supported_versions_fails_rather_than_skips(
     result = _smoke_claude()
 
     assert result.status == "failed"
-    assert result.detail.startswith(f"unsupported version {found}, requires ")
+    assert result.detail.startswith(f"unsupported version {found} requires ")
     assert not fake_claude.exists(), "an unsupported CLI must not be launched"
 
 
@@ -611,7 +628,7 @@ def test_error_line_naming_an_environment_value_is_redacted(
 
     assert result.status == "failed"
     assert "launch-env-value-0042" not in result.line()
-    assert result.detail == "config error: bad value <redacted>"
+    assert result.detail == "config error: bad value …"
 
 
 def test_error_line_naming_a_value_the_runner_added_to_the_environment_is_redacted(
@@ -622,7 +639,7 @@ def test_error_line_naming_a_value_the_runner_added_to_the_environment_is_redact
 
     result = _smoke_claude(settle_seconds=10.0)
 
-    assert result == SmokeResult("claude-native", "failed", "cannot source <redacted>")
+    assert result == SmokeResult("claude-native", "failed", "cannot source …")
 
 
 def test_error_line_naming_an_argv_element_is_redacted(
@@ -632,7 +649,7 @@ def test_error_line_naming_an_argv_element_is_redacted(
 
     result = _smoke_claude(settle_seconds=10.0)
 
-    assert result == SmokeResult("claude-native", "failed", "cannot read <redacted>")
+    assert result == SmokeResult("claude-native", "failed", "cannot read …")
 
 
 def test_hung_probe_in_its_own_process_group_is_killed_on_timeout(
@@ -667,9 +684,89 @@ def test_synthetic_prompt_is_over_the_tmux_cap_and_hostile() -> None:
         ("", ""),
         ("\n  \nfirst line\nsecond", "first line"),
         ("Pane is dead (status 1)\nreal error", "real error"),
-        ("x" * 500, "x" * 200),
+        ("x" * 500, "…"),
         (f"error: {synthetic_startup_prompt()[:80]}", "<line withheld>"),
+        ("Error: not logged in", "Error: not logged in"),
+        ("Please run login again.", "Please run login again."),
+        # a token, a path, a URL and key=value each become an ellipsis
+        (
+            "bad key sk-ant-api03-AbCdEf0123456789 at /home/me/.claude/x.json "
+            "via https://example.com/a?b=c with mode=fast",
+            "bad key … at … via … with …",
+        ),
+        ("auth failed (code 401): 'quoted' \"text\" a1b2c3d4e5f60718", "auth failed … … … … …"),
+        ("tmux launch failed (rc=1): command too long", "tmux launch failed: command too long"),
+        ("word " * 100, ("word " * 100).strip()[:160]),
     ],
 )
 def test_first_error_line(text: str | None, expected: str) -> None:
     assert first_error_line(text) == expected
+
+
+def test_first_error_line_replaces_known_values_before_the_word_policy() -> None:
+    line = first_error_line("failed using hunter2hunter2 now", redact=["hunter2hunter2"])
+
+    assert line == "failed using … now"
+
+
+def test_first_error_line_is_capped_at_160_characters() -> None:
+    assert len(first_error_line(" ".join(["word"] * 100))) == 160
+
+
+def test_harness_that_exits_silently_reports_its_exit_code(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "silent-exit")
+
+    result = _smoke_claude(settle_seconds=10.0)
+
+    assert result == SmokeResult("claude-native", "failed", "exited with code 3")
+
+
+def test_cli_probes_each_version_once_and_stays_in_the_bound(
+    fake_claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One probe gives the classification and the text; a second would hang."""
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "old-then-hang")
+    started = time.monotonic()
+
+    result = _smoke_claude(settle_seconds=1.0, timeout_seconds=12.0)
+
+    assert result.status == "failed"
+    assert result.detail.startswith("unsupported version 0.0.1 requires ")
+    assert time.monotonic() - started < 8
+    assert (tmp_path / "versions.count").read_text().count("probe") == 1
+
+
+def test_helper_outliving_its_dead_parent_chain_is_killed_by_start_time(
+    fake_claude: Path, tmp_path: Path, smoke_parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child dies by SIGKILL; a detached helper whose argv names no work dir still goes."""
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "probe-helper")
+    run = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.host import smoke_launch;"
+            f"smoke_launch._short_temp_parent = lambda: {str(smoke_parent)!r};"
+            "smoke_launch.run_smoke_launch(['claude-native'], settle_seconds=60,"
+            f" prompt_bytes={_SMALL_PROMPT_BYTES})",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    helper_file = tmp_path / "helper.pid"
+    deadline = time.monotonic() + 40
+    while not helper_file.exists():
+        assert time.monotonic() < deadline, "the runner never ran its probe"
+        assert run.poll() is None
+        time.sleep(0.1)
+    time.sleep(2)  # several poll intervals: the parent has seen the helper
+    (smoke_child,) = _smoke_children_of(run.pid)
+    helper_pid = int(helper_file.read_text())
+    assert _is_running(helper_pid)
+
+    os.kill(smoke_child, signal.SIGKILL)
+    run.wait(timeout=30)
+
+    _assert_process_gone(helper_pid)
