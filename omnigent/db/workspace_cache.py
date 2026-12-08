@@ -68,6 +68,8 @@ class WorkspaceScopedCache(Generic[K, V]):
         factory: Callable[[], MutableMapping[tuple[int, K], V]] = dict,
         *,
         reset_on_error: bool = False,
+        on_mutate: Callable[[], Any] | None = None,
+        on_mutate_key: Callable[[K], Any] | None = None,
     ) -> None:
         """
         :param factory: Produces the backing mapping.
@@ -78,11 +80,20 @@ class WorkspaceScopedCache(Generic[K, V]):
             fresh one, and the call degrades to a miss / no-op so callers
             fall back to their source of truth instead of failing until
             restart.
+        :param on_mutate: Optional callback invoked after any mutating write.
         """
         self._factory = factory
         self._backing: MutableMapping[tuple[int, K], V] = factory()
         self._lock = threading.Lock()
         self._reset_on_error = reset_on_error
+        self._on_mutate = on_mutate
+        self._on_mutate_key = on_mutate_key
+
+    def _notify_key_mutated(self, key: K) -> None:
+        if self._on_mutate_key is not None:
+            self._on_mutate_key(key)
+        elif self._on_mutate is not None:
+            self._on_mutate()
 
     def _scoped(self, key: K) -> tuple[int, K]:
         return (current_workspace_id(), key)
@@ -105,15 +116,25 @@ class WorkspaceScopedCache(Generic[K, V]):
 
     def __setitem__(self, key: K, value: V) -> None:
         scoped = self._scoped(key)
+        changed = True
         with self._lock:
             try:
+                if scoped in self._backing:
+                    try:
+                        changed = self._backing[scoped] != value
+                    except Exception:  # noqa: BLE001
+                        changed = True
                 self._backing[scoped] = value
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("set", error)
+                changed = True
+        if changed:
+            self._notify_key_mutated(key)
 
     def __delitem__(self, key: K) -> None:
         with self._lock:
             del self._backing[self._scoped(key)]
+        self._notify_key_mutated(key)
 
     def __contains__(self, key: object) -> bool:
         scoped = (current_workspace_id(), key)
@@ -147,12 +168,19 @@ class WorkspaceScopedCache(Generic[K, V]):
 
     def setdefault(self, key: K, default: V) -> V:
         scoped = self._scoped(key)
+        inserted = False
         with self._lock:
             try:
-                return self._backing.setdefault(scoped, default)
+                if scoped not in self._backing:
+                    self._backing[scoped] = default
+                    inserted = True
+                result = self._backing[scoped]
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("setdefault", error)
                 return default
+        if inserted:
+            self._notify_key_mutated(key)
+        return result
 
     def update(self, other: Mapping[K, V]) -> None:
         """Merge *other*'s entries into the current workspace's slice."""
@@ -165,6 +193,12 @@ class WorkspaceScopedCache(Generic[K, V]):
                     self._backing[(ws, key)] = value
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("update", error)
+        if entries:
+            if self._on_mutate_key is not None:
+                for key, _ in entries:
+                    self._on_mutate_key(key)
+            elif self._on_mutate is not None:
+                self._on_mutate()
 
     @overload
     def pop(self, key: K) -> V:
@@ -176,14 +210,24 @@ class WorkspaceScopedCache(Generic[K, V]):
 
     def pop(self, key: K, default: Any = _MISSING) -> Any:
         scoped = self._scoped(key)
+        removed = False
         with self._lock:
             if default is _MISSING:
-                return self._backing.pop(scoped)
-            try:
-                return self._backing.pop(scoped, default)
-            except Exception as error:  # noqa: BLE001
-                self._handle_backing_error("pop", error)
-                return default
+                result = self._backing.pop(scoped)
+                removed = True
+            else:
+                try:
+                    if scoped in self._backing:
+                        result = self._backing.pop(scoped)
+                        removed = True
+                    else:
+                        result = default
+                except Exception as error:  # noqa: BLE001
+                    self._handle_backing_error("pop", error)
+                    return default
+        if removed:
+            self._notify_key_mutated(key)
+        return result
 
     def keys(self) -> list[K]:
         """Current workspace's keys, in backing order (a snapshot)."""
@@ -216,6 +260,8 @@ class WorkspaceScopedCache(Generic[K, V]):
         """Drop EVERY workspace's entries (process-wide reset primitive)."""
         with self._lock:
             self._backing.clear()
+        if self._on_mutate is not None:
+            self._on_mutate()
 
     def all_values(self) -> list[V]:
         """Every workspace's values — the cross-workspace escape hatch.

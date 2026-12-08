@@ -146,6 +146,9 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_user as _require_user,
 )
+from omnigent.server.routes._auth_helpers import (
+    try_require_access_and_level_cached as _try_require_access_and_level_cached,
+)
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._machine_start import (
     MACHINE_REFUSED_EVENT_TYPES,
@@ -1223,6 +1226,38 @@ def register_events_routes(
             return True
         return _has_bound_runner_authority(request, conv)
 
+    def _try_authorized_conversation_cached(
+        request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,
+        session_id: str,
+        user_id: str | None,
+        *,
+        external_transcript: bool,
+    ) -> Conversation | None:
+        """Non-blocking cache-only fast path for :func:`_authorized_conversation`."""
+        try_get_conv = getattr(conversation_store, "try_get_conversation_cached", None)
+        if not callable(try_get_conv):
+            return None
+        conv = cast(Conversation | None, try_get_conv(session_id))
+        if conv is None:
+            return None
+        if isinstance(request, _RunnerEventContext):
+            if conv.runner_id != request.runner_id:
+                return None
+            if external_transcript:
+                return conv
+        if external_transcript and _has_bound_runner_authority(request, conv):
+            return conv
+        required_level = LEVEL_OWNER if external_transcript else LEVEL_EDIT
+        cached = _try_require_access_and_level_cached(
+            user_id, session_id, required_level, permission_store, conversation_store
+        )
+        if cached is None:
+            return None
+        _, cached_conv = cached
+        if isinstance(request, _RunnerEventContext) and cached_conv.runner_id != request.runner_id:
+            return None
+        return cached_conv
+
     async def _authorized_conversation(
         request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,
         session_id: str,
@@ -1235,6 +1270,11 @@ def register_events_routes(
             if isinstance(request, (_RunnerEventContext, StartupInputContext, _ServerEventContext))
             else _get_user_id(request, auth_provider)
         )
+        cached_conv = _try_authorized_conversation_cached(
+            request, session_id, user_id, external_transcript=external_transcript
+        )
+        if cached_conv is not None:
+            return user_id, cached_conv
         conv = None
         if external_transcript:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -1398,9 +1438,13 @@ def register_events_routes(
         owner: str | None,
         runner_id: str,
         batch: EventBatchFrame,
+        raw_byte_len: int | None = None,
     ) -> EventAckFrame:
         """Apply bounded, authenticated runner events through the HTTP event logic."""
-        if len(batch.events) > 32 or len(encode_frame(batch).encode("utf-8")) > 256 * 1024:
+        payload_bytes = (
+            raw_byte_len if raw_byte_len is not None else len(encode_frame(batch).encode("utf-8"))
+        )
+        if len(batch.events) > 32 or payload_bytes > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
         for index, payload in enumerate(batch.events):
@@ -3195,11 +3239,19 @@ def register_events_routes(
             # Terminal edges carry the harness's own persisted text: the
             # child's result on ``idle``, and on ``failed`` — when the
             # forwarder attached no detail — its error report (claude-native's
-            # StopFailure edge posts none). Enriched before the reason is
-            # derived so the pill, ``last_task_error``, and the parent inbox
-            # all see the same detail.
-            data = await _enrich_terminal_status_with_subagent_output(
-                body.data, status, session_id, conversation_store
+            # StopFailure edge posts none). Top-level ``idle`` edges have no
+            # consumer for ``output``, so skip the store lookup there.
+            needs_output_enrichment = (
+                status == "failed"
+                or conv.kind == "sub_agent"
+                or conv.parent_conversation_id is not None
+            )
+            data = (
+                await _enrich_terminal_status_with_subagent_output(
+                    body.data, status, session_id, conversation_store
+                )
+                if needs_output_enrichment
+                else body.data
             )
             # Surface the failure reason a native forwarder carries so a
             # top-level session sees it on its own status edge and persisted
@@ -3308,7 +3360,12 @@ def register_events_routes(
                     agent_name=failed_agent_name,
                 )
             elif status == "running" or recovered_from_failure:
-                await _persist_session_status_error_labels(session_id, None, conversation_store)
+                await _persist_session_status_error_labels(
+                    session_id,
+                    None,
+                    conversation_store,
+                    existing_labels=conv.labels,
+                )
             _publish_status(
                 session_id,
                 status,
@@ -3330,9 +3387,23 @@ def register_events_routes(
                     conv.parent_conversation_id is not None
                     and conv.labels.get("omnigent.wrapper") != "claude-code-native-ui-subagent"
                 )
-                if notify_parent or await asyncio.to_thread(
-                    conversation_store.list_session_subscribers, session_id, limit=1
-                ):
+                has_subscribers: bool
+                if notify_parent:
+                    has_subscribers = False
+                else:
+                    try_subs = getattr(
+                        conversation_store, "try_has_session_subscribers_cached", None
+                    )
+                    cached_has_subs = try_subs(session_id) if callable(try_subs) else None
+                    if cached_has_subs is not None:
+                        has_subscribers = bool(cached_has_subs)
+                    else:
+                        has_subscribers = bool(
+                            await asyncio.to_thread(
+                                conversation_store.list_session_subscribers, session_id, limit=1
+                            )
+                        )
+                if notify_parent or has_subscribers:
                     harness = await asyncio.to_thread(
                         _native_pane_harness,
                         conv,

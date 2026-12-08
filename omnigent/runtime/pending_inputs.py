@@ -1027,6 +1027,9 @@ def has_pending(conversation_id: str) -> bool:
         person has not cancelled by interrupting (see :func:`mark_interrupted`).
     """
     with _lock:
+        entries = _pending.get(conversation_id)
+        if not entries:
+            return False
         now = _now()
         _evict_stale_locked(conversation_id, now)
         return any(

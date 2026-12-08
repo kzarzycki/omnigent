@@ -195,37 +195,39 @@ async def test_snapshot_reads_conversation_once(
     db_uri: str,
 ) -> None:
     """
-    ``GET /v1/sessions/{id}`` must point-read the conversation row exactly
-    once (the authorization read the handler threads into the builder).
-
-    The subtree-cost recompute currently calls ``load_session_usage``
-    without the authorized row's ``root_conversation_id``, so the root is
-    re-derived with a second point read of the same row. This is invisible
-    to any behavioural assertion — both variants return the same snapshot —
-    so the SQL count is the oracle.
-
-    Uses the web chat's hot path (``include_items=false&include_liveness=false``)
-    so the count covers exactly the snapshot build, not the transcript page
-    or the liveness bulk lookup.
+    ``GET /v1/sessions/{id}`` point-reads the conversation row at most once on
+    a cold read (the authorization read the handler threads into the builder)
+    and serves subsequent warm reads from the hot-read cache with zero
+    conversation point reads.
     """
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
     sid = session["id"]
 
-    # Warm the agent-cache / spec load so the counted request is steady-state.
-    warm = await client.get(f"/v1/sessions/{sid}?include_items=false&include_liveness=false")
-    assert warm.status_code == 200, warm.text
+    # First read (cold hot-read cache): at most 1 conversation point read.
+    with _capture_sql(db_uri) as cold_statements:
+        cold_resp = await client.get(
+            f"/v1/sessions/{sid}?include_items=false&include_liveness=false"
+        )
 
-    with _capture_sql(db_uri) as statements:
+    assert cold_resp.status_code == 200, cold_resp.text
+    cold_point_reads = _conversation_point_reads(cold_statements)
+    assert len(cold_point_reads) == 1, (
+        f"cold snapshot issued {len(cold_point_reads)} conversation point reads "
+        f"(expected 1: the authorization read); the subtree-cost recompute "
+        f"is re-deriving the tree root instead of reusing the authorized "
+        f"row's root_conversation_id. statements={cold_point_reads}"
+    )
+
+    # Second read (warm hot-read cache): zero conversation point reads.
+    with _capture_sql(db_uri) as warm_statements:
         resp = await client.get(f"/v1/sessions/{sid}?include_items=false&include_liveness=false")
 
     assert resp.status_code == 200, resp.text
-    point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 1, (
-        f"snapshot issued {len(point_reads)} conversation point reads "
-        f"(expected 1: the authorization read); the subtree-cost recompute "
-        f"is re-deriving the tree root instead of reusing the authorized "
-        f"row's root_conversation_id. statements={point_reads}"
+    warm_point_reads = _conversation_point_reads(warm_statements)
+    assert len(warm_point_reads) == 0, (
+        f"warm snapshot issued {len(warm_point_reads)} conversation point reads "
+        f"(expected 0 from hot-read cache). statements={warm_point_reads}"
     )
 
 
@@ -307,12 +309,22 @@ async def test_usage_flush_reads_conversation_twice(
 
     assert resp.status_code == 202, resp.text
     point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 2, (
-        f"usage flush issued {len(point_reads)} conversation point reads "
-        f"(expected 2: the access check + the persist's fresh clamp "
-        f"baseline); the subtree roll-up and the ancestor publish must "
-        f"reuse the access-check row's root instead of re-reading the row. "
-        f"statements={point_reads}"
+    assert len(point_reads) == 0, (
+        f"warm usage flush issued {len(point_reads)} full conversation point reads "
+        f"(expected 0: access check hits hot-read cache, subtree roll-up and "
+        f"ancestor publish reuse root_conversation_id). statements={point_reads}"
+    )
+    usage_baseline_reads = [
+        " ".join(raw.split())
+        for raw in statements
+        if "SELECT" in raw.upper()
+        and "omnigent_conversation_metadata.session_usage" in raw
+        and "FROM omnigent_conversation_metadata" in raw
+    ]
+    assert len(usage_baseline_reads) == 1, (
+        f"usage flush issued {len(usage_baseline_reads)} fresh usage baseline reads "
+        f"(expected 1: monotonic clamp must bypass hot-read cache and read "
+        f"session_usage directly from SQL). all_statements={statements}"
     )
 
 
@@ -895,15 +907,16 @@ async def test_project_families_passes_include_detail_blobs_false(
     refreshed = conversations.get_conversation(source.id)
     assert refreshed is not None and refreshed.family_id is not None
 
-    seen_flags: list[bool | None] = []
-    original = conversations.get_session_families
+    seen_calls: list[tuple[list[str], bool]] = []
+    original = conversations.get_conversations
 
-    def _spy(family_ids: list[str], *, include_detail_blobs: bool = True) -> dict[str, Any]:
-        seen_flags.append(include_detail_blobs)
-        return original(family_ids, include_detail_blobs=include_detail_blobs)
+    def _spy(ids: list[str], *, include_detail_blobs: bool = True) -> dict[str, Any]:
+        seen_calls.append((list(ids), include_detail_blobs))
+        return original(ids, include_detail_blobs=include_detail_blobs)
 
-    monkeypatch.setattr(conversations, "get_session_families", _spy)
+    monkeypatch.setattr(conversations, "get_conversations", _spy)
     rows, families = project_families(conversations, permissions, [refreshed], owner, expand=True)
-    assert seen_flags == [False]
+    # Only the missing sibling is hydrated, with detail blobs deferred.
+    assert seen_calls == [([sibling.id], False)]
     assert {row.id for row in rows} == {source.id, sibling.id}
     assert source.id in families and sibling.id in families

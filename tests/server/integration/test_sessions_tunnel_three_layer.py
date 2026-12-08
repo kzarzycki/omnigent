@@ -3105,11 +3105,17 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             assert sent.json()["item_id"] == "b" * 32
 
             def completed_followup() -> bool:
-                return sessions_module._session_status_cache.get(session_id) == "idle" and any(
-                    item.type == "message"
+                assistant_count = sum(
+                    1
+                    for item in store.list_items(session_id).data
+                    if item.type == "message"
                     and isinstance(item.data, MessageData)
                     and item.data.role == "assistant"
-                    for item in store.list_items(session_id).data
+                )
+                return (
+                    len(executed_turns) >= 2
+                    and sessions_module._session_status_cache.get(session_id) == "idle"
+                    and assistant_count >= 2
                 )
 
             await poll_until_async(completed_followup, timeout_s=budget(5.0))

@@ -181,11 +181,13 @@ async def test_archive_does_not_block_on_slow_stop(
     session = await create_test_session(client, name="archive-slow-stop")
     session_id = session["id"]
 
+    stop_started = asyncio.Event()
     release = asyncio.Event()
     stopped: list[str] = []
 
     async def _parked_stop(sid: str, *_args: object) -> None:
         stopped.append(sid)
+        stop_started.set()
         await release.wait()
 
     _sessions_common._session_status_cache[session_id] = "running"
@@ -199,12 +201,9 @@ async def test_archive_does_not_block_on_slow_stop(
             )
             assert resp.status_code == 200
             assert resp.json()["archived"] is True
-            # The detached task starts on a subsequent loop pass and parks
-            # on the release gate — the stop still runs.
-            for _ in range(100):
-                if stopped:
-                    break
-                await asyncio.sleep(0)
+            # The detached task runs after its worker-thread store reads and
+            # parks on the release gate — the stop still runs.
+            await asyncio.wait_for(stop_started.wait(), timeout=5.0)
             assert stopped == [session_id]
             release.set()
             await _drain_detached_stops()

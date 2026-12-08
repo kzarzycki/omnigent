@@ -1821,6 +1821,10 @@ def test_supplied_root_is_a_hint_that_gets_verified(
         resolved = load_session_usage(child.id, conversation_store)
     assert resolved["total_cost_usd"] == pytest.approx(0.05)
 
+    # Clear the spawn-tree usage hot cache between the two cold-path SQL counts
+    # so the assertion still proves root_conversation_id saves the 3-statement
+    # conversation lookup instead of hitting the in-memory cache.
+    conversation_store._usage_tree_cache.clear()
     with _count_sql(conversation_store) as supplied_sql:
         supplied = load_session_usage(child.id, conversation_store, root_conversation_id=parent.id)
     assert supplied == resolved
