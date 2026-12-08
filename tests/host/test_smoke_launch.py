@@ -30,7 +30,7 @@ from omnigent.onboarding import harness_install
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
 
-# Behaviour comes from FAKE_HARNESS_MODE: stay up, exit at once, or echo argv then exit.
+# Behaviour comes from FAKE_HARNESS_MODE: stay up, exit at once or later, or echo argv then exit.
 _FAKE_CLAUDE = """#!{python}
 import json, os, pathlib, sys, time
 
@@ -46,6 +46,10 @@ mode = os.environ.get("FAKE_HARNESS_MODE", "stay")
 if mode == "exit":
     print("fatal: unknown option --bogus", file=sys.stderr)
     sys.exit(2)
+if mode == "late-exit":
+    time.sleep(2)
+    print("fatal: lost the model gateway", file=sys.stderr)
+    sys.exit(3)
 if mode == "echo-argv":
     print(" ".join(args), file=sys.stderr)
     sys.exit(2)
@@ -143,6 +147,16 @@ def test_harness_that_exits_at_once_fails_with_its_first_error_line(
 
     assert result == SmokeResult("claude-native", "failed", "fatal: unknown option --bogus")
     _assert_nothing_left_behind(fake_claude)
+
+
+def test_harness_that_dies_during_the_settle_window_fails_with_its_error(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "late-exit")
+
+    result = _smoke_claude(settle_seconds=10.0)
+
+    assert result == SmokeResult("claude-native", "failed", "fatal: lost the model gateway")
 
 
 def test_error_line_echoing_the_prompt_is_withheld(
