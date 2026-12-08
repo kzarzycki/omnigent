@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import time
 import uuid
@@ -11,11 +12,17 @@ from typing import Any
 import pytest
 
 from omnigent.db.account_authority import account_checks_scope
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.scheduled import fire as fire_mod
-from omnigent.server.scheduled.failure_inbox import CARD_TOPIC, RunFailureNotifier
+from omnigent.server.scheduled.failure_inbox import (
+    CARD_TOPIC,
+    RunFailureNotifier,
+    threadsafe_sender,
+)
 from omnigent.server.scheduled.fire import build_on_fire
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.polling import poll_until_async
 from tests.server.scheduled.test_claimed_fire import _ConversationStore
 from tests.server.scheduled.test_fire import (
     FakeAgentStore,
@@ -36,6 +43,7 @@ class _Sessions:
 
     def __init__(self, sessions: dict[str, tuple[str, dict[str, str]]]) -> None:
         self.sessions = sessions  # id -> (owner, labels)
+        self.archived: set[str] = set()
 
     def list_conversation_ids_by_label(self, key: str, value: str, **_: Any) -> list[str]:
         return [i for i, (_, labels) in self.sessions.items() if labels.get(key) == value]
@@ -44,7 +52,9 @@ class _Sessions:
         return self.sessions[session_id][0]
 
     def get_conversation(self, session_id: str) -> Any:
-        return SimpleNamespace(id=session_id, archived=False, updated_at=1)
+        # Later entries were updated more recently.
+        updated = list(self.sessions).index(session_id)
+        return SimpleNamespace(archived=session_id in self.archived, updated_at=updated)
 
 
 def _cards(inbox: SqlAlchemyInboxItemStore) -> list[Any]:
@@ -60,15 +70,19 @@ async def test_refused_fires_keep_one_card_and_tell_the_supervisor_once(
     store = SqlAlchemyScheduledTaskStore(db_uri)
     inbox = SqlAlchemyInboxItemStore(db_uri)
     cos = uuid.uuid4().hex
+    archived_cos = uuid.uuid4().hex
     sessions = {uuid.uuid4().hex: ("alice", {"omni.role": "worker"})}
-    sessions[uuid.uuid4().hex] = ("bob", {"omni.role": "cos"})  # another owner's supervisor
     if supervisor:
         sessions[cos] = ("alice", {"omni.role": "cos"})
+    sessions[archived_cos] = ("alice", {"omni.role": "cos"})
+    sessions[uuid.uuid4().hex] = ("bob", {"omni.role": "cos"})  # another owner's supervisor
+    owner_sessions = _Sessions(sessions)
+    owner_sessions.archived.add(archived_cos)
     sent: list[tuple[str, str | None, str]] = []
     store.run_finished_listener = RunFailureNotifier(
         inbox,
         store,
-        _Sessions(sessions),
+        owner_sessions,
         single_user=False,
         send_message=lambda *message: sent.append(message),
     )
@@ -165,3 +179,116 @@ def test_notify_failure_never_fails_the_run(db_uri: str) -> None:
         )
     assert run.status == "failed"
     assert [r.id for r in store.list_runs(task.id)[0]] == [run.id]
+
+
+def _create_task(store: SqlAlchemyScheduledTaskStore, **kwargs: Any) -> Any:
+    kwargs.setdefault("user_id", "alice")
+    kwargs.setdefault("agent_id", _AGENT_ID)
+    with account_checks_scope(False):
+        return store.create(
+            uuid.uuid4().hex, "nightly", "go", "FREQ=HOURLY", kwargs.pop("user_id"),
+            kwargs.pop("agent_id"), "UTC", host_id=_HOST_ID, workspace="/repo", **kwargs,
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("write", ["create_run", "update_run", "transition_starting_run"])
+def test_every_terminal_run_write_reaches_the_listener(db_uri: str, write: str) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.configure_dispatch(True)
+    seen: list[tuple[str, str]] = []
+    task = _create_task(store)
+    with account_checks_scope(False):
+        if write == "transition_starting_run":
+            task = store.get(task.id)
+            assert task is not None and task.next_run_at is not None
+            started = store.claim_scheduled_run(
+                task, now=task.next_run_at, next_run_at=None, host_id=None, lease_seconds=60
+            )
+            assert started is not None
+        elif write == "update_run":
+            started = store.create_run(uuid.uuid4().hex, task.id, "running", 1, fired_at=1)
+        store.run_finished_listener = lambda run: seen.append((run.id, run.status))
+        if write == "create_run":
+            run = store.create_run(uuid.uuid4().hex, task.id, "failed", 1, error_code="x")
+        elif write == "update_run":
+            run = store.update_run(started.id, status="failed", finished_at=2, error_code="x")
+        else:
+            run = store.transition_starting_run(
+                started, now=lambda: started.scheduled_at, status="failed", error_code="x"
+            )
+    assert run is not None
+    assert seen == [(run.id, "failed")]
+
+
+@pytest.mark.parametrize(
+    ("user_id", "single_user", "agent_id", "card_user"),
+    [
+        (None, True, _AGENT_ID, "local"),
+        (None, False, _AGENT_ID, None),
+        ("alice", False, next(iter(PROACTIVE_AGENT_IDS)), None),
+    ],
+    ids=["single-user", "no-owner", "hidden-proactive-task"],
+)
+def test_card_owner(
+    db_uri: str, user_id: str | None, single_user: bool, agent_id: str, card_user: str | None
+) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    store.run_finished_listener = RunFailureNotifier(
+        inbox, store, _Sessions({}), single_user=single_user
+    )
+    task = _create_task(store, user_id=user_id, agent_id=agent_id)
+    with account_checks_scope(False):
+        store.create_run(uuid.uuid4().hex, task.id, "failed", 1, error_code="launch_failed")
+    cards = {
+        user: [i for i in inbox.list_for_user(user)[0] if i.topic == CARD_TOPIC]
+        for user in ("alice", "local")
+    }
+    assert {user for user, items in cards.items() if items} == ({card_user} - {None})
+
+
+def test_card_opened_by_another_replica_is_updated_not_duplicated(db_uri: str) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    cos = uuid.uuid4().hex
+    sent: list[Any] = []
+    notifier = RunFailureNotifier(
+        inbox,
+        store,
+        _Sessions({cos: ("alice", {"omni.role": "cos"})}),
+        single_user=False,
+        send_message=lambda *message: sent.append(message),
+    )
+    task = _create_task(store)
+    store.run_finished_listener = notifier
+    with account_checks_scope(False):
+        store.create_run(uuid.uuid4().hex, task.id, "failed", 1, error_code="first")
+    misses = iter([None])
+    real_lookup = inbox.get_by_dedupe_key
+    # This replica's first lookup misses the card the other one just posted.
+    inbox.get_by_dedupe_key = lambda *a: next(misses, None) or real_lookup(*a)  # type: ignore[method-assign]
+    with account_checks_scope(False):
+        store.create_run(uuid.uuid4().hex, task.id, "failed", 2, error_code="second")
+    [card] = [i for i in inbox.list_for_user("alice")[0] if i.topic == CARD_TOPIC]
+    assert "`second`" in card.body_md
+    assert len(sent) == 1, "only the replica that opened the card tells the supervisor"
+
+
+@pytest.mark.asyncio
+async def test_threadsafe_sender_posts_from_a_worker_thread(caplog: Any) -> None:
+    posted: list[tuple[str, str | None, str]] = []
+    done = asyncio.Event()
+
+    async def post(session_id: str, user_id: str | None, text: str) -> None:
+        posted.append((session_id, user_id, text))
+        done.set()
+        if text == "fail":
+            raise RuntimeError("runner gone")
+
+    send = threadsafe_sender(post, asyncio.get_running_loop())
+    await asyncio.to_thread(send, "s1", "alice", "hello")
+    await asyncio.wait_for(done.wait(), 5)
+    assert posted == [("s1", "alice", "hello")]
+    done.clear()
+    await asyncio.to_thread(send, "s1", "alice", "fail")
+    await poll_until_async(lambda: "could not message supervisor session s1" in caplog.text)
