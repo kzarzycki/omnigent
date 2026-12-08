@@ -5686,7 +5686,7 @@ def test_augment_claude_args_injects_plugin_dir_for_bundle_with_skills(
     # The manifest gives the plugin a stable name for clean skill labels.
     manifest = bundle / ".claude-plugin" / "plugin.json"
     assert manifest.exists()
-    assert json.loads(manifest.read_text())["name"] == "researcher"
+    assert json.loads(manifest.read_text())["name"] == "omnigent-researcher"
     # The skill args are appended alongside the MCP/hook injection, not in
     # place of it — both must reach the final launch command.
     assert "--mcp-config" in args

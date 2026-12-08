@@ -314,7 +314,9 @@ export interface SlashCommandBlock {
 /** Hide the internal native-wrapper namespace added to bundled skills. */
 export function slashCommandDisplayName(name: string): string {
   const separator = name.indexOf(":");
-  if (separator < 0 || !nativeCodingAgentForAgentName(name.slice(0, separator))) return name;
+  // Bundled-skill plugins are named `omnigent-<agent>`; older receipts carry the bare agent.
+  const namespace = name.slice(0, separator).replace(/^omnigent-/, "");
+  if (separator < 0 || !nativeCodingAgentForAgentName(namespace)) return name;
   return name.slice(separator + 1) || name;
 }
 
