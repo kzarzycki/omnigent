@@ -7,8 +7,8 @@ no model turn runs.
 
 Each harness runs in a child process whose temp, data and Claude config
 directories sit under one private directory. The parent bounds the child's time,
-kills the tmux server found there, and removes the directory, so a hang or a
-crash leaves nothing behind. The runner's ``_auto_create_*_terminal`` builder
+kills every process that names that directory (its tmux server included) and removes
+the directory, so a hang or a crash leaves nothing behind. The runner's ``_auto_create_*_terminal`` builder
 runs unchanged against a terminal registry that records the launch request
 instead of starting it; the child then starts exactly that request.
 """
@@ -46,7 +46,7 @@ MIN_PROMPT_BYTES = 64 * 1024
 
 _RESULT_PREFIX = "smoke-result: "
 _MAX_DETAIL_CHARS = 200
-_TMUX_KILL_TIMEOUT_SECONDS = 5.0
+_CLEANUP_TIMEOUT_SECONDS = 5.0
 # Startup prompts carry this marker, so a line echoing one is never printed.
 _PROMPT_MARKER = "OMNIGENT-SMOKE-PROMPT"
 _PROMPT_UNIT = (
@@ -140,7 +140,7 @@ def run_smoke_launch(
     try:
         by_harness = asyncio.run(run_all())
     finally:
-        _reap_tmux_servers(work_root)
+        _reap_run_leftovers(work_root)
         shutil.rmtree(work_root, ignore_errors=True)
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
@@ -208,8 +208,8 @@ async def _smoke_in_child(
     finally:
         _kill_process_group(process.pid)
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), timeout=_TMUX_KILL_TIMEOUT_SECONDS)
-        _reap_tmux_servers(work_dir)
+            await asyncio.wait_for(process.wait(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+        _reap_run_leftovers(work_dir)
         shutil.rmtree(work_dir, ignore_errors=True)
     return _parse_child_output(harness, stdout.decode(errors="replace"), process.returncode)
 
@@ -235,23 +235,14 @@ def _kill_process_group(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
-def _reap_tmux_servers(root: Path) -> None:
+def _reap_run_leftovers(root: Path) -> None:
     """Stop everything the smoke started under *root*: tmux servers, their panes, helpers.
 
     The work directory is unique to this run, so a process whose command line names it
-    belongs to the run, including one that detached from the child's process group.
+    belongs to the run, including a tmux server (its socket sits there) and a helper that
+    detached from the child's process group.
     """
     _forget_terminal_roots(root)
-    for socket_path in root.rglob("tmux.sock"):
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["tmux", "-S", str(socket_path), "kill-server"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=_TMUX_KILL_TIMEOUT_SECONDS,
-                check=False,
-            )
     _kill_processes_naming(root)
 
 
@@ -262,7 +253,7 @@ def _kill_processes_naming(root: Path) -> None:
             ["ps", "-axww", "-o", "pid=,command="],
             capture_output=True,
             text=True,
-            timeout=_TMUX_KILL_TIMEOUT_SECONDS,
+            timeout=_CLEANUP_TIMEOUT_SECONDS,
             check=False,
         ).stdout
         for line in listing.splitlines():
