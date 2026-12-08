@@ -54,7 +54,7 @@ def test_resolve_procedures_survive_transport_outside_target_checkout(
     args = claude_native_skill_args(bundle, agent_name=spec.name, skills_filter=spec.skills_filter)
     assert args[:2] == ["--plugin-dir", str(bundle)]
     manifest = json.loads((bundle / ".claude-plugin" / "plugin.json").read_text())
-    assert manifest["name"] == spec.name
+    assert manifest["name"] == f"omnigent-{spec.name}"
 
 
 def test_resolve_startup_prompt_routes_to_procedures_without_inlining_them() -> None:

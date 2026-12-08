@@ -24,6 +24,10 @@ from omnigent.spec.skill_sources import (
 
 _log = logging.getLogger(__name__)
 
+# Claude Code lets a --plugin-dir plugin replace an installed plugin of the same
+# name, so a bundle named after its agent (e.g. ``code-mode``) could hide one.
+BUNDLE_PLUGIN_PREFIX = "omnigent-"
+
 
 def _copy_contained_skill(
     skills_root: Path,
@@ -114,6 +118,19 @@ def stage_contained_bundle_skills(
     return destination
 
 
+def _is_unprefixed_generated_manifest(manifest_path: Path) -> bool:
+    """True for a manifest this module wrote before bundle names were prefixed."""
+    try:
+        data = json.loads(manifest_path.read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.keys() == {"name", "description"}
+        and data["description"] == f"Bundled skills for omnigent agent {data['name']!r}"
+    )
+
+
 def ensure_bundle_plugin_manifest(
     bundle_dir: Path,
     agent_name: str | None,
@@ -123,10 +140,11 @@ def ensure_bundle_plugin_manifest(
     when one isn't already present.
 
     Idempotent — if the file already exists (including with a
-    user-supplied richer manifest), it's left untouched. The
+    user-supplied richer manifest), it's left untouched, except an unprefixed one this helper
+    wrote earlier, which is rewritten. The
     manifest gives the bundle a stable plugin name so Claude's
     skill listing labels bundled skills as
-    ``<agent-name>:<skill-name>`` instead of falling back to the
+    ``omnigent-<agent-name>:<skill-name>`` instead of falling back to the
     bundle's auto-generated tmp-dir basename
     (e.g. ``omnigent-ap-chat-x9p606iz/bundle:researcher``).
 
@@ -139,15 +157,16 @@ def ensure_bundle_plugin_manifest(
     """
     manifest_dir = bundle_dir / ".claude-plugin"
     manifest_path = manifest_dir / "plugin.json"
-    if manifest_path.exists():
+    if manifest_path.exists() and not _is_unprefixed_generated_manifest(manifest_path):
         return
     manifest_dir.mkdir(parents=True, exist_ok=True)
-    name = agent_name or bundle_dir.name
+    agent = agent_name or bundle_dir.name
+    name = f"{BUNDLE_PLUGIN_PREFIX}{agent}"
     manifest_path.write_text(
         json.dumps(
             {
                 "name": name,
-                "description": f"Bundled skills for omnigent agent {name!r}",
+                "description": f"Bundled skills for omnigent agent {agent!r}",
             },
             indent=2,
         )

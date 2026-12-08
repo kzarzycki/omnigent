@@ -926,6 +926,12 @@ def _apply_utf8_locale_default(env: dict[str, str]) -> None:
 _POSIX_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_ENV_WRAPPER_DEPTH = 8
 _LAUNCH_ENV_FILENAME = "launch.env"
+_LAUNCH_SCRIPT_FILENAME = "launch.sh"
+# tmux sends each command to its server in one message capped at 16KB and
+# refuses anything bigger with "command too long". A pane command longer than
+# this (e.g. a harness launched with long startup instructions in argv) goes
+# through a script file instead, leaving room for the options sent beside it.
+_TMUX_INLINE_COMMAND_MAX_BYTES = 8 * 1024
 
 
 @dataclass(frozen=True)
@@ -1010,8 +1016,6 @@ def _write_launch_env_file(
     unset: Iterable[str],
 ) -> Path:
     """Write a ``0600`` POSIX shell env file the inner pane sources and removes."""
-    private_dir.mkdir(parents=True, exist_ok=True)
-    env_file = private_dir / _LAUNCH_ENV_FILENAME
     lines: list[str] = []
     for key in sorted(set(unset)):
         if _POSIX_ENV_NAME_RE.match(key):
@@ -1020,19 +1024,25 @@ def _write_launch_env_file(
         if _POSIX_ENV_NAME_RE.match(key):
             lines.append(f"export {key}={shlex.quote(value)}")
     content = ("\n".join(lines) + "\n") if lines else ""
+    return _write_private_launch_file(private_dir / _LAUNCH_ENV_FILENAME, content)
+
+
+def _write_private_launch_file(path: Path, content: str) -> Path:
+    """Write ``content`` to a ``0600`` file the pane reads at launch, refusing symlinks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(env_file, flags, 0o600)
+    fd = os.open(path, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
     except BaseException:
         with contextlib.suppress(OSError):
-            env_file.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         raise
-    return env_file
+    return path
 
 
 def _tmux_available() -> bool:
@@ -2161,11 +2171,19 @@ class TerminalInstance:
             )
             if self.tmux_start_on_attach:
                 wrapper_script = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; {wrapper_script}"
+            pane_script = wrapper_script
             pane_command: list[str] = ["/bin/sh", "-c", wrapper_script]
         else:
             if self.tmux_start_on_attach:
                 inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
             pane_command = [inner_str]
+            # tmux's ``sh -c`` execs a lone command itself; a script needs it
+            # spelled out, or sh stays the pane process and masks exit signals.
+            pane_script = inner_str if self.tmux_start_on_attach else f"exec {inner_str}"
+        launch_script: Path | None = None
+        if len(pane_script.encode()) > _TMUX_INLINE_COMMAND_MAX_BYTES:
+            launch_script = self.private_dir / _LAUNCH_SCRIPT_FILENAME
+            pane_command = ["/bin/sh", str(launch_script)]
 
         option_commands = [
             *_tmux_managed_option_commands(
@@ -2233,6 +2251,13 @@ class TerminalInstance:
         ]
 
         try:
+            if launch_script is not None:
+                script_quoted = shlex.quote(str(launch_script))
+                # sh keeps reading the script through its open descriptor, so the
+                # file can go first; ``command -p`` survives a cleared PATH.
+                _write_private_launch_file(
+                    launch_script, f"command -p rm -f {script_quoted}\n{pane_script}\n"
+                )
             if self._clipboard_bridge is not None:
                 self._clipboard_bridge.start()
             proc = await asyncio.create_subprocess_exec(
@@ -2254,9 +2279,10 @@ class TerminalInstance:
                     f"{reason or '<tmux produced no output>'}"
                 )
         except BaseException:
-            if env_file is not None:
-                with contextlib.suppress(OSError):
-                    env_file.unlink(missing_ok=True)
+            for launch_file in (env_file, launch_script):
+                if launch_file is not None:
+                    with contextlib.suppress(OSError):
+                        launch_file.unlink(missing_ok=True)
             if self._clipboard_bridge is not None:
                 await asyncio.to_thread(self._clipboard_bridge.close)
             raise

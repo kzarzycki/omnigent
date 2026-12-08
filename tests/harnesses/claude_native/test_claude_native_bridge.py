@@ -4685,6 +4685,7 @@ def test_augment_claude_args_turns_telemetry_on_for_an_allowlisted_workspace(
     assert env(tmp_path / "listed") == {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318",
+        "OTEL_SERVICE_NAME": "claude-code",
     }
     assert env(tmp_path / "other") == {}
 
@@ -4731,6 +4732,7 @@ def test_augment_claude_args_applies_the_servers_telemetry_decision(
     ) == {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp.example.test",
+        "OTEL_SERVICE_NAME": "claude-code",
         "OTEL_METRICS_EXPORTER": "otlp",
         "OTEL_LOGS_EXPORTER": "otlp",
         "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
@@ -5686,7 +5688,7 @@ def test_augment_claude_args_injects_plugin_dir_for_bundle_with_skills(
     # The manifest gives the plugin a stable name for clean skill labels.
     manifest = bundle / ".claude-plugin" / "plugin.json"
     assert manifest.exists()
-    assert json.loads(manifest.read_text())["name"] == "researcher"
+    assert json.loads(manifest.read_text())["name"] == "omnigent-researcher"
     # The skill args are appended alongside the MCP/hook injection, not in
     # place of it — both must reach the final launch command.
     assert "--mcp-config" in args
