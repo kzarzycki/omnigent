@@ -85,6 +85,9 @@ if mode == "echo-argv":
 if mode == "leak-env":  # a diagnostic naming an environment value, without the prompt marker
     print("config error: bad value " + os.environ["FAKE_LAUNCH_VALUE"], file=sys.stderr)
     sys.exit(2)
+if mode == "leak-runner-env":  # a value only the runner's launch code puts in the environment
+    print("cannot source " + os.environ["CLAUDE_ENV_FILE"], file=sys.stderr)
+    sys.exit(2)
 if mode == "leak-argv":  # a diagnostic naming an argv element, without the prompt marker
     print("cannot read " + args[args.index("--settings") + 1], file=sys.stderr)
     sys.exit(2)
@@ -609,6 +612,17 @@ def test_error_line_naming_an_environment_value_is_redacted(
     assert result.status == "failed"
     assert "launch-env-value-0042" not in result.line()
     assert result.detail == "config error: bad value <redacted>"
+
+
+def test_error_line_naming_a_value_the_runner_added_to_the_environment_is_redacted(
+    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
+    monkeypatch.setenv("FAKE_HARNESS_MODE", "leak-runner-env")
+
+    result = _smoke_claude(settle_seconds=10.0)
+
+    assert result == SmokeResult("claude-native", "failed", "cannot source <redacted>")
 
 
 def test_error_line_naming_an_argv_element_is_redacted(
