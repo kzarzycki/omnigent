@@ -25,7 +25,8 @@ from omnigent.inner.bundle_skills import (
 def test_ensure_bundle_plugin_manifest_writes_when_missing(tmp_path: Path) -> None:
     """
     With no ``.claude-plugin/plugin.json`` present, the helper writes one
-    with ``name = agent_name``.
+    named ``omnigent-<agent_name>``, so an agent named like an installed
+    plugin (e.g. ``code-mode``) can't shadow it.
 
     A regression that wrote the wrong name (or the bundle's basename)
     would mis-namespace every bundled skill in the model's listing
@@ -34,7 +35,7 @@ def test_ensure_bundle_plugin_manifest_writes_when_missing(tmp_path: Path) -> No
     ensure_bundle_plugin_manifest(tmp_path, "coding-supervisor")
     manifest = tmp_path / ".claude-plugin" / "plugin.json"
     assert manifest.is_file()
-    assert json.loads(manifest.read_text())["name"] == "coding-supervisor"
+    assert json.loads(manifest.read_text())["name"] == "omnigent-coding-supervisor"
 
 
 def test_ensure_bundle_plugin_manifest_is_idempotent(tmp_path: Path) -> None:
@@ -53,6 +54,20 @@ def test_ensure_bundle_plugin_manifest_is_idempotent(tmp_path: Path) -> None:
     assert existing.read_text() == user_authored
 
 
+def test_ensure_bundle_plugin_manifest_renames_unprefixed_generated_manifest(
+    tmp_path: Path,
+) -> None:
+    """A manifest generated under the old bare agent name is renamed on reuse."""
+    manifest = tmp_path / ".claude-plugin" / "plugin.json"
+    manifest.parent.mkdir()
+    legacy = {"name": "code-mode", "description": "Bundled skills for omnigent agent 'code-mode'"}
+    manifest.write_text(json.dumps(legacy))
+
+    ensure_bundle_plugin_manifest(tmp_path, "code-mode")
+
+    assert json.loads(manifest.read_text())["name"] == "omnigent-code-mode"
+
+
 def test_ensure_bundle_plugin_manifest_falls_back_to_basename(tmp_path: Path) -> None:
     """
     When ``agent_name`` is ``None`` the manifest name falls back to the
@@ -62,7 +77,7 @@ def test_ensure_bundle_plugin_manifest_falls_back_to_basename(tmp_path: Path) ->
     bundle.mkdir()
     ensure_bundle_plugin_manifest(bundle, None)
     data = json.loads((bundle / ".claude-plugin" / "plugin.json").read_text())
-    assert data["name"] == "my-bundle"
+    assert data["name"] == "omnigent-my-bundle"
 
 
 def _make_bundle_with_skill(root: Path) -> Path:
@@ -103,7 +118,7 @@ def test_stage_contained_bundle_skills_excludes_bundle_credentials(
     assert staged_script.stat().st_mode & 0o777 == 0o755
     assert not os.path.samefile(staged_script, script)
     generated = json.loads((destination / ".claude-plugin/plugin.json").read_text())
-    assert generated["name"] == (agent_name or bundle.name)
+    assert generated["name"] == f"omnigent-{agent_name or bundle.name}"
     assert set(generated) == {"name", "description"}
     assert "mcpServers" in manifest.read_text()
     assert all(
