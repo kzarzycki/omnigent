@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from omnigent.db.account_authority import account_checks_scope
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.scheduled import fire as fire_mod
 from omnigent.server.scheduled.failure_inbox import (
@@ -20,7 +23,9 @@ from omnigent.server.scheduled.failure_inbox import (
     threadsafe_sender,
 )
 from omnigent.server.scheduled.fire import build_on_fire
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
 from tests.server.scheduled.test_claimed_fire import _ConversationStore
@@ -38,23 +43,25 @@ _AGENT_ID = uuid.uuid4().hex
 _HOST_ID = uuid.uuid4().hex
 
 
-class _Sessions:
-    """The owner-lookup slice of the conversation store the notifier reads."""
-
-    def __init__(self, sessions: dict[str, tuple[str, dict[str, str]]]) -> None:
-        self.sessions = sessions  # id -> (owner, labels)
-        self.archived: set[str] = set()
-
-    def list_conversation_ids_by_label(self, key: str, value: str, **_: Any) -> list[str]:
-        return [i for i, (_, labels) in self.sessions.items() if labels.get(key) == value]
-
-    def get_session_owner(self, session_id: str) -> str | None:
-        return self.sessions[session_id][0]
-
-    def get_conversation(self, session_id: str) -> Any:
-        # Later entries were updated more recently.
-        updated = list(self.sessions).index(session_id)
-        return SimpleNamespace(archived=session_id in self.archived, updated_at=updated)
+def _session(
+    conversations: SqlAlchemyConversationStore,
+    permissions: SqlAlchemyPermissionStore,
+    grants: dict[str, int],
+    *,
+    role: str = "cos",
+    archived: bool = False,
+    session_id: str | None = None,
+) -> str:
+    """A real session labelled ``omni.role=<role>`` with these grants."""
+    conv = conversations.create_conversation(
+        conversation_id=session_id, labels={"omni.role": role}
+    )
+    for user, level in grants.items():
+        permissions.ensure_user(user)
+        permissions.grant(user, conv.id, level)
+    if archived:
+        conversations.update_conversation(conv.id, archived=True)
+    return conv.id
 
 
 def _cards(inbox: SqlAlchemyInboxItemStore) -> list[Any]:
@@ -69,20 +76,21 @@ async def test_refused_fires_keep_one_card_and_tell_the_supervisor_once(
 ) -> None:
     store = SqlAlchemyScheduledTaskStore(db_uri)
     inbox = SqlAlchemyInboxItemStore(db_uri)
-    cos = uuid.uuid4().hex
-    archived_cos = uuid.uuid4().hex
-    sessions = {uuid.uuid4().hex: ("alice", {"omni.role": "worker"})}
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    _session(conversations, permissions, {"alice": LEVEL_OWNER}, role="worker")
+    cos = None
     if supervisor:
-        sessions[cos] = ("alice", {"omni.role": "cos"})
-    sessions[archived_cos] = ("alice", {"omni.role": "cos"})
-    sessions[uuid.uuid4().hex] = ("bob", {"omni.role": "cos"})  # another owner's supervisor
-    owner_sessions = _Sessions(sessions)
-    owner_sessions.archived.add(archived_cos)
+        cos = _session(conversations, permissions, {"alice": LEVEL_OWNER})
+    _session(conversations, permissions, {"alice": LEVEL_OWNER}, archived=True)
+    # Another owner's supervisor, shared with alice: attribution is not ownership.
+    _session(conversations, permissions, {"bob": LEVEL_OWNER, "alice": LEVEL_EDIT})
+    _session(conversations, permissions, {"alice": LEVEL_EDIT})  # shared, no owner grant
     sent: list[tuple[str, str | None, str]] = []
     store.run_finished_listener = RunFailureNotifier(
         inbox,
         store,
-        owner_sessions,
+        conversations,
         single_user=False,
         send_message=lambda *message: sent.append(message),
     )
@@ -166,7 +174,7 @@ def test_notify_failure_never_fails_the_run(db_uri: str) -> None:
     store.run_finished_listener = RunFailureNotifier(
         _BrokenInbox(),  # type: ignore[arg-type]
         store,
-        _Sessions({}),
+        SqlAlchemyConversationStore(db_uri),
         single_user=False,
     )
     with account_checks_scope(False):
@@ -235,7 +243,7 @@ def test_card_owner(
     store = SqlAlchemyScheduledTaskStore(db_uri)
     inbox = SqlAlchemyInboxItemStore(db_uri)
     store.run_finished_listener = RunFailureNotifier(
-        inbox, store, _Sessions({}), single_user=single_user
+        inbox, store, SqlAlchemyConversationStore(db_uri), single_user=single_user
     )
     task = _create_task(store, user_id=user_id, agent_id=agent_id)
     with account_checks_scope(False):
@@ -250,12 +258,13 @@ def test_card_owner(
 def test_card_opened_by_another_replica_is_updated_not_duplicated(db_uri: str) -> None:
     store = SqlAlchemyScheduledTaskStore(db_uri)
     inbox = SqlAlchemyInboxItemStore(db_uri)
-    cos = uuid.uuid4().hex
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _session(conversations, SqlAlchemyPermissionStore(db_uri), {"alice": LEVEL_OWNER})
     sent: list[Any] = []
     notifier = RunFailureNotifier(
         inbox,
         store,
-        _Sessions({cos: ("alice", {"omni.role": "cos"})}),
+        conversations,
         single_user=False,
         send_message=lambda *message: sent.append(message),
     )
@@ -311,7 +320,7 @@ def test_card_of_a_run_with_a_session_links_it(db_uri: str) -> None:
     store = SqlAlchemyScheduledTaskStore(db_uri)
     inbox = SqlAlchemyInboxItemStore(db_uri)
     store.run_finished_listener = RunFailureNotifier(
-        inbox, store, _Sessions({}), single_user=False
+        inbox, store, SqlAlchemyConversationStore(db_uri), single_user=False
     )
     task = _create_task(store)
     session_id = uuid.uuid4().hex
@@ -322,3 +331,70 @@ def test_card_of_a_run_with_a_session_links_it(db_uri: str) -> None:
     [card] = [i for i in inbox.list_for_user("alice")[0] if i.topic == CARD_TOPIC]
     assert card.source_session_id == session_id
     assert [(link["type"], link["ref"]) for link in card.links] == [("session", session_id)]
+
+
+def test_concurrent_failures_reopen_a_closed_card_once(db_uri: str) -> None:
+    """Two failures that both read the done card tell the supervisor once, not twice."""
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _session(conversations, SqlAlchemyPermissionStore(db_uri), {"alice": LEVEL_OWNER})
+    sent: list[Any] = []
+    notifier = RunFailureNotifier(
+        inbox, store, conversations, single_user=False, send_message=lambda *m: sent.append(m)
+    )
+    task = _create_task(store)
+    with account_checks_scope(False):
+        for status, at in (("failed", 1), ("succeeded", 2)):
+            notifier(store.create_run(uuid.uuid4().hex, task.id, status, at, error_code="x"))
+        runs = [
+            store.create_run(uuid.uuid4().hex, task.id, "failed", at, error_code="offline")
+            for at in (3, 4)
+        ]
+    assert len(sent) == 1 and _cards(inbox)[0].status == "done"
+    both_read = threading.Barrier(2)
+    lookup = inbox.get_by_dedupe_key
+
+    def read_then_wait(*args: Any) -> Any:
+        item = lookup(*args)
+        both_read.wait(timeout=10)
+        return item
+
+    inbox.get_by_dedupe_key = read_then_wait  # type: ignore[method-assign]
+
+    def notify(run: Any) -> None:
+        with account_checks_scope(False):
+            notifier(run)
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(notify, runs))
+    assert len(sent) == 2, "the reopening is told once"
+    assert _cards(inbox)[0].status == "unread"
+
+
+def test_card_and_message_show_the_error_redacted_and_bounded(db_uri: str) -> None:
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _session(conversations, SqlAlchemyPermissionStore(db_uri), {"alice": LEVEL_OWNER})
+    sent: list[Any] = []
+    store.run_finished_listener = RunFailureNotifier(
+        inbox, store, conversations, single_user=False, send_message=lambda *m: sent.append(m)
+    )
+    task = _create_task(store)
+    token = "ghp_" + "a1B2" * 8
+    error = (
+        f"host owned by someone@example.com refused; Authorization: Bearer {token} "
+        f"clone https://someone:hunter2@git.example.com/repo {'x' * 600}"
+    )
+    with account_checks_scope(False):
+        store.create_run(uuid.uuid4().hex, task.id, "failed", 1, error=error, error_code="boom")
+    [card] = _cards(inbox)
+    [(_, _, message)] = sent
+    for shown in (card.body_md, message):
+        assert token not in shown and "hunter2" not in shown and "[REDACTED]" in shown
+        assert "x" * 300 not in shown, "the error is cut to a short bound"
+    detail = card.body_md.split("`boom`: ", 1)[1].split("\n", 1)[0]
+    assert len(detail) <= 300 and detail.endswith("…")
+    # The fixed code comes first; no email masker exists, and the card is the owner's own.
+    assert card.body_md.index("`boom`") < card.body_md.index("someone@example.com")

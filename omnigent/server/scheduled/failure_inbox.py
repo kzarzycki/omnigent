@@ -26,6 +26,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.process_logging import redact_log_text
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.inbox_dedupe import canonical_link
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
@@ -44,9 +45,16 @@ SUPERVISOR_LABEL = ("omni.role", "cos")
 # Runs read to count the current failure streak; a longer one shows as "50+".
 _STREAK_WINDOW = 50
 _CLOSED = ("done", "dismissed")
+_ERROR_CHARS = 300
 
 # Posts ``text`` into a session as a user message, acting as ``user_id``; never blocks.
 SendMessage = Callable[[str, str | None, str], None]
+
+
+def _error_detail(run: ScheduledTaskRun) -> str:
+    """The run's error as the card and message show it: secrets redacted, bounded."""
+    text = redact_log_text(run.error or "no error message")
+    return text if len(text) <= _ERROR_CHARS else text[: _ERROR_CHARS - 1] + "…"
 
 
 def card_key(task_id: str) -> str:
@@ -144,7 +152,6 @@ class RunFailureNotifier:
             else:
                 self._tell_supervisor(user, task, run)
                 return
-        reopen = existing.status in _CLOSED
         self._inbox.replace_content(
             existing.id,
             user,
@@ -154,9 +161,10 @@ class RunFailureNotifier:
             actions=[],
             media=[],
             primary_link=primary,
-            reopen=reopen,
+            reopen=False,
         )
-        if reopen:
+        # Decided under the card's row lock, so concurrent failures tell it once.
+        if self._inbox.reopen_if_closed(existing.id, user):
             self._tell_supervisor(user, task, run)
 
     def _succeeded(self, task: ScheduledTask, user: str) -> None:
@@ -175,10 +183,10 @@ class RunFailureNotifier:
             streak += earlier.status == "failed"
         count = f"{streak}+" if streak >= _STREAK_WINDOW else str(max(streak, 1))
         at = datetime.fromtimestamp(run.finished_at or self._clock(), UTC)
-        code = run.error_code or "unknown"
         title = f"Automation failing: {task.name}"[:200]
+        code = run.error_code or "unknown"
         body = (
-            f"**{task.name}** failed with `{code}`: {run.error or 'no error message'}\n\n"
+            f"**{task.name}** failed with `{code}`: {_error_detail(run)}\n\n"
             f"Failed runs in a row: {count}. Last failure: {at:%Y-%m-%d %H:%M} UTC."
         )
         return title, body
@@ -191,7 +199,7 @@ class RunFailureNotifier:
             if session_id is not None:
                 text = (
                     f"[System: automation {task.name!r} ({task.id}) failed with "
-                    f"{run.error_code or 'unknown'}: {run.error or 'no error message'}. "
+                    f"{run.error_code or 'unknown'}: {_error_detail(run)}. "
                     "Its Inbox card tracks further failures.]"
                 )
                 self._send_message(session_id, owner, text)
@@ -200,17 +208,11 @@ class RunFailureNotifier:
 
     def _supervisor_session(self, owner: str) -> str | None:
         """The owner's most recently updated live session labelled ``omni.role=cos``."""
-        store = self._conversations
-        best: tuple[int, str] | None = None
-        for session_id in store.list_conversation_ids_by_label(*SUPERVISOR_LABEL):  # type: ignore[attr-defined]
-            if store.get_session_owner(session_id) != owner:  # type: ignore[attr-defined]
-                continue
-            conv = store.get_conversation(session_id)  # type: ignore[attr-defined]
-            if conv is None or conv.archived:
-                continue
-            if best is None or conv.updated_at > best[0]:
-                best = (conv.updated_at, session_id)
-        return best[1] if best else None
+        # An owner-level grant, not the attribution lookup: a shared session is not theirs.
+        ids = self._conversations.list_conversation_ids_by_label(  # type: ignore[attr-defined]
+            *SUPERVISOR_LABEL, owned_by=owner, limit=1
+        )
+        return ids[0] if ids else None
 
 
 def threadsafe_sender(
