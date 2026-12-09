@@ -8059,6 +8059,44 @@ def test_get_session_owner_returns_highest_level_grantee(
     assert conversation_store.get_session_owner(conv.id) == "alice@example.com"
 
 
+def test_label_lookup_filters_by_owner_grant_before_its_limit(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+) -> None:
+    """``owned_by`` keeps only owner-level grants, applied before ``limit``."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    perms = SqlAlchemyPermissionStore(db_uri)
+    for user in ("alice@example.com", "bob@example.com"):
+        perms.ensure_user(user)
+    labels = {"omni.role": "cos"}
+    # Sorts first and is shared with alice, but owned by bob.
+    bob = conversation_store.create_conversation(conversation_id="0" * 32, labels=labels)
+    perms.grant("bob@example.com", bob.id, 4)
+    perms.grant("alice@example.com", bob.id, 2)
+    alice = conversation_store.create_conversation(conversation_id="e" * 32, labels=labels)
+    perms.grant("alice@example.com", alice.id, 4)
+
+    lookup = conversation_store.list_conversation_ids_by_label
+    assert lookup("omni.role", "cos", limit=1) == [bob.id]
+    assert lookup("omni.role", "cos", owned_by="alice@example.com", limit=1) == [alice.id]
+    assert lookup("omni.role", "cos", owned_by="carol@example.com") == []
+
+    # The owner's most recently updated session comes first, though its id sorts last.
+    newer = conversation_store.create_conversation(conversation_id="f" * 32, labels=labels)
+    perms.grant("alice@example.com", newer.id, 4)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == newer.id)
+            .values(updated_at=alice.updated_at + 60)
+        )
+    assert lookup("omni.role", "cos", owned_by="alice@example.com") == [newer.id, alice.id]
+
+
 def test_get_session_owner_none_when_no_grants(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

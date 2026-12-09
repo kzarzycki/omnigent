@@ -384,6 +384,21 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             )
         )
 
+    def reopen_if_closed(self, item_id: str, user_id: str) -> bool:
+        """See base class."""
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            row = self._owned_row(session, item_id, user_id, for_update=True)
+            if row is None or row.status in _OPEN_STATUS_CODES:
+                return False
+            row.status = encode_inbox_item_status("unread")
+            row.resolution = None
+            row.resolved_at = None
+            return True
+
+        return run_write_transaction(self._session_immediate, "reopen_inbox_item", write)
+
     def update(
         self,
         item_id: str,

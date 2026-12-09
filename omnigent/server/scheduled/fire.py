@@ -80,7 +80,11 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 from starlette.datastructures import Headers
 
-from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    account_checks_enabled,
+    host_generation_accepted,
+)
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
@@ -1786,7 +1790,9 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
     for host in hosts:
         # Skip stale-generation hosts (owner account rotated) and server-managed
         # sandbox hosts (never silently reuse a warm interactive sandbox).
-        if task.user_id is not None and host.account_generation != task.account_generation:
+        if task.user_id is not None and not host_generation_accepted(
+            task.account_generation, host.account_generation
+        ):
             continue
         if getattr(host, "sandbox_provider", None) is not None:
             continue
@@ -2648,7 +2654,9 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",
         )
-    if task.user_id is not None and host.account_generation != task.account_generation:
+    if task.user_id is not None and not host_generation_accepted(
+        task.account_generation, host.account_generation
+    ):
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} belongs to a different account registration",
             error_code="host_authority_revoked",

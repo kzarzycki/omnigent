@@ -62,3 +62,20 @@ def test_generation_checks_respect_workspace(db_uri):
             with pytest.raises(OmnigentError) as error:
                 require_active_account(session, "alice", generation="a" * 32)
             assert error.value.code == ErrorCode.UNAUTHORIZED
+
+
+@pytest.mark.parametrize("checks_enabled", [False, True], ids=["sso", "accounts"])
+def test_generation_captured_as_none_names_no_registration_under_external_auth(
+    db_uri, checks_enabled
+):
+    """A scheduled fire acting with a saved generation admits a host connected over SSO."""
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session:
+        session.add(SqlUser(workspace_id=0, id="alice", account_generation="a" * 32))
+        session.commit()
+        with account_checks_scope(checks_enabled), account_authority_scope("alice", "a" * 32):
+            if checks_enabled:
+                with pytest.raises(OmnigentError):
+                    require_active_account(session, "alice", generation=None)
+            else:
+                assert require_active_account(session, "alice", generation=None) == "a" * 32

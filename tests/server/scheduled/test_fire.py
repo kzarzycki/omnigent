@@ -1215,6 +1215,82 @@ async def test_owner_generation_check(
         assert await fire_mod._owner_is_deleted(deps, task) is expected_deleted
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "unpinned"])
+@pytest.mark.parametrize(
+    ("checks_enabled", "task_generation", "host", "refusal"),
+    [
+        # External auth: a host that reconnected over SSO saved no generation.
+        (False, "g1", _FakeHost("host_1", "alice"), None),
+        (False, None, _FakeHost("host_1", "alice", account_generation="g1"), None),
+        (False, "g1", _FakeHost("host_1", "alice", account_generation="g1"), None),
+        # Two accounts-mode registrations stay different under external auth.
+        (False, "g1", _FakeHost("host_1", "alice", account_generation="g2"), "revoked"),
+        # Deleted and registered again under another account.
+        (False, "g1", _FakeHost("host_1", "mallory"), "other_owner"),
+        # Accounts mode stays strict, NULL included.
+        (True, "g1", _FakeHost("host_1", "alice"), "revoked"),
+    ],
+    ids=["sso-null-host", "sso-null-task", "same", "two-registrations", "other-owner", "accounts"],
+)
+async def test_host_without_generation_is_accepted_only_under_external_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    pinned: bool,
+    checks_enabled: bool,
+    task_generation: str | None,
+    host: _FakeHost,
+    refusal: str | None,
+) -> None:
+    """External auth records no generations, so a NULL is not another registration."""
+    perm = FakePermissionStore(users={"alice"})
+    owner = replace(perm.get_user("alice"), account_generation=task_generation)
+    monkeypatch.setattr(perm, "get_user", lambda _user_id: owner)
+
+    async def _home(deps: Any, host_id: str) -> str:
+        return "/home/alice"
+
+    monkeypatch.setattr(fire_mod, "_resolve_default_workspace", _home)
+    conv_store = FakeConversationStore()
+    task = _task(
+        user_id="alice",
+        account_generation=task_generation,
+        host_id="host_1" if pinned else None,
+        workspace=None,
+    )
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+    launched: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        launched.append(task)
+
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            permission_store=perm,
+            conversation_store=conv_store,
+            host_store=FakeHostStore({"host_1": host}),
+            host_registry=FakeHostRegistry(online={"host_1"}),
+        ),
+        launch_dispatch=_launch,
+    )
+    with account_checks_scope(checks_enabled):
+        await on_fire(0, "task_1")
+        await _drain()
+
+    if refusal is None:
+        assert [t.host_id for t in launched] == ["host_1"]
+        assert [c["host_id"] for c in conv_store.created] == ["host_1"]
+        assert store.runs[0]["status"] == "running"
+        return
+    assert launched == [] and conv_store.created == []
+    expected = {
+        # A pinned host is refused; an unpinned task skips it and finds no other.
+        "revoked": "host_authority_revoked" if pinned else "no_online_host",
+        "other_owner": "host_not_owned" if pinned else "no_online_host",
+    }[refusal]
+    assert (store.runs[0]["status"], store.runs[0]["error_code"]) == ("failed", expected)
+
+
 def _claude_agent_deps(
     store: FakeScheduledTaskStore, conv_store: FakeConversationStore, *, harness: str
 ) -> FireDeps:

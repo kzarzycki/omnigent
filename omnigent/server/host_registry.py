@@ -37,6 +37,7 @@ from omnigent.db.account_authority import (
     AccountAuthority,
     account_generation,
     current_account_user,
+    host_generation_accepted,
 )
 from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
 from omnigent.harness_accounts import HarnessAccounts
@@ -1238,15 +1239,17 @@ class HostRegistry:
         if (
             expected is not None
             and expected.workspace_id == current_workspace_id()
-            and (conn.workspace_id, conn.owner, conn.account_generation)
-            != (expected.workspace_id, expected.user_id, expected.generation)
+            and (
+                (conn.workspace_id, conn.owner) != (expected.workspace_id, expected.user_id)
+                or not host_generation_accepted(expected.generation, conn.account_generation)
+            )
         ):
             raise ConnectionError(f"host {conn.host_id!r} account ownership changed")
         actor = current_account_user()
         if (
             actor is not None
             and actor == conn.owner
-            and account_generation(actor) != conn.account_generation
+            and not host_generation_accepted(account_generation(actor), conn.account_generation)
         ):
             raise ConnectionError(f"host {conn.host_id!r} account registration changed")
         with self._lock:

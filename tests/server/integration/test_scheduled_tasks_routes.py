@@ -3649,6 +3649,37 @@ async def test_run_now_checks_external_owner_and_updates_timer(
     assert (scheduler.next_run_at(task_id) is None) is owner_deleted
 
 
+async def test_failed_run_posts_one_inbox_card_to_the_owner(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The server's scheduled-task store tells the owner's Inbox about a failed run."""
+    from omnigent.server.scheduled.failure_inbox import CARD_TOPIC
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from tests._helpers.polling import poll_until_async
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+
+    def cards() -> list:
+        items, _ = inbox.list_for_user("alice@example.com")
+        return [item for item in items if item.topic == CARD_TOPIC]
+
+    for runs in (1, 2):
+        response = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=_headers())
+        assert response.status_code == 202, response.text
+        await poll_until_async(
+            lambda runs=runs: [f"in a row: {runs}." in c.body_md for c in cards()] == [True]
+        )
+    [card] = cards()
+    assert "`host_offline`" in card.body_md
+    assert [run.status for run in store.list_runs(task_id)[0]] == ["failed", "failed"]
+
+
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 async def test_database_scheduler_run_now_404_for_nonowned_task(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str

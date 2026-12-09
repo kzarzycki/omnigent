@@ -52,6 +52,16 @@ def account_checks_enabled() -> bool:
     return _account_checks_enabled.get()
 
 
+def host_generation_accepted(saved: str | None, host: str | None) -> bool:
+    """Whether a host's account generation matches one a task or caller saved.
+
+    Accounts mode compares strictly. External auth issues no generations, so a NULL
+    on either side means none was recorded, not another registration; two different
+    generations still name two accounts-mode registrations.
+    """
+    return saved == host or (not account_checks_enabled() and None in (saved, host))
+
+
 def bind_account_authority(user_id: str, generation: str) -> None:
     """Capture the identity authenticated by this request or durable job."""
     _authority.set(AccountAuthority(user_id, generation, current_workspace_id()))
@@ -201,6 +211,9 @@ def require_active_account(
         if (row is not None and row.deleted_at is not None) or any(
             (row.account_generation if row else None) != expected
             for expected in checks[checked_id]
+            # Under external auth a NULL was captured without a generation (e.g. a
+            # host connected over SSO), so it names no registration to check.
+            if expected is not None or _account_checks_enabled.get()
         ):
             revoked.add(checked_id)
         if checked_id == user_id and row is not None:

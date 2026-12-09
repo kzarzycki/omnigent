@@ -1827,7 +1827,7 @@ def install_circuit_breaker(
         set_circuit_breaker(None)
         set_session_fence_check(None)
         return None
-    inbox_store = inbox_store or _default_inbox_store(conversation_store)
+    inbox_store = inbox_store or default_inbox_store(conversation_store)
     breaker = CircuitBreaker(
         setting,
         conversation_store=conversation_store,
@@ -1856,7 +1856,7 @@ def install_circuit_breaker(
     return breaker
 
 
-def _default_inbox_store(conversation_store: ConversationStore) -> InboxItemStore | None:
+def default_inbox_store(conversation_store: ConversationStore) -> InboxItemStore | None:
     """
     The Inbox store beside the session metadata, for a server started without one.
 
@@ -1871,7 +1871,7 @@ def _default_inbox_store(conversation_store: ConversationStore) -> InboxItemStor
     try:
         return SqlAlchemyInboxItemStore(location)
     except Exception:
-        logger.warning("The circuit breaker's Inbox storage is unavailable", exc_info=True)
+        logger.warning("The server's Inbox storage is unavailable", exc_info=True)
         return None
 
 
