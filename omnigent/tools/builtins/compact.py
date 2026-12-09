@@ -30,8 +30,9 @@ class SysCompactTool(Tool):
             "so). Pass 'resume' when you have more work to do after compacting, for example "
             "between two tasks: it is sent back to you as a user message once compaction has "
             "finished, so you carry on by yourself. Leave 'resume' out when your work is done: "
-            "the session then simply goes quiet. Harnesses with no compaction command refuse "
-            "the call and schedule nothing."
+            "the session then simply goes quiet. If the compaction cannot run, you get a "
+            "'[sys_compact failed]' user message saying why, with 'resume' after it. Harnesses "
+            "with no compaction command refuse the call and schedule nothing."
         )
 
     def get_schema(self) -> dict[str, Any]:
