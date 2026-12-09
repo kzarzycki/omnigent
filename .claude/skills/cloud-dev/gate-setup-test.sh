@@ -8,7 +8,8 @@ mkdir -p "$tmp/bin" "$tmp/repo"
 for tool in uv pnpm; do printf '#!/bin/bash\necho "%s $*" >> "%s/calls"\n' "$tool" "$tmp" > "$tmp/bin/$tool"; chmod +x "$tmp/bin/$tool"; done
 cd "$tmp/repo" && git init -q && git config user.email t@t && git config user.name t && git config commit.gpgsign false
 cp "$root/mise.toml" . && git add . && git commit -qm base && git update-ref refs/remotes/origin/mine HEAD
-export PATH="$tmp/bin:$PATH" MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$tmp/repo"
+# mise.toml pins uv under [tools], which would put the real uv ahead of the fake on PATH.
+export PATH="$tmp/bin:$PATH" MISE_DISABLE_TOOLS=uv MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$tmp/repo"
 mise tasks deps check:all 2>&1 | grep -q 'check:setup' || { echo "!! check:all does not depend on check:setup"; exit 1; }
 install='pnpm install --frozen-lockfile --filter web --filter omnigent-vscode'
 probe() {  # probe <changed file> <node_modules present: none|web|all> <expected pnpm: 0|1>
