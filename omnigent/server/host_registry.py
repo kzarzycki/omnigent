@@ -62,7 +62,7 @@ from omnigent.host.frames import (
     encode_host_frame,
 )
 from omnigent.host.harness_startup import HarnessStartup
-from omnigent.host_capabilities import normalize_capability_tags
+from omnigent.host_capabilities import PLACEMENTS, HostPlacement, normalize_capability_tags
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
@@ -742,6 +742,7 @@ class HostRegistry:
         # lost with the process.
         self._update_progress: dict[str, dict[str, Any]] = {}
         self._host_capabilities: dict[str, list[str]] = {}
+        self._host_placement: dict[str, HostPlacement] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
@@ -921,6 +922,13 @@ class HostRegistry:
                 )
             else:
                 self._host_capabilities.pop(host_id, None)
+            if hello.placement is not None:
+                self._host_placement[host_id] = HostPlacement(
+                    hello.placement if hello.placement in PLACEMENTS else "auto",
+                    hello.max_load,
+                )
+            else:
+                self._host_placement.pop(host_id, None)
         return conn
 
     def deregister(
@@ -955,6 +963,7 @@ class HostRegistry:
             # Offline hosts report no capabilities: readers must see "unknown",
             # not the last connection's tags.
             self._host_capabilities.pop(key[1], None)
+            self._host_placement.pop(key[1], None)
         # Without this the route handler's loops keep running and its ping loop
         # keeps the host row online, even though the host is now unreachable.
         removed.retirement_reason = "deregistered"
@@ -1192,6 +1201,14 @@ class HostRegistry:
         with self._lock:
             reported = self._host_capabilities.get(_canonical_host_id(host_id))
         return list(reported) if reported is not None else None
+
+    def host_placement(self, host_id: str) -> HostPlacement:
+        """Return the ``host.placement``/``host.max_load`` last reported by *host_id*.
+
+        The defaults (``auto``, no load limit) when this replica has no report.
+        """
+        with self._lock:
+            return self._host_placement.get(_canonical_host_id(host_id), HostPlacement())
 
     def interactive_shells(self, host_id: str) -> list[str] | None:
         """Return the ordered shell inventory last reported by *host_id*."""

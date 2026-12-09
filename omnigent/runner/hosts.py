@@ -29,6 +29,8 @@ _HOST_LIST_FIELDS = (
     "home_dir",
     "configured_harnesses",
     "capabilities",
+    "placement",
+    "max_load",
     "version",
     "commit",
     "resources",
