@@ -15282,23 +15282,30 @@ def test_a_slash_command_draft_that_never_renders_submits_blind(
 class _PasteCollapsingComposer:
     """Claude Code's input box, reading one stdin burst over *paste_chars* as a paste.
 
-    A paste collapses into a ``[Pasted text #1]`` placeholder; Enter then submits
-    the draft as a slash command only if the box still starts with ``/``.
+    Keys typed at the same instant reach the TUI as one read, as they queue in its
+    stdin. A paste collapses into a ``[Pasted text #1]`` placeholder; Enter then
+    submits the draft as a slash command only if the box still starts with ``/``.
     """
 
-    def __init__(self, paste_chars: int = 800) -> None:
+    def __init__(self, clock: _VirtualClock, paste_chars: int = 800) -> None:
+        self.clock = clock
         self.paste_chars = paste_chars
         self.draft = ""
         self.pasted = False
         self.commands_run: list[str] = []
         self.prompts_sent: list[str] = []
+        self._read = ""
+        self._read_at: float | None = None
 
     def run_tmux(self, socket_path: str, *args: str) -> None:
         del socket_path
         if args[-1] == _CLEAR_ONE_ROW_COMPOSER:
             self.draft, self.pasted = "", False
         elif "-l" in args:
-            self.pasted = self.pasted or len(args[-1]) > self.paste_chars
+            same_read = self._read_at == self.clock.monotonic()
+            self._read = self._read + args[-1] if same_read else args[-1]
+            self._read_at = self.clock.monotonic()
+            self.pasted = self.pasted or len(self._read) > self.paste_chars
             self.draft += args[-1]
         elif args[-1] == "Enter" and self.draft:
             sent = self.prompts_sent if self.pasted else self.commands_run
@@ -15321,10 +15328,11 @@ def test_a_long_compact_focus_is_typed_so_claude_runs_it_as_a_command(
     """
     from omnigent.runner.native_controls import _compact_command
 
-    composer = _PasteCollapsingComposer()
+    clock = _VirtualClock()
+    composer = _PasteCollapsingComposer(clock)
     monkeypatch.setattr(claude_native_bridge, "_run_tmux", composer.run_tmux)
     monkeypatch.setattr(claude_native_bridge, "_capture_pane", composer.capture)
-    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
     command = _compact_command("keep the open PR list and the next steps " + "detail " * 280)
     assert len(command) > 1900
 
@@ -15339,10 +15347,11 @@ def test_a_slash_command_taken_as_pasted_text_is_cleared_and_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A command Claude Code still collapses into a paste is never submitted as a prompt."""
-    composer = _PasteCollapsingComposer(paste_chars=10)
+    clock = _VirtualClock()
+    composer = _PasteCollapsingComposer(clock, paste_chars=10)
     monkeypatch.setattr(claude_native_bridge, "_run_tmux", composer.run_tmux)
     monkeypatch.setattr(claude_native_bridge, "_capture_pane", composer.capture)
-    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
 
     with pytest.raises(RuntimeError, match="was not delivered"):
         claude_native_bridge.inject_slash_command(
