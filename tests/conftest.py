@@ -1084,6 +1084,17 @@ def lowered_idle_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(terminal_module, "_IDLE_MARKER_THRESHOLD_SECONDS", 0.4)
 
 
+def _file_handlers() -> list[tuple[logging.Logger, logging.FileHandler]]:
+    loggers = [logging.getLogger(), *logging.Logger.manager.loggerDict.values()]
+    return [
+        (lg, h)
+        for lg in loggers
+        if isinstance(lg, logging.Logger)
+        for h in lg.handlers
+        if isinstance(h, logging.FileHandler)
+    ]
+
+
 @pytest.fixture(autouse=True)
 def _restore_package_logger_state() -> Generator[None, None, None]:
     """Undo a test's changes to the package loggers and the runner id log context.
@@ -1099,6 +1110,7 @@ def _restore_package_logger_state() -> Generator[None, None, None]:
         for n in names
     ]
     handlers = {logger: list(logger.handlers) for logger, _, _ in saved}
+    file_handlers_before = {h for _, h in _file_handlers()}
     tracing_enabled = getattr(sys.modules.get("omnigent.inner.tracing"), "_tracing_enabled", False)
     runner_id_env = os.environ.get("OMNIGENT_RUNNER_ID")
     yield
@@ -1114,6 +1126,13 @@ def _restore_package_logger_state() -> Generator[None, None, None]:
         logger.propagate = propagate
         logger.setLevel(level)
         logger.handlers[:] = handlers[logger]
+    # A FileHandler a test left on any logger (e.g. uvicorn's dictConfig in `server`) points
+    # into its tmp_path; once pytest deletes that dir (retention "failed") the next log
+    # line on the worker raises FileNotFoundError, so close and detach it here.
+    for lg, h in _file_handlers():
+        if h not in file_handlers_before:
+            lg.removeHandler(h)
+            h.close()
     debug_logging = sys.modules.get("omnigent.debug_logging")
     if debug_logging is not None:
         debug_logging.set_current_runner_id(None)
