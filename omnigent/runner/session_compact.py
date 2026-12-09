@@ -52,6 +52,8 @@ COMPACTION_ITEM_HARNESSES = frozenset(
 
 # A user message that begins with ``/`` or ``!`` is run as a command by a native terminal.
 RESUME_PREFIX = "[sys_compact resume] "
+# Tells the session its compaction did not run, so it never takes itself for compacted.
+FAILED_PREFIX = "[sys_compact failed] "
 
 
 @dataclass(frozen=True)
@@ -73,12 +75,15 @@ def one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-async def _post_event(client: httpx.AsyncClient, session_id: str, event: dict[str, Any]) -> bool:
+async def _post_event(
+    client: httpx.AsyncClient, session_id: str, event: dict[str, Any]
+) -> str | None:
+    """Post *event* to the session; return ``None`` once accepted, else why it was not."""
     try:
         response = await client.post(f"/v1/sessions/{session_id}/events", json=event, timeout=60.0)
     except httpx.HTTPError as exc:
         _logger.warning("sys_compact %s for %s not delivered: %s", event["type"], session_id, exc)
-        return False
+        return f"the request did not reach the server ({type(exc).__name__})"
     if response.is_error:
         _logger.warning(
             "sys_compact %s for %s refused: %s %s",
@@ -87,8 +92,23 @@ async def _post_event(client: httpx.AsyncClient, session_id: str, event: dict[st
             response.status_code,
             response.text[:300],
         )
-        return False
-    return True
+        return f"the server refused it: {_error_message(response)}"
+    return None
+
+
+def _error_message(response: httpx.Response) -> str:
+    """Return the message of an error response, e.g. ``"Compaction failed: ..."``."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) and isinstance(payload, dict):
+        message = payload.get("detail")
+    if not isinstance(message, str) or not message.strip():
+        message = response.text.strip() or f"HTTP {response.status_code}"
+    return one_line(message)[:500]
 
 
 async def _newest_compaction_id(client: httpx.AsyncClient, session_id: str) -> str | None:
@@ -114,8 +134,11 @@ async def _wait_for_compaction(
     harness: str,
     previous_item_id: str | None,
     timing: CompactTiming,
-) -> None:
-    """Wait until compaction looks finished: a new item, else a quiet time, else the cap."""
+) -> bool:
+    """Wait until compaction looks finished: a new item, else a quiet time, else the cap.
+
+    :returns: ``False`` when the harness records compaction items and none arrived in time.
+    """
     loop = asyncio.get_running_loop()
     if harness not in COMPACTION_ITEM_HARNESSES:
         # No observable end on this harness: give the compaction a fixed quiet time, then
@@ -126,15 +149,16 @@ async def _wait_for_compaction(
         )
         if outcome != "idle":
             _logger.warning("sys_compact for %s: session %s after compaction", session_id, outcome)
-        return
+        return True
     deadline = loop.time() + timing.cap_s
     while loop.time() < deadline:
         await asyncio.sleep(timing.poll_s)
         newest = await _newest_compaction_id(client, session_id)
         # A failed lookup answers None: only a real, different id is the new compaction.
         if newest is not None and newest != previous_item_id:
-            return
+            return True
     _logger.warning("sys_compact for %s: no new compaction item within the cap", session_id)
+    return False
 
 
 async def _compact_then_resume(
@@ -145,20 +169,24 @@ async def _compact_then_resume(
     resume: str | None,
     timing: CompactTiming,
 ) -> None:
-    previous_item_id = (
-        await _newest_compaction_id(client, session_id)
-        if resume and harness in COMPACTION_ITEM_HARNESSES
-        else None
-    )
+    # Where the end is observable, it is always watched, so a compaction that never ran is told.
+    observable = harness in COMPACTION_ITEM_HARNESSES
+    previous_item_id = await _newest_compaction_id(client, session_id) if observable else None
     data: dict[str, Any] = {}
     if instructions is not None:
         data["instructions"] = instructions
-    compacted = await _post_event(client, session_id, {"type": "compact", "data": data})
-    if resume is None:
-        return
-    if compacted:
-        await _wait_for_compaction(client, session_id, harness, previous_item_id, timing)
+    failure = await _post_event(client, session_id, {"type": "compact", "data": data})
+    if failure is None and (observable or resume is not None):
+        if not await _wait_for_compaction(client, session_id, harness, previous_item_id, timing):
+            failure = f"no compaction was recorded within {timing.cap_s:g}s"
+    parts = []
+    if failure is not None:
+        parts.append(f"{FAILED_PREFIX}Your context was not compacted: {failure}.")
     # The work should go on even when compaction failed: the session is no worse off.
+    if resume is not None:
+        parts.append(RESUME_PREFIX + resume)
+    if not parts:
+        return
     await _post_event(
         client,
         session_id,
@@ -166,7 +194,7 @@ async def _compact_then_resume(
             "type": "message",
             "data": {
                 "role": "user",
-                "content": [{"type": "input_text", "text": RESUME_PREFIX + resume}],
+                "content": [{"type": "input_text", "text": "\n\n".join(parts)}],
             },
         },
     )
