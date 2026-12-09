@@ -6313,8 +6313,8 @@ def inject_slash_command(
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
-    if draft_seen and _PASTED_PLACEHOLDER_PREFIX in "\n".join(_composer_rows(pane)):
-        # A collapsed paste would be submitted as a prompt, never run as the command.
+    if draft_seen and _draft_opens_with_paste(pane):
+        # The command's start became a paste, so Enter would send it as a prompt.
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
         raise RuntimeError(
             "Claude Code took the slash command as pasted text, which it would send as a "
@@ -6343,6 +6343,24 @@ def inject_slash_command(
             )
     if dialog_hint is not None:
         _confirm_tui_dialog(socket_path, tmux_target, hint=dialog_hint, bridge_dir=bridge_dir)
+
+
+def _draft_opens_with_paste(pane: str) -> bool:
+    """
+    Return whether the input box's draft starts with a ``[Pasted text`` placeholder.
+
+    Claude Code runs a slash command only from a draft that starts with it; a
+    placeholder later in the draft expands on submit (measured on 2.1.340), and
+    the command's own text may mention the placeholder.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: ``True`` when the draft opens with a collapsed paste.
+    """
+    rows = _composer_rows(pane)
+    if not rows or _CLAUDE_PROMPT_GLYPH not in rows[0]:
+        return False
+    draft = "\n".join([rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *rows[1:]])
+    return draft.lstrip().startswith(_PASTED_PLACEHOLDER_PREFIX)
 
 
 def _type_literal(socket_path: str, tmux_target: str, text: str) -> None:

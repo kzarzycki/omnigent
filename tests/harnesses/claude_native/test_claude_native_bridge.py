@@ -15363,6 +15363,44 @@ def test_a_slash_command_taken_as_pasted_text_is_cleared_and_fails(
     assert composer.draft == ""
 
 
+def test_a_slash_command_that_mentions_a_paste_placeholder_still_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typed command whose text names ``[Pasted text #1]`` is a command, not a paste."""
+    clock = _VirtualClock()
+    composer = _PasteCollapsingComposer(clock)
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", composer.run_tmux)
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", composer.capture)
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    command = "/compact Keep the open issue about the [Pasted text #1] placeholder"
+
+    claude_native_bridge.inject_slash_command(_picker_bridge_dir(tmp_path), command=command)
+
+    assert composer.prompts_sent == []
+    assert composer.commands_run == [command]
+
+
+@pytest.mark.parametrize(
+    ("pane", "collapsed"),
+    [
+        (_composer_pane("[Pasted text #1]d word word"), True),
+        (
+            _composer_pane().replace("❯ ", "❯\n  [Pasted text #1 +3 lines]"),
+            True,
+        ),
+        (_composer_pane("/compact keep the plan [Pasted text #1]"), False),
+        (_composer_pane("/compact keep the [Pasted text #1] issue"), False),
+        (_IDLE_PANE, False),
+    ],
+)
+def test_only_a_paste_in_place_of_the_commands_start_counts_as_collapsed(
+    pane: str, collapsed: bool
+) -> None:
+    """Claude Code expands a placeholder after an intact command start on submit."""
+    assert claude_native_bridge._draft_opens_with_paste(pane) is collapsed
+
+
 def test_an_effort_switch_with_a_swallowed_confirm_leaves_the_pane_usable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
