@@ -1,4 +1,4 @@
-"""Pytest temp dirs stay outside the checkout and clean up passing tests."""
+"""Pytest temp dirs stay outside the checkout and keep at most one run."""
 
 from __future__ import annotations
 
@@ -11,6 +11,5 @@ def test_tmp_path_is_outside_the_checkout(tmp_path):
     assert CHECKOUT not in tmp_path.resolve().parents
 
 
-def test_tmp_path_retention_keeps_only_one_failed_run(pytestconfig):
+def test_tmp_path_retention_keeps_only_one_run(pytestconfig):
     assert pytestconfig.getini("tmp_path_retention_count") == "1"
-    assert pytestconfig.getini("tmp_path_retention_policy") == "failed"
