@@ -23,7 +23,7 @@ git checkout -q mine; git merge -q --no-ff pr -m "Merge of PR 7"; draft=$(git re
 git checkout -q --detach "$draft"
 # record <head> <command suffix>: push the pass record of the PR's narrowed run on <head> (a variant `other` keys another command)
 record() {  # record <head> [variant]: the policy is read from the base ref, as a real run reads it
-  PYTHONPATH="$scripts" python3 - "$1" "$base" "${2:-}" <<'PY'
+  PYTHONPATH="$scripts" uv run -q --no-project --with PyYAML==6.0.3 python - "$1" "$base" "${2:-}" <<'PY'
 import sys
 import gatekeeper as g
 head, point, variant = sys.argv[1:4]
