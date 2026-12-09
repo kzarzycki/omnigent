@@ -12297,6 +12297,27 @@ def host_reset_id(yes: bool) -> None:
     click.echo(f"Run `{cli_invocation()} host` to register this machine under the new id.")
 
 
+@host.command("smoke-launch")
+def host_smoke_launch() -> None:
+    """
+    Start each installed native harness terminal from this build, then stop it.
+
+    Builds claude-native, codex-native and antigravity-native terminals with the
+    runner's own launch code and a startup prompt past tmux's 16 KB command cap.
+    A harness passes when its pane process is still running a few seconds after
+    launch. No server is needed and nothing is typed into the pane, so no model
+    turn runs. Prints one line per harness and exits 1 if any failed. It never
+    prints the launch arguments, prompt or environment.
+    """
+    from omnigent.host.smoke_launch import run_smoke_launch
+
+    results = run_smoke_launch()
+    for result in results:
+        click.echo(result.line())
+    if any(result.failed for result in results):
+        sys.exit(1)
+
+
 @host.group("token")
 def host_token() -> None:
     """Manage non-expiring per-host machine tokens for persistent daemons."""
