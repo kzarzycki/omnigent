@@ -790,7 +790,14 @@ def test_every_harness_gets_the_whole_deadline_and_the_total_bound_is_60s(
     seen: list[dict[str, float]] = []
 
     async def record(harness: str, _work_dir: Path, **kwargs: float) -> SmokeResult:
-        seen.append({"deadline": kwargs["deadline"], "bound": kwargs["bound_seconds"]})
+        now = asyncio.get_running_loop().time()
+        seen.append(
+            {
+                "deadline": kwargs["deadline"],
+                "bound": kwargs["bound_seconds"],
+                "left": kwargs["deadline"] - now,
+            }
+        )
         return SmokeResult(harness, "ok")
 
     monkeypatch.setattr(smoke_launch, "_smoke_harness", record)
@@ -801,6 +808,8 @@ def test_every_harness_gets_the_whole_deadline_and_the_total_bound_is_60s(
     assert len(seen) == 3
     assert len({call["deadline"] for call in seen}) == 1, "harnesses got different deadlines"
     assert {call["bound"] for call in seen} == {smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS}
+    for call in seen:  # each harness has the whole deadline left when it starts
+        assert smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS - 2 < call["left"] <= call["bound"]
     assert smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS > 25  # a slow start under load
     assert (
         smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS + smoke_launch._CLEANUP_RESERVE_SECONDS
