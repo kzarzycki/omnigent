@@ -11,7 +11,7 @@ import sys
 import sysconfig
 import time
 import venv
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1741,59 +1741,73 @@ def test_databricks_auth_requires_trusted_python_helper_before_worker_start(
 
 
 @pytest.fixture
-def auth_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+def auth_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[Path, Path, Path]]:
     from omnigent.inner import claude_model_access as module_access
     from omnigent.inner.model_auth import _TrustedExecutable
 
-    runtime = tmp_path / "auth-venv"
-    venv.EnvBuilder(with_pip=False, symlinks=sys.platform != "linux").create(runtime)
-    interpreter = runtime / "bin/python"
-    if sys.platform == "linux":
-        interpreter.unlink()
-        interpreter.symlink_to(f"python{sys.version_info.major}.{sys.version_info.minor}")
-        # Keep the test base runtime private without copying the entire stdlib.
-        base = tmp_path / "auth-base"
-        base_bin = base / "bin"
-        base_bin.mkdir(parents=True)
-        base_python = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        shutil.copy2(sys._base_executable, base_python)
-        base_python.chmod(0o500)
-        (base / "lib").mkdir()
-        (base / "lib" / base_python.name).symlink_to(
-            Path(sysconfig.get_path("stdlib")).resolve(strict=True), target_is_directory=True
-        )
-        config = runtime / "pyvenv.cfg"
-        config.write_text(
-            "\n".join(
-                f"home = {base_bin}"
-                if line.startswith("home = ")
-                else f"executable = {base_python}"
-                if line.startswith("executable = ")
-                else line
-                for line in config.read_text().splitlines()
+    # A trusted install is not group-writable; on a host whose umask is 002 the
+    # runtime built here would fail the provenance check before the test begins.
+    umask = os.umask(0o022)
+    try:
+        runtime = tmp_path / "auth-venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(runtime)
+        interpreter = runtime / "bin/python"
+        if sys.platform == "linux":
+            # Keep the test base runtime private without copying the entire stdlib.
+            base = tmp_path / "auth-base"
+            base_bin = base / "bin"
+            base_bin.mkdir(parents=True)
+            base_python = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            shutil.copy2(sys._base_executable, base_python)
+            base_python.chmod(0o500)
+            (base / "lib").mkdir()
+            (base / "lib" / base_python.name).symlink_to(
+                Path(sysconfig.get_path("stdlib")).resolve(strict=True), target_is_directory=True
             )
-            + "\n"
+            # The layout `python -m venv` makes: python -> python3.X -> the base interpreter.
+            # A venv-local copy instead finds its stdlib only through a shared libpython,
+            # so a static build (mise's python-build-standalone) cannot start it.
+            versioned = runtime / "bin" / base_python.name
+            for link in (interpreter, versioned):
+                link.unlink()
+            versioned.symlink_to(base_python)
+            interpreter.symlink_to(versioned.name)
+            config = runtime / "pyvenv.cfg"
+            config.write_text(
+                "\n".join(
+                    f"home = {base_bin}"
+                    if line.startswith("home = ")
+                    else f"executable = {base_python}"
+                    if line.startswith("executable = ")
+                    else line
+                    for line in config.read_text().splitlines()
+                )
+                + "\n"
+            )
+        packages = (
+            runtime
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
         )
-    packages = (
-        runtime
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-    )
-    module = packages / "profile_auth_impl.py"
-    module.write_text("print('separate-runtime-token')\n")
-    bin_dir = tmp_path / "trusted-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "profile-auth"
-    executable.write_text(f"#!{interpreter}\nimport profile_auth_impl\n")
-    executable.chmod(0o500)
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    monkeypatch.chdir(workspace)
-    info = executable.stat()
-    pinned_executable = _TrustedExecutable(executable, (info.st_dev, info.st_ino))
-    monkeypatch.setattr(module_access, "_resolve_auth_executable", lambda: pinned_executable)
-    return interpreter, module, workspace
+        module = packages / "profile_auth_impl.py"
+        module.write_text("print('separate-runtime-token')\n")
+        bin_dir = tmp_path / "trusted-bin"
+        bin_dir.mkdir()
+        executable = bin_dir / "profile-auth"
+        executable.write_text(f"#!{interpreter}\nimport profile_auth_impl\n")
+        executable.chmod(0o500)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.chdir(workspace)
+        info = executable.stat()
+        pinned_executable = _TrustedExecutable(executable, (info.st_dev, info.st_ino))
+        monkeypatch.setattr(module_access, "_resolve_auth_executable", lambda: pinned_executable)
+        yield interpreter, module, workspace
+    finally:
+        os.umask(umask)
 
 
 def _profile_auth_access(env: dict[str, str] | None = None) -> ClaudeModelAccess:
