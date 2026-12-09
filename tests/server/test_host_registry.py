@@ -11,6 +11,7 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.host.frames import CAP_CODEX_PLAN_AT_LAUNCH, CAP_CODEX_SIDE_CHAT, HostHelloFrame
+from omnigent.host_capabilities import HostPlacement
 from omnigent.server.host_registry import HostRegistry, RunnerExitReports
 
 
@@ -652,7 +653,7 @@ def test_gateway_inference_is_reported_not_persisted() -> None:
     last report (a flap must not blank a known answer); a fresh registry — a
     restarted server — knows nothing until the host reconnects and re-reports.
     """
-    bare = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    bare = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"  # pragma: allowlist secret
     registry = HostRegistry()
     assert registry.gateway_inference(bare) is None
 
@@ -678,7 +679,7 @@ def test_gateway_inference_is_reported_not_persisted() -> None:
 
 def test_gateway_inference_returns_a_copy() -> None:
     """A caller mutating the returned map cannot corrupt the registry's copy."""
-    bare = "11223344556677889900aabbccddeeff"
+    bare = "11223344556677889900aabbccddeeff"  # pragma: allowlist secret
     registry = HostRegistry()
     reported = {"codex": True}
     registry.record_gateway_inference(bare, reported)
@@ -702,7 +703,7 @@ def test_legacy_prefixed_id_resolves_to_bare_registration() -> None:
     is offline" while ``GET /v1/hosts`` (DB-normalized) reported the
     host online.
     """
-    bare = "00112233445566778899aabbccddeeff"
+    bare = "00112233445566778899aabbccddeeff"  # pragma: allowlist secret
     prefixed = f"host_{bare}"
     dashed = str(uuid.UUID(bare))
 
@@ -786,6 +787,24 @@ def test_host_capabilities_are_cleared_on_deregister() -> None:
     assert registry.deregister("host_caps") is True
 
     assert registry.host_capabilities("host_caps") is None
+
+
+def test_host_placement_defaults_normalizes_and_clears() -> None:
+    """Unknown placement reads as auto; deregister forgets the report."""
+    registry = HostRegistry()
+    assert registry.host_placement("host_p") == HostPlacement("auto", None)
+    hello = _make_hello()
+    hello.placement, hello.max_load = "manual", 4.0
+    registry.register("host_p", FakeWebSocket(), hello, owner="alice")
+    assert registry.host_placement("host_p") == HostPlacement("manual", 4.0)
+
+    odd = _make_hello()
+    odd.placement = "sometimes"
+    registry.register("host_p", FakeWebSocket(), odd, owner="alice")
+    assert registry.host_placement("host_p") == HostPlacement("auto", None)
+
+    assert registry.deregister("host_p") is True
+    assert registry.host_placement("host_p") == HostPlacement("auto", None)
 
 
 def test_voice_capable_hosts_enforces_workspace_availability_owner_and_priority() -> None:

@@ -72,7 +72,7 @@ def _make_hello(
 
     :param version: Host version to report, e.g. ``"0.20.0"``.
 
-    :param commit: Source-install commit to report, e.g. ``"abc123def"``.
+    :param commit: Source-install commit to report, e.g. ``"abc1234"``.
     :param stale_adopted_runners: Adopted runners on another commit, e.g. ``2``.
 
     :param name: Human-readable host name.
@@ -240,8 +240,11 @@ async def test_list_hosts_returns_capabilities(
     """
     app, registry, host_store, _cs = host_api_app
     for host_id, tags in (
-        ("c1c07bfb42f687d53af44f018adebee1", ["tool:xcode", "os:macos", "bad tag"]),
-        ("c2c07bfb42f687d53af44f018adebee2", None),
+        (
+            "c1c07bfb42f687d53af44f018adebee1",
+            ["tool:xcode", "os:macos", "bad tag"],
+        ),  # pragma: allowlist secret
+        ("c2c07bfb42f687d53af44f018adebee2", None),  # pragma: allowlist secret
     ):
         host_store.upsert_on_connect(host_id, f"h-{host_id[:2]}", "local")
         registry.register(
@@ -262,6 +265,45 @@ async def test_list_hosts_returns_capabilities(
     assert by_id["c1c07bfb42f687d53af44f018adebee1"]["capabilities"] == ["os:macos", "tool:xcode"]
     assert by_id["c2c07bfb42f687d53af44f018adebee2"]["capabilities"] is None
     assert one.json()["capabilities"] == ["os:macos", "tool:xcode"]
+
+
+async def test_list_hosts_returns_placement_and_max_load(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """
+    A host's reported placement and max_load appear in list and get; a host
+    that reported none shows the defaults, auto with no load limit.
+    """
+    app, registry, host_store, _cs = host_api_app
+    for host_id, placement, max_load in (
+        ("d1c07bfb42f687d53af44f018adebee1", "manual", 6.0),  # pragma: allowlist secret
+        ("d2c07bfb42f687d53af44f018adebee2", None, None),  # pragma: allowlist secret
+    ):
+        host_store.upsert_on_connect(host_id, f"h-{host_id[:2]}", "local")
+        registry.register(
+            host_id,
+            type("FakeWS", (), {})(),
+            HostHelloFrame(
+                version="0.1.0",
+                frame_protocol_version=1,
+                name="h",
+                placement=placement,
+                max_load=max_load,
+            ),
+            owner="local",
+        )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get("/v1/hosts")
+        one = await client.get("/v1/hosts/d1c07bfb42f687d53af44f018adebee1")
+
+    assert listed.status_code == 200, listed.text
+    by_id = {h["host_id"]: h for h in listed.json()["hosts"]}
+    configured = by_id["d1c07bfb42f687d53af44f018adebee1"]
+    assert (configured["placement"], configured["max_load"]) == ("manual", 6.0)
+    unset = by_id["d2c07bfb42f687d53af44f018adebee2"]
+    assert (unset["placement"], unset["max_load"]) == ("auto", None)
+    assert (one.json()["placement"], one.json()["max_load"]) == ("manual", 6.0)
 
 
 async def test_list_hosts_returns_connected_host(
@@ -401,7 +443,7 @@ async def test_hosts_api_surfaces_version_and_commit(
     Without them nobody can tell from the server whether a deferred update ran.
     """
     app, registry, _hs, _cs = host_api_app
-    _comm = await _connect_host(app, registry, commit="abc123def")
+    _comm = await _connect_host(app, registry, commit="abc123def")  # pragma: allowlist secret
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         listing = await client.get("/v1/hosts")
@@ -409,7 +451,7 @@ async def test_hosts_api_surfaces_version_and_commit(
 
     for body in (listing.json()["hosts"][0], single.json()):
         assert body["version"] == "0.1.0-test"
-        assert body["commit"] == "abc123def"
+        assert body["commit"] == "abc123def"  # pragma: allowlist secret
 
 
 async def test_hosts_api_reports_stale_adopted_runners_and_refreshes_them(
@@ -654,14 +696,14 @@ async def test_hosts_api_surfaces_gateway_inference(
     assert single.json()["gateway_inference"] == {"claude-native": True, "codex": False}
 
 
-_TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
+_TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"  # pragma: allowlist secret
 
 
 @pytest.mark.parametrize(
     ("target_commit", "command", "host_commit", "expected_update"),
     [
         # The deploy sets no target: fork builds share one version, so no banner.
-        (None, "update-host.sh", "1a2b3c4d5", None),
+        (None, "update-host.sh", "1a2b3c4d5", None),  # pragma: allowlist secret
         # Same commit, full or abbreviated on either side.
         (_TARGET_COMMIT, "update-host.sh", "c25ddceb8", None),
         ("c25ddce", "update-host.sh", _TARGET_COMMIT, None),
@@ -669,11 +711,11 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
         (
             _TARGET_COMMIT,
             "update-host.sh",
-            "1a2b3c4d5",
+            "1a2b3c4d5",  # pragma: allowlist secret
             {
-                "current": "1a2b3c4d5",
+                "current": "1a2b3c4d5",  # pragma: allowlist secret
                 "target": "c25ddceb8",
-                "current_label": "1a2b3c4d5",
+                "current_label": "1a2b3c4d5",  # pragma: allowlist secret
                 "target_label": "c25ddceb8",
                 "command": "update-host.sh",
                 "can_update": False,
@@ -701,11 +743,11 @@ _TARGET_COMMIT = "c25ddceb8b1d9e87baa033a18a77df1b7ed68a97"
         (
             _TARGET_COMMIT,
             None,
-            "1a2b3c4d5",
+            "1a2b3c4d5",  # pragma: allowlist secret
             {
-                "current": "1a2b3c4d5",
+                "current": "1a2b3c4d5",  # pragma: allowlist secret
                 "target": "c25ddceb8",
-                "current_label": "1a2b3c4d5",
+                "current_label": "1a2b3c4d5",  # pragma: allowlist secret
                 "target_label": "c25ddceb8",
                 "command": None,
                 "can_update": False,
@@ -767,7 +809,7 @@ async def test_hosts_api_update_reports_whether_a_restart_keeps_runners(
         app,
         registry,
         capabilities=[CAP_KEEPS_RUNNERS_ON_RESTART] if keeps_runners else [],
-        commit="1a2b3c4d5",
+        commit="1a2b3c4d5",  # pragma: allowlist secret
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         listing = await client.get("/v1/hosts")
@@ -803,7 +845,9 @@ async def test_hosts_api_update_lists_what_changed_when_a_changelog_is_baked(
     monkeypatch.setenv("OMNIGENT_DEPLOY_COMMIT", _TARGET_COMMIT)
     monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
     app, registry, _hs, _cs = host_api_app
-    _comm = await _connect_host(app, registry, commit="1a2b3c4d5")  # keep the tunnel open
+    _comm = await _connect_host(
+        app, registry, commit="1a2b3c4d5"
+    )  # keep the tunnel open  # pragma: allowlist secret
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
     assert body["update"]["changes"] == {
@@ -1434,9 +1478,13 @@ async def test_list_hosts_filters_by_owner(
     """
     _app, _reg, host_store, _cs = multi_user_app
     host_store.upsert_on_connect(
-        "f54bb9272002938a3a934bfcb6bb228a", "alice-laptop", "alice@test.com"
+        "f54bb9272002938a3a934bfcb6bb228a",
+        "alice-laptop",
+        "alice@test.com",  # pragma: allowlist secret
     )
-    host_store.upsert_on_connect("774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com")
+    host_store.upsert_on_connect(
+        "774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com"
+    )  # pragma: allowlist secret
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
         # Alice sees only her host.
@@ -1474,7 +1522,9 @@ async def test_get_host_403_wrong_owner(
     """
     _app, _reg, host_store, _cs = multi_user_app
     host_store.upsert_on_connect(
-        "294391bc835cde1130ef2a02dcd2b7b3", "alice-laptop", "alice@test.com"
+        "294391bc835cde1130ef2a02dcd2b7b3",
+        "alice-laptop",
+        "alice@test.com",  # pragma: allowlist secret
     )
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
@@ -1553,12 +1603,14 @@ async def test_launch_runner_403_wrong_owner(
     """
     _app, registry, host_store, conv_store = multi_user_app
     host_store.upsert_on_connect(
-        "a20f57f124c33161e2e17a8998af5b1f", "alice-laptop", "alice@test.com"
+        "a20f57f124c33161e2e17a8998af5b1f",
+        "alice-laptop",
+        "alice@test.com",  # pragma: allowlist secret
     )
     from omnigent.host.frames import HostHelloFrame
 
     registry.register(
-        "a20f57f124c33161e2e17a8998af5b1f",
+        "a20f57f124c33161e2e17a8998af5b1f",  # pragma: allowlist secret
         type(
             "FakeWS",
             (),
@@ -1775,9 +1827,13 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
 
     # Alice owns an online host and a session.
     host_store.upsert_on_connect(
-        "f54bb9272002938a3a934bfcb6bb228a", "alice-laptop", "alice@test.com"
+        "f54bb9272002938a3a934bfcb6bb228a",
+        "alice-laptop",
+        "alice@test.com",  # pragma: allowlist secret
     )
-    _register_fake_host(registry, "f54bb9272002938a3a934bfcb6bb228a", "alice@test.com")
+    _register_fake_host(
+        registry, "f54bb9272002938a3a934bfcb6bb228a", "alice@test.com"
+    )  # pragma: allowlist secret
     conv = conv_store.create_conversation(agent_id=None)
     perm.ensure_user("alice@test.com")
     perm.grant("alice@test.com", conv.id, LEVEL_OWNER)
@@ -1813,8 +1869,12 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
 
     # Bob owns his own host but targets Alice's SESSION → 404. Blocks
     # the launch_runner session-hijack (binding her session to his runner).
-    host_store.upsert_on_connect("774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com")
-    _register_fake_host(registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com")
+    host_store.upsert_on_connect(
+        "774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com"
+    )  # pragma: allowlist secret
+    _register_fake_host(
+        registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com"
+    )  # pragma: allowlist secret
     with pytest.raises(HTTPException) as exc:
         resolve_host_launch(
             user_id="bob@test.com",
@@ -1836,8 +1896,10 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
     assert exc.value.status_code == 404
 
     # Host known but offline (in the store, no live connection) → 409.
-    host_store.upsert_on_connect("3d9665477127e41f42de3f4109418173", "alice-old", "alice@test.com")
-    host_store.set_offline("3d9665477127e41f42de3f4109418173")
+    host_store.upsert_on_connect(
+        "3d9665477127e41f42de3f4109418173", "alice-old", "alice@test.com"
+    )  # pragma: allowlist secret
+    host_store.set_offline("3d9665477127e41f42de3f4109418173")  # pragma: allowlist secret
     with pytest.raises(OmnigentError) as exc:
         resolve_host_launch(
             user_id="alice@test.com",
@@ -1860,8 +1922,12 @@ async def test_launch_runner_rejects_other_users_session(
     perm = app.state.permission_store
 
     # Bob's own, online host.
-    host_store.upsert_on_connect("774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com")
-    _register_fake_host(registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com")
+    host_store.upsert_on_connect(
+        "774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com"
+    )  # pragma: allowlist secret
+    _register_fake_host(
+        registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com"
+    )  # pragma: allowlist secret
 
     # Alice's session (owned by Alice).
     conv = conv_store.create_conversation(agent_id=None)
@@ -1902,7 +1968,9 @@ async def test_failed_connect_does_not_offline_another_users_host(
 
     # Alice's host is registered and online.
     host_store.upsert_on_connect(
-        "be2a05c6f9530d33276f7c4b34bc39ad", "alice-laptop", "alice@test.com"
+        "be2a05c6f9530d33276f7c4b34bc39ad",
+        "alice-laptop",
+        "alice@test.com",  # pragma: allowlist secret
     )
     before = host_store.get_host("be2a05c6f9530d33276f7c4b34bc39ad")
     assert before is not None
@@ -2352,7 +2420,7 @@ async def test_update_now_targets_the_minimum_version_without_a_deploy_commit(
         registry,
         _UPDATER_HOST_ID,
         capabilities=[CAP_SELF_UPDATE],
-        commit="1a2b3c4d5",
+        commit="1a2b3c4d5",  # pragma: allowlist secret
         version="0.20.0",
     )
 
@@ -2420,7 +2488,7 @@ async def test_update_now_refused_on_another_users_host(
             frame_protocol_version=1,
             name="alice-laptop",
             capabilities=[CAP_SELF_UPDATE],
-            commit="1a2b3c4d5",
+            commit="1a2b3c4d5",  # pragma: allowlist secret
         ),
         owner="alice@test.com",
     )
@@ -2434,7 +2502,7 @@ async def test_update_now_refused_on_another_users_host(
     assert registry.update_progress(_UPDATER_HOST_ID) is None
 
 
-@pytest.mark.parametrize("host_commit", ["1a2b3c4d5", "c25ddceb8"])
+@pytest.mark.parametrize("host_commit", ["1a2b3c4d5", "c25ddceb8"])  # pragma: allowlist secret
 async def test_update_progress_ends_when_host_reconnects(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
     monkeypatch: pytest.MonkeyPatch,
@@ -2476,7 +2544,11 @@ async def test_update_progress_failure_names_the_hosts_release_version(
         json.dumps(
             {
                 "commits": [
-                    {"sha": "1a2b3c4d5ffff", "title": "fix: a", "version": "v0.24.0-mine.79"}
+                    {
+                        "sha": "1a2b3c4d5ffff",
+                        "title": "fix: a",
+                        "version": "v0.24.0-mine.79",
+                    }  # pragma: allowlist secret
                 ]
             }
         ),
@@ -2497,5 +2569,5 @@ async def test_update_progress_failure_names_the_hosts_release_version(
     update = (await _updater_host_listing(app))["update"]
     assert update["progress"]["state"] == "failed"
     assert "still runs v0.24.0-mine.79" in update["progress"]["message"]
-    assert update["current"] == "1a2b3c4d5"
+    assert update["current"] == "1a2b3c4d5"  # pragma: allowlist secret
     assert update["current_label"] == "v0.24.0-mine.79"

@@ -204,6 +204,7 @@ from omnigent.host.session_slice import (
 )
 from omnigent.host.text_file import HostTextFileError, read_text_file
 from omnigent.host.voice import HostVoiceManager, probe_codex_voice_availability
+from omnigent.host_capabilities import HostPlacement, load_host_placement
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -1577,6 +1578,7 @@ class HostProcess:
         session_slice: SessionSliceLaunch | None = None,
         config_path: Path | None = None,
         default_agent: str | None = None,
+        placement: HostPlacement | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1812,6 +1814,9 @@ class HostProcess:
         self._lifecycle_lock = lifecycle_lock
         self._keep_runners_on_restart = keep_runners_on_restart
         self._default_agent = default_agent
+        # Last valid ``host.placement``/``host.max_load``: a reconnect re-reads the
+        # config and keeps this one when the edit is invalid.
+        self._placement = placement or HostPlacement()
         # Runners on disk, so the next daemon for this target can adopt them.
         self._runner_registry = (
             RunnerRegistry(runner_registry_path(lifecycle_lock.target))
@@ -6543,6 +6548,18 @@ class HostProcess:
             _logger.warning("Ignoring host.capabilities: %s", exc)
             return [detected_os_tag()]
 
+    def _host_placement(self) -> HostPlacement:
+        """``host.placement`` and ``host.max_load``, re-read on each connect.
+
+        An invalid edit is logged and the last valid settings kept, so a typo
+        cannot flip a ``manual`` host to ``auto`` or take it offline.
+        """
+        try:
+            self._placement = load_host_placement(self._config_path)
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            _logger.error("Keeping host.placement=%s: %s", self._placement.placement, exc)
+        return self._placement
+
     async def _serve_frames(
         self, ws: websockets.asyncio.client.ClientConnection, *, connection_id: str | None = None
     ) -> None:
@@ -6565,6 +6582,7 @@ class HostProcess:
                 _tel_install_id = _get_install_id()
         except Exception:  # noqa: BLE001
             pass
+        placement = await asyncio.to_thread(self._host_placement)
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -6591,6 +6609,8 @@ class HostProcess:
             home_dir=str(Path.home()),
             default_agent=self._default_agent,
             voice_available=self._voice_available,
+            placement=placement.placement,
+            max_load=placement.max_load,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7494,6 +7514,7 @@ def _serve_host_until_exit(
         identity = load_or_create_host_identity(path)
         keep_runners_on_restart = load_keep_runners_on_restart(path)
         default_agent = load_default_agent(path)
+        placement = load_host_placement(path)
         session_slice = load_session_slice_config(path)
     except ValueError as exc:
         crash_reporting.report_host_exit(
@@ -7588,6 +7609,7 @@ def _serve_host_until_exit(
         session_slice=activate_session_slice(session_slice),
         config_path=path,
         default_agent=default_agent,
+        placement=placement,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:

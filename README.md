@@ -747,6 +747,28 @@ start with no `needs` behaves as before. A cloud sandbox kind declares its own
 set in `cloud_kind_capabilities` of `GET /v1/info`, e.g.
 `{"claude-cloud": ["os:linux"]}`.
 
+#### Host placement and load limit
+
+Two more keys tell a scheduler how to treat a host. Omnigent itself only
+validates and reports them; it does not place work by them.
+
+```yaml
+host:
+  placement: manual   # auto (default) or manual
+  max_load: 6         # positive number; unset means no limit
+```
+
+- `placement: auto` means a scheduler may pick this host. `manual` means only
+  sessions started on it by name, e.g. a laptop you are working on.
+- `max_load` is the load above which a scheduler should not add work. Compare it
+  with `resources.load_1m` on the same host.
+
+The daemon refuses to start when either value is invalid. On a reconnect it
+reads the file again; an invalid edit is logged and the last valid values are
+kept, so a typo cannot turn a `manual` host into an `auto` one. `GET /v1/hosts`
+and `sys_host_list` return `placement` and `max_load`; a host with no report on
+this replica shows `auto` and `null`.
+
 > [!TIP]
 > On your own network you don't need a deploy. Open your machine's LAN
 > address on your phone (e.g. `http://192.168.x.x:6767`).
