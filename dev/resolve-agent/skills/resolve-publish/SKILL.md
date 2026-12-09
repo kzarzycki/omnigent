@@ -178,7 +178,7 @@ Once the set is genuinely green:
 4. **Open a ready-for-review PR** with `gh pr create`, unless the draft proposal
    exception above applies. Automated review runs on ready PRs. Create
    `.omnigent/` if needed. If the target repository provides
-   `.github/pull_request_template.md`, copy it to
+   `.github/PULL_REQUEST_TEMPLATE.md`, copy it to
    `.omnigent/pr-body.md` and edit that file. Otherwise create
    `.omnigent/pr-body.md` with concise **Related issue**, **Summary**, and **Test
    Plan** sections. Pass the finished file to `gh pr create --body-file
