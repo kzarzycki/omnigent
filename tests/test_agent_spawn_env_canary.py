@@ -26,17 +26,17 @@ from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 # Families that must never reach a vendor CLI unless the spec asks for them.
 # One planted value per family, all distinct so a failure names the leak.
 CANARY_SECRETS = {
-    "AWS_SECRET_ACCESS_KEY": "canary-aws",
+    "AWS_SECRET_ACCESS_KEY": "canary-aws",  # pragma: allowlist secret
     "AWS_SESSION_TOKEN": "canary-aws-session",
     "DATABRICKS_TOKEN": "canary-databricks",
     "DATABRICKS_CONFIG_PROFILE": "canary-databricks-profile",
-    "ANTHROPIC_API_KEY": "canary-anthropic",
-    "GEMINI_API_KEY": "canary-gemini",
+    "ANTHROPIC_API_KEY": "canary-anthropic",  # pragma: allowlist secret
+    "GEMINI_API_KEY": "canary-gemini",  # pragma: allowlist secret
     "GITHUB_TOKEN": "canary-github",
     "GLAB_TOKEN": "canary-glab",
     "GITLAB_TOKEN": "canary-gitlab",
     "SLACK_BOT_TOKEN": "canary-slack",
-    "OPENROUTER_API_KEY": "canary-openrouter",
+    "OPENROUTER_API_KEY": "canary-openrouter",  # pragma: allowlist secret
     "PYTHON_KEYRING_BACKEND": "test_keyring_backend.FileKeyring",
 }
 
@@ -255,7 +255,7 @@ def test_forwarded_session_names_cannot_admit_runner_secrets_or_desktop_session(
         "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": "binding-secret",
         "omnigent_runner_initial_auth_token": "initial-secret",
         "XDG_RUNTIME_DIR": "/run/user/1000",
-        "OPENAI_API_KEY": "developer-key",
+        "OPENAI_API_KEY": "developer-key",  # pragma: allowlist secret
         "ARCATERM_CAPABILITY": "capability-for-pane-1",
     }
 
@@ -343,10 +343,14 @@ def test_a_harness_still_sees_its_own_family(hostile_env):
 
 def test_kimi_keeps_its_documented_ambient_auth(hostile_env):
     """kimi's docstring deliberately wants ambient KIMI_*; scoping must preserve it."""
-    src = {**hostile_env, "KIMI_API_KEY": "kimi-real", "MOONSHOT_API_KEY": "ms-real"}
+    src = {
+        **hostile_env,
+        "KIMI_API_KEY": "kimi-real",  # pragma: allowlist secret
+        "MOONSHOT_API_KEY": "ms-real",  # pragma: allowlist secret
+    }  # pragma: allowlist secret
     env = clean_agent_env(allow_prefixes=HARNESS_PREFIXES["kimi"], source=src)
-    assert env["KIMI_API_KEY"] == "kimi-real"
-    assert env["MOONSHOT_API_KEY"] == "ms-real"
+    assert env["KIMI_API_KEY"] == "kimi-real"  # pragma: allowlist secret
+    assert env["MOONSHOT_API_KEY"] == "ms-real"  # pragma: allowlist secret
     assert "ANTHROPIC_API_KEY" not in env
 
 
@@ -355,13 +359,13 @@ def test_env_passthrough_is_the_documented_escape_hatch(hostile_env):
     without = clean_agent_env(source=hostile_env)
     assert "GEMINI_API_KEY" not in without
     with_pt = clean_agent_env(extra_allowed=("GEMINI_API_KEY",), source=hostile_env)
-    assert with_pt["GEMINI_API_KEY"] == "canary-gemini"
+    assert with_pt["GEMINI_API_KEY"] == "canary-gemini"  # pragma: allowlist secret
 
 
 @pytest.mark.parametrize("harness", sorted(SPAWN_ENV_BUILDERS))
 def test_real_builder_honors_operator_passthrough(harness, hostile_env, monkeypatch):
     named = {
-        "XAI_API_KEY": "canary-xai",
+        "XAI_API_KEY": "canary-xai",  # pragma: allowlist secret
         "GITHUB_TOKEN": "canary-github",
         "GIT_TOKEN": "declared-git",
         "GIT_USERNAME": "git-user",
@@ -377,7 +381,7 @@ def test_real_builder_honors_operator_passthrough(harness, hostile_env, monkeypa
             **hostile_env,
             **named,
             **protected,
-            "OPENAI_API_KEY": "canary-openai",
+            "OPENAI_API_KEY": "canary-openai",  # pragma: allowlist secret
             "OMNIGENT_RUNNER_ENV_PASSTHROUGH": ",".join([*named, *protected, "OPENAI_API_KEY"]),
         },
     )
@@ -400,7 +404,7 @@ def test_operator_passthrough_uses_exact_names_from_source(monkeypatch):
         "key": "different-case",
         "EMPTY": "",
         "FROM_SPEC": "declared",
-        "AMBIENT_SECRET": "unlisted",
+        "AMBIENT_SECRET": "unlisted",  # pragma: allowlist secret
         **dict.fromkeys(RUNNER_AUTH_SECRET_ENV_VARS, "canary-runner-auth"),
     }
     before = dict(source)
@@ -413,7 +417,11 @@ def test_operator_passthrough_uses_exact_names_from_source(monkeypatch):
 
 def test_deny_exact_beats_a_matching_prefix(hostile_env):
     """codex strips OPENAI_API_KEY despite allowing the OPENAI_ prefix."""
-    src = {**hostile_env, "OPENAI_API_KEY": "sk-dev", "OPENAI_BASE_URL": "https://x"}
+    src = {
+        **hostile_env,
+        "OPENAI_API_KEY": "sk-dev",  # pragma: allowlist secret
+        "OPENAI_BASE_URL": "https://x",
+    }  # pragma: allowlist secret
     env = clean_agent_env(allow_prefixes=("OPENAI_",), deny_exact=("OPENAI_API_KEY",), source=src)
     assert "OPENAI_API_KEY" not in env
     assert env["OPENAI_BASE_URL"] == "https://x"
@@ -428,13 +436,13 @@ def test_codex_passes_service_principal_m2m_credentials(hostile_env):
     src = {
         **hostile_env,
         "DATABRICKS_CLIENT_ID": "sp-app-id",
-        "DATABRICKS_CLIENT_SECRET": "sp-secret",
+        "DATABRICKS_CLIENT_SECRET": "sp-secret",  # pragma: allowlist secret
     }
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("os.environ", src)
         env = _clean_codex_env()
     assert env["DATABRICKS_CLIENT_ID"] == "sp-app-id"
-    assert env["DATABRICKS_CLIENT_SECRET"] == "sp-secret"
+    assert env["DATABRICKS_CLIENT_SECRET"] == "sp-secret"  # pragma: allowlist secret
     assert "DATABRICKS_CONFIG_PROFILE" not in env
     assert "DATABRICKS_TOKEN" not in env
 
@@ -446,11 +454,24 @@ def test_source_is_never_mutated(hostile_env):
 
 
 def test_base_does_not_include_identity_vars():
-    """USER/LOGNAME/SHELL/TZ stay per-harness: pi passes them, codex does not,
-    and the shared base must not silently widen codex's set."""
+    """USER/LOGNAME/SHELL/TZ stay per-harness: the shared base must not widen
+    every harness's set (codex sets USER/LOGNAME itself, pi passes them)."""
     for name in ("USER", "LOGNAME", "SHELL", "TZ"):
         assert name not in BASE_ALLOW_EXACT
     assert not any(p in BASE_ALLOW_PREFIXES for p in ("AWS_", "DATABRICKS_", "OPENAI_"))
+
+
+def test_codex_gets_user_and_logname_equal_to_the_account_name(monkeypatch):
+    """Without them Codex invents LOGNAME=root, so every tool it runs misnames the user."""
+    import os
+    import pwd
+
+    account = pwd.getpwuid(os.getuid()).pw_name
+    monkeypatch.setenv("LOGNAME", "someone-else")
+    monkeypatch.delenv("USER", raising=False)
+    env = _codex_spawn_env()
+    assert env["USER"] == account
+    assert env["LOGNAME"] == account
 
 
 def test_declared_passthrough_tolerates_a_missing_chain():
@@ -470,7 +491,10 @@ def test_acp_agent_declaration_passes_only_what_it_names(hostile_env, monkeypatc
     """
     from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 
-    monkeypatch.setattr("os.environ", {**hostile_env, "XAI_API_KEY": "declared-and-wanted"})
+    monkeypatch.setattr(
+        "os.environ",
+        {**hostile_env, "XAI_API_KEY": "declared-and-wanted"},  # pragma: allowlist secret
+    )  # pragma: allowlist secret
     ex = AcpExecutor(
         AcpAgentConfig(command="agent stdio", name="Grok", env_passthrough=("XAI_API_KEY",))
     )
