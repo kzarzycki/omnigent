@@ -474,6 +474,11 @@ _UNKNOWN_COMMAND_REJECTION_PREFIX = "Unknown command: "
 # Claude Code collapses large pastes into this placeholder in the
 # input box instead of rendering the text itself.
 _PASTED_PLACEHOLDER_PREFIX = "[Pasted text"
+# Typed slash commands go out in bursts this long, a gap apart: Claude Code reads
+# one burst of over 800 characters as a paste (measured on 2.1.340), and a busy
+# TUI reading several queued bursts at once still stays under that.
+_TYPED_BURST_CHARS = 128
+_TYPED_BURST_GAP_S = 0.05
 # Hint Claude Code shows in the empty input box while a submitted message is queued.
 _QUEUED_MESSAGE_HINT = "Press up to edit queued messages"
 # How many characters of the draft's first line to use when checking
@@ -6293,8 +6298,7 @@ def inject_slash_command(
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does
     # not interrupt an in-flight generation.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-    # ``-l`` pastes ``/`` and spaces literally; trailing Enter submits.
-    _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, command)
+    _type_literal(socket_path, tmux_target, command)
     # Same delivery hazards as inject_user_message: a coalesced or dropped
     # Enter leaves the command drafted while the persisted session value
     # claims it applied. Wait for the command to render, submit, verify it
@@ -6309,6 +6313,13 @@ def inject_slash_command(
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+    if draft_seen and _draft_opens_with_paste(pane):
+        # The command's start became a paste, so Enter would send it as a prompt.
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+        raise RuntimeError(
+            "Claude Code took the slash command as pasted text, which it would send as a "
+            "prompt. The command was not delivered."
+        )
     time.sleep(_PASTE_SETTLE_S)
     if has_pending_user_prompt(bridge_dir):
         raise ClaudeUserPromptPending(
@@ -6332,6 +6343,44 @@ def inject_slash_command(
             )
     if dialog_hint is not None:
         _confirm_tui_dialog(socket_path, tmux_target, hint=dialog_hint, bridge_dir=bridge_dir)
+
+
+def _draft_opens_with_paste(pane: str) -> bool:
+    """
+    Return whether the input box's draft starts with a ``[Pasted text`` placeholder.
+
+    Claude Code runs a slash command only from a draft that starts with it; a
+    placeholder later in the draft expands on submit (measured on 2.1.340), and
+    the command's own text may mention the placeholder.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: ``True`` when the draft opens with a collapsed paste.
+    """
+    rows = _composer_rows(pane)
+    if not rows or _CLAUDE_PROMPT_GLYPH not in rows[0]:
+        return False
+    draft = "\n".join([rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *rows[1:]])
+    return draft.lstrip().startswith(_PASTED_PLACEHOLDER_PREFIX)
+
+
+def _type_literal(socket_path: str, tmux_target: str, text: str) -> None:
+    """
+    Type *text* into the pane as keystrokes, in bursts Claude Code reads as typing.
+
+    Claude Code takes one stdin read of more than 800 characters as a paste and
+    collapses it into a ``[Pasted text #N]`` placeholder, so a long ``/compact
+    <focus>`` sent in one ``send-keys`` would be submitted as a prompt.
+    ``-l`` sends ``/`` and spaces literally.
+
+    :param socket_path: tmux socket, e.g. ``"/tmp/omnigent-terminal-abc/tmux.sock"``.
+    :param tmux_target: Pane target, e.g. ``"claude:0.0"``.
+    :param text: Single-line text, e.g. ``"/compact keep the open PRs"``.
+    """
+    for start in range(0, len(text), _TYPED_BURST_CHARS):
+        if start:
+            time.sleep(_TYPED_BURST_GAP_S)
+        burst = text[start : start + _TYPED_BURST_CHARS]
+        _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, burst)
 
 
 def _confirm_tui_dialog(
