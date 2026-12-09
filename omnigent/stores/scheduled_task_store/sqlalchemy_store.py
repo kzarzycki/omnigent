@@ -1036,7 +1036,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             session.flush()
             return _run_to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "insert_task_run", write)
+        result = run_write_transaction(self._session_immediate, "insert_task_run", write)
+        self._run_finished(result)
+        return result
 
     def list_inbox_failures(
         self,
@@ -1226,7 +1228,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             _purge_finished_deleted_task(session, task, row)
             return result
 
-        return run_write_transaction(self._session_immediate, "update_task_run", write)
+        result = run_write_transaction(self._session_immediate, "update_task_run", write)
+        self._run_finished(result)
+        return result
 
     def has_active_run(self, scheduled_task_id: str, conversation_id: str) -> bool:
         """Whether the task has a ``starting`` or ``running`` run in a conversation."""
@@ -1909,7 +1913,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             _purge_finished_deleted_task(session, task, row)
             return result
 
-        return run_write_transaction(self._session_immediate, "finish_startup", write)
+        result = run_write_transaction(self._session_immediate, "finish_startup", write)
+        self._run_finished(result)
+        return result
 
     def hand_back_timer_firing(
         self, run: ScheduledTaskRun, *, now: Callable[[], float], host_id: str

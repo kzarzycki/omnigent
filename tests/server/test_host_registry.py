@@ -907,3 +907,32 @@ async def test_voice_rpcs_and_events_fail_on_host_replacement_and_deregister() -
     closed_event2 = events_q2.get_nowait()
     assert closed_event2.voice_id == "v2"
     assert closed_event2.event == "closed"
+
+
+@pytest.mark.parametrize(
+    ("checks_enabled", "saved", "refused"),
+    [(False, "g1", False), (False, None, False), (True, "g1", True), (False, "g2", True)],
+    ids=["sso-saved-generation", "sso-none", "accounts", "other-registration"],
+)
+def test_send_text_to_host_connected_without_generation(
+    checks_enabled: bool, saved: str | None, refused: bool
+) -> None:
+    """A host connected over SSO has no generation; only accounts mode reads that as revoked."""
+    from omnigent.db.account_authority import account_authority_scope, account_checks_scope
+    from omnigent.server.host_registry import host_owner_scope
+
+    registry = HostRegistry()
+    conn = registry.register("host_ggg", FakeWebSocket(), _make_hello(), owner="alice")
+    if saved == "g2":
+        conn.account_generation = "g1"
+    with (
+        account_checks_scope(checks_enabled),
+        account_authority_scope("alice", saved),
+        host_owner_scope("alice", saved),
+    ):
+        if refused:
+            with pytest.raises(ConnectionError, match="account ownership changed"):
+                registry.send_text(conn, "{}")
+        else:
+            registry.send_text(conn, "{}")
+            assert conn.outbound_queue.get_nowait().data == "{}"
