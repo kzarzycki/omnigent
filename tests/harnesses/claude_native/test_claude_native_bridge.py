@@ -15392,6 +15392,8 @@ def test_a_slash_command_that_mentions_a_paste_placeholder_still_runs(
         (_composer_pane("/compact keep the plan [Pasted text #1]"), False),
         (_composer_pane("/compact keep the [Pasted text #1] issue"), False),
         (_IDLE_PANE, False),
+        ("  [Pasted text #1] in a transcript line, no input box\n", False),
+        ("", False),
     ],
 )
 def test_only_a_paste_in_place_of_the_commands_start_counts_as_collapsed(
