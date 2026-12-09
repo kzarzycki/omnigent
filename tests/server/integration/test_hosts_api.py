@@ -241,9 +241,9 @@ async def test_list_hosts_returns_capabilities(
     app, registry, host_store, _cs = host_api_app
     for host_id, tags in (
         (
-            "c1c07bfb42f687d53af44f018adebee1",
+            "c1c07bfb42f687d53af44f018adebee1",  # pragma: allowlist secret
             ["tool:xcode", "os:macos", "bad tag"],
-        ),  # pragma: allowlist secret
+        ),
         ("c2c07bfb42f687d53af44f018adebee2", None),  # pragma: allowlist secret
     ):
         host_store.upsert_on_connect(host_id, f"h-{host_id[:2]}", "local")
@@ -846,8 +846,10 @@ async def test_hosts_api_update_lists_what_changed_when_a_changelog_is_baked(
     monkeypatch.setenv("OMNIGENT_DEPLOY_CHANGELOG", str(changelog))
     app, registry, _hs, _cs = host_api_app
     _comm = await _connect_host(
-        app, registry, commit="1a2b3c4d5"
-    )  # keep the tunnel open  # pragma: allowlist secret
+        app,
+        registry,
+        commit="1a2b3c4d5",  # pragma: allowlist secret
+    )  # keep the tunnel open
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         body = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
     assert body["update"]["changes"] == {
@@ -1478,13 +1480,15 @@ async def test_list_hosts_filters_by_owner(
     """
     _app, _reg, host_store, _cs = multi_user_app
     host_store.upsert_on_connect(
-        "f54bb9272002938a3a934bfcb6bb228a",
+        "f54bb9272002938a3a934bfcb6bb228a",  # pragma: allowlist secret
         "alice-laptop",
-        "alice@test.com",  # pragma: allowlist secret
+        "alice@test.com",
     )
     host_store.upsert_on_connect(
-        "774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com"
-    )  # pragma: allowlist secret
+        "774d8c150c0060ddb61a91b23b64a0d0",  # pragma: allowlist secret
+        "bob-laptop",
+        "bob@test.com",
+    )
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
         # Alice sees only her host.
@@ -1522,9 +1526,9 @@ async def test_get_host_403_wrong_owner(
     """
     _app, _reg, host_store, _cs = multi_user_app
     host_store.upsert_on_connect(
-        "294391bc835cde1130ef2a02dcd2b7b3",
+        "294391bc835cde1130ef2a02dcd2b7b3",  # pragma: allowlist secret
         "alice-laptop",
-        "alice@test.com",  # pragma: allowlist secret
+        "alice@test.com",
     )
 
     async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
@@ -1603,9 +1607,9 @@ async def test_launch_runner_403_wrong_owner(
     """
     _app, registry, host_store, conv_store = multi_user_app
     host_store.upsert_on_connect(
-        "a20f57f124c33161e2e17a8998af5b1f",
+        "a20f57f124c33161e2e17a8998af5b1f",  # pragma: allowlist secret
         "alice-laptop",
-        "alice@test.com",  # pragma: allowlist secret
+        "alice@test.com",
     )
     from omnigent.host.frames import HostHelloFrame
 
@@ -1827,13 +1831,15 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
 
     # Alice owns an online host and a session.
     host_store.upsert_on_connect(
-        "f54bb9272002938a3a934bfcb6bb228a",
+        "f54bb9272002938a3a934bfcb6bb228a",  # pragma: allowlist secret
         "alice-laptop",
-        "alice@test.com",  # pragma: allowlist secret
+        "alice@test.com",
     )
     _register_fake_host(
-        registry, "f54bb9272002938a3a934bfcb6bb228a", "alice@test.com"
-    )  # pragma: allowlist secret
+        registry,
+        "f54bb9272002938a3a934bfcb6bb228a",  # pragma: allowlist secret
+        "alice@test.com",
+    )
     conv = conv_store.create_conversation(agent_id=None)
     perm.ensure_user("alice@test.com")
     perm.grant("alice@test.com", conv.id, LEVEL_OWNER)
@@ -1870,11 +1876,15 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
     # Bob owns his own host but targets Alice's SESSION → 404. Blocks
     # the launch_runner session-hijack (binding her session to his runner).
     host_store.upsert_on_connect(
-        "774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com"
-    )  # pragma: allowlist secret
+        "774d8c150c0060ddb61a91b23b64a0d0",  # pragma: allowlist secret
+        "bob-laptop",
+        "bob@test.com",
+    )
     _register_fake_host(
-        registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com"
-    )  # pragma: allowlist secret
+        registry,
+        "774d8c150c0060ddb61a91b23b64a0d0",  # pragma: allowlist secret
+        "bob@test.com",
+    )
     with pytest.raises(HTTPException) as exc:
         resolve_host_launch(
             user_id="bob@test.com",
@@ -1897,8 +1907,10 @@ async def test_resolve_host_launch_enforces_host_and_session_ownership(
 
     # Host known but offline (in the store, no live connection) → 409.
     host_store.upsert_on_connect(
-        "3d9665477127e41f42de3f4109418173", "alice-old", "alice@test.com"
-    )  # pragma: allowlist secret
+        "3d9665477127e41f42de3f4109418173",  # pragma: allowlist secret
+        "alice-old",
+        "alice@test.com",
+    )
     host_store.set_offline("3d9665477127e41f42de3f4109418173")  # pragma: allowlist secret
     with pytest.raises(OmnigentError) as exc:
         resolve_host_launch(
@@ -1923,11 +1935,15 @@ async def test_launch_runner_rejects_other_users_session(
 
     # Bob's own, online host.
     host_store.upsert_on_connect(
-        "774d8c150c0060ddb61a91b23b64a0d0", "bob-laptop", "bob@test.com"
-    )  # pragma: allowlist secret
+        "774d8c150c0060ddb61a91b23b64a0d0",  # pragma: allowlist secret
+        "bob-laptop",
+        "bob@test.com",
+    )
     _register_fake_host(
-        registry, "774d8c150c0060ddb61a91b23b64a0d0", "bob@test.com"
-    )  # pragma: allowlist secret
+        registry,
+        "774d8c150c0060ddb61a91b23b64a0d0",  # pragma: allowlist secret
+        "bob@test.com",
+    )
 
     # Alice's session (owned by Alice).
     conv = conv_store.create_conversation(agent_id=None)
@@ -1968,9 +1984,9 @@ async def test_failed_connect_does_not_offline_another_users_host(
 
     # Alice's host is registered and online.
     host_store.upsert_on_connect(
-        "be2a05c6f9530d33276f7c4b34bc39ad",
+        "be2a05c6f9530d33276f7c4b34bc39ad",  # pragma: allowlist secret
         "alice-laptop",
-        "alice@test.com",  # pragma: allowlist secret
+        "alice@test.com",
     )
     before = host_store.get_host("be2a05c6f9530d33276f7c4b34bc39ad")
     assert before is not None
@@ -2545,10 +2561,10 @@ async def test_update_progress_failure_names_the_hosts_release_version(
             {
                 "commits": [
                     {
-                        "sha": "1a2b3c4d5ffff",
+                        "sha": "1a2b3c4d5ffff",  # pragma: allowlist secret
                         "title": "fix: a",
                         "version": "v0.24.0-mine.79",
-                    }  # pragma: allowlist secret
+                    }
                 ]
             }
         ),
