@@ -121,7 +121,7 @@ Use `just` for common tasks; run `just --list` for grouped recipes.
 ## Pull requests
 
 When you open a pull request, fill in the repo's PR template at
-`.github/pull_request_template.md` (case-sensitive on Linux — note the lowercase
+`.github/PULL_REQUEST_TEMPLATE.md` (case-sensitive on Linux — note the uppercase
 filename). Keep every section and checkbox row so reviewers can skim them,
 except the optional Changelog section as described below.
 

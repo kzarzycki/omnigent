@@ -45,7 +45,7 @@ recording is blocked.
 
 ## PR body
 
-Copy `.github/pull_request_template.md` to `.omnigent/pr-body.md` and fill it
+Copy `.github/PULL_REQUEST_TEMPLATE.md` to `.omnigent/pr-body.md` and fill it
 in, keeping every heading and checkbox row:
 
 - First lines: `Implements <feature_url>` and `<!-- omnigent-feature-managed -->`.
