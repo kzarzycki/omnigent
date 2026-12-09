@@ -582,6 +582,7 @@ ignore_errors = true
 extend = ".config/ruff-base.toml"
 line-length = 99
 target-version = "py312"
+force-exclude = true
 # Vendored upstream code — not ours to restyle.
 #  - ``omnigent/inner/databricks_mcps/google``: Google MCP server source.
 #  - ``assistant-ui/``: assistant-ui.com React/Python suite imported as a
