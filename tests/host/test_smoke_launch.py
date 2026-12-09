@@ -781,3 +781,29 @@ def test_pane_exit_cause_is_its_code_never_its_output(status: int | None, cause:
     )
 
     assert smoke_launch._exit_reason(pane) == cause
+
+
+def test_every_harness_gets_the_whole_deadline_and_the_total_bound_is_60s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel harnesses share one deadline, not a third each; cleanup has its reserve."""
+    seen: list[dict[str, float]] = []
+
+    async def record(harness: str, _work_dir: Path, **kwargs: float) -> SmokeResult:
+        seen.append({"deadline": kwargs["deadline"], "bound": kwargs["bound_seconds"]})
+        return SmokeResult(harness, "ok")
+
+    monkeypatch.setattr(smoke_launch, "_smoke_harness", record)
+
+    results = run_smoke_launch()
+
+    assert [result.status for result in results] == ["ok", "ok", "ok"]
+    assert len(seen) == 3
+    assert len({call["deadline"] for call in seen}) == 1, "harnesses got different deadlines"
+    assert {call["bound"] for call in seen} == {smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS}
+    assert smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS > 25  # a slow start under load
+    assert (
+        smoke_launch.DEFAULT_HARNESS_TIMEOUT_SECONDS + smoke_launch._CLEANUP_RESERVE_SECONDS
+        == smoke_launch.TOTAL_BOUND_SECONDS
+        == 60.0
+    )

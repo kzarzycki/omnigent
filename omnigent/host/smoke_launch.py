@@ -10,14 +10,17 @@ app-server) is still up during the check and is torn down by the runner's own co
 
 Contract
 
-* **One deadline.** The parent enforces a single wall-clock deadline
-  (``harness_timeout_seconds``) over CLI discovery and every launch. Each CLI's
+* **One deadline.** The command ends within 60 s, cleanup included. The parent
+  enforces a single wall-clock deadline over CLI discovery and every launch: 60 s
+  less a cleanup reserve (the worst case of the cleanup steps' own fixed timeouts,
+  25 s), 35 s. The harnesses run in parallel and each gets all of it, so a slow
+  start under load is not a shorter allowance. Each CLI's
   ``--version`` is probed once, with a short timeout, and that one answer gives both
   the classification (absent, unsupported, usable) and the "unsupported version"
   text. Past the deadline nothing new starts and the harness fails with
-  ``timed out after Ns``. Ceiling: cleanup after the deadline is bounded by fixed
-  per-step timeouts (seconds), not by the deadline, and a probe thread already
-  running ends within its own probe timeout.
+  ``timed out after Ns`` (N is that deadline). Ceiling: cleanup after the deadline
+  is bounded by the fixed per-step timeouts the reserve adds up, and a probe thread
+  already running ends within its own probe timeout.
 * **Output prints trusted causes only.** Per harness one line: ``ok``,
   ``skipped: not installed``, or ``failed: <cause>``. The cause is one the smoke
   determines itself, from a fixed set: ``tmux launch failed: command too long``,
@@ -65,8 +68,16 @@ SMOKE_HARNESSES: tuple[str, ...] = ("claude-native", "codex-native", "antigravit
 
 #: Seconds a pane process must stay up after launch.
 DEFAULT_SETTLE_SECONDS = 5.0
-#: Seconds one harness may take, build and settle included.
-DEFAULT_HARNESS_TIMEOUT_SECONDS = 25.0
+#: The whole command, cleanup included, ends within this many seconds.
+TOTAL_BOUND_SECONDS = 60.0
+_CLEANUP_TIMEOUT_SECONDS = 5.0
+# Cleanup's worst case: each step below has its own fixed timeout.
+_CLEANUP_STEPS = 5  # tree snapshot, child wait, two work-dir sweeps, a probe thread's end
+_CLEANUP_RESERVE_SECONDS = _CLEANUP_STEPS * _CLEANUP_TIMEOUT_SECONDS
+#: Seconds every harness may take, discovery, build and settle included: all the time
+#: left of the total bound once the cleanup reserve is set aside. Harnesses run in
+#: parallel, so each one gets all of it, not a share.
+DEFAULT_HARNESS_TIMEOUT_SECONDS = TOTAL_BOUND_SECONDS - _CLEANUP_RESERVE_SECONDS
 #: The synthetic startup prompt is at least this many bytes, past tmux's 16 KB cap.
 MIN_PROMPT_BYTES = 64 * 1024
 
@@ -82,7 +93,6 @@ _PRINTABLE_CAUSE = re.compile(
 _TRACK_INTERVAL_SECONDS = 0.5
 # Seconds one CLI ``--version`` probe may take during discovery.
 _VERSION_PROBE_TIMEOUT_SECONDS = 5.0
-_CLEANUP_TIMEOUT_SECONDS = 5.0
 _PROMPT_UNIT = (
     'SMOKE it\'s "quoted" $(echo expanded) `backticks` ${HOME} \\ back\\slash ünïcödé 日本語 🙂\n'
 )
@@ -129,9 +139,9 @@ def run_smoke_launch(
 
     :param harnesses: Harness names to check.
     :param settle_seconds: How long a pane process must stay up.
-    :param harness_timeout_seconds: Wall-clock bound for the whole run: CLI
-        discovery, every launch and the cleanup start. Harnesses run
-        concurrently, so one bound covers all.
+    :param harness_timeout_seconds: Deadline for the whole run's work: CLI
+        discovery and every launch, which run concurrently and each get all of it.
+        Cleanup follows within its reserve (:data:`TOTAL_BOUND_SECONDS` less this).
     :param prompt_bytes: Least size of the startup prompt; ``None`` uses
         :data:`MIN_PROMPT_BYTES`. Tests shrink it to isolate other behavior.
     """
