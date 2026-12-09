@@ -300,8 +300,8 @@ class HostFrameKind(str, Enum):
     HARNESS_LOGIN_COMPLETED = "host.harness_login_completed"
     HARNESS_LOGOUT = "host.harness_logout"
     HARNESS_LOGOUT_RESULT = "host.harness_logout_result"
-    STORE_SECRET = "host.store_secret"
-    STORE_SECRET_RESULT = "host.store_secret_result"
+    STORE_SECRET = "host.store_secret"  # pragma: allowlist secret
+    STORE_SECRET_RESULT = "host.store_secret_result"  # pragma: allowlist secret
     DETECT_CREDENTIALS = "host.detect_credentials"
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
     UPDATE = "host.update"
@@ -398,6 +398,10 @@ class HostHelloFrame:
     :param default_agent: Optional per-host default agent configured in
         ``host.default_agent`` (e.g. ``"claude-cloud"``). ``None`` when unset
         or from older hosts.
+    :param placement: ``host.placement``, ``"auto"`` or ``"manual"``.
+        ``None`` from older hosts.
+    :param max_load: ``host.max_load``, a positive number. ``None`` when
+        unset or from older hosts.
     """
 
     version: str
@@ -421,6 +425,8 @@ class HostHelloFrame:
     home_dir: str | None = None
     default_agent: str | None = None
     voice_available: bool | None = None
+    placement: str | None = None
+    max_load: float | None = None
 
 
 @dataclass
@@ -2130,6 +2136,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
                 "home_dir": frame.home_dir,
                 "default_agent": frame.default_agent,
+                "placement": frame.placement,
+                "max_load": frame.max_load,
                 **(
                     {"voice_available": frame.voice_available}
                     if frame.voice_available is not None
@@ -3570,6 +3578,8 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         home_dir=_optional_nullable_str(msg, "home_dir"),
         default_agent=_optional_nullable_str(msg, "default_agent"),
         voice_available=_optional_nullable_bool(msg, "voice_available"),
+        placement=_optional_nullable_str(msg, "placement"),
+        max_load=_optional_positive_float(msg, "max_load"),
     )
 
 

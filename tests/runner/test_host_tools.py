@@ -77,7 +77,7 @@ async def test_sys_host_list_projects_fields_and_filters_status() -> None:
             "configured_harnesses": {"claude-native": True},
             "capabilities": ["os:linux"],
             "version": "0.9.0",
-            "commit": "abc123456",
+            "commit": "abc123456",  # pragma: allowlist secret
             "resources": {"load_1m": 1.2, "cpu_count": 8, "memory_total_mb": 16384},
             "running_sessions_count": 2,
             "orchestration_only": True,
@@ -554,6 +554,9 @@ async def test_sys_host_list_and_read_file_end_to_end_against_real_hosts_router(
             name="real-box",
             home_dir="/home/alice",
             capabilities=[CAP_TEXT_FILE_RANGES],
+            host_capabilities=["os:linux", "tool:xcode"],
+            placement="manual",
+            max_load=6,
         ),
         owner="alice@example.com",
     )
@@ -585,6 +588,9 @@ async def test_sys_host_list_and_read_file_end_to_end_against_real_hosts_router(
     assert len(listed["hosts"]) == 1
     assert listed["hosts"][0]["home_dir"] == "/home/alice"
     assert listed["hosts"][0]["orchestration_only"] is True
+    assert listed["hosts"][0]["capabilities"] == ["os:linux", "tool:xcode"]
+    assert listed["hosts"][0]["placement"] == "manual"
+    assert listed["hosts"][0]["max_load"] == 6
     assert listed["hosts"][0]["placement_policy"] == {
         "configured": True,
         "allowed_agents": ["*"],

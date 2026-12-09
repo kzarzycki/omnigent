@@ -21,8 +21,9 @@ class SysHostListTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "List your owned Omnigent hosts with online status, home_dir, configured "
-            "harnesses, capabilities, version, commit, live CPU/memory resources, "
-            "running_sessions_count, and server orchestration/placement policy. "
+            "harnesses, capabilities (tags), placement ('auto' or 'manual'), max_load, version, "
+            "commit, live CPU/memory resources, running_sessions_count, and server "
+            "orchestration/placement policy. "
             "Optionally filter by status ('online', 'offline', or 'all')."
         )
 

@@ -8,9 +8,11 @@ versions and no values.
 
 from __future__ import annotations
 
+import math
 import re
 import sys
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -80,6 +82,53 @@ def load_host_capability_tags(path: Path) -> list[str]:
             f"'tool:xcode'; got {bad!r}."
         )
     return normalize_capability_tags([*configured, detected_os_tag()])
+
+
+#: How a host takes new work: ``auto`` lets a scheduler pick it, ``manual``
+#: only takes sessions started on it by name.
+PLACEMENTS = ("auto", "manual")
+
+
+@dataclass(frozen=True)
+class HostPlacement:
+    """A host's ``host.placement`` and ``host.max_load`` settings."""
+
+    placement: str = "auto"
+    max_load: float | None = None
+
+
+def load_host_placement(path: Path) -> HostPlacement:
+    """Read ``host.placement`` and ``host.max_load`` from the host's ``config.yaml``.
+
+    :param path: The host's config file.
+    :returns: The settings; ``auto`` and no load limit when the file or a key
+        is missing.
+    :raises ValueError: If ``placement`` is not ``auto``/``manual`` or
+        ``max_load`` is not a positive finite number.
+    """
+    if not path.exists():
+        return HostPlacement()
+    with open(path) as f:
+        cfg = yaml.safe_load(f) or {}
+    section = cfg.get("host") if isinstance(cfg, dict) else None
+    if not isinstance(section, dict):
+        return HostPlacement()
+    placement = section.get("placement")
+    if placement is None:
+        placement = "auto"
+    elif not isinstance(placement, str) or placement not in PLACEMENTS:
+        raise ValueError(
+            f"host.placement in {path} must be 'auto' or 'manual', got {placement!r}."
+        )
+    max_load = section.get("max_load")
+    if max_load is not None and (
+        isinstance(max_load, bool)
+        or not isinstance(max_load, (int, float))
+        or not math.isfinite(max_load)
+        or max_load <= 0
+    ):
+        raise ValueError(f"host.max_load in {path} must be a positive number, got {max_load!r}.")
+    return HostPlacement(placement, None if max_load is None else float(max_load))
 
 
 def missing_needs(needs: Iterable[str], capabilities: Iterable[str] | None) -> list[str]:

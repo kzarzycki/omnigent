@@ -1325,6 +1325,9 @@ def create_hosts_router(
                 # Tags for what the machine has (``os:macos``, ``tool:xcode``);
                 # ``None`` is "no report on this replica", not "has nothing".
                 "capabilities": host_registry.host_capabilities(host.host_id),
+                # ``host.placement`` (``auto``/``manual``) and ``host.max_load``;
+                # ``auto`` and ``None`` when this replica has no report.
+                **dataclasses.asdict(host_registry.host_placement(host.host_id)),
                 "running_sessions_count": running_counts.get(host.host_id, 0),
                 **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
                 **_reported_build(host.host_id),
@@ -1398,6 +1401,7 @@ def create_hosts_router(
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "capabilities": host_registry.host_capabilities(host.host_id),
+            **dataclasses.asdict(host_registry.host_placement(host.host_id)),
             "running_sessions_count": running_counts.get(host.host_id, 0),
             **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
             **_reported_build(host.host_id),
