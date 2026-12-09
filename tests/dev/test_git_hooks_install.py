@@ -15,14 +15,18 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_pre_commit_config_installs_the_commit_and_push_hooks() -> None:
-    """A plain ``pre-commit install`` has to wire the push gate as well."""
+    """A plain ``pre-commit install`` has to wire the push gate (and the commit-msg lint)."""
     config = yaml.safe_load((_REPO_ROOT / ".pre-commit-config.yaml").read_text())
 
-    assert set(config["default_install_hook_types"]) == {"pre-commit", "pre-push"}
+    assert set(config["default_install_hook_types"]) == {"pre-commit", "commit-msg", "pre-push"}
 
 
 def test_hooks_run_at_both_stages() -> None:
-    """No hook opts out of the push stage, or the push gate would be weaker than CI."""
+    """No project hook opts out of the push stage, or the push gate would be weaker than CI.
+
+    The template's ``lint:*`` / ``check:*`` mise-task hooks pick their own stage on purpose
+    (commit-only, commit-msg, or push-only), so they are not held to this.
+    """
     config = yaml.safe_load((_REPO_ROOT / ".pre-commit-config.yaml").read_text())
     assert "default_stages" not in config
 
@@ -30,7 +34,9 @@ def test_hooks_run_at_both_stages() -> None:
         hook["id"]
         for repo in config["repos"]
         for hook in repo["hooks"]
-        if "stages" in hook and "pre-push" not in hook["stages"]
+        if "stages" in hook
+        and "pre-push" not in hook["stages"]
+        and not hook["id"].startswith(("lint:", "check:"))
     ]
     assert narrowed == [], f"hooks that skip the push stage: {narrowed}"
 
