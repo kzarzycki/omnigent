@@ -11,7 +11,7 @@ import sys
 import sysconfig
 import time
 import venv
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -299,7 +299,7 @@ def test_relay_accepts_provider_sized_bodies_without_raising_the_shared_limit() 
     [
         "http://model.test",
         "https://model.test:444",
-        "https://user:password@model.test",
+        "https://user:password@model.test",  # pragma: allowlist secret
         "https://model.test/prefix?query=true",
         "https://model.test/prefix#fragment",
         "https://model.test/%2e%2e",
@@ -316,21 +316,23 @@ def test_rejects_ambiguous_model_authority(endpoint: str) -> None:
 
 def test_worker_gets_only_placeholder_and_private_state(tmp_path: Path) -> None:
     env = {
-        "ANTHROPIC_API_KEY": "secret-key",
+        "ANTHROPIC_API_KEY": "secret-key",  # pragma: allowlist secret
         "ANTHROPIC_AUTH_TOKEN": "secret-bearer",
         "CLAUDE_CODE_OAUTH_TOKEN": "secret-oauth",
         "ANTHROPIC_CUSTOM_HEADERS": "Authorization: secret-custom",
         "DATABRICKS_TOKEN": "secret-gateway",
         "OMNIGENT_DATABRICKS_TOKEN": "secret-gateway-alias",
-        "HARNESS_CLAUDE_SDK_API_KEY_HELPER": "printf %s secret-helper",
+        "HARNESS_CLAUDE_SDK_API_KEY_HELPER": "printf %s secret-helper",  # pragma: allowlist secret
         HELPER_ENV: "printf %s secret-helper",
         "NO_PROXY": "*",
-        "OMNIGENT_ANTHROPIC_API_KEY": "secret-alias",
-        "ANTHROPIC_FOUNDRY_API_KEY": "secret-inactive-provider",
+        "OMNIGENT_ANTHROPIC_API_KEY": "secret-alias",  # pragma: allowlist secret
+        "ANTHROPIC_FOUNDRY_API_KEY": "secret-inactive-provider",  # pragma: allowlist secret
+        # pragma: allowlist nextline secret
         "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE": "secret-client-passphrase",
+        # pragma: allowlist nextline secret
         "OMNIGENT_CLAUDE_CODE_CLIENT_KEY_PASSPHRASE": "secret-client-alias",
         "CLAUDE_FUTURE_AUTH_TOKEN_FILE": "secret-token-file",
-        "ANTHROPIC_FUTURE_SECRET": "secret-future",
+        "ANTHROPIC_FUTURE_SECRET": "secret-future",  # pragma: allowlist secret
         "CUSTOM_CREDENTIAL": "secret-custom-ref",
         "OMNIGENT_CUSTOM_CREDENTIAL": "secret-custom-alias",
         "CUSTOM_ENDPOINT": "https://model.test",
@@ -480,7 +482,7 @@ def test_model_access_configuration_preserves_refusal_guidance(
         env[HELPER_ENV] = "./private-credential-helper.sh"
     elif entrypoint == "prepared-invalid-endpoint":
         env["ANTHROPIC_BASE_URL"] = "http://private-model.example.test"
-        env["ANTHROPIC_API_KEY"] = "parent-only-provider-token"
+        env["ANTHROPIC_API_KEY"] = "parent-only-provider-token"  # pragma: allowlist secret
     if transport is not None:
         env[transport] = "1"
     if explicit_token is not None:
@@ -667,7 +669,7 @@ def test_bundle_directory_symlink_targets_cannot_be_granted(
     child = external / "nested"
     child.mkdir(parents=True)
     secret = child / "credentials.json"
-    secret.write_text('{"api_key":"parent-only-key"}')
+    secret.write_text('{"api_key":"parent-only-key"}')  # pragma: allowlist secret
     alias = bundle / "private-config"
     alias.symlink_to(external, target_is_directory=True)
     workspace = tmp_path / "workspace"
@@ -1584,7 +1586,7 @@ def test_provider_env_refs_include_local_named_auth_under_managed_overlay(
             "local-named": {
                 "kind": "gateway",
                 "anthropic": {
-                    "api_key_ref": "env:LOCAL_CREDENTIAL",
+                    "api_key_ref": "env:LOCAL_CREDENTIAL",  # pragma: allowlist secret
                     "base_url": "https://model.test/gateway",
                     "models": {"default": "claude-test"},
                 },
@@ -1739,59 +1741,73 @@ def test_databricks_auth_requires_trusted_python_helper_before_worker_start(
 
 
 @pytest.fixture
-def auth_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+def auth_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[Path, Path, Path]]:
     from omnigent.inner import claude_model_access as module_access
     from omnigent.inner.model_auth import _TrustedExecutable
 
-    runtime = tmp_path / "auth-venv"
-    venv.EnvBuilder(with_pip=False, symlinks=sys.platform != "linux").create(runtime)
-    interpreter = runtime / "bin/python"
-    if sys.platform == "linux":
-        interpreter.unlink()
-        interpreter.symlink_to(f"python{sys.version_info.major}.{sys.version_info.minor}")
-        # Keep the test base runtime private without copying the entire stdlib.
-        base = tmp_path / "auth-base"
-        base_bin = base / "bin"
-        base_bin.mkdir(parents=True)
-        base_python = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        shutil.copy2(sys._base_executable, base_python)
-        base_python.chmod(0o500)
-        (base / "lib").mkdir()
-        (base / "lib" / base_python.name).symlink_to(
-            Path(sysconfig.get_path("stdlib")).resolve(strict=True), target_is_directory=True
-        )
-        config = runtime / "pyvenv.cfg"
-        config.write_text(
-            "\n".join(
-                f"home = {base_bin}"
-                if line.startswith("home = ")
-                else f"executable = {base_python}"
-                if line.startswith("executable = ")
-                else line
-                for line in config.read_text().splitlines()
+    # A trusted install is not group-writable; on a host whose umask is 002 the
+    # runtime built here would fail the provenance check before the test begins.
+    umask = os.umask(0o022)
+    try:
+        runtime = tmp_path / "auth-venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(runtime)
+        interpreter = runtime / "bin/python"
+        if sys.platform == "linux":
+            # Keep the test base runtime private without copying the entire stdlib.
+            base = tmp_path / "auth-base"
+            base_bin = base / "bin"
+            base_bin.mkdir(parents=True)
+            base_python = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            shutil.copy2(sys._base_executable, base_python)
+            base_python.chmod(0o500)
+            (base / "lib").mkdir()
+            (base / "lib" / base_python.name).symlink_to(
+                Path(sysconfig.get_path("stdlib")).resolve(strict=True), target_is_directory=True
             )
-            + "\n"
+            # The layout `python -m venv` makes: python -> python3.X -> the base interpreter.
+            # A venv-local copy instead finds its stdlib only through a shared libpython,
+            # so a static build (mise's python-build-standalone) cannot start it.
+            versioned = runtime / "bin" / base_python.name
+            for link in (interpreter, versioned):
+                link.unlink()
+            versioned.symlink_to(base_python)
+            interpreter.symlink_to(versioned.name)
+            config = runtime / "pyvenv.cfg"
+            config.write_text(
+                "\n".join(
+                    f"home = {base_bin}"
+                    if line.startswith("home = ")
+                    else f"executable = {base_python}"
+                    if line.startswith("executable = ")
+                    else line
+                    for line in config.read_text().splitlines()
+                )
+                + "\n"
+            )
+        packages = (
+            runtime
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
         )
-    packages = (
-        runtime
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-    )
-    module = packages / "profile_auth_impl.py"
-    module.write_text("print('separate-runtime-token')\n")
-    bin_dir = tmp_path / "trusted-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "profile-auth"
-    executable.write_text(f"#!{interpreter}\nimport profile_auth_impl\n")
-    executable.chmod(0o500)
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    monkeypatch.chdir(workspace)
-    info = executable.stat()
-    pinned_executable = _TrustedExecutable(executable, (info.st_dev, info.st_ino))
-    monkeypatch.setattr(module_access, "_resolve_auth_executable", lambda: pinned_executable)
-    return interpreter, module, workspace
+        module = packages / "profile_auth_impl.py"
+        module.write_text("print('separate-runtime-token')\n")
+        bin_dir = tmp_path / "trusted-bin"
+        bin_dir.mkdir()
+        executable = bin_dir / "profile-auth"
+        executable.write_text(f"#!{interpreter}\nimport profile_auth_impl\n")
+        executable.chmod(0o500)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.chdir(workspace)
+        info = executable.stat()
+        pinned_executable = _TrustedExecutable(executable, (info.st_dev, info.st_ino))
+        monkeypatch.setattr(module_access, "_resolve_auth_executable", lambda: pinned_executable)
+        yield interpreter, module, workspace
+    finally:
+        os.umask(umask)
 
 
 def _profile_auth_access(env: dict[str, str] | None = None) -> ClaudeModelAccess:
