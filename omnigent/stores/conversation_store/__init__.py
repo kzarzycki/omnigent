@@ -958,8 +958,13 @@ class ConversationStore(ABC):
         *,
         include_archived: bool = False,  # noqa: ARG002
         limit: int = 200,  # noqa: ARG002
+        owned_by: str | None = None,  # noqa: ARG002
     ) -> list[str]:
-        """Return conversation ids carrying label ``key == value``."""
+        """Return conversation ids carrying label ``key == value``.
+
+        With *owned_by*, only sessions that user holds an owner-level grant on,
+        most recently updated first, filtered before *limit* applies.
+        """
         return []
 
     def list_host_recovery_conversation_ids(

@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import itertools
+import json
 import secrets
 import time
 import weakref
@@ -271,6 +272,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerForwardResult,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -1080,6 +1082,18 @@ def _refuse_undelivered_server_message(
             reason or "No runner can take this session's message.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
+
+
+def _compaction_refused(runner_result: _RunnerForwardResult) -> OmnigentError:
+    """The error for a runner that could not compact, with the runner's own reason."""
+    message = f"Compaction failed: runner returned {runner_result.status_code}"
+    try:
+        detail = json.loads(runner_result.body).get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    if isinstance(detail, str) and detail.strip():
+        message = f"{message}: {detail.strip()}"
+    return OmnigentError(message, code=ErrorCode.INTERNAL_ERROR)
 
 
 _RUNNER_EVENT_TYPES = frozenset(
@@ -2893,10 +2907,7 @@ def register_events_routes(
             if runner_result is not None and runner_result.status_code == 200:
                 return {"queued": False}
             if runner_result is not None and runner_result.status_code != 204:
-                raise OmnigentError(
-                    f"Compaction failed: runner returned {runner_result.status_code}",
-                    code=ErrorCode.INTERNAL_ERROR,
-                )
+                raise _compaction_refused(runner_result)
             # ``runner_result is None`` means no runner was reachable. For a
             # native-terminal session /compact MUST run in the vendor TUI —
             # falling through to server-side in-process compaction is wrong
@@ -2923,10 +2934,7 @@ def register_events_routes(
                     if runner_result is not None and runner_result.status_code == 200:
                         return {"queued": False}
                     if runner_result is not None and runner_result.status_code != 204:
-                        raise OmnigentError(
-                            f"Compaction failed: runner returned {runner_result.status_code}",
-                            code=ErrorCode.INTERNAL_ERROR,
-                        )
+                        raise _compaction_refused(runner_result)
                 # Native session that couldn't be woken (host offline) — the
                 # runner is the only thing that can compact it, so surface a
                 # clear "reconnect first" error rather than falling through to

@@ -2744,8 +2744,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         include_archived: bool = False,
         limit: int = 200,
+        owned_by: str | None = None,
     ) -> list[str]:
-        """Return conversation ids carrying label ``key == value``."""
+        """Return conversation ids carrying label ``key == value``.
+
+        With *owned_by*, only sessions that user holds an owner-level grant on,
+        most recently updated first, filtered before *limit* applies.
+        """
+        from omnigent.server.auth import LEVEL_OWNER
+
         if limit <= 0:
             raise ValueError("limit must be positive")
         ws_id = current_workspace_id()
@@ -2766,9 +2773,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if not include_archived:
             stmt = stmt.where(SqlConversation.archived.is_(False))
-        stmt = stmt.order_by(SqlConversation.id).limit(limit)
+        if owned_by is not None:
+            owner_grants = select(SqlSessionPermission.conversation_id).where(
+                SqlSessionPermission.workspace_id == ws_id,
+                SqlSessionPermission.user_id == owned_by,
+                SqlSessionPermission.level >= LEVEL_OWNER,
+            )
+            if self._conv_engine is self._engine:
+                # One database: check the grant in the same query.
+                stmt = stmt.where(
+                    owner_grants.where(
+                        SqlSessionPermission.conversation_id == SqlConversation.id
+                    ).exists()
+                )
+            else:
+                with self._session("list_conversation_ids_by_label") as meta_sess:
+                    owned = list(meta_sess.execute(owner_grants).scalars())
+                stmt = stmt.where(SqlConversation.id.in_(owned))
+            stmt = stmt.order_by(SqlConversation.updated_at.desc(), SqlConversation.id)
+        else:
+            stmt = stmt.order_by(SqlConversation.id)
         with self._conv_session("list_conversation_ids_by_label") as ap_sess:
-            return list(ap_sess.scalars(stmt))
+            return list(ap_sess.scalars(stmt.limit(limit)))
 
     def list_child_conversation_ids_page(
         self,

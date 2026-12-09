@@ -24,6 +24,9 @@ from omnigent.spec.types import AgentSpec
 from omnigent.tools.manager import ToolManager
 
 _FAST = CompactTiming(poll_s=0.001, cap_s=0.05, fallback_s=0.001)
+# The session reads this prefix to learn its compaction did not run.
+FAILED_PREFIX = "[sys_compact failed] "
+_REFUSAL = "Compaction failed: runner returned 503: a dialog holds the Claude terminal"
 
 
 class _Server:
@@ -69,12 +72,23 @@ class _Server:
         self.log.append(("event", body))
         if body["type"] == "compact":
             self._compacted = True
+            if self.compact_status >= 400:
+                error = {"code": "internal_error", "message": _REFUSAL}
+                return httpx.Response(self.compact_status, json={"error": error})
             return httpx.Response(self.compact_status, json={"queued": False})
         return httpx.Response(202, json={"queued": False})
 
     @property
     def events(self) -> list[dict[str, Any]]:
         return [entry for kind, entry in self.log if kind == "event"]
+
+    @property
+    def messages(self) -> list[str]:
+        return [
+            event["data"]["content"][0]["text"]
+            for event in self.events
+            if event["type"] == "message"
+        ]
 
 
 @pytest.fixture(autouse=True)
@@ -130,7 +144,7 @@ async def test_nothing_is_sent_until_the_session_has_been_idle_twice(harness: st
         "resume_scheduled": False,
         "replaced_pending": False,
     }
-    assert server.log == [
+    assert [entry for entry in server.log if entry[0] != "items"] == [
         ("status", "running"),
         ("status", "running"),
         ("status", "idle"),
@@ -220,25 +234,47 @@ async def test_a_failed_item_lookup_is_not_taken_for_a_finished_compaction() -> 
     assert server.log.count(("items", None)) == 4
 
 
-async def test_resume_is_still_sent_when_the_compact_event_is_refused() -> None:
+async def test_a_refused_compaction_is_reported_to_the_session_with_its_reason_then_resumed() -> (
+    None
+):
     server = _Server(compact_status=503)
 
     await _call(server, "claude-native", resume="go on")
 
-    assert [e["type"] for e in server.events] == ["compact", "message"]
+    assert server.messages == [
+        f"{FAILED_PREFIX}Your context was not compacted: the server refused it: {_REFUSAL}."
+        f"\n\n{RESUME_PREFIX}go on"
+    ]
     # Compaction never started, so nothing waits for a new item: only the baseline lookup ran.
     assert server.log.count(("items", None)) == 1
 
 
-async def test_resume_is_still_sent_when_no_compaction_item_ever_appears() -> None:
-    server = _Server(item_after_compact=False)
+@pytest.mark.parametrize("harness", sorted(COMPACT_HARNESSES))
+async def test_a_refused_compaction_is_reported_even_without_resume(harness: str) -> None:
+    server = _Server(compact_status=503)
 
-    await _call(server, "claude-sdk", resume="go on")
+    await _call(server, harness)
 
     assert [e["type"] for e in server.events] == ["compact", "message"]
+    assert server.messages[0].startswith(FAILED_PREFIX)
+    assert _REFUSAL in server.messages[0]
 
 
-async def test_no_resume_means_no_message(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("resume", [None, "go on"])
+async def test_a_compaction_that_never_records_an_item_is_reported(resume: str | None) -> None:
+    server = _Server(item_after_compact=False)
+
+    await _call(server, "claude-native", resume=resume)
+
+    failure = f"{FAILED_PREFIX}Your context was not compacted: no compaction was recorded within "
+    assert len(server.messages) == 1
+    assert server.messages[0].startswith(failure)
+    assert server.messages[0].endswith(f"{RESUME_PREFIX}go on" if resume else "0.05s.")
+
+
+async def test_a_compaction_that_finished_without_resume_sends_no_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     server = _Server()
 
     answer = await _call(server, "claude-native", instructions="   ")
@@ -246,8 +282,18 @@ async def test_no_resume_means_no_message(caplog: pytest.LogCaptureFixture) -> N
     assert answer["resume_scheduled"] is False
     assert answer["instructions_applied"] is False
     assert [e["type"] for e in server.events] == ["compact"]
-    assert server.log.count(("items", None)) == 0
+    # The end was still watched for, so a compaction that never ran would have been told.
+    assert server.log.count(("items", None)) >= 2
     assert "failed" not in caplog.text
+
+
+async def test_a_harness_with_no_observable_end_and_no_resume_sends_only_the_compact() -> None:
+    server = _Server()
+
+    await _call(server, "devin-native")
+
+    assert server.events == [{"type": "compact", "data": {}}]
+    assert all(kind != "items" for kind, _ in server.log)
 
 
 async def test_resume_keeps_its_line_breaks() -> None:

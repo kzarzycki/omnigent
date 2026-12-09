@@ -144,6 +144,18 @@ class InboxItemStore(ABC):
         """
 
     @abstractmethod
+    def reopen_if_closed(self, item_id: str, user_id: str) -> bool:
+        """Mark a done or dismissed item unread and clear its resolution, under its row lock.
+
+        Concurrent callers on one closed item see exactly one ``True``, so a caller
+        can act once per reopening (e.g. send one notice).
+
+        :param item_id: Hex UUID of the item.
+        :param user_id: The owner the item must belong to.
+        :returns: Whether this call reopened it; ``False`` if it was open or missing.
+        """
+
+    @abstractmethod
     def list_for_user(
         self,
         user_id: str,

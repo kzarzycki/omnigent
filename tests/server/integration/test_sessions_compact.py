@@ -50,7 +50,9 @@ async def _create_session(client: httpx.AsyncClient, agent_id: str) -> str:
     return resp.json()["id"]
 
 
-def _fake_runner_returning(compact_status: int) -> tuple[httpx.AsyncClient, list[dict[str, Any]]]:
+def _fake_runner_returning(
+    compact_status: int, compact_body: dict[str, Any] | None = None
+) -> tuple[httpx.AsyncClient, list[dict[str, Any]]]:
     """
     Build a mock runner client that returns *compact_status* for compact.
 
@@ -62,6 +64,7 @@ def _fake_runner_returning(compact_status: int) -> tuple[httpx.AsyncClient, list
     :param compact_status: HTTP status the fake runner returns for a
         ``compact`` ``/events`` POST, e.g. ``200`` (native handled),
         ``204`` (SDK no-op), or ``503`` (pane not attached).
+    :param compact_body: JSON the runner answers a compact with, e.g. its error detail.
     :returns: The mock ``httpx.AsyncClient`` and the list that captures
         forwarded compact bodies.
     """
@@ -79,7 +82,7 @@ def _fake_runner_returning(compact_status: int) -> tuple[httpx.AsyncClient, list
                 body = None
         if isinstance(body, dict) and body.get("type") == "compact":
             captured.append(body)
-            return httpx.Response(compact_status)
+            return httpx.Response(compact_status, json=compact_body)
         return httpx.Response(204)
 
     runner = httpx.AsyncClient(
@@ -255,7 +258,10 @@ async def test_compact_errors_when_runner_injection_fails(
         _must_not_run,
     )
 
-    runner, captured = _fake_runner_returning(503)
+    detail = "Claude Code took the slash command as pasted text. The command was not delivered."
+    runner, captured = _fake_runner_returning(
+        503, {"error": "claude_native_compact_failed", "detail": detail}
+    )
     set_runner_client(runner)
     try:
         agent = await create_test_agent(client)
@@ -269,6 +275,8 @@ async def test_compact_errors_when_runner_injection_fails(
         set_runner_client(None)
 
     assert resp.status_code == 500, resp.text
+    # The runner's reason reaches the caller, e.g. sys_compact's failure message.
+    assert resp.json()["error"]["message"] == f"Compaction failed: runner returned 503: {detail}"
     # The control was forwarded before the failure was detected.
     assert captured == [{"type": "compact"}], (
         f"AP server must have forwarded the compact control before "

@@ -2944,6 +2944,11 @@ def create_app(
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
         if automations_enabled and scheduled_task_store is not None:
+            from omnigent.server.circuit_breaker import default_inbox_store
+            from omnigent.server.scheduled.failure_inbox import (
+                RunFailureNotifier,
+                threadsafe_sender,
+            )
             from omnigent.server.scheduled.fire import (
                 ClaimedRunExecutor,
                 FireDeps,
@@ -2951,6 +2956,21 @@ def create_app(
                 build_on_fire,
                 build_run_now,
             )
+
+            failure_inbox = inbox_item_store or default_inbox_store(conversation_store)
+            if failure_inbox is not None:
+                post_message = getattr(app_inst.state, "post_server_message", None)
+                scheduled_task_store.run_finished_listener = RunFailureNotifier(
+                    failure_inbox,
+                    scheduled_task_store,
+                    conversation_store,
+                    single_user=auth_provider is None,
+                    send_message=(
+                        threadsafe_sender(post_message, asyncio.get_running_loop())
+                        if post_message
+                        else None
+                    ),
+                )
 
             fire_deps = FireDeps(
                 scheduled_task_store=scheduled_task_store,
