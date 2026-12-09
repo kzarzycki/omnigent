@@ -508,8 +508,10 @@ testpaths = ["tests"]
 # suite). Opt in via explicit pytest invocation.
 # structlog-config's pytest plugin clobbers unittest's private item._excinfo.
 # Disable it until the plugin stops writing to that attribute.
-# Keep one run's temp (see the root conftest.py) rather than three.
+# Delete passing tests' tmp_path on teardown (and the run dir on a green exit)
+# and keep at most one failed run in $TMPDIR rather than three full runs.
 tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"
 addopts = "-p no:structlog_config --ignore=tests/e2e --ignore=tests/e2e_ui --ignore=tests/browser_ui --ignore=tests/e2e_live --ignore=tests/integration --ignore=tests/android_e2e"
 # Default per-test wallclock cap. Catches infinite hangs in any
 # suite (unit, inner, integration, e2e) without bothering tests
