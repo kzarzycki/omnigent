@@ -43,9 +43,9 @@ DESKTOP_SESSION_ENV_VARS: frozenset[str] = frozenset(
 # config lives, how to reach the network, how to format output, where to put
 # temp files, and the "you are inside Omnigent" marker.
 #
-# Deliberately NOT here: USER / LOGNAME / SHELL / TZ. pi passes those and
-# codex does not, so they stay per-harness rather than silently widening
-# codex's set while this refactor claims to preserve it.
+# Deliberately NOT here: USER / LOGNAME / SHELL / TZ, which stay per-harness
+# rather than widening every harness's set. Codex sets USER / LOGNAME itself
+# from the account name (see ``_clean_codex_env``); pi passes them through.
 BASE_ALLOW_PREFIXES: tuple[str, ...] = (
     "HTTP_",
     "HTTPS_",
