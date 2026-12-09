@@ -508,6 +508,10 @@ testpaths = ["tests"]
 # suite). Opt in via explicit pytest invocation.
 # structlog-config's pytest plugin clobbers unittest's private item._excinfo.
 # Disable it until the plugin stops writing to that attribute.
+# Keep one pytest-N run dir in $TMPDIR instead of three. Not
+# tmp_path_retention_policy = "failed": it deletes a passing test's tmp_path at
+# teardown, which breaks tests that share paths across tests in a session.
+tmp_path_retention_count = 1
 addopts = "-p no:structlog_config --ignore=tests/e2e --ignore=tests/e2e_ui --ignore=tests/browser_ui --ignore=tests/e2e_live --ignore=tests/integration --ignore=tests/android_e2e"
 # Default per-test wallclock cap. Catches infinite hangs in any
 # suite (unit, inner, integration, e2e) without bothering tests
