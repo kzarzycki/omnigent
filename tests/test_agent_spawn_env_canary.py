@@ -446,11 +446,24 @@ def test_source_is_never_mutated(hostile_env):
 
 
 def test_base_does_not_include_identity_vars():
-    """USER/LOGNAME/SHELL/TZ stay per-harness: pi passes them, codex does not,
-    and the shared base must not silently widen codex's set."""
+    """USER/LOGNAME/SHELL/TZ stay per-harness: the shared base must not widen
+    every harness's set (codex sets USER/LOGNAME itself, pi passes them)."""
     for name in ("USER", "LOGNAME", "SHELL", "TZ"):
         assert name not in BASE_ALLOW_EXACT
     assert not any(p in BASE_ALLOW_PREFIXES for p in ("AWS_", "DATABRICKS_", "OPENAI_"))
+
+
+def test_codex_gets_user_and_logname_equal_to_the_account_name(monkeypatch):
+    """Without them Codex invents LOGNAME=root, so every tool it runs misnames the user."""
+    import os
+    import pwd
+
+    account = pwd.getpwuid(os.getuid()).pw_name
+    monkeypatch.setenv("LOGNAME", "someone-else")
+    monkeypatch.delenv("USER", raising=False)
+    env = _codex_spawn_env()
+    assert env["USER"] == account
+    assert env["LOGNAME"] == account
 
 
 def test_declared_passthrough_tolerates_a_missing_chain():

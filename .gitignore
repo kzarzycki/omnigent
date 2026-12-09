@@ -115,6 +115,7 @@ web/package-lock.json
 recordings/
 
 # Agent loop reports and logs, never committed
+/tmp/
 tmp/loop/
 
 # APM dependencies

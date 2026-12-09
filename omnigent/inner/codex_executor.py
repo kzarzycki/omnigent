@@ -792,7 +792,22 @@ def _clean_codex_env(extra_allow: Iterable[str] = ()) -> dict[str, str]:
         if attribute.strip() and attribute.partition("=")[0].strip() != "launch_mode"
     ]
     env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join([*resource_attributes, "launch_mode=omni"])
+    # Codex invents LOGNAME=root when it is missing; name the real account.
+    if (account := _account_name()) is not None:
+        env["USER"] = env["LOGNAME"] = account
     return env
+
+
+def _account_name() -> str | None:
+    """Return the OS account name of the current uid, or ``None`` where there is no passwd."""
+    try:
+        import pwd
+    except ImportError:
+        return None
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return None
 
 
 @dataclass(frozen=True)
