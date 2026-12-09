@@ -583,13 +583,17 @@ show_missing = true
 ignore_errors = true
 
 [tool.ruff]
+extend = ".config/ruff-base.toml"
 line-length = 99
 target-version = "py312"
+force-exclude = true
 # Vendored upstream code — not ours to restyle.
 #  - ``omnigent/inner/databricks_mcps/google``: Google MCP server source.
 #  - ``assistant-ui/``: assistant-ui.com React/Python suite imported as a
 #    vendored snapshot; tracked upstream, no in-tree edits.
 extend-exclude = [
+    # Template-owned (project-templates); updated by copier, not restyled here.
+    "scripts/affected_tests.py",
     "omnigent/inner/databricks_mcps/google",
     "assistant-ui",
     # Protobuf-generated code (DO NOT EDIT); not ours to restyle.
