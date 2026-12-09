@@ -299,7 +299,7 @@ def test_relay_accepts_provider_sized_bodies_without_raising_the_shared_limit() 
     [
         "http://model.test",
         "https://model.test:444",
-        "https://user:password@model.test",
+        "https://user:password@model.test",  # pragma: allowlist secret
         "https://model.test/prefix?query=true",
         "https://model.test/prefix#fragment",
         "https://model.test/%2e%2e",
@@ -316,21 +316,23 @@ def test_rejects_ambiguous_model_authority(endpoint: str) -> None:
 
 def test_worker_gets_only_placeholder_and_private_state(tmp_path: Path) -> None:
     env = {
-        "ANTHROPIC_API_KEY": "secret-key",
+        "ANTHROPIC_API_KEY": "secret-key",  # pragma: allowlist secret
         "ANTHROPIC_AUTH_TOKEN": "secret-bearer",
         "CLAUDE_CODE_OAUTH_TOKEN": "secret-oauth",
         "ANTHROPIC_CUSTOM_HEADERS": "Authorization: secret-custom",
         "DATABRICKS_TOKEN": "secret-gateway",
         "OMNIGENT_DATABRICKS_TOKEN": "secret-gateway-alias",
-        "HARNESS_CLAUDE_SDK_API_KEY_HELPER": "printf %s secret-helper",
+        "HARNESS_CLAUDE_SDK_API_KEY_HELPER": "printf %s secret-helper",  # pragma: allowlist secret
         HELPER_ENV: "printf %s secret-helper",
         "NO_PROXY": "*",
-        "OMNIGENT_ANTHROPIC_API_KEY": "secret-alias",
-        "ANTHROPIC_FOUNDRY_API_KEY": "secret-inactive-provider",
+        "OMNIGENT_ANTHROPIC_API_KEY": "secret-alias",  # pragma: allowlist secret
+        "ANTHROPIC_FOUNDRY_API_KEY": "secret-inactive-provider",  # pragma: allowlist secret
+        # pragma: allowlist nextline secret
         "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE": "secret-client-passphrase",
+        # pragma: allowlist nextline secret
         "OMNIGENT_CLAUDE_CODE_CLIENT_KEY_PASSPHRASE": "secret-client-alias",
         "CLAUDE_FUTURE_AUTH_TOKEN_FILE": "secret-token-file",
-        "ANTHROPIC_FUTURE_SECRET": "secret-future",
+        "ANTHROPIC_FUTURE_SECRET": "secret-future",  # pragma: allowlist secret
         "CUSTOM_CREDENTIAL": "secret-custom-ref",
         "OMNIGENT_CUSTOM_CREDENTIAL": "secret-custom-alias",
         "CUSTOM_ENDPOINT": "https://model.test",
@@ -480,7 +482,7 @@ def test_model_access_configuration_preserves_refusal_guidance(
         env[HELPER_ENV] = "./private-credential-helper.sh"
     elif entrypoint == "prepared-invalid-endpoint":
         env["ANTHROPIC_BASE_URL"] = "http://private-model.example.test"
-        env["ANTHROPIC_API_KEY"] = "parent-only-provider-token"
+        env["ANTHROPIC_API_KEY"] = "parent-only-provider-token"  # pragma: allowlist secret
     if transport is not None:
         env[transport] = "1"
     if explicit_token is not None:
@@ -667,7 +669,7 @@ def test_bundle_directory_symlink_targets_cannot_be_granted(
     child = external / "nested"
     child.mkdir(parents=True)
     secret = child / "credentials.json"
-    secret.write_text('{"api_key":"parent-only-key"}')
+    secret.write_text('{"api_key":"parent-only-key"}')  # pragma: allowlist secret
     alias = bundle / "private-config"
     alias.symlink_to(external, target_is_directory=True)
     workspace = tmp_path / "workspace"
@@ -1584,7 +1586,7 @@ def test_provider_env_refs_include_local_named_auth_under_managed_overlay(
             "local-named": {
                 "kind": "gateway",
                 "anthropic": {
-                    "api_key_ref": "env:LOCAL_CREDENTIAL",
+                    "api_key_ref": "env:LOCAL_CREDENTIAL",  # pragma: allowlist secret
                     "base_url": "https://model.test/gateway",
                     "models": {"default": "claude-test"},
                 },
