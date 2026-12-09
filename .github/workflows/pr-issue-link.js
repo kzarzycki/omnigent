@@ -65,7 +65,7 @@ const MAINTAINER_ASSOCIATIONS = ["MEMBER", "OWNER", "COLLABORATOR"];
 
 // Change types that describe work with no user-visible behaviour, and so no
 // tracking issue. Must match the "Type of change" boxes in
-// .github/pull_request_template.md.
+// .github/PULL_REQUEST_TEMPLATE.md.
 const DECLARED_EXEMPT_TYPE = /- \[[xX]\]\s*(?:Refactor \/ chore|Docs|Test \/ CI)\b/;
 // Types that always want an issue. Checked alongside an exempt type, these win:
 // otherwise ticking `Test / CI` next to `Bug fix` is a free opt-out.

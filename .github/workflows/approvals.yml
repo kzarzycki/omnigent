@@ -1,0 +1,76 @@
+# The loop's merge approvals: posts `mise run loop:approvals merge`'s result as the
+# `loop:approvals` commit status on the PR head, which the default branch's ruleset requires: pending while
+# it waits for the owner's approved:merge on a high-risk PR, failure when a proof is missing (with
+# loop.md `ci: false`, approvals.py local-ci's `Local check passed` record on the head), success once
+# every proof holds. It reruns when a label or the PR body changes and when local-ci posts its
+# record; a push removes approved:merge. It only posts the status and never merges:
+# `mise run loop:land` lands PRs, gating every landable one as a batch under a lock. The job itself
+# is named `approvals`, so its own check run never stands in for the status.
+name: Approvals
+# Every trigger below runs the default branch's copy of this file and checks out the default branch, never the PR's code: this
+# job holds a write token, and a trigger that runs the PR's own copy of the workflow would let a PR
+# edit this file and post its own green status. `pull_request` and
+# `pull_request_review` do run the PR's copy, so they never appear here with a token: the token-less
+# `approvals_relay.yml` listens to reviews and this job reacts to its completion.
+on:
+  # The PR's labels, body and head. The job checks out the default branch only and reads the PR
+  # through the API, so the PR's code never runs here.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+  # A review (the verifier's verdict) reaches here through the relay's completion,
+  # which runs the default branch's copy of this workflow. A relay run whose job skipped (a review on a PR into
+  # another branch) completes too, so only a relay that succeeded counts.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Approvals relay]
+    types: [completed]
+  # approvals.py local-ci's record, a PR comment, updates the status without a new push. This
+  # runs the default branch's copy of the workflow.
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  # An event the job skips gets a group of its own, so it never cancels a run that posts the status.
+  group: >-
+      ${{ ((github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.actor != 'dependabot[bot]')
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request && (github.event.comment.body == 'Local check passed' || startsWith(github.event.comment.body, fromJSON('"Local check passed\n"')) || startsWith(github.event.comment.body, fromJSON('"Local check passed\r\n"')))))
+      && format('approvals-{0}', github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.issue.number || github.event.workflow_run.head_sha || github.sha)
+      || format('approvals-skipped-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  approvals:
+    # A dependabot PR's own run has a read-only token; its status comes from a local-ci record on it.
+    # A comment counts only on a PR and when its first line is the record's; the gate reads the
+    # record itself.
+    if: >-
+      ${{ github.repository == 'kzarzycki/omnigent' && ((github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.actor != 'dependabot[bot]')
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request && (github.event.comment.body == 'Local check passed' || startsWith(github.event.comment.body, fromJSON('"Local check passed\n"')) || startsWith(github.event.comment.body, fromJSON('"Local check passed\r\n"'))))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # adds risk:high to a PR the gate finds high risk
+      pull-requests: write # removes approved:merge on a push
+      checks: read
+      actions: read # approvals.py reads each check run's workflow (checkSuite.workflowRun)
+      statuses: write # posts loop:approvals
+    steps:
+      # the default branch's code and policy on every trigger; the PR is read through the API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          install_args: uv # approvals.py runs with uv run, which installs its PyYAML; gh is on the runner
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ github.event.action }}
+          PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
+        run: mise run ci:approvals
