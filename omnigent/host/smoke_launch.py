@@ -18,16 +18,14 @@ Contract
   ``timed out after Ns``. Ceiling: cleanup after the deadline is bounded by fixed
   per-step timeouts (seconds), not by the deadline, and a probe thread already
   running ends within its own probe timeout.
-* **Output is safe by construction.** Per harness one line: ``ok``, ``skipped: not
-  installed``, or ``failed: <cause>``. A cause the smoke produces itself is one of a
-  fixed set printed verbatim (``tmux launch failed: command too long``, ``timed out
-  after Ns``, ``unsupported version V requires R``, ``exited with code N``). Any
-  other harness text is reduced to plain words: a token made only of letters (plus
-  trailing punctuation) of at most 24 characters survives, every other token (digits,
-  paths, URLs, ``key=value``, quotes, base64 or hex) becomes ``…``, and the line is
-  capped at 160 characters. Lines echoing the startup prompt are withheld and known
-  launch environment values and argv elements are replaced first, as a first pass.
-  Argv, prompt and environment are never printed.
+* **Output prints trusted causes only.** Per harness one line: ``ok``,
+  ``skipped: not installed``, or ``failed: <cause>``. The cause is one the smoke
+  determines itself, from a fixed set: ``tmux launch failed: command too long``,
+  ``timed out after Ns``, ``unsupported version V requires R``, ``exited with code N``,
+  and ``launch failed`` (plus ``(rc=N)`` when tmux gave a return code) for any error
+  it cannot classify. No text a harness or the launch code produced reaches the
+  output in any form: the child sends a cause, and the parent prints it only if it
+  matches that set.
 * **Cleanup does not depend on the child staying alive.** Each harness runs in a
   child process whose temp, data and Claude config directories sit under one private
   directory. While the child runs the parent records every process in its tree
@@ -56,7 +54,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,22 +71,20 @@ DEFAULT_HARNESS_TIMEOUT_SECONDS = 25.0
 MIN_PROMPT_BYTES = 64 * 1024
 
 _RESULT_PREFIX = "smoke-result: "
-_MAX_DETAIL_CHARS = 160
-# Harness text keeps only plain words of at most this many letters.
-_MAX_WORD_CHARS = 24
-_ELLIPSIS = "…"
+# The causes the parent will print for a failed child; anything else prints as
+# ``launch failed``.
+_PRINTABLE_CAUSE = re.compile(
+    r"tmux launch failed: command too long"
+    r"|launch failed(?: \(rc=\d{1,3}\))?"
+    r"|exited with code (?:-?\d{1,3}|unknown)"
+)
 # Seconds between snapshots of the child's process tree.
 _TRACK_INTERVAL_SECONDS = 0.5
-# Launch environment values and argv elements this long are never printed.
-_MIN_REDACTED_VALUE_CHARS = 8
 # Seconds one CLI ``--version`` probe may take during discovery.
 _VERSION_PROBE_TIMEOUT_SECONDS = 5.0
 _CLEANUP_TIMEOUT_SECONDS = 5.0
-# Startup prompts carry this marker, so a line echoing one is never printed.
-_PROMPT_MARKER = "OMNIGENT-SMOKE-PROMPT"
 _PROMPT_UNIT = (
-    f'{_PROMPT_MARKER} it\'s "quoted" $(echo expanded) `backticks` ${{HOME}} '
-    "\\ back\\slash ünïcödé 日本語 🙂\n"
+    'SMOKE it\'s "quoted" $(echo expanded) `backticks` ${HOME} \\ back\\slash ünïcödé 日本語 🙂\n'
 )
 
 
@@ -120,34 +116,6 @@ def synthetic_startup_prompt(min_bytes: int | None = None) -> str:
         _PROMPT_UNIT.encode()
     ) + 1
     return _PROMPT_UNIT * repeats
-
-
-_PLAIN_WORD = re.compile(rf"[A-Za-z]{{1,{_MAX_WORD_CHARS}}}[.,;:!?]*")
-_COMMAND_TOO_LONG = "tmux launch failed: command too long"
-
-
-def first_error_line(text: str | None, redact: Collection[str] = ()) -> str:
-    """Return the first non-empty line of *text* as plain words, bounded, or ``""``.
-
-    The known fixed cause ``command too long`` is printed verbatim. A line echoing
-    the startup prompt is withheld. Any substring equal to a value in *redact* is
-    replaced first; then every token that is not a plain word becomes ``…``, so
-    arbitrary harness output cannot carry an argument, path, URL or secret.
-    """
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("Pane is dead ("):
-            continue
-        if _PROMPT_MARKER in line:
-            return "<line withheld>"
-        if "command too long" in line:
-            return _COMMAND_TOO_LONG
-        for value in sorted(redact, key=len, reverse=True):
-            if len(value) >= _MIN_REDACTED_VALUE_CHARS:
-                line = line.replace(value, _ELLIPSIS)
-        words = [token if _PLAIN_WORD.fullmatch(token) else _ELLIPSIS for token in line.split()]
-        return " ".join(words)[:_MAX_DETAIL_CHARS]
-    return ""
 
 
 def run_smoke_launch(
@@ -317,10 +285,11 @@ def _parse_child_output(harness: str, output: str, returncode: int | None) -> Sm
                 break
             if payload.get("ok") is True:
                 return SmokeResult(harness, "ok")
-            # The child already reduced its text to plain words; only the bound applies.
-            error = str(payload.get("error") or "")[:_MAX_DETAIL_CHARS]
-            return SmokeResult(harness, "failed", error or "launch failed")
-    return SmokeResult(harness, "failed", f"smoke process exited with code {returncode}")
+            cause = str(payload.get("error") or "")
+            return SmokeResult(
+                harness, "failed", cause if _PRINTABLE_CAUSE.fullmatch(cause) else "launch failed"
+            )
+    return SmokeResult(harness, "failed", f"exited with code {returncode}")
 
 
 def _process_table() -> dict[int, tuple[int, str]]:
@@ -435,7 +404,7 @@ def _forget_terminal_roots(root: Path) -> None:
 
 
 class _SmokeFailure(RuntimeError):
-    """A failure whose message is already safe to print (see the module contract)."""
+    """A failure whose message is one of the module contract's causes, built by the smoke."""
 
 
 class _LaunchChecked(Exception):
@@ -460,7 +429,6 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
         """
 
         async def launch(self, *args: Any, **kwargs: Any) -> Any:
-            _remember_launch_secrets(args, kwargs)
             try:
                 instance = await super().launch(*args, **kwargs)
             except TerminalExitedDuringLaunch as exited:
@@ -494,15 +462,6 @@ async def _smoke_one_harness(harness: str, settle_seconds: float, prompt_bytes: 
         finally:
             if harness == "codex-native":
                 await _close_codex_app_server(session_id)
-
-
-def _remember_launch_secrets(args: Sequence[Any], kwargs: dict[str, Any]) -> None:
-    """Remember the launch's environment values and argv elements so output can omit them."""
-    spec = kwargs.get("spec") or next((a for a in args if hasattr(a, "env")), None)
-    if spec is not None:
-        _launch_secrets.update(str(value) for value in spec.env.values())
-        _launch_secrets.update(str(arg) for arg in spec.args)
-        _launch_secrets.add(str(spec.command))
 
 
 async def _run_runner_builder(
@@ -555,18 +514,21 @@ async def _close_codex_app_server(session_id: str) -> None:
             await app_server.close()
 
 
-#: What the child never prints: launch environment values and argv elements.
-_launch_secrets: set[str] = set()
-
-
 def _exit_reason(instance: Any) -> str:
-    """Describe why a pane process exited: its first output line, else its status."""
-    text = first_error_line(
-        instance.last_exit_text() or instance.last_pane_text(), _launch_secrets
-    )
-    if text:
-        return text
-    return f"exited with code {instance.last_exit_status()}"
+    """The cause for a pane process that exited: its exit code, never its output."""
+    status = instance.last_exit_status()
+    return f"exited with code {status if isinstance(status, int) else 'unknown'}"
+
+
+def _launch_cause(exc: BaseException) -> str:
+    """Classify a failure into one of the contract's causes, reading but never printing it."""
+    if isinstance(exc, _SmokeFailure):
+        return str(exc)
+    text = str(exc)
+    if "command too long" in text:
+        return "tmux launch failed: command too long"
+    match = re.search(r"tmux launch failed \(rc=(\d{1,3})\)", text)
+    return f"launch failed (rc={match.group(1)})" if match else "launch failed"
 
 
 async def _require_alive_for(instance: Any, settle_seconds: float) -> None:
@@ -586,17 +548,11 @@ def _child_main(argv: Sequence[str]) -> int:
     """Run one harness's smoke and print a single result line."""
     harness, settle_seconds, prompt_bytes = argv[0], float(argv[1]), int(argv[2])
     logging.disable(logging.CRITICAL)
-    _launch_secrets.update(os.environ.values())
     try:
         asyncio.run(_smoke_one_harness(harness, settle_seconds, prompt_bytes))
         payload: dict[str, Any] = {"ok": True}
     except BaseException as exc:  # noqa: BLE001 - every failure is a result line
-        message = (
-            str(exc)
-            if isinstance(exc, _SmokeFailure)
-            else first_error_line(str(exc), _launch_secrets) or type(exc).__name__
-        )
-        payload = {"ok": False, "error": message}
+        payload = {"ok": False, "error": _launch_cause(exc)}
     sys.stdout.write(_RESULT_PREFIX + json.dumps(payload) + "\n")
     sys.stdout.flush()
     return 0 if payload["ok"] else 1

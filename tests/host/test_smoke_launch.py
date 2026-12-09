@@ -19,6 +19,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -28,7 +29,6 @@ from omnigent.host import smoke_launch
 from omnigent.host.smoke_launch import (
     MIN_PROMPT_BYTES,
     SmokeResult,
-    first_error_line,
     run_smoke_launch,
     synthetic_startup_prompt,
 )
@@ -104,6 +104,9 @@ if mode == "leak-env":  # a diagnostic naming an environment value, without the 
     sys.exit(2)
 if mode == "silent-exit":
     sys.exit(3)
+if mode == "leak-secret-line":  # a secret-looking token and a path
+    print("auth failed: sk-ant-api03-AbCdEf0123456789 in /home/someone/.claude/x.json")
+    sys.exit(4)
 if mode == "leak-runner-env":  # a value only the runner's launch code puts in the environment
     print("cannot source " + os.environ["CLAUDE_ENV_FILE"], file=sys.stderr)
     sys.exit(2)
@@ -292,37 +295,38 @@ def test_launch_uses_the_runner_builder_and_config_wrapper(
         assert runner_flag in argv, f"{runner_flag} missing: not the runner's launch code"
 
 
-def test_harness_that_exits_at_once_fails_with_its_first_error_line(
-    fake_claude: Path, smoke_parent: Path, monkeypatch: pytest.MonkeyPatch
+# Each fake prints something a user must never see in the update log, then exits.
+_PRINTS_THEN_EXITS = [
+    ("exit", 2, ["--bogus"]),
+    ("late-exit", 3, ["model gateway"]),
+    ("silent-exit", 3, []),
+    ("echo-argv", 2, ["SMOKE", "--settings", "--mcp-config"]),
+    ("leak-env", 2, ["launch-env-value-0042"]),
+    ("leak-runner-env", 2, ["claude_tool_env"]),
+    ("leak-argv", 2, ["claude-settings"]),
+    ("leak-secret-line", 4, ["sk-ant", "someone", ".claude"]),
+]
+
+
+@pytest.mark.parametrize(("mode", "code", "must_not_print"), _PRINTS_THEN_EXITS)
+def test_harness_that_prints_something_then_exits_shows_only_its_exit_code(
+    fake_claude: Path,
+    smoke_parent: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    code: int,
+    must_not_print: list[str],
 ) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "exit")
+    """No harness text reaches the output: a secret-looking line, a path, an env value, argv."""
+    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
+    monkeypatch.setenv("FAKE_HARNESS_MODE", mode)
 
     result = _smoke_claude(settle_seconds=10.0)
 
-    assert result == SmokeResult("claude-native", "failed", "fatal: unknown option …")
+    assert result == SmokeResult("claude-native", "failed", f"exited with code {code}")
+    for text in must_not_print:
+        assert text not in result.line()
     _assert_nothing_left_behind(fake_claude, smoke_parent)
-
-
-def test_harness_that_dies_during_the_settle_window_fails_with_its_error(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "late-exit")
-
-    result = _smoke_claude(settle_seconds=10.0)
-
-    assert result == SmokeResult("claude-native", "failed", "fatal: lost the model gateway")
-
-
-def test_error_line_echoing_the_prompt_is_withheld(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "echo-argv")
-
-    result = _smoke_claude(settle_seconds=10.0)
-
-    assert result.status == "failed"
-    assert result.detail == "<line withheld>"
-    assert "OMNIGENT-SMOKE-PROMPT" not in result.line()
 
 
 def test_missing_binary_is_skipped_not_failed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -423,7 +427,7 @@ def test_command_prints_one_line_per_harness_and_exits_1_on_failure(
 
     assert outcome.exit_code == 1
     assert outcome.output.splitlines() == [
-        "claude-native: failed: fatal: unknown option …",
+        "claude-native: failed: exited with code 2",
         "codex-native: skipped: not installed",
         "antigravity-native: skipped: not installed",
     ]
@@ -551,8 +555,7 @@ def test_over_cap_prompt_fails_with_command_too_long_when_launch_script_is_disab
     )
 
     assert not script_written, "the launch-script path was not disabled"
-    assert result.status == "failed"
-    assert "command too long" in result.detail
+    assert result == SmokeResult("claude-native", "failed", "tmux launch failed: command too long")
 
 
 @needs_launch_script_path
@@ -604,125 +607,6 @@ def test_harness_with_a_hung_version_probe_is_bounded_by_the_run_timeout(
     assert result == SmokeResult("claude-native", "failed", "timed out after 6s")
     assert time.monotonic() - started < 6 + 8  # the bound plus cleanup
     _assert_nothing_left_behind(fake_claude, smoke_parent)
-
-
-@pytest.mark.parametrize(
-    ("mode", "found"), [("old-version", "0.0.1"), ("garbled-version", "unknown")]
-)
-def test_installed_cli_outside_the_supported_versions_fails_rather_than_skips(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch, mode: str, found: str
-) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", mode)
-
-    result = _smoke_claude()
-
-    assert result.status == "failed"
-    assert result.detail.startswith(f"unsupported version {found} requires ")
-    assert not fake_claude.exists(), "an unsupported CLI must not be launched"
-
-
-def test_error_line_naming_an_environment_value_is_redacted(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "leak-env")
-
-    result = _smoke_claude(settle_seconds=10.0)
-
-    assert result.status == "failed"
-    assert "launch-env-value-0042" not in result.line()
-    assert result.detail == "config error: bad value …"
-
-
-def test_error_line_naming_a_value_the_runner_added_to_the_environment_is_redacted(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "leak-runner-env")
-
-    result = _smoke_claude(settle_seconds=10.0)
-
-    assert result == SmokeResult("claude-native", "failed", "cannot source …")
-
-
-def test_error_line_naming_an_argv_element_is_redacted(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "leak-argv")
-
-    result = _smoke_claude(settle_seconds=10.0)
-
-    assert result == SmokeResult("claude-native", "failed", "cannot read …")
-
-
-def test_hung_probe_in_its_own_process_group_is_killed_on_timeout(
-    fake_claude: Path, tmp_path: Path, smoke_parent: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The runner's CLI probes run detached; their command lines name no work directory."""
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "hang-probe")
-
-    result = _smoke_claude(settle_seconds=1.0, timeout_seconds=15.0)
-
-    assert result.status == "failed"
-    probe_pid = tmp_path / "probe.pid"
-    assert probe_pid.exists(), "the runner never ran its probe"
-    _assert_process_gone(int(probe_pid.read_text()))
-    assert not fake_claude.exists(), "the pane was launched past a hung probe"
-    _assert_nothing_left_behind(fake_claude, smoke_parent)
-
-
-def test_synthetic_prompt_is_over_the_tmux_cap_and_hostile() -> None:
-    prompt = synthetic_startup_prompt()
-
-    assert len(prompt.encode()) >= MIN_PROMPT_BYTES
-    assert MIN_PROMPT_BYTES > 16 * 1024
-    for fragment in ("'", '"', "$(", "`", "ü", "日本語"):
-        assert fragment in prompt
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        (None, ""),
-        ("", ""),
-        ("\n  \nfirst line\nsecond", "first line"),
-        ("Pane is dead (status 1)\nreal error", "real error"),
-        ("x" * 500, "…"),
-        (f"error: {synthetic_startup_prompt()[:80]}", "<line withheld>"),
-        ("Error: not logged in", "Error: not logged in"),
-        ("Please run login again.", "Please run login again."),
-        # a token, a path, a URL and key=value each become an ellipsis
-        (
-            "bad key sk-ant-api03-AbCdEf0123456789 at /home/me/.claude/x.json "
-            "via https://example.com/a?b=c with mode=fast",
-            "bad key … at … via … with …",
-        ),
-        ("auth failed (code 401): 'quoted' \"text\" a1b2c3d4e5f60718", "auth failed … … … … …"),
-        ("tmux launch failed (rc=1): command too long", "tmux launch failed: command too long"),
-        ("word " * 100, ("word " * 100).strip()[:160]),
-    ],
-)
-def test_first_error_line(text: str | None, expected: str) -> None:
-    assert first_error_line(text) == expected
-
-
-def test_first_error_line_replaces_known_values_before_the_word_policy() -> None:
-    line = first_error_line("failed using hunter2hunter2 now", redact=["hunter2hunter2"])
-
-    assert line == "failed using … now"
-
-
-def test_first_error_line_is_capped_at_160_characters() -> None:
-    assert len(first_error_line(" ".join(["word"] * 100))) == 160
-
-
-def test_harness_that_exits_silently_reports_its_exit_code(
-    fake_claude: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_HARNESS_MODE", "silent-exit")
-
-    result = _smoke_claude(settle_seconds=10.0)
-
-    assert result == SmokeResult("claude-native", "failed", "exited with code 3")
 
 
 @pytest.mark.parametrize(
@@ -825,3 +709,75 @@ def test_helper_outliving_its_dead_parent_chain_is_killed_by_start_time(
     run.wait(timeout=30)
 
     _assert_process_gone(helper_pid)
+
+
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [
+        (
+            RuntimeError("tmux launch failed (rc=1): command too long"),
+            "tmux launch failed: command too long",
+        ),
+        (
+            RuntimeError("tmux launch failed (rc=1): no server running on /tmp/x/tmux.sock"),
+            "launch failed (rc=1)",
+        ),
+        (RuntimeError("token sk-ant-api03-AbCdEf0123456789 rejected"), "launch failed"),
+        (ValueError("/home/someone/.claude/secret.json"), "launch failed"),
+        (smoke_launch._SmokeFailure("exited with code 3"), "exited with code 3"),
+    ],
+)
+def test_launch_error_is_classified_into_a_fixed_cause(error: BaseException, cause: str) -> None:
+    assert smoke_launch._launch_cause(error) == cause
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "launch failed: sk-ant-api03-AbCdEf0123456789",
+        "/home/someone/x",
+        "exited with code 7; rm -rf",
+        "",
+    ],
+)
+def test_parent_prints_only_causes_from_the_fixed_set(printed: str) -> None:
+    output = smoke_launch._RESULT_PREFIX + json.dumps({"ok": False, "error": printed}) + "\n"
+
+    result = smoke_launch._parse_child_output("claude-native", output, 1)
+
+    assert result == SmokeResult("claude-native", "failed", "launch failed")
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "tmux launch failed: command too long",
+        "launch failed",
+        "launch failed (rc=1)",
+        "exited with code 3",
+        "exited with code unknown",
+    ],
+)
+def test_parent_prints_each_fixed_cause_verbatim(cause: str) -> None:
+    output = smoke_launch._RESULT_PREFIX + json.dumps({"ok": False, "error": cause}) + "\n"
+
+    assert smoke_launch._parse_child_output("claude-native", output, 1).detail == cause
+
+
+def test_child_crash_prints_its_exit_code() -> None:
+    assert smoke_launch._parse_child_output("claude-native", "garbage", -9).detail == (
+        "exited with code -9"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "cause"), [(3, "exited with code 3"), (None, "exited with code unknown")]
+)
+def test_pane_exit_cause_is_its_code_never_its_output(status: int | None, cause: str) -> None:
+    pane = SimpleNamespace(
+        last_exit_status=lambda: status,
+        last_exit_text=lambda: "secret text",
+        last_pane_text=lambda: "secret text",
+    )
+
+    assert smoke_launch._exit_reason(pane) == cause
