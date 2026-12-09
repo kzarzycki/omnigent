@@ -89,7 +89,7 @@ commands_restrictions:
 
 def render() -> str:
     body = subprocess.run(
-        [sys.executable, str(APPROVALS), "timeouts", "--mergify"],
+        ["uv", "run", "-q", str(APPROVALS), "timeouts", "--mergify"],
         check=True,
         capture_output=True,
         text=True,

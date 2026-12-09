@@ -119,3 +119,20 @@ tmp/loop/
 
 # APM dependencies
 apm_modules/
+
+# Added by the project template (copier): agent state, worktrees, briefs, local secrets
+.env.*
+!.env.example
+.agent-intake/
+fnox.local.toml
+tmp/
+*.swp
+.idea/
+.vscode/
+venv/
+.testmondata
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
