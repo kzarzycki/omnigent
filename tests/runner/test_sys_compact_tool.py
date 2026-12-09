@@ -15,7 +15,6 @@ from omnigent.runner.session_compact import (
     COMPACT_HARNESSES,
     COMPACT_INSTRUCTION_HARNESSES,
     COMPACTION_ITEM_HARNESSES,
-    FAILED_PREFIX,
     RESUME_PREFIX,
     CompactTiming,
     execute_compact,
@@ -25,6 +24,8 @@ from omnigent.spec.types import AgentSpec
 from omnigent.tools.manager import ToolManager
 
 _FAST = CompactTiming(poll_s=0.001, cap_s=0.05, fallback_s=0.001)
+# The session reads this prefix to learn its compaction did not run.
+FAILED_PREFIX = "[sys_compact failed] "
 _REFUSAL = "Compaction failed: runner returned 503: a dialog holds the Claude terminal"
 
 
