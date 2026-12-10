@@ -112,25 +112,41 @@ async def _check_pane_dead_definitive(socket_path: str, tmux_target: str) -> boo
 
 async def _forward_terminal_to_ws(
     websocket: WebSocket,
-    output_chunks: asyncio.Queue[bytes | None],
+    output_chunks: asyncio.Queue[bytes | str | None],
     *,
     max_coalesce_bytes: int | Callable[[], int] = _WS_COALESCE_MAX_BYTES,
     send_lock: asyncio.Lock | None = None,
 ) -> None:
-    """Forward queued terminal output as bounded binary WebSocket frames."""
+    """Forward queued terminal output as bounded binary WebSocket frames.
+
+    A queued ``str`` is a control message, sent as one text frame after the
+    bytes queued before it and before the bytes queued after it; ``None`` ends
+    the stream.
+    """
     from fastapi import WebSocketDisconnect
+
+    async def _send(frame: bytes | str) -> None:
+        if send_lock is None:
+            await _send_frame(websocket, frame)
+        else:
+            async with send_lock:
+                await _send_frame(websocket, frame)
 
     pending = bytearray()
     eof_seen = False
     while True:
+        control: str | None = None
         if not pending:
             chunk = await output_chunks.get()
             if chunk is None:
                 return
-            pending.extend(chunk)
+            if isinstance(chunk, str):
+                control = chunk
+            else:
+                pending.extend(chunk)
 
         limit = _current_coalesce_limit(max_coalesce_bytes)
-        while len(pending) < limit:
+        while control is None and len(pending) < limit:
             try:
                 nxt = output_chunks.get_nowait()
             except asyncio.QueueEmpty:
@@ -138,23 +154,32 @@ async def _forward_terminal_to_ws(
             if nxt is None:
                 eof_seen = True
                 break
-            pending.extend(nxt)
+            if isinstance(nxt, str):
+                control = nxt
+            else:
+                pending.extend(nxt)
             limit = _current_coalesce_limit(max_coalesce_bytes)
 
-        while pending:
-            limit = _current_coalesce_limit(max_coalesce_bytes)
-            frame = bytes(pending[:limit])
-            del pending[:limit]
-            try:
-                if send_lock is None:
-                    await websocket.send_bytes(frame)
-                else:
-                    async with send_lock:
-                        await websocket.send_bytes(frame)
-            except (RuntimeError, WebSocketDisconnect):
-                return
+        try:
+            while pending:
+                limit = _current_coalesce_limit(max_coalesce_bytes)
+                frame = bytes(pending[:limit])
+                del pending[:limit]
+                await _send(frame)
+            if control is not None:
+                await _send(control)
+        except (RuntimeError, WebSocketDisconnect):
+            return
         if eof_seen:
             return
+
+
+async def _send_frame(websocket: WebSocket, frame: bytes | str) -> None:
+    """Send *frame* as a text frame when it is ``str``, else as a binary one."""
+    if isinstance(frame, str):
+        await websocket.send_text(frame)
+    else:
+        await websocket.send_bytes(frame)
 
 
 def _current_coalesce_limit(max_coalesce_bytes: int | Callable[[], int]) -> int:

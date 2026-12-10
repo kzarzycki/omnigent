@@ -19,6 +19,7 @@ import {
   loadWebglRenderer,
   openTerminalLink,
   parseTerminalClipboardMessage,
+  parseTerminalPaneSizeMessage,
   resolveTerminalWorkspaceFileLink,
   sgrWheelReports,
   terminalFitReserveWidth,
@@ -256,6 +257,18 @@ describe("tmux clipboard parsing", () => {
     expect(hadRecentTerminalInput(0, 100)).toBe(false);
     expect(hadRecentTerminalInput(1000, 10_000)).toBe(false);
     expect(hadRecentTerminalInput(2000, 1000)).toBe(false);
+  });
+});
+
+describe("parseTerminalPaneSizeMessage", () => {
+  it("accepts only a pane-size frame with positive whole cols and rows", () => {
+    const frame = (value: unknown) => parseTerminalPaneSizeMessage(JSON.stringify(value));
+    expect(frame({ type: "pane-size", cols: 200, rows: 49 })).toEqual({ cols: 200, rows: 49 });
+    expect(frame({ type: "resize", cols: 200, rows: 49 })).toBeNull();
+    expect(frame({ type: "pane-size", cols: 0, rows: 49 })).toBeNull();
+    expect(frame({ type: "pane-size", cols: 200.5, rows: 49 })).toBeNull();
+    expect(frame({ type: "pane-size", cols: "200", rows: 49 })).toBeNull();
+    expect(parseTerminalPaneSizeMessage("not json")).toBeNull();
   });
 });
 
@@ -789,6 +802,71 @@ describe("TerminalSession", () => {
     FakeResizeObserver.instances[0]!.cb();
     expect(resizes().at(-1)).toMatchObject({ cols: 97, rows: 31 });
     expect(saidSize()).toEqual({ cols: 97, rows: 31 });
+    session.dispose();
+  });
+
+  it("follows the pane size the server reports and only asks for its fitted size after", async () => {
+    // WHY (#3340): xterm renders tmux's raw pane bytes, so its grid must equal
+    // the pane's. The pane follows whichever tmux client resized last, possibly
+    // a local TTY, so once the server says the pane's size xterm takes it and a
+    // refit only asks tmux for the fitted size instead of resizing xterm.
+    const { container, socket, session } = makeSession();
+    const internals = session as unknown as {
+      term: Terminal;
+      fit: { fit: () => void; proposeDimensions: () => { cols: number; rows: number } | undefined };
+    };
+    const term = internals.term;
+    const resizes = () =>
+      socket.sent
+        .filter((m): m is string => typeof m === "string" && m.includes('"type":"resize"'))
+        .map((m) => JSON.parse(m) as { cols: number; rows: number });
+    internals.fit.fit = () => term.resize(100, 30);
+    internals.fit.proposeDimensions = () => ({ cols: 100, rows: 30 });
+    const flushed = () =>
+      new Promise<void>((resolve) => {
+        term.write("", resolve);
+      });
+    socket.open();
+    expect(resizes()).toEqual([{ type: "resize", cols: 100, rows: 30 }]);
+
+    // Another client holds the window at 200x49: xterm takes the pane's size,
+    // but only after parsing the bytes queued before it, drawn for the old grid.
+    socket.emit("message", { data: new TextEncoder().encode("old grid\r\n").buffer });
+    socket.emit("message", { data: JSON.stringify({ type: "pane-size", cols: 200, rows: 49 }) });
+    expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 100, rows: 30 });
+    await flushed();
+    expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 200, rows: 49 });
+    expect(container.dataset.terminalCols).toBe("200");
+    expect(container.dataset.terminalRows).toBe("49");
+
+    // A refit at the same container size neither echoes a resize nor shrinks xterm.
+    const fit = vi.fn(() => term.resize(100, 30));
+    internals.fit.fit = fit;
+    FakeResizeObserver.instances[0]!.cb();
+    expect(fit).not.toHaveBeenCalled();
+    expect(resizes()).toHaveLength(1);
+    expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 200, rows: 49 });
+
+    // The container grows: the new fitted size is asked for, xterm still waits.
+    internals.fit.proposeDimensions = () => ({ cols: 120, rows: 40 });
+    FakeResizeObserver.instances[0]!.cb();
+    expect(resizes().at(-1)).toEqual({ type: "resize", cols: 120, rows: 40 });
+    expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 200, rows: 49 });
+    expect(container.dataset.terminalCols).toBe("200");
+
+    // tmux grants it: the next pane-size resizes xterm, and no resize echoes back.
+    socket.emit("message", { data: JSON.stringify({ type: "pane-size", cols: 120, rows: 40 }) });
+    await flushed();
+    expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 120, rows: 40 });
+    expect(container.dataset.terminalCols).toBe("120");
+    expect(resizes()).toHaveLength(2);
+
+    // An unmeasurable container sends nothing.
+    internals.fit.proposeDimensions = () => undefined;
+    FakeResizeObserver.instances[0]!.cb();
+    internals.fit.proposeDimensions = () => ({ cols: NaN, rows: NaN });
+    FakeResizeObserver.instances[0]!.cb();
+    expect(resizes()).toHaveLength(2);
     session.dispose();
   });
 
