@@ -233,3 +233,40 @@ async def test_gateway_forwards_opaque_caller_only_when_enabled(client, app, mon
     assert None not in tracker and len(set(tracker)) == len(tracker) == 2
     for (session_id, service), value in callers.items():
         assert session_id not in (value or "")
+
+
+@pytest.mark.parametrize("backend", ["custom"], indirect=True)
+async def test_gateway_server_wide_ask_on_tools_parks_call_until_approved(client, backend):
+    session_id = await selected_session(client)
+    created = await client.post(
+        "/v1/policies",
+        json={
+            "name": "ask_tracker",
+            "type": "python",
+            "handler": "omnigent.policies.builtins.safety.ask_on_tools",
+            "factory_params": {"patterns": ["tracker__*"]},
+        },
+    )
+    assert created.status_code == 200, created.text
+    eid = None
+    try:
+        initial = (await rpc(client, session_id)).json()["result"]
+        assert initial["resultType"] == "input_required"
+        backend.call_tool.assert_not_awaited()
+        eid = next(iter(initial["inputRequests"]))
+        approved = await rpc(
+            client,
+            session_id,
+            params={
+                "name": "read_ticket",
+                "arguments": {},
+                "requestState": initial["requestState"],
+                "inputResponses": {eid: {"action": "accept"}},
+            },
+        )
+        assert approved.json()["result"]["content"][0]["text"] == "private ticket"
+        backend.call_tool.assert_awaited_once()
+    finally:
+        if eid is not None:
+            orchestration._pending_policy_ask_writes.pop(eid, None)
+        await client.delete(f"/v1/policies/{created.json()['id']}")
