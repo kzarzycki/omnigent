@@ -156,8 +156,8 @@ async def _forward_terminal_to_ws(
                 break
             if isinstance(nxt, str):
                 control = nxt
-                break
-            pending.extend(nxt)
+            else:
+                pending.extend(nxt)
             limit = _current_coalesce_limit(max_coalesce_bytes)
 
         try:
