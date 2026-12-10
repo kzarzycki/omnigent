@@ -709,6 +709,7 @@ def register_agent_routes(
                             request,
                             spec,
                             user_id,
+                            session_id,
                         )
                         tools = data.get("result", {}).get("tools", [])
                         return _mcp_ok_response(rpc_id, {**data["result"], "tools": tools + extra})

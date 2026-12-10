@@ -99,6 +99,7 @@ async def test_registry_tools_are_attached_discovered_and_executed_on_server(
     assert execute.await_args.kwargs == {
         "tool": "read_ticket",
         "arguments": {"ticket_id": "TEST-123"},
+        "session_id": session_id,
     }
     # A catalog reference is all the runner receives; no endpoint or provider token.
     agent = await client.get(f"/v1/sessions/{session_id}/agent")

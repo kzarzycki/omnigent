@@ -168,9 +168,10 @@ uv sync --frozen --extra vault --group dev
 pnpm install --frozen-lockfile
 pnpm --dir web build
 docker compose -f examples/mcp-registry/compose.yaml up -d vault
-curl --fail -X POST -H 'X-Vault-Token: local-mcp-demo-only' \
+export VAULT_TOKEN=local-mcp-demo-only
+curl --fail -X POST -H "X-Vault-Token: $VAULT_TOKEN" \
   -d '{"type":"transit"}' http://127.0.0.1:18781/v1/sys/mounts/transit
-curl --fail -X POST -H 'X-Vault-Token: local-mcp-demo-only' \
+curl --fail -X POST -H "X-Vault-Token: $VAULT_TOKEN" \
   -d '{"type":"aes256-gcm96","derived":true}' \
   http://127.0.0.1:18781/v1/transit/keys/mcp-demo
 ```
@@ -295,12 +296,22 @@ admin database/UI. Settings shows users only the entries they can access.
 | `oauth` | Authorization/token URLs, client ID, scopes, optional `resource` and `client_secret_env`. |
 | `timeout` | Overall MCP request timeout in seconds; default 60, maximum 300. |
 | `allow_http` | Explicit local-development opt-in for upstream HTTP URLs. |
+| `forward_caller` | Send `X-Omnigent-Caller` on each upstream call from a session; default `false`. |
 
 For generic OAuth, register the callback
 `<public_url>/v1/connections/mcp-<service-id>/callback` with the provider.
 PKCE S256 is used. Confidential clients send the secret named by
 `client_secret_env` in the token request body. Configure a stable random
 `OMNIGENT_MCP_OAUTH_STATE_SECRET` of at least 32 characters.
+
+With `forward_caller: true`, every upstream call made for a session carries
+`X-Omnigent-Caller`: an HMAC-SHA256 of the service ID and session ID, as hex.
+The upstream can group calls from one session (for per-session state or rate
+limits) without learning the session ID, and two services get different values
+for the same session, so their logs can't be joined. It is an opaque label, not
+a credential. Calls without a session (the registry's connection test) send no
+header. The server refuses to start unless `OMNIGENT_MCP_CALLER_SECRET` holds a
+stable random value of at least 32 characters; changing it changes every value.
 
 The local demo accepts only its registered callback URL, defaulting to
 `http://localhost:18780/v1/connections/mcp-tracker/callback`. If the Omnigent
