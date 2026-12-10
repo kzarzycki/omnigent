@@ -144,7 +144,8 @@ def _resolve_config() -> _ResolvedConfig:
         raise RuntimeError(
             "DATABASE_URL is required (env), or set `database_uri:` in the server config. "
             "Accepted forms: "
-            "'postgresql+psycopg://user:pw@host:5432/omnigent' (explicit psycopg3), "
+            "'postgresql+psycopg://user:pw@host:5432/omnigent' "  # pragma: allowlist secret
+            "(explicit psycopg3), "
             "or the 'postgres://' / 'postgresql://' URLs emitted by Railway, Render, etc."
         )
     # Normalize PaaS-style URLs (postgres:// or postgresql://) to the
@@ -357,7 +358,6 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
     from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
-    from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
@@ -380,7 +380,11 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     policy_store = SqlAlchemyPolicyStore(database_url)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(database_url)
     project_store = SqlAlchemyProjectStore(database_url)
-    memory_store = SqlAlchemyMemoryStore(database_url)
+    # Same as `omnigent server`: the config's `memory:` block picks the backend
+    # (Hindsight or the database).
+    from omnigent.cli import _create_memory_store
+
+    memory_store = _create_memory_store(None, database_url, cfg.get("memory"))
     # Same as `omnigent server`: without these, create_app leaves Inbox items
     # unavailable (no /v1/inbox/items router) and the proactive-agent settings off.
     inbox_item_store = SqlAlchemyInboxItemStore(database_url)
