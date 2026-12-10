@@ -1197,11 +1197,17 @@ export class TerminalSession {
 
   /** Resize xterm to the tmux pane's size, which the server reported. */
   private applyPaneSize(size: TerminalGridSize): void {
+    // The server owns the grid from now on, even before the resize below lands.
     this.paneSize = size;
-    if (this.term.cols !== size.cols || this.term.rows !== size.rows) {
-      this.term.resize(size.cols, size.rows);
-    }
-    if (this.ws.readyState === WebSocket.OPEN) this.sayGridSize();
+    // `term.write` parses asynchronously, so resize behind the bytes already
+    // queued: they were drawn for the old grid and would wrap wrongly on the new one.
+    this.term.write("", () => {
+      if (this.disposed || this.paneSize !== size) return;
+      if (this.term.cols !== size.cols || this.term.rows !== size.rows) {
+        this.term.resize(size.cols, size.rows);
+      }
+      if (this.ws.readyState === WebSocket.OPEN) this.sayGridSize();
+    });
   }
 
   /** The container says xterm's grid size in cells, so a layout around it can measure in cells. */

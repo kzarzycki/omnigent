@@ -805,7 +805,7 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
-  it("follows the pane size the server reports and only asks for its fitted size after", () => {
+  it("follows the pane size the server reports and only asks for its fitted size after", async () => {
     // WHY (#3340): xterm renders tmux's raw pane bytes, so its grid must equal
     // the pane's. The pane follows whichever tmux client resized last, possibly
     // a local TTY, so once the server says the pane's size xterm takes it and a
@@ -822,11 +822,19 @@ describe("TerminalSession", () => {
         .map((m) => JSON.parse(m) as { cols: number; rows: number });
     internals.fit.fit = () => term.resize(100, 30);
     internals.fit.proposeDimensions = () => ({ cols: 100, rows: 30 });
+    const flushed = () =>
+      new Promise<void>((resolve) => {
+        term.write("", resolve);
+      });
     socket.open();
     expect(resizes()).toEqual([{ type: "resize", cols: 100, rows: 30 }]);
 
-    // Another client holds the window at 200x49: xterm takes the pane's size.
+    // Another client holds the window at 200x49: xterm takes the pane's size,
+    // but only after parsing the bytes queued before it, drawn for the old grid.
+    socket.emit("message", { data: new TextEncoder().encode("old grid\r\n").buffer });
     socket.emit("message", { data: JSON.stringify({ type: "pane-size", cols: 200, rows: 49 }) });
+    expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 100, rows: 30 });
+    await flushed();
     expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 200, rows: 49 });
     expect(container.dataset.terminalCols).toBe("200");
     expect(container.dataset.terminalRows).toBe("49");
@@ -848,6 +856,7 @@ describe("TerminalSession", () => {
 
     // tmux grants it: the next pane-size resizes xterm, and no resize echoes back.
     socket.emit("message", { data: JSON.stringify({ type: "pane-size", cols: 120, rows: 40 }) });
+    await flushed();
     expect({ cols: term.cols, rows: term.rows }).toEqual({ cols: 120, rows: 40 });
     expect(container.dataset.terminalCols).toBe("120");
     expect(resizes()).toHaveLength(2);
