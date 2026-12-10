@@ -9080,11 +9080,9 @@ def create_runner_app(
                                 extra={"session_id": conversation_id},
                             )
                     if has_queued_messages or pending_bridge_dir is not None:
-                        if conversation_id not in _session_histories:
-                            _session_histories[conversation_id] = await _load_history_as_input(
-                                conversation_id,
-                                drop_item_id=message_body.get("persisted_item_id"),
-                            )
+                        # Native harnesses keep their own transcript; the queue
+                        # sends each message as it drains.
+                        _session_histories.setdefault(conversation_id, [])
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )
@@ -9112,6 +9110,13 @@ def create_runner_app(
                 new_item = _history_message_from_body(message_body)
                 if conversation_id in _session_histories:
                     _session_histories[conversation_id].append(new_item)
+                elif _is_native_harness(conversation_id) or is_native_harness(
+                    cast(str | None, message_body.get("harness_override"))
+                ):
+                    # A native harness keeps its own transcript and reads only the
+                    # newest user message, so it needs no server history replay.
+                    # The in-band override covers a runner whose cache is cold.
+                    _session_histories[conversation_id] = [new_item]
                 else:
                     persisted_item_id = message_body.get("persisted_item_id")
                     loaded = await _load_history_as_input(
