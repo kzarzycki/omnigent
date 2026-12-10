@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib as _hashlib
 import json as _json
 import re as _re
+from fnmatch import fnmatchcase as _fnmatchcase
 from typing import Literal
 
 from omnigent.native.permission_modes import (
@@ -926,6 +927,39 @@ def deny_tools(blocked: list[str]) -> PolicyCallable:
     return evaluate
 
 
+def ask_on_tools(patterns: list[str], reason: str | None = None) -> PolicyCallable:
+    """Factory: ASK for approval before calls to tools whose name matches a pattern.
+
+    Lets a server-wide policy gate one MCP registry service, e.g.
+    ``["ai-mode-search__*"]``, behind the owner's approval.
+
+    :param patterns: Non-empty list of case-sensitive ``fnmatch`` globs on the
+        tool name, e.g. ``["svc__*", "Bash"]``.
+    :param reason: Text shown on the approval card; ``None`` names the tool.
+    :returns: A policy callable that ASKs on a matching ``tool_call`` and
+        ALLOWs every other event.
+    :raises ValueError: When ``patterns`` is not a non-empty list of strings.
+    """
+    if (
+        not isinstance(patterns, list)
+        or not patterns
+        or not all(isinstance(p, str) and p for p in patterns)
+    ):
+        raise ValueError("ask_on_tools requires a non-empty list of tool-name patterns")
+    globs = tuple(patterns)
+
+    def evaluate(event: PolicyEvent) -> PolicyResponse:
+        if event.get("type") != "tool_call":
+            return _ALLOW
+        data = event.get("data")
+        tool = data.get("name") if isinstance(data, dict) else None
+        if isinstance(tool, str) and any(_fnmatchcase(tool, g) for g in globs):
+            return {"result": "ASK", "reason": reason or f"Approve call to '{tool}'?"}
+        return _ALLOW
+
+    return evaluate
+
+
 # ── Sandbox enforcement ────────────────────────────────────────────────────
 
 _AGENT_START_TOOL = "sys_agent_start"
@@ -1176,6 +1210,29 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                 },
             },
             "required": ["blocked"],
+        },
+    },
+    {
+        "handler": "omnigent.policies.builtins.safety.ask_on_tools",
+        "kind": "factory",
+        "name": "Require Approval for Matching Tools",
+        "description": "Asks for user approval before calls to tools whose name matches "
+        "a glob pattern, e.g. every tool of one MCP registry service (svc__*)",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "patterns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Case-sensitive fnmatch globs on the tool name, e.g. svc__*",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Text shown on the approval card",
+                },
+            },
+            "required": ["patterns"],
         },
     },
     {

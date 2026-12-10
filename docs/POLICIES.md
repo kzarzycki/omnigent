@@ -280,6 +280,23 @@ approve_file_ops:
   handler: omnigent.policies.builtins.safety.ask_on_os_tools
 ```
 
+#### `ask_on_tools`
+
+Requires user approval before any tool call whose name matches one of the patterns. Every other event is allowed. Use it to gate one MCP registry service, whose tools reach the session as `<service>__<tool>`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `patterns` | string[] | (required) | Case-sensitive `fnmatch` globs on the tool name; an empty list is refused |
+| `reason` | string | `null` | Text shown on the approval card (default names the tool) |
+
+```yaml
+ask_private_search:
+  type: function
+  handler: omnigent.policies.builtins.safety.ask_on_tools
+  factory_params:
+    patterns: ["some-service__*"]
+```
+
 #### `block_skills`
 
 Prevents the agent from loading specific skills.
