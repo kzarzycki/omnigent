@@ -31,6 +31,10 @@ Design notes learned from the protocol (see ``control_bridge`` spike):
 
 The browser-facing stream uses binary frames for raw pane bytes, text JSON
 frames for resize controls, and binary frames for input. A typed text JSON
+``pane-size`` frame tells the browser the pane's cols×rows (before the seed and
+on every ``%layout-change`` that changes it): xterm.js renders the raw pane bytes,
+so its grid must match the pane, and the pane follows whichever tmux client
+resized last, which need not be this browser. A typed text JSON
 frame carries tmux clipboard updates because outer-client OSC 52 is absent from
 ``%output``. Another, sent first, lists the terminal queries tmux answers itself
 so the browser doesn't answer them a second time.
@@ -155,6 +159,11 @@ _CLIPBOARD_READ_TIMEOUT_S: Final[float] = 2.0
 # attached browser from overwriting every other viewer's local clipboard.
 _CLIPBOARD_RECENT_INPUT_WINDOW_S: Final[float] = 5.0
 
+# The window size in a ``%layout-change @<window> <layout> <visible> <flags>``
+# line: a layout starts ``<checksum>,<W>x<H>,<x>,<y>``, whose ``WxH`` is the
+# whole window's size.
+_LAYOUT_SIZE_RE: Final = re.compile(rb"[0-9a-f]{4},(\d+)x(\d+),")
+
 
 def unescape_control_output(value: bytes) -> bytes:
     """Un-escape a ``%output`` value back to raw pane bytes.
@@ -169,6 +178,77 @@ def unescape_control_output(value: bytes) -> bytes:
     :returns: The raw bytes, e.g. ``b"\\x1b[31mRED\\x1b[0m\\r\\n"``.
     """
     return _OCTAL_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 8)]), value)
+
+
+def _pane_size_message(size: tuple[int, int]) -> str:
+    """Build the ``pane-size`` text frame that sizes the browser's xterm.js grid.
+
+    :param size: The pane's ``(cols, rows)``, e.g. ``(200, 49)``.
+    :returns: Compact JSON, e.g. ``'{"type":"pane-size","cols":200,"rows":49}'``.
+    """
+    cols, rows = size
+    return json.dumps({"type": "pane-size", "cols": cols, "rows": rows}, separators=(",", ":"))
+
+
+def _layout_change_size(line: bytes) -> tuple[int, int] | None:
+    """Return the window size a ``%layout-change`` line reports, else ``None``.
+
+    ponytail: the window size stands for the pane size because these sessions
+    have a single pane; a split window would need the pane's own cell instead.
+
+    :param line: One control-protocol line, e.g.
+        ``b"%layout-change @0 ce9d,200x49,0,0,0 ce9d,200x49,0,0,0 *"``.
+    :returns: ``(cols, rows)``, e.g. ``(200, 49)``; ``None`` for any other line
+        or a layout that does not parse.
+    """
+    if not line.startswith(b"%layout-change "):
+        return None
+    parts = line.split(b" ")
+    if len(parts) < 3:
+        return None
+    match = _LAYOUT_SIZE_RE.match(parts[2])
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+async def _query_pane_size(
+    tmux: str, socket_path: str, tmux_target: str
+) -> tuple[int, int] | None:
+    """Ask tmux for the target pane's current ``(cols, rows)``.
+
+    :param tmux: Absolute path to the tmux binary.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: The ``-t`` target, e.g. ``"main"``.
+    :returns: ``(cols, rows)``, e.g. ``(100, 30)``, or ``None`` when the query
+        fails (the browser then keeps its own fitted size until a layout change).
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            tmux,
+            "-S",
+            socket_path,
+            "display-message",
+            "-p",
+            "-t",
+            tmux_target,
+            "#{pane_width} #{pane_height}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await proc.communicate()
+    except (OSError, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        cols_str, rows_str = stdout.decode().split()
+        cols, rows = int(cols_str), int(rows_str)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if cols <= 0 or rows <= 0:
+        return None
+    return cols, rows
 
 
 class _WindowNameState(enum.Enum):
@@ -728,6 +808,13 @@ async def bridge_tmux_control_to_websocket(
         with contextlib.suppress(RuntimeError, WebSocketDisconnect):
             await websocket.send_text(message)
 
+    # Size the browser grid to the pane before the seed paints into it: the
+    # seed and every later %output are laid out for the pane's size.
+    pane_size = await _query_pane_size(tmux, socket_path, tmux_target)
+    if pane_size is not None:
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+            await websocket.send_text(_pane_size_message(pane_size))
+
     # Seed the browser terminal with the current screen BEFORE attaching so no
     # pre-attach content is missing. Failure is non-fatal — a live pane redraw
     # will repaint it shortly.
@@ -779,10 +866,12 @@ async def bridge_tmux_control_to_websocket(
     stdout = proc.stdout
 
     # Decoded ``%output`` payloads flow reader → forwarder through this queue
-    # (``None`` = EOF sentinel). The forwarder coalesces everything queued into
-    # one bounded ``send_bytes``, so when the browser send lags tmux's firehose
-    # a backlog of tiny per-line payloads collapses into a few large frames.
-    output_chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
+    # (``None`` = EOF sentinel; a ``str`` is a ``pane-size`` text frame, queued
+    # here so it reaches the browser in order with the output around it). The
+    # forwarder coalesces the bytes queued into one bounded ``send_bytes``, so
+    # when the browser send lags tmux's firehose a backlog of tiny per-line
+    # payloads collapses into a few large frames.
+    output_chunks: asyncio.Queue[bytes | str | None] = asyncio.Queue()
     # Drops window-name escapes before they reach xterm.js (see _WindowNameFilter).
     window_name_filter = _WindowNameFilter()
     # Keep at most the newest pending clipboard buffer plus the EOF sentinel.
@@ -829,7 +918,8 @@ async def bridge_tmux_control_to_websocket(
     def _handle_control_line(line: bytes) -> bool:
         """Route one protocol line; return ``True`` to keep reading.
 
-        Queues decoded ``%output`` payloads for the forwarder and detects the
+        Queues decoded ``%output`` payloads and ``pane-size`` changes for the
+        forwarder and detects the
         lifecycle lines that end the stream (session gone / ``%exit`` /
         window-close). Pure parsing — the actual browser send is the
         forwarder's job.
@@ -837,6 +927,7 @@ async def bridge_tmux_control_to_websocket(
         :param line: One control-protocol line, without its trailing newline.
         :returns: ``True`` to continue reading, ``False`` to stop.
         """
+        nonlocal pane_size
         if line.startswith(b"%output "):
             # %output %<pane-id> <escaped-bytes>
             parts = line.split(b" ", 2)
@@ -854,6 +945,12 @@ async def bridge_tmux_control_to_websocket(
             ):
                 _queue_clipboard_buffer(buffer_name)
             return True
+        layout_size = _layout_change_size(line)
+        if layout_size is not None:
+            if layout_size != pane_size:
+                pane_size = layout_size
+                output_chunks.put_nowait(_pane_size_message(layout_size))
+            return True
         if line.startswith(b"%exit"):
             return False
         if line.startswith(b"%window-close"):
@@ -863,7 +960,7 @@ async def bridge_tmux_control_to_websocket(
             # deliberately NOT a close trigger.)
             return False
         # %begin/%end/%error reply blocks and other notifications
-        # (%layout-change, %session-changed, %window-*) need no browser
+        # (%session-changed, %window-*) need no browser
         # forwarding — the browser xterm renders purely from %output.
         return True
 

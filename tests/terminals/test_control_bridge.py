@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import itertools
 import json
 import os
 import shlex
@@ -33,6 +34,7 @@ from omnigent.terminals.control_bridge import (
     _SEND_KEYS_HEX_BYTES_PER_CALL,
     _clipboard_buffer_name,
     _hex_send_keys_commands,
+    _layout_change_size,
     _read_tmux_buffer,
     _run_tmux_capture,
     _WindowNameFilter,
@@ -671,6 +673,125 @@ async def test_control_bridge_lists_tmux_answers_before_any_pane_output(
     assert steps[:3] == ["probe", "probed", "capture"]
 
     await _kill_and_join(sock, task)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (b"%layout-change @0 ce9d,200x49,0,0,0 ce9d,200x49,0,0,0 *", (200, 49)),
+        (b"%layout-change @3 a1b2,100x30,0,0,4 a1b2,100x30,0,0,4", (100, 30)),
+        (b"%layout-change @0 garbage", None),
+        (b"%layout-change @0", None),
+        (b"%output %0 ce9d,200x49,0,0,0", None),
+    ],
+)
+def test_layout_change_size_reads_the_window_size(
+    line: bytes, expected: tuple[int, int] | None
+) -> None:
+    assert _layout_change_size(line) == expected
+
+
+def _pane_sizes(frames: list[str | bytes]) -> list[tuple[int, tuple[int, int]]]:
+    """Each ``pane-size`` frame's index in *frames* with its ``(cols, rows)``."""
+    sizes = []
+    for index, frame in enumerate(frames):
+        if isinstance(frame, str):
+            message = json.loads(frame)
+            if message.get("type") == "pane-size":
+                sizes.append((index, (message["cols"], message["rows"])))
+    return sizes
+
+
+@pytest.mark.skipif(not _HAS_TMUX, reason="tmux not installed")
+@pytest.mark.asyncio
+async def test_control_bridge_tells_browser_the_pane_size_another_client_sets() -> None:
+    """The browser learns the pane size before the seed and whenever a client changes it.
+
+    #3340: xterm.js renders tmux's raw pane bytes, so its grid must be the
+    pane's. A second tmux client (the local TTY ``omnigent antigravity``
+    attaches) resizes the window to its own size and the browser's later
+    ``refresh-client -C`` does not win it back; the bridge must report that
+    size, in order with the output drawn for it.
+    """
+    tmux = shutil.which("tmux")
+    assert tmux
+    sock, target = await _new_private_tmux("printf 'SEEDED-LINE\\n'; cat")
+    await asyncio.sleep(0.3)
+    frames: list[str | bytes] = []
+
+    class _OrderedWebSocket(_FakeWebSocket):
+        async def send_bytes(self, data: bytes) -> None:
+            frames.append(data)
+            await super().send_bytes(data)
+
+        async def send_text(self, data: str) -> None:
+            frames.append(data)
+            await super().send_text(data)
+
+    ws = _OrderedWebSocket(
+        inbound=[{"type": "websocket.receive", "text": '{"type":"resize","cols":100,"rows":30}'}]
+    )
+    task = asyncio.create_task(
+        bridge_tmux_control_to_websocket(
+            ws, socket_path=str(sock), tmux_target=target, read_only=False
+        )
+    )
+    other: asyncio.subprocess.Process | None = None
+    try:
+        await poll_until_async(
+            lambda: (100, 30) in dict(_pane_sizes(frames)).values(), timeout_s=10
+        )
+        # Before the seed: the pane's size at attach, which the seed is drawn for.
+        seed_index = next(
+            i for i, f in enumerate(frames) if isinstance(f, bytes) and b"SEEDED-LINE" in f
+        )
+        assert _pane_sizes(frames)[0] == (_pane_sizes(frames)[0][0], (80, 24))
+        assert _pane_sizes(frames)[0][0] < seed_index
+
+        # A second client at another size takes the window, as a local TTY does.
+        other = await asyncio.create_subprocess_exec(
+            tmux,
+            "-S",
+            str(sock),
+            "-f",
+            os.devnull,
+            "-C",
+            "attach",
+            "-t",
+            target,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert other.stdin is not None
+        other.stdin.write(b"refresh-client -C 200x49\n")
+        await other.stdin.drain()
+        await poll_until_async(
+            lambda: (200, 49) in dict(_pane_sizes(frames)).values(), timeout_s=10
+        )
+
+        # Output drawn after the resize reaches the browser after its pane-size.
+        proc = await asyncio.create_subprocess_exec(
+            tmux, "-S", str(sock), "send-keys", "-t", target, "-l", "AFTER-RESIZE"
+        )
+        await proc.communicate()
+        await poll_until_async(
+            lambda: any(isinstance(f, bytes) and b"AFTER-RESIZE" in f for f in frames),
+            timeout_s=10,
+        )
+        after_index = next(
+            i for i, f in enumerate(frames) if isinstance(f, bytes) and b"AFTER-RESIZE" in f
+        )
+        resized_index = next(i for i, size in _pane_sizes(frames) if size == (200, 49))
+        assert resized_index < after_index
+        # Each frame reports a change: no repeats of the size already sent.
+        sizes = [size for _, size in _pane_sizes(frames)]
+        assert all(a != b for a, b in itertools.pairwise(sizes)), sizes
+    finally:
+        if other is not None and other.returncode is None:
+            other.kill()
+            await other.wait()
+        await _kill_and_join(sock, task)
 
 
 @pytest.mark.skipif(not _HAS_TMUX, reason="tmux not installed")

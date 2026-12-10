@@ -78,6 +78,34 @@ async def test_forward_terminal_to_ws_sends_lone_chunk_immediately() -> None:
         await task
 
 
+class _OrderedWebSocket:
+    def __init__(self) -> None:
+        self.frames: list[bytes | str] = []
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.frames.append(data)
+
+    async def send_text(self, data: str) -> None:
+        self.frames.append(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True])
+async def test_forward_terminal_to_ws_keeps_text_frames_in_order(locked: bool) -> None:
+    """A queued control message is never coalesced past the output around it."""
+    queue: asyncio.Queue[bytes | str | None] = asyncio.Queue()
+    for item in ["first", b"a", b"b", "middle", b"c", "last"]:
+        queue.put_nowait(item)
+    queue.put_nowait(None)
+
+    websocket = _OrderedWebSocket()
+    await _forward_terminal_to_ws(  # type: ignore[arg-type]
+        websocket, queue, send_lock=asyncio.Lock() if locked else None
+    )
+
+    assert websocket.frames == ["first", b"ab", "middle", b"c", "last"]
+
+
 @pytest.mark.parametrize("cap", [0, -1, lambda: 0])
 def test_current_coalesce_limit_rejects_non_positive_values(cap: object) -> None:
     with pytest.raises(ValueError, match="must be positive"):
