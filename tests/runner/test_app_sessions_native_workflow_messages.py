@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -2737,9 +2739,20 @@ def _long_session_items(count: int, *, compaction_at: int | None = None) -> list
 async def _deliver_after_restart(
     app: FastAPI, hc: _ScriptedHarnessClient, body: dict[str, Any]
 ) -> dict[str, Any]:
-    """POST one Web UI message to a runner that never saw the session; return the turn body."""
+    """POST one Web UI message to a runner that never saw the session; return the turn body.
+
+    The body is copied as the harness receives it: the runner later appends the
+    reply to the same history list, and runner history is module-global, so
+    each call uses a fresh session id.
+    """
+
+    class _Snapshots(list[dict[str, Any]]):
+        def append(self, item: dict[str, Any]) -> None:
+            super().append(copy.deepcopy(item))
+
+    hc.posted_bodies = _Snapshots()
     async with _runner_client(app) as client:
-        resp = await client.post("/v1/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/events", json=body)
+        resp = await client.post(f"/v1/sessions/{uuid.uuid4().hex}/events", json=body)
         assert resp.status_code == 202, resp.text
         for _ in range(200):
             if hc.posted_bodies:
@@ -2753,6 +2766,8 @@ _WEB_MESSAGE: dict[str, Any] = {
     "type": "message",
     "role": "user",
     "model": "test-agent",
+    "agent_id": "0c5de81a62eeb73d54466214cf37e5db",  # pragma: allowlist secret
+    "harness": "openai-agents",
     "content": [{"type": "input_text", "text": "new message"}],
 }
 
@@ -2761,9 +2776,8 @@ _WEB_MESSAGE: dict[str, Any] = {
 async def test_long_session_delivery_reads_back_only_to_the_newest_compaction() -> None:
     """A 20k-item session delivers after restart by reading back to its compaction.
 
-    Breakage this catches (#3339): the history load paginated every item from
-    the first one, 200+ round-trips that ran past the server's 30s forward, so
-    the session never received another Web UI message or card answer.
+    Guards the replay shape of the newest-first read (#3339): the stop at the
+    newest compaction must still replay its summary pair and every item after it.
     """
     items = _long_session_items(20_000, compaction_at=19_400)
     app, _pm, hc = _build_recovery_app(items)
