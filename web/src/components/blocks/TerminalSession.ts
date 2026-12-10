@@ -6,8 +6,8 @@
 //
 // Wire protocol (mirrors `omnigent/server/routes/terminal_attach.py`):
 //   - Server → client: binary pane output → `term.write`; text frames for
-//     JSON control messages (tmux clipboard writes and the queries tmux
-//     answers itself).
+//     JSON control messages (tmux clipboard writes, the queries tmux
+//     answers itself, and the pane's size, which xterm's grid follows).
 //   - Client → server: binary frames for keystrokes (`term.onData`);
 //     text frames for JSON control messages (currently only resize).
 
@@ -426,6 +426,31 @@ export function parseTerminalClipboardMessage(message: string): string | null {
   return decodeTerminalClipboardBase64((value as { data: string }).data);
 }
 
+/** A terminal grid size in character cells. */
+export interface TerminalGridSize {
+  cols: number;
+  rows: number;
+}
+
+/**
+ * Parse the server's `pane-size` control message: the tmux pane's cols×rows,
+ * which the browser grid must match because it renders the pane's raw bytes.
+ */
+export function parseTerminalPaneSizeMessage(message: string): TerminalGridSize | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(message);
+  } catch {
+    return null;
+  }
+  if (typeof value !== "object" || value === null) return null;
+  const { type, cols, rows } = value as { type?: unknown; cols?: unknown; rows?: unknown };
+  if (type !== "pane-size") return null;
+  if (!Number.isInteger(cols) || !Number.isInteger(rows)) return null;
+  if ((cols as number) < 1 || (rows as number) < 1) return null;
+  return { cols: cols as number, rows: rows as number };
+}
+
 /** Whether a clipboard event is attributable to recent input on this attach. */
 export function hadRecentTerminalInput(lastInputAt: number, now: number): boolean {
   return (
@@ -684,7 +709,15 @@ export class TerminalSession {
    * transient re-fit) don't emit a redundant resize — which, on the tmux
    * control transport, would otherwise be an avoidable ``refresh-client -C``.
    */
-  private lastSentSize: { cols: number; rows: number } | null = null;
+  private lastSentSize: TerminalGridSize | null = null;
+  /**
+   * The tmux pane's size from the server's last `pane-size` frame, or `null`
+   * before one arrives. Once set, the server owns the grid size: the pane
+   * follows whichever tmux client resized last (possibly a local TTY, not this
+   * browser), and xterm must match it to render the pane's raw bytes, so
+   * {@link sendResize} only asks for the fitted size and never resizes xterm.
+   */
+  private paneSize: TerminalGridSize | null = null;
   /** Fractional wheel lines carried across events (see {@link wheelReportPayload}). */
   private wheelPartialLines = 0;
   /** Start of the tracked one-finger touch, or ``null`` when none is active. */
@@ -837,6 +870,8 @@ export class TerminalSession {
             onActivity?.();
           }
         } else if (typeof ev.data === "string") {
+          const paneSize = parseTerminalPaneSizeMessage(ev.data);
+          if (paneSize !== null) this.applyPaneSize(paneSize);
           const text = parseTerminalClipboardMessage(ev.data);
           if (text !== null) this.requestClipboardWrite(text);
           const tmuxAnswers = parseTmuxRepliesMessage(ev.data);
@@ -1160,18 +1195,52 @@ export class TerminalSession {
     delete this.container.dataset.terminalFitReserveWidth;
   }
 
+  /** Resize xterm to the tmux pane's size, which the server reported. */
+  private applyPaneSize(size: TerminalGridSize): void {
+    // The server owns the grid from now on, even before the resize below lands.
+    this.paneSize = size;
+    // `term.write` parses asynchronously, so resize behind the bytes already
+    // queued: they were drawn for the old grid and would wrap wrongly on the new one.
+    this.term.write("", () => {
+      if (this.disposed || this.paneSize !== size) return;
+      if (this.term.cols !== size.cols || this.term.rows !== size.rows) {
+        this.term.resize(size.cols, size.rows);
+      }
+      if (this.ws.readyState === WebSocket.OPEN) this.sayGridSize();
+    });
+  }
+
+  /** The container says xterm's grid size in cells, so a layout around it can measure in cells. */
+  private sayGridSize(): void {
+    this.container.dataset.terminalCols = String(this.term.cols);
+    this.container.dataset.terminalRows = String(this.term.rows);
+    this.container.dataset.terminalFitReserveWidth = String(terminalFitReserveWidth(this.term));
+  }
+
+  /** The size the container fits: xterm's own once fitted, else only proposed. */
+  private fittedSize(): TerminalGridSize | null {
+    if (this.paneSize === null) {
+      // Before the server says the pane's size, fit xterm itself (unchanged
+      // behaviour for a server that sends no pane-size).
+      this.fit.fit();
+      return { cols: this.term.cols, rows: this.term.rows };
+    }
+    const proposed = this.fit.proposeDimensions();
+    if (!proposed || !(proposed.cols >= 1 && proposed.rows >= 1)) return null;
+    return { cols: proposed.cols, rows: proposed.rows };
+  }
+
   private sendResize(): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
+    let size: TerminalGridSize | null;
     try {
-      this.fit.fit();
+      size = this.fittedSize();
     } catch {
       return;
     }
-    const { cols, rows } = this.term;
-    // The container says its fitted size in cells, so a layout around it can measure in cells.
-    this.container.dataset.terminalCols = String(cols);
-    this.container.dataset.terminalRows = String(rows);
-    this.container.dataset.terminalFitReserveWidth = String(terminalFitReserveWidth(this.term));
+    if (size === null) return;
+    const { cols, rows } = size;
+    this.sayGridSize();
     // Skip a no-op resize: the WS-open handler and the ResizeObserver both
     // call this on mount, and a transient re-fit can land the same size. On
     // the control transport an unchanged size is a wasted round-trip (tmux

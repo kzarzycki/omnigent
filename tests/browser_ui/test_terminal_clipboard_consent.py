@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Locator, Page, Request, Route, WebSocketRoute, expect
 
+from tests._helpers.polling import poll_until
 from tests.browser_ui.conftest import BrowserContract
 
 _TERMINAL_ID = "terminal_clipboard_e2e"
@@ -409,6 +410,47 @@ def clipboard_browser(
         inputs,
         resizes,
     )
+
+
+def test_terminal_follows_the_pane_size_the_server_reports(
+    clipboard_browser: _ClipboardBrowser,
+) -> None:
+    """#3340: xterm takes the tmux pane's size and stops resizing itself to fit.
+
+    Another tmux client can hold the pane at a size the browser did not ask
+    for; xterm renders the pane's raw bytes, so its grid must be the pane's.
+    """
+    page = clipboard_browser.page
+    page.set_viewport_size({"width": 1280, "height": 844})
+    clipboard_browser.open()
+    terminal_id = _terminal_id(clipboard_browser.session_ids[0])
+    # The one attached terminal's grid, which says its size in cells.
+    grid = page.locator("[data-terminal-cols]")
+    expect(grid).to_have_count(1)
+    fitted = clipboard_browser.resizes[terminal_id][-1]
+    pane = (fitted[0] - 7, fitted[1] - 3)
+
+    socket = clipboard_browser.sockets[terminal_id]
+    socket.send(json.dumps({"type": "pane-size", "cols": pane[0], "rows": pane[1]}))
+    socket.send(b"\x1b[2J\x1b[H" + b"".join(b"%-*d|\r\n" % (pane[0] - 1, row) for row in range(3)))
+    expect(grid).to_have_attribute("data-terminal-cols", str(pane[0]))
+    expect(grid).to_have_attribute("data-terminal-rows", str(pane[1]))
+    # Any resize echo would have been sent by now; an absence has no condition to poll.
+    page.wait_for_timeout(200)  # custom-lint: disable=sleep-then-assert -- asserts an absence
+    assert clipboard_browser.resizes[terminal_id][-1] == fitted
+
+    # A smaller window asks tmux for the new fitted size; xterm keeps the pane's.
+    page.set_viewport_size({"width": 1000, "height": 700})
+    # ``evaluate`` lets Playwright deliver the socket's queued messages.
+    poll_until(
+        lambda: page.evaluate("1") and clipboard_browser.resizes[terminal_id][-1] != fitted,
+        timeout_s=10,
+        interval_s=0.1,
+    )
+    smaller = clipboard_browser.resizes[terminal_id][-1]
+    assert smaller[0] < fitted[0]
+    expect(grid).to_have_attribute("data-terminal-cols", str(pane[0]))
+    expect(grid).to_have_attribute("data-terminal-rows", str(pane[1]))
 
 
 @pytest.mark.parametrize(
