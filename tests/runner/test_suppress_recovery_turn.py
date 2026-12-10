@@ -315,7 +315,6 @@ class _StoppedTurnServerClient(_HistoryServerClient):
     """History of a turn the user stopped: the request, then Stop's cancellation marker."""
 
     async def get(self, url: str, **kwargs: Any) -> _HistoryServerClient._Resp:
-        del kwargs
         if url.rstrip("/").endswith("/items"):
             marker = {
                 "id": "msg_002",
@@ -323,7 +322,10 @@ class _StoppedTurnServerClient(_HistoryServerClient):
                 "role": "user",
                 "content": [{"type": "input_text", "text": CANCELLATION_MARKER_TEXT}],
             }
-            return self._Resp({**_ITEMS_PAGE, "data": [_PENDING_USER_MESSAGE, marker]})
+            data = [_PENDING_USER_MESSAGE, marker]
+            if (kwargs.get("params") or {}).get("order") == "desc":
+                data.reverse()
+            return self._Resp({**_ITEMS_PAGE, "data": data})
         return self._Resp({})
 
 

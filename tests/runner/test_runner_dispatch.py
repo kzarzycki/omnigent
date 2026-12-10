@@ -1106,7 +1106,7 @@ async def test_runner_cold_cache_appends_message_when_store_lacks_it() -> None:
                         },
                         # No item for ``new_user`` — the forward did not
                         # persist it before reaching the runner.
-                    ],
+                    ][:: -1 if request.url.params.get("order") == "desc" else 1],
                     "first_id": "item_1",
                     "last_id": "item_2",
                     "has_more": False,
@@ -2752,7 +2752,7 @@ async def test_runner_failed_status_carries_setup_error_message(
                     families={
                         "openai": FamilyConfig(
                             base_url="https://provider.example.test/private-route",
-                            api_key="private-provider-token",
+                            api_key="private-provider-token",  # pragma: allowlist secret
                             wire_api="chat",
                         )
                     },
