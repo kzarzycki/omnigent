@@ -748,6 +748,12 @@ async def test_control_bridge_tells_browser_the_pane_size_another_client_sets() 
         assert _pane_sizes(frames)[0] == (_pane_sizes(frames)[0][0], (80, 24))
         assert _pane_sizes(frames)[0][0] < seed_index
 
+        # tmux also reports layout changes that keep the size; those send nothing.
+        proc = await asyncio.create_subprocess_exec(
+            tmux, "-S", str(sock), "select-layout", "-t", target, "tiled"
+        )
+        await proc.communicate()
+
         # A second client at another size takes the window, as a local TTY does.
         other = await asyncio.create_subprocess_exec(
             tmux,
