@@ -88,7 +88,9 @@ class McpPolicyAdapter:
         self, request: Request, context: McpPolicyContext
     ) -> list[dict[str, Any]]:
         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
-        tools = await backend.list_tools(context.service, context.credential_user)
+        tools = await backend.list_tools(
+            context.service, context.credential_user, session_id=context.conversation.id
+        )
         return [
             t.model_dump(by_alias=True, exclude_none=True)
             for t in tools

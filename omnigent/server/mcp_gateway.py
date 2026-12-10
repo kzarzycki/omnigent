@@ -12,11 +12,23 @@ from omnigent.server.mcp_registry import McpRegistry, McpService
 class McpGatewayBackend(Protocol):
     """Execute approved operations; session authorization belongs to the adapter."""
 
-    async def list_tools(self, service: McpService, user_id: str) -> list[Tool]:
-        """Discover tools using the authenticated caller's account."""
+    async def list_tools(
+        self, service: McpService, user_id: str, *, session_id: str | None = None
+    ) -> list[Tool]:
+        """Discover tools using the authenticated caller's account.
+
+        *session_id* names the Omnigent session the call is for (None when sessionless);
+        a backend may use it for per-session upstream state, never as a credential.
+        """
 
     async def call_tool(
-        self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
+        self,
+        service: McpService,
+        user_id: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        session_id: str | None = None,
     ) -> CallToolResult:
         """Execute a policy-approved call using the authenticated caller's account."""
 
@@ -28,14 +40,29 @@ class RegistryMcpBackend:
         self.registry = registry
         self.app_state = app_state
 
-    async def list_tools(self, service: McpService, user_id: str) -> list[Tool]:
-        return await self.registry.execute(service.id, user_id, self.app_state)
+    async def list_tools(
+        self, service: McpService, user_id: str, *, session_id: str | None = None
+    ) -> list[Tool]:
+        return await self.registry.execute(
+            service.id, user_id, self.app_state, session_id=session_id
+        )
 
     async def call_tool(
-        self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
+        self,
+        service: McpService,
+        user_id: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        session_id: str | None = None,
     ) -> CallToolResult:
         return await self.registry.execute(
-            service.id, user_id, self.app_state, tool=tool, arguments=arguments
+            service.id,
+            user_id,
+            self.app_state,
+            tool=tool,
+            arguments=arguments,
+            session_id=session_id,
         )
 
 
