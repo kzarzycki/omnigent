@@ -246,8 +246,6 @@ async def _query_pane_size(
         cols, rows = int(cols_str), int(rows_str)
     except (ValueError, UnicodeDecodeError):
         return None
-    if cols <= 0 or rows <= 0:
-        return None
     return cols, rows
 
 

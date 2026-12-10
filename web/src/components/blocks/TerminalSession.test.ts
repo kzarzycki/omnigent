@@ -855,6 +855,8 @@ describe("TerminalSession", () => {
     // An unmeasurable container sends nothing.
     internals.fit.proposeDimensions = () => undefined;
     FakeResizeObserver.instances[0]!.cb();
+    internals.fit.proposeDimensions = () => ({ cols: NaN, rows: NaN });
+    FakeResizeObserver.instances[0]!.cb();
     expect(resizes()).toHaveLength(2);
     session.dispose();
   });
