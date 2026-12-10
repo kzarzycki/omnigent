@@ -235,8 +235,18 @@ async def test_gateway_forwards_opaque_caller_only_when_enabled(client, app, mon
         assert session_id not in (value or "")
 
 
-@pytest.mark.parametrize("backend", ["custom"], indirect=True)
-async def test_gateway_server_wide_ask_on_tools_parks_call_until_approved(client, backend):
+async def test_gateway_server_wide_ask_on_tools_parks_call_until_approved(
+    policy_app, policy_client, launch_registry
+):
+    # Server-wide policies need the policy store, which only policy_app mounts.
+    client = policy_client
+    policy_app.state.mcp_registry = launch_registry
+    backend = AsyncMock()
+    backend.list_tools.return_value = [Tool(name="read_ticket", inputSchema={"type": "object"})]
+    backend.call_tool.return_value = CallToolResult(
+        content=[TextContent(type="text", text="private ticket")]
+    )
+    policy_app.state.mcp_gateway_backend = backend
     session_id = await selected_session(client)
     created = await client.post(
         "/v1/policies",
