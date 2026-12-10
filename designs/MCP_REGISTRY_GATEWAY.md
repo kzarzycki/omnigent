@@ -30,6 +30,9 @@ The registry and gateway are modules in the existing Omnigent server, not new
 services to deploy. The registry defines **what may be connected**. The **policy adapter** decides whether this actor may make this call using trusted
 session context. The **gateway backend** resolves credentials and calls the approved
 upstream. The backend may be replaced without moving Omnigent policies to the runner.
+The backend receives the session ID for per-session state only, never as a credential;
+the built-in one forwards it, keyed by an HMAC, as `X-Omnigent-Caller` to services
+that set `forward_caller`.
 
 ```mermaid
 flowchart LR

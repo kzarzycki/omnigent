@@ -32,7 +32,7 @@ def backend(app, launch_registry, monkeypatch, request):
         app.state.mcp_gateway_backend = backend
     else:
 
-        async def execute(service, user, state, *, tool=None, arguments=None):
+        async def execute(service, user, state, *, tool=None, arguments=None, session_id=None):
             entry = launch_registry.service(service, user)
             if tool is None:
                 return await backend.list_tools(entry, user)
@@ -186,3 +186,50 @@ async def test_gateway_does_not_use_historical_turn_actor(client, backend):
     called = await rpc(client, session_id)
     assert "result" in called.json(), called.text
     assert backend.call_tool.await_args.args[1] == "local"
+
+
+async def test_gateway_forwards_opaque_caller_only_when_enabled(client, app, monkeypatch):
+    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+    from tests.server.test_mcp_registry import patch_upstream, recording_upstream
+
+    monkeypatch.setenv("OMNIGENT_MCP_CALLER_SECRET", "caller-signing-key-32-characters-long")
+    app.state.mcp_registry = McpRegistry(
+        McpRegistryConfig(
+            services=[
+                McpService(
+                    id=name,
+                    title=name,
+                    url=f"https://{name}.example.test/mcp",
+                    auth="none",
+                    tools=["read_ticket"],
+                    forward_caller=name == "tracker",
+                )
+                for name in ["tracker", "other"]
+            ]
+        ),
+        None,
+    )
+    seen = []
+    patch_upstream(monkeypatch, recording_upstream(seen))
+    policy(monkeypatch)
+    callers = {}
+    for session_id in [await selected_session(client), await selected_session(client)]:
+        attached = await client.post(
+            f"/v1/sessions/{session_id}/agent/mcp-servers",
+            json={"name": "other", "transport": "registry"},
+        )
+        assert attached.status_code == 200, attached.text
+        for service in ["tracker", "other"]:
+            seen.clear()
+            listed = await rpc(client, session_id, "tools/list", {}, service=service)
+            assert "result" in listed.json(), listed.text
+            called = await rpc(client, session_id, service=service)
+            assert "result" in called.json(), called.text
+            values = {caller for _, caller in seen}
+            assert len(values) == 1, values
+            callers[(session_id, service)] = values.pop()
+    tracker = [v for (_, service), v in callers.items() if service == "tracker"]
+    assert {v for (_, service), v in callers.items() if service == "other"} == {None}
+    assert None not in tracker and len(set(tracker)) == len(tracker) == 2
+    for (session_id, service), value in callers.items():
+        assert session_id not in (value or "")

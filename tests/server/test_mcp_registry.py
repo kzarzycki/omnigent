@@ -29,6 +29,12 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 from tests.budgets import budget
 from tests.server.test_credential_store import _FakeCipher
 
+# Fixture values, not credentials.
+TEST_STATE_SECRET = (
+    "test-signing-key-32-characters-long"  # gitleaks:allow pragma: allowlist secret
+)
+URL_WITH_USERINFO = "https://user:pass@example.test"  # pragma: allowlist secret
+
 
 def service(**kwargs) -> McpService:
     return McpService.model_validate(
@@ -58,7 +64,7 @@ class TestIdentity(AuthProvider):
 
 @pytest.fixture
 def oauth_app(db_uri, monkeypatch):
-    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "test-signing-key-32-characters-long")
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", TEST_STATE_SECRET)
     entry = service(
         auth="oauth",
         oauth={
@@ -213,7 +219,7 @@ def test_invalid_operator_configuration_fails_early(override):
         service(**override)
 
 
-@pytest.mark.parametrize("url", ["http://public.example.test", "https://user:pass@example.test"])
+@pytest.mark.parametrize("url", ["http://public.example.test", URL_WITH_USERINFO])
 def test_invalid_public_callback_url_is_rejected(url):
     with pytest.raises(ValidationError, match="public_url"):
         McpRegistryConfig(public_url=url, services=[])
@@ -541,7 +547,7 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
             "client_id": "demo",
         },
     )
-    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "test-signing-key-32-characters-long")
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", TEST_STATE_SECRET)
     registry = McpRegistry(
         McpRegistryConfig(public_url="http://localhost", services=[entry]), store
     )
@@ -890,3 +896,87 @@ async def test_refresh_locks_release_after_waiters_finish_or_cancel(registry, mo
     await asyncio.sleep(0)
     gc.collect()
     assert not registry._locks
+
+
+def recording_upstream(seen):
+    """A minimal MCP upstream that records the X-Omnigent-Caller header per host."""
+
+    def upstream(request):
+        seen.append((request.url.host, request.headers.get("x-omnigent-caller")))
+        if request.method in ("GET", "DELETE"):
+            return httpx.Response(405 if request.method == "GET" else 200)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        result = {
+            "initialize": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "caller-test", "version": "1"},
+            },
+            "tools/list": {"tools": [{"name": "read_ticket", "inputSchema": {"type": "object"}}]},
+            "tools/call": {"content": [{"type": "text", "text": "ok"}]},
+        }[message["method"]]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    return upstream
+
+
+def patch_upstream(monkeypatch, upstream):
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+
+
+@pytest.mark.asyncio
+async def test_caller_header_is_opt_in_stable_and_opaque(monkeypatch):
+    monkeypatch.setenv("OMNIGENT_MCP_CALLER_SECRET", "caller-signing-key-32-characters-long")
+    registry = McpRegistry(
+        McpRegistryConfig(
+            services=[
+                service(auth="none", forward_caller=True),
+                service(id="plain", auth="none", url="https://plain.example.test/mcp"),
+            ]
+        ),
+        None,
+    )
+    seen = []
+    patch_upstream(monkeypatch, recording_upstream(seen))
+    for session_id in ["session-a", "session-a", "session-b"]:
+        await registry.execute("tracker", "alice", SimpleNamespace(), session_id=session_id)
+        await registry.execute(
+            "tracker", "alice", SimpleNamespace(), tool="read_ticket", session_id=session_id
+        )
+        await registry.execute("plain", "alice", SimpleNamespace(), session_id=session_id)
+    await registry.execute("tracker", "alice", SimpleNamespace())
+
+    by_host = {}
+    for host, caller in seen:
+        by_host.setdefault(host, []).append(caller)
+    assert set(by_host["plain.example.test"]) == {None}
+    tracker = by_host["mcp.example.test"]
+    sent = [c for c in tracker if c is not None]
+    a = registry.caller_id(registry.config.services[0], "session-a")
+    b = registry.caller_id(registry.config.services[0], "session-b")
+    # Every request of session-a's four calls carries one value, session-b's another,
+    # and the sessionless call none.
+    runs = [c for i, c in enumerate(tracker) if i == 0 or c != tracker[i - 1]]
+    assert runs == [a, b, None]
+    assert a != b and len(a) == 64
+    assert all("session" not in c for c in sent)
+    other = service(id="other", auth="none", forward_caller=True)
+    assert registry.caller_id(other, "session-a") != a
+
+
+def test_forward_caller_requires_a_secret(monkeypatch):
+    monkeypatch.setenv("OMNIGENT_MCP_CALLER_SECRET", "too-short")
+    config = McpRegistryConfig(services=[service(auth="none", forward_caller=True)])
+    with pytest.raises(ValueError, match="OMNIGENT_MCP_CALLER_SECRET"):
+        McpRegistry(config, None)
+    monkeypatch.delenv("OMNIGENT_MCP_CALLER_SECRET")
+    with pytest.raises(ValueError, match="OMNIGENT_MCP_CALLER_SECRET"):
+        McpRegistry(config, None)
+    McpRegistry(McpRegistryConfig(services=[service(auth="none")]), None)

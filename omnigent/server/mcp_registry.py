@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import logging
 import math
 import os
@@ -115,6 +116,9 @@ class McpService(BaseModel):
     tools: list[str] = Field(min_length=1)
     allow_http: bool = False
     timeout: int = Field(default=60, ge=1, le=300)
+    # Send X-Omnigent-Caller (an opaque per-session id) so a stateful upstream can key
+    # its own per-session state; the gateway opens a fresh MCP connection per call.
+    forward_caller: bool = False
 
     @model_validator(mode="after")
     def validate_service(self) -> McpService:
@@ -205,6 +209,14 @@ class McpRegistry:
             raise ValueError(
                 "Set OMNIGENT_MCP_OAUTH_STATE_SECRET to at least 32 random characters"
             )
+        self.caller_secret = os.environ.get("OMNIGENT_MCP_CALLER_SECRET", "")
+        if any(s.forward_caller for s in config.services) and len(self.caller_secret) < 32:
+            raise ValueError("Set OMNIGENT_MCP_CALLER_SECRET to at least 32 random characters")
+
+    def caller_id(self, service: McpService, session_id: str) -> str:
+        """Opaque, stable per (service, session); reveals no session id and differs per service."""
+        message = f"{service.id}\0{session_id}".encode()
+        return hmac.new(self.caller_secret.encode(), message, hashlib.sha256).hexdigest()
 
     def service(self, service_id: str, user_id: str) -> McpService:
         service = self.services.get(service_id)
@@ -341,12 +353,15 @@ class McpRegistry:
         *,
         tool: str | None = None,
         arguments: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> Any:
         service = self.service(service_id, user_id)
         if tool is not None and tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
         token = await self.token(service, user_id, app_state)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        if service.forward_caller and session_id:
+            headers["X-Omnigent-Caller"] = self.caller_id(service, session_id)
         try:
             async with asyncio.timeout(service.timeout):
                 async with (
