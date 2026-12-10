@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -389,7 +391,7 @@ async def test_delete_during_active_turn_cleans_state() -> None:
         # DELETE while turn active.
         del_resp = await client.delete("/v1/sessions/553a265445caf1cdb034abe0b449485d")
         assert del_resp.status_code == 200
-        assert "553a265445caf1cdb034abe0b449485d" in pm.released
+        assert "553a265445caf1cdb034abe0b449485d" in pm.released  # pragma: allowlist secret
 
 
 @pytest.mark.asyncio
@@ -591,7 +593,7 @@ async def test_midturn_message_not_double_delivered_to_harness(
     gate = asyncio.Event()
     completion_gate = asyncio.Event()
     app, _pm, hc = _build_handshake_app(gate, completion_gate)
-    sid = "ede98a0180773a70b1e81cc854ff7d8a"
+    sid = "ede98a0180773a70b1e81cc854ff7d8a"  # pragma: allowlist secret
     stream = hc.stream
 
     def record_turn(*args, **kwargs):
@@ -724,7 +726,7 @@ async def test_refused_steer_is_delivered_as_fresh_continuation_turn() -> None:
         spec_resolver=_resolver,
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
-    sid = "5c0b6f1e2d3a4b5c6d7e8f9a0b1c2d3e"
+    sid = "5c0b6f1e2d3a4b5c6d7e8f9a0b1c2d3e"  # pragma: allowlist secret
     message = {
         "type": "message",
         "role": "user",
@@ -981,7 +983,7 @@ class _GatedFileServerClient:
         await self.release.wait()
         return _GatedFileServerClient._Resp(
             payload={
-                "id": "c531a3c97ad5fca15709d73d1f734a0c",
+                "id": "c531a3c97ad5fca15709d73d1f734a0c",  # pragma: allowlist secret
                 "filename": "a.png",
                 "content_type": "image/png",
             }
@@ -1198,7 +1200,7 @@ async def test_forwarded_reasoning_effort_reaches_the_harness() -> None:
         process_manager=pm,  # type: ignore[arg-type]
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
-    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7f8"
+    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7f8"  # pragma: allowlist secret
 
     async with _runner_client(app) as client:
         resp = await client.post(
@@ -1286,7 +1288,7 @@ async def test_forwarded_reasoning_effort_keeps_codex_native_full_ladder(
         spec_resolver=_resolver,
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
-    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7f9"
+    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7f9"  # pragma: allowlist secret
 
     async with _runner_client(app) as client:
         resp = await client.post(
@@ -1343,7 +1345,7 @@ async def test_refused_codex_startup_effort_follows_the_server_rollback_contract
         spec_resolver=_resolver,
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
-    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7fa"
+    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7fa"  # pragma: allowlist secret
     message = {
         "type": "message",
         "role": "user",
@@ -1559,16 +1561,19 @@ class _FakeServerClient:
 
         after = params.get("after")
         limit = int(params.get("limit", "100"))
+        # Same contract as the server: desc lists newest first, and its
+        # ``after`` cursor moves toward older items.
+        items = self._items[::-1] if params.get("order") == "desc" else self._items
 
         # Find start index based on after cursor.
         start = 0
         if after:
-            for i, item in enumerate(self._items):
+            for i, item in enumerate(items):
                 if item.get("id") == after:
                     start = i + 1
                     break
-        page = self._items[start : start + limit]
-        has_more = (start + limit) < len(self._items)
+        page = items[start : start + limit]
+        has_more = (start + limit) < len(items)
 
         class _Resp:
             status_code = 200
@@ -2704,3 +2709,138 @@ async def test_cold_forward_keeps_initiating_item_id(external_item: bool) -> Non
     )
     messages = _translate_input_to_messages(user_items)
     assert messages[-1]["input_item_id"] == "msg_current"
+
+
+def _long_session_items(count: int, *, compaction_at: int | None = None) -> list[dict[str, Any]]:
+    """Items of a long-living session: user/assistant pairs, one optional compaction.
+
+    :param count: Number of items, e.g. ``20000``.
+    :param compaction_at: Index of the compaction item, or ``None`` for none.
+    :returns: Items in chronological order, ids ``item_<index>``.
+    """
+    items: list[dict[str, Any]] = []
+    for i in range(count):
+        if i == compaction_at:
+            items.append({"id": f"item_{i}", "type": "compaction", "summary": "earlier work"})
+            continue
+        role = "user" if i % 2 == 0 else "assistant"
+        kind = "input_text" if role == "user" else "output_text"
+        items.append(
+            {
+                "id": f"item_{i}",
+                "type": "message",
+                "role": role,
+                "content": [{"type": kind, "text": f"m{i}"}],
+            }
+        )
+    return items
+
+
+async def _deliver_after_restart(
+    app: FastAPI, hc: _ScriptedHarnessClient, body: dict[str, Any]
+) -> dict[str, Any]:
+    """POST one Web UI message to a runner that never saw the session; return the turn body.
+
+    The body is copied as the harness receives it: the runner later appends the
+    reply to the same history list, and runner history is module-global, so
+    each call uses a fresh session id.
+    """
+
+    class _Snapshots(list[dict[str, Any]]):
+        def append(self, item: dict[str, Any]) -> None:
+            super().append(copy.deepcopy(item))
+
+    hc.posted_bodies = _Snapshots()
+    async with _runner_client(app) as client:
+        resp = await client.post(f"/v1/sessions/{uuid.uuid4().hex}/events", json=body)
+        assert resp.status_code == 202, resp.text
+        for _ in range(200):
+            if hc.posted_bodies:
+                break
+            await asyncio.sleep(0.01)
+    assert len(hc.posted_bodies) == 1
+    return hc.posted_bodies[0]
+
+
+_WEB_MESSAGE: dict[str, Any] = {
+    "type": "message",
+    "role": "user",
+    "model": "test-agent",
+    "agent_id": "0c5de81a62eeb73d54466214cf37e5db",  # pragma: allowlist secret
+    "harness": "openai-agents",
+    "content": [{"type": "input_text", "text": "new message"}],
+}
+
+
+@pytest.mark.asyncio
+async def test_long_session_delivery_reads_back_only_to_the_newest_compaction() -> None:
+    """A 20k-item session delivers after restart by reading back to its compaction.
+
+    Guards the replay shape of the newest-first read (#3339): the stop at the
+    newest compaction must still replay its summary pair and every item after it.
+    """
+    items = _long_session_items(20_000, compaction_at=19_400)
+    app, _pm, hc = _build_recovery_app(items)
+    body = await _deliver_after_restart(app, hc, dict(_WEB_MESSAGE))
+
+    content = body["content"]
+    assert content[-1]["content"][0]["text"] == "new message"
+    assert content[1]["content"][0]["text"] == "earlier work", "replay starts at the compaction"
+    assert len(content) == 2 + (20_000 - 19_401) + 1
+
+
+@pytest.mark.asyncio
+async def test_long_session_load_is_bounded_in_round_trips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The history read is a few newest-first pages, whatever the session's age."""
+    from omnigent.runner import session_history
+
+    items = _long_session_items(20_000)
+    reads: list[dict[str, str]] = []
+    real_init = _FakeServerClient.__init__
+
+    def _recording_init(self: _FakeServerClient, *args: Any, **kwargs: Any) -> None:
+        real_init(self, *args, **kwargs)
+        self.get_calls = reads
+
+    monkeypatch.setattr(_FakeServerClient, "__init__", _recording_init)
+    app, _pm, hc = _build_recovery_app(items)
+    body = await _deliver_after_restart(app, hc, dict(_WEB_MESSAGE))
+
+    item_reads = [call for call in reads if "limit" in call]
+    max_pages = session_history.HISTORY_LOAD_MAX_ITEMS // session_history.HISTORY_LOAD_PAGE_SIZE
+    assert all(call["order"] == "desc" for call in item_reads)
+    assert len(item_reads) <= max_pages
+    content = body["content"]
+    # Capped with no compaction: the newest items, starting at a user message.
+    assert content[0]["role"] == "user"
+    assert content[-2]["content"][0]["text"] == "m19999"
+    assert len(content) <= session_history.HISTORY_LOAD_MAX_ITEMS + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native", "antigravity-native"])
+async def test_native_delivery_reads_no_history(
+    harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native session's message after restart reaches the harness with no history read.
+
+    Native harnesses keep their own transcript and read only the newest user
+    message, so replaying server history only cost time on a long session.
+    """
+    reads: list[dict[str, str]] = []
+    real_init = _FakeServerClient.__init__
+
+    def _recording_init(self: _FakeServerClient, *args: Any, **kwargs: Any) -> None:
+        real_init(self, *args, **kwargs)
+        self.get_calls = reads
+
+    monkeypatch.setattr(_FakeServerClient, "__init__", _recording_init)
+    app, _pm, hc = _build_recovery_app(_long_session_items(5_000))
+    body = await _deliver_after_restart(
+        app, hc, {**_WEB_MESSAGE, "harness": harness, "harness_override": harness}
+    )
+
+    assert [call for call in reads if "limit" in call and call.get("limit") != "1"] == []
+    assert [item["content"][0]["text"] for item in body["content"]] == ["new message"]

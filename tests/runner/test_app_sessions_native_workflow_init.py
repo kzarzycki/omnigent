@@ -1281,7 +1281,10 @@ class _HistoryFileServerClient(_FakeFileServerClient):
             raise httpx.ConnectError("file resource endpoint unreachable")
         response = await super().get(url, **kwargs)
         if url.endswith("/items"):
-            response.json = lambda: self._items_payload
+            payload = self._items_payload
+            if (kwargs.get("params") or {}).get("order") == "desc":
+                payload = {**payload, "data": payload["data"][::-1]}
+            response.json = lambda: payload
         return response
 
 
@@ -1655,6 +1658,7 @@ async def test_sessions_native_marks_and_clears_in_flight_turn() -> None:
     )
     async with _runner_client(app) as client:
         resp = await client.post(
+            # pragma: allowlist nextline secret
             "/v1/sessions/ce84b0dc308668bb715607e42ae268b0/events",
             json={
                 "type": "message",
@@ -1674,9 +1678,11 @@ async def test_sessions_native_marks_and_clears_in_flight_turn() -> None:
 
     # Live turn was registered with the reaper's in-flight guard on
     # response.created, then cleared once the stream ended.
+    # pragma: allowlist nextline secret
     assert pm.marked_in_flight == [("ce84b0dc308668bb715607e42ae268b0", "resp_live")], (
         pm.marked_in_flight
     )
+    # pragma: allowlist nextline secret
     assert pm.cleared_in_flight == ["ce84b0dc308668bb715607e42ae268b0"], pm.cleared_in_flight
 
 
@@ -1752,6 +1758,7 @@ async def test_sessions_native_clears_in_flight_when_stream_errors() -> None:
     )
     async with _runner_client(app) as client:
         resp = await client.post(
+            # pragma: allowlist nextline secret
             "/v1/sessions/9217a860245985f541fd686eb2a32b73/events",
             json={
                 "type": "message",
@@ -1770,9 +1777,11 @@ async def test_sessions_native_clears_in_flight_when_stream_errors() -> None:
             await asyncio.sleep(0.05)
 
     # Marked live on response.created, then cleared despite the mid-stream drop.
+    # pragma: allowlist nextline secret
     assert pm.marked_in_flight == [("9217a860245985f541fd686eb2a32b73", "resp_drop")], (
         pm.marked_in_flight
     )
+    # pragma: allowlist nextline secret
     assert pm.cleared_in_flight == ["9217a860245985f541fd686eb2a32b73"], pm.cleared_in_flight
 
 
@@ -2528,6 +2537,7 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
         server_client=server_client,  # type: ignore[arg-type]
         resource_registry=resource_registry,
     )
+    # pragma: allowlist nextline secret
     session_id = "initv2_8e32600337d08f59ad381caf96a90659"
     agent_id = "agentv2_880b5afda28ad55ff74cbeb9b5fc67fb"
     payload = {
@@ -2595,12 +2605,14 @@ async def test_create_session_preserves_existing_event_queue() -> None:
     # Simulate the relay's GET /stream having already attached (lazily
     # created the queue) before init runs.
     sentinel: asyncio.Queue[Any] = asyncio.Queue()
+    # pragma: allowlist nextline secret
     _session_event_queues_ref["943f9d13fadeff4db5bb295673530474"] = sentinel
     try:
         async with _runner_client(app) as client:
             resp = await client.post(
                 "/v1/sessions",
                 json={
+                    # pragma: allowlist nextline secret
                     "session_id": "943f9d13fadeff4db5bb295673530474",
                     "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
                 },
@@ -2608,8 +2620,10 @@ async def test_create_session_preserves_existing_event_queue() -> None:
         assert resp.status_code == 201
         # Same object → a relay already blocked on it keeps receiving
         # events that ``_publish_event`` enqueues after init.
+        # pragma: allowlist nextline secret
         assert _session_event_queues_ref.get("943f9d13fadeff4db5bb295673530474") is sentinel
     finally:
+        # pragma: allowlist nextline secret
         _session_event_queues_ref.pop("943f9d13fadeff4db5bb295673530474", None)
 
 
@@ -2624,6 +2638,7 @@ async def test_has_active_work_reports_process_manager_turns() -> None:
         resp = await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
@@ -2632,6 +2647,7 @@ async def test_has_active_work_reports_process_manager_turns() -> None:
     assert resp.status_code == 201
     assert app.state.has_active_work() is False
 
+    # pragma: allowlist nextline secret
     pm.mark_turn_active("8e32600337d08f59ad381caf96a90659")
 
     assert app.state.has_active_work() is True
@@ -2658,6 +2674,7 @@ async def test_turn_finished_between_busy_checks_still_reports_busy_once() -> No
 
     async with _runner_client(app) as client:
         resp = await client.post(
+            # pragma: allowlist nextline secret
             "/v1/sessions/5b0f3a9d2c7e4f1a8b6d0c9e3f2a1b4c/events",
             json={
                 "type": "message",
@@ -2678,8 +2695,10 @@ async def test_turn_finished_between_busy_checks_still_reports_busy_once() -> No
     # Notifications are not agent work: a tunnel reconnect republishes every status
     # edge, and a plain shell's output publishes terminal activity.
     registry = app.state.session_resource_registry
+    # pragma: allowlist nextline secret
     registry._session_status_publisher("5b0f3a9d2c7e4f1a8b6d0c9e3f2a1b4c", "idle", None)
     assert busy.check() is False, "a republished status edge must not count as work"
+    # pragma: allowlist nextline secret
     registry._terminal_activity_publisher("5b0f3a9d2c7e4f1a8b6d0c9e3f2a1b4c", "terminal_bash_main")
     assert busy.check() is False, "plain-shell terminal output must not count as work"
 
@@ -2691,6 +2710,7 @@ async def test_create_session_missing_fields() -> None:
     async with _runner_client(app) as client:
         resp = await client.post(
             "/v1/sessions",
+            # pragma: allowlist nextline secret
             json={"session_id": "8e32600337d08f59ad381caf96a90659"},
         )
     assert resp.status_code == 400
@@ -2704,6 +2724,7 @@ async def test_create_session_scaffold_mode() -> None:
         resp = await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
@@ -2719,10 +2740,12 @@ async def test_get_session_status_idle() -> None:
         await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
         )
+        # pragma: allowlist nextline secret
         resp = await client.get("/v1/sessions/8e32600337d08f59ad381caf96a90659")
     assert resp.status_code == 200
     assert resp.json()["status"] == "idle"
@@ -2736,11 +2759,14 @@ async def test_get_session_status_running() -> None:
         await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
         )
+        # pragma: allowlist nextline secret
         pm.mark_turn_active("8e32600337d08f59ad381caf96a90659")
+        # pragma: allowlist nextline secret
         resp = await client.get("/v1/sessions/8e32600337d08f59ad381caf96a90659")
     assert resp.status_code == 200
     assert resp.json()["status"] == "running"
@@ -2763,16 +2789,21 @@ async def test_delete_session() -> None:
         await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
         )
+        # pragma: allowlist nextline secret
         resp = await client.delete("/v1/sessions/8e32600337d08f59ad381caf96a90659")
     assert resp.status_code == 200
     body = resp.json()
     assert body["deleted"] is True
+    # pragma: allowlist nextline secret
     assert body["session_id"] == "8e32600337d08f59ad381caf96a90659"
+    # pragma: allowlist nextline secret
     assert "8e32600337d08f59ad381caf96a90659" in pm.released
+    # pragma: allowlist nextline secret
     assert not pm.has_session("8e32600337d08f59ad381caf96a90659")
 
 
@@ -2784,14 +2815,19 @@ async def test_delete_session_with_active_turn() -> None:
         await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
         )
+        # pragma: allowlist nextline secret
         pm.mark_turn_active("8e32600337d08f59ad381caf96a90659")
+        # pragma: allowlist nextline secret
         resp = await client.delete("/v1/sessions/8e32600337d08f59ad381caf96a90659")
     assert resp.status_code == 200
+    # pragma: allowlist nextline secret
     assert "8e32600337d08f59ad381caf96a90659" in pm.cancelled
+    # pragma: allowlist nextline secret
     assert "8e32600337d08f59ad381caf96a90659" in pm.released
 
 
@@ -2957,17 +2993,20 @@ async def test_create_session() -> None:
         resp = await client.post(
             "/v1/sessions",
             json={
+                # pragma: allowlist nextline secret
                 "session_id": "8e32600337d08f59ad381caf96a90659",
                 "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
             },
         )
     assert resp.status_code == 201
     body = resp.json()
+    # pragma: allowlist nextline secret
     assert body["id"] == "8e32600337d08f59ad381caf96a90659"
     assert body["agent_id"] == "880b5afda28ad55ff74cbeb9b5fc67fb"
     assert body["status"] == "idle"
     assert "created_at" in body
     assert body["items"] == []
+    # pragma: allowlist nextline secret
     assert pm.has_session("8e32600337d08f59ad381caf96a90659")
 
 

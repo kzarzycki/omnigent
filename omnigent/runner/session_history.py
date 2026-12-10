@@ -41,6 +41,11 @@ class SessionHistory:
     seed_last_server_item_id: Callable[[str], Coroutine[Any, Any, None]]
 
 
+# History replay reads at most this many items when no compaction bounds it,
+# in pages of this size (the server caps a page at 1000).
+HISTORY_LOAD_MAX_ITEMS = 2000
+HISTORY_LOAD_PAGE_SIZE = 500
+
 # The user-role item Stop appends; it closes the turn rather than asking for one.
 CANCELLATION_MARKER_TEXT = INTERRUPTION_MARKER_TEXT
 
@@ -115,12 +120,16 @@ def build_session_history(
         session_id: str,
         drop_item_id: str | None = None,
     ) -> list[_JsonObject]:
-        all_items: list[_JsonObject] = []
+        # Read newest-first and stop at the newest compaction: the replay starts
+        # there (_convert_raw_items_to_input), and delivery runs inside the
+        # server's ~30s forward, so the read must not grow with session age.
+        newest_first: list[_JsonObject] = []
         after_cursor: str | None = None
+        truncated = False
         while True:
             params: dict[str, str] = {
-                "limit": "100",
-                "order": "asc",
+                "limit": str(HISTORY_LOAD_PAGE_SIZE),
+                "order": "desc",
             }
             if after_cursor is not None:
                 params["after"] = after_cursor
@@ -150,13 +159,45 @@ def build_session_history(
             page_items = page.get("data", [])
             if not page_items:
                 break
-            all_items.extend(page_items)
-            last_id = page_items[-1].get("id")
-            if last_id:
-                _last_server_item_id[session_id] = last_id
+            if not newest_first and page_items[0].get("id"):
+                _last_server_item_id[session_id] = page_items[0]["id"]
+            boundary = next(
+                (i for i, it in enumerate(page_items) if it.get("type") == "compaction"),
+                None,
+            )
+            if boundary is not None:
+                newest_first.extend(page_items[: boundary + 1])
+                break
+            newest_first.extend(page_items)
             if not page.get("has_more", False):
                 break
-            after_cursor = last_id
+            if len(newest_first) >= HISTORY_LOAD_MAX_ITEMS:
+                truncated = True
+                break
+            after_cursor = page_items[-1].get("id")
+        all_items = newest_first[::-1]
+        if truncated:
+            # ponytail: an uncompacted session past HISTORY_LOAD_MAX_ITEMS replays
+            # only its newest items, cut to start at a user message so no tool
+            # output arrives without its call. A harness that compacts never hits
+            # this; raise the cap if a non-compacting harness needs more context.
+            first_user = next(
+                (
+                    i
+                    for i, it in enumerate(all_items)
+                    if it.get("type") == "message" and it.get("role") == "user"
+                ),
+                0,
+            )
+            all_items = all_items[first_user:]
+            _logger.warning(
+                "History load for session=%s stopped at %d items with no compaction; "
+                "replaying the newest %d",
+                session_id,
+                HISTORY_LOAD_MAX_ITEMS,
+                len(all_items),
+                extra={"session_id": session_id},
+            )
 
         if drop_item_id is not None:
             all_items = [it for it in all_items if it.get("id") != drop_item_id]
