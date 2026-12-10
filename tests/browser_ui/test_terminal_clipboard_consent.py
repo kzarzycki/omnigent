@@ -435,7 +435,8 @@ def test_terminal_follows_the_pane_size_the_server_reports(
     socket.send(b"\x1b[2J\x1b[H" + b"".join(b"%-*d|\r\n" % (pane[0] - 1, row) for row in range(3)))
     expect(grid).to_have_attribute("data-terminal-cols", str(pane[0]))
     expect(grid).to_have_attribute("data-terminal-rows", str(pane[1]))
-    page.wait_for_timeout(200)  # Any resize echo would have been sent by now.
+    # Any resize echo would have been sent by now; an absence has no condition to poll.
+    page.wait_for_timeout(200)  # custom-lint: disable=sleep-then-assert -- asserts an absence
     assert clipboard_browser.resizes[terminal_id][-1] == fitted
 
     # A smaller window asks tmux for the new fitted size; xterm keeps the pane's.
