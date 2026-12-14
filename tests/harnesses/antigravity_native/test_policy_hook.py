@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import httpx
@@ -269,6 +271,24 @@ def test_hook_fails_closed_when_bridge_dir_missing(monkeypatch: pytest.MonkeyPat
     assert "bridge-dir" in str(output["reason"]).lower()
 
 
+@pytest.mark.parametrize(
+    "eval_response",
+    [
+        {"result": "POLICY_ACTION_BOGUS", "reason": "weird"},
+        {"result": "POLICY_ACTION_UNSPECIFIED"},
+        {},
+        {"result": 123},
+    ],
+    ids=["unknown-verdict", "unspecified", "missing", "non-string"],
+)
+def test_evaluation_response_to_agy_output_fails_closed_on_unknown_verdict(
+    eval_response: dict[str, object],
+) -> None:
+    output = hook_mod.evaluation_response_to_agy_output(eval_response)
+    assert output["decision"] == "deny"
+    assert isinstance(output.get("reason"), str) and output["reason"]
+
+
 # ── Bridge seeding: config/hooks.json and permissions.deny ───────────────────
 
 
@@ -530,3 +550,175 @@ def test_parse_require_policy_enforcement_rejects_non_bool(tmp_path: Path, raw_v
         parse(tmp_path)
     assert exc_info.value.code == ErrorCode.INVALID_INPUT
     assert "require_policy_enforcement" in exc_info.value.message
+
+
+# ── Launch wiring: runner orchestration & CLI main ───────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_runner_auto_create_antigravity_threads_policy_enforcement_and_policy_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import omnigent.harnesses.antigravity_native.reader as reader_mod
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native.orchestration import (
+        ResolvedSpec,
+        _auto_create_antigravity_terminal,
+    )
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    real_home = tmp_path / "home"
+    real_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: real_home))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+
+    monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/usr/local/bin/agy")
+    monkeypatch.setattr(
+        launch_mod,
+        "resolve_native_antigravity_launch",
+        lambda *, model=None: launch_mod.NativeAntigravityLaunch(
+            auth_mode="subscription", model=model
+        ),
+    )
+    monkeypatch.setattr(launch_mod, "probe_agy_version", lambda *_a, **_kw: (1, 5, 19))
+
+    build_calls: list[dict[str, object]] = []
+    real_build_agy_launch = launch_mod.build_agy_launch
+
+    def _spy_build_agy_launch(*args: Any, **kwargs: Any) -> tuple[list[str], dict[str, str]]:
+        build_calls.append(dict(kwargs))
+        return real_build_agy_launch(*args, **kwargs)
+
+    seed_calls: list[dict[str, object]] = []
+    real_seed = bridge_mod.seed_isolated_agy_home
+
+    def _spy_seed(*args: Any, **kwargs: Any) -> dict[str, str]:
+        seed_calls.append(dict(kwargs))
+        return real_seed(*args, **kwargs)
+
+    monkeypatch.setattr(launch_mod, "build_agy_launch", _spy_build_agy_launch)
+    monkeypatch.setattr(bridge_mod, "seed_isolated_agy_home", _spy_seed)
+
+    def _idle_reader(*_args: Any, **_kwargs: Any) -> Any:
+        async def _wait() -> None:
+            await asyncio.Event().wait()
+
+        return _wait()
+
+    monkeypatch.setattr(reader_mod, "supervise_reader", _idle_reader)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._cold_start_agy_conversation",
+        lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+
+    class _SnapshotClient:
+        async def get(self, _url: str, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json={"workspace": str(workspace)})
+
+    class _FakeRegistry:
+        terminal_registry = None
+
+        async def launch_required_terminal(self, **kwargs: Any) -> SessionResourceView:
+            return SessionResourceView(
+                id="terminal_antigravity_main",
+                type="terminal",
+                session_id="runner_policy_test",
+                name="Antigravity",
+            )
+
+        def get_terminal(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    inner_spec = AgentSpec(
+        spec_version=1,
+        name="restricted-agy",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "antigravity-native", "disallowed_tools": ["run_command"]},
+        ),
+        require_policy_enforcement=True,
+    )
+    resolved_spec = ResolvedSpec(spec=inner_spec, workdir=None)
+
+    try:
+        await _auto_create_antigravity_terminal(
+            "runner_policy_test",
+            cast(SessionResourceRegistry, _FakeRegistry()),
+            lambda _sid, _event: None,
+            server_client=cast(httpx.AsyncClient, _SnapshotClient()),
+            agent_spec=resolved_spec,
+        )
+        await asyncio.sleep(0)
+    finally:
+        await runner_app_mod._cancel_auto_forwarder_task("runner_policy_test")
+
+    assert len(build_calls) == 1
+    assert build_calls[0]["require_policy_enforcement"] is True
+    assert len(seed_calls) == 1
+    assert seed_calls[0]["policy_hook"] is True
+    assert seed_calls[0]["agent_spec"] is inner_spec
+
+
+@pytest.mark.asyncio
+async def test_cli_launch_and_record_enables_policy_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.harnesses.antigravity_native import main as agy_main
+
+    monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/usr/local/bin/agy")
+    monkeypatch.setattr(
+        launch_mod,
+        "resolve_native_antigravity_launch",
+        lambda *, model=None: launch_mod.NativeAntigravityLaunch(
+            auth_mode="subscription", model=model
+        ),
+    )
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    real_home = tmp_path / "home"
+    real_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: real_home))
+
+    seed_calls: list[dict[str, object]] = []
+    real_seed = agy_main.seed_isolated_agy_home
+
+    def _spy_seed(*args: Any, **kwargs: Any) -> dict[str, str]:
+        seed_calls.append(dict(kwargs))
+        return real_seed(*args, **kwargs)
+
+    monkeypatch.setattr(agy_main, "seed_isolated_agy_home", _spy_seed)
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "terminal_antigravity_main", "metadata": {}})
+
+    async with httpx.AsyncClient(
+        base_url="http://test.invalid",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        await agy_main._launch_and_record(
+            client,
+            session_id="cli_policy_test",
+            bridge_id="bridge_cli_policy_test",
+            conversation_id="agy_conv_placeholder",
+            resume=False,
+            antigravity_args=(),
+            command="/usr/local/bin/agy",
+            model=None,
+            permission_mode=None,
+            headless=False,
+            startup_progress=None,
+        )
+
+    assert len(seed_calls) == 1
+    assert seed_calls[0]["policy_hook"] is True
+    bridge_dir = bridge_mod.bridge_dir_for_bridge_id("bridge_cli_policy_test")
+    iso_hooks = bridge_mod.agy_gemini_dir(bridge_dir) / "config" / "hooks.json"
+    assert "omnigent-policy" in json.loads(iso_hooks.read_text(encoding="utf-8"))
