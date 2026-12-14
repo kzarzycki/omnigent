@@ -2226,18 +2226,19 @@ def register_events_routes(
             and body.type == "message"
             and body.data.get("role", "user") == "user"
             and not isinstance(request, (StartupInputContext, _RunnerEventContext))
-            and idle_queue.is_busy(session_id, conv.live_status)
-        ):
-            saved = await idle_queue.enqueue(
-                conversation_store,
-                session_id,
-                body,
-                user_id=user_id,
-                headers=request.headers,
+            and (
+                saved := await idle_queue.hold_or_admit(
+                    conversation_store,
+                    session_id,
+                    conv,
+                    body,
+                    user_id=user_id,
+                    headers=request.headers,
+                )
             )
-            # The turn may have settled while this was saved: its idle edge came
-            # before the message was visible, so look again now.
-            idle_queue.notify_idle(session_id)
+            is not None
+        ):
+            # Held behind the running turn and any earlier held messages, in order.
             result = {
                 "queued": True,
                 "held": True,

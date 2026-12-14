@@ -5,17 +5,27 @@ as a durable pending input (the same conversation-store rows startup inputs use,
 survives a server restart) and is never pasted into the running turn. Each time the
 session's turn settles, the oldest held message is delivered through the ordinary
 message path as the next turn, and the next one waits for that turn to settle in turn.
+
+Everything that decides, saves or delivers for one session runs under that session's lock.
+A message handed over reserves the session until its turn ends, so no second message
+enters that turn, and a message sent while earlier ones wait is saved behind them.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import math
+import time
+from collections.abc import Callable, Coroutine
 from typing import Any
 
+import httpx
 from starlette.datastructures import Headers
 
 from omnigent.entities.conversation import (
+    Conversation,
     ConversationItem,
     MessageData,
     StartupInputOptions,
@@ -24,11 +34,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.server.startup_inputs import (
     StartupDispatch,
-    StartupInputContext,
     is_idle_queued,
     message_drop_reason,
     message_text,
     report_dropped_message,
+    startup_input_context,
+    startup_input_event,
 )
 from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
@@ -40,6 +51,11 @@ _logger = logging.getLogger(__name__)
 
 # Marks a session that may hold messages, so a restart can find them without a scan.
 QUEUE_LABEL = "omnigent.queue_on_idle"
+# How long a delivery that has not yet shown a running turn keeps followers behind it.
+_RESERVE_TTL_S = 60.0
+# A message that could not be sent is retried after 1, 2, 4... seconds, at most this many times.
+_MAX_RETRIES = 6
+_MAX_RETRY_DELAY_S = 30.0
 
 _app: Any = None
 _store: ConversationStore | None = None
@@ -48,19 +64,204 @@ _dispatch: StartupDispatch | None = None
 _locks: dict[str, asyncio.Lock] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- task objects
 _tasks: set[asyncio.Task[Any]] = set()
+# Sessions that may hold messages: filled on save and on restart, so an idle edge for any
+# other session costs nothing.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_may_hold: set[str] = set()
+# Sessions with a delivery in flight, mapped to (edge count when reserved, monotonic seconds
+# when reserved, or infinity once its turn has shown as running). Cleared when a status edge
+# newer than the reservation ends that turn.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_reserved: dict[str, tuple[int, float]] = {}
+# Counts status edges, so an edge that predates a delivery cannot end that delivery's turn.
+_edges = 0
+# Sessions whose last edge was an idle that did not confirm the end of a turn.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_quiet: set[str] = set()
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_retries: dict[str, int] = {}
 
 
-def configure(app: Any, store: ConversationStore, dispatch: StartupDispatch | None) -> None:
+def configure(app: Any, store: ConversationStore | None, dispatch: StartupDispatch | None) -> None:
     """Install the app, store and message dispatcher the drain delivers through."""
     global _app, _store, _dispatch
     _app, _store, _dispatch = app, store, dispatch
+    if store is None:
+        _may_hold.clear()
+        _reserved.clear()
+        _quiet.clear()
+        _retries.clear()
 
 
-def is_busy(session_id: str, status: str | None) -> bool:
-    """Whether a session's live status says a turn is in flight."""
+def session_lock(session_id: str) -> asyncio.Lock:
+    """The lock that orders saving, delivering and admitting messages for one session."""
+    return _locks.setdefault(session_id, asyncio.Lock())
+
+
+def _native(conv: Conversation) -> bool:
+    """Whether *conv* runs in a native terminal, whose idle edges can mean a quiet pane."""
+    from omnigent.harness_aliases import is_native_harness
+    from omnigent.server.routes._sessions.orchestration import _native_pane_harness
+
+    state = getattr(_app, "state", None)
+    try:
+        return is_native_harness(
+            _native_pane_harness(
+                conv,
+                agent_store=getattr(state, "agent_store", None),
+                agent_cache=getattr(state, "agent_cache", None),
+            )
+        )
+    except Exception:
+        _logger.warning("Could not tell which harness %s runs", conv.id, exc_info=True)
+        return True
+
+
+async def is_busy(session_id: str, conv: Conversation) -> bool:
+    """
+    Whether a turn may be in flight for *session_id*.
+
+    True while its status is running, while a held message has been handed over and its
+    turn has not ended, and, in a native terminal, after an idle edge that only reports a
+    quiet pane (the turn can still be going).
+    """
     from omnigent.server.routes._sessions.helpers import _session_status_cache
 
-    return _session_status_cache.get(session_id, status) == "running"
+    reservation = _reserved.get(session_id)
+    if reservation is not None:
+        reserved_at = reservation[1]
+        if reserved_at == math.inf or time.monotonic() - reserved_at < _RESERVE_TTL_S:
+            return True
+        _reserved.pop(session_id, None)  # nothing started: the delivery never took
+    status = _session_status_cache.get(session_id, conv.live_status)
+    if status == "running":
+        return True
+    if status == "idle" and session_id in _quiet:
+        if await asyncio.to_thread(_native, conv):
+            return True
+        _quiet.discard(session_id)
+    return False
+
+
+def _reserve(session_id: str) -> None:
+    """Keep later messages behind a delivery that has not started its turn yet."""
+    _reserved[session_id] = (_edges, time.monotonic())
+    _later(_RESERVE_TTL_S + 1, lambda: _expire_reservation(session_id))
+
+
+def _expire_reservation(session_id: str) -> None:
+    reservation = _reserved.get(session_id)
+    if (
+        reservation is not None
+        and reservation[1] != math.inf
+        and time.monotonic() - reservation[1] >= _RESERVE_TTL_S
+    ):
+        _reserved.pop(session_id, None)
+        notify_idle(session_id)
+
+
+def _later(delay: float, call: Callable[[], None]) -> None:
+    try:
+        asyncio.get_running_loop().call_later(delay, call)
+    except RuntimeError:
+        return
+
+
+def note_status(
+    session_id: str, status: str, *, turn_completed: bool, previous: str | None
+) -> None:
+    """
+    Record a session status edge, and deliver the next held message once its turn has ended.
+
+    Only a confirmed end (a completed turn, a failure, or an idle edge from a harness that
+    is not a native terminal) releases a held message: a quiet native pane leaves the turn
+    open, and a later confirmed idle ends it.
+    """
+    global _edges
+    _edges += 1
+    edge = _edges
+    if status == "running":
+        _quiet.discard(session_id)
+        if session_id in _reserved:
+            _reserved[session_id] = (_reserved[session_id][0], math.inf)
+        return
+    if status not in ("idle", "failed"):
+        return
+    confirmed = turn_completed or status == "failed"
+    if not confirmed and (previous in ("running", "waiting") or session_id in _quiet):
+        _quiet.add(session_id)
+    if session_id not in _may_hold and session_id not in _reserved:
+        if confirmed:
+            _quiet.discard(session_id)
+        return
+    _spawn(_settle_edge(session_id, confirmed, edge))
+
+
+async def _settle_edge(session_id: str, confirmed: bool, edge: int) -> None:
+    async with session_lock(session_id):
+        if not confirmed:
+            conv = await _get_conversation(session_id)
+            if conv is not None and await asyncio.to_thread(_native, conv):
+                return  # a quiet pane: the turn may still be running
+        _quiet.discard(session_id)
+        reservation = _reserved.get(session_id)
+        if reservation is not None and reservation[0] < edge:
+            # The edge came after the delivery was handed over: that turn is over.
+            _reserved.pop(session_id, None)
+        await _drain_guarded(session_id)
+
+
+async def _get_conversation(session_id: str) -> Conversation | None:
+    store = _store
+    if store is None:
+        return None
+    return await asyncio.to_thread(store.get_conversation, session_id)
+
+
+def _spawn(coro: Coroutine[Any, Any, Any]) -> None:
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except RuntimeError:
+        coro.close()
+        return
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def has_waiting(store: ConversationStore, session_id: str) -> bool:
+    """Whether the session already holds a message that has not been handed over."""
+    return any(
+        is_idle_queued(item) and item.status == "in_progress"
+        for item in await asyncio.to_thread(store.list_pending_inputs, session_id)
+    )
+
+
+async def hold_or_admit(
+    store: ConversationStore,
+    session_id: str,
+    conv: Conversation,
+    event: SessionEventInput,
+    *,
+    user_id: str | None,
+    headers: Headers,
+) -> ConversationItem | None:
+    """
+    Order a new message behind the ones already waiting, or let it through.
+
+    Under the session's lock, a message is held when the session is busy or already holds
+    an earlier one, so a later message never overtakes an earlier one. Otherwise ``None`` is
+    returned and the caller delivers it now.
+
+    :returns: The saved held message, or ``None`` to deliver immediately.
+    """
+    async with session_lock(session_id):
+        if await has_waiting(store, session_id) or await is_busy(session_id, conv):
+            saved = await enqueue(store, session_id, event, user_id=user_id, headers=headers)
+        else:
+            return None
+    # The turn may have ended just as this was saved: look again once the lock is free.
+    notify_idle(session_id)
+    return saved
 
 
 async def enqueue(
@@ -94,6 +295,7 @@ async def enqueue(
             )
         }
     )
+    _may_hold.add(session_id)
     saved = await asyncio.to_thread(store.append, session_id, [item])
     await asyncio.to_thread(store.set_labels, session_id, {QUEUE_LABEL: "1"})
     return saved[0]
@@ -103,40 +305,65 @@ def notify_idle(session_id: str) -> None:
     """Deliver the session's next held message, if any, in the background."""
     if _app is None or _store is None or _dispatch is None:
         return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(drain(session_id), name=f"queue-on-idle-{session_id}")
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    _spawn(drain(session_id))
 
 
 async def drain(session_id: str) -> bool:
     """
     Deliver the oldest held message if the session is idle.
 
-    One message per call: delivering it starts a turn, and that turn's own idle edge
-    delivers the next. Calls for one session run one at a time, so a turn ending as a
-    message is queued, or two edges at once, never deliver a message twice or out of order.
+    One message per call: delivering it reserves the session for that turn, and the turn's
+    own end delivers the next. Calls for one session run one at a time, so a turn ending as
+    a message is queued, or two edges at once, never deliver a message twice, out of order,
+    or into a turn that is already starting.
 
     :returns: Whether a message was delivered.
     """
+    async with session_lock(session_id):
+        return await _drain_guarded(session_id)
+
+
+async def _drain_guarded(session_id: str) -> bool:
     store, dispatch, app = _store, _dispatch, _app
     if store is None or dispatch is None or app is None:
         return False
-    lock = _locks.setdefault(session_id, asyncio.Lock())
-    async with lock:
-        try:
-            return await _drain_locked(store, dispatch, app, session_id)
-        except Exception:
-            _logger.warning(
-                "Could not deliver a held message to %s",
-                session_id,
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-            return False
+    try:
+        return await _drain_locked(store, dispatch, app, session_id)
+    except Exception:
+        _logger.warning(
+            "Could not deliver a held message to %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return False
+
+
+def _recoverable(exc: Exception) -> bool:
+    """Whether *exc* says the runner could not be reached, so sending again may work."""
+    if isinstance(exc, OmnigentError):
+        return exc.code in (ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.HOST_OFFLINE)
+    return isinstance(exc, (httpx.HTTPError, ConnectionError, TimeoutError))
+
+
+def _retry_later(session_id: str) -> None:
+    attempt = _retries.get(session_id, 0) + 1
+    if attempt > _MAX_RETRIES:
+        # Left saved: the next idle edge or a restart tries it again.
+        _retries.pop(session_id, None)
+        return
+    _retries[session_id] = attempt
+    _later(min(2.0 ** (attempt - 1), _MAX_RETRY_DELAY_S), lambda: notify_idle(session_id))
+
+
+async def _fail(store: ConversationStore, session_id: str, item_id: str) -> None:
+    await asyncio.to_thread(
+        store.transition_pending_input,
+        session_id,
+        item_id,
+        expected="in_progress",
+        status="failed",
+    )
 
 
 async def _drain_locked(
@@ -145,6 +372,7 @@ async def _drain_locked(
     while True:
         conv = await asyncio.to_thread(store.get_conversation, session_id)
         if conv is None:
+            _may_hold.discard(session_id)
             return False
         held = [
             item
@@ -154,10 +382,12 @@ async def _drain_locked(
         waiting = [item for item in held if item.status == "in_progress"]
         if not waiting:
             if not held:
+                _may_hold.discard(session_id)
                 with _suppress_missing():
                     await asyncio.to_thread(store.delete_label, session_id, QUEUE_LABEL)
             return False
-        if conv.archived or is_busy(session_id, conv.live_status):
+        _may_hold.add(session_id)
+        if conv.archived or await is_busy(session_id, conv):
             return False
         item = waiting[0]
         data = item.data
@@ -189,30 +419,15 @@ async def _drain_locked(
                     reason,
                 )
             continue
-        context = StartupInputContext(
-            app,
-            Headers(
-                {
-                    "x-omnigent-background-session-titles": "on"
-                    if options and options.background_titles_enabled
-                    else "off"
-                }
-            ),
-            item.created_by,
-            item.id,
-        )
-        event = SessionEventInput(
-            type=item.type,
-            data={**data.model_dump(exclude={"startup_options"}), "stable_id": item.id},
-            model_override=options.model_override if options else None,
-            tools=options.tools if options else None,
-            delivery="steer",
-        )
+        context = startup_input_context(app, item)
+        event = startup_input_event(item, delivery="steer")
+        # Reserved before the hand-over, so a second trigger cannot start a message in this turn.
+        _reserve(session_id)
         try:
             response = await dispatch(context, session_id, event)
             if response.get("denied"):
                 raise ValueError(str(response.get("reason", "Input denied by policy")))
-        except Exception:
+        except Exception as exc:
             _logger.warning(
                 "Held message %s for %s could not be delivered",
                 item.id,
@@ -220,36 +435,34 @@ async def _drain_locked(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-            if not context.submitted:
-                # Never sent: fail it so it neither blocks the messages behind it nor repeats.
-                await asyncio.to_thread(
-                    store.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status="failed",
-                )
-                continue
-        return context.submitted
+            if context.submitted:
+                return True  # handed over: never sent again, its receipt settles the row
+            _reserved.pop(session_id, None)
+            if _recoverable(exc):
+                _retry_later(session_id)  # kept in order, to go out when the runner is back
+                return False
+            await _fail(store, session_id, item.id)
+            continue
+        _retries.pop(session_id, None)
+        if not context.submitted:
+            # Accepted without being sent (e.g. dropped): it must not block the ones behind.
+            _reserved.pop(session_id, None)
+            await _fail(store, session_id, item.id)
+            continue
+        return True
 
 
 def _suppress_missing() -> Any:
-    import contextlib
-
     return contextlib.suppress(ConversationNotFoundError)
 
 
 def start_resume() -> None:
     """Start :func:`resume_after_restart` in the background."""
-    task = asyncio.get_running_loop().create_task(
-        resume_after_restart(), name="queue-on-idle-resume"
-    )
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    _spawn(resume_after_restart())
 
 
 async def resume_after_restart() -> None:
-    """Deliver held messages that a restart left behind, for sessions already idle."""
+    """Find the sessions a restart left holding messages, and deliver to those now idle."""
     store = _store
     if store is None:
         return
@@ -259,4 +472,5 @@ async def resume_after_restart() -> None:
         _logger.warning("Could not look for held messages after a restart", exc_info=True)
         return
     for session_id in ids:
+        _may_hold.add(session_id)
         notify_idle(session_id)

@@ -21147,7 +21147,7 @@
         "description": "The automation whose scheduled run started a workflow run.",
         "properties": {
           "id": {
-            "description": "The automation's ID, e.g. `\"0123456789abcdef0123456789abcdef\"`. # pragma: allowlist secret",
+            "description": "The automation's ID, e.g. `\"00000000000000000000000000000001\"`.",
             "title": "Id",
             "type": "string"
           },

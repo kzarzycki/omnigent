@@ -10,7 +10,7 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
@@ -200,6 +200,37 @@ StartupDispatch = Callable[
 
 
 _services: weakref.WeakSet[ManagedStartupInputs] = weakref.WeakSet()
+
+
+def startup_input_context(app: Any, item: ConversationItem) -> StartupInputContext:
+    """The context a saved input is delivered under: its saver's identity and title setting."""
+    options = _startup_options(item)
+    return StartupInputContext(
+        app,
+        Headers(
+            {
+                "x-omnigent-background-session-titles": "on"
+                if options and options.background_titles_enabled
+                else "off",
+            }
+        ),
+        item.created_by,
+        item.id,
+    )
+
+
+def startup_input_event(
+    item: ConversationItem, *, delivery: Literal["queue_on_idle", "steer"] | None = None
+) -> SessionEventInput:
+    """The event that delivers a saved input, keeping its id so the saved row is replaced."""
+    options = _startup_options(item)
+    return SessionEventInput(
+        type=item.type,
+        data={**item.data.model_dump(exclude={"startup_options"}), "stable_id": item.id},
+        model_override=options.model_override if options else None,
+        tools=options.tools if options else None,
+        delivery=delivery,
+    )
 
 
 def wake_startup_worker(host_id: str) -> None:
@@ -686,29 +717,8 @@ class ManagedStartupInputs:
                 return
             if not await self._drop_undeliverable(app, session_id, [current]):
                 return
-            options = (
-                item.data.startup_options
-                if isinstance(item.data, (MessageData, SlashCommandData))
-                else None
-            )
-            context = StartupInputContext(
-                app,
-                Headers(
-                    {
-                        "x-omnigent-background-session-titles": "on"
-                        if options and options.background_titles_enabled
-                        else "off",
-                    }
-                ),
-                item.created_by,
-                item.id,
-            )
-            event = SessionEventInput(
-                type=item.type,
-                data={**item.data.model_dump(exclude={"startup_options"}), "stable_id": item.id},
-                model_override=options.model_override if options else None,
-                tools=options.tools if options else None,
-            )
+            context = startup_input_context(app, item)
+            event = startup_input_event(item)
             log_delivery(
                 "scheduled_run_prompt_dispatch_started",
                 session_id=session_id,
