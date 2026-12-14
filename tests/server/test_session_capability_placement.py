@@ -63,9 +63,6 @@ class _World:
                 host_id=host_id, name=f"host-{n}", user_id=owner, provider=sandbox
             )
         self.store.upsert_on_connect(host_id, f"host-{n}", owner)
-        if not online:
-            self.store.set_offline(host_id)
-            return host_id
         self.registry.register(
             host_id,
             AsyncMock(),
@@ -79,6 +76,9 @@ class _World:
             ),
             owner=owner,
         )
+        if not online:
+            # The tunnel stays registered: only the row says offline.
+            self.store.set_offline(host_id)
         if load is not None:
             conn = self.registry.get(host_id)
             assert conn is not None
@@ -166,7 +166,7 @@ async def test_a_host_without_a_placement_report_counts_as_auto(world: _World) -
 
 
 async def test_offline_hosts_are_skipped(world: _World) -> None:
-    world.add(1, caps=_MAC, online=False)
+    world.add(1, caps=_MAC, online=False, load=0.0)
     # A row marked online whose tunnel is gone (another replica) is unusable too.
     world.store.upsert_on_connect(_id(2), "host-2", "local")
     live = world.add(3, caps=_MAC, load=4.0)
@@ -196,6 +196,25 @@ async def test_server_managed_sandbox_hosts_are_not_picked(world: _World) -> Non
     real = world.add(2, caps=_MAC, load=9.0)
 
     assert await world.pick(["os:macos"]) == real
+
+
+@pytest.mark.parametrize("load", [2.0, 3.0])
+async def test_a_named_host_at_or_above_max_load_is_refused(world: _World, load: float) -> None:
+    host = world.add(1, caps=_MAC, placement="manual", max_load=2.0, load=load)
+
+    refusal = await _refusal(world.pick(_MAC, host_id=host))
+
+    assert refusal.status_code == 422
+    assert "max_load" in refusal.detail
+
+
+@pytest.mark.parametrize(("max_load", "load"), [(2.0, 1.5), (None, 50.0), (2.0, None)])
+async def test_a_named_host_below_max_load_or_without_one_is_accepted(
+    world: _World, max_load: float | None, load: float | None
+) -> None:
+    host = world.add(1, caps=_MAC, placement="manual", max_load=max_load, load=load)
+
+    assert await world.pick(_MAC, host_id=host) == host
 
 
 # --- failing closed ------------------------------------------------------------
@@ -393,7 +412,10 @@ async def test_rest_create_naming_a_host_that_lacks_a_tag_is_422(
 @pytest.mark.parametrize(
     "tags", [["MacOS"], ["os:macos", "no-namespace"], ["os:"], [1], "os:macos"]
 )
-async def test_rest_create_rejects_malformed_tags(client: httpx.AsyncClient, tags: Any) -> None:
+async def test_rest_create_rejects_malformed_tags(
+    client: httpx.AsyncClient, app: FastAPI, tags: Any
+) -> None:
+    _tunnel = await _connect_host(app, _id(10), host_capabilities=_MAC)  # eligible host
     agent = await create_test_agent(client)
 
     resp = await client.post(
@@ -402,11 +424,16 @@ async def test_rest_create_rejects_malformed_tags(client: httpx.AsyncClient, tag
     )
 
     assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert any("required_capabilities" in str(item.get("loc")) for item in detail), detail
+    if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags):
+        assert any("lowercase namespaced tags" in item["msg"] for item in detail), detail
 
 
 async def test_rest_create_rejects_capabilities_for_a_managed_sandbox(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, app: FastAPI
 ) -> None:
+    _tunnel = await _connect_host(app, _id(10), host_capabilities=["os:linux"])
     agent = await create_test_agent(client)
 
     resp = await client.post(
@@ -419,6 +446,31 @@ async def test_rest_create_rejects_capabilities_for_a_managed_sandbox(
     )
 
     assert resp.status_code == 422, resp.text
+    assert "not host_type=managed" in resp.text
+
+
+async def test_git_with_capabilities_needs_no_host_id_but_git_alone_does(
+    client: httpx.AsyncClient,
+) -> None:
+    from omnigent.server.schemas import SessionCreateRequest
+
+    git = {"branch_name": "feature/x"}
+    accepted = SessionCreateRequest.model_validate(
+        {
+            "agent_id": "ag",
+            "workspace": _WORKSPACE,
+            "git": git,
+            "required_capabilities": ["os:macos"],
+        }
+    )
+    assert accepted.git is not None
+
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "workspace": _WORKSPACE, "git": git}
+    )
+    assert resp.status_code == 422, resp.text
+    assert "git worktree creation requires host_id" in resp.text
 
 
 async def test_rest_create_without_capabilities_is_unchanged(
@@ -541,3 +593,144 @@ async def test_tool_refuses_capabilities_for_an_uploaded_agent(tmp_path: Path) -
 
     assert "requires agent_id" in info["error"]
     assert sent == {}
+
+
+# --- refusals leave no stored session ---------------------------------------------
+
+
+@pytest.mark.parametrize("named", [True, False])
+async def test_an_orchestration_only_host_refuses_before_a_session_is_stored(
+    client: httpx.AsyncClient, app: FastAPI, named: bool
+) -> None:
+    from omnigent.server.orchestration_hosts import OrchestrationHosts
+
+    host = _id(10)
+    _tunnel = await _connect_host(app, host, host_capabilities=_MAC)
+    app.state.orchestration_hosts = OrchestrationHosts(frozenset({host}), frozenset())
+    agent = await create_test_agent(client)
+    before = len((await client.get("/v1/sessions")).json()["data"])
+    body: dict[str, Any] = {
+        "agent_id": agent["id"],
+        "workspace": _WORKSPACE,
+        "required_capabilities": ["os:macos"],
+    }
+    if named:
+        body["host_id"] = host
+
+    resp = await client.post("/v1/sessions", json=body)
+
+    assert resp.status_code == 403, resp.text
+    assert "orchestration-only" in resp.text
+    assert len((await client.get("/v1/sessions")).json()["data"]) == before
+
+
+async def test_rest_create_naming_a_host_at_its_max_load_is_422_and_stores_nothing(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    from omnigent.host.frames import HostResourcesFrame
+    from omnigent.host_capabilities import HostPlacement
+
+    host = _id(10)
+    _tunnel = await _connect_host(app, host, host_capabilities=_MAC)
+    app.state.host_registry._host_placement[host] = HostPlacement("manual", 2.0)
+    app.state.host_registry.get(host).resources = HostResourcesFrame(
+        load_1m=3.0, cpu_count=8, memory_total_mb=1, memory_available_mb=1
+    )
+    agent = await create_test_agent(client)
+    before = len((await client.get("/v1/sessions")).json()["data"])
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": host,
+            "workspace": _WORKSPACE,
+            "required_capabilities": _MAC,
+        },
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "max_load" in resp.text
+    assert len((await client.get("/v1/sessions")).json()["data"]) == before
+
+
+# --- the published tool against the real route -------------------------------------
+
+
+async def test_the_published_tool_schema_names_required_capabilities() -> None:
+    from omnigent.tools.builtins.spawn import SysSessionCreateTool
+
+    properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+
+    assert properties["required_capabilities"]["type"] == "array"
+    assert properties["required_capabilities"]["items"] == {"type": "string"}
+
+
+async def _caller_session(client: httpx.AsyncClient, agent_id: str) -> str:
+    resp = await client.post("/v1/sessions", json={"agent_id": agent_id})
+    assert resp.status_code == 201, resp.text
+    return str(resp.json()["id"])
+
+
+@pytest.mark.parametrize("effective_harness", [None, "acp:claude-cloud"], ids=["host", "cloud"])
+async def test_the_tool_places_a_child_through_the_real_route(
+    client: httpx.AsyncClient, app: FastAPI, effective_harness: str | None
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    capable = _id(10)
+    comm = await _connect_host(app, capable, name="mac", host_capabilities=_MAC)
+    _other = await _connect_host(app, _id(11), name="linux", host_capabilities=["os:linux"])
+    agent = await create_test_agent(client)
+    caller = await _caller_session(client, agent["id"])
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": agent["id"],
+                    "workspace": _WORKSPACE,
+                    "required_capabilities": ["os:macos"],
+                }
+            ),
+            server_client=client,
+            conversation_id=caller,
+            effective_harness=effective_harness,
+        )
+    )
+    launch = await responder
+
+    assert "error" not in output, output
+    assert launch.workspace == _WORKSPACE
+    child = (await client.get(f"/v1/sessions/{output['conversation_id']}")).json()
+    assert child["host_id"] == capable
+    assert child["parent_session_id"] == caller
+
+
+@pytest.mark.parametrize("effective_harness", [None, "acp:claude-cloud"], ids=["host", "cloud"])
+async def test_the_tool_error_names_every_unmatched_tag(
+    client: httpx.AsyncClient, app: FastAPI, effective_harness: str | None
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    _tunnel = await _connect_host(app, _id(10), host_capabilities=["os:linux"])
+    agent = await create_test_agent(client)
+    caller = await _caller_session(client, agent["id"])
+    tags = [f"tool:tag{n:02d}" for n in range(25)]
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"agent_id": agent["id"], "workspace": _WORKSPACE, "required_capabilities": tags}
+            ),
+            server_client=client,
+            conversation_id=caller,
+            effective_harness=effective_harness,
+        )
+    )
+
+    assert output["error"] == "sys_session_create returned 422"
+    assert all(tag in output["detail"] for tag in tags), output["detail"]

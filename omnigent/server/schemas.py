@@ -21,6 +21,7 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -1895,28 +1896,18 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     harness_override: str | None = None
     smart_routing_message: str | None = None
 
-    @field_validator("needs")
+    @field_validator("needs", "required_capabilities")
     @classmethod
-    def _check_needs(cls, value: list[str] | None) -> list[str] | None:
+    def _check_capability_tags(
+        cls, value: list[str] | None, info: ValidationInfo
+    ) -> list[str] | None:
         if value is None:
             return None
         bad = [t for t in value if not is_capability_tag(t)]
         if bad:
             raise ValueError(
-                f"needs must be lowercase namespaced tags such as 'os:macos'; got {bad!r}"
-            )
-        return sorted(set(value))
-
-    @field_validator("required_capabilities")
-    @classmethod
-    def _check_required_capabilities(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        bad = [t for t in value if not is_capability_tag(t)]
-        if bad:
-            raise ValueError(
-                "required_capabilities must be lowercase namespaced tags such as "
-                f"'os:macos'; got {bad!r}"
+                f"{info.field_name} must be lowercase namespaced tags such as 'os:macos'; "
+                f"got {bad!r}"
             )
         return sorted(set(value))
 

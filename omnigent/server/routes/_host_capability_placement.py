@@ -15,11 +15,6 @@ from omnigent.host_capabilities import missing_needs
 from omnigent.stores.host_store import host_is_live
 
 
-def _unmatched(required: list[str], capabilities: list[str] | None) -> list[str]:
-    """The required tags a host lacks; all of them when it reported none."""
-    return missing_needs(required, capabilities)
-
-
 def _host_load(conn: Any) -> float | None:
     """The host's last reported 1-minute load average, or ``None`` if it sent none."""
     resources = getattr(conn, "resources", None)
@@ -38,8 +33,8 @@ async def resolve_capability_host(
     """Return the host id a create with ``required_capabilities`` lands on.
 
     With *host_id*, the caller must own that host (404/403 first, so another
-    user's host never reveals what it has) and it must offer every tag; a
-    ``placement: manual`` host qualifies when named. Without it, the owned host
+    user's host never reveals what it has), offer every tag and be below its
+    ``max_load``; a ``placement: manual`` host qualifies when named. Without it, the owned host
     that is online, ``placement: auto``, a real machine (not a server-managed
     sandbox), below its ``max_load`` and offers every tag with the lowest
     reported 1-minute load wins; a host that reported no load ranks after every
@@ -72,13 +67,25 @@ async def resolve_capability_host(
             host_store=host_store,
             machine_access=machine_access,
         )
-        missing = _unmatched(required_capabilities, host_registry.host_capabilities(host.host_id))
+        missing = missing_needs(
+            required_capabilities, host_registry.host_capabilities(host.host_id)
+        )
         if missing:
             raise HTTPException(
                 status_code=422,
                 detail=(
                     f"host {host.name or host.host_id!r} lacks required capabilities: "
                     f"{', '.join(missing)}"
+                ),
+            )
+        load = _host_load(host_registry.get(host.host_id))
+        ceiling = host_registry.host_placement(host.host_id).max_load
+        if ceiling is not None and load is not None and load >= ceiling:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"host {host.name or host.host_id!r} is at its max_load "
+                    f"(load {load:g}, max_load {ceiling:g}) and offers: {needed}"
                 ),
             )
         return host_id
@@ -93,7 +100,7 @@ async def resolve_capability_host(
         conn = host_registry.get(host.host_id)
         if conn is None:
             continue
-        if _unmatched(required_capabilities, host_registry.host_capabilities(host.host_id)):
+        if missing_needs(required_capabilities, host_registry.host_capabilities(host.host_id)):
             continue
         offering += 1
         placement = host_registry.host_placement(host.host_id)

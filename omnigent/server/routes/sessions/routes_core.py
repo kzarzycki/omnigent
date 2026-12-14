@@ -1933,6 +1933,25 @@ def register_core_routes(
                     else item
                     for item in body.initial_items
                 ]
+        if body.required_capabilities:
+            # Before any check or write that reads ``host_id`` (the orchestration host
+            # allowlist, the scripted placement policy, workspace validation), so a
+            # picked host is treated exactly as a named one and a refusal leaves no
+            # stored session.
+            from omnigent.server.routes._host_capability_placement import resolve_capability_host
+
+            body = body.model_copy(
+                update={
+                    "host_id": await resolve_capability_host(
+                        required_capabilities=body.required_capabilities,
+                        host_id=body.host_id,
+                        user_id=user_id,
+                        host_store=getattr(request.app.state, "host_store", None),
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        machine_access=machine_access_for(request, user_id),
+                    )
+                }
+            )
         project_placement = None
         if orchestration_source is not None:
             # Recheck source permissions and placement after asynchronous validation.
@@ -2147,20 +2166,6 @@ def register_core_routes(
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*."""
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
-        if body.required_capabilities:
-            # Before anything reads ``host_id``, so a picked host runs the same
-            # ownership, workspace and launch checks as a named one.
-            from omnigent.server.routes._host_capability_placement import resolve_capability_host
-
-            chosen_host_id = await resolve_capability_host(
-                required_capabilities=body.required_capabilities,
-                host_id=body.host_id,
-                user_id=user_id,
-                host_store=getattr(request.app.state, "host_store", None),
-                host_registry=getattr(request.app.state, "host_registry", None),
-                machine_access=machine_access_for(request, user_id),
-            )
-            body = body.model_copy(update={"host_id": chosen_host_id})
         launcher = None
         if source is None and body.created_by_session_id is not None:
             # A launcher outside a tool call names itself; it must own that session. A
