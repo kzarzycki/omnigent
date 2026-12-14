@@ -55,6 +55,18 @@ def _startup_options(item: ConversationItem) -> StartupInputOptions | None:
     return data.startup_options if isinstance(data, (MessageData, SlashCommandData)) else None
 
 
+def is_idle_queued(item: ConversationItem) -> bool:
+    """Whether *item* is a message held for its session to go idle, not a startup input."""
+    options = _startup_options(item)
+    return options is not None and options.queue_on_idle
+
+
+async def _list_startup(store: ConversationStore, session_id: str) -> list[ConversationItem]:
+    """The session's saved startup inputs, leaving out messages held for idle delivery."""
+    items = await asyncio.to_thread(store.list_pending_inputs, session_id)
+    return [item for item in items if not is_idle_queued(item)]
+
+
 def _session_ended(conv: Conversation) -> bool:
     """Whether a session is closed, archived or failed, so its messages no longer matter."""
     return (
@@ -122,7 +134,7 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
 
 async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
     """Restore native receipt matching after an AP restart, without submitting again."""
-    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+    for item in await _list_startup(store, session_id):
         if (
             item.status == "incomplete"
             and pending_inputs.pending_id_for_stable_id(session_id, item.id) is None
@@ -401,9 +413,7 @@ class ManagedStartupInputs:
         if await asyncio.to_thread(self.conversations.get_conversation, session_id) is not None:
             with contextlib.suppress(ConversationNotFoundError):
                 await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
-            for item in await asyncio.to_thread(
-                self.conversations.list_pending_inputs, session_id
-            ):
+            for item in await _list_startup(self.conversations, session_id):
                 if item.status == "in_progress":
                     undelivered |= await asyncio.to_thread(
                         self.conversations.transition_pending_input,
@@ -445,7 +455,7 @@ class ManagedStartupInputs:
         with contextlib.suppress(ConversationNotFoundError):
             await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
         undelivered = False
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+        for item in await _list_startup(self.conversations, session_id):
             if item.status == "in_progress":
                 undelivered |= await asyncio.to_thread(
                     self.conversations.transition_pending_input,
@@ -499,7 +509,7 @@ class ManagedStartupInputs:
         """Whether a saved input is still to be delivered (or confirmed) here."""
         return any(
             item.status in ("in_progress", "incomplete")
-            for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+            for item in await _list_startup(self.conversations, session_id)
         )
 
     async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -517,7 +527,7 @@ class ManagedStartupInputs:
             return [], []
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+        for item in await _list_startup(self.conversations, session_id):
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
@@ -588,7 +598,7 @@ class ManagedStartupInputs:
         state = conv.labels.get(STARTUP_LABEL)
         if state == "failed":
             return False
-        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        items = await _list_startup(self.conversations, session_id)
         if state != "cancelled":
             items = await self._drop_undeliverable(app, session_id, items)
         if state == "cancelled":
@@ -634,7 +644,7 @@ class ManagedStartupInputs:
         """Clear a drained session's startup state so later reads skip it."""
         await asyncio.to_thread(self.conversations.delete_label, session_id, STARTUP_LABEL)
         # An input saved while the label was being cleared must still be delivered.
-        if await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+        if await _list_startup(self.conversations, session_id):
             await asyncio.to_thread(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
             )
@@ -892,7 +902,7 @@ class ManagedStartupInputs:
 
     async def retry(self, session_id: str) -> bool:
         changed = False
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+        for item in await _list_startup(self.conversations, session_id):
             if item.status == "failed":
                 changed |= await asyncio.to_thread(
                     self.conversations.transition_pending_input,
@@ -904,7 +914,7 @@ class ManagedStartupInputs:
         return changed
 
     async def cancel(self, session_id: str) -> None:
-        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        items = await _list_startup(self.conversations, session_id)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if not items and (conv is None or conv.labels.get(STARTUP_LABEL) != "pending"):
             return

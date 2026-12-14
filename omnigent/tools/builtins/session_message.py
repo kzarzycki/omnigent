@@ -55,6 +55,16 @@ class SysSessionMessageTool(Tool):
                                 "(default 3600). It is also dropped when you end."
                             ),
                         },
+                        "delivery": {
+                            "type": "string",
+                            "enum": ["queue_on_idle", "steer"],
+                            "description": (
+                                '"queue_on_idle" holds the message until the destination '
+                                "session has finished its current turn, then delivers it as "
+                                "the next turn without interrupting that one; an idle session "
+                                'gets it at once. "steer" (the default) sends it now.'
+                            ),
+                        },
                         "unarchive": {
                             "type": "boolean",
                             "default": False,

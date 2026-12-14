@@ -362,6 +362,8 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     expires_at: float | None = None
     sender_session_id: str | None = None
+    # Held for the session to go idle (delivery="queue_on_idle"), not a startup input.
+    queue_on_idle: bool = False
 
 
 # Longest harness message phase kept, e.g. Codex ``"partial_answer"``.

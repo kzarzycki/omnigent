@@ -1513,6 +1513,12 @@ class SessionEventInput(BaseModel):
         (``session_message``) take it from the authenticated sender.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
+    :param delivery: How a message reaches a session that is mid-turn.
+        ``"steer"`` (the default for people) sends it now, folded into the
+        running turn where the harness allows. ``"queue_on_idle"`` (the
+        default for server-posted wakes) saves it durably and delivers it, in
+        order, once the session's active turn settles, without touching that
+        turn. An idle session gets the message immediately either way.
 
     Each dropped input posts one notice to the sender's parent session, or
     to the sender itself when it has no parent and is still alive, naming
@@ -1530,6 +1536,7 @@ class SessionEventInput(BaseModel):
     expires_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     sender_session_id: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    delivery: Literal["queue_on_idle", "steer"] | None = None
 
     @field_validator("data")
     @classmethod
@@ -3713,7 +3720,8 @@ class WorkflowRunAutomation(BaseModel):
     """
     The automation whose scheduled run started a workflow run.
 
-    :param id: The automation's ID, e.g. ``"0123456789abcdef0123456789abcdef"``.
+    :param id: The automation's ID, e.g.
+        ``"0123456789abcdef0123456789abcdef"``.  # pragma: allowlist secret
     :param name: Its name, e.g. ``"Nightly triage"``.
     """
 
