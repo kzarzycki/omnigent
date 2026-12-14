@@ -70,7 +70,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -91,6 +91,21 @@ from omnigent.policies.schema import PolicyEvent, PolicyResponse
 _log = logging.getLogger(__name__)
 
 # ── Shared constants ──────────────────────────────────────────────────────────
+
+# Fine-grained operation names accepted by ``allowed_ops`` and ``deny_ops``.
+GITHUB_POLICY_OPS: frozenset[str] = frozenset(
+    {
+        "read",
+        "create_issue",
+        "comment_issue",
+        "label_issue",
+        "merge_pr",
+        "approve_pr",
+        "push",
+        "delete_branch",
+        "edit_workflow",
+    }
+)
 
 # Tool-name prefixes stripped to obtain the canonical tool name. Longest-first
 # so ``mcp__github__`` wins over a bare ``github__``.
@@ -248,7 +263,7 @@ def _repo_from_url(value: str, *, allow_subpath: bool = True) -> str:
     return f"{match.group(1)}/{match.group(2)}".lower() if match else ""
 
 
-def _normalize_repos(values: list[str] | None) -> set[str]:
+def _normalize_repos(values: Collection[str] | None) -> set[str]:
     """
     Normalize a list of repo references to a set of lowercase ``owner/repo``.
 
@@ -295,7 +310,7 @@ def _normalize_branch(value: str) -> str:
     return value.strip()
 
 
-def _normalize_branches(values: list[str] | None) -> set[str]:
+def _normalize_branches(values: Collection[str] | None) -> set[str]:
     """
     Normalize a list of branch references to a set of bare branch names.
 
@@ -303,6 +318,94 @@ def _normalize_branches(values: list[str] | None) -> set[str]:
     :returns: Set of bare branch names, empties dropped.
     """
     return {branch for value in (values or []) if (branch := _normalize_branch(value))}
+
+
+def _normalize_ops(values: Collection[str] | None, *, param_name: str) -> frozenset[str] | None:
+    """Validate and normalize ``allowed_ops`` / ``deny_ops``."""
+    if values is None:
+        return None
+    if isinstance(values, str | bytes) or not isinstance(values, Collection):
+        raise ValueError(
+            f"github_policy {param_name} must be a collection of op names from "
+            f"{sorted(GITHUB_POLICY_OPS)}"
+        )
+    ops: set[str] = set()
+    invalid: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or item not in GITHUB_POLICY_OPS:
+            invalid.append(repr(item))
+        else:
+            ops.add(item)
+    if invalid:
+        raise ValueError(
+            f"github_policy {param_name} received unknown op(s): {', '.join(sorted(invalid))}; "
+            f"expected a subset of {sorted(GITHUB_POLICY_OPS)}"
+        )
+    return frozenset(ops)
+
+
+def _is_workflow_path(path: object) -> bool:
+    """Return whether *path* targets a GitHub Actions workflow file."""
+    if not isinstance(path, str):
+        return False
+    normalized = path.strip().lstrip("/")
+    return normalized == ".github/workflows" or normalized.startswith(".github/workflows/")
+
+
+def _classify_mcp_ops(
+    canonical: str,
+    cls: str,
+    args: dict[str, Any],  # type: ignore[explicit-any]
+) -> frozenset[str]:
+    """Map a classified GitHub MCP tool call to fine-grained :data:`GITHUB_POLICY_OPS`."""
+    if cls == "read":
+        return frozenset({"read"})
+    if cls != "write":
+        return frozenset()
+    base = _mcp_base(canonical)
+    if base == "create_issue":
+        return frozenset({"create_issue"})
+    if base in {"add_issue_comment", "create_issue_comment"}:
+        return frozenset({"comment_issue"})
+    if base in {"add_labels", "add_issue_labels", "remove_label", "set_issue_labels"}:
+        return frozenset({"label_issue"})
+    if base == "update_issue":
+        mutating_keys = {"title", "body", "state", "assignees", "milestone"}
+        if "labels" in args and not (mutating_keys & args.keys()):
+            return frozenset({"label_issue"})
+        return frozenset()
+    if base == "merge_pull_request":
+        return frozenset({"merge_pr"})
+    if base == "approve_pull_request":
+        return frozenset({"approve_pr"})
+    if base in {"create_pull_request_review", "submit_pending_pull_request_review"}:
+        if str(args.get("event", "")).upper() == "APPROVE":
+            return frozenset({"approve_pr"})
+        return frozenset()
+    if base == "delete_branch":
+        return frozenset({"delete_branch"})
+    if base == "push_files":
+        ops = {"push"}
+        files = args.get("files")
+        if isinstance(files, list) and any(
+            isinstance(entry, dict) and _is_workflow_path(entry.get("path")) for entry in files
+        ):
+            ops.add("edit_workflow")
+        return frozenset(ops)
+    if base in {"create_or_update_file", "delete_file"}:
+        if _is_workflow_path(args.get("path")):
+            return frozenset({"push", "edit_workflow"})
+        return frozenset({"push"})
+    if base in {
+        "run_workflow",
+        "rerun_workflow_run",
+        "rerun_failed_jobs",
+        "cancel_workflow_run",
+        "enable_workflow",
+        "disable_workflow",
+    }:
+        return frozenset({"edit_workflow"})
+    return frozenset()
 
 
 def _first_str(args: dict[str, Any], keys: tuple[str, ...]) -> str | None:  # type: ignore[explicit-any]
@@ -767,6 +870,8 @@ class _ShellOp:
     destructive: bool = False
     tag_push: bool = False
     force_push: bool = False
+    ops: frozenset[str] = frozenset()
+    opaque_mutation: bool = False
 
 
 def _repo_from_tokens(tokens: list[str]) -> str | None:
@@ -794,7 +899,7 @@ _GH_API_VALUE_OPTIONS = {
     "-H": "header",
     "--header": "header",
     "--hostname": "hostname",
-    "--input": "field",
+    "--input": "input",
     "-q": "jq",
     "--jq": "jq",
     "-X": "method",
@@ -1007,6 +1112,7 @@ def _unparsed_git_push(args: list[str]) -> _ShellOp:
         destructive=is_destructive,
         tag_push=tag_push,
         force_push=is_force or "--mirror" in args,
+        ops=frozenset({"push", "delete_branch"} if is_destructive else {"push"}),
     )
 
 
@@ -1143,6 +1249,7 @@ def _classify_git(tokens: list[str]) -> _ShellOp | None:
             branches=frozenset(),
             branch_targeted=False,
             detail=f"git {sub}",
+            ops=frozenset({"read"}),
         )
     if sub in _GIT_WRITE_SUBCMDS:
         # ``git push [flags] [<remote>] [<refspec>...]`` — the remote is the first
@@ -1185,8 +1292,194 @@ def _classify_git(tokens: list[str]) -> _ShellOp | None:
             destructive=is_destructive,
             tag_push=tag_push,
             force_push=is_force,
+            ops=frozenset({"push", "delete_branch"} if is_destructive else {"push"}),
         )
     return None
+
+
+def _gh_edit_ops(args: list[str]) -> frozenset[str]:
+    """Return ``{"label_issue"}`` when ``gh issue/pr edit`` only modifies labels."""
+    label_flags = {"--add-label", "--remove-label"}
+    repo_flags = {"-R", "--repo"}
+    saw_label = False
+    i = 0
+    while i < len(args):
+        token = args[i]
+        i += 1
+        if token == "--":
+            break
+        if not token.startswith("-") or token == "-":
+            continue
+        name, equal, _ = token.partition("=")
+        if name in label_flags:
+            saw_label = True
+            if not equal and i < len(args):
+                i += 1
+            continue
+        if name in repo_flags:
+            if not equal and i < len(args):
+                i += 1
+            continue
+        if token.startswith("-R") and len(token) > 2:
+            continue
+        # Any other edit flag mutates non-label fields.
+        return frozenset()
+    return frozenset({"label_issue"}) if saw_label else frozenset()
+
+
+def _gh_review_ops(args: list[str]) -> frozenset[str]:
+    """Return ``{"approve_pr"}`` when ``gh pr review`` carries ``--approve`` / ``-a``."""
+    value_flags = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}
+    i = 0
+    while i < len(args):
+        token = args[i]
+        i += 1
+        if token == "--":
+            break
+        if not token.startswith("-") or token == "-":
+            continue
+        name, equal, _ = token.partition("=")
+        if name == "--approve":
+            return frozenset({"approve_pr"})
+        if name in value_flags:
+            if not equal and i < len(args):
+                i += 1
+            continue
+        if not token.startswith("--") and "a" in token[1:]:
+            return frozenset({"approve_pr"})
+    return frozenset()
+
+
+def _gh_merge_ops(args: list[str]) -> frozenset[str]:
+    """Classify ``gh pr merge``, adding ``delete_branch`` on ``--delete-branch`` / ``-d``."""
+    ops = {"merge_pr"}
+    value_flags = {
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "-t",
+        "--subject",
+        "--match-head-commit",
+        "-R",
+        "--repo",
+    }
+    i = 0
+    while i < len(args):
+        token = args[i]
+        i += 1
+        if token == "--":
+            break
+        if not token.startswith("-") or token == "-":
+            continue
+        name, equal, _ = token.partition("=")
+        if name == "--delete-branch":
+            ops.add("delete_branch")
+            continue
+        if name in value_flags:
+            if not equal and i < len(args):
+                i += 1
+            continue
+        if not token.startswith("--") and "d" in token[1:]:
+            ops.add("delete_branch")
+    return frozenset(ops)
+
+
+def _classify_gh_write_ops(group: str, action: str, action_args: list[str]) -> frozenset[str]:
+    """Map a write ``gh <group> <action>`` invocation to :data:`GITHUB_POLICY_OPS`."""
+    if group == "issue":
+        if action == "create":
+            return frozenset({"create_issue"})
+        if action == "comment":
+            return frozenset({"comment_issue"})
+        if action == "edit":
+            return _gh_edit_ops(action_args)
+    if group == "pr":
+        if action == "merge":
+            return _gh_merge_ops(action_args)
+        if action == "review":
+            return _gh_review_ops(action_args)
+        if action == "comment":
+            return frozenset({"comment_issue"})
+        if action == "edit":
+            return _gh_edit_ops(action_args)
+    if group == "workflow" and action in {"run", "enable", "disable"}:
+        return frozenset({"edit_workflow"})
+    return frozenset()
+
+
+def _classify_gh_api_graphql_ops(options: list[tuple[str, str]]) -> tuple[frozenset[str], bool]:
+    """Classify a ``gh api graphql`` call into ops and whether it is an opaque mutation."""
+    has_input_file = any(kind == "input" for kind, _ in options)
+    field_text = " ".join(value for kind, value in options if kind == "field")
+    is_mutation = has_input_file or bool(re.search(r"\bmutation\b", field_text, re.IGNORECASE))
+    if not is_mutation:
+        return frozenset(), False
+    ops: set[str] = set()
+    graphql_op_patterns: tuple[tuple[str, str], ...] = (
+        (r"\bmergePullRequest\b", "merge_pr"),
+        (r"\baddPullRequestReview\b", "approve_pr"),
+        (r"\bcreateIssue\b", "create_issue"),
+        (r"\baddComment\b", "comment_issue"),
+        (r"\b(?:addLabelsToLabelable|removeLabelsFromLabelable)\b", "label_issue"),
+        (r"\bdeleteRef\b", "delete_branch"),
+        (r"\b(?:createCommitOnBranch|createRef|updateRef)\b", "push"),
+    )
+    for pattern, op_name in graphql_op_patterns:
+        if re.search(pattern, field_text):
+            ops.add(op_name)
+    return frozenset(ops), (not ops)
+
+
+def _classify_gh_api_write_ops(
+    endpoint: str | None,
+    options: list[tuple[str, str]],
+    methods: list[str],
+) -> tuple[frozenset[str], bool]:
+    """Map a write ``gh api`` invocation to ``(ops, opaque_mutation)``."""
+    if not endpoint:
+        return frozenset(), False
+    if "://" in endpoint:
+        try:
+            path = urlsplit(endpoint).path.lstrip("/")
+        except ValueError:
+            return frozenset(), False
+    else:
+        path = endpoint.lstrip("/")
+    if path.rstrip("/") == "graphql":
+        return _classify_gh_api_graphql_ops(options)
+    if re.match(r"^repos/[^/]+/[^/]+/pulls/\d+/merge/?$", path):
+        return frozenset({"merge_pr"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/pulls/\d+/reviews/?$", path):
+        if any(kind == "input" for kind, _ in options) or any(
+            kind == "field" and value.upper() in {"EVENT=APPROVE", "APPROVE"}
+            for kind, value in options
+        ):
+            return frozenset({"approve_pr"}), False
+        return frozenset(), False
+    if re.match(r"^repos/[^/]+/[^/]+/merges/?$", path) and (not methods or "POST" in methods):
+        return frozenset({"push", "merge_pr"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/issues/?$", path) and (not methods or "POST" in methods):
+        return frozenset({"create_issue"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/issues/\d+/comments/?$", path) and (
+        not methods or "POST" in methods
+    ):
+        return frozenset({"comment_issue"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/issues/\d+/labels(?:/.*)?$", path):
+        return frozenset({"label_issue"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/git/refs/heads/.+$", path) and "DELETE" in methods:
+        return frozenset({"delete_branch"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/git/refs(?:/.*)?$", path) and (
+        not methods or bool(set(methods) & {"POST", "PATCH"})
+    ):
+        return frozenset({"push"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/contents/\.github/workflows(?:/.*)?$", path):
+        return frozenset({"edit_workflow", "push"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/contents(?:/.*)?$", path) and (
+        not methods or bool(set(methods) & {"PUT", "DELETE"})
+    ):
+        return frozenset({"push"}), False
+    return frozenset(), False
 
 
 def _classify_gh(tokens: list[str]) -> _ShellOp | None:
@@ -1271,11 +1564,17 @@ def _classify_gh(tokens: list[str]) -> _ShellOp | None:
             branch_targeted=False,
             detail=detail,
             destructive=is_destructive,
+            ops=_classify_gh_write_ops(group, action, rest[1:]),
         )
     # Known read group, or an unknown group treated conservatively as a read
     # (reads are the safer default — they are only gated when read_all is off).
     return _ShellOp(
-        kind="read", repo=repo, branches=frozenset(), branch_targeted=False, detail=detail
+        kind="read",
+        repo=repo,
+        branches=frozenset(),
+        branch_targeted=False,
+        detail=detail,
+        ops=frozenset({"read"}),
     )
 
 
@@ -1298,7 +1597,7 @@ def _classify_gh_api(rest: list[str]) -> _ShellOp:
     methods = [value.upper() for kind, value in options if kind == "method"]
     if any(method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"} for method in methods):
         return _unparseable_op("unsupported gh api method")
-    has_fields = any(kind == "field" for kind, _ in options)
+    has_fields = any(kind in {"field", "input"} for kind, _ in options)
     write_methods = {"POST", "PUT", "PATCH", "DELETE"}
     # An explicit method overrides the POST that field flags imply. With several
     # methods, any write among them makes the call a write.
@@ -1310,10 +1609,16 @@ def _classify_gh_api(rest: list[str]) -> _ShellOp:
     if _conflicting_values(hostname_values, str.lower):
         return _unparseable_op("conflicting gh api hostnames")
     hostname = hostname_values[-1] if hostname_values else None
+    endpoint = operands[0] if operands else None
     api_repo = (
-        _repo_from_gh_api_endpoint(operands[0] if operands else None)
+        _repo_from_gh_api_endpoint(endpoint)
         if hostname is None or hostname.lower() in {"github.com", "api.github.com"}
         else None
+    )
+    api_ops, opaque_mutation = (
+        _classify_gh_api_write_ops(endpoint, options, methods)
+        if is_write
+        else (frozenset({"read"}), False)
     )
     return _ShellOp(
         kind="write" if is_write else "read",
@@ -1322,6 +1627,8 @@ def _classify_gh_api(rest: list[str]) -> _ShellOp:
         branch_targeted=False,
         detail="gh api",
         destructive="DELETE" in methods,
+        ops=api_ops,
+        opaque_mutation=opaque_mutation,
     )
 
 
@@ -1439,9 +1746,11 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
 def github_policy(
     *,
     read_all: bool = True,
-    read_repos: list[str] | None = None,
-    write_repos: list[str] | None = None,
-    write_branches: list[str] | None = None,
+    read_repos: Collection[str] | None = None,
+    write_repos: Collection[str] | None = None,
+    write_branches: Collection[str] | None = None,
+    allowed_ops: Collection[str] | None = None,
+    deny_ops: Collection[str] | None = None,
     allow_destructive: bool = False,
     deny_tag_push: bool = True,
     deny_force_push: bool = True,
@@ -1493,12 +1802,46 @@ def github_policy(
     allowed_read_repos = _normalize_repos(read_repos)
     allowed_write_repos = _normalize_repos(write_repos)
     allowed_write_branches = _normalize_branches(write_branches)
+    allowed_ops_set = _normalize_ops(allowed_ops, param_name="allowed_ops")
+    denied_ops_set = _normalize_ops(deny_ops, param_name="deny_ops")
     prefixes = (
         tuple(mcp_tool_prefixes) if mcp_tool_prefixes is not None else _DEFAULT_TOOL_PREFIXES
     )
     shell_tool_names = (
         frozenset(shell_tools) if shell_tools is not None else frozenset(_DEFAULT_SHELL_TOOLS)
     )
+
+    def _gate_ops(
+        ops: frozenset[str],
+        *,
+        detail: str,
+        opaque_mutation: bool = False,
+    ) -> PolicyResponse | None:
+        """Enforce ``deny_ops`` (highest precedence) and ``allowed_ops``."""
+        if denied_ops_set is not None:
+            blocked = sorted(ops & denied_ops_set)
+            if blocked:
+                return _deny(
+                    f"{deny_reason} Operation(s) {blocked} blocked by deny_ops ({detail})."
+                )
+        if (denied_ops_set is not None or allowed_ops_set is not None) and opaque_mutation:
+            return _deny(
+                f"{deny_reason} Unclassifiable mutation ({detail}) blocked when "
+                f"allowed_ops/deny_ops is configured."
+            )
+        if allowed_ops_set is not None:
+            if not ops:
+                return _deny(
+                    f"{deny_reason} Operation {detail!r} is not in allowed_ops "
+                    f"{sorted(allowed_ops_set)}."
+                )
+            disallowed = sorted(ops - allowed_ops_set)
+            if disallowed:
+                return _deny(
+                    f"{deny_reason} Operation(s) {disallowed} not in allowed_ops "
+                    f"{sorted(allowed_ops_set)} ({detail})."
+                )
+        return None
 
     def _gate_read_repo(
         repos: set[str], *, undeterminable: PolicyResponse
@@ -1591,6 +1934,10 @@ def github_policy(
         if cls == "allow":
             return None
 
+        op_result = _gate_ops(_classify_mcp_ops(canonical, cls, args), detail=raw_tool)
+        if op_result is not None:
+            return op_result
+
         repos = _extract_repos_from_args(args)
         if cls == "read":
             return _gate_read_repo(
@@ -1649,10 +1996,18 @@ def github_policy(
         :returns: ``None`` to allow, or a DENY / ASK decision.
         """
         if op.kind == "unparseable":
+            if denied_ops_set is not None or allowed_ops_set is not None:
+                return _deny(
+                    f"{deny_reason} Could not parse git/gh command ({op.detail!r}) "
+                    f"to verify it against allowed_ops/deny_ops."
+                )
             return _ask(
                 f"Could not parse a git/gh command ({op.detail!r}) to check it against "
                 f"the GitHub policy. Approve to run it?"
             )
+        op_result = _gate_ops(op.ops, detail=op.detail, opaque_mutation=op.opaque_mutation)
+        if op_result is not None:
+            return op_result
         if op.kind == "read":
             return _gate_read_repo(
                 {op.repo} if op.repo else set(),
@@ -1778,6 +2133,18 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Branches writable within an allowed repo. Empty = any branch.",
+                },
+                "allowed_ops": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": sorted(GITHUB_POLICY_OPS)},
+                    "description": "Fine-grained GitHub operations to allow; when set, all other "
+                    "or unclassified operations are denied.",
+                },
+                "deny_ops": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": sorted(GITHUB_POLICY_OPS)},
+                    "description": "Fine-grained GitHub operations to deny unconditionally "
+                    "(takes precedence over allowed_ops).",
                 },
                 "allow_destructive": {
                     "type": "boolean",

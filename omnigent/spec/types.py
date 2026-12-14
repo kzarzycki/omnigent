@@ -926,6 +926,19 @@ class ToolGroupsConfig:
         default.
     :param gadgets: The ``sys_gadget_*`` tools (13), which build and run gadgets.
         The runner also drops them unless the server enables the ``gadgets`` feature.
+    :param session_read: Read-only session inspection tools (``sys_session_list``,
+        ``sys_session_get_history``, ``sys_session_get_info``).
+    :param session_control: Session control and peer messaging tools
+        (``sys_session_message``, ``sys_session_stop``,
+        ``sys_session_resolve_elicitation``, ``sys_session_rename``,
+        ``sys_ask_user_question``, ``sys_read_answer``, ``sys_resolve_question``,
+        ``sys_session_keep``, ``sys_compact``, ``sys_session_subscribe``,
+        ``sys_session_unsubscribe``, ``sys_session_subscriptions``).
+    :param host_inspect: Read-only host inspection tools (``sys_host_list``,
+        ``sys_host_inspect_workspace``, ``sys_host_read_file``).
+    :param terminals: Interactive terminal tools (``sys_terminal_*``), still
+        requiring a non-empty ``terminals:`` block on the spec.
+    :param ui_open_file: The ``ui_open_file`` editor-opening tool.
     """
 
     browser: bool = True
@@ -939,6 +952,11 @@ class ToolGroupsConfig:
     memory: bool = True
     files: bool = False
     gadgets: bool = True
+    session_read: bool = True
+    session_control: bool = True
+    host_inspect: bool = True
+    terminals: bool = True
+    ui_open_file: bool = True
 
 
 @dataclass
@@ -1626,12 +1644,14 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
         ``sys_session_get_history`` / ``sys_session_get_info``)
         are always registered and are not affected by either
         opt-in.
+    :param tool_groups_mode: How omitted keys in ``tool_groups:`` default.
+        ``"denylist"`` (default) preserves existing behavior where every group
+        except ``files`` defaults to ``True``. ``"allowlist"`` defaults every
+        group in :class:`ToolGroupsConfig` to ``False`` unless explicitly set
+        to ``true`` in ``tool_groups:``.
     :param tool_groups: Which framework-owned tool groups register for
         this agent. YAML key is ``tool_groups:`` (top-level mapping of
-        group name to boolean). **Every group defaults to ``True``**, so
-        an absent block changes nothing; a spec sets a group to
-        ``false`` to drop tools it cannot use from the advertised
-        payload. See :class:`ToolGroupsConfig` for the groups.
+        group name to boolean). See :class:`ToolGroupsConfig` for the groups.
     :param memory_search_available: Whether the server's memory backend can
         search, so ``memory_search`` is offered with the other memory tools.
         Set by the runner from the bundle download, never from YAML.
@@ -1706,6 +1726,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     terminals: dict[str, TerminalEnvSpec] | None = None
     timers: bool = False
     spawn: bool = False
+    tool_groups_mode: Literal["denylist", "allowlist"] = "denylist"
     tool_groups: ToolGroupsConfig = field(default_factory=ToolGroupsConfig)
     # Not read from YAML: the runner clears it when the server's memory backend
     # has no search, which drops ``memory_search`` from the memory tools.
