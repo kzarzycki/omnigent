@@ -185,3 +185,58 @@ def test_registry_schema_accepts_allowed_ops_and_deny_ops() -> None:
         is None
     )
     assert validate_factory_params(handler, {"allowed_ops": "read"}) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh api -X PUT repos/example-org/app/contents/a.txt -f message=m -f content=Zm9v",
+        "gh api repos/example-org/app/git/refs -f ref=refs/heads/x -f sha=abc",
+        "gh api -X PATCH repos/example-org/app/git/refs/heads/main -f sha=abc",
+        "gh api repos/example-org/app/merges -f base=main -f head=x",
+        "gh api repos/example-org/app/pulls/1/reviews --input body.json",
+        (
+            "gh api graphql -f "
+            "query='mutation{mergePullRequest(input:{pullRequestId:\"1\"}){clientMutationId}}'"
+        ),
+        (
+            "gh api graphql -f "
+            "query='mutation{updatePullRequest(input:{pullRequestId:\"1\"}){clientMutationId}}'"
+        ),
+    ],
+)
+def test_deny_ops_without_allowed_ops_blocks_gh_api_equivalents(command: str) -> None:
+    policy = github_policy(
+        write_repos=[_WRITE_REPO],
+        deny_ops=["merge_pr", "approve_pr", "push"],
+    )
+    assert _result(policy(_sh(command))) == "DENY"
+
+
+def test_deny_ops_delete_branch_blocks_gh_pr_merge_delete_branch() -> None:
+    policy = github_policy(
+        write_repos=[_WRITE_REPO],
+        allow_destructive=True,
+        deny_ops=["delete_branch"],
+    )
+    assert _result(policy(_sh(f"gh pr merge 1 --delete-branch --repo {_WRITE_REPO}"))) == "DENY"
+
+
+def test_deny_ops_approve_pr_blocks_mcp_create_pull_request_review() -> None:
+    policy = github_policy(
+        write_repos=[_WRITE_REPO],
+        deny_ops=["approve_pr"],
+    )
+    event = tc(
+        "mcp__github__create_pull_request_review",
+        {"owner": "example-org", "repo": "app", "pull_number": 7, "event": "APPROVE"},
+    )
+    assert _result(policy(event)) == "DENY"
+
+
+def test_unparseable_gh_command_escalates_to_deny_under_deny_ops() -> None:
+    policy = github_policy(
+        write_repos=[_WRITE_REPO],
+        deny_ops=["merge_pr"],
+    )
+    assert _result(policy(_sh(f"gh pr merge 1 -d --repo {_WRITE_REPO}"))) == "DENY"

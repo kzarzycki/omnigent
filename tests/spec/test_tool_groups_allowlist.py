@@ -133,6 +133,24 @@ tool_groups_mode: allowlist
     assert not any(vars(spec.tool_groups).values())
 
 
+def test_allowlist_empty_tool_groups_omits_session_read_tools(tmp_path: Path) -> None:
+    root = _write_config(
+        tmp_path,
+        """
+spec_version: 1
+name: no-session-read
+tool_groups_mode: allowlist
+tool_groups: {}
+""",
+    )
+    spec = parse(root)
+    assert spec.tool_groups.session_read is False
+    tool_names = set(ToolManager(spec).get_tool_names())
+    assert tool_names.isdisjoint(
+        {"sys_session_list", "sys_session_get_history", "sys_session_get_info"}
+    )
+
+
 def test_allowlist_mode_still_enforces_agent_discovery_dependency() -> None:
     # Enabling scheduled_tasks without agent_discovery is rejected.
     with pytest.raises(OmnigentError, match="agent_discovery"):

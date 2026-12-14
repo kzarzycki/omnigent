@@ -871,6 +871,7 @@ class _ShellOp:
     tag_push: bool = False
     force_push: bool = False
     ops: frozenset[str] = frozenset()
+    opaque_mutation: bool = False
 
 
 def _repo_from_tokens(tokens: list[str]) -> str | None:
@@ -898,7 +899,7 @@ _GH_API_VALUE_OPTIONS = {
     "-H": "header",
     "--header": "header",
     "--hostname": "hostname",
-    "--input": "field",
+    "--input": "input",
     "-q": "jq",
     "--jq": "jq",
     "-X": "method",
@@ -1407,43 +1408,78 @@ def _classify_gh_write_ops(group: str, action: str, action_args: list[str]) -> f
     return frozenset()
 
 
+def _classify_gh_api_graphql_ops(options: list[tuple[str, str]]) -> tuple[frozenset[str], bool]:
+    """Classify a ``gh api graphql`` call into ops and whether it is an opaque mutation."""
+    has_input_file = any(kind == "input" for kind, _ in options)
+    field_text = " ".join(value for kind, value in options if kind == "field")
+    is_mutation = has_input_file or bool(re.search(r"\bmutation\b", field_text, re.IGNORECASE))
+    if not is_mutation:
+        return frozenset(), False
+    ops: set[str] = set()
+    graphql_op_patterns: tuple[tuple[str, str], ...] = (
+        (r"\bmergePullRequest\b", "merge_pr"),
+        (r"\baddPullRequestReview\b", "approve_pr"),
+        (r"\bcreateIssue\b", "create_issue"),
+        (r"\baddComment\b", "comment_issue"),
+        (r"\b(?:addLabelsToLabelable|removeLabelsFromLabelable)\b", "label_issue"),
+        (r"\bdeleteRef\b", "delete_branch"),
+        (r"\b(?:createCommitOnBranch|createRef|updateRef)\b", "push"),
+    )
+    for pattern, op_name in graphql_op_patterns:
+        if re.search(pattern, field_text):
+            ops.add(op_name)
+    return frozenset(ops), (not ops)
+
+
 def _classify_gh_api_write_ops(
     endpoint: str | None,
     options: list[tuple[str, str]],
     methods: list[str],
-) -> frozenset[str]:
-    """Map a write ``gh api`` invocation to :data:`GITHUB_POLICY_OPS` when identifiable."""
+) -> tuple[frozenset[str], bool]:
+    """Map a write ``gh api`` invocation to ``(ops, opaque_mutation)``."""
     if not endpoint:
-        return frozenset()
+        return frozenset(), False
     if "://" in endpoint:
         try:
             path = urlsplit(endpoint).path.lstrip("/")
         except ValueError:
-            return frozenset()
+            return frozenset(), False
     else:
         path = endpoint.lstrip("/")
+    if path.rstrip("/") == "graphql":
+        return _classify_gh_api_graphql_ops(options)
     if re.match(r"^repos/[^/]+/[^/]+/pulls/\d+/merge/?$", path):
-        return frozenset({"merge_pr"})
+        return frozenset({"merge_pr"}), False
     if re.match(r"^repos/[^/]+/[^/]+/pulls/\d+/reviews/?$", path):
-        if any(
+        if any(kind == "input" for kind, _ in options) or any(
             kind == "field" and value.upper() in {"EVENT=APPROVE", "APPROVE"}
             for kind, value in options
         ):
-            return frozenset({"approve_pr"})
-        return frozenset()
+            return frozenset({"approve_pr"}), False
+        return frozenset(), False
+    if re.match(r"^repos/[^/]+/[^/]+/merges/?$", path) and (not methods or "POST" in methods):
+        return frozenset({"push", "merge_pr"}), False
     if re.match(r"^repos/[^/]+/[^/]+/issues/?$", path) and (not methods or "POST" in methods):
-        return frozenset({"create_issue"})
+        return frozenset({"create_issue"}), False
     if re.match(r"^repos/[^/]+/[^/]+/issues/\d+/comments/?$", path) and (
         not methods or "POST" in methods
     ):
-        return frozenset({"comment_issue"})
+        return frozenset({"comment_issue"}), False
     if re.match(r"^repos/[^/]+/[^/]+/issues/\d+/labels(?:/.*)?$", path):
-        return frozenset({"label_issue"})
+        return frozenset({"label_issue"}), False
     if re.match(r"^repos/[^/]+/[^/]+/git/refs/heads/.+$", path) and "DELETE" in methods:
-        return frozenset({"delete_branch"})
+        return frozenset({"delete_branch"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/git/refs(?:/.*)?$", path) and (
+        not methods or bool(set(methods) & {"POST", "PATCH"})
+    ):
+        return frozenset({"push"}), False
     if re.match(r"^repos/[^/]+/[^/]+/contents/\.github/workflows(?:/.*)?$", path):
-        return frozenset({"edit_workflow", "push"})
-    return frozenset()
+        return frozenset({"edit_workflow", "push"}), False
+    if re.match(r"^repos/[^/]+/[^/]+/contents(?:/.*)?$", path) and (
+        not methods or bool(set(methods) & {"PUT", "DELETE"})
+    ):
+        return frozenset({"push"}), False
+    return frozenset(), False
 
 
 def _classify_gh(tokens: list[str]) -> _ShellOp | None:
@@ -1561,7 +1597,7 @@ def _classify_gh_api(rest: list[str]) -> _ShellOp:
     methods = [value.upper() for kind, value in options if kind == "method"]
     if any(method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"} for method in methods):
         return _unparseable_op("unsupported gh api method")
-    has_fields = any(kind == "field" for kind, _ in options)
+    has_fields = any(kind in {"field", "input"} for kind, _ in options)
     write_methods = {"POST", "PUT", "PATCH", "DELETE"}
     # An explicit method overrides the POST that field flags imply. With several
     # methods, any write among them makes the call a write.
@@ -1579,8 +1615,10 @@ def _classify_gh_api(rest: list[str]) -> _ShellOp:
         if hostname is None or hostname.lower() in {"github.com", "api.github.com"}
         else None
     )
-    api_ops = (
-        _classify_gh_api_write_ops(endpoint, options, methods) if is_write else frozenset({"read"})
+    api_ops, opaque_mutation = (
+        _classify_gh_api_write_ops(endpoint, options, methods)
+        if is_write
+        else (frozenset({"read"}), False)
     )
     return _ShellOp(
         kind="write" if is_write else "read",
@@ -1590,6 +1628,7 @@ def _classify_gh_api(rest: list[str]) -> _ShellOp:
         detail="gh api",
         destructive="DELETE" in methods,
         ops=api_ops,
+        opaque_mutation=opaque_mutation,
     )
 
 
@@ -1772,7 +1811,12 @@ def github_policy(
         frozenset(shell_tools) if shell_tools is not None else frozenset(_DEFAULT_SHELL_TOOLS)
     )
 
-    def _gate_ops(ops: frozenset[str], *, detail: str) -> PolicyResponse | None:
+    def _gate_ops(
+        ops: frozenset[str],
+        *,
+        detail: str,
+        opaque_mutation: bool = False,
+    ) -> PolicyResponse | None:
         """Enforce ``deny_ops`` (highest precedence) and ``allowed_ops``."""
         if denied_ops_set is not None:
             blocked = sorted(ops & denied_ops_set)
@@ -1780,6 +1824,11 @@ def github_policy(
                 return _deny(
                     f"{deny_reason} Operation(s) {blocked} blocked by deny_ops ({detail})."
                 )
+        if (denied_ops_set is not None or allowed_ops_set is not None) and opaque_mutation:
+            return _deny(
+                f"{deny_reason} Unclassifiable mutation ({detail}) blocked when "
+                f"allowed_ops/deny_ops is configured."
+            )
         if allowed_ops_set is not None:
             if not ops:
                 return _deny(
@@ -1947,11 +1996,16 @@ def github_policy(
         :returns: ``None`` to allow, or a DENY / ASK decision.
         """
         if op.kind == "unparseable":
+            if denied_ops_set is not None or allowed_ops_set is not None:
+                return _deny(
+                    f"{deny_reason} Could not parse git/gh command ({op.detail!r}) "
+                    f"to verify it against allowed_ops/deny_ops."
+                )
             return _ask(
                 f"Could not parse a git/gh command ({op.detail!r}) to check it against "
                 f"the GitHub policy. Approve to run it?"
             )
-        op_result = _gate_ops(op.ops, detail=op.detail)
+        op_result = _gate_ops(op.ops, detail=op.detail, opaque_mutation=op.opaque_mutation)
         if op_result is not None:
             return op_result
         if op.kind == "read":
