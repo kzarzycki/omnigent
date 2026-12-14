@@ -96,7 +96,7 @@ def test_agent_env_admits_identity_variables_and_drops_other_secrets() -> None:
         "PATH": "/usr/bin",
         SESSION_ID_ENV_VAR: CHILD,
         SESSION_URL_ENV_VAR: CHILD_URL,
-        "AWS_SECRET_ACCESS_KEY": "nope",
+        "AWS_SECRET_ACCESS_KEY": "nope",  # pragma: allowlist secret
     }
     env = clean_agent_env(source=source)
     assert env[SESSION_ID_ENV_VAR] == CHILD
