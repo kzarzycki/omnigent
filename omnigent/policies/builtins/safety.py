@@ -18,6 +18,14 @@ from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
 )
+from omnigent.policies.builtins._tools import (
+    READ_TOOLS,
+    SHELL_TOOLS,
+    TERMINAL_TOOLS,
+    WRITE_TOOLS,
+    extract_file_path,
+    extract_shell_command,
+)
 from omnigent.policies.schema import (
     PolicyCallable,
     PolicyEvent,
@@ -27,8 +35,6 @@ from omnigent.policies.schema import (
 )
 
 _ALLOW: PolicyResponse = {"result": "ALLOW"}
-
-_SYS_OS_TOOLS = frozenset({"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"})
 
 # Omnigent terminal tools that run, read, or stop a terminal process.
 # ``sys_terminal_launch`` starts a configured command and ``sys_terminal_send``
@@ -41,60 +47,14 @@ _SYS_TERMINAL_TOOLS = frozenset(
 )
 
 # Claude Code / Codex native tools that MUTATE a file, surfaced via the
-# PreToolUse hook contract. Single source of truth: the write policies in
-# ``omnigent.policies.builtins.orchestration`` build their gated sets from
-# this, and it must stay equal to ``_CLAUDE_NATIVE_EDIT_TOOLS`` in
-# ``omnigent.server.routes._sessions.common`` (asserted in the tests).
+# PreToolUse hook contract. Must stay equal to ``_CLAUDE_NATIVE_EDIT_TOOLS``
+# in ``omnigent.server.routes._sessions.common`` (asserted in the tests).
 NATIVE_WRITE_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
-
-# Claude Code and Codex native tool names surfaced via the PreToolUse /
-# PostToolUse hook contract (see ``omnigent.native.native_policy_hook``).
-# These bypass Omnigent' ``sys_os_*`` MCP tools and execute directly
-# inside the CLI subprocess.
-_NATIVE_OS_TOOLS = NATIVE_WRITE_TOOLS | {"Bash", "Read", "Glob", "Grep"}
-
-# Cursor SDK native tool names surfaced via the preToolUse hook
-# (see ``omnigent.inner.cursor_policy_hook``). Cursor uses ``Shell``
-# for its terminal tool (not ``Bash``). ``Read`` / ``Write`` / ``Edit``
-# are already in ``_NATIVE_OS_TOOLS`` above.
-_CURSOR_NATIVE_OS_TOOLS = frozenset({"Shell"})
-
-# Pi native tool names (lowercase), surfaced via the pi ``tool_call``
-# extension hook (see ``omnigent.inner.pi_executor._gate_native_tool``).
-# Pi runs these in-process and routes them through the same TOOL_CALL
-# policy verdict — but under its own names, distinct from the
-# Claude/Codex-cased ``_NATIVE_OS_TOOLS``. Pi uses the same argument keys
-# as the Omnigent ``sys_os_*`` tools (``path`` / ``command``), so the
-# previews below resolve without a Pi-specific arg branch.
-_PI_NATIVE_OS_TOOLS = frozenset({"read", "bash", "write", "edit"})
-
-# Hermes Agent tool names surfaced via the ``pre_tool_call`` shell hook
-# (see ``omnigent.inner.hermes_policy_hook``). Hermes uses its own naming
-# convention for file/shell operations.
-_HERMES_OS_TOOLS = frozenset(
-    {"terminal", "execute_code", "read_file", "write_file", "search_files"}
-)
-
-# Goose native tool names. Goose namespaces its built-in "developer" extension
-# tools as ``developer__<tool>``; ``shell`` is the terminal tool and
-# ``write`` / ``edit`` / ``text_editor`` / ``read_image`` / ``tree`` are the file
-# tools (names vary slightly by Goose version, so cover both the split write/edit
-# and the unified text_editor spellings).
-_GOOSE_NATIVE_OS_TOOLS = frozenset(
-    {
-        "developer__shell",
-        "developer__write",
-        "developer__edit",
-        "developer__text_editor",
-        "developer__read_image",
-        "developer__tree",
-    }
-)
 
 # opencode 2.x ``permission.asked`` actions (write/patch collapse into ``edit``).
 # The ``opencode_*`` MCP resource builtins reach MCP servers under no relay tool
 # name and have no config switch, so they are gated as OS tools too.
-_OPENCODE_NATIVE_OS_TOOLS = frozenset(
+_OPENCODE_NATIVE_OS_TOOLS: frozenset[str] = frozenset(
     {
         "shell",
         "edit",
@@ -106,13 +66,19 @@ _OPENCODE_NATIVE_OS_TOOLS = frozenset(
     }
 )
 
-# Codex in-process harness tool names surfaced as observational
-# ``ToolCallRequest`` events. The codex app-server executor translates
-# ``commandExecution`` items to a ``ToolCallRequest(name="shell")`` and
-# ``fileChange`` items to ``ToolCallRequest(name="apply_patch")``. Only
-# the shell tool needs to be in the OS gate here; apply_patch carries no
-# ``command`` argument, so the shell-preview branch below is not reached.
-_CODEX_IN_PROCESS_OS_TOOLS = frozenset({"shell"})
+# Harness-specific OS/MCP tools gated by ``ask_on_os_tools`` that do not fit
+# the shell / write / read / terminal categories in ``_tools.py``:
+# - Hermes ``execute_code`` runs arbitrary code via a ``code`` argument.
+# - opencode's ``opencode_*`` MCP resource builtins (from ``_OPENCODE_NATIVE_OS_TOOLS``).
+_EXTRA_OS_TOOLS: frozenset[str] = _OPENCODE_NATIVE_OS_TOOLS | {"execute_code"}
+
+_ALL_OS_TOOLS: frozenset[str] = (
+    SHELL_TOOLS | WRITE_TOOLS | READ_TOOLS | TERMINAL_TOOLS | _EXTRA_OS_TOOLS
+)
+
+_SEARCH_TOOLS: frozenset[str] = frozenset(
+    {"Grep", "Glob", "search_files", "grep", "glob", "grep_search", "find_by_name"}
+)
 
 
 # ── Rate limiting ────────────────────────────────────────────────────────────
@@ -301,32 +267,21 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     if not isinstance(data, dict):
         return _ALLOW
     tool = data.get("name", "")
-    _all_os_tools = (
-        _SYS_OS_TOOLS
-        | _SYS_TERMINAL_TOOLS
-        | _NATIVE_OS_TOOLS
-        | _CURSOR_NATIVE_OS_TOOLS
-        | _PI_NATIVE_OS_TOOLS
-        | _HERMES_OS_TOOLS
-        | _GOOSE_NATIVE_OS_TOOLS
-        | _OPENCODE_NATIVE_OS_TOOLS
-        | _CODEX_IN_PROCESS_OS_TOOLS
-    )
-    if tool in _all_os_tools:
+    if tool in _ALL_OS_TOOLS:
         args = data.get("arguments", {})
         # Build a short preview of what the tool is doing.
-        if tool in (
-            "sys_os_shell",
-            "Bash",
-            "bash",
-            "Shell",
-            "terminal",
-            "developer__shell",
-            "shell",
-        ):
-            preview = args.get("command", "") if isinstance(args, dict) else ""
-        elif tool in ("Grep", "Glob", "search_files", "grep", "glob"):
-            preview = args.get("pattern", "") if isinstance(args, dict) else ""
+        if tool in SHELL_TOOLS:
+            preview = extract_shell_command(args) or ""
+        elif tool in _SEARCH_TOOLS:
+            preview = ""
+            if isinstance(args, dict):
+                for key in ("pattern", "Pattern", "Query"):
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        preview = value
+                        break
+                else:
+                    preview = extract_file_path(args) or ""
         elif tool == "execute_code":
             code = args.get("code") if isinstance(args, dict) else None
             preview = code[:80] if isinstance(code, str) else ""
@@ -342,14 +297,16 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             if tool == "sys_terminal_send":
                 parts.append(f"keys={terminal_args.get('keys', 'Enter')!r}")
             preview = " ".join(parts)
+        elif tool in TERMINAL_TOOLS:
+            preview = ""
+            if isinstance(args, dict):
+                for key in ("Input", "CommandId", "ProcessID"):
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        preview = value
+                        break
         else:
-            # Omnigent tools use ``path``; Claude native tools use ``file_path``,
-            # except NotebookEdit which uses ``notebook_path``.
-            preview = (
-                (args.get("path") or args.get("file_path") or args.get("notebook_path") or "")
-                if isinstance(args, dict)
-                else ""
-            )
+            preview = extract_file_path(args) or ""
         return {
             "result": "ASK",
             "reason": f"Agent wants to call {tool}({preview!r}). Approve?",

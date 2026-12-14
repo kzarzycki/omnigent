@@ -15,8 +15,12 @@ import shlex
 from collections.abc import Callable, Collection
 from typing import Any, TypeAlias
 
-from omnigent.policies.builtins._shell import SHELL_TOOLS
-from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
+from omnigent.policies.builtins._tools import (
+    SHELL_TOOLS,
+    WRITE_TOOLS,
+    extract_file_paths,
+    extract_shell_command,
+)
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
 _Json: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -390,16 +394,13 @@ def blast_radius(
             factory params).
         :returns: ALLOW / ASK / DENY decision dict.
         """
-        # Native harnesses use different names for the same command-shaped
-        # shell tool; all are normalized to a ``command`` argument.
+        # Native harnesses use different names and arg keys for the same
+        # command-shaped shell tool; extract via the canonical helper.
         args = _tool_call(event, _SHELL_TOOLS)
         if args is None:
             return _ALLOW
-        command = args.get("command")
-        # A Bash / sys_os_shell call always carries a string ``command`` by
-        # contract; a non-str is a malformed payload no pattern can classify, so
-        # there is nothing to gate.
-        if not isinstance(command, str):
+        command = extract_shell_command(args)
+        if command is None:
             return _ALLOW
         # rm + git push are classified by flag/refspec-robust helpers (a regex
         # missed split/long rm flags, root children, and force/delete refspecs);
@@ -581,36 +582,23 @@ def worktree_guard(
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     """
 
-    # Match Omnigent built-in OS write/edit, every Claude/Codex native write
-    # tool (surfaced via the PreToolUse hook), and Pi's native lowercase
-    # write/edit (surfaced via the pi ``tool_call`` hook). Pi uses the same
-    # ``path`` argument key as the Omnigent tools, so no Pi-specific arg
-    # branch is needed below.
-    _write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    _write_tools = WRITE_TOOLS
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
         """
         Reject worker file writes that escape the worktree subtree.
 
-        :param event: V0 ``tool_call`` event for ``sys_os_write`` /
-            ``sys_os_edit`` / Claude native ``Write`` / ``Edit``.
+        :param event: V0 ``tool_call`` event for any file-mutating tool.
         :param config: Runtime config dict (unused).
         :returns: DENY on an absolute or ``..``-escaping path, else ALLOW.
         """
         args = _tool_call(event, _write_tools)
         if args is None:
             return _ALLOW
-        # Omnigent tools use ``path``; Claude native tools use ``file_path``,
-        # except NotebookEdit which uses ``notebook_path``. Check EVERY
-        # path-like argument present, not the first truthy one: a decoy
-        # in-tree ``path`` alongside an escaping ``notebook_path`` (or
-        # ``file_path``) must still DENY, since the tool acts on its own
-        # canonical key regardless of what else rides in the payload.
-        paths = [
-            value
-            for key in ("path", "file_path", "notebook_path")
-            if isinstance(value := args.get(key), str)
-        ]
+        # Check EVERY path-like argument present, not just the first: a decoy
+        # in-tree ``path`` alongside an escaping ``notebook_path`` / ``file_path``
+        # / ``TargetFile`` must still DENY.
+        paths = extract_file_paths(args)
         for path in paths:
             # Backslashes are not valid in POSIX paths and could confuse
             # downstream processing into treating them as separators, slipping a
@@ -665,10 +653,7 @@ def read_only_os(
         write/edit tool call, ALLOW otherwise.
     """
 
-    # Match Omnigent built-in OS write/edit, every Claude/Codex native write
-    # tool, and Pi's native lowercase write/edit — the same tool set
-    # worktree_guard gates, so the two write policies stay in lockstep.
-    write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    write_tools = WRITE_TOOLS
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
         """

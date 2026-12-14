@@ -54,13 +54,13 @@ from typing import Any, Literal
 
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
-    SHELL_TOOLS,
     is_unresolved_invocation,
     real_invocation_tokens,
     spawns_gated_command_as_child,
     split_command_segments,
     unwrap_shell_command,
 )
+from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_command
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
 # Shell built-ins that change the process / shell working directory.
@@ -427,9 +427,8 @@ def block_working_dir_changes(
         if raw_tool not in shell_tool_names:
             return None
         args = data.get("arguments")
-        args = args if isinstance(args, dict) else {}
-        command = args.get("command")
-        if not isinstance(command, str) or not command.strip():
+        command = extract_shell_command(args)
+        if command is None:
             return None
         return _evaluate_command(command)
 

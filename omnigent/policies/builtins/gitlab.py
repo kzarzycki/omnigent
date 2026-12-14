@@ -19,7 +19,6 @@ from omnigent.git_providers.gitlab import _valid_project, instance_authority
 from omnigent.policies.builtins._git import parse_git_arguments
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
-    SHELL_TOOLS,
     UnsupportedShellSyntax,
     is_shell_interpreter,
     is_unresolved_invocation,
@@ -28,6 +27,7 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
     unwrap_shell_command,
 )
+from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_command
 from omnigent.policies.builtins.github import _ask, _deny, _git_subcommand_index, _worse
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
@@ -895,8 +895,8 @@ def gitlab_policy(
         if not isinstance(data, dict) or data.get("name") not in tools:
             return None
         arguments = data.get("arguments")
-        command = arguments.get("command") if isinstance(arguments, dict) else None
-        if not isinstance(command, str) or not command.strip():
+        command = extract_shell_command(arguments)
+        if command is None:
             return None
         return _evaluate_shell(command, check)
 
