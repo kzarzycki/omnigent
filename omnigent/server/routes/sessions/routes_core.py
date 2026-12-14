@@ -1949,6 +1949,7 @@ def register_core_routes(
                         host_store=getattr(request.app.state, "host_store", None),
                         host_registry=getattr(request.app.state, "host_registry", None),
                         machine_access=machine_access_for(request, user_id),
+                        host_check=await _capability_host_check(request, body),
                     )
                 }
             )
@@ -2154,6 +2155,22 @@ def register_core_routes(
         # A stored session gets its first input and launch even if the client
         # gives up, so a cancelled request never strands it half-made.
         return await _finish_despite_cancellation(create, name="create-session")
+
+    async def _capability_host_check(
+        request: Request, body: SessionCreateInput
+    ) -> Callable[[Any], None] | None:
+        """The orchestration-host allowlist as a check a picked host must pass, if one is set."""
+        marks = getattr(request.app.state, "orchestration_hosts", None)
+        if marks is None:
+            return None
+        from omnigent.server.orchestration_hosts import check_host_allows_agent
+
+        agent = (
+            await asyncio.to_thread(agent_store.get, body.agent_id)
+            if body.agent_id is not None
+            else None
+        )
+        return lambda host: check_host_allows_agent(marks, host, agent, agent_cache)
 
     async def _create_validated_session(
         request: Request,

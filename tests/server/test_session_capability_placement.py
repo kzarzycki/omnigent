@@ -734,3 +734,85 @@ async def test_the_tool_error_names_every_unmatched_tag(
 
     assert output["error"] == "sys_session_create returned 422"
     assert all(tag in output["detail"] for tag in tags), output["detail"]
+
+
+async def test_rest_create_naming_an_offline_host_is_422_and_stores_nothing(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    host = _id(10)
+    _tunnel = await _connect_host(app, host, host_capabilities=_MAC)  # tunnel stays registered
+    app.state.host_store.set_offline(host)
+    agent = await create_test_agent(client)
+    before = len((await client.get("/v1/sessions")).json()["data"])
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": host,
+            "workspace": _WORKSPACE,
+            "required_capabilities": _MAC,
+        },
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "offline" in resp.text
+    assert "os:macos, tool:xcode" in resp.text
+    assert len((await client.get("/v1/sessions")).json()["data"]) == before
+
+
+def _set_load(app: FastAPI, host_id: str, load: float) -> None:
+    app.state.host_registry.get(host_id).resources = HostResourcesFrame(
+        load_1m=load, cpu_count=8, memory_total_mb=1, memory_available_mb=1
+    )
+
+
+async def test_automatic_placement_skips_a_host_the_agent_may_not_run_on(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    from omnigent.server.orchestration_hosts import OrchestrationHosts
+
+    restricted, open_host = _id(10), _id(11)
+    _restricted_tunnel = await _connect_host(app, restricted, name="a", host_capabilities=_MAC)
+    comm = await _connect_host(app, open_host, name="b", host_capabilities=_MAC)
+    _set_load(app, restricted, 1.0)
+    _set_load(app, open_host, 2.0)
+    app.state.orchestration_hosts = OrchestrationHosts(frozenset({restricted}), frozenset())
+    agent = await create_test_agent(client)
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "workspace": _WORKSPACE, "required_capabilities": _MAC},
+    )
+    await responder
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["host_id"] == open_host
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["automatic", "named"])
+async def test_a_restricted_host_alone_refuses_with_403_and_stores_nothing(
+    client: httpx.AsyncClient, app: FastAPI, named: bool
+) -> None:
+    from omnigent.server.orchestration_hosts import OrchestrationHosts
+
+    restricted, open_host = _id(10), _id(11)
+    _tunnel = await _connect_host(app, restricted, name="a", host_capabilities=_MAC)
+    _other = await _connect_host(app, open_host, name="b", host_capabilities=["os:linux"])
+    app.state.orchestration_hosts = OrchestrationHosts(frozenset({restricted}), frozenset())
+    agent = await create_test_agent(client)
+    before = len((await client.get("/v1/sessions")).json()["data"])
+    body: dict[str, Any] = {
+        "agent_id": agent["id"],
+        "workspace": _WORKSPACE,
+        "required_capabilities": _MAC,
+    }
+    if named:
+        body["host_id"] = restricted
+
+    resp = await client.post("/v1/sessions", json=body)
+
+    assert resp.status_code == 403, resp.text
+    assert "orchestration-only" in resp.text
+    assert len((await client.get("/v1/sessions")).json()["data"]) == before

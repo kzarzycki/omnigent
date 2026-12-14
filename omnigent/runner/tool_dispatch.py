@@ -4801,8 +4801,7 @@ async def _upload_config_bundle(
         return json.dumps(
             {
                 "error": f"sys_session_create returned {resp.status_code}",
-                # A capability refusal names every unmatched tag (up to 64), so keep it whole.
-                "detail": resp.text[: 8000 if resp.status_code == 422 else 200],
+                "detail": resp.text[:200],
             }
         )
     data: _JsonObject = resp.json()

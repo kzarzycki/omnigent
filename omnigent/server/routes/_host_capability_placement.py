@@ -7,6 +7,7 @@ reported (see :mod:`omnigent.host_capabilities`), never interpreted.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException
@@ -29,14 +30,15 @@ async def resolve_capability_host(
     host_store: Any | None,
     host_registry: Any | None,
     machine_access: Any | None = None,
+    host_check: Callable[[Any], None] | None = None,
 ) -> str:
     """Return the host id a create with ``required_capabilities`` lands on.
 
     With *host_id*, the caller must own that host (404/403 first, so another
     user's host never reveals what it has), offer every tag and be below its
-    ``max_load``; a ``placement: manual`` host qualifies when named. Without it, the owned host
-    that is online, ``placement: auto``, a real machine (not a server-managed
-    sandbox), below its ``max_load`` and offers every tag with the lowest
+    ``max_load`` and be online; a ``placement: manual`` host qualifies when named.
+    Without it, the owned host that is online, ``placement: auto``, a real machine (not a
+    server-managed sandbox), below its ``max_load`` and offers every tag with the lowest
     reported 1-minute load wins; a host that reported no load ranks after every
     host that did, then by host id. A miss never falls back to another host.
 
@@ -47,6 +49,10 @@ async def resolve_capability_host(
     :param host_store: Persistent host registrations.
     :param host_registry: Live host tunnels on this replica.
     :param machine_access: The machine principal's grant, for a named host.
+    :param host_check: Policy a picked host must pass, raising to refuse it (e.g. the
+        orchestration-host allowlist). A picked host that fails it is skipped for the next
+        candidate; when every candidate fails, the first refusal is raised as is, not a 422.
+        A named host is not checked here.
     :returns: The chosen host id.
     :raises HTTPException: 404/403 for a named host the caller may not use; 422
         naming the unmatched tags when no host qualifies.
@@ -78,6 +84,11 @@ async def resolve_capability_host(
                     f"{', '.join(missing)}"
                 ),
             )
+        if not host_is_live(host):
+            raise HTTPException(
+                status_code=422,
+                detail=f"host {host.name or host.host_id!r} is offline and offers: {needed}",
+            )
         load = _host_load(host_registry.get(host.host_id))
         ceiling = host_registry.host_placement(host.host_id).max_load
         if ceiling is not None and load is not None and load >= ceiling:
@@ -92,7 +103,7 @@ async def resolve_capability_host(
 
     owner = user_id if user_id is not None else "local"
     hosts = await asyncio.to_thread(host_store.list_hosts, owner)
-    candidates: list[tuple[int, float, str]] = []
+    candidates: list[tuple[int, float, str, Any]] = []
     offering = 0
     for host in hosts:
         if host.sandbox_provider is not None or not host_is_live(host):
@@ -109,7 +120,7 @@ async def resolve_capability_host(
         load = _host_load(conn)
         if placement.max_load is not None and load is not None and load >= placement.max_load:
             continue
-        candidates.append((0 if load is not None else 1, load or 0.0, host.host_id))
+        candidates.append((0 if load is not None else 1, load or 0.0, host.host_id, host))
     if not candidates:
         reason = (
             "every host offering them is manual or at its max_load"
@@ -123,5 +134,15 @@ async def resolve_capability_host(
                 "name a host with host_id or free one up"
             ),
         )
-    candidates.sort()
-    return candidates[0][2]
+    candidates.sort(key=lambda c: c[:3])
+    refusal: Exception | None = None
+    for *_rank, picked_id, picked in candidates:
+        if host_check is not None:
+            try:
+                await asyncio.to_thread(host_check, picked)
+            except Exception as exc:  # noqa: BLE001 - the policy's own refusal, re-raised below
+                refusal = refusal or exc
+                continue
+        return picked_id
+    assert refusal is not None
+    raise refusal
