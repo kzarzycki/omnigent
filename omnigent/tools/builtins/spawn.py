@@ -1222,6 +1222,20 @@ class SysSessionCreateTool(Tool):
                                 "project's default."
                             ),
                         },
+                        "required_capabilities": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional capability tags (agent_id only), e.g. "
+                                "['os:macos', 'tool:xcode']. With placement='child' the "
+                                "server starts the session on your least-loaded online host "
+                                "that offers every tag and takes new work automatically, in "
+                                "the absolute 'workspace' you name (required); with "
+                                "placement='host' the named host_id must offer every tag. "
+                                "No such host is an error naming the unmatched tags, never "
+                                "a fallback to another host."
+                            ),
+                        },
                         "cloud_ref": {
                             "type": "string",
                             "description": (

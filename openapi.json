@@ -8576,6 +8576,22 @@
             "default": null,
             "title": "Remote Url"
           },
+          "required_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Required Capabilities"
+          },
           "sandbox_profile_id": {
             "anyOf": [
               {
@@ -11812,6 +11828,22 @@
             ],
             "default": null,
             "title": "Remote Url"
+          },
+          "required_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Required Capabilities"
           },
           "sandbox_profile_id": {
             "anyOf": [
@@ -21109,7 +21141,7 @@
         "description": "The automation whose scheduled run started a workflow run.",
         "properties": {
           "id": {
-            "description": "The automation's ID, e.g. `\"0123456789abcdef0123456789abcdef\"`.",
+            "description": "The automation's ID, e.g. `\"0123456789abcdef0123456789abcdef\"`. # pragma: allowlist secret",
             "title": "Id",
             "type": "string"
           },
