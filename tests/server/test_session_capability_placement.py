@@ -343,7 +343,7 @@ async def test_rest_create_names_a_manual_host_that_offers_every_tag(
 ) -> None:
     manual = _id(10)
     comm = await _connect_host(app, manual, host_capabilities=_MAC)
-    app.state.host_registry._host_placement[manual] = _manual()  # noqa: SLF001
+    app.state.host_registry._host_placement[manual] = _manual()
     agent = await create_test_agent(client)
 
     picked = await client.post(
