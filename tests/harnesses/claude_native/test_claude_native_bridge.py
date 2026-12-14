@@ -7971,8 +7971,10 @@ def test_expected_close_marks_the_pane_before_the_kill(
     marked_at_kill: list[bool] = []
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        del cmd, kwargs
-        marked_at_kill.append(pane_closed_by_omnigent(private_dir))
+        del kwargs
+        # The pane's process tree is read first, before the marker and the kill.
+        if "kill-session" in cmd:
+            marked_at_kill.append(pane_closed_by_omnigent(private_dir))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
