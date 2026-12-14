@@ -43,7 +43,11 @@ from typing import IO
 import httpx
 from packaging.version import InvalidVersion, Version
 
-from omnigent.debug_logging import SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR
+from omnigent.debug_logging import (
+    SESSION_ID_ENV_VAR,
+    SESSION_URL_ENV_VAR,
+    build_session_identity_env,
+)
 from omnigent.git_providers.github import gh_config_dir
 from omnigent.harnesses.diagnostics import (
     MAX_STDERR_RECORD_BYTES,
@@ -437,11 +441,18 @@ class OpenCodeNativeServer:
     @property
     def env(self) -> dict[str, str]:
         """:returns: The launch environment for the server process."""
-        return filtered_server_env(
+        env = filtered_server_env(
             bridge_dir=self.bridge_dir,
             auth_secret=self.auth_secret,
             extra_env=self._extra_env,
         )
+        # This session's own pair, never an inherited (primary's) one, even without a
+        # server URL or with the policy plugin off.
+        identity = build_session_identity_env(self.session_id, os.environ.get("RUNNER_SERVER_URL"))
+        if identity:
+            env.pop(SESSION_URL_ENV_VAR, None)
+            env.update(identity)
+        return env
 
     def build_argv(self) -> list[str]:
         """

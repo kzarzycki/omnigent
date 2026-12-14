@@ -1,9 +1,21 @@
-"""Per-session identity env (``OMNIGENT_SESSION_ID`` / ``OMNIGENT_SESSION_URL``)."""
+"""Per-session identity env (``OMNIGENT_SESSION_ID`` / ``OMNIGENT_SESSION_URL``).
+
+The runner's own environment names only the *primary* session and the server; each of these
+tests starts from that and checks what a child session's real launch/turn path hands its shell.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import click
 import pytest
@@ -13,27 +25,61 @@ from omnigent.debug_logging import (
     SESSION_ID_ENV_VAR,
     SESSION_URL_ENV_VAR,
     build_session_identity_env,
-    current_session_id_scope,
+)
+from omnigent.harnesses.codex_native.shell_identity import (
+    read_shell_identity,
+    rotate_shell_identity,
+    write_shell_identity,
 )
 from omnigent.host.session_env import is_forwardable_name, requested_session_env
+from omnigent.inner import acp_executor as acp
 from omnigent.inner.agent_env import clean_agent_env
-from omnigent.runner.native import orchestration
+from omnigent.inner.executor import (
+    Executor,
+    ExecutorConfig,
+    ExecutorEvent,
+    Message,
+    ToolSpec,
+    TurnComplete,
+)
+from omnigent.inner.terminal import TerminalInstance
+from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import TurnContext
+from omnigent.server.schemas import CreateResponseRequest
 
 SERVER = "https://omnigent.example.com"
 PRIMARY = "a" * 32
 CHILD = "b" * 32
+CHILD_URL = f"{SERVER}/c/{CHILD}"
+PRIMARY_URL = f"{SERVER}/c/{PRIMARY}"
+_REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def runner_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A runner that serves PRIMARY: only the primary id and the server URL are known."""
+    for name in (SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(PRIMARY_SESSION_ID_ENV_VAR, PRIMARY)
+    monkeypatch.setenv("RUNNER_SERVER_URL", SERVER + "/")
+
+
+@pytest.fixture
+def stale_parent_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner process itself inherited the primary's identity pair."""
+    monkeypatch.setenv(SESSION_ID_ENV_VAR, PRIMARY)
+    monkeypatch.setenv(SESSION_URL_ENV_VAR, PRIMARY_URL)
 
 
 def test_builds_id_and_canonical_url() -> None:
     assert build_session_identity_env(CHILD, SERVER) == {
         SESSION_ID_ENV_VAR: CHILD,
-        SESSION_URL_ENV_VAR: f"{SERVER}/c/{CHILD}",
+        SESSION_URL_ENV_VAR: CHILD_URL,
     }
 
 
 def test_strips_trailing_slashes_from_server_url() -> None:
-    env = build_session_identity_env(CHILD, SERVER + "//")
-    assert env[SESSION_URL_ENV_VAR] == f"{SERVER}/c/{CHILD}"
+    assert build_session_identity_env(CHILD, SERVER + "//")[SESSION_URL_ENV_VAR] == CHILD_URL
 
 
 @pytest.mark.parametrize("server_url", [None, "", "  "])
@@ -45,152 +91,253 @@ def test_without_session_id_nothing_is_set() -> None:
     assert build_session_identity_env(None, SERVER) == {}
 
 
-def test_agent_env_admits_identity_variables_from_the_source() -> None:
+def test_agent_env_admits_identity_variables_and_drops_other_secrets() -> None:
     source = {
         "PATH": "/usr/bin",
         SESSION_ID_ENV_VAR: CHILD,
-        SESSION_URL_ENV_VAR: f"{SERVER}/c/{CHILD}",
-        "AWS_SECRET_ACCESS_KEY": "nope",  # pragma: allowlist secret
+        SESSION_URL_ENV_VAR: CHILD_URL,
+        "AWS_SECRET_ACCESS_KEY": "nope",
     }
     env = clean_agent_env(source=source)
     assert env[SESSION_ID_ENV_VAR] == CHILD
-    assert env[SESSION_URL_ENV_VAR] == f"{SERVER}/c/{CHILD}"
+    assert env[SESSION_URL_ENV_VAR] == CHILD_URL
     assert "AWS_SECRET_ACCESS_KEY" not in env
 
 
-def test_sdk_child_session_gets_its_own_identity_not_the_primary() -> None:
-    """A child co-located in the primary's runner is told apart by the request scope."""
-    source = {
-        "PATH": "/usr/bin",
-        "RUNNER_SERVER_URL": SERVER + "/",
-        PRIMARY_SESSION_ID_ENV_VAR: PRIMARY,
-        SESSION_ID_ENV_VAR: PRIMARY,
-        SESSION_URL_ENV_VAR: f"{SERVER}/c/{PRIMARY}",
-    }
-    with current_session_id_scope(CHILD):
-        env = clean_agent_env(source=source)
-    assert env[SESSION_ID_ENV_VAR] == CHILD
-    assert env[SESSION_URL_ENV_VAR] == f"{SERVER}/c/{CHILD}"
-    # The primary-session variable is not rewritten by the identity stamp.
-    assert source[PRIMARY_SESSION_ID_ENV_VAR] == PRIMARY
-
-
-def test_sdk_env_without_bound_session_keeps_ambient_values() -> None:
-    source = {"PATH": "/usr/bin", SESSION_ID_ENV_VAR: PRIMARY}
-    assert clean_agent_env(source=source)[SESSION_ID_ENV_VAR] == PRIMARY
-
-
-def test_native_spawn_env_names_the_session_itself(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Native launch seam: the child's own id and URL, beside the harness's own vars."""
-    monkeypatch.setenv("RUNNER_SERVER_URL", SERVER + "/")
-    monkeypatch.setenv(PRIMARY_SESSION_ID_ENV_VAR, PRIMARY)
-
-    async def fake_base(*_a: object, **_k: object) -> dict[str, str]:
-        return {"HARNESS_X_BRIDGE_DIR": "/tmp/bridge"}
-
-    monkeypatch.setattr(orchestration, "_resolve_native_spawn_env_base", fake_base)
-    env = asyncio.run(
-        orchestration._resolve_native_spawn_env(
-            "claude-native",
-            CHILD,
-            server_client=None,
-            optional_labels={},  # type: ignore[arg-type]
-        )
+async def _pane_env(session_id: str) -> dict[str, str]:
+    """Launch a real tmux pane owned by *session_id* and read back the env its shell got."""
+    parent = Path(tempfile.mkdtemp(prefix="omni-ident-", dir="/tmp"))
+    out = parent / "env.json"
+    script = f"import json, os; open({str(out)!r}, 'w').write(json.dumps(dict(os.environ)))"
+    instance = TerminalInstance(
+        name="native",
+        session_key="main",
+        socket_path=parent / "tmux.sock",
+        private_dir=parent,
+        command=sys.executable,
+        args=["-c", script],
+        keep_alive_after_exit=True,
     )
-    assert env == {
-        "HARNESS_X_BRIDGE_DIR": "/tmp/bridge",
-        SESSION_ID_ENV_VAR: CHILD,
-        SESSION_URL_ENV_VAR: f"{SERVER}/c/{CHILD}",
-    }
-    assert PRIMARY_SESSION_ID_ENV_VAR not in env
+    instance.lifecycle_trace.transfer_session(session_id)
+    try:
+        await instance.launch(cwd=parent)
+        async with asyncio.timeout(10):
+            while not out.exists() or not out.read_text():
+                await asyncio.sleep(0.02)
+        return json.loads(out.read_text())
+    finally:
+        await instance.close()
+        shutil.rmtree(parent, ignore_errors=True)
 
 
-def test_non_native_harness_gets_no_spawn_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_base(*_a: object, **_k: object) -> None:
-        return None
-
-    monkeypatch.setattr(orchestration, "_resolve_native_spawn_env_base", fake_base)
-    assert (
-        asyncio.run(
-            orchestration._resolve_native_spawn_env(
-                "claude-sdk",
-                CHILD,
-                server_client=None,
-                optional_labels={},  # type: ignore[arg-type]
-            )
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize("bridge", ["devin_native", "kiro_native"])
-def test_allowlisted_terminal_envs_carry_identity(
-    bridge: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambient", [False, True])
+async def test_native_terminal_shell_names_the_child_not_the_primary(
+    runner_env: None, monkeypatch: pytest.MonkeyPatch, ambient: bool
 ) -> None:
-    import importlib
-
-    module = importlib.import_module(f"omnigent.harnesses.{bridge}.bridge")
-    monkeypatch.setattr(module, "prepare_bridge_dir", lambda _sid: tmp_path)
-    builder = getattr(module, f"build_{bridge}_terminal_env")
-    env = builder(CHILD, source_env={"PATH": "/usr/bin", "RUNNER_SERVER_URL": SERVER + "/"})
+    """Every native harness's terminal goes through this launch, whatever its own env builder."""
+    if ambient:
+        monkeypatch.setenv(SESSION_ID_ENV_VAR, PRIMARY)
+        monkeypatch.setenv(SESSION_URL_ENV_VAR, PRIMARY_URL)
+    env = await _pane_env(CHILD)
     assert env[SESSION_ID_ENV_VAR] == CHILD
-    assert env[SESSION_URL_ENV_VAR] == f"{SERVER}/c/{CHILD}"
+    assert env[SESSION_URL_ENV_VAR] == CHILD_URL
+    assert env[PRIMARY_SESSION_ID_ENV_VAR] == PRIMARY
 
 
-def test_opencode_server_env_keeps_identity(
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.asyncio
+async def test_native_terminal_without_server_url_drops_the_parents_url(
+    runner_env: None, stale_parent_identity: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RUNNER_SERVER_URL")
+    env = await _pane_env(CHILD)
+    assert env[SESSION_ID_ENV_VAR] == CHILD
+    assert SESSION_URL_ENV_VAR not in env
+
+
+@pytest.mark.parametrize("ambient", [False, True])
+def test_opencode_server_env_names_the_child(
+    runner_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ambient: bool
+) -> None:
+    from omnigent.harnesses.opencode_native import app_server
+
+    if ambient:
+        monkeypatch.setenv(SESSION_ID_ENV_VAR, PRIMARY)
+        monkeypatch.setenv(SESSION_URL_ENV_VAR, PRIMARY_URL)
+    monkeypatch.setattr(app_server, "find_opencode_cli", lambda _p: "/bin/true")
+    server = app_server.OpenCodeNativeServer(
+        bridge_dir=tmp_path, workspace=tmp_path, verify_version=False, session_id=CHILD
+    )
+    env = server.env
+    assert env[SESSION_ID_ENV_VAR] == CHILD
+    assert env[SESSION_URL_ENV_VAR] == CHILD_URL
+
+
+def test_opencode_server_env_without_server_url_has_no_parent_url(
+    runner_env: None, stale_parent_identity: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.opencode_native import app_server
+
+    monkeypatch.delenv("RUNNER_SERVER_URL")
+    monkeypatch.setattr(app_server, "find_opencode_cli", lambda _p: "/bin/true")
+    server = app_server.OpenCodeNativeServer(
+        bridge_dir=tmp_path, workspace=tmp_path, verify_version=False, session_id=CHILD
+    )
+    env = server.env
+    assert env[SESSION_ID_ENV_VAR] == CHILD
+    assert SESSION_URL_ENV_VAR not in env
+
+
+def _codex_server(tmp_path: Path, session_id: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from omnigent.harnesses.codex_native import app_server
+
+    monkeypatch.setattr(app_server, "_find_codex_cli", lambda: "/bin/true")
+    return app_server.build_codex_native_server(
+        socket_path=tmp_path / "s.sock",
+        codex_home=tmp_path / "home",
+        cwd=tmp_path,
+        model=None,
+        profile=None,
+        bridge_dir=tmp_path / "bridge",
+        session_id=session_id,
+        primary_session_id=PRIMARY,
+        codex_path="/bin/true",
+        reconcile_process_registry=False,
+    )
+
+
+@pytest.mark.parametrize("ambient", [False, True])
+def test_codex_server_env_names_the_child_and_keeps_the_primary(
+    runner_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ambient: bool
+) -> None:
+    if ambient:
+        monkeypatch.setenv(SESSION_ID_ENV_VAR, PRIMARY)
+        monkeypatch.setenv(SESSION_URL_ENV_VAR, PRIMARY_URL)
+    env = _codex_server(tmp_path, CHILD, monkeypatch).env
+    assert env[SESSION_ID_ENV_VAR] == CHILD
+    assert env[SESSION_URL_ENV_VAR] == CHILD_URL
+    assert env[PRIMARY_SESSION_ID_ENV_VAR] == PRIMARY
+
+
+def test_codex_clear_rotation_moves_the_identity_file_to_the_new_session(
+    runner_env: None, tmp_path: Path
+) -> None:
+    """The launch env is fixed; the identity file the shell reads follows /clear."""
+    write_shell_identity(tmp_path, session_id=CHILD, primary_session_id=CHILD)
+    assert read_shell_identity(tmp_path) == {
+        "session_id": CHILD,
+        "primary_session_id": CHILD,
+        "session_url": CHILD_URL,
+    }
+    new = "d" * 32
+    rotate_shell_identity(tmp_path, old_session_id=CHILD, new_session_id=new)
+    assert read_shell_identity(tmp_path) == {
+        "session_id": new,
+        "primary_session_id": new,
+        "session_url": f"{SERVER}/c/{new}",
+    }
+
+
+def test_codex_identity_file_without_server_url_has_no_url(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from omnigent.harnesses.opencode_native.app_server import filtered_server_env
-
-    monkeypatch.setenv(SESSION_ID_ENV_VAR, CHILD)
-    monkeypatch.setenv(SESSION_URL_ENV_VAR, f"{SERVER}/c/{CHILD}")
-    env = filtered_server_env(bridge_dir=tmp_path, auth_secret="s")
-    assert env[SESSION_ID_ENV_VAR] == CHILD
-    assert env[SESSION_URL_ENV_VAR] == f"{SERVER}/c/{CHILD}"
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
+    write_shell_identity(tmp_path, session_id=CHILD, primary_session_id=PRIMARY)
+    assert read_shell_identity(tmp_path) == {"session_id": CHILD, "primary_session_id": PRIMARY}
 
 
-def test_cloud_session_creation_forwards_identity_env_via_flag_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """claude-cloud forwards OMNIGENT_SESSION_ID/URL into the VM via apply_flag_settings.env."""
-    import importlib.util
+class _EnvProbe(Executor):
+    """An SDK-style executor that builds its subprocess env the way the real ones do."""
 
-    path = (
-        Path(__file__).resolve().parents[2] / "integrations/claude-cloud-acp/claude_cloud_acp.py"
+    def __init__(self) -> None:
+        self.env: dict[str, str] = {}
+
+    async def run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncIterator[ExecutorEvent]:
+        self.env = clean_agent_env()
+        yield TurnComplete(response="ok")
+
+    async def close(self) -> None:
+        """Nothing to release."""
+
+
+def _turn(session_id: str) -> tuple[CreateResponseRequest, TurnContext]:
+    ctx = TurnContext(
+        response_id="resp_identity",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id=session_id,
     )
-    spec = importlib.util.spec_from_file_location("_claude_cloud_acp_test", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    return CreateResponseRequest(model="agent", input="hi"), ctx
 
-    src = {"remote_url": "https://github.com/org/repo.git", "ref": "main"}
 
-    # Absent from env -> settings stays unchanged (no empty "env" key).
-    monkeypatch.delenv(SESSION_ID_ENV_VAR, raising=False)
-    monkeypatch.delenv(SESSION_URL_ENV_VAR, raising=False)
-    body_without = mod.creation_body("hi", src, None, None)
-    flag_without = [
-        ev["payload"]["request"]["settings"]
-        for ev in body_without["events"]
-        if ev["payload"].get("request", {}).get("subtype") == "apply_flag_settings"
-    ]
-    assert len(flag_without) == 1
-    assert "env" not in flag_without[0]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambient", [False, True])
+async def test_sdk_turn_env_names_the_child(
+    runner_env: None, monkeypatch: pytest.MonkeyPatch, ambient: bool
+) -> None:
+    if ambient:
+        monkeypatch.setenv(SESSION_ID_ENV_VAR, PRIMARY)
+        monkeypatch.setenv(SESSION_URL_ENV_VAR, PRIMARY_URL)
+    probe = _EnvProbe()
+    await ExecutorAdapter(executor_factory=lambda: probe).run_turn(*_turn(CHILD))
+    assert probe.env[SESSION_ID_ENV_VAR] == CHILD
+    assert probe.env[SESSION_URL_ENV_VAR] == CHILD_URL
 
-    # Present in env -> forwarded into settings["env"] for the cloud VM's shell.
-    monkeypatch.setenv(SESSION_ID_ENV_VAR, CHILD)
-    monkeypatch.setenv(SESSION_URL_ENV_VAR, f"{SERVER}/c/{CHILD}")
-    body_with = mod.creation_body("hi", src, None, None)
-    flag_with = [
-        ev["payload"]["request"]["settings"]
-        for ev in body_with["events"]
-        if ev["payload"].get("request", {}).get("subtype") == "apply_flag_settings"
-    ]
-    assert len(flag_with) == 1
-    assert flag_with[0]["env"] == {
-        SESSION_ID_ENV_VAR: CHILD,
-        SESSION_URL_ENV_VAR: f"{SERVER}/c/{CHILD}",
-    }
+
+@pytest.mark.asyncio
+async def test_sdk_turn_without_server_url_never_pairs_child_id_with_parent_url(
+    runner_env: None, stale_parent_identity: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RUNNER_SERVER_URL")
+    probe = _EnvProbe()
+    await ExecutorAdapter(executor_factory=lambda: probe).run_turn(*_turn(CHILD))
+    assert probe.env[SESSION_ID_ENV_VAR] == CHILD
+    assert SESSION_URL_ENV_VAR not in probe.env
+
+
+@pytest.mark.asyncio
+async def test_acp_subprocess_launch_env_names_the_child(
+    runner_env: None, stale_parent_identity: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real AcpExecutor turn: the env handed to the spawned agent (e.g. claude-cloud's)."""
+    seen: dict[str, Any] = {}
+
+    async def fake_spawn(*_args: object, **kwargs: Any) -> None:
+        seen.update(kwargs.get("env") or {})
+        raise OSError("stop: env captured")
+
+    monkeypatch.setattr(acp.asyncio, "create_subprocess_exec", fake_spawn)
+    executor = acp.AcpExecutor(
+        acp.AcpAgentConfig(command="stub-agent", name="stub", omnigent_mcp=False)
+    )
+    with pytest.raises(RuntimeError, match="env captured"):
+        await ExecutorAdapter(lambda: executor, session_key="stub").run_turn(*_turn(CHILD))
+    assert seen[SESSION_ID_ENV_VAR] == CHILD
+    assert seen[SESSION_URL_ENV_VAR] == CHILD_URL
+
+
+def test_claude_cloud_self_check_passes_inside_an_agent_session() -> None:
+    """The adapter's own self-check must not depend on the identity it inherits."""
+    script = _REPO / "integrations/claude-cloud-acp/claude_cloud_acp.py"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OMNIGENT_SESSION")}
+    env.update({SESSION_ID_ENV_VAR: CHILD, SESSION_URL_ENV_VAR: CHILD_URL})
+    result = subprocess.run(
+        [sys.executable, str(script), "--self-check"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-800:] + result.stderr[-1500:]
 
 
 @pytest.mark.parametrize("name", [SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR])

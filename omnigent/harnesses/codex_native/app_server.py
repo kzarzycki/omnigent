@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 from omnigent.cli_invocation import cli_invocation
 from omnigent.debug_logging import (
     PRIMARY_SESSION_ID_ENV_VAR,
+    SESSION_URL_ENV_VAR,
     build_session_identity_env,
     debug_event,
 )
@@ -4688,12 +4689,13 @@ def build_codex_native_server(
         )
     env = _clean_codex_env()
     # The app-server runs the agent's shell; its tools read which session called them.
-    # ponytail: these two are fixed at app-server launch, so a native /clear rotation
-    # leaves them naming the old session. The identity file named below follows the
-    # rotation; per-thread env (Codex shell_environment_policy.set) would lift this.
+    # ponytail: the app-server's env is fixed at launch and no per-thread env is wired, so a
+    # native /clear rotation leaves these naming the launch session. The identity file named
+    # below (session_id and session_url) follows the rotation and is the live answer.
     if primary_session_id:
         env[PRIMARY_SESSION_ID_ENV_VAR] = primary_session_id
     if session_id:
+        env.pop(SESSION_URL_ENV_VAR, None)  # never this session's id with another's URL
         env.update(build_session_identity_env(session_id, os.environ.get("RUNNER_SERVER_URL")))
         write_shell_identity(
             bridge_dir,

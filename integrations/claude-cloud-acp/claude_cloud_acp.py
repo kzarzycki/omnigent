@@ -2552,7 +2552,14 @@ def check_direct_creation(work: Path) -> None:
         return {"id": "cse_01DirectDirectDirect"}
 
     real_api, real_home, real_effort = call_api, os.environ.get("HOME"), EFFORT
-    env_keys = [*SOURCE_ENV.values(), "CLAUDE_CLOUD_ORG_UUID", "CLAUDE_CLOUD_TOKEN"]
+    # The self-check may run inside an agent session that inherits its own identity.
+    env_keys = [
+        *SOURCE_ENV.values(),
+        "CLAUDE_CLOUD_ORG_UUID",
+        "CLAUDE_CLOUD_TOKEN",
+        "OMNIGENT_SESSION_ID",
+        "OMNIGENT_SESSION_URL",
+    ]
     saved = {k: os.environ.pop(k, None) for k in env_keys}
     home = Path(tempfile.mkdtemp())
     os.environ["HOME"], os.environ["CLAUDE_CLOUD_TOKEN"] = str(home), "tok"
@@ -2615,6 +2622,17 @@ def check_direct_creation(work: Path) -> None:
             "settings": json.loads(NO_ATTRIBUTION_SETTINGS),
         }
         assert user["type"] == "user" and user["message"] == {"role": "user", "content": "do it"}
+        assert "env" not in attribution["request"]["settings"]  # no identity set: no env key
+        # With the session's identity set, the cloud VM's settings carry both variables.
+        os.environ["OMNIGENT_SESSION_ID"] = "c" * 32
+        os.environ["OMNIGENT_SESSION_URL"] = "https://omnigent.example.com/c/" + "c" * 32
+        with_env = creation_body("x", named, None, None)["events"][1]["payload"]["request"]
+        assert with_env["subtype"] == "apply_flag_settings"
+        assert with_env["settings"]["env"] == {
+            "OMNIGENT_SESSION_ID": "c" * 32,
+            "OMNIGENT_SESSION_URL": "https://omnigent.example.com/c/" + "c" * 32,
+        }
+        del os.environ["OMNIGENT_SESSION_ID"], os.environ["OMNIGENT_SESSION_URL"]
         # A new branch push does not reuse; an unknown mode sends no mode event.
         body = creation_body(
             "x",

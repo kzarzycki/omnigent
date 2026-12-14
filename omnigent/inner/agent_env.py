@@ -117,8 +117,11 @@ def session_identity_env(source: Mapping[str, str] | None = None) -> dict[str, s
         ``os.environ``.
     :returns: Empty when no session is bound to the current request.
     """
+    from omnigent.runtime.telemetry import current_session_id as telemetry_session_id
+
     env = os.environ if source is None else source
-    return build_session_identity_env(current_session_id(), env.get("RUNNER_SERVER_URL"))
+    session_id = current_session_id() or telemetry_session_id()
+    return build_session_identity_env(session_id, env.get("RUNNER_SERVER_URL"))
 
 
 def clean_agent_env(
@@ -170,7 +173,11 @@ def clean_agent_env(
         if key not in denied and (key in exact or key.startswith(prefixes))
     }
     # The current request's own identity wins over any ambient (primary) value.
-    filtered.update(session_identity_env(env_source))
+    identity = session_identity_env(env_source)
+    if identity:
+        # Never pair this session's id with an inherited (primary's) URL.
+        filtered.pop(SESSION_URL_ENV_VAR, None)
+        filtered.update(identity)
     if CI_CONTEXT_ENV not in denied and (tags := ci_request_tags(env_source)):
         filtered[CI_CONTEXT_ENV] = json.dumps(tags, separators=(",", ":"))
     return filtered
