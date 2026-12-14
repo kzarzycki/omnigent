@@ -3747,7 +3747,8 @@ class WorkflowRunAutomation(BaseModel):
     """
     The automation whose scheduled run started a workflow run.
 
-    :param id: The automation's ID, e.g. ``"0123456789abcdef0123456789abcdef"``.
+    :param id: The automation's ID, e.g.
+        ``"0123456789abcdef0123456789abcdef"``.  # pragma: allowlist secret
     :param name: Its name, e.g. ``"Nightly triage"``.
     """
 
