@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib as _hashlib
 import json as _json
 import re as _re
+from collections.abc import Collection
 from fnmatch import fnmatchcase as _fnmatchcase
 from typing import Literal
 
@@ -919,6 +920,47 @@ def ask_on_tools(patterns: list[str], reason: str | None = None) -> PolicyCallab
     return evaluate
 
 
+def allow_tools(allowed: Collection[str], deny_reason: str | None = None) -> PolicyCallable:
+    """Factory: allow only calls to tools whose name matches an allowlist pattern.
+
+    Any ``tool_call`` whose name does not match a pattern in *allowed* is
+    DENYed. Non-``tool_call`` events pass through with ALLOW.
+
+    :param allowed: Non-empty collection of case-sensitive ``fnmatch`` globs on
+        the tool name, e.g. ``["Read", "Grep", "mcp__github__get_*"]``.
+    :param deny_reason: Reason returned when a tool call is denied; ``None``
+        names the blocked tool.
+    :returns: A policy callable that ALLOWs matching ``tool_call`` events and
+        DENYs all other ``tool_call`` events.
+    :raises ValueError: When ``allowed`` is not a non-empty collection of
+        non-empty strings.
+    """
+    if (
+        isinstance(allowed, str | bytes)
+        or not isinstance(allowed, Collection)
+        or not allowed
+        or not all(isinstance(pattern, str) and pattern for pattern in allowed)
+    ):
+        raise ValueError("allow_tools requires a non-empty collection of tool-name patterns")
+    globs = tuple(allowed)
+
+    def evaluate(event: PolicyEvent) -> PolicyResponse:
+        if event.get("type") != "tool_call":
+            return _ALLOW
+        data = event.get("data")
+        tool = data.get("name") if isinstance(data, dict) else None
+        if isinstance(tool, str) and any(_fnmatchcase(tool, g) for g in globs):
+            return _ALLOW
+        default_reason = (
+            f"Tool '{tool}' is not in the allowed tools list"
+            if isinstance(tool, str)
+            else "Tool call is not in the allowed tools list"
+        )
+        return {"result": "DENY", "reason": deny_reason or default_reason}
+
+    return evaluate
+
+
 # ── Sandbox enforcement ────────────────────────────────────────────────────
 
 _AGENT_START_TOOL = "sys_agent_start"
@@ -1169,6 +1211,31 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                 },
             },
             "required": ["blocked"],
+        },
+    },
+    {
+        "handler": "omnigent.policies.builtins.safety.allow_tools",
+        "kind": "factory",
+        "name": "Allow Only Matching Tools",
+        "description": "Allows only calls to tools whose name matches a glob pattern; "
+        "all other tool calls are denied",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "allowed": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": (
+                        "Case-sensitive fnmatch globs on allowed tool names, e.g. Read, svc__*"
+                    ),
+                },
+                "deny_reason": {
+                    "type": "string",
+                    "description": "Reason returned when a tool call is denied",
+                },
+            },
+            "required": ["allowed"],
         },
     },
     {
