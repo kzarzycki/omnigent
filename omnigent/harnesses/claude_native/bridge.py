@@ -1146,8 +1146,9 @@ class ClaudeHookRecord:
         payload, e.g. ``"/home/user/.claude/projects/x/session.jsonl"``,
         or ``None`` when absent.
     :param agent_id: Claude subagent id from the hook payload, e.g.
-        ``"a4892977eed616593"``. Claude Code sets it only for hooks fired
-        inside a subagent; ``None`` for the parent process.
+        ``"a4892977eed616593"``  # pragma: allowlist secret
+        (Claude Code sets it only for hooks fired inside a subagent;
+        ``None`` for the parent process).
     :param previous_claude_session_id: Claude session id that was
         active immediately before this hook, e.g.
         ``"a1b2c3d4-1234-5678-9abc-def012345678"``, or ``None``
