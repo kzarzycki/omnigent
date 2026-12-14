@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+from omnigent.policies.builtins._tools import WRITE_TOOLS
 from omnigent.spec.types import AgentSpec
 
-# Tool names (Claude Code's and codex's) that change files; a spec forbidding
-# any of them starts codex-native in a read-only sandbox.
-EDIT_TOOL_NAMES: frozenset[str] = frozenset(
-    {"Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch"}
-)
+# Cross-harness file-mutating tools; a spec forbidding any of them starts
+# codex-native in a read-only sandbox.
+EDIT_TOOL_NAMES: frozenset[str] = WRITE_TOOLS
 
 
 def executor_tool_names(spec: AgentSpec, key: str) -> tuple[str, ...]:
