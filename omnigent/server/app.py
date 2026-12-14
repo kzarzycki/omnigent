@@ -90,6 +90,7 @@ from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.runtime.policies.session_fence import set_session_fence_check
 from omnigent.server import (
     gadgets,
+    idle_queue,
     managed_host_keepalive,
     open_questions,
     orphaned_background_work,
@@ -2833,6 +2834,8 @@ def create_app(
         # Relaunches sessions whose runner died while the server holds work for them.
         session_revival.configure(app_inst, conversation_store, permission_store)
         turn_wedged.configure()
+        # Delivers messages a restart left held for sessions that are already idle.
+        idle_queue.start_resume()
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
         turn_wedged_watchdog_task = asyncio.create_task(
@@ -4866,15 +4869,31 @@ def create_app(
         # Still report the list, so admin chrome shows even if promotion failed.
         return {"user_id": user_id, "is_admin": flagged or listed}
 
+    def _register_startup_dispatch(handler: Any) -> None:
+        """Share the message dispatcher with startup inputs and messages held for idle."""
+        if startup_inputs is not None:
+            startup_inputs.dispatch = handler
+        idle_queue.configure(app, conversation_store, handler)
+
     def _register_server_message(handler: Callable[..., Awaitable[object]]) -> None:
         """Share the server's user-message poster with subscriptions and question answers."""
 
         def post(session_id: str, user_id: str | None, text: str) -> Awaitable[object]:
             return handler(app=app, session_id=session_id, user_id=user_id, text=text)
 
+        def post_on_idle(session_id: str, user_id: str | None, text: str) -> Awaitable[object]:
+            # A wake must not land mid-turn: a busy session holds it until the turn settles.
+            return handler(
+                app=app,
+                session_id=session_id,
+                user_id=user_id,
+                text=text,
+                delivery="queue_on_idle",
+            )
+
         app.state.post_server_message = post
-        session_subscriptions.configure(conversation_store, permission_store, post)
-        orphaned_background_work.configure(conversation_store, permission_store, post)
+        session_subscriptions.configure(conversation_store, permission_store, post_on_idle)
+        orphaned_background_work.configure(conversation_store, permission_store, post_on_idle)
 
     app.include_router(
         create_sessions_router(
@@ -4911,11 +4930,7 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
-            register_startup_dispatch=lambda handler: (
-                setattr(startup_inputs, "dispatch", handler)
-                if startup_inputs is not None
-                else None
-            ),
+            register_startup_dispatch=_register_startup_dispatch,
             register_initial_file_upload=lambda handler: setattr(
                 app.state, "initial_file_upload", handler
             ),
