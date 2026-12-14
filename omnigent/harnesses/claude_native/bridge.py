@@ -6129,6 +6129,10 @@ def kill_session(
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     private_dir = Path(info["socket_path"]).parent
     markers = [private_dir / _OMNIGENT_KILL_FILE]
+    # A pane that never rendered its prompt may hold a wedged `claude` that
+    # ignores the SIGHUP `kill-session` sends. Left running it still owns the
+    # conversation, so the relaunch that follows would stick the same way.
+    wedged = _pane_process_tree(info["socket_path"], info["tmux_target"]) if expected_close else []
     if expected_close:
         markers.append(private_dir / _EXPECTED_CLOSE_FILE)
     for marker in markers:
@@ -6146,6 +6150,79 @@ def kill_session(
         for marker in markers:
             marker.unlink(missing_ok=True)
         raise
+    _terminate_processes(wedged)
+
+
+def _pane_process_tree(socket_path: str, tmux_target: str) -> list[Any]:
+    """
+    Return the processes under a pane's leader, for a reap to finish off.
+
+    :param socket_path: The terminal's tmux socket.
+    :param tmux_target: The pane's tmux target.
+    :returns: The leader and its descendants, or ``[]`` when the pane is gone,
+        tmux does not answer, or the platform has no process tree to read.
+    """
+    import subprocess
+
+    import psutil
+
+    if IS_WINDOWS:
+        return []
+    try:
+        proc = subprocess.run(
+            ["tmux", "-S", socket_path, "display-message", "-p", "-t", tmux_target, "#{pane_pid}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+        fields = proc.stdout.split() if proc.returncode == 0 else []
+        if not fields or not fields[0].isdigit():
+            return []
+        root = psutil.Process(int(fields[0]))
+        return [root, *root.children(recursive=True)]
+    except (subprocess.SubprocessError, OSError, psutil.Error):
+        return []
+
+
+def _terminate_processes(processes: Sequence[Any], *, grace_s: float = 1.5) -> None:
+    """
+    Make sure *processes* are gone after their pane was killed.
+
+    Sends ``SIGTERM`` to any still alive, then ``SIGKILL`` to those that outlast
+    *grace_s*. Bounded and best-effort: a process that cannot be signalled is
+    left, and nothing here raises.
+
+    :param processes: ``psutil.Process`` objects taken before the pane was killed.
+    :param grace_s: Seconds a process gets after ``SIGTERM``, e.g. ``1.5``.
+    """
+    import psutil
+
+    if not processes:
+        return
+    alive = [p for p in processes if _safe_is_running(p)]
+    for process in alive:
+        with contextlib.suppress(psutil.Error):
+            process.terminate()
+    _gone, alive = psutil.wait_procs(alive, timeout=grace_s)
+    for process in alive:
+        _logger.warning(
+            "claude-native: pane process %s ignored SIGTERM; killing it",
+            process.pid,
+        )
+        with contextlib.suppress(psutil.Error):
+            process.kill()
+    psutil.wait_procs(alive, timeout=grace_s)
+
+
+def _safe_is_running(process: Any) -> bool:
+    """Return whether *process* is still running, ``False`` when it cannot be read."""
+    import psutil
+
+    try:
+        return bool(process.is_running()) and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
 
 
 def pane_closed_by_omnigent(private_dir: Path) -> bool:
