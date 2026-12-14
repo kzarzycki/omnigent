@@ -13,9 +13,11 @@ from omnigent.policies.builtins._tools import (
     extract_file_path,
     extract_file_paths,
     extract_shell_command,
+    extract_shell_commands,
     extract_shell_cwd,
 )
 from omnigent.policies.builtins.github import github_policy
+from omnigent.policies.builtins.gitlab import gitlab_policy
 from omnigent.policies.builtins.orchestration import (
     blast_radius,
     read_only_os,
@@ -113,6 +115,85 @@ def test_working_dir_agy_run_command_matches_bash(arg_key: str, command: str) ->
     assert agy_result == bash_result
 
 
+# ── Shell policies: decoy command-key bypass resistance ─────────────────────
+
+
+def test_decoy_command_does_not_bypass_blast_radius() -> None:
+    """A benign ``command`` cannot mask a gated command in ``CommandLine`` / ``commandLine``."""
+    policy = blast_radius()
+    deny_res = policy(
+        tc("run_command", {"command": "echo ok", "CommandLine": "git push --force origin main"}),
+        {},
+    )
+    assert deny_res["result"] == "DENY"
+
+    ask_res = policy(
+        tc("run_command", {"command": "echo ok", "CommandLine": "gh pr merge 1"}),
+        {},
+    )
+    assert ask_res["result"] == "ASK"
+
+    # Strictest verdict wins across keys (DENY beats ASK).
+    strictest_res = policy(
+        tc("run_command", {"command": "git push origin main", "commandLine": "rm -rf /"}),
+        {},
+    )
+    assert strictest_res["result"] == "DENY"
+
+
+def test_decoy_command_does_not_bypass_github_policy() -> None:
+    """A benign ``command`` cannot mask a gated git command in ``CommandLine``."""
+    policy = github_policy(
+        read_all=True,
+        write_repos=["example-org/allowed-repo"],
+        write_branches=["main"],
+    )
+    deny_res = policy(
+        tc(
+            "run_command",
+            {
+                "command": "echo ok",
+                "CommandLine": "git push --force https://github.com/example-org/allowed-repo main",
+            },
+        )
+    )
+    assert deny_res is not None
+    assert deny_res["result"] == "DENY"
+
+    ask_res = policy(
+        tc("run_command", {"command": "echo ok", "commandLine": "git push origin main"})
+    )
+    assert ask_res is not None
+    assert ask_res["result"] == "ASK"
+
+
+def test_decoy_command_does_not_bypass_gitlab_policy() -> None:
+    """A benign ``command`` cannot mask a gated git push in ``CommandLine`` for gitlab_policy."""
+    policy = gitlab_policy(
+        read_all=True,
+        write_repos=["example-org/allowed-repo"],
+    )
+    res = policy(
+        tc(
+            "run_command",
+            {
+                "command": "echo ok",
+                "CommandLine": "git push https://gitlab.com/example-org/forbidden-repo main",
+            },
+        )
+    )
+    assert res is not None
+    assert res["result"] == "DENY"
+
+
+def test_decoy_command_does_not_bypass_working_dir_policy() -> None:
+    """A benign ``command`` cannot mask a ``cd`` in ``commandLine``."""
+    policy = block_working_dir_changes(allowed_dirs=["/workspace"])
+    res = policy(tc("run_command", {"command": "echo ok", "commandLine": "cd /tmp"}))
+    assert res is not None
+    assert res["result"] == "DENY"
+
+
 # ── Write / edit / terminal policies: agy tools & path keys ─────────────────
 
 
@@ -173,6 +254,12 @@ def test_ask_on_os_tools_asks_for_agy_tools(
     assert expected_preview in result["reason"]
 
 
+def test_ask_on_os_tools_allows_codex_apply_patch() -> None:
+    """Codex in-process observational ``apply_patch`` remains ALLOW in ask_on_os_tools."""
+    result = ask_on_os_tools(tc("apply_patch", {"patch": "*** Begin Patch"}))
+    assert result["result"] == "ALLOW"
+
+
 @pytest.mark.parametrize("tool", AGY_WRITE_TOOLS)
 def test_spec_forbids_edits_detects_agy_write_tools(tool: str) -> None:
     """spec_forbids_edits returns True when disallowed_tools contains an agy write tool."""
@@ -229,6 +316,19 @@ def test_extract_shell_command_priority_and_fallback() -> None:
     assert extract_shell_command({"command": "a", "CommandLine": "b"}) == "a"
     assert extract_shell_command({"command": "  ", "CommandLine": "b"}) == "b"
     assert extract_shell_command({"command": None, "commandLine": "c"}) == "c"
+
+
+def test_extract_shell_commands_collects_all_valid_keys() -> None:
+    """extract_shell_commands returns every non-empty command string across all shell keys."""
+    assert extract_shell_commands(None) == ()
+    assert extract_shell_commands({}) == ()
+    assert extract_shell_commands(
+        {
+            "command": "echo ok",
+            "CommandLine": "  ",
+            "commandLine": "git push --force origin main",
+        }
+    ) == ("echo ok", "git push --force origin main")
 
 
 @pytest.mark.parametrize(

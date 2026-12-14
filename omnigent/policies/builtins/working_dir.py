@@ -60,7 +60,7 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
     unwrap_shell_command,
 )
-from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_command
+from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_commands
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
 # Shell built-ins that change the process / shell working directory.
@@ -427,10 +427,10 @@ def block_working_dir_changes(
         if raw_tool not in shell_tool_names:
             return None
         args = data.get("arguments")
-        command = extract_shell_command(args)
-        if command is None:
-            return None
-        return _evaluate_command(command)
+        decision: PolicyResponse | None = None
+        for command in extract_shell_commands(args):
+            decision = _worse(decision, _evaluate_command(command))
+        return decision
 
     return _evaluate
 

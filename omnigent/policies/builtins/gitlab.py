@@ -27,7 +27,7 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
     unwrap_shell_command,
 )
-from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_command
+from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_commands
 from omnigent.policies.builtins.github import _ask, _deny, _git_subcommand_index, _worse
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
@@ -895,10 +895,10 @@ def gitlab_policy(
         if not isinstance(data, dict) or data.get("name") not in tools:
             return None
         arguments = data.get("arguments")
-        command = extract_shell_command(arguments)
-        if command is None:
-            return None
-        return _evaluate_shell(command, check)
+        decision: PolicyResponse | None = None
+        for command in extract_shell_commands(arguments):
+            decision = _worse(decision, _evaluate_shell(command, check))
+        return decision
 
     return evaluate
 

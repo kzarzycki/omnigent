@@ -123,6 +123,22 @@ def extract_shell_command(args: object) -> str | None:
     return _extract_first_str(args, SHELL_COMMAND_ARG_KEYS)
 
 
+def extract_shell_commands(args: object) -> tuple[str, ...]:
+    """Extract every non-empty shell command string present in *args*.
+
+    Used by shell-gating policies so a benign decoy key (e.g. ``command``)
+    cannot mask a gated command carried under another harness key
+    (e.g. ``CommandLine`` or ``commandLine``).
+    """
+    if not isinstance(args, Mapping):
+        return ()
+    return tuple(
+        value
+        for key in SHELL_COMMAND_ARG_KEYS
+        if isinstance(value := args.get(key), str) and value.strip()
+    )
+
+
 def extract_shell_cwd(args: object) -> str | None:
     """Extract the working directory from a shell tool call's arguments.
 

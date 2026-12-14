@@ -19,7 +19,7 @@ from omnigent.policies.builtins._tools import (
     SHELL_TOOLS,
     WRITE_TOOLS,
     extract_file_paths,
-    extract_shell_command,
+    extract_shell_commands,
 )
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
@@ -395,30 +395,36 @@ def blast_radius(
         :returns: ALLOW / ASK / DENY decision dict.
         """
         # Native harnesses use different names and arg keys for the same
-        # command-shaped shell tool; extract via the canonical helper.
+        # command-shaped shell tool; inspect every command key present so a
+        # benign decoy key cannot mask a gated command under another key.
         args = _tool_call(event, _SHELL_TOOLS)
         if args is None:
             return _ALLOW
-        command = extract_shell_command(args)
-        if command is None:
-            return _ALLOW
-        # rm + git push are classified by flag/refspec-robust helpers (a regex
-        # missed split/long rm flags, root children, and force/delete refspecs);
-        # the remaining regex patterns cover git-reset / gh / infra tools.
-        statements = _shell_statements(command)
-        severities = {
-            sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
-        }
-        if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
-            return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
-        if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):
-            reason = (
-                "High-blast-radius command needs approval"
-                if normalized_risky_action == "ASK"
-                else deny_reason
-            )
-            return _decision(normalized_risky_action, f"{reason}: {command!r}")
-        return _ALLOW
+        worst: _Json = _ALLOW
+        for command in extract_shell_commands(args):
+            # rm + git push are classified by flag/refspec-robust helpers (a regex
+            # missed split/long rm flags, root children, and force/delete refspecs);
+            # the remaining regex patterns cover git-reset / gh / infra tools.
+            statements = _shell_statements(command)
+            severities = {
+                sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
+            }
+            if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
+                return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
+            if gate_pushes and (
+                "ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)
+            ):
+                reason = (
+                    "High-blast-radius command needs approval"
+                    if normalized_risky_action == "ASK"
+                    else deny_reason
+                )
+                candidate = _decision(normalized_risky_action, f"{reason}: {command!r}")
+                if candidate["result"] == "DENY":
+                    return candidate
+                if worst["result"] == "ALLOW":
+                    worst = candidate
+        return worst
 
     return _evaluate
 

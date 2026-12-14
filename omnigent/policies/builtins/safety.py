@@ -72,8 +72,10 @@ _OPENCODE_NATIVE_OS_TOOLS: frozenset[str] = frozenset(
 # - opencode's ``opencode_*`` MCP resource builtins (from ``_OPENCODE_NATIVE_OS_TOOLS``).
 _EXTRA_OS_TOOLS: frozenset[str] = _OPENCODE_NATIVE_OS_TOOLS | {"execute_code"}
 
+# Codex in-process ``apply_patch`` is an observational file-change event not
+# gated by ``ask_on_os_tools`` (only ``shell`` is gated for that harness).
 _ALL_OS_TOOLS: frozenset[str] = (
-    SHELL_TOOLS | WRITE_TOOLS | READ_TOOLS | TERMINAL_TOOLS | _EXTRA_OS_TOOLS
+    SHELL_TOOLS | (WRITE_TOOLS - {"apply_patch"}) | READ_TOOLS | TERMINAL_TOOLS | _EXTRA_OS_TOOLS
 )
 
 _SEARCH_TOOLS: frozenset[str] = frozenset(
