@@ -7,6 +7,7 @@ import contextlib
 import copy
 import json
 import logging
+import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -87,22 +88,41 @@ def _not_accepted_refusal(*, undelivered: bool = True) -> str:
     return _sse({"type": "response.failed", "response": {"status": "failed"}, "error": error})
 
 
+def _prompt_timeout_refusal(*, undelivered: bool = True) -> str:
+    error: dict[str, Any] = {
+        "code": "claude_prompt_timeout",
+        "message": "Claude Code terminal did not become ready within 30.0s. "
+        "The message was not delivered.",
+    }
+    if undelivered:
+        error["undelivered"] = True
+    return _sse({"type": "response.failed", "response": {"status": "failed"}, "error": error})
+
+
+_PROMPT_TIMEOUT = [
+    _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+    _prompt_timeout_refusal(),
+]
 _NOT_ACCEPTED = [
     _sse({"type": "response.created", "response": {"id": "resp_1"}}),
     _not_accepted_refusal(),
 ]
 _REFUSED = [_sse({"type": "response.created", "response": {"id": "resp_1"}}), _sign_in_refusal()]
 # Both refusal codes the runner holds a main-session Claude message for.
-_REFUSAL_CODES = ["databricks_sign_in_pending", "claude_submit_not_accepted"]
+_REFUSAL_CODES = [
+    "databricks_sign_in_pending",
+    "claude_submit_not_accepted",
+    "claude_prompt_timeout",
+]
 
 
 def _refused_frames(code: str, *, undelivered: bool = True) -> list[str]:
     """One refused turn's frames for *code*."""
-    refusal = (
-        _sign_in_refusal(undelivered=undelivered)
-        if code == "databricks_sign_in_pending"
-        else _not_accepted_refusal(undelivered=undelivered)
-    )
+    refusal = {
+        "databricks_sign_in_pending": _sign_in_refusal,
+        "claude_submit_not_accepted": _not_accepted_refusal,
+        "claude_prompt_timeout": _prompt_timeout_refusal,
+    }[code](undelivered=undelivered)
     return [_REFUSED[0], refusal]
 
 
@@ -313,8 +333,8 @@ def _published(app: FastAPI, sid: str) -> list[dict[str, Any]]:
     return events
 
 
-async def _until(condition: Callable[[], bool]) -> None:
-    async with asyncio.timeout(budget(5)):
+async def _until(condition: Callable[[], bool], *, seconds: float = 5) -> None:
+    async with asyncio.timeout(budget(seconds)):
         while not condition():
             await asyncio.sleep(0.01)
 
@@ -330,6 +350,7 @@ def _quiet_pane(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(runner_app, "_launch_native_terminal", skip_terminal_launch)
     monkeypatch.setattr(runner_app, "_claude_native_bridge_id_for_session", bridge_id)
     monkeypatch.setattr(runner_app, "_CLAUDE_PENDING_PROMPT_POLL_S", 0.01)
+    monkeypatch.setattr(runner_app, "_CLAUDE_PROMPT_TIMEOUT_RECYCLE_WAIT_S", 0.05)
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
     monkeypatch.setattr(claude_native_bridge, "has_pending_user_prompt", lambda _: False)
@@ -1215,3 +1236,294 @@ async def test_submit_refused_past_every_wait_fails_once_with_its_code(
     assert len(harness.posted_bodies) == len(waits) + 1
     assert not app.state.session_message_buffers.get(sid)
     assert sid not in app.state.sign_in_holds
+
+
+@pytest.mark.asyncio
+async def test_prompt_timeout_recycles_the_terminal_once_and_resends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pane that never rendered its prompt is held, not failed, then resent once."""
+    app, harness, server = _build_app([_PROMPT_TIMEOUT, _DELIVERED])
+    sid = uuid.uuid4().hex
+    with caplog.at_level(logging.INFO):
+        async with _runner_client(app) as client:
+            await _create_session(client, sid)
+            await client.post(f"/v1/sessions/{sid}/events", json=_message("first"))
+            await _until(
+                lambda: (
+                    len(harness.posted_bodies) == 2
+                    and not app.state.session_message_buffers.get(sid)
+                    and sid not in app.state.active_turns
+                )
+            )
+
+    assert [_sent_text(body) for body in harness.posted_bodies] == ["first", "first"]
+    published = _published(app, sid)
+    assert not [e for e in published if e.get("type") == "response.failed"]
+    assert not [
+        e for e in published if e.get("type") == "session.status" and e["status"] == "failed"
+    ]
+    assert not server.notices("databricks_sign_in_pending")
+    assert sid not in app.state.sign_in_holds
+    assert [
+        r
+        for r in caplog.records
+        if getattr(r, "event_name", "") == "native_input_held_for_recycle"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prompt_timeout_on_the_recycled_terminal_fails_without_a_second_recycle() -> None:
+    """The replacement timing out too is a real failure: one recycle, then the refusal stands."""
+    app, harness, _server = _build_app([_PROMPT_TIMEOUT])
+    sid = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        await _create_session(client, sid)
+        await client.post(f"/v1/sessions/{sid}/events", json=_message("first"))
+        await _until(lambda: len(harness.posted_bodies) == 2 and sid not in app.state.active_turns)
+        await asyncio.sleep(0.3)
+
+    failed = [
+        e
+        for e in _published(app, sid)
+        if e.get("type") == "session.status" and e.get("status") == "failed"
+    ]
+    assert len(failed) == 1
+    assert failed[0]["error"]["code"] == "claude_prompt_timeout"
+    assert len(harness.posted_bodies) == 2  # the original and exactly one resend
+    assert not app.state.session_message_buffers.get(sid)
+    assert sid not in app.state.sign_in_holds
+
+
+@pytest.mark.asyncio
+async def test_a_later_message_gets_its_own_recycle_after_one_was_spent() -> None:
+    """The bound is per message: a delivered resend clears it for the next timeout."""
+    app, harness, _server = _build_app([_PROMPT_TIMEOUT, _DELIVERED, _PROMPT_TIMEOUT, _DELIVERED])
+    sid = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        await _create_session(client, sid)
+        await client.post(f"/v1/sessions/{sid}/events", json=_message("first"))
+        await _until(lambda: len(harness.posted_bodies) == 2 and sid not in app.state.active_turns)
+        await client.post(f"/v1/sessions/{sid}/events", json=_message("second"))
+        await _until(lambda: len(harness.posted_bodies) == 4 and sid not in app.state.active_turns)
+
+    assert [_sent_text(body) for body in harness.posted_bodies] == [
+        "first",
+        "first",
+        "second",
+        "second",
+    ]
+
+
+class _LiveExecutorHarness(_ScriptedHarnessClient):
+    """
+    Answer each turn by running the real executor against real tmux panes.
+
+    The first pane in ``panes`` is the live terminal. When it is gone at the next
+    attempt, the next pane stands in for the relaunched terminal. A pane whose
+    ``wedged`` flag is set, or any earlier pane still alive, refuses delivery with
+    the prompt-timeout the real bridge raises, so a retry only succeeds once the old
+    process has really exited.
+    """
+
+    def __init__(self, panes: list[Any], monkeypatch: pytest.MonkeyPatch) -> None:
+        super().__init__([])
+        from omnigent.inner import claude_native_executor as executor_module
+
+        self.panes = panes
+        self.current = 0
+        self.delivered: list[str] = []
+        self.attempt_hooks: dict[int, Callable[[], None]] = {}
+        self._alive = _pane_alive
+        monkeypatch.setattr(executor_module, "inject_user_message", self._inject)
+        monkeypatch.setattr(
+            executor_module,
+            "kill_session",
+            lambda _bridge_dir, **kwargs: claude_native_bridge.kill_session(
+                self.panes[self.current].bridge_dir, **kwargs
+            ),
+        )
+
+    def _inject(self, bridge_dir: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir, timeout_s
+        pane = self.panes[self.current]
+        if getattr(pane, "wedged", False) or any(
+            self._alive(old.main) for old in self.panes[: self.current]
+        ):
+            raise claude_native_bridge.ClaudePromptTimeout(
+                "Claude Code terminal did not become ready within 30.0s"
+            )
+        self.delivered.append(content)
+
+    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+        del method, url, timeout
+        self.posted_bodies.append(copy.deepcopy(json))
+        attempt = len(self.posted_bodies)
+        harness = self
+
+        class _Ctx:
+            status_code = 200
+
+            async def __aenter__(self) -> _ScriptedHarnessClient._StreamHandle:
+                from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+                from omnigent.inner.executor import ExecutorError
+
+                if (hook := harness.attempt_hooks.get(attempt)) is not None:
+                    hook()
+                if not harness._alive(
+                    harness.panes[harness.current].main
+                ) and harness.current + 1 < len(harness.panes):
+                    harness.current += 1  # the relaunched terminal
+                executor = ClaudeNativeExecutor(harness.panes[harness.current].bridge_dir)
+                events = [
+                    event
+                    async for event in executor.run_turn(
+                        messages=[{"role": "user", "content": _sent_text(json)}],
+                        tools=[],
+                        system_prompt="",
+                    )
+                ]
+                frames = [_sse({"type": "response.created", "response": {"id": f"r{attempt}"}})]
+                failure = next((e for e in events if isinstance(e, ExecutorError)), None)
+                if failure is None:
+                    frames.append(
+                        _sse({"type": "response.completed", "response": {"id": f"r{attempt}"}})
+                    )
+                else:
+                    error: dict[str, Any] = {"message": failure.message}
+                    if failure.code:
+                        error["code"] = failure.code
+                    if failure.undelivered:
+                        error["undelivered"] = True
+                    frames.append(
+                        _sse(
+                            {
+                                "type": "response.failed",
+                                "response": {"status": "failed"},
+                                "error": error,
+                            }
+                        )
+                    )
+                return _ScriptedHarnessClient._StreamHandle(frames, None)
+
+            async def __aexit__(self, *_: Any) -> None:
+                return None
+
+        return _Ctx()
+
+
+def _pane_alive(pid: int) -> bool:
+    from tests.harnesses.claude_native.test_claude_native_reap_wedged_pane import _alive
+
+    return _alive(pid)
+
+
+def _live_panes(tmp_path: Path, count: int, *, wedged: int) -> list[Any]:
+    from tests.harnesses.claude_native.test_claude_native_reap_wedged_pane import _Pane
+
+    panes = []
+    for index in range(count):
+        root = tmp_path / f"live{index}"
+        root.mkdir()
+        pane = _Pane(root, "ignore")
+        pane.wedged = index < wedged
+        panes.append(pane)
+    return panes
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+@pytest.mark.asyncio
+async def test_one_relayed_message_is_delivered_once_after_the_wedged_pane_is_recycled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """One submission through the runner turn path, the real reap and real panes."""
+    panes = _live_panes(tmp_path, 2, wedged=1)
+    harness = _LiveExecutorHarness(panes, monkeypatch)
+    app, harness, _server = _build_app([], harness=harness)
+    sid = uuid.uuid4().hex
+    try:
+        async with _runner_client(app) as client:
+            await _create_session(client, sid)
+            await client.post(f"/v1/sessions/{sid}/events", json=_message("relayed"))
+            await _until(
+                lambda: harness.delivered and sid not in app.state.active_turns, seconds=30
+            )
+        failed = [
+            e
+            for e in _published(app, sid)
+            if e.get("type") == "session.status" and e.get("status") == "failed"
+        ]
+        assert not failed
+        assert harness.delivered == ["relayed"]  # once, without a manual stop or resend
+        assert len(harness.posted_bodies) == 2  # the original and one resend
+        assert not _pane_alive(panes[0].main)  # the wedged worker really exited
+    finally:
+        for pane in panes:
+            pane.stop()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+@pytest.mark.asyncio
+async def test_message_arriving_at_a_turn_boundary_recycles_once_and_delivers_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The next message drains as the turn ends, finds the pane wedged, recycles, delivers."""
+    panes = _live_panes(tmp_path, 2, wedged=0)
+    harness = _LiveExecutorHarness(panes, monkeypatch)
+    # The pane wedges as the first turn finishes, before the queued message drains.
+    harness.attempt_hooks[2] = lambda: setattr(panes[0], "wedged", True)
+    app, harness, _server = _build_app([], harness=harness)
+    sid = uuid.uuid4().hex
+    try:
+        async with _runner_client(app) as client:
+            await _create_session(client, sid)
+            await client.post(f"/v1/sessions/{sid}/events", json=_message("first"))
+            await client.post(f"/v1/sessions/{sid}/events", json=_message("second"))
+            await _until(
+                lambda: (
+                    harness.delivered == ["first", "second"]
+                    and sid not in app.state.active_turns
+                    and not app.state.session_message_buffers.get(sid)
+                ),
+                seconds=30,
+            )
+        assert [_sent_text(b) for b in harness.posted_bodies] == ["first", "second", "second"]
+        assert not _pane_alive(panes[0].main)
+    finally:
+        for pane in panes:
+            pane.stop()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+@pytest.mark.asyncio
+async def test_replacement_pane_that_also_wedges_fails_after_exactly_one_recycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    panes = _live_panes(tmp_path, 3, wedged=3)
+    harness = _LiveExecutorHarness(panes, monkeypatch)
+    app, harness, _server = _build_app([], harness=harness)
+    sid = uuid.uuid4().hex
+    try:
+        async with _runner_client(app) as client:
+            await _create_session(client, sid)
+            await client.post(f"/v1/sessions/{sid}/events", json=_message("relayed"))
+            await _until(
+                lambda: len(harness.posted_bodies) == 2 and sid not in app.state.active_turns,
+                seconds=30,
+            )
+            await asyncio.sleep(0.5)
+        failed = [
+            e
+            for e in _published(app, sid)
+            if e.get("type") == "session.status" and e.get("status") == "failed"
+        ]
+        assert len(failed) == 1
+        assert failed[0]["error"]["code"] == "claude_prompt_timeout"
+        assert harness.delivered == []
+        assert len(harness.posted_bodies) == 2  # no third attempt
+        assert harness.current == 1  # the third pane was never needed
+        assert not _pane_alive(panes[0].main)
+        assert not _pane_alive(panes[1].main)
+    finally:
+        for pane in panes:
+            pane.stop()

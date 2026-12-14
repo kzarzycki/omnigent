@@ -55,6 +55,14 @@ child = subprocess.Popen([sys.executable, "-c",
 detached = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"],
     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL)
+workers = []
+if len(sys.argv) > 3 and sys.argv[3] == "launcher":
+    # A fast launcher: pumps this pane to workers that run on a pty it holds.
+    master, slave = os.openpty()
+    workers = [subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"],
+        stdin=slave, stdout=slave, stderr=slave, start_new_session=True) for _ in range(3)]
+    os.close(slave)
+mark("workers", " ".join(str(w.pid) for w in workers))
 mark("pids", f"{os.getpid()} {child.pid} {detached.pid}")
 time.sleep(60)
 """
@@ -75,7 +83,7 @@ def _hard_kill(pid: int) -> None:
 class _Pane:
     """A real tmux pane running :data:`_PANE`, advertised through ``tmux.json``."""
 
-    def __init__(self, root: Path, mode: str) -> None:
+    def __init__(self, root: Path, mode: str, *, launcher: bool = False) -> None:
         self.dir = root
         # The bridge must sit under the allowed bridge root, so use the real helper.
         self.bridge_dir = bridge.bridge_dir_for_bridge_id(f"reap-{uuid.uuid4().hex}")
@@ -83,10 +91,13 @@ class _Pane:
         self.sock = Path(tempfile.mkdtemp(prefix="cn")) / "t.sock"
         script = root / "pane.py"
         script.write_text(_PANE)
+        command = " ".join(
+            [sys.executable, str(script), str(root), mode, *(["launcher"] if launcher else [])]
+        )
         subprocess.run(
             [
                 "tmux", "-S", str(self.sock), "new-session", "-d", "-s", "claude",
-                "-x", "80", "-y", "24", f"{sys.executable} {script} {root} {mode}",
+                "-x", "80", "-y", "24", command,
             ],
             check=True,
         )  # fmt: skip
@@ -96,10 +107,11 @@ class _Pane:
             time.sleep(0.05)
         main, child, detached = (int(x) for x in (root / "pids").read_text().split())
         self.main, self.child, self.detached = main, child, detached
+        self.workers = [int(x) for x in (root / "workers").read_text().split()]
 
     def stop(self) -> None:
         subprocess.run(["tmux", "-S", str(self.sock), "kill-server"], check=False)
-        for pid in (self.main, self.child, self.detached):
+        for pid in (self.main, self.child, self.detached, *self.workers):
             _hard_kill(pid)
         shutil.rmtree(self.sock.parent, ignore_errors=True)
         shutil.rmtree(self.bridge_dir, ignore_errors=True)
@@ -109,10 +121,10 @@ class _Pane:
 def make_pane(tmp_path: Path) -> Iterator[Callable[[str], _Pane]]:
     panes: list[_Pane] = []
 
-    def _make(mode: str = "ignore") -> _Pane:
+    def _make(mode: str = "ignore", *, launcher: bool = False) -> _Pane:
         root = tmp_path / f"p{len(panes)}"
         root.mkdir()
-        pane = _Pane(root, mode)
+        pane = _Pane(root, mode, launcher=launcher)
         panes.append(pane)
         return pane
 
@@ -122,7 +134,7 @@ def make_pane(tmp_path: Path) -> Iterator[Callable[[str], _Pane]]:
 
 
 def test_timeout_reap_ends_pane_tree_but_not_a_detached_job(
-    make_pane: Callable[[str], _Pane],
+    make_pane: Callable[..., _Pane],
 ) -> None:
     pane = make_pane("ignore")
     started = time.monotonic()
@@ -139,7 +151,7 @@ def test_timeout_reap_ends_pane_tree_but_not_a_detached_job(
 
 
 def test_reap_sends_sigterm_first_and_waits_out_the_grace_before_sigkill(
-    make_pane: Callable[[str], _Pane],
+    make_pane: Callable[..., _Pane],
 ) -> None:
     pane = make_pane("ignore")
     started = time.monotonic()
@@ -153,7 +165,7 @@ def test_reap_sends_sigterm_first_and_waits_out_the_grace_before_sigkill(
 
 
 def test_reap_lets_a_cooperative_pane_exit_on_sigterm_without_sigkill(
-    make_pane: Callable[[str], _Pane],
+    make_pane: Callable[..., _Pane],
 ) -> None:
     pane = make_pane("graceful")
 
@@ -173,7 +185,7 @@ def test_plain_stop_does_not_escalate(make_pane: Callable[[str], _Pane]) -> None
 
 
 def test_failed_tmux_kill_touches_no_process(
-    make_pane: Callable[[str], _Pane], monkeypatch: pytest.MonkeyPatch
+    make_pane: Callable[..., _Pane], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pane = make_pane("ignore")
 
@@ -206,79 +218,73 @@ def _registry_record(config_dir: Path, pid: int, session_id: str, kind: str) -> 
 _SESSION_ID = "11111111-2222-3333-4444-555555555555"
 
 
-def _worker(bridge_dir: Path | None) -> subprocess.Popen[bytes]:
-    env = {k: v for k, v in os.environ.items() if k != bridge.BRIDGE_DIR_ENV_VAR}
-    if bridge_dir is not None:
-        env[bridge.BRIDGE_DIR_ENV_VAR] = str(bridge_dir)
-    return subprocess.Popen(
-        [sys.executable, "-c", "import time;time.sleep(60)"], env=env, start_new_session=True
-    )
+def _plain_worker() -> subprocess.Popen[bytes]:
+    return subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"])
 
 
 def test_reap_retires_only_the_fast_launcher_worker_this_pane_owns(
-    make_pane: Callable[[str], _Pane], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_pane: Callable[..., _Pane], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     A fast launch pumps the pane to a worker outside its process tree.
 
     The registry names that worker by Claude session id, but background jobs and
-    other terminals can share the id, so only an interactive worker whose process
-    carries this pane's bridge directory is owned.
+    other terminals can share the id, so only an interactive worker running on a
+    pty whose master the pane's own tree holds is owned.
     """
     config = tmp_path / "claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
-    pane = make_pane("ignore")
+    pane = make_pane("ignore", launcher=True)
     (pane.bridge_dir / "state.json").write_text(json.dumps({"claude_session_id": _SESSION_ID}))
-    owned = _worker(pane.bridge_dir)
-    bystanders = {
-        "other pane, same session id": (
-            _worker(tmp_path / "other-bridge"),
-            _SESSION_ID,
-            "interactive",
-        ),
-        "no ownership metadata": (_worker(None), _SESSION_ID, "interactive"),
-        "background job": (_worker(pane.bridge_dir), _SESSION_ID, "bg"),
-        "different session id": (_worker(pane.bridge_dir), "another-session", "interactive"),
-    }  # fmt: skip
+    owned, background, other_session = pane.workers  # all on the launcher's pty
+    master, slave = os.openpty()  # a pty whose master is NOT in the pane's tree
+    foreign = subprocess.Popen(
+        [sys.executable, "-c", "import time;time.sleep(60)"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+    )
+    os.close(slave)
+    no_pty = _plain_worker()
     try:
-        _registry_record(config, owned.pid, _SESSION_ID, "interactive")
-        for process, session_id, kind in bystanders.values():
-            _registry_record(config, process.pid, session_id, kind)
+        _registry_record(config, owned, _SESSION_ID, "interactive")
+        _registry_record(config, background, _SESSION_ID, "bg")
+        _registry_record(config, other_session, "another-session", "interactive")
+        _registry_record(config, foreign.pid, _SESSION_ID, "interactive")
+        _registry_record(config, no_pty.pid, _SESSION_ID, "interactive")
 
         bridge.kill_session(pane.bridge_dir, timeout_s=1.0, expected_close=True)
 
-        owned.wait(timeout=5)
-        assert owned.returncode is not None
-        for name, (process, _sid, _kind) in bystanders.items():
-            assert process.poll() is None, name
+        assert not _alive(owned)
+        assert _alive(background), "a background job shares only the session id"
+        assert _alive(other_session), "a different session's worker is not ours"
+        assert foreign.poll() is None, "its pty master is not in this pane"
+        assert no_pty.poll() is None, "no pty link to this pane"
     finally:
-        for process in [owned, *(p for p, _s, _k in bystanders.values())]:
+        for process in (foreign, no_pty):
             process.kill()
             process.wait()
+        os.close(master)
 
 
 def test_plain_stop_leaves_the_fast_launcher_worker(
-    make_pane: Callable[[str], _Pane], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_pane: Callable[..., _Pane], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
-    pane = make_pane("ignore")
+    pane = make_pane("ignore", launcher=True)
     (pane.bridge_dir / "state.json").write_text(json.dumps({"claude_session_id": _SESSION_ID}))
-    owned = _worker(pane.bridge_dir)
-    try:
-        _registry_record(config, owned.pid, _SESSION_ID, "interactive")
+    _registry_record(config, pane.workers[0], _SESSION_ID, "interactive")
 
-        bridge.kill_session(pane.bridge_dir, timeout_s=1.0)
+    bridge.kill_session(pane.bridge_dir, timeout_s=1.0)
 
-        assert owned.poll() is None
-    finally:
-        owned.kill()
-        owned.wait()
+    assert _alive(pane.workers[0])
 
 
 @pytest.mark.asyncio
 async def test_a_relayed_message_is_delivered_once_the_wedged_pane_is_really_gone(
-    make_pane: Callable[[str], _Pane], monkeypatch: pytest.MonkeyPatch
+    make_pane: Callable[..., _Pane], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     The retry reaches a fresh terminal only because the reap ended the old process.
@@ -322,7 +328,7 @@ async def test_a_relayed_message_is_delivered_once_the_wedged_pane_is_really_gon
 
 @pytest.mark.asyncio
 async def test_a_replacement_that_also_times_out_fails_cleanly_without_retrying(
-    make_pane: Callable[[str], _Pane], monkeypatch: pytest.MonkeyPatch
+    make_pane: Callable[..., _Pane], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first_pane = make_pane("ignore")
     second_pane = make_pane("ignore")

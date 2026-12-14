@@ -723,6 +723,11 @@ def validate_claude_hook_interpreter_compatibility(
     raise _windows_native_claude_error(claude_path)
 
 
+# Code of the turn error a prompt-readiness timeout reports. The runner reads it
+# to recycle the reaped terminal and resend the message once.
+CLAUDE_PROMPT_TIMEOUT_CODE = "claude_prompt_timeout"
+
+
 class ClaudePromptTimeout(RuntimeError):
     """Claude Code's input box did not render before delivery timed out."""
 
@@ -6207,9 +6212,12 @@ def _wedged_pane_processes(
       independent background work the person may want kept, so it is left alone.
     - A pre-started worker a fast launcher pumps the pane to. It runs outside
       the pane's tree, and Claude Code's session registry names it, but a
-      session id alone also matches unrelated background jobs. Only an
-      interactive registry record whose process carries this pane's
-      ``HARNESS_CLAUDE_NATIVE_BRIDGE_DIR`` is owned.
+      session id alone also matches unrelated background jobs. The terminal's
+      own environment carries no bridge marker (that variable is only the
+      harness process's), so ownership is the pty link instead: an interactive
+      registry record for this session whose stdio is a pty slave whose master
+      a pane-tree process holds, which is what pumping the pane to it means.
+      Linux only (``/proc``); elsewhere nothing outside the tree is owned.
 
     Must run before ``tmux kill-session``, which dissolves the tree.
 
@@ -6239,17 +6247,58 @@ def _wedged_pane_processes(
     if claude_session_id is not None and bridge_dir is not None:
         from omnigent.harnesses.claude_native.status_file import interactive_session_pids
 
-        in_tree = {process.pid for process in tree}
+        pumped = _pty_slaves_with_master_in(tree)
+        known = {process.pid for process in owned}
         for pid in interactive_session_pids(claude_session_id):
-            if pid in in_tree:
+            if pid in known or not pumped:
                 continue
-            try:
-                worker = psutil.Process(pid)
-                if worker.environ().get(BRIDGE_DIR_ENV_VAR) == str(bridge_dir):
-                    owned.append(worker)
-            except psutil.Error:
-                continue
+            if _stdio_ptys(pid) & pumped:
+                try:
+                    owned.append(psutil.Process(pid))
+                except psutil.Error:
+                    continue
     return owned
+
+
+def _pty_slaves_with_master_in(processes: Sequence[Any]) -> set[str]:
+    """
+    Return the pty slave paths whose master any of *processes* holds open.
+
+    :param processes: ``psutil.Process`` objects, e.g. a pane's tree.
+    :returns: Paths like ``"/dev/pts/7"``; empty where ``/proc`` is unavailable.
+    """
+    slaves: set[str] = set()
+    for process in processes:
+        fd_dir = f"/proc/{process.pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(f"{fd_dir}/{fd}") != "/dev/ptmx":
+                    continue
+                with open(f"/proc/{process.pid}/fdinfo/{fd}", encoding="utf-8") as handle:
+                    info = handle.read()
+            except OSError:
+                continue
+            match = re.search(r"^tty-index:\s*(\d+)", info, re.MULTILINE)
+            if match is not None:
+                slaves.add(f"/dev/pts/{match.group(1)}")
+    return slaves
+
+
+def _stdio_ptys(pid: int) -> set[str]:
+    """Return the pty slave paths *pid* has as stdin, stdout or stderr."""
+    ptys: set[str] = set()
+    for fd in (0, 1, 2):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/dev/pts/"):
+            ptys.add(target)
+    return ptys
 
 
 def _terminate_processes(processes: Sequence[Any], *, grace_s: float = 1.5) -> None:
