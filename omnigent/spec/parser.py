@@ -351,9 +351,12 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # the specified sub-agent types. Defaults to False — session
     # reads stay always-on, but every write grant is explicit.
     spawn = bool(raw.get("spawn", False))
-    # Top-level ``tool_groups:`` opts out of framework-owned tool groups
-    # that otherwise register on every agent; each group defaults to on.
-    tool_groups = parse_tool_groups(raw.get("tool_groups"), spawn=spawn)
+    # Top-level ``tool_groups_mode:`` controls omitted group defaults:
+    # ``"denylist"`` (default) keeps existing on-by-default behavior;
+    # ``"allowlist"`` defaults every group to off unless explicitly enabled.
+    tool_groups_mode = parse_tool_groups_mode(raw.get("tool_groups_mode"))
+    # Top-level ``tool_groups:`` configures framework-owned tool groups.
+    tool_groups = parse_tool_groups(raw.get("tool_groups"), spawn=spawn, mode=tool_groups_mode)
     # Top-level ``agent_session_sharing:`` flag is the SOLE enabler of
     # the ``sys_session_share`` tool, independent of ``spawn`` /
     # ``tools.agents`` (and unrelated to server-API / CLI sharing).
@@ -418,6 +421,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         terminals=terminals,
         timers=timers,
         spawn=spawn,
+        tool_groups_mode=tool_groups_mode,
         tool_groups=tool_groups,
         agent_session_sharing=agent_session_sharing,
         agent_elicitation_resolution=agent_elicitation_resolution,
@@ -572,30 +576,60 @@ def _parse_tools_config(
 
 
 _TOOL_GROUP_NAMES: frozenset[str] = frozenset(ToolGroupsConfig.__dataclass_fields__)
+_TOOL_GROUPS_MODES: frozenset[str] = frozenset({"denylist", "allowlist"})
 
 
-def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
+def parse_tool_groups_mode(raw: object) -> Literal["denylist", "allowlist"]:
+    """
+    Parse and validate the top-level ``tool_groups_mode:`` field.
+
+    :param raw: Raw YAML value, or ``None`` if absent.
+    :returns: ``"denylist"`` (default) or ``"allowlist"``.
+    :raises OmnigentError: If *raw* is neither ``"denylist"`` nor ``"allowlist"``.
+    """
+    if raw is None:
+        return "denylist"
+    if not isinstance(raw, str) or raw not in _TOOL_GROUPS_MODES:
+        raise OmnigentError(
+            f"tool_groups_mode must be 'denylist' or 'allowlist', got {raw!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return cast(Literal["denylist", "allowlist"], raw)
+
+
+def parse_tool_groups(
+    raw: object,
+    *,
+    spawn: bool,
+    mode: Literal["denylist", "allowlist"] = "denylist",
+) -> ToolGroupsConfig:
     """
     Parse the top-level ``tool_groups:`` block into a
     :class:`ToolGroupsConfig`.
 
-    Strict on purpose: the block mostly exists to *remove* tools, so a
+    Strict on purpose: the block controls framework-owned tool groups, so a
     typo'd group name or a non-boolean value fails the load rather than
-    silently leaving every group registered (or ``files`` off). Shared by
-    the native parser and the omnigent-dialect adapter so both loaders
-    reject the same input.
+    silently ignoring it. Shared by the native parser and the omnigent-dialect
+    adapter so both loaders reject the same input.
 
     :param raw: The raw ``tool_groups:`` value, or ``None`` if absent.
         Example: ``{"browser": False, "files": True}``.
     :param spawn: The spec's top-level ``spawn:`` flag, needed to reject
         disabling agent discovery while ``sys_session_create`` is granted.
-    :returns: A populated :class:`ToolGroupsConfig`; every group but
-        ``files`` on when *raw* is ``None``.
-    :raises OmnigentError: If *raw* is not a mapping, names an unknown
-        group, maps a group to a non-boolean, or disables
+    :param mode: ``"denylist"`` (default, every group except ``files`` defaults
+        to ``True``) or ``"allowlist"`` (every group defaults to ``False``
+        unless explicitly enabled).
+    :returns: A populated :class:`ToolGroupsConfig`.
+    :raises OmnigentError: If *mode* is invalid, *raw* is not a mapping, names
+        an unknown group, maps a group to a non-boolean, or disables
         ``agent_discovery`` while a tool that needs it stays enabled.
     """
+    resolved_mode = parse_tool_groups_mode(mode)
     if raw is None:
+        if resolved_mode == "allowlist":
+            groups = ToolGroupsConfig(**dict.fromkeys(_TOOL_GROUP_NAMES, False))
+            _reject_orphaned_agent_id_tools(groups, spawn=spawn)
+            return groups
         return ToolGroupsConfig()
     if not isinstance(raw, dict):
         raise OmnigentError(
@@ -609,7 +643,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
             f"expected one of {sorted(_TOOL_GROUP_NAMES)}",
             code=ErrorCode.INVALID_INPUT,
         )
-    enabled: dict[str, bool] = {}
+    enabled: dict[str, bool] = (
+        dict.fromkeys(_TOOL_GROUP_NAMES, False) if resolved_mode == "allowlist" else {}
+    )
     for name, value in raw.items():
         if not isinstance(value, bool):
             raise OmnigentError(

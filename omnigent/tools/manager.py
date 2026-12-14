@@ -542,17 +542,19 @@ class ToolManager:
             peer_session_messaging_enabled,
         )
 
-        if peer_session_messaging_enabled():
-            self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
-        self._tools[SysSessionStopTool.name()] = SysSessionStopTool()
-        if self._spec.agent_elicitation_resolution:
-            self._tools[SysSessionResolveElicitationTool.name()] = (
-                SysSessionResolveElicitationTool()
-            )
-        # Read-only discovery tools: always available.
-        self._tools[SysSessionListTool.name()] = SysSessionListTool()
-        self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
-        self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
+        if self._spec.tool_groups.session_control:
+            if peer_session_messaging_enabled():
+                self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+            self._tools[SysSessionStopTool.name()] = SysSessionStopTool()
+            if self._spec.agent_elicitation_resolution:
+                self._tools[SysSessionResolveElicitationTool.name()] = (
+                    SysSessionResolveElicitationTool()
+                )
+        # Read-only discovery tools: gated by tool_groups.session_read.
+        if self._spec.tool_groups.session_read:
+            self._tools[SysSessionListTool.name()] = SysSessionListTool()
+            self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
+            self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
 
         # Session sharing: opt-in via the dedicated
         # ``agent_session_sharing`` flag, independent of spawn / declared
@@ -596,7 +598,9 @@ class ToolManager:
             self._tools[SysSessionCreateTool.name()] = SysSessionCreateTool()
 
     def _register_host_tools(self) -> None:
-        """Register always-on read-only host discovery and file-read tools."""
+        """Register read-only host discovery and file-read tools when enabled."""
+        if not self._spec.tool_groups.host_inspect:
+            return
         from omnigent.tools.builtins.hosts import HOST_TOOLS
 
         for tool_class in HOST_TOOLS:
@@ -604,10 +608,13 @@ class ToolManager:
 
     def _register_session_tools(self) -> None:
         """Register framework-owned tools for the current session."""
-        from omnigent.tools.builtins.ui import UiOpenFileTool
+        if self._spec.tool_groups.ui_open_file:
+            from omnigent.tools.builtins.ui import UiOpenFileTool
 
+            self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
+        if not self._spec.tool_groups.session_control:
+            return
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
-        self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
         for tool in (
             SysAskUserQuestionTool(),
             SysReadAnswerTool(),
@@ -818,7 +825,7 @@ class ToolManager:
             with an already-registered tool — defensive; none of
             AP's other builtins use that prefix today.
         """
-        if not self._spec.terminals:
+        if not self._spec.terminals or not self._spec.tool_groups.terminals:
             return
         from omnigent.runtime import get_terminal_registry
         from omnigent.tools.builtins.sys_terminal import (
