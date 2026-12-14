@@ -584,7 +584,7 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
         no spec-level default.
     :param connection: Per-provider connection overrides (credentials,
         endpoint URLs), e.g.
-        ``{"api_key": "sk-...", "base_url": "https://..."}``.
+        ``{"api_key": "sk-...", "base_url": "https://..."}``.  # pragma: allowlist secret
         Primary source of truth for connection configuration —
         populated by the parser from either the ``executor.connection``
         YAML key or (for backward compatibility) the ``llm.connection``
@@ -802,7 +802,7 @@ class BuiltinToolConfig:
     :param name: The registered tool name, e.g.
         ``"web_search"``.
     :param config: Tool-specific key-value pairs, e.g.
-        ``{"api_key": "AIza...", "engine_id": "abc123"}``.
+        ``{"api_key": "AIza...", "engine_id": "abc123"}``.  # pragma: allowlist secret
         Empty when the tool needs no configuration.
     """
 
@@ -1178,7 +1178,7 @@ class LocalToolInfo:  # type: ignore[explicit-any]  # parameters: dict[str, Any]
         Set only when :attr:`runtime` is
         :attr:`ToolRuntime.UC_FUNCTION`.
     :param warehouse_id: Databricks SQL warehouse ID for UC
-        function execution, e.g. ``"abc123def456"``. Required
+        function execution, e.g. ``"abc123def456"``. Required  # pragma: allowlist secret
         when :attr:`runtime` is :attr:`ToolRuntime.UC_FUNCTION`.
         ``None`` for non-UC tools.
     """
@@ -1650,6 +1650,11 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
         resolve non-question approval prompts on other owned sessions (never
         its own). YAML key is ``agent_elicitation_resolution:``. **Defaults to
         ``False``.**
+    :param require_policy_enforcement: Fail-closed opt-in requiring the harness
+        to enforce synchronous policy hooks (e.g. ``agy >= 1.5.0`` for
+        ``antigravity-native``) and refusing launch if the installed CLI does
+        not meet the minimum version. YAML key is
+        ``require_policy_enforcement:``. **Defaults to ``False``.**
     """
 
     spec_version: int
@@ -1707,6 +1712,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     memory_search_available: bool = True
     agent_session_sharing: SharePolicy = SharePolicy.NONE
     agent_elicitation_resolution: bool = False
+    require_policy_enforcement: bool = False
     source_rel_dir: str | None = field(default=None, compare=False)
 
     @property

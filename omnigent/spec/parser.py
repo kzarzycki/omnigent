@@ -369,6 +369,14 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
             code=ErrorCode.INVALID_INPUT,
         )
     agent_elicitation_resolution = raw_elicitation_resolution
+    raw_require_policy_enforcement = raw.get("require_policy_enforcement", False)
+    if not isinstance(raw_require_policy_enforcement, bool):
+        raise OmnigentError(
+            "top-level require_policy_enforcement: must be a boolean; "
+            f"got {raw_require_policy_enforcement!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    require_policy_enforcement = raw_require_policy_enforcement
 
     # Honor ``prompt:`` as the legacy alias for ``instructions:`` (per
     # ``_OMNIGENT_SYSTEM_PROMPT_KEYS``); ``instructions:`` wins if both set.
@@ -421,6 +429,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         tool_groups=tool_groups,
         agent_session_sharing=agent_session_sharing,
         agent_elicitation_resolution=agent_elicitation_resolution,
+        require_policy_enforcement=require_policy_enforcement,
     )
 
 

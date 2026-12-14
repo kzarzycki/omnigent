@@ -291,6 +291,12 @@ def _parse_agent_def(
             f"agent_elicitation_resolution must be a boolean; got {raw_elicitation_resolution!r}"
         )
     agent.agent_elicitation_resolution = raw_elicitation_resolution
+    raw_require_policy_enforcement = data.get("require_policy_enforcement", False)
+    if not isinstance(raw_require_policy_enforcement, bool):
+        raise ValueError(
+            f"require_policy_enforcement must be a boolean; got {raw_require_policy_enforcement!r}"
+        )
+    agent.require_policy_enforcement = raw_require_policy_enforcement
     agent.os_env = _parse_os_env_spec(data.get("os_env"))
     raw_model_egress = data.get("model_egress")
     if raw_model_egress is not None:

@@ -1088,6 +1088,8 @@ class AgentDef:
     # Explicit opt-in enabling ``sys_session_resolve_elicitation`` for trusted
     # coordinator agents. Defaults to False (fail closed).
     agent_elicitation_resolution: bool = False
+    # Fail-closed opt-in requiring synchronous policy hook enforcement at launch.
+    require_policy_enforcement: bool = False
     os_env: OSEnvSpec | None = None
     model_egress: list[str] | None = None
     terminals: dict[str, TerminalEnvSpec] = field(default_factory=dict)

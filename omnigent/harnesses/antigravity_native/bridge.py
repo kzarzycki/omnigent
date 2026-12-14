@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -23,9 +24,11 @@ from typing import TYPE_CHECKING, cast
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.spec.tool_restrictions import executor_tool_names
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.spec.types import AgentSpec
 
 _logger = logging.getLogger(__name__)
 
@@ -429,6 +432,9 @@ _AGY_IMPORT_MANIFEST = "import_manifest.json"
 
 
 _AGY_HOOKS_FILE = "hooks.json"
+_AGY_POLICY_HOOK_NAME = "omnigent-policy"
+_AGY_POLICY_HOOK_MODULE = "omnigent.harnesses.antigravity_native.hook"
+_AGY_POLICY_HOOK_TIMEOUT_SECONDS = 86400
 
 
 # agy's non-plugin skill trees, relative to the Gemini dir — the "Global" and
@@ -664,6 +670,10 @@ def seed_isolated_agy_home(
     bridge_dir: Path,
     *,
     trusted_workspace: Path | str | None = None,
+    policy_hook: bool = False,
+    disallowed_tools: Sequence[str] = (),
+    agent_spec: AgentSpec | None = None,
+    python_executable: str | None = None,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -707,6 +717,13 @@ def seed_isolated_agy_home(
 
     _seed_isolated_agy_settings(real_home, iso_gemini)
     _seed_isolated_agy_mcp_permissions(bridge_dir)
+    effective_disallowed: list[str] = [t for t in disallowed_tools if isinstance(t, str) and t]
+    if agent_spec is not None:
+        for tool_name in executor_tool_names(agent_spec, "disallowed_tools"):
+            if tool_name not in effective_disallowed:
+                effective_disallowed.append(tool_name)
+    if effective_disallowed:
+        write_disallowed_tools_permissions(bridge_dir, effective_disallowed)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -717,6 +734,8 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_plugins(real_home, iso_gemini)
     _seed_isolated_agy_skills(real_home, iso_gemini)
     _seed_isolated_agy_hooks(real_home, iso_gemini)
+    if policy_hook:
+        write_policy_hooks_config(bridge_dir, python_executable=python_executable)
 
     if trusted_workspace is not None:
         _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
@@ -984,6 +1003,144 @@ def _seed_isolated_agy_hooks(real_home: Path, iso_gemini: Path) -> None:
             Path(tmp_name).unlink(missing_ok=True)
     except (OSError, ValueError):
         _logger.warning("Could not refresh Antigravity hooks at %s", iso_hooks, exc_info=True)
+
+
+def build_policy_hook_entry(
+    bridge_dir: Path,
+    *,
+    python_executable: str | None = None,
+) -> dict[str, object]:
+    """Build the ``omnigent-policy`` ``PreToolUse`` hook entry for ``agy`` ``hooks.json``."""
+    command = shlex.join(
+        [
+            python_executable or sys.executable,
+            "-I",
+            "-m",
+            _AGY_POLICY_HOOK_MODULE,
+            "--bridge-dir",
+            str(bridge_dir),
+        ]
+    )
+    return {
+        "enabled": True,
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": command,
+                        "timeout": _AGY_POLICY_HOOK_TIMEOUT_SECONDS,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def write_policy_hooks_config(
+    bridge_dir: Path,
+    *,
+    python_executable: str | None = None,
+) -> Path:
+    """Merge Omnigent's synchronous ``PreToolUse`` policy hook into isolated ``hooks.json``.
+
+    Preserves any unrelated hook groups already present in
+    ``<gemini_dir>/config/hooks.json`` without clobbering them.
+    """
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    iso_hooks = iso_gemini / _MCP_CONFIG_DIR / _AGY_HOOKS_FILE
+    hooks: dict[str, object] = {}
+    if iso_hooks.is_file() and not iso_hooks.is_symlink():
+        try:
+            loaded = json.loads(iso_hooks.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _logger.warning(
+                "Could not parse existing Antigravity hooks at %s; writing policy hook alone",
+                iso_hooks,
+                exc_info=True,
+            )
+            loaded = None
+        if isinstance(loaded, dict):
+            hooks = loaded
+
+    hooks[_AGY_POLICY_HOOK_NAME] = build_policy_hook_entry(
+        bridge_dir, python_executable=python_executable
+    )
+    iso_hooks.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="hooks.json.", dir=iso_hooks.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(hooks, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, iso_hooks)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+    return iso_hooks
+
+
+def write_disallowed_tools_permissions(
+    bridge_dir: Path,
+    disallowed_tools: Sequence[str],
+) -> None:
+    """Merge *disallowed_tools* into ``permissions.deny`` in isolated ``settings.json``.
+
+    Preserves existing settings keys, ``permissions.allow``, and any existing
+    ``permissions.deny`` entries. Malformed or non-object files are left untouched.
+    """
+    rules = [rule for rule in disallowed_tools if isinstance(rule, str) and rule]
+    if not rules:
+        return
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
+    try:
+        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
+            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
+        )
+    except (OSError, RuntimeError):
+        contained = False
+    if not contained:
+        _logger.warning("Skipping agy deny permissions outside the isolated session")
+        return
+
+    data = _read_agy_settings(settings_path, warn_suffix="disallowed_tools deny rules not written")
+    if data is None:
+        return
+
+    raw_perms = data.get("permissions")
+    if raw_perms is None:
+        perms: dict[str, object] = {}
+    elif isinstance(raw_perms, dict):
+        perms = dict(raw_perms)
+    else:
+        _logger.warning(
+            "agy settings.json permissions at %s is not a JSON object; leaving untouched",
+            settings_path,
+        )
+        return
+
+    raw_deny = perms.get("deny")
+    if raw_deny is None:
+        deny: list[object] = []
+    elif isinstance(raw_deny, list):
+        deny = list(raw_deny)
+    else:
+        _logger.warning(
+            "agy settings.json permissions.deny at %s is not a list; leaving untouched",
+            settings_path,
+        )
+        return
+
+    missing = [rule for rule in rules if rule not in deny]
+    if not missing:
+        return
+    deny.extend(missing)
+    perms["deny"] = deny
+    data["permissions"] = perms
+    _write_agy_settings(settings_path, data, purpose="to seed disallowed_tools permissions.deny")
 
 
 def _link_into_isolated_gemini_dir(real: Path, link: Path) -> None:

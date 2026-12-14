@@ -7618,6 +7618,7 @@ async def _auto_create_antigravity_terminal(
 
     from omnigent.autocompact import resolve_effective_autocompact_tokens
 
+    resolved_agy_spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
@@ -7635,6 +7636,9 @@ async def _auto_create_antigravity_terminal(
         autocompact_tokens=resolve_effective_autocompact_tokens(
             session_id=session_id,
             agent_spec=agent_spec,
+        ),
+        require_policy_enforcement=bool(
+            getattr(resolved_agy_spec, "require_policy_enforcement", False)
         ),
     )
 
@@ -7657,6 +7661,8 @@ async def _auto_create_antigravity_terminal(
             seed_isolated_agy_home,
             bridge_dir,
             trusted_workspace=workspace,
+            policy_hook=True,
+            agent_spec=resolved_agy_spec,
         ),
     }
     startup_instructions = await _native_startup_instructions(
@@ -9179,7 +9185,8 @@ def _claude_terminal_launch_env(
     global config file this Claude process will read.
 
     :param spec: The Claude terminal launch spec, e.g. one with
-        ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
+        ``command="env"`` and
+        ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.  # pragma: allowlist secret
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
     :returns: The effective environment, e.g.
         ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``.
