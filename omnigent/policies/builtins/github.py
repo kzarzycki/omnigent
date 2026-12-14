@@ -77,7 +77,6 @@ from urllib.parse import urlsplit
 
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
-    SHELL_TOOLS,
     UnsupportedShellSyntax,
     is_shell_interpreter,
     is_unresolved_invocation,
@@ -86,6 +85,7 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
     unwrap_shell_command,
 )
+from omnigent.policies.builtins._tools import SHELL_TOOLS, extract_shell_commands
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
 _log = logging.getLogger(__name__)
@@ -1715,10 +1715,10 @@ def github_policy(
         args = args if isinstance(args, dict) else {}
 
         if raw_tool in shell_tool_names:
-            command = args.get("command")
-            if not isinstance(command, str) or not command.strip():
-                return None
-            return _evaluate_shell(command)
+            decision: PolicyResponse | None = None
+            for command in extract_shell_commands(args):
+                decision = _worse(decision, _evaluate_shell(command))
+            return decision
 
         return _evaluate_mcp(raw_tool, args)
 
