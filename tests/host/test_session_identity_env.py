@@ -50,7 +50,7 @@ def test_agent_env_admits_identity_variables_from_the_source() -> None:
         "PATH": "/usr/bin",
         SESSION_ID_ENV_VAR: CHILD,
         SESSION_URL_ENV_VAR: f"{SERVER}/c/{CHILD}",
-        "AWS_SECRET_ACCESS_KEY": "nope",
+        "AWS_SECRET_ACCESS_KEY": "nope",  # pragma: allowlist secret
     }
     env = clean_agent_env(source=source)
     assert env[SESSION_ID_ENV_VAR] == CHILD
@@ -149,12 +149,48 @@ def test_opencode_server_env_keeps_identity(
     assert env[SESSION_URL_ENV_VAR] == f"{SERVER}/c/{CHILD}"
 
 
-def test_cloud_adapter_boundary_is_documented() -> None:
-    """The cloud VM's own shell cannot receive env: the create body has no env field."""
-    src = (
+def test_cloud_session_creation_forwards_identity_env_via_flag_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """claude-cloud forwards OMNIGENT_SESSION_ID/URL into the VM via apply_flag_settings.env."""
+    import importlib.util
+
+    path = (
         Path(__file__).resolve().parents[2] / "integrations/claude-cloud-acp/claude_cloud_acp.py"
-    ).read_text()
-    assert "cloud-provider boundary" in src
+    )
+    spec = importlib.util.spec_from_file_location("_claude_cloud_acp_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    src = {"remote_url": "https://github.com/org/repo.git", "ref": "main"}
+
+    # Absent from env -> settings stays unchanged (no empty "env" key).
+    monkeypatch.delenv(SESSION_ID_ENV_VAR, raising=False)
+    monkeypatch.delenv(SESSION_URL_ENV_VAR, raising=False)
+    body_without = mod.creation_body("hi", src, None, None)
+    flag_without = [
+        ev["payload"]["request"]["settings"]
+        for ev in body_without["events"]
+        if ev["payload"].get("request", {}).get("subtype") == "apply_flag_settings"
+    ]
+    assert len(flag_without) == 1
+    assert "env" not in flag_without[0]
+
+    # Present in env -> forwarded into settings["env"] for the cloud VM's shell.
+    monkeypatch.setenv(SESSION_ID_ENV_VAR, CHILD)
+    monkeypatch.setenv(SESSION_URL_ENV_VAR, f"{SERVER}/c/{CHILD}")
+    body_with = mod.creation_body("hi", src, None, None)
+    flag_with = [
+        ev["payload"]["request"]["settings"]
+        for ev in body_with["events"]
+        if ev["payload"].get("request", {}).get("subtype") == "apply_flag_settings"
+    ]
+    assert len(flag_with) == 1
+    assert flag_with[0]["env"] == {
+        SESSION_ID_ENV_VAR: CHILD,
+        SESSION_URL_ENV_VAR: f"{SERVER}/c/{CHILD}",
+    }
 
 
 @pytest.mark.parametrize("name", [SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR])

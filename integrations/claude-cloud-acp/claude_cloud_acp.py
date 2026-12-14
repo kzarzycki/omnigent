@@ -631,11 +631,15 @@ def creation_body(
         events.append(
             control_event({"subtype": "set_permission_mode", "mode": src["permission_mode"]})
         )
-    events.append(
-        control_event(
-            {"subtype": "apply_flag_settings", "settings": json.loads(NO_ATTRIBUTION_SETTINGS)}
-        )
-    )
+    settings: dict = json.loads(NO_ATTRIBUTION_SETTINGS)
+    session_env = {
+        key: value
+        for key in ("OMNIGENT_SESSION_ID", "OMNIGENT_SESSION_URL")
+        if (value := os.environ.get(key))
+    }
+    if session_env:
+        settings["env"] = session_env
+    events.append(control_event({"subtype": "apply_flag_settings", "settings": settings}))
     events.append(
         {
             "payload": {
@@ -744,9 +748,8 @@ class McpProxy:
         if self.proc is not None and self.proc.poll() is None:
             return
         # os.environ already carries this session's OMNIGENT_SESSION_ID / OMNIGENT_SESSION_URL
-        # (the ACP executor's clean_agent_env stamps them), so the local CLI sees them. The
-        # session-create body has no env field, so the cloud VM's own shell cannot receive
-        # them: that is a cloud-provider boundary, not something this adapter can set.
+        # (the ACP executor's clean_agent_env stamps them), so the local MCP proxy sees them,
+        # while creation_body forwards them into the cloud VM via apply_flag_settings.env.
         env = {**os.environ, **{e["name"]: e["value"] for e in self.spec.get("env") or []}}
         with _spawn_lock:
             if _shutting_down.is_set():
