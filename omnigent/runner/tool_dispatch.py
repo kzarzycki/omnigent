@@ -4150,8 +4150,18 @@ async def _execute_session_create(
     explicit_placement = {
         key: args[key] for key in ("host_id", "workspace", "git") if args.get(key) is not None
     }
+    # A child placed by capability runs on a host picked by the server, in a workspace
+    # the caller names on that host.
+    capability_child = placement == "child" and args.get("required_capabilities") is not None
+    if capability_child and (
+        not isinstance(args.get("workspace"), str) or not str(args["workspace"]).strip()
+    ):
+        return json.dumps(
+            {"error": "required_capabilities with placement='child' requires workspace"}
+        )
     if explicit_placement and placement != "host":
-        return json.dumps({"error": "host_id, workspace and git require placement='host'"})
+        if not capability_child or set(explicit_placement) - {"workspace", "git"}:
+            return json.dumps({"error": "host_id, workspace and git require placement='host'"})
     if placement == "host":
         if any(
             not isinstance(args.get(key), str) or not str(args[key]).strip()
@@ -4173,7 +4183,29 @@ async def _execute_session_create(
     project_error = _project_argument_error(args, placement)
     if project_error is not None:
         return project_error
-    if cloud_caller is not None:
+    required_capabilities = args.get("required_capabilities")
+    if required_capabilities is not None:
+        from omnigent.host_capabilities import is_capability_tag
+
+        if has_config_path:
+            return json.dumps({"error": "required_capabilities requires agent_id"})
+        if placement not in ("child", "host"):
+            return json.dumps(
+                {"error": "required_capabilities requires placement='child' or 'host'"}
+            )
+        if (
+            not isinstance(required_capabilities, list)
+            or not required_capabilities
+            or not all(is_capability_tag(tag) for tag in required_capabilities)
+        ):
+            return json.dumps(
+                {
+                    "error": "required_capabilities must be a non-empty list of lowercase "
+                    "namespaced tags such as 'os:macos'"
+                }
+            )
+    if cloud_caller is not None and not (required_capabilities and placement == "child"):
+        # A capability-placed child lands on a host the server picks, not the bridge host.
         refusal = await cloud_children.bridge_host_refusal(
             server_client,
             placement=placement,
@@ -4291,7 +4323,11 @@ async def _execute_session_create(
     )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
-    if cloud_caller is not None and placement == "child" and cloud_caller.workspace:
+    if required_capabilities:
+        body["required_capabilities"] = required_capabilities
+    if capability_child:
+        body.update(explicit_placement)
+    elif cloud_caller is not None and placement == "child" and cloud_caller.workspace:
         # The bridge starts the child from its workspace, whose pin selects the cloud
         # environment; without one the runner would use its own launch directory.
         body["workspace"] = cloud_caller.workspace

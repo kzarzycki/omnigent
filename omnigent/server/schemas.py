@@ -1794,6 +1794,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     :param needs: Optional capability tags the target host must have, e.g.
         ``["os:macos", "tool:xcode"]``. Needs a ``host_id``; a host missing one is
         refused with the missing tags named. ``None`` or empty places as before.
+    :param required_capabilities: Optional capability tags the session's host
+        must offer, e.g. ``["os:macos", "tool:xcode"]``. Without ``host_id`` the
+        server picks the least-loaded online ``placement: auto`` host you own that
+        offers every tag; with it, the named host must offer every tag (a
+        ``placement: manual`` host qualifies when named). Either way a miss is a 422
+        naming the unmatched tags; the request never falls back to another host.
+        ``None`` or empty places as before.
     :param model_override: Optional per-session LLM model override to
         persist at create time, e.g. ``"databricks-claude-sonnet-4-6"``.
         Set by ``sys_session_send``'s per-dispatch ``model`` arg so the
@@ -1880,6 +1887,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     remote_url: str | None = Field(default=None, min_length=1, max_length=512)
     cloud_ref: str | None = Field(default=None, min_length=1, max_length=256)
     needs: list[str] | None = Field(default=None, max_length=64)
+    required_capabilities: list[str] | None = Field(default=None, max_length=64)
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
@@ -1898,6 +1906,27 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
                 f"needs must be lowercase namespaced tags such as 'os:macos'; got {bad!r}"
             )
         return sorted(set(value))
+
+    @field_validator("required_capabilities")
+    @classmethod
+    def _check_required_capabilities(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        bad = [t for t in value if not is_capability_tag(t)]
+        if bad:
+            raise ValueError(
+                "required_capabilities must be lowercase namespaced tags such as "
+                f"'os:macos'; got {bad!r}"
+            )
+        return sorted(set(value))
+
+    @model_validator(mode="after")
+    def _check_required_capabilities_placement(self) -> Self:
+        if self.required_capabilities and self.host_type == "managed":
+            raise ValueError(
+                "required_capabilities places on a connected host, not host_type=managed"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -1921,7 +1950,12 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         :returns: The validated instance.
         :raises ValueError: If ``git`` is set but ``host_id`` is not.
         """
-        if self.git is not None and self.host_id is None and self.project_id is None:
+        if (
+            self.git is not None
+            and self.host_id is None
+            and self.project_id is None
+            and not self.required_capabilities
+        ):
             raise ValueError("git worktree creation requires host_id")
         return self
 
