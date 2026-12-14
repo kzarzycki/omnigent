@@ -221,23 +221,70 @@ def test_codex_server_env_names_the_child_and_keeps_the_primary(
     assert env[PRIMARY_SESSION_ID_ENV_VAR] == PRIMARY
 
 
-def test_codex_clear_rotation_moves_the_identity_file_to_the_new_session(
-    runner_env: None, tmp_path: Path
+def _shell_sees(env: dict[str, str]) -> str:
+    """What a non-interactive bash spawned with the app-server's env prints for the identity."""
+    out = subprocess.run(
+        ["bash", "-c", 'echo "${OMNIGENT_SESSION_ID-unset} ${OMNIGENT_SESSION_URL-unset}"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return out.stdout.strip()
+
+
+def test_codex_shell_sees_the_rotated_session_with_an_unchanged_server_env(
+    runner_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The launch env is fixed; the identity file the shell reads follows /clear."""
-    write_shell_identity(tmp_path, session_id=CHILD, primary_session_id=CHILD)
-    assert read_shell_identity(tmp_path) == {
-        "session_id": CHILD,
-        "primary_session_id": CHILD,
-        "session_url": CHILD_URL,
-    }
+    """A /clear rotation reaches shells the already-running app-server spawns afterwards."""
+    server = _codex_server(tmp_path, CHILD, monkeypatch)
+    env = dict(server.env)  # fixed at launch, as the running app-server's is
+    assert _shell_sees(env) == f"{CHILD} {CHILD_URL}"
     new = "d" * 32
-    rotate_shell_identity(tmp_path, old_session_id=CHILD, new_session_id=new)
-    assert read_shell_identity(tmp_path) == {
+    rotate_shell_identity(tmp_path / "bridge", old_session_id=CHILD, new_session_id=new)
+    assert _shell_sees(env) == f"{new} {SERVER}/c/{new}"
+    assert read_shell_identity(tmp_path / "bridge") == {
         "session_id": new,
-        "primary_session_id": new,
+        "primary_session_id": PRIMARY,
         "session_url": f"{SERVER}/c/{new}",
     }
+
+
+def test_codex_rotation_without_server_url_unsets_the_url(
+    runner_env: None, stale_parent_identity: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("RUNNER_SERVER_URL")
+    server = _codex_server(tmp_path, CHILD, monkeypatch)
+    assert SESSION_URL_ENV_VAR not in server.env  # the inherited parent URL is dropped
+    env = dict(server.env)
+    env[SESSION_URL_ENV_VAR] = PRIMARY_URL  # even if some launch env still carried one
+    new = "d" * 32
+    rotate_shell_identity(tmp_path / "bridge", old_session_id=CHILD, new_session_id=new)
+    assert _shell_sees(env) == f"{new} unset"
+
+
+def test_codex_shell_env_chains_the_users_own_bash_env(
+    runner_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    user_env = tmp_path / "user_env.sh"
+    user_env.write_text("export USER_VAR=kept\nexport OMNIGENT_SESSION_ID=user-overridden-id\n")
+    monkeypatch.setenv("BASH_ENV", str(user_env))
+    server = _codex_server(tmp_path, CHILD, monkeypatch)
+    env = dict(server.env)
+    assert env["OMNIGENT_ORIG_BASH_ENV"] == str(user_env)
+    new = "d" * 32
+    rotate_shell_identity(tmp_path / "bridge", old_session_id=CHILD, new_session_id=new)
+    out = subprocess.run(
+        ["bash", "-c", 'echo "$USER_VAR $OMNIGENT_SESSION_ID $OMNIGENT_SESSION_URL"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    # The user's variable survives; the session identity is still the current one.
+    assert out.stdout.strip() == f"kept {new} {SERVER}/c/{new}"
 
 
 def test_codex_identity_file_without_server_url_has_no_url(
@@ -324,20 +371,29 @@ async def test_acp_subprocess_launch_env_names_the_child(
     assert seen[SESSION_URL_ENV_VAR] == CHILD_URL
 
 
-def test_claude_cloud_self_check_passes_inside_an_agent_session() -> None:
-    """The adapter's own self-check must not depend on the identity it inherits."""
-    script = _REPO / "integrations/claude-cloud-acp/claude_cloud_acp.py"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("OMNIGENT_SESSION")}
-    env.update({SESSION_ID_ENV_VAR: CHILD, SESSION_URL_ENV_VAR: CHILD_URL})
-    result = subprocess.run(
-        [sys.executable, str(script), "--self-check"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
+@pytest.mark.parametrize("inherit_id", [True, False])
+@pytest.mark.parametrize("inherit_url", [True, False])
+def test_claude_cloud_creation_check_passes_whatever_identity_is_inherited(
+    monkeypatch: pytest.MonkeyPatch, inherit_id: bool, inherit_url: bool
+) -> None:
+    """The adapter's own creation check must not depend on the identity it inherits."""
+    import importlib.util
+    import tempfile
+
+    spec = importlib.util.spec_from_file_location(
+        "claude_cloud_acp_under_test", _REPO / "integrations/claude-cloud-acp/claude_cloud_acp.py"
     )
-    assert result.returncode == 0, result.stdout[-800:] + result.stderr[-1500:]
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if inherit_id:
+        monkeypatch.setenv(SESSION_ID_ENV_VAR, CHILD)
+    if inherit_url:
+        monkeypatch.setenv(SESSION_URL_ENV_VAR, CHILD_URL)
+    module.check_direct_creation(Path(tempfile.mkdtemp()))
+    # The check restores what it isolated.
+    assert (os.environ.get(SESSION_ID_ENV_VAR) == CHILD) is inherit_id
+    assert (os.environ.get(SESSION_URL_ENV_VAR) == CHILD_URL) is inherit_url
 
 
 @pytest.mark.parametrize("name", [SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR])

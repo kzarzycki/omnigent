@@ -117,11 +117,8 @@ def session_identity_env(source: Mapping[str, str] | None = None) -> dict[str, s
         ``os.environ``.
     :returns: Empty when no session is bound to the current request.
     """
-    from omnigent.runtime.telemetry import current_session_id as telemetry_session_id
-
     env = os.environ if source is None else source
-    session_id = current_session_id() or telemetry_session_id()
-    return build_session_identity_env(session_id, env.get("RUNNER_SERVER_URL"))
+    return build_session_identity_env(current_session_id(), env.get("RUNNER_SERVER_URL"))
 
 
 def clean_agent_env(
