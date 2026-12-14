@@ -6247,7 +6247,9 @@ def _wedged_pane_processes(
     if claude_session_id is not None and bridge_dir is not None:
         from omnigent.harnesses.claude_native.status_file import interactive_session_pids
 
-        pumped = _pty_slaves_with_master_in(tree)
+        # Only an in-session holder authorizes: a detached forwarder is left alone,
+        # and so is the worker it pumps.
+        pumped = _pty_slaves_with_master_in(owned)
         known = {process.pid for process in owned}
         for pid in interactive_session_pids(claude_session_id):
             if pid in known or not pumped:
@@ -6276,7 +6278,8 @@ def _pty_slaves_with_master_in(processes: Sequence[Any]) -> set[str]:
             continue
         for fd in fds:
             try:
-                if os.readlink(f"{fd_dir}/{fd}") != "/dev/ptmx":
+                # ``/dev/ptmx``, or ``/dev/pts/ptmx`` where it is a devpts alias.
+                if not os.readlink(f"{fd_dir}/{fd}").endswith("/ptmx"):
                     continue
                 with open(f"/proc/{process.pid}/fdinfo/{fd}", encoding="utf-8") as handle:
                     info = handle.read()
@@ -6316,7 +6319,9 @@ def _terminate_processes(processes: Sequence[Any], *, grace_s: float = 1.5) -> N
 
     if not processes:
         return
-    alive = [p for p in processes if _safe_is_running(p)]
+    # psutil copes with processes that are gone or zombies: terminate() raises
+    # NoSuchProcess (suppressed) and wait_procs counts them as exited.
+    alive = list(processes)
     for process in alive:
         with contextlib.suppress(psutil.Error):
             process.terminate()
@@ -6329,16 +6334,6 @@ def _terminate_processes(processes: Sequence[Any], *, grace_s: float = 1.5) -> N
         with contextlib.suppress(psutil.Error):
             process.kill()
     psutil.wait_procs(alive, timeout=grace_s)
-
-
-def _safe_is_running(process: Any) -> bool:
-    """Return whether *process* is still running, ``False`` when it cannot be read."""
-    import psutil
-
-    try:
-        return bool(process.is_running()) and process.status() != psutil.STATUS_ZOMBIE
-    except psutil.Error:
-        return False
 
 
 def pane_closed_by_omnigent(private_dir: Path) -> bool:

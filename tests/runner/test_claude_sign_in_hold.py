@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import json
 import logging
 import shutil
@@ -1332,6 +1333,7 @@ class _LiveExecutorHarness(_ScriptedHarnessClient):
 
         self.panes = panes
         self.current = 0
+        self.relaunches = 0
         self.delivered: list[str] = []
         self.attempt_hooks: dict[int, Callable[[], None]] = {}
         self._alive = _pane_alive
@@ -1344,11 +1346,21 @@ class _LiveExecutorHarness(_ScriptedHarnessClient):
             ),
         )
 
+    def relaunch(self) -> None:
+        """Start the replacement terminal: only the production ensure hook calls this."""
+        if not self._alive(self.panes[self.current].main) and self.current + 1 < len(self.panes):
+            self.current += 1
+            self.relaunches += 1
+
     def _inject(self, bridge_dir: Path, *, content: str, timeout_s: float = 30.0) -> None:
         del bridge_dir, timeout_s
         pane = self.panes[self.current]
-        if getattr(pane, "wedged", False) or any(
-            self._alive(old.main) for old in self.panes[: self.current]
+        # No live terminal until the production ensure hook relaunches one, a wedged
+        # pane, or an earlier worker that has not really exited all refuse delivery.
+        if (
+            not self._alive(pane.main)
+            or getattr(pane, "wedged", False)
+            or any(self._alive(old.main) for old in self.panes[: self.current])
         ):
             raise claude_native_bridge.ClaudePromptTimeout(
                 "Claude Code terminal did not become ready within 30.0s"
@@ -1370,10 +1382,6 @@ class _LiveExecutorHarness(_ScriptedHarnessClient):
 
                 if (hook := harness.attempt_hooks.get(attempt)) is not None:
                     hook()
-                if not harness._alive(
-                    harness.panes[harness.current].main
-                ) and harness.current + 1 < len(harness.panes):
-                    harness.current += 1  # the relaunched terminal
                 executor = ClaudeNativeExecutor(harness.panes[harness.current].bridge_dir)
                 events = [
                     event
@@ -1412,6 +1420,23 @@ class _LiveExecutorHarness(_ScriptedHarnessClient):
         return _Ctx()
 
 
+def _bind_terminal_ensure(monkeypatch: pytest.MonkeyPatch, harness: _LiveExecutorHarness) -> None:
+    """Route the runner's per-turn terminal ensure to the harness's relaunch."""
+    real = runner_app.register_resource_routes
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        routes = real(*args, **kwargs)
+
+        async def ensure(conv_id: str, harness_name: str | None) -> None:
+            del conv_id
+            if harness_name == "claude-native":
+                harness.relaunch()
+
+        return dataclasses.replace(routes, ensure_native_terminal_for_turn=ensure)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", wrapped)
+
+
 def _pane_alive(pid: int) -> bool:
     from tests.harnesses.claude_native.test_claude_native_reap_wedged_pane import _alive
 
@@ -1439,6 +1464,7 @@ async def test_one_relayed_message_is_delivered_once_after_the_wedged_pane_is_re
     """One submission through the runner turn path, the real reap and real panes."""
     panes = _live_panes(tmp_path, 2, wedged=1)
     harness = _LiveExecutorHarness(panes, monkeypatch)
+    _bind_terminal_ensure(monkeypatch, harness)
     app, harness, _server = _build_app([], harness=harness)
     sid = uuid.uuid4().hex
     try:
@@ -1455,6 +1481,7 @@ async def test_one_relayed_message_is_delivered_once_after_the_wedged_pane_is_re
         ]
         assert not failed
         assert harness.delivered == ["relayed"]  # once, without a manual stop or resend
+        assert harness.relaunches == 1  # the production ensure hook launched the replacement
         assert len(harness.posted_bodies) == 2  # the original and one resend
         assert not _pane_alive(panes[0].main)  # the wedged worker really exited
     finally:
@@ -1470,6 +1497,7 @@ async def test_message_arriving_at_a_turn_boundary_recycles_once_and_delivers_on
     """The next message drains as the turn ends, finds the pane wedged, recycles, delivers."""
     panes = _live_panes(tmp_path, 2, wedged=0)
     harness = _LiveExecutorHarness(panes, monkeypatch)
+    _bind_terminal_ensure(monkeypatch, harness)
     # The pane wedges as the first turn finishes, before the queued message drains.
     harness.attempt_hooks[2] = lambda: setattr(panes[0], "wedged", True)
     app, harness, _server = _build_app([], harness=harness)
@@ -1489,6 +1517,7 @@ async def test_message_arriving_at_a_turn_boundary_recycles_once_and_delivers_on
             )
         assert [_sent_text(b) for b in harness.posted_bodies] == ["first", "second", "second"]
         assert not _pane_alive(panes[0].main)
+        assert harness.relaunches == 1
     finally:
         for pane in panes:
             pane.stop()
@@ -1501,6 +1530,7 @@ async def test_replacement_pane_that_also_wedges_fails_after_exactly_one_recycle
 ) -> None:
     panes = _live_panes(tmp_path, 3, wedged=3)
     harness = _LiveExecutorHarness(panes, monkeypatch)
+    _bind_terminal_ensure(monkeypatch, harness)
     app, harness, _server = _build_app([], harness=harness)
     sid = uuid.uuid4().hex
     try:
@@ -1527,3 +1557,29 @@ async def test_replacement_pane_that_also_wedges_fails_after_exactly_one_recycle
     finally:
         for pane in panes:
             pane.stop()
+
+
+@pytest.mark.asyncio
+async def test_prompt_timeout_hold_waits_out_its_delay_before_the_resend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recycle gives the closed pane time to release: no resend until the wait ends."""
+    wait_s = 0.8
+    monkeypatch.setattr(runner_app, "_CLAUDE_PROMPT_TIMEOUT_RECYCLE_WAIT_S", wait_s)
+    app, harness, _server = _build_app([_PROMPT_TIMEOUT, _DELIVERED])
+    sid = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        await _create_session(client, sid)
+        await client.post(f"/v1/sessions/{sid}/events", json=_message("first"))
+        await _until(lambda: sid in app.state.sign_in_holds and sid not in app.state.active_turns)
+        held_at = time.monotonic()
+        hold = app.state.sign_in_holds[sid]
+        assert hold.resume_at is not None
+        assert hold.resume_at - held_at > wait_s / 2  # the deadline is in the future
+
+        await asyncio.sleep(wait_s / 3)
+        assert len(harness.posted_bodies) == 1  # still held
+
+        await _until(lambda: len(harness.posted_bodies) == 2)
+        assert time.monotonic() - held_at >= wait_s * 0.9  # resent only once the wait ended
+        await _until(lambda: sid not in app.state.active_turns)
