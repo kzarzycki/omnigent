@@ -86,6 +86,69 @@ _AGY_INSTALL_HINT = (
     "  curl -fsSL https://antigravity.google/cli/install.sh | bash\n"
     "Then restart your shell so ~/.local/bin is on PATH."
 )
+# Minimum agy version supporting synchronous blocking PreToolUse policy hooks.
+MIN_POLICY_ENFORCEMENT_AGY_VERSION: tuple[int, int, int] = (1, 5, 0)
+_AGY_VERSION_TIMEOUT_S = 10.0
+_AGY_VERSION_RE = re.compile(r"(?<![A-Za-z0-9.])v?(\d+)\.(\d+)(?:\.(\d+))?(?![0-9])")
+
+
+def parse_agy_version(output: str) -> tuple[int, int, int] | None:
+    """Parse a semantic version tuple ``(major, minor, patch)`` from ``agy --version`` output."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", output)
+    match = _AGY_VERSION_RE.search(cleaned)
+    if match is None:
+        return None
+    major, minor, patch = match.groups()
+    return (int(major), int(minor), int(patch) if patch is not None else 0)
+
+
+def probe_agy_version(
+    binary: str | None = None,
+    *,
+    timeout_s: float = _AGY_VERSION_TIMEOUT_S,
+) -> tuple[int, int, int] | None:
+    """Run ``agy --version`` and return the parsed version tuple, or ``None`` on failure."""
+    executable = binary or agy_binary_path()
+    try:
+        completed = subprocess.run(
+            [executable, "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return parse_agy_version(completed.stdout) or parse_agy_version(completed.stderr)
+
+
+def ensure_agy_policy_enforcement_version(
+    binary: str | None = None,
+    *,
+    min_version: tuple[int, int, int] = MIN_POLICY_ENFORCEMENT_AGY_VERSION,
+) -> tuple[int, int, int]:
+    """Verify the installed ``agy`` binary meets *min_version* for policy enforcement.
+
+    :raises RuntimeError: When the version cannot be determined or is below *min_version*.
+    """
+    executable = binary or agy_binary_path()
+    version = probe_agy_version(executable)
+    min_str = ".".join(str(part) for part in min_version)
+    if version is None:
+        raise RuntimeError(
+            "require_policy_enforcement is enabled, but could not determine agy version "
+            f"from '{executable} --version' (minimum required: {min_str})."
+        )
+    if version < min_version:
+        actual_str = ".".join(str(part) for part in version)
+        raise RuntimeError(
+            "require_policy_enforcement is enabled, but installed agy version "
+            f"{actual_str} is below the minimum required version {min_str} "
+            "for synchronous PreToolUse policy hooks."
+        )
+    return version
 
 
 def agy_binary_path() -> str:
@@ -223,6 +286,7 @@ def build_agy_launch(
     extra_args: tuple[str, ...] = (),
     log_dir: Path | None = None,
     autocompact_tokens: int | None = None,
+    require_policy_enforcement: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the argv and environment overrides for an agy launch.
 
@@ -286,7 +350,10 @@ def build_agy_launch(
     """
     launch = resolve_native_antigravity_launch(model=model)
     model = launch.model
-    argv: list[str] = [agy_binary_path()]
+    binary = agy_binary_path()
+    if require_policy_enforcement:
+        ensure_agy_policy_enforcement_version(binary)
+    argv: list[str] = [binary]
     env_overrides = dict(launch.extra_env)
     if (
         not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args)

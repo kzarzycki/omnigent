@@ -1185,6 +1185,7 @@ def agent_def_to_agent_spec(
         # AgentSpec expects.
         agent_session_sharing=SharePolicy(agent_def.agent_session_sharing),
         agent_elicitation_resolution=agent_def.agent_elicitation_resolution,
+        require_policy_enforcement=agent_def.require_policy_enforcement,
         skills_filter=skills_filter,
     )
 
