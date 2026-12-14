@@ -743,6 +743,10 @@ class McpProxy:
     def _start(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
             return
+        # os.environ already carries this session's OMNIGENT_SESSION_ID / OMNIGENT_SESSION_URL
+        # (the ACP executor's clean_agent_env stamps them), so the local CLI sees them. The
+        # session-create body has no env field, so the cloud VM's own shell cannot receive
+        # them: that is a cloud-provider boundary, not something this adapter can set.
         env = {**os.environ, **{e["name"]: e["value"] for e in self.spec.get("env") or []}}
         with _spawn_lock:
             if _shutting_down.is_set():

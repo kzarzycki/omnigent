@@ -65,6 +65,31 @@ PRIMARY_SESSION_ID_ENV_VAR = "OMNIGENT_RUNNER_PRIMARY_SESSION_ID"
 # A native agent's shell also gets both for its tools: the primary is the session
 # a new sub-agent files under; the session's own id names the caller itself.
 SESSION_ID_ENV_VAR = "OMNIGENT_SESSION_ID"
+# Canonical link to that session in the web UI: ``<server_url>/c/<session_id>``.
+SESSION_URL_ENV_VAR = "OMNIGENT_SESSION_URL"
+
+
+def build_session_identity_env(session_id: str | None, server_url: str | None) -> dict[str, str]:
+    """Build the read-only identity variables an agent's shell gets for one session.
+
+    The single place the variable names and the URL shape are defined, so the
+    native, SDK and cloud launch paths cannot drift apart.
+
+    :param session_id: The session's own id, e.g. ``"conv_0123abcd"``. Falsy yields
+        ``{}``.
+    :param server_url: Omnigent server base URL, e.g. ``"https://omnigent.example.com/"``.
+        A trailing ``/`` is stripped. Falsy omits the URL variable.
+    :returns: ``{SESSION_ID_ENV_VAR: id}``, plus ``SESSION_URL_ENV_VAR`` when a server
+        URL is configured.
+    """
+    if not session_id:
+        return {}
+    env = {SESSION_ID_ENV_VAR: session_id}
+    base = (server_url or "").strip().rstrip("/")
+    if base:
+        env[SESSION_URL_ENV_VAR] = f"{base}/c/{session_id}"
+    return env
+
 
 # Authenticated user id (email) attribution. The multi-tenant server sets a
 # request-scoped ContextVar per request; the single-user runner/host set the

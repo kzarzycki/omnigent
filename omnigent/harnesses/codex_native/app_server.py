@@ -47,7 +47,11 @@ if TYPE_CHECKING:
     from omnigent.spec.types import AgentSpec, RetryPolicy
 
 from omnigent.cli_invocation import cli_invocation
-from omnigent.debug_logging import PRIMARY_SESSION_ID_ENV_VAR, SESSION_ID_ENV_VAR, debug_event
+from omnigent.debug_logging import (
+    PRIMARY_SESSION_ID_ENV_VAR,
+    build_session_identity_env,
+    debug_event,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.codex_egress import CertificateFailure, detect_certificate_failure
 from omnigent.harnesses.codex_native.bridge import (
@@ -4690,7 +4694,7 @@ def build_codex_native_server(
     if primary_session_id:
         env[PRIMARY_SESSION_ID_ENV_VAR] = primary_session_id
     if session_id:
-        env[SESSION_ID_ENV_VAR] = session_id
+        env.update(build_session_identity_env(session_id, os.environ.get("RUNNER_SERVER_URL")))
         write_shell_identity(
             bridge_dir,
             session_id=session_id,

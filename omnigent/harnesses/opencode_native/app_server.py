@@ -43,6 +43,7 @@ from typing import IO
 import httpx
 from packaging.version import InvalidVersion, Version
 
+from omnigent.debug_logging import SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR
 from omnigent.git_providers.github import gh_config_dir
 from omnigent.harnesses.diagnostics import (
     MAX_STDERR_RECORD_BYTES,
@@ -314,6 +315,8 @@ def filtered_server_env(
         for name in os.environ.get(_RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
         if name.strip()
     } | forwarded_session_env_names()
+    # The spawn env carries this session's own identity; keep it through the filter.
+    extra_names |= {SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR}
     env: dict[str, str] = {}
     for key, value in os.environ.items():
         if key in _ENV_OPENCODE_DENYLIST:

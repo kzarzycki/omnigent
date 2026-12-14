@@ -28,6 +28,12 @@ from collections.abc import Iterable, Mapping
 
 from omnigent._platform import WINDOWS_ENV_PASSTHROUGH
 from omnigent.databricks_ai_gateway import CI_CONTEXT_ENV, ci_request_tags
+from omnigent.debug_logging import (
+    SESSION_ID_ENV_VAR,
+    SESSION_URL_ENV_VAR,
+    build_session_identity_env,
+    current_session_id,
+)
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_AUTH_SECRET_ENV_VARS,
@@ -89,12 +95,30 @@ BASE_ALLOW_EXACT: frozenset[str] = frozenset(
         "GITLAB_HOST",
         "GLAB_HOST",
         OMNIGENT_SESSION_ENV_VAR,
+        # The session's own identity (never user-forwardable: see session_env).
+        SESSION_ID_ENV_VAR,
+        SESSION_URL_ENV_VAR,
         # Windows system / profile constants (SYSTEMROOT is mandatory for
         # Winsock init, USERPROFILE for Path.home(), etc.); no-ops on POSIX
         # because these names don't exist there. See omnigent._platform.
         *WINDOWS_ENV_PASSTHROUGH,
     }
 )
+
+
+def session_identity_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Identity variables for the session bound to the current request.
+
+    A runner serves a primary session plus co-located child sessions, so its own
+    environment can only name the primary; the per-request session id is what
+    distinguishes a child.
+
+    :param source: Environment to read ``RUNNER_SERVER_URL`` from. Defaults to
+        ``os.environ``.
+    :returns: Empty when no session is bound to the current request.
+    """
+    env = os.environ if source is None else source
+    return build_session_identity_env(current_session_id(), env.get("RUNNER_SERVER_URL"))
 
 
 def clean_agent_env(
@@ -145,6 +169,8 @@ def clean_agent_env(
         for key, value in env_source.items()
         if key not in denied and (key in exact or key.startswith(prefixes))
     }
+    # The current request's own identity wins over any ambient (primary) value.
+    filtered.update(session_identity_env(env_source))
     if CI_CONTEXT_ENV not in denied and (tags := ci_request_tags(env_source)):
         filtered[CI_CONTEXT_ENV] = json.dumps(tags, separators=(",", ":"))
     return filtered
