@@ -1860,7 +1860,7 @@ async def test_atomic_subscribe_a_full_subscriber_found_at_insert_time_rolls_bac
 
 
 _STORE_METHODS = ["create_conversation", "create_session_with_agent"]
-_STORE_AGENT = "28373c2f7c4d68719e6dbc4b9599b9b0"
+_STORE_AGENT = "0000000000000000000000000000000a"
 
 
 @pytest.fixture(params=["shared", "separate"])
