@@ -24,7 +24,7 @@ from approvals_harness import (  # noqa: F401
     loop_md,
     pull,
 )
-from test_approvals import github, reviewing  # noqa: F401
+from test_approvals import github, put_policy, reviewing  # noqa: F401
 from test_approvals_narrowed_gate import repo  # noqa: F401
 
 Gate = tuple[dict[str, Any], list[tuple[int, str]]]
@@ -60,7 +60,7 @@ def forge(gating: Gate, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 def policy(settings: str) -> None:
-    Path("docs/agents/loop.md").write_text(loop_md(settings))
+    put_policy(Path(), loop_md(settings))
 
 
 def check_merge(capsys: pytest.CaptureFixture[str]) -> tuple[int, list[str]]:
@@ -226,7 +226,7 @@ def test_a_rerun_runs_again_whatever_is_recorded_and_records_apart(
     """In a repo with CI, the worker's narrowed record exists; the rerun still runs the selection, narrowed against
     the merge base, and records under a command naming LOOP_RERUN, so its key is not the worker's."""
     monkeypatch.delenv(approvals.RERUN_VAR, raising=False)
-    repo["loop"]("# Loop\n\nAffected tests: SELECTOR\n")
+    repo["loop"]("checks:\n  affected: SELECTOR\n")
     base = git_in(repo["work"], "merge-base", "origin/main", "HEAD").strip()
     assert approvals.main(["local-ci", "--record", "--base", base]) == 0
     assert (
@@ -234,7 +234,7 @@ def test_a_rerun_runs_again_whatever_is_recorded_and_records_apart(
     )  # the worker's pass, reused
     assert len(repo["ran"]()) == 1
     assert approvals.main(["local-ci", "--record", "--rerun"]) == 0
-    assert repo["ran"]() == [f"selected app.py docs/agents/loop.md against {base}"] * 2
+    assert repo["ran"]() == [f"selected .gatekeeper.yml app.py against {base}"] * 2
     commands = sorted(record["command"] for record in refs.values())
     assert len(commands) == 2
     rerun = next(record for record in refs.values() if approvals.RERUN_VAR in record["env"])
@@ -250,6 +250,23 @@ def test_a_rerun_runs_again_whatever_is_recorded_and_records_apart(
     assert len(repo["ran"]()) == 3
 
 
+def test_a_rerun_with_no_push_succeeds_where_a_push_would_fail(
+    repo: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3783: the explicit local-only route never pushes, so an origin that refuses every push is no failure."""
+
+    def refused(_record: dict[str, Any]) -> str:
+        raise AssertionError("--no-push must not push")
+
+    monkeypatch.delenv(approvals.RERUN_VAR, raising=False)
+    monkeypatch.setattr(approvals, "push_record", refused)
+    repo["loop"]("checks:\n  affected: SELECTOR\n")
+    assert approvals.main(["local-ci", "--record", "--rerun", "--no-push"]) == 0
+    assert approvals.KEPT in capsys.readouterr().out
+
+
 def test_a_rerun_whose_record_cannot_reach_origin_fails(
     repo: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -263,7 +280,7 @@ def test_a_rerun_whose_record_cannot_reach_origin_fails(
 
     monkeypatch.delenv(approvals.RERUN_VAR, raising=False)
     monkeypatch.setattr(approvals, "push_record", refused)
-    repo["loop"]("# Loop\n\nAffected tests: SELECTOR\n")
+    repo["loop"]("checks:\n  affected: SELECTOR\n")
     assert approvals.main(["local-ci", "--record", "--rerun"]) == 1
     assert (
         "the rerun's record was not pushed to origin, so no gate reads it: rejected"
@@ -399,7 +416,7 @@ def brief(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> list[str]:
-    """`brief 7`'s `- Rerun:` lines under a loop.md with `settings`."""
+    """`brief 7`'s `- Rerun:` lines under a .gatekeeper.yml with `settings`."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         approvals, "pull_request", lambda _n: pull(body="Closes #12.\nSpec deviations: none\n")
@@ -461,7 +478,7 @@ def test_a_rerun_with_no_push_keeps_its_record_as_a_local_branch_and_names_it(
     """For a CI job whose token can't write: nothing is pushed, no status is written, and the line names the branch and its commit, which
     holds the head's tree, its one parent the head."""
     monkeypatch.delenv(approvals.RERUN_VAR, raising=False)
-    repo["loop"]("# Loop\n\nAffected tests: SELECTOR\n")
+    repo["loop"]("checks:\n  affected: SELECTOR\n")
     capsys.readouterr()
     assert approvals.main(["local-ci", "--record", "--rerun", "--no-push"]) == 0
     assert refs == {}
@@ -587,7 +604,7 @@ def test_a_pr_that_owes_no_verifier_pass_needs_no_rerun_in_check_rerun_and_check
 def test_check_rerun_reads_the_bases_policy(
     gating: Gate, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A PR's own edit of gatekeeper.md never decides whether CI reruns it."""
+    """A PR's own edit of .gatekeeper.yml never decides whether CI reruns it."""
     state, _ = gating
     state["pull"] = {**judged_pr(judging("low — fine")), "baseRefName": "feature"}
     read: list[str | None] = []

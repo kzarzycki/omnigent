@@ -15,9 +15,9 @@ when a verifier pass is started through `scripts/one_shot.py` (#2996). The check
   config or to a file in the policy's `select.build_inputs` (read as the gatekeeper parses them) gets a finding, and `tier` never
   skips its review.
 
-When the installed pack predates `one_shot.py`, run it from an `agent-skills` checkout with `AGENT_SKILLS_CHECKOUT=1` (in a
-checkout holding `.claude-plugin/marketplace.json`, `scripts/_installed.py` skips the checkout's own plugins unless
-`AGENT_SKILLS_CHECKOUT` is set or `GITHUB_WORKSPACE` is that checkout, and exits needing `gatekeeper` when no cached copy is present, naming where it looked). Outside a full checkout, run `uv run scripts/one_shot.py` (its inline metadata brings PyYAML; plain `python3` needs PyYAML installed) and give it the gatekeeper skill: extract `gatekeeper/skills/gatekeeper` beside `loop/skills/engineering-loop`, or set `AGENT_SKILLS_GATEKEEPER_DIR` to that folder or its `scripts` folder.
+When the installed pack predates `one_shot.py`, run it from an `agent-skills` checkout: `scripts/_installed.py` finds the
+gatekeeper in the tree the script runs from, so a checkout uses its own `gatekeeper/skills/gatekeeper`, which shares its
+commit; with none there or in `~/.claude/plugins/cache` it exits needing `gatekeeper`, naming where it looked. Outside a full checkout, run `uv run scripts/one_shot.py` (its inline metadata brings PyYAML; plain `python3` needs PyYAML installed) and give it the gatekeeper skill: extract `gatekeeper/skills/gatekeeper` beside `loop/skills/engineering-loop`, or set `AGENT_SKILLS_GATEKEEPER_DIR` to that folder or its `scripts` folder.
 
 ## The brief
 
@@ -26,7 +26,7 @@ are cited in the bundle. Cap shell output (`| head -200`). Mutation checks stay 
 one at a time, and `mutate.py` runs them.
 
 Checklist: try the edge inputs (empty, missing, malformed, duplicate, oversized) of any parser or settings loader the change
-touches; that is where earlier passes' misses cluster.
+touches; that is where earlier passes' misses cluster. Flag any `#if DEBUG`, test-flag, or `inMemory` branch in production code bypassing an acceptance-critical seam (auth, secret storage, entitlements, persistence) as P1 unless another automated test covers the real un-bypassed path under the shipped signing/entitlement profile.
 
 Report only what the change introduced, with provable impact, citing the AGENTS.md rule each finding breaks. Priority: P0 (blocks
 release), P1 (a major, as verifier.md's Major defines it, with its `breaks`, `path` and, from pass 2, `origin` lines), P2 (normal), P3 (low). Answer with one JSON block:

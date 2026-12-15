@@ -191,9 +191,11 @@ def test_a_poll_round_of_a_wait_on_ci_spends_no_quota_while_nothing_changed(
     assert len(wait["origin"].ls) <= LS_REMOTES * rounds
 
 
-def test_a_required_check_that_completes_runs_the_round_after_its_poll(
+def test_a_required_check_that_completes_green_runs_the_round_at_that_poll(
     wait: dict[str, Any],
 ) -> None:
+    """Green is what the wait is for, so the round that can land runs at the poll that sees it, not after the nap
+    (#3839)."""
     wait["held"] = False
 
     def done() -> None:
@@ -201,7 +203,7 @@ def test_a_required_check_that_completes_runs_the_round_after_its_poll(
 
     wait["ticks"].append((120, done))
     approvals.land(7, wait=True)
-    assert wait["rounds"][:2] == [0.0, float(approvals.QUEUE_POLL)]
+    assert wait["rounds"][:2] == [0.0, 120.0]
 
 
 def test_a_check_the_base_does_not_require_runs_no_round(wait: dict[str, Any]) -> None:

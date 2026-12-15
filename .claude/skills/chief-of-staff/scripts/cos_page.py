@@ -38,51 +38,28 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 from typing import Callable
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the skill's scripts
 
 
-def installed(skill: str) -> Path:
-    """The scripts folder of `skill`, which another package ships, found by the host's install layout: a sibling
-    skill folder (APM's one skills directory), a sibling plugin's (a marketplace Claude Code loads in place), a
-    native plugin APM deployed to the project's `.agents/plugins/`, else the newest version of a plugin in Claude
-    Code's cache (`<marketplace>/<plugin>/<version>/`, beside the script or in `~/.claude/plugins/cache`) that no
-    update has orphaned. A developer checkout of the pack (a git tree holding the marketplace file) is never
-    searched, since it can sit on any branch: it counts only where AGENT_SKILLS_CHECKOUT is set, as the pack's own
-    tests set it, or the checkout is the GITHUB_WORKSPACE of the CI job running there. Exits naming the skill to install when none holds it."""
-    # ponytail: four layouts, the ones APM and Claude Code use; a host with another adds its glob here.
-    import os
-
-    own = Path(__file__).resolve().parents[1]
-    plugin = own.parent.parent
-    root = plugin.parent
-    checkout = (root / ".git").exists() and (root / ".claude-plugin" / "marketplace.json").is_file()
-    # the pack's own CI runs in the workspace its job checked out: that checkout is the repo it runs in, not a stale clone
-    workspace = os.environ.get("GITHUB_WORKSPACE")
-    laid = (
-        not checkout
-        or bool(os.environ.get("AGENT_SKILLS_CHECKOUT"))
-        or bool(workspace and Path(workspace).resolve() == root)
-    )
-    cached = [
-        *(root.parent.glob(f"[!.]*/[!.]*/skills/{skill}") if laid else []),
-        *(Path.home() / ".claude" / "plugins" / "cache").glob(f"[!.]*/[!.]*/[!.]*/skills/{skill}"),
-    ]
-    for folder in [
-        *([own.parent / skill] if laid else []),
-        *(sorted(root.glob(f"[!.]*/skills/{skill}")) if laid else []),
-        *(sorted(root.glob(f".agents/plugins/*/skills/{skill}")) if laid else []),
-        *sorted(cached, key=lambda path: path.stat().st_mtime, reverse=True),
-    ]:
-        if (folder / "SKILL.md").is_file() and not (folder.parents[1] / ".orphaned_at").exists():
-            return folder / "scripts"
-    sys.exit(
-        f"{Path(sys.argv[0]).name} needs the `{skill}` skill: install the package that ships it"
-    )
+def _resolver() -> ModuleType:
+    """This folder's `_installed.py`, the one lookup of a skill another package ships, loaded by path under a name of
+    this module's: this script is imported from anywhere, and another skill's copy may already be loaded."""
+    name = f"{__name__}_installed"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().with_name("_installed.py")
+        )
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
 
 
-_OA = installed("omnigent-agents") / "omnigent_agent.py"
+_OA = _resolver().installed("omnigent-agents") / "omnigent_agent.py"
 _spec = importlib.util.spec_from_file_location("omnigent_agent", _OA)
 OA = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(OA)

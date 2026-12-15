@@ -1,4 +1,4 @@
-"""gatekeeper.md's `timeouts` block: every time limit of a run derived from one place (#2228).
+""".gatekeeper.yml's `timeouts` block: every time limit of a run derived from one place (#2228).
 
 `timeouts.test` is one test's limit, which a project maps onto its runner's own per-test option; `timeouts.run` is one
 selection run's, the queue's check included. The queue's checks timeout (the `.mergify.yml` the pack renders), a CI
@@ -23,6 +23,7 @@ from approvals_harness import (
     git_in,
     lands,  # noqa: F401
 )
+from test_approvals import put_policy
 from test_approvals_affected_tests import worker  # noqa: F401
 from test_approvals_cloud_queue import cloud_queue  # noqa: F401
 from test_approvals_github_queue import (  # noqa: F401
@@ -124,17 +125,16 @@ def test_a_land_wait_set_before_the_derivation_still_wins_with_a_deprecation_lin
 
 @pytest.fixture
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A git checkout with a gatekeeper.md policy and `.mergify.yml` copied from the template."""
+    """A git checkout with a .gatekeeper.yml policy and `.mergify.yml` copied from the template."""
     git_in(tmp_path, "init", "-q", "-b", "main")
-    (tmp_path / "docs" / "agents").mkdir(parents=True)
-    (tmp_path / "docs" / "agents" / "gatekeeper.md").write_text(policy_md(""))
+    put_policy(tmp_path, policy_md(""))
     (tmp_path / ".mergify.yml").write_text(TEMPLATE.read_text())
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
 
 def policy_md(timeouts: str) -> str:
-    return f"# Gatekeeper\n\n## Policy\n\n```yaml\nspec:\n  auto: true\n{timeouts}```\n"
+    return f"spec:\n  auto: true\n{timeouts}"
 
 
 def verb(*args: str) -> tuple[int, str]:
@@ -149,7 +149,7 @@ def verb(*args: str) -> tuple[int, str]:
 
 def test_the_check_passes_in_step_and_fails_once_the_run_moves(checkout: Path) -> None:
     assert verb("--check")[0] == 0
-    (checkout / "docs" / "agents" / "gatekeeper.md").write_text(policy_md("timeouts:\n  run: 4h\n"))
+    put_policy(checkout, policy_md("timeouts:\n  run: 4h\n"))
     code, out = verb("--check")
     assert code == 1
     assert "`checks_timeout` is '1 hour', but the policy's `timeouts.run` makes it '4 hours'" in out
@@ -173,7 +173,7 @@ def test_the_check_names_drift_beyond_the_timeout(checkout: Path) -> None:
 def test_check_setup_names_a_checks_timeout_out_of_step(
     checkout: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (checkout / "docs" / "agents" / "gatekeeper.md").write_text(policy_md("timeouts:\n  run: 4h\n"))
+    put_policy(checkout, policy_md("timeouts:\n  run: 4h\n"))
     monkeypatch.setattr(approvals, "toplevel", lambda: checkout)
     monkeypatch.setattr(approvals, "project", lambda **_: (None, None))
     monkeypatch.setattr(approvals, "setup_problems", lambda root: [])
@@ -196,7 +196,7 @@ def test_check_setup_reads_only_the_timeout_line(
 
 
 def test_the_verb_labels_a_land_wait_override_as_such(checkout: Path) -> None:
-    gatekeeper = checkout / "docs" / "agents" / "gatekeeper.md"
+    gatekeeper = checkout / ".gatekeeper.yml"
     gatekeeper.write_text(policy_md("timeouts:\n  run: 4h\n"))
     assert "land --wait: 8 hours (the queue's checks timeout plus one more run)" in verb()[1]
     gatekeeper.write_text(policy_md("timeouts:\n  run: 4h\nland:\n  wait: 3h\n"))
@@ -204,7 +204,7 @@ def test_the_verb_labels_a_land_wait_override_as_such(checkout: Path) -> None:
 
 
 def test_the_verb_prints_every_derived_limit(checkout: Path) -> None:
-    (checkout / "docs" / "agents" / "gatekeeper.md").write_text(policy_md("timeouts:\n  run: 4h\n"))
+    put_policy(checkout, policy_md("timeouts:\n  run: 4h\n"))
     code, out = verb("--json")
     assert code == 0
     assert out.strip().splitlines()[-1] == (
@@ -252,9 +252,9 @@ def test_affected_tests_over_the_budget_says_so_in_one_line(
 ) -> None:
     slow = worker["repo"].parent / "tools" / "slow.py"
     slow.write_text("import time\ntime.sleep(30)\n")
-    worker["set_loop"](f"# Loop\n\nAffected tests: {sys.executable} {slow}\n")
+    worker["set_loop"](f"checks:\n  affected: {sys.executable} {slow}\n")
     worker["commit"]("app.py", "value = 2\n")
-    worker["commit"]("lib.py", "value = 3\n")  # with loop.md and app.py: 3 files
+    worker["commit"]("lib.py", "value = 3\n")  # with .gatekeeper.yml and app.py: 3 files
     monkeypatch.setitem(approvals.TIMEOUTS, "run", "1s")
     assert approvals.main(["affected-tests"]) == approvals.TIMED_OUT
     [line] = [each for each in capsys.readouterr().err.splitlines() if "timed out" in each]
@@ -267,38 +267,21 @@ def test_affected_tests_over_the_budget_says_so_in_one_line(
     assert "a timeout, not a test failure" in line
 
 
-def test_a_full_run_over_the_budget_names_the_whole_suite(
+def test_a_run_with_no_selector_over_the_budget_names_the_missing_selector(
     worker: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`Gate: full` runs the whole suite with no base: the line says so."""
+    """A .gatekeeper.yml with no `checks.affected` runs the whole suite (#2217): the line names the missing selector
+    as the cause (#2361)."""
     mise = worker["repo"].parent / "tools" / "mise"
     mise.write_text("#!/bin/sh\nsleep 30\n")
-    worker["set_loop"](f"# Loop\n\nAffected tests: {sys.executable} x.py\nGate: full\n")
+    worker["set_loop"]("")
     worker["commit"]("app.py", "value = 2\n")
     monkeypatch.setitem(approvals.TIMEOUTS, "run", "1s")
     assert approvals.main(["affected-tests"]) == approvals.TIMED_OUT
     [line] = [each for each in capsys.readouterr().err.splitlines() if "timed out" in each]
-    assert "running the whole suite (`Gate: full`), unsharded" in line
-
-
-def test_a_no_line_run_over_the_budget_names_the_missing_line_not_gate_full(
-    worker: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A loop.md with no `Affected tests:` line runs the whole suite too (#2217), but the project never set `Gate:
-    full`: the line names the missing line as the cause (#2361)."""
-    mise = worker["repo"].parent / "tools" / "mise"
-    mise.write_text("#!/bin/sh\nsleep 30\n")
-    worker["set_loop"]("# Loop\n\n")
-    worker["commit"]("app.py", "value = 2\n")
-    monkeypatch.setitem(approvals.TIMEOUTS, "run", "1s")
-    assert approvals.main(["affected-tests"]) == approvals.TIMED_OUT
-    [line] = [each for each in capsys.readouterr().err.splitlines() if "timed out" in each]
-    assert "running the whole suite (no `Affected tests:` line), unsharded" in line
-    assert "Gate: full" not in line
+    assert "running the whole suite (no `checks.affected`), unsharded" in line
 
 
 # --- a queue's timeout is no red

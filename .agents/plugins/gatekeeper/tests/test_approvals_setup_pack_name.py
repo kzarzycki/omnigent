@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from test_approvals import approvals as pack
 from test_approvals_setup_check import (
-    FENCED,
     FLOW,
     POLICY,
     WORKFLOW,
+    YAML_POLICY,
     fresh,  # noqa: F401  (autouse fixture)
     repo_with,
     run_setup,
@@ -45,7 +45,11 @@ def own_script_files(script: str) -> dict[str, str]:
     flow = (WORKFLOW % "install: false").replace(
         "mise run loop:approvals merge 1", f"python3 {script} --board"
     )
-    return {POLICY: FENCED, "mise.toml": f'[tasks.own]\nrun = "python3 {script}"\n', FLOW: flow}
+    return {
+        POLICY: YAML_POLICY,
+        "mise.toml": f'[tasks.own]\nrun = "python3 {script}"\n',
+        FLOW: flow,
+    }
 
 
 @pytest.mark.parametrize("script", OWN_SCRIPTS)
@@ -71,7 +75,7 @@ def test_a_mise_task_running_a_consumers_own_script_is_not_a_pack_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     files = {
-        POLICY: FENCED,
+        POLICY: YAML_POLICY,
         "mise.toml": '[tasks.own]\nrun = "uv run scripts/pr_board.py"\n',
         FLOW: (WORKFLOW % "install: false").replace("loop:approvals", "own"),
     }

@@ -9,7 +9,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-# Policy check: the deployed approvals.py's `check setup` reads docs/agents/gatekeeper.md as the loop steps do.
+# Policy check: the deployed approvals.py's `check setup` reads .gatekeeper.yml as the loop steps do.
 # The working tree's policy is read, since a repo with an origin/<base> ref would read that ref's copy instead.
 repo_root=$(cd "$here/../../.." && pwd)
 approvals="$repo_root/.agents/plugins/gatekeeper/skills/gatekeeper/scripts/approvals.py"
@@ -99,17 +99,16 @@ python3 "$here/affected-tests-test.py" || exit 1
 bash "$here/run-affected-tests-test.sh" || exit 1
 bash "$here/record-flakes-test.sh" || exit 1
 bash "$here/queue-skip-test.sh" || exit 1
-uv run --no-sync --project "$repo_root" python "$here/legacy-policy-test.py" "$repo_root" || exit 1
 # the policy parses, and the same check fails on a copy whose working-tree `land.queue` is not one the pack
 # knows while its origin/mine ref still holds the good policy (so it fails if the working-tree switch is dropped)
 policy_check "$repo_root" >"$tmp/policy.log" 2>&1 || { cat "$tmp/policy.log"; exit 1; }
-broken="$tmp/broken"; mkdir -p "$broken/docs/agents"; git -C "$broken" init -q
-cp "$repo_root"/docs/agents/*.md "$broken/docs/agents/"
+broken="$tmp/broken"; mkdir -p "$broken"; git -C "$broken" init -q
+cp "$repo_root/.gatekeeper.yml" "$broken/"
 git -C "$broken" add -A
 git -C "$broken" -c user.name=test -c user.email=test@example.com commit -q -m policy
 git -C "$broken" update-ref refs/remotes/origin/mine HEAD
 git -C "$broken" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/mine
-perl -pi -e 's/^  queue: mergify/  queue: bogus/' "$broken/docs/agents/gatekeeper.md"
+perl -pi -e 's/^  queue: mergify/  queue: bogus/' "$broken/.gatekeeper.yml"
 if policy_check "$broken" >"$tmp/policy.log" 2>&1 || ! grep -q "land.queue" "$tmp/policy.log"; then
   echo "!! a broken policy block passed the policy check: $(cat "$tmp/policy.log")"; exit 1
 fi

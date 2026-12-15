@@ -212,7 +212,7 @@ def test_the_idle_hours_are_the_policy_s_and_an_unsatisfied_verdict_is_not_liste
     risky(direct, 7)
     unverified = risky(direct, 8, reviews=())
     idle_for(monkeypatch, 13)
-    loop = direct["work"] / "docs" / "agents" / "loop.md"
+    loop = direct["work"] / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "loop", "stalled_after_hours: 24\n"))
     assert stalled(capsys) == (0, [])
     idle_for(monkeypatch, 25)
@@ -228,7 +228,7 @@ def test_a_verified_pr_with_no_gate_record_on_its_head_is_listed_missing_the_rec
 ) -> None:
     """`loop.head_proof` asks a gate record on the head before `land` takes it: none came, so it waits on that."""
     head = direct["opened"](7)
-    loop = direct["work"] / "docs" / "agents" / "loop.md"
+    loop = direct["work"] / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "loop", "head_proof:\n  status: gate/head\n  env: []\n"))
     idle_for(monkeypatch, 13)
     code, lines = stalled(capsys)
@@ -317,7 +317,7 @@ def test_the_idle_hours_run_from_the_newest_verdict_when_it_came_after_the_push(
 def test_a_policy_naming_the_github_queue_on_a_base_without_one_judges_none_of_its_prs(
     direct: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    loop = direct["work"] / "docs" / "agents" / "loop.md"
+    loop = direct["work"] / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", "queue: github\n"))
     direct["opened"](7)
     code, lines = stalled(capsys)
@@ -329,7 +329,7 @@ def test_a_base_whose_rules_require_github_s_queue_is_judged_by_it_under_mergify
     queue: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The base's rules win over `land.queue: mergify`, in `check stalled` as in `land`."""
-    loop = queue["work"] / "docs" / "agents" / "loop.md"
+    loop = queue["work"] / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", "queue: mergify\n"))
     head = queue["opened"](7)
     assert stalled(capsys) == (
