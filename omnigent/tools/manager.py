@@ -37,6 +37,9 @@ from omnigent.tools.builtins import (
     SysListModelsTool,
     SysProjectListTool,
     SysProjectUpdateTool,
+    SysPrUnwatchTool,
+    SysPrWatchesTool,
+    SysPrWatchTool,
     SysReadAnswerTool,
     SysReadInboxTool,
     SysReminderSetTool,
@@ -624,6 +627,9 @@ class ToolManager:
             SysSessionSubscribeTool(),
             SysSessionUnsubscribeTool(),
             SysSessionSubscriptionsTool(),
+            SysPrWatchTool(),
+            SysPrUnwatchTool(),
+            SysPrWatchesTool(),
         ):
             self._tools[tool.name()] = tool
 

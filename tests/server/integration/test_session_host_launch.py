@@ -6129,3 +6129,101 @@ async def test_recovery_binding_is_durable_before_host_receives_launch(
     )
     assert (await task).runner_id == bound_id
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+async def test_a_pr_watch_wake_relaunches_an_idle_reaped_host_session(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watched PR merging relaunches an idle-reaped runner, delivers once, and settles."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import pr_watches
+    from omnigent.server.pr_watches import Fetched, PrSnapshot
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.stores.pr_watch_store import PrWatchStore
+
+    pr_url = "https://github.com/acme/app/pull/7"
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+    reads = [Fetched(PrSnapshot()), Fetched(PrSnapshot(state="MERGED", merged=True))]
+
+    class _Github:
+        async def fetch(self, _pr: object, _etag: str | None) -> Fetched:
+            return reads.pop(0)
+
+    pr_watches._fetcher = _Github()
+    watched = await client.post(
+        f"/v1/sessions/{session_id}/pr-watches", json={"pr_url": pr_url, "events": ["merged"]}
+    )
+    assert watched.status_code == 200, watched.text
+
+    delivered: list[str] = []
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events") and request.content:
+            body = json.loads(request.content)
+            if body.get("type") == "message":
+                delivered.append(body["content"][0]["text"])
+            return httpx.Response(200, json={"queued": False})
+        return httpx.Response(200, json={})
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler),
+        base_url="http://runner",
+    )
+    launched_runner_ids: list[str] = []
+
+    async def _staged_wait_for_runner(
+        sid: str,
+        _router: object,
+        _tunnels: object,
+        *,
+        runner_id: str | None,
+        timeout_s: float,
+        runner_exit_reports: object = None,
+    ) -> httpx.AsyncClient:
+        del timeout_s, runner_exit_reports
+        assert sid == session_id
+        assert runner_id is not None
+        launched_runner_ids.append(runner_id)
+        return fake_runner
+
+    async def _noop_relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_module, "_wait_for_runner_client", _staged_wait_for_runner)
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    set_runner_client(None)
+    try:
+        poll = asyncio.create_task(pr_watches.poll_once())
+        launch_frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+        assert launch_frame is not None, "a PR wake must relaunch an idle-reaped runner"
+        assert launch_frame.workspace == _WORKSPACE
+        bound_id = token_bound_runner_id(launch_frame.binding_token)
+        await comm.send_input(
+            {
+                "type": "websocket.receive",
+                "text": encode_host_frame(
+                    HostLaunchRunnerResultFrame(
+                        request_id=launch_frame.request_id,
+                        status="launched",
+                        runner_id=bound_id,
+                    )
+                ),
+            }
+        )
+        assert await poll == 1
+    finally:
+        await fake_runner.aclose()
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+    assert launched_runner_ids == [bound_id]
+    assert delivered == [f"[System: PR acme/app#7 merged (merged) \u2014 {pr_url}]"]
+    rows = PrWatchStore(db_uri).list_deliveries(session_id)
+    assert len(rows) == 1 and rows[0].state == "delivered"
+    assert PrWatchStore(db_uri).list_deliveries(session_id, state="pending") == []

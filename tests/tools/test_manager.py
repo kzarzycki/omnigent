@@ -86,6 +86,10 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_subscribe",
         "sys_session_unsubscribe",
         "sys_session_subscriptions",
+        # Every session may watch linked pull requests.
+        "sys_pr_watch",
+        "sys_pr_unwatch",
+        "sys_pr_watches",
         # Read-only agent discovery tools are likewise always available
         # (global, permission-bounded reads of any accessible session's
         # agent / bundle).
