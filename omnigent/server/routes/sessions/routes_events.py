@@ -95,7 +95,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import presence, session_revival, session_subscriptions
+from omnigent.server import idle_queue, presence, session_revival, session_subscriptions
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -1577,16 +1577,23 @@ def register_events_routes(
             )
 
     async def post_server_message(
-        *, app: Any, session_id: str, user_id: str | None, text: str
+        *,
+        app: Any,
+        session_id: str,
+        user_id: str | None,
+        text: str,
+        delivery: Literal["queue_on_idle", "steer"] = "steer",
     ) -> dict[str, bool | str]:
         """Post a ``[System: …]`` notice into a session as ``user_id``'s message.
 
         Takes the user-message path, so a host-bound session whose runner is
-        gone is relaunched to receive it.
+        gone is relaunched to receive it. With ``delivery="queue_on_idle"`` a
+        session that is mid-turn holds the notice until the turn settles.
         """
         body = SessionEventInput(
             type="message",
             data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+            delivery=delivery,
         )
         with contextlib.ExitStack() as in_flight:
             return await _post_event_impl(
@@ -1600,6 +1607,25 @@ def register_events_routes(
         register_server_message(post_server_message)
 
     async def _post_event_impl(
+        request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,
+        session_id: str,
+        body: SessionEventInput,
+        in_flight: contextlib.ExitStack | None = None,
+    ) -> dict[str, bool | str]:
+        """Submit a session event, undoing a ``queue_on_idle`` reservation if it fails.
+
+        See :func:`_post_event_unreserved` for what each event type does.
+        """
+        try:
+            result = await _post_event_unreserved(request, session_id, body, in_flight)
+        except BaseException:
+            await idle_queue.release_admission()
+            raise
+        if result.get("denied"):
+            await idle_queue.release_admission()
+        return result
+
+    async def _post_event_unreserved(
         request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,
         session_id: str,
         body: SessionEventInput,
@@ -1761,6 +1787,8 @@ def register_events_routes(
                     conversation_store,
                 )
         peer_message = body.type == "session_message"
+        # Peer messages are rebuilt below, so read what the sender asked for first.
+        requested_delivery = body.delivery
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -2210,6 +2238,35 @@ def register_events_routes(
 
         if (held := await wait_for_startup(conv)) is not None:
             return held
+        # People steer by default; server wakes ask for queue_on_idle explicitly.
+        delivery = requested_delivery or "steer"
+        if (
+            delivery == "queue_on_idle"
+            and body.type == "message"
+            and body.data.get("role", "user") == "user"
+            and not isinstance(request, (StartupInputContext, _RunnerEventContext))
+            and (
+                saved := await idle_queue.hold_or_admit(
+                    conversation_store,
+                    session_id,
+                    conv,
+                    body,
+                    user_id=user_id,
+                    headers=request.headers,
+                )
+            )
+            is not None
+        ):
+            # Held behind the running turn and any earlier held messages, in order.
+            result = {
+                "queued": True,
+                "held": True,
+                "delivery": "queue_on_idle",
+                "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+            }
+            if peer_message:
+                result.update(_peer_message_prompt_status(conv.id))
+            return result
         # ── Policy evaluation (path-agnostic) ────────────────
         # Evaluate policies BEFORE persistence/runner forwarding so
         # enforcement fires on both paths. On DENY, persist the
@@ -3458,7 +3515,7 @@ def register_events_routes(
                         cost_usd=None,
                     )
                 )
-            forward_body = body.model_dump(exclude={"workflow_run_id"})
+            forward_body = body.model_dump(exclude={"workflow_run_id", "delivery"})
             forward_body["data"] = data
             runner_result = await _forward_session_change_to_runner(
                 session_id,

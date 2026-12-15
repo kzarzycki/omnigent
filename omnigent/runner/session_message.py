@@ -82,6 +82,9 @@ async def execute_message_tool(
     unarchive = args.get("unarchive", False)
     if not isinstance(unarchive, bool):
         return _failed_send("unarchive must be a boolean", "refused")
+    delivery = args.get("delivery")
+    if delivery is not None and delivery not in ("queue_on_idle", "steer"):
+        return _failed_send('delivery must be "queue_on_idle" or "steer"', "refused")
     if client is None or source_id is None:
         return _failed_send("Session messaging requires an authenticated runner", "refused")
     if not peer_session_messaging_enabled():
@@ -98,10 +101,12 @@ async def execute_message_tool(
         data: dict[str, Any] = {"message": message, "expires_at": time.time() + ttl}
         if unarchive:
             data["unarchive"] = True
-        payload = {
+        payload: dict[str, Any] = {
             "type": "session_message",
             "data": data,
         }
+        if delivery is not None:
+            payload["delivery"] = delivery
         headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
         response = await client.post(path, headers=headers, json=payload, timeout=60)
         error_code, error_message = _extract_structured_error(response)

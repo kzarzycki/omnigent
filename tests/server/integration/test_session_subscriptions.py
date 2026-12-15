@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -15,7 +16,7 @@ import sqlalchemy as sa
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime import pending_elicitations
-from omnigent.server import session_subscriptions
+from omnigent.server import idle_queue, session_subscriptions
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
@@ -85,6 +86,23 @@ async def _status(client: httpx.AsyncClient, session_id: str, **data: Any) -> No
         json={"type": "external_session_status", "data": data},
     )
     assert response.status_code == 202, response.text
+
+
+_finished = itertools.count(1)
+
+
+async def _finish_turns(client: httpx.AsyncClient, *session_ids: str) -> None:
+    """Report that each session's turn, started by the notice it just got, has ended."""
+    for session_id in session_ids:
+        await _status(
+            client,
+            session_id,
+            status="idle",
+            turn_completed=True,
+            response_id=f"wake-{next(_finished)}",
+        )
+    await _settle()
+    await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
 
 
 async def _turn_end(target: str, outcome: str, response_id: str) -> None:
@@ -232,6 +250,7 @@ async def test_a_repeated_turn_end_is_delivered_once(
     for _ in range(2):
         await _status(client, worker, status="idle", turn_completed=True, response_id="resp_1")
         await _settle()
+    await _finish_turns(client, watcher)  # the first notice's turn ends
     await _status(client, worker, status="idle", turn_completed=True, response_id="resp_2")
     await _settle()
 
@@ -394,7 +413,8 @@ async def test_two_subscribers_and_three_targets_each_hear_every_event(
 
     for worker in workers:
         await _status(client, worker, status="idle", turn_completed=True, response_id="resp_1")
-    await _settle()
+        await _settle()
+        await _finish_turns(client, *watchers)  # each notice's turn ends before the next
 
     for watcher in watchers:
         heard = runner.notices(watcher)
@@ -575,6 +595,7 @@ async def test_subscribing_again_with_two_pending_prompts_delivers_two_notices(
     for _ in range(3):
         assert (await _subscribe(client, watcher, worker)).status_code == 200
         await _settle()
+        await _finish_turns(client, watcher)  # the notice's turn ends
 
     assert runner.notices(watcher) == [_waiting("worker", worker)] * 2
 
@@ -1065,8 +1086,10 @@ async def test_a_native_permission_block_wakes_subscribers_once_and_replays_whil
             client, worker, status="running", blocked_on="permission", response_id="resp_1"
         )
         await _settle()
+        await _finish_turns(client, early)  # each notice's turn ends before the next
     await _subscribe(client, late, worker)
     await _settle()
+    await _finish_turns(client, late)
     await _status(client, worker, status="running", response_id="resp_1")
     await _subscribe(client, after, worker)
     await _status(client, worker, status="running", blocked_on="permission", response_id="resp_2")
@@ -1682,3 +1705,23 @@ async def test_the_subscribe_tool_passes_quiet_seconds(client: httpx.AsyncClient
 
     expected = {"subscriber_id": watcher, "session_id": worker, "quiet_seconds": 120}
     assert json.loads(output) == expected
+
+
+async def test_a_subscription_notice_waits_for_a_busy_subscriber_to_settle(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    watcher = (await create_test_session(client, title="watcher", executor=_NATIVE))["id"]
+    worker = (await create_test_session(client, title="worker"))["id"]
+    await _status(client, watcher, status="running", response_id="turn_1")
+    post = session_subscriptions._post_message
+    assert post is not None
+
+    await post(watcher, None, "[System: session worker ended its turn (completed).]")
+
+    # The wake defaults to queue_on_idle: held, not pasted into the running turn.
+    assert runner.notices(watcher) == []
+    await _status(client, watcher, status="idle", turn_completed=True, response_id="turn_1")
+    await _settle()
+    await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
+    assert runner.notices(watcher) == ["[System: session worker ended its turn (completed).]"]
+    assert worker
