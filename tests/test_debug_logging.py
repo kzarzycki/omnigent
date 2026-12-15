@@ -501,7 +501,7 @@ def test_uploader_delivers_held_rows_on_idle_tick(monkeypatch: pytest.MonkeyPatc
             pass
 
     monkeypatch.setattr(dl.subprocess, "run", run)
-    monkeypatch.setattr(dl.httpx, "Client", lambda **_: Client())
+    monkeypatch.setattr(httpx, "Client", lambda **_: Client())
     config = dl.config_from_env()
     assert config is not None
     sink = dl.ZerobusLogHandler(config, "runner")
@@ -546,7 +546,7 @@ def test_client_secret_command_runs_on_uploader_thread(
             pass
 
     monkeypatch.setattr(dl.subprocess, "run", run)
-    monkeypatch.setattr(dl.httpx, "Client", lambda **_: Client())
+    monkeypatch.setattr(httpx, "Client", lambda **_: Client())
     config = dl.config_from_env()
     assert config is not None
     sink = dl.ZerobusLogHandler(config, "server")
@@ -627,7 +627,7 @@ def test_record_to_row_shape_and_coercions() -> None:
 
 @pytest.mark.parametrize("captured_stack", [False, True])
 def test_record_to_row_redacts_token_like_text_fields(captured_stack: bool) -> None:
-    secret = "aB3" + "xY7" * 12
+    secret = "aB3" + "xY7" * 12  # pragma: allowlist secret
     try:
         raise ValueError(f"credential={secret}")
     except ValueError:
@@ -1915,7 +1915,7 @@ def _live_zerobus_sink(
     monkeypatch: pytest.MonkeyPatch, client: _FakeZerobus
 ) -> tuple[dl.ZerobusLogHandler, logging.Logger]:
     monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 0.01)
-    monkeypatch.setattr(dl.httpx, "Client", lambda **_: client)
+    monkeypatch.setattr(httpx, "Client", lambda **_: client)
     config = dl.config_from_env()
     assert config is not None
     sink = dl.ZerobusLogHandler(config, "host")
