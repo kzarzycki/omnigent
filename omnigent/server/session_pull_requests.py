@@ -185,17 +185,23 @@ def ingest_info(
         which orders it against other fetches.
     :returns: The session's PRs afterwards, or ``None`` when the session does not exist.
     """
-    return store.apply_report(
+    fetched = [
+        *listed_states(info.get("prs")),
+        *([selected] if (selected := fetched_state(info)) is not None else []),
+    ]
+    result = store.apply_report(
         session_id,
         parse_reports(info.get("prs")),
         # The selected PR's full read wins over its listed entry from the same response.
-        fetched=[
-            *listed_states(info.get("prs")),
-            *([selected] if (selected := fetched_state(info)) is not None else []),
-        ],
+        fetched=fetched,
         requested_at=requested_at,
         complete=info.get("tracking_available") is True and isinstance(info.get("prs"), list),
     )
+    from omnigent.server import pr_watches
+
+    for state in fetched:
+        pr_watches.note_pr_state(state.url, state.state)
+    return result
 
 
 class NotAssociatedError(Exception):
