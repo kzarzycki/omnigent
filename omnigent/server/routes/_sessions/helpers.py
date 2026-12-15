@@ -5813,6 +5813,17 @@ def _failure_log_detail(error: ErrorDetail | None) -> str:
     return f"{message[:_FAILURE_LOG_DETAIL_MAX_CHARS]}… (+{dropped} chars)"
 
 
+# Failed edges the server itself publishes for a session whose runner never relays a turn end.
+_SERVER_SIDE_FAILURE_ORIGINS: Final[frozenset[str]] = frozenset(
+    {
+        "host_launch_failed",
+        "native_terminal_boot_failed",
+        "startup_input_failed",
+        "host_session_recovery",
+    }
+)
+
+
 def _publish_status(
     session_id: str,
     status: str,
@@ -5900,6 +5911,12 @@ def _publish_status(
         # snapshot to reopen a streaming bubble.
         _session_active_response_cache.pop(session_id, None)
         return
+    if status == "failed" and failure_origin in _SERVER_SIDE_FAILURE_ORIGINS:
+        # These failures end the turn before any runner relays an end, so nobody else
+        # tells the session's subscribers.
+        from omnigent.server import session_subscriptions
+
+        session_subscriptions.notify_turn_end(session_id, "failed", response_id)
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
     if status not in ("running", "waiting"):
@@ -6373,6 +6390,12 @@ def _publish_sandbox_status_impl(
         start_fire_stage("sandbox_registration", session_id=session_id)
     elif stage == "connecting":
         start_fire_stage("runner_start", session_id=session_id)
+    if stage == "failed":
+        # A managed launch that dies provisioning never reaches a runner to relay its
+        # end, so the session's subscribers hear it from here.
+        from omnigent.server import session_subscriptions
+
+        session_subscriptions.notify_turn_end(session_id, "failed", None)
     previous = _session_sandbox_status_cache.get(session_id)
     status = SandboxStatus.model_validate(
         {

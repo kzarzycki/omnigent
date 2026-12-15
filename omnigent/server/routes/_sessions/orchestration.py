@@ -531,6 +531,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
+    MAX_SUBSCRIPTIONS_PER_SESSION,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
@@ -541,6 +542,7 @@ from omnigent.stores.conversation_store import (
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
+    SubscriptionLimitError,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -15207,6 +15209,7 @@ async def _create_session_from_existing_agent(
     mcp_source: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     launcher_session_id: str | None = None,
+    subscriber_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -16256,6 +16259,26 @@ async def _create_session_from_existing_agent(
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
+            if subscriber_session_id is not None:
+                # Before any first input or launch, so a session that fails at once
+                # still reaches its subscriber. A refusal removes the session again.
+                try:
+                    await asyncio.to_thread(
+                        conversation_store.add_session_subscription,
+                        subscriber_session_id,
+                        conv.id,
+                        quiet_seconds=body.subscribe_quiet_seconds or None,
+                    )
+                except BaseException as exc:
+                    await conversation_store.delete_conversation(conv.id)
+                    if isinstance(exc, SubscriptionLimitError):
+                        raise OmnigentError(
+                            f"Session {subscriber_session_id!r} already watches "
+                            f"{MAX_SUBSCRIPTIONS_PER_SESSION} sessions, the most one session "
+                            "can; unsubscribe from one first.",
+                            code=ErrorCode.CONFLICT,
+                        ) from None
+                    raise
     except NameAlreadyExistsError as exc:
         if (
             created_worktree_path is not None

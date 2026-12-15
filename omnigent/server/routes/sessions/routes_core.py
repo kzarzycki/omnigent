@@ -91,7 +91,12 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import try_load_session_usage_cached
-from omnigent.server import open_questions, session_live_state
+from omnigent.server import (
+    open_questions,
+    session_live_state,
+    session_subscriptions,
+    session_wait_telemetry,
+)
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -349,6 +354,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    MAX_SUBSCRIPTIONS_PER_SESSION,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_LABEL_KEY,
@@ -2205,12 +2211,57 @@ def register_core_routes(
                     conversation_store,
                     permission_store,
                 )
+        subscriber_id: str | None = None
+        subscriber_live_status: str | None = None
+        if body.subscribe:
+            # Everything the subscribe route checks, before the session exists, so a
+            # refused request leaves nothing behind.
+            creator_id = (
+                source.id
+                if source is not None
+                else body.parent_session_id or (launcher.id if launcher is not None else None)
+            )
+            if creator_id is None:
+                raise OmnigentError(
+                    "subscribe=true needs a creating session: create as a child, from an "
+                    "orchestrating session, or name created_by_session_id",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            subscriber_id = normalize_uuid(creator_id) or creator_id
+            await _require_access(
+                user_id, subscriber_id, LEVEL_EDIT, permission_store, conversation_store
+            )
+            subscriber = await asyncio.to_thread(
+                conversation_store.get_conversation, subscriber_id
+            )
+            if subscriber is None:
+                raise OmnigentError(
+                    f"Session {subscriber_id!r} not found", code=ErrorCode.NOT_FOUND
+                )
+            if subscriber.archived:
+                raise OmnigentError(
+                    f"Session {subscriber_id!r} is archived.", code=ErrorCode.CONFLICT
+                )
+            subscriber_live_status = subscriber.live_status
+            watched = await asyncio.to_thread(
+                conversation_store.list_session_subscriptions,
+                subscriber_id,
+                limit=MAX_SUBSCRIPTIONS_PER_SESSION,
+            )
+            if len(watched) >= MAX_SUBSCRIPTIONS_PER_SESSION:
+                raise OmnigentError(
+                    f"Session {subscriber_id!r} already watches "
+                    f"{MAX_SUBSCRIPTIONS_PER_SESSION} sessions, the most one session can; "
+                    "unsubscribe from one first.",
+                    code=ErrorCode.CONFLICT,
+                )
         resp, conv, resolved_body = await _create_session_from_existing_agent(
             conversation_store,
             agent_store,
             runner_router,
             body,
             request,
+            subscriber_session_id=subscriber_id,
             agent_cache=agent_cache,
             user_id=user_id,
             permission_store=permission_store,
@@ -2232,6 +2283,14 @@ def register_core_routes(
                 launching_task.id if launching_task is not None else None
             ),
         )
+        if subscriber_id is not None:
+            session_wait_telemetry.on_subscription_added(
+                conversation_store,
+                subscriber_id,
+                resp.id,
+                live_status=session_live_state.last_live_status(subscriber_id)
+                or subscriber_live_status,
+            )
         if body.project_id is None:
             resp.project_id = (
                 await file_session_by_workspace(conversation_store, resp.id, user_id)
@@ -2372,6 +2431,10 @@ def register_core_routes(
                 )
             if launched is not None:
                 runner_id, launch_failed = launched
+                if launch_failed:
+                    # No runner will ever relay this session's end, so its
+                    # subscribers hear the failed launch from here.
+                    session_subscriptions.notify_turn_end(resp.id, "failed", None)
                 if launch_failed and _terminal_first_create:
                     # The runner never booted, so its pending=False clear
                     # will never fire. Clear the spin-up flag here so a

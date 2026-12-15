@@ -1662,6 +1662,10 @@ class _SandboxProfileSelection(BaseModel):
         return self
 
 
+# The longest hold a subscription may ask for, shared by subscribing and subscribe-on-create.
+MAX_SUBSCRIPTION_QUIET_SECONDS = 86400
+
+
 class _SessionCreateRequestBase(_SandboxProfileSelection):
     """
     JSON request body for ``POST /v1/sessions``.
@@ -1802,6 +1806,14 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         ``placement: manual`` host qualifies when named). Either way a miss is a 422
         naming the unmatched tags; the request never falls back to another host.
         ``None`` or empty places as before.
+    :param subscribe: When ``True``, the creating session (the parent, or the
+        orchestrating sender) is subscribed to the new session's turn ends
+        before its first turn or launch begins, so even a launch that fails at
+        once reaches it as a ``[System: …]`` notice. Refused when no creating
+        session is identifiable or it cannot take the subscription; a refused
+        create leaves no session behind.
+    :param subscribe_quiet_seconds: Optional ``quiet_seconds`` for that
+        subscription, e.g. ``300``. Needs ``subscribe=True``.
     :param model_override: Optional per-session LLM model override to
         persist at create time, e.g. ``"databricks-claude-sonnet-4-6"``.
         Set by ``sys_session_send``'s per-dispatch ``model`` arg so the
@@ -1889,6 +1901,10 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     cloud_ref: str | None = Field(default=None, min_length=1, max_length=256)
     needs: list[str] | None = Field(default=None, max_length=64)
     required_capabilities: list[str] | None = Field(default=None, max_length=64)
+    subscribe: bool = False
+    subscribe_quiet_seconds: int | None = Field(
+        default=None, ge=0, le=MAX_SUBSCRIPTION_QUIET_SECONDS
+    )
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
@@ -1910,6 +1926,12 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
                 f"got {bad!r}"
             )
         return sorted(set(value))
+
+    @model_validator(mode="after")
+    def _check_subscribe_quiet_seconds(self) -> Self:
+        if self.subscribe_quiet_seconds is not None and not self.subscribe:
+            raise ValueError("subscribe_quiet_seconds requires subscribe=true")
+        return self
 
     @model_validator(mode="after")
     def _check_required_capabilities_placement(self) -> Self:
@@ -4673,10 +4695,6 @@ class PermissionObject(BaseModel):
     user_id: str
     conversation_id: str
     level: int
-
-
-# Longest quiet period a subscription may ask for: one day.
-MAX_SUBSCRIPTION_QUIET_SECONDS = 86400
 
 
 class SessionSubscriptionRequest(BaseModel):
