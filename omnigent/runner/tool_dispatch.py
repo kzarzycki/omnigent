@@ -4264,6 +4264,17 @@ async def _execute_session_create(
         if has_config_path:
             # The bundled create doesn't copy a workflow's plan into the journal.
             return json.dumps({"error": "workflow_id requires agent_id"})
+    subscribe = args.get("subscribe", False)
+    subscribe_quiet_seconds = args.get("subscribe_quiet_seconds")
+    if not isinstance(subscribe, bool):
+        return json.dumps({"error": "subscribe must be a boolean"})
+    if subscribe_quiet_seconds is not None:
+        if not subscribe:
+            return json.dumps({"error": "subscribe_quiet_seconds requires subscribe=true"})
+        if not isinstance(subscribe_quiet_seconds, int) or isinstance(
+            subscribe_quiet_seconds, bool
+        ):
+            return json.dumps({"error": "subscribe_quiet_seconds must be an integer"})
     cloud_environment_id = args.get("cloud_environment_id")
     if cloud_environment_id is not None:
         from omnigent.acp_cloud_environment import validate_cloud_environment_id
@@ -4339,6 +4350,11 @@ async def _execute_session_create(
         body["workflow_id"] = workflow_id
     if required_capabilities:
         body["required_capabilities"] = required_capabilities
+    if subscribe:
+        # The server subscribes the caller before the child's first turn or launch.
+        body["subscribe"] = True
+        if subscribe_quiet_seconds is not None:
+            body["subscribe_quiet_seconds"] = subscribe_quiet_seconds
     if capability_child:
         body.update(explicit_placement)
     elif cloud_caller is not None and placement == "child" and cloud_caller.workspace:
@@ -4785,6 +4801,11 @@ async def _upload_config_bundle(
     }
     if mcp_registry_services is not None:
         metadata["mcp_registry_services"] = mcp_registry_services
+    if args.get("subscribe") is True:
+        # The server subscribes the caller before the child's first turn or launch.
+        metadata["subscribe"] = True
+        if args.get("subscribe_quiet_seconds") is not None:
+            metadata["subscribe_quiet_seconds"] = args["subscribe_quiet_seconds"]
     effort = metadata.get("reasoning_effort")
     if isinstance(effort, str):
         try:

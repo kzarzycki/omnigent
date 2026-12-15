@@ -8836,6 +8836,26 @@
             "default": null,
             "title": "Subagent Routing Override"
           },
+          "subscribe": {
+            "default": false,
+            "title": "Subscribe",
+            "type": "boolean"
+          },
+          "subscribe_quiet_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 86400,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subscribe Quiet Seconds"
+          },
           "terminal_launch_args": {
             "anyOf": [
               {
@@ -11667,6 +11687,26 @@
             "default": null,
             "title": "Sibling Source Id"
           },
+          "subscribe": {
+            "default": false,
+            "title": "Subscribe",
+            "type": "boolean"
+          },
+          "subscribe_quiet_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 86400,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subscribe Quiet Seconds"
+          },
           "terminal_launch_args": {
             "anyOf": [
               {
@@ -12088,6 +12128,26 @@
             ],
             "default": null,
             "title": "Subagent Routing Override"
+          },
+          "subscribe": {
+            "default": false,
+            "title": "Subscribe",
+            "type": "boolean"
+          },
+          "subscribe_quiet_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 86400,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subscribe Quiet Seconds"
           },
           "terminal_launch_args": {
             "anyOf": [

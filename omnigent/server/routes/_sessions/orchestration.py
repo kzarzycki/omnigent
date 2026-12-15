@@ -542,6 +542,7 @@ from omnigent.stores.conversation_store import (
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
+    SubscriptionLimitError,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -15209,6 +15210,7 @@ async def _create_session_from_existing_agent(
     mcp_source: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     launcher_session_id: str | None = None,
+    subscriber_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -16218,6 +16220,11 @@ async def _create_session_from_existing_agent(
         )
         with creation_stage("create_persistence_ms"):
             conv = conversation_store.create_conversation(
+                initial_subscription=(
+                    (subscriber_session_id, body.subscribe_quiet_seconds or None)
+                    if subscriber_session_id is not None
+                    else None
+                ),
                 agent_id=agent.id,
                 title=_created_session_title(body, workflow),
                 parent_conversation_id=body.parent_session_id,
@@ -16276,7 +16283,7 @@ async def _create_session_from_existing_agent(
                 reason="create-rollback",
             )
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
-    except Exception:
+    except Exception as exc:
         # Broad catch is intentional: ANY create_conversation failure
         # (integrity error, name clash, ...) must trigger orphan-worktree
         # cleanup before the error propagates. We re-raise unchanged
@@ -16299,6 +16306,11 @@ async def _create_session_from_existing_agent(
                 host_registry=getattr(request.app.state, "host_registry", None),
                 reason="create-rollback",
             )
+        if isinstance(exc, SubscriptionLimitError):
+            # The subscriber filled up after the preflight; nothing was created.
+            raise session_subscriptions.subscription_limit_error(
+                cast(str, subscriber_session_id)
+            ) from None
         raise
 
     # The create request has no conv id in its URL, so the path-based
@@ -16531,6 +16543,7 @@ def _create_session_from_bundle(
     created_by: str | None = None,
     agent_store: AgentStore | None = None,
     parent: Conversation | None = None,
+    subscriber_session_id: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -16637,6 +16650,7 @@ def _create_session_from_bundle(
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
                 git_branch=git_branch,
+                subscriber_session_id=subscriber_session_id,
             )
 
     agent_id = generate_agent_id()
@@ -16662,6 +16676,7 @@ def _create_session_from_bundle(
         inference_model=inference_model,
         git_branch=git_branch,
         created_by=created_by,
+        subscriber_session_id=subscriber_session_id,
     )
 
 

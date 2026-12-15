@@ -1236,6 +1236,22 @@ class SysSessionCreateTool(Tool):
                                 "a fallback to another host."
                             ),
                         },
+                        "subscribe": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional. True subscribes you to the new "
+                                "session's turn ends before its first turn or launch begins, "
+                                "so you are told even when it fails at once, with no gap "
+                                "between creating it and sys_session_subscribe. Default false."
+                            ),
+                        },
+                        "subscribe_quiet_seconds": {
+                            "type": "integer",
+                            "description": (
+                                "Optional, needs subscribe=true: the quiet_seconds of that "
+                                "subscription, as on sys_session_subscribe, e.g. 300."
+                            ),
+                        },
                         "cloud_ref": {
                             "type": "string",
                             "description": (
