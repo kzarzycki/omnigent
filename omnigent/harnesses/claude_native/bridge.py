@@ -6163,6 +6163,75 @@ def kill_session(
     _terminate_processes(wedged)
 
 
+def stop_live_advertised_pane(bridge_dir: Path) -> bool:
+    """
+    Stop the Claude pane named in *bridge_dir*'s ``tmux.json`` if it still runs.
+
+    A relaunch wipes ``tmux.json`` before it starts a new pane. When the pane it
+    names still has a live process (one this runner no longer tracks, such as a
+    pane left by another runner process for the same session), the relaunch
+    would run a second ``claude --resume`` beside it. This ends that pane
+    first: it marks the kill as Omnigent's own (see
+    :func:`pane_closed_by_omnigent`), kills its tmux session, then terminates
+    any pane process that ignored the hangup.
+
+    :param bridge_dir: Bridge directory path, e.g.
+        ``/tmp/omnigent/claude-native/<digest>``.
+    :returns: ``True`` when a live pane was found and stopped; ``False`` when
+        nothing is advertised or the advertised pane is already gone.
+    :raises RuntimeError: If ``tmux kill-session`` fails for a reason other
+        than a missing server or target.
+    """
+    import subprocess
+
+    info = read_tmux_target(bridge_dir)
+    if info is None:
+        return False
+    try:
+        probe = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                info["socket_path"],
+                "display-message",
+                "-p",
+                "-t",
+                info["tmux_target"],
+                "#{pane_dead}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False
+    # A dead pane kept by remain-on-exit still reports its old pid, which the
+    # system may since have handed to an unrelated process.
+    if probe.returncode != 0 or probe.stdout.strip() != "0":
+        return False
+    processes = _pane_process_tree(info["socket_path"], info["tmux_target"])
+    if not processes:
+        return False
+    private_dir = Path(info["socket_path"]).parent
+    marker = private_dir / _OMNIGENT_KILL_FILE
+    with contextlib.suppress(OSError):
+        marker.touch()
+    try:
+        _run_tmux(
+            info["socket_path"],
+            "kill-session",
+            "-t",
+            info["tmux_target"],
+            allow_missing_target=True,
+        )
+    except RuntimeError:
+        marker.unlink(missing_ok=True)
+        raise
+    _terminate_processes(processes)
+    return True
+
+
 def _pane_process_tree(socket_path: str, tmux_target: str) -> list[Any]:
     """
     Return a pane's leader process and all its descendants.
