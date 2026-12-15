@@ -22,16 +22,17 @@ import subprocess
 import threading
 import time
 from collections.abc import Collection
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
 import psutil
 
-from omnigent.host.daemon_lifecycle import _target_digest, daemon_registry_dir
+from omnigent.host.daemon_lifecycle import _target_digest, daemon_registry_dir, read_daemon_record
 from omnigent.inner._proc import _process_start_stamp
 from omnigent.native.owner_claim import current_boot_id
 from omnigent.update_check import source_install_commit
+from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -54,6 +55,8 @@ class RegisteredRunner:
     connect_marker: str | None
     # Commit of the code the runner loaded; ``None`` from a build that did not record it.
     commit: str | None = None
+    # Left by a daemon of this host under another server URL: its env still names that URL.
+    other_server: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,9 +90,10 @@ def loaded_commit() -> str | None:
 
 
 def is_stale_runner(entry: RegisteredRunner) -> bool:
-    """Whether *entry* runs another commit than this process, or one that was not recorded."""
+    """Whether *entry* runs another commit than this process, or one that was not recorded,
+    or was started for another server URL."""
     mine = loaded_commit()
-    return mine is not None and entry.commit != mine
+    return entry.other_server or (mine is not None and entry.commit != mine)
 
 
 def process_start_stamp(pid: int) -> float | None:
@@ -176,11 +180,35 @@ def adoptable_runners(snapshot: RegistrySnapshot | None) -> list[RegisteredRunne
     ]
 
 
+def moved_host_runners(path: Path, host_id: str) -> list[RegisteredRunner]:
+    """Runners that released daemons of *host_id* left under another server URL.
+
+    Registries are keyed by target, so moving a host to a new URL starts a new file and
+    the old file's runners would stay untracked: a stop finds no runner and a message
+    reaches the old runner, still bound to the old URL. Only a sibling file whose daemon
+    record names the same host counts.
+    """
+    wanted = normalize_uuid(host_id)
+    moved: list[RegisteredRunner] = []
+    for sibling in sorted(path.parent.glob("*.runners")):
+        if sibling == path:
+            continue
+        record = read_daemon_record(sibling.with_suffix(".json"))
+        if record is None or normalize_uuid(record.host_id) != wanted:
+            continue
+        moved += [
+            replace(entry, other_server=True)
+            for entry in adoptable_runners(read_registry(sibling))
+        ]
+    return moved
+
+
 class RunnerRegistry:
     """The registry of the running daemon. Safe to call from any thread."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, host_id: str | None = None) -> None:
         self.path = path
+        self._host_id = host_id
         self._lock = threading.Lock()
         self._owner = RegistryOwner(
             pid=os.getpid(),
@@ -199,6 +227,13 @@ class RunnerRegistry:
         """
         with self._lock:
             adopted = adoptable_runners(read_registry(self.path))
+            if self._host_id:
+                known = {entry.runner_id for entry in adopted}
+                adopted += [
+                    entry
+                    for entry in moved_host_runners(self.path, self._host_id)
+                    if entry.runner_id not in known
+                ]
             self._runners = {entry.runner_id: entry for entry in adopted}
             if self._write_locked():
                 return adopted

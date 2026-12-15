@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -113,10 +114,52 @@ def test_released_registry_is_adopted_by_the_next_daemon(tmp_path: Path, spawn_p
     assert other.poll() is None
 
 
+def test_runners_left_under_another_server_url_are_adopted_and_marked_stale(
+    tmp_path: Path, spawn_process
+) -> None:
+    host = uuid.uuid4().hex
+    old_path, new_path, foreign_path = (
+        tmp_path / f"{n}.runners" for n in ("old", "new", "foreign")
+    )
+    for name, host_id in (("old", host), ("foreign", uuid.uuid4().hex)):
+        (tmp_path / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    "pid": 1,
+                    "target": f"https://{name}",
+                    "mode": "server",
+                    "started_at": 1,
+                    "host_id": host_id,
+                }
+            )
+        )
+    daemon, other_daemon, mine, theirs = (spawn_process() for _ in range(4))
+    _write(
+        old_path, _owner(daemon, released=True), _runner("runner-moved", mine, tmp_path / "a.log")
+    )
+    _write(
+        foreign_path,
+        _owner(other_daemon, released=True),
+        _runner("runner-foreign", theirs, tmp_path / "b.log"),
+    )
+    _end(daemon)
+    _end(other_daemon)
+
+    adopted = RunnerRegistry(new_path, host_id=host).claim()
+
+    assert [(e.runner_id, e.other_server) for e in adopted] == [("runner-moved", True)]
+    assert runner_registry.is_stale_runner(adopted[0])
+    snapshot = read_registry(new_path)
+    assert snapshot is not None and list(snapshot.runners) == ["runner-moved"]
+    # The old file stays as it was: the runner's watchdog reads it to keep serving.
+    old = read_registry(old_path)
+    assert old is not None and list(old.runners) == ["runner-moved"] and old.owner.released
+
+
 def test_a_runner_entry_carries_the_commit_it_loaded(
     tmp_path: Path, spawn_process, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(runner_registry, "loaded_commit", lambda: "abc123def")
+    monkeypatch.setattr(runner_registry, "loaded_commit", lambda: "commit-under-test")
     runner = spawn_process()
     path = tmp_path / "target.runners"
     registry = RunnerRegistry(path)
@@ -125,7 +168,7 @@ def test_a_runner_entry_carries_the_commit_it_loaded(
     )
     snapshot = read_registry(path)
     assert snapshot is not None
-    assert snapshot.runners["runner_a"].commit == "abc123def"
+    assert snapshot.runners["runner_a"].commit == "commit-under-test"
 
 
 def test_unreleased_registry_is_not_adopted(tmp_path: Path, spawn_process) -> None:

@@ -1819,7 +1819,7 @@ class HostProcess:
         self._placement = placement or HostPlacement()
         # Runners on disk, so the next daemon for this target can adopt them.
         self._runner_registry = (
-            RunnerRegistry(runner_registry_path(lifecycle_lock.target))
+            RunnerRegistry(runner_registry_path(lifecycle_lock.target), host_id=identity.host_id)
             if lifecycle_lock is not None
             else None
         )
@@ -2828,6 +2828,12 @@ class HostProcess:
         self._adopted_runner_commits[entry.runner_id] = entry.commit
         if is_stale_runner(entry):
             self._stale_adopted_runner_ids.add(entry.runner_id)
+            if entry.other_server:
+                _logger.warning(
+                    "Adopted runner %s (session %s) was started for another server URL",
+                    entry.runner_id,
+                    entry.session_id,
+                )
             _logger.warning(
                 "Adopted runner %s (session %s) runs commit %s; this host runs %s",
                 entry.runner_id,
