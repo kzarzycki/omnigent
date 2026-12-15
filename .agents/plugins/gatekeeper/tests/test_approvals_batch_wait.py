@@ -13,6 +13,7 @@ from approvals_harness import (
     lands,  # noqa: F401
     loop_md,
 )
+from test_approvals import put_policy
 
 
 class Clock:
@@ -48,12 +49,10 @@ def checks_required(monkeypatch: pytest.MonkeyPatch, required: list[str]) -> Non
 
 
 def policy(lands: dict[str, Any], setting: str) -> None:
-    """The base's loop.md with `setting` (a section), committed to origin's main before any PR is opened."""
+    """The base's .gatekeeper.yml with `setting` (a section), committed to origin's main before any PR is opened."""
     work = lands["work"]
-    (work / "docs" / "agents" / "loop.md").write_text(
-        GITHUB_RULE.replace("```yaml\n", f"```yaml\n{setting}\n", 1)
-    )
-    git_in(work, "add", "docs")
+    put_policy(work, f"{setting}\n{GITHUB_RULE}")
+    git_in(work, "add", ".gatekeeper.yml")
     git_in(work, "commit", "-q", "-m", "policy")
     git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
     git_in(work, "fetch", "-q", "origin")

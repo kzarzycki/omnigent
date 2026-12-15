@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from approvals_harness import approvals
+from test_approvals import put_policy
 from test_approvals_affected_tests import worker  # noqa: F401
 from test_approvals_timeouts import checkout, policy_md, verb  # noqa: F401
 
@@ -20,9 +21,9 @@ def budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> dict[str, Any]:
-    """A worker whose policy sets a 10 minute `timeouts.run` and whose loop.md says `Gate: full`."""
-    (worker["repo"] / "docs" / "agents" / "gatekeeper.md").write_text(policy_md(RUN))
-    worker["set_loop"]("# Loop\n\nAffected tests: true\nGate: full\n")
+    """A worker whose .gatekeeper.yml sets a 10 minute `timeouts.run` and names no `checks.affected`, so its run is the
+    whole suite."""
+    put_policy(worker["repo"], policy_md(RUN))
     worker["commit"]("app.py", "x = 2\n")
     durations = tmp_path / "durations.json"
     monkeypatch.setenv("GATE_DURATIONS", str(durations))
@@ -47,7 +48,7 @@ def test_an_estimate_over_80_percent_fails_fast_naming_estimate_budget_and_cause
     err = capsys.readouterr().err
     assert code == approvals.TIMED_OUT and budget["ran"]() == []
     assert "estimate 8 minutes 20 seconds" in err and "`timeouts.run` (10 minutes)" in err
-    assert "`Gate: full` selects the whole suite" in err
+    assert ".gatekeeper.yml names no `checks.affected` selector, so the whole suite" in err
 
 
 def test_an_estimate_at_70_percent_runs(
@@ -72,9 +73,7 @@ def test_setup_and_workers_enter_the_estimate(
 def test_the_estimate_is_per_shard_where_shards_are_on(
     budget: dict[str, Any],
 ) -> None:
-    (budget["repo"] / "docs" / "agents" / "gatekeeper.md").write_text(
-        policy_md(RUN).replace("spec:", "select:\n  shards: 2\nspec:")
-    )
+    put_policy(budget["repo"], policy_md(RUN).replace("spec:", "select:\n  shards: 2\nspec:"))
     budget["record"](a=300, b=300, c=300, d=300)  # 1200 seconds: 600 a shard, over 480
     assert approvals.main(["affected-tests"]) == approvals.TIMED_OUT
     budget["record"](a=200, b=200, c=200, d=200)  # 400 a shard
@@ -157,11 +156,11 @@ def test_check_reports_a_workflow_timeout_out_of_step(checkout: Path) -> None:
 
 
 def test_check_reports_a_wall_clock_variable_and_a_hand_set_land_wait(checkout: Path) -> None:
-    (checkout / "docs" / "agents" / "loop.md").write_text(
-        "# Loop\n\nWall-clock variable: SELECT_SECONDS\n"
-    )
     (checkout / "mise.toml").write_text('[env]\nSELECT_SECONDS = "1800"\n')
-    (checkout / "docs" / "agents" / "gatekeeper.md").write_text(policy_md("land:\n  wait: 3h\n"))
+    put_policy(
+        checkout,
+        policy_md("land:\n  wait: 3h\n") + "checks:\n  wall_clock_variable: SELECT_SECONDS\n",
+    )
     code, out = verb("--check")
     assert code == 1
     assert "mise.toml: `SELECT_SECONDS` is 1800 seconds but `timeouts.run` makes it 3600" in out
@@ -169,8 +168,8 @@ def test_check_reports_a_wall_clock_variable_and_a_hand_set_land_wait(checkout: 
 
 
 def test_check_reports_a_nightly_whose_push_paths_differ_from_build_inputs(checkout: Path) -> None:
-    (checkout / "docs" / "agents" / "gatekeeper.md").write_text(
-        policy_md("select:\n  build_inputs:\n    - uv.lock\n    - pyproject.toml\n")
+    put_policy(
+        checkout, policy_md("select:\n  build_inputs:\n    - uv.lock\n    - pyproject.toml\n")
     )
     flows = checkout / ".github" / "workflows"
     flows.mkdir(parents=True)

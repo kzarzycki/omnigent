@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from approvals_harness import approvals
 
-NO_LAND = "# Loop facts\n\n## Settings\n\n```yaml\npractice:\n  spec: to-spec\n```\n"
+NO_LAND = "practice:\n  spec: to-spec\n"
 
 
 def test_a_cloud_land_on_a_merge_queue_base_needs_no_land_section(

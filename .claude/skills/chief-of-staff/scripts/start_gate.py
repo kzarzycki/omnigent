@@ -5,27 +5,27 @@
 # ///
 """The start gate: whether a lead for a repo may start on a host (SKILL.md, "Start gate").
 
-    start_gate.py check --repo <repo> --host <host> [--owner-requested] [--registry <name>] [--role <role>] [--agent <agent>]
+    start_gate.py check --repo <repo> --host <host> [--owner-requested] [--registry <name>] [--role <role>]
+                        [--agent <agent>] [--hosts-json <file>]
 
-Exit 0 allows the start; exit 1 refuses it and prints each reason; exit 2 is a bad values file.
-It reads ``hosts.table``, ``hosts.owner_requested_only``, ``hosts.owner_requested_except``, ``hosts.orchestration`` and ``managers``
-through ``cos_values``, and refuses:
+Exit 0 allows the start; exit 1 refuses it and prints each reason; exit 2 is a bad values file or a host
+registry that could not be read. It reads ``managers`` and ``server`` through ``cos_values`` and the host's
+``capabilities`` and ``placement`` from Omnigent's host registry (``GET /v1/hosts``, ``omnigent_hosts.py``):
+from ``--hosts-json`` (``{"hosts": [...]}``, what ``omnigent_agent.py hosts --json`` prints) when given, else from
+the setup's ``server``. It refuses:
 
-* a host in ``hosts.owner_requested_only`` when the start is not ``--owner-requested``: such a
-  host takes only starts the owner asked for, except for a repo whose
-  ``hosts.owner_requested_except`` row lists the host (a standing owner rule, no ask per start);
-* on ``hosts.orchestration``, any ``verifier`` role start, and any ``agy`` / ``antigravity``
-  start whose role is not ``manager``;
-* a host the table does not list for the repo, once the table has any row (except a ``manager``
-  start on ``hosts.orchestration``). A repo the table does not list at all is refused too
-  (ponytail: the epic leaves "absent repo" open; a table that names some repos is read as the
-  whole list). A setup with no table is not restricted here;
-* a repo in a manager's ``scope`` without that manager's registry (except a ``manager`` start):
-  the lead must be recorded in the registry the manager's supervisor follows, so ``--registry``
-  must name it.
+* a host whose ``placement`` is ``manual`` when the start is not ``--owner-requested``: such a host takes only
+  starts the owner asked for;
+* on a host whose ``capabilities`` include ``orchestration`` (where registries, reports and the coordinator
+  checkout live), any ``verifier`` role start, and any ``agy`` / ``antigravity`` start whose role is not a
+  manager's (``cos``, ``pm``, ``manager``);
+* a repo in a manager's ``scope`` without that manager's registry (except a manager start): the lead must be
+  recorded in the registry the manager's supervisor follows, so ``--registry`` must name it.
 
-The gate does not measure the host: the capacity check (``omnigent_agent.py capacity``) stays the
-one place that judges memory and CPU, and a setup with no table gets what it allows today.
+A setup with no ``server`` and no ``--hosts-json``, or a host the registry does not list, gets no host rule. The
+gate does not measure the host: the capacity check (``omnigent_agent.py capacity``) stays the one place that
+judges memory, CPU and ``max_load``. Which repo may run where is the repo's ``land.needs`` against the
+host's capabilities, judged by the gatekeeper and omnigent-agents, not here.
 Common options: ``--file`` (the values file), ``--home`` (the setup's home folder).
 """
 
@@ -34,9 +34,11 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cos_values
+import omnigent_hosts
 
 MANAGER_ROLES = ("cos", "pm", "manager")
 
@@ -51,10 +53,6 @@ def _is_manager(role: str | None) -> bool:
 
 def _is_verifier(role: str | None) -> bool:
     return _role_stem(role) == "verifier"
-
-
-def _hosts(v) -> list[str]:
-    return [v] if isinstance(v, str) else list(v or [])
 
 
 def _is_agy(agent: str | None) -> bool:
@@ -72,33 +70,29 @@ def refusals(
     registry: str | None = None,
     role: str | None = None,
     agent: str | None = None,
+    hosts: list[dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Every reason the start is refused; empty when it is allowed."""
+    """Every reason the start is refused; empty when it is allowed. ``hosts`` is the host registry's rows
+    (``omnigent_hosts.rows``), None when there is none to read."""
     out: list[str] = []
-    standing = _hosts(values.get("hosts.owner_requested_except").get(repo))
-    if (
-        host in values.get("hosts.owner_requested_only")
-        and not owner_requested
-        and host not in standing
-    ):
-        out.append(f"host {host} takes only starts the owner asked for (pass --owner-requested)")
-    orch = values.get("hosts.orchestration")
-    on_orch = bool(orch and host == orch)
     manager = _is_manager(role)
-    if on_orch:
-        if _is_verifier(role):
-            out.append(f"host {host} is the orchestration host: verifiers never start there")
-        elif _is_agy(agent) and not manager:
+    row = omnigent_hosts.find(hosts or [], host)
+    if row is not None:
+        if row["placement"] == "manual" and not owner_requested:
             out.append(
-                f"host {host} is the orchestration host: only a manager role may start an agy session there"
+                f"host {host} has placement: manual in Omnigent's host registry: it takes only starts"
+                " the owner asked for (pass --owner-requested)"
             )
-    table = values.get("hosts.table")
-    if table and not (on_orch and manager):
-        allowed = _hosts(table.get(repo))
-        if repo not in table:
-            out.append(f"repo {repo} is not in hosts.table")
-        elif host not in allowed:
-            out.append(f"host {host} is not allowed for {repo} (hosts.table: {', '.join(allowed)})")
+        if omnigent_hosts.ORCHESTRATION in row["capabilities"]:
+            if _is_verifier(role):
+                out.append(
+                    f"host {host} has the orchestration capability: verifiers never start there"
+                )
+            elif _is_agy(agent) and not manager:
+                out.append(
+                    f"host {host} has the orchestration capability: only a manager role may start"
+                    " an agy session there"
+                )
     if not manager:
         for m in values.get("managers"):
             if repo in m["scope"] and registry != m["registry"]:
@@ -110,7 +104,9 @@ def refusals(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Refuse a lead start the hosts table does not allow.")
+    ap = argparse.ArgumentParser(
+        description="Refuse a lead start the host registry or a manager's scope does not allow."
+    )
     ap.add_argument("--file", help="the values file")
     ap.add_argument("--home", help="the setup's home folder")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -121,13 +117,21 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--registry", help="the registry the lead will be recorded in")
     c.add_argument("--role", help="session role (e.g. lead, manager, verifier, worker)")
     c.add_argument("--agent", help="agent or harness name (e.g. antigravity-native-ui, agy)")
+    c.add_argument(
+        "--hosts-json",
+        help='host registry rows ({"hosts": [...]}, as omnigent_agent.py hosts --json prints);'
+        " default: read from the setup's server",
+    )
     a = ap.parse_args(argv)
     try:
         values = cos_values.load(a.file, home=a.home)
-    except cos_values.ValuesError as e:
+        hosts = omnigent_hosts.rows(values.get("server"), a.hosts_json)
+    except (cos_values.ValuesError, omnigent_hosts.HostsError) as e:
         print(f"start_gate: {e}", file=sys.stderr)
         return 2
-    why = refusals(values, a.repo, a.host, a.owner_requested, a.registry, a.role, a.agent)
+    why = refusals(
+        values, a.repo, a.host, a.owner_requested, a.registry, a.role, a.agent, hosts=hosts
+    )
     for r in why:
         print(f"REFUSED: {r}")
     if not why:

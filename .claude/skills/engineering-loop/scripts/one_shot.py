@@ -5,9 +5,9 @@
 # ///
 """One-shot verifier support (#2996): the deterministic steps around one Codex review of one bundle.
 
-    one_shot.py tier --head SHA [--base SHA] [--against REF] --policy gatekeeper.md --low-risk GLOB...   # gates only, or a review, and why
+    one_shot.py tier --head SHA [--base SHA] [--against REF] --policy .gatekeeper.yml --low-risk GLOB...   # gates only, or a review, and why
     one_shot.py plan --head SHA --verdicts FILE [--against REF]  # first pass, a delta pass (its base), or refused
-    one_shot.py bundle --head SHA --spec FILE --policy gatekeeper.md [--base SHA] [--against REF]
+    one_shot.py bundle --head SHA --spec FILE --policy .gatekeeper.yml [--base SHA] [--against REF]
                        [--rules FILE] [--nearby-from-git] [--max-diff-bytes N]
     one_shot.py verdict --json FILE --head SHA --family F --pass N --report FILE [--calls N --credits X]
                        # FILE is a report `approvals.py report` reads, or FILE.question (exit 3) when a check was not run
@@ -51,11 +51,11 @@ def _find_gatekeeper() -> Path:
     except SystemExit:
         here = Path(__file__).resolve().parents[1]
         sys.exit(
-            f"one_shot.py needs the `gatekeeper` skill and found none. It looked for a `gatekeeper` skill folder beside "
-            f"{here} (`<package>/skills/gatekeeper`, or `.agents/plugins/*/skills/gatekeeper`) and in "
-            "~/.claude/plugins/cache; a pack checkout counts only with AGENT_SKILLS_CHECKOUT=1. "
-            "Extract `gatekeeper/skills/gatekeeper` from the pack beside it, install the package that ships it, "
-            "or set AGENT_SKILLS_GATEKEEPER_DIR to that folder (or its scripts folder)."
+            f"one_shot.py needs the `gatekeeper` skill and found none. It looked in the tree it runs from, for a "
+            f"`gatekeeper` skill folder beside {here} (`<package>/skills/gatekeeper`, or "
+            "`.agents/plugins/*/skills/gatekeeper`), then in ~/.claude/plugins/cache. Extract "
+            "`gatekeeper/skills/gatekeeper` from the pack beside it, install the package that ships it, or set "
+            "AGENT_SKILLS_GATEKEEPER_DIR to that folder (or its scripts folder)."
         )
 
 
@@ -77,7 +77,7 @@ GATE_CONFIG = (
     ".coveragerc",
     "ruff.toml",
     ".mergify.yml",
-    "docs/agents/gatekeeper.md",
+    ".gatekeeper.yml",
     "tools/affected_tests.py",
 )
 PRIORITY = {"P0": "blocker", "P1": "major", "P2": "minor", "P3": "minor"}

@@ -793,9 +793,10 @@ def run_guardian(args: argparse.Namespace) -> int:
             else:  # uncontended: still show the gate lock, which wait-for keys a gate run's stall limit on (#3208)
                 safe_append_log(log_path, f"lock {lock_path}\nlocked\n")
 
-        # Once the job is about to launch, ignore SIGTERM in the guardian so a stray signal
-        # never releases the lock while the job's group is still alive.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # Once the job is about to launch, a stray SIGTERM to the guardian does nothing, so it never
+        # releases the lock while the job's group is still alive. A handler, not SIG_IGN: an ignored
+        # signal stays ignored across exec, so the job and all it starts would ignore SIGTERM (#3867).
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
 
         job_env = {**os.environ, JOB_ID_ENV: job_id}
         try:

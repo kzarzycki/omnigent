@@ -59,7 +59,7 @@ def test_a_pr_that_becomes_unlandable_during_the_batch_wait_is_refused_not_waiti
             lands["pulls"][8]["reviews"]["nodes"] = []
 
     clock.tick = turn
-    code, lines = lands["land"]("8", "--json")
+    code, lines = lands["land"]("8", "--all", "--json")
     assert code == 1, lines
     found = line_of(lines, 8)
     assert (found["state"], found["cause"]) == ("refused", cause)

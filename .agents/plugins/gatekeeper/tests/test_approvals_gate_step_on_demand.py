@@ -16,7 +16,7 @@ name, runs = sys.argv[1], pathlib.Path(sys.argv[2])
 runs.open("a").write(name + "\\n")
 sys.exit(1 if (runs.parent / f"fail-{name}").exists() else 0)
 """
-POLICY = "docs/agents/gatekeeper.md"
+POLICY = ".gatekeeper.yml"
 
 
 def policy(commands: dict[str, str], extra: str = "") -> str:
@@ -196,7 +196,10 @@ def test_a_step_named_outside_gate_steps_or_without_record_alone_is_refused(
 ) -> None:
     assert approvals.main(["local-ci", "--record", "--step", "refernce"]) == 1
     said = capsys.readouterr().out
-    assert "local-ci --step refernce: loop.md's `gate_steps` has no step of that name" in said
+    assert (
+        "local-ci --step refernce: .gatekeeper.yml's `checks.steps` has no step of that name"
+        in said
+    )
     assert "(its steps: lint, unit, reference)" in said
     for argv in (["local-ci", "7", "--step", "reference"], ["local-ci", "--record", "--rerun"]):
         argv = argv if "--step" in argv else [*argv, "--step", "reference"]

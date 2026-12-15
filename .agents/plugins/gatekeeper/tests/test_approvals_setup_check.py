@@ -9,7 +9,7 @@ import pytest
 from approvals_harness import approvals, gatekeeper_md, git_in
 
 BULLETS = "# Gatekeeper\n\n## Policy\n\n- spec: auto unless risk\n- merge: auto unless risk\n"
-FENCED = gatekeeper_md("spec:\n  auto: true\n")
+YAML_POLICY = gatekeeper_md("spec:\n  auto: true\n")
 UV_TASK = '[tasks."loop:approvals"]\nrun = "uv run .agents/skills/engineering-loop/scripts/approvals.py check merge"\n'
 BARE_TASK = UV_TASK.replace("uv run", "python3")
 WORKFLOW = """name: approvals
@@ -50,7 +50,7 @@ def repo_with(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, 
     return repo
 
 
-POLICY = "docs/agents/gatekeeper.md"
+POLICY = ".gatekeeper.yml"
 
 
 def run_setup(capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
@@ -59,15 +59,15 @@ def run_setup(capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
     return code, capsys.readouterr().out
 
 
-def test_a_bullet_policy_fails_the_check_and_names_the_fix(
+def test_a_bullet_policy_fails_the_check_naming_the_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """.gatekeeper.yml is pure YAML: an old Markdown policy there is refused, not read as one without rules."""
     repo = repo_with(tmp_path, monkeypatch, {POLICY: BULLETS, "mise.toml": UV_TASK})
     code, out = run_setup(capsys)
     assert code == 1
-    assert "docs/agents/gatekeeper.md" in out and "fenced yaml block under ## Policy" in out
-    assert "before the pin bump" in out
-    (repo / POLICY).write_text(FENCED)
+    assert "in .gatekeeper.yml:\n  .gatekeeper.yml is not YAML sections of `key: value`" in out
+    (repo / POLICY).write_text(YAML_POLICY)
     assert run_setup(capsys)[0] == 0
 
 
@@ -76,13 +76,13 @@ def test_a_bullet_policy_does_not_hide_a_bare_python_task(
 ) -> None:
     repo_with(tmp_path, monkeypatch, {POLICY: BULLETS, "mise.toml": BARE_TASK})
     code, out = run_setup(capsys)
-    assert code == 1 and "fenced yaml block" in out and "mise.toml:2" in out
+    assert code == 1 and ".gatekeeper.yml is not YAML" in out and "mise.toml:2" in out
 
 
 def test_a_bare_python_task_fails_the_check_until_it_runs_with_uv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": BARE_TASK})
+    repo = repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": BARE_TASK})
     code, out = run_setup(capsys)
     assert code == 1 and "mise.toml:2" in out
     (repo / "mise.toml").write_text(UV_TASK)
@@ -107,7 +107,7 @@ def test_a_bare_python_step_in_any_mise_form_fails_the_check(
     path: str,
     text: str,
 ) -> None:
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, path: text})
+    repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, path: text})
     code, out = run_setup(capsys)
     assert code == 1 and path in out
 
@@ -120,7 +120,7 @@ def test_a_workflow_that_installs_no_uv_fails_the_check_until_it_does(
     setting: str,
 ) -> None:
     repo = repo_with(
-        tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": UV_TASK, FLOW: WORKFLOW % setting}
+        tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": UV_TASK, FLOW: WORKFLOW % setting}
     )
     code, out = run_setup(capsys)
     assert code == 1 and "job `approvals`" in out
@@ -134,7 +134,7 @@ def test_a_task_that_reaches_a_pack_script_through_another_task_counts(
     repo_with(
         tmp_path,
         monkeypatch,
-        {POLICY: FENCED, "mise.toml": VIA_TASK, FLOW: PACK_TASK_FLOW % "install: false"},
+        {POLICY: YAML_POLICY, "mise.toml": VIA_TASK, FLOW: PACK_TASK_FLOW % "install: false"},
     )
     code, out = run_setup(capsys)
     assert code == 1 and "job `approvals`" in out
@@ -147,7 +147,7 @@ def test_a_job_that_installs_uv_another_way_passes(
     flow = (WORKFLOW % "install: false").replace(
         "      - run: mise run", f"      {step}\n      - run: mise run"
     )
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": UV_TASK, FLOW: flow})
+    repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": UV_TASK, FLOW: flow})
     assert run_setup(capsys)[0] == 0
 
 
@@ -155,7 +155,7 @@ def test_a_job_that_only_says_check_is_not_a_pack_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     flow = (WORKFLOW % "install: false").replace("mise run loop:approvals merge 1", "cargo check")
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": VIA_TASK, FLOW: flow})
+    repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": VIA_TASK, FLOW: flow})
     assert run_setup(capsys)[0] == 0
 
 
@@ -164,7 +164,9 @@ def test_a_file_task_is_named_by_its_path(
 ) -> None:
     body = "#!/bin/sh\nuv run .agents/skills/engineering-loop/scripts/approvals.py check merge\n"
     flow = (WORKFLOW % "install: false").replace("loop:approvals", "ci:approve")
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, ".mise/tasks/ci/approve": body, FLOW: flow})
+    repo_with(
+        tmp_path, monkeypatch, {POLICY: YAML_POLICY, ".mise/tasks/ci/approve": body, FLOW: flow}
+    )
     code, out = run_setup(capsys)
     assert code == 1 and "job `approvals`" in out
 
@@ -175,7 +177,7 @@ def test_a_mise_run_of_another_task_does_not_make_a_later_step_a_pack_task(
     flow = (WORKFLOW % "install: false").replace(
         "mise run loop:approvals merge 1", "mise run lint\n      - run: cargo check"
     )
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": VIA_TASK, FLOW: flow})
+    repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": VIA_TASK, FLOW: flow})
     assert run_setup(capsys)[0] == 0
 
 
@@ -187,7 +189,9 @@ def test_a_mise_run_of_another_task_before_a_shell_operator_is_not_a_pack_task(
         "mise run loop:approvals merge 1", "mise run lint && cargo check"
     )
     ci = '[tasks.ci]\nrun = "mise run lint && cargo check"\n'
-    repo = repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": VIA_TASK, FLOW: flow})
+    repo = repo_with(
+        tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": VIA_TASK, FLOW: flow}
+    )
     assert run_setup(capsys)[0] == 0
     (repo / "mise.toml").write_text(VIA_TASK + ci)
     (repo / FLOW).write_text((WORKFLOW % "install: false").replace("loop:approvals merge 1", "ci"))
@@ -198,7 +202,7 @@ def test_check_setup_refuses_on_a_python_without_tomllib_and_names_the_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setitem(sys.modules, "tomllib", None)  # `import tomllib` then raises ImportError
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": UV_TASK})
+    repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": UV_TASK})
     code, out = run_setup(capsys)
     assert code == 1 and "Python 3.11" in out and "uv run --python '>=3.11'" in out
 
@@ -208,5 +212,5 @@ def test_a_task_whose_run_is_a_list_is_read_line_by_line(
 ) -> None:
     ci = '[tasks.ci]\nrun = ["mise run fmt", "cargo check"]\n'
     flow = (WORKFLOW % "install: false").replace("loop:approvals merge 1", "ci")
-    repo_with(tmp_path, monkeypatch, {POLICY: FENCED, "mise.toml": VIA_TASK + ci, FLOW: flow})
+    repo_with(tmp_path, monkeypatch, {POLICY: YAML_POLICY, "mise.toml": VIA_TASK + ci, FLOW: flow})
     assert run_setup(capsys)[0] == 0

@@ -45,7 +45,7 @@ def test_heavy_slot_repeats_its_waiting_line_while_it_waits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, land: bool
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(approvals, "machine_file", lambda: tmp_path / "loop.local.yml")  # none
     monkeypatch.setenv("GATE_SLOTS", "1")
     monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
     monkeypatch.setattr(approvals, "SLOT_SAY_SECONDS", 0.3)
@@ -58,7 +58,7 @@ def test_heavy_slot_repeats_its_waiting_line_while_it_waits(
 
 def test_a_free_slot_says_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(approvals, "machine_file", lambda: tmp_path / "loop.local.yml")  # none
     monkeypatch.delenv(approvals.SLOT_HELD, raising=False)
     out = io.StringIO()
     with approvals.heavy_slot("gate", out):
