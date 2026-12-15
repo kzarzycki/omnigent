@@ -111,8 +111,8 @@ def test_terminal_env_drops_non_allowlisted_and_ambient_secrets() -> None:
     disallowed source env.
     """
     source_env = {
-        "ANTHROPIC_API_KEY": "sk-should-not-leak",
-        "AWS_SECRET_ACCESS_KEY": "should-not-leak",
+        "ANTHROPIC_API_KEY": "sk-should-not-leak",  # pragma: allowlist secret
+        "AWS_SECRET_ACCESS_KEY": "should-not-leak",  # pragma: allowlist secret
         "RANDOM_EXPORT": "nope",
     }
     env = build_kiro_native_terminal_env("sess-3", source_env=source_env)
@@ -120,8 +120,13 @@ def test_terminal_env_drops_non_allowlisted_and_ambient_secrets() -> None:
     assert "AWS_SECRET_ACCESS_KEY" not in env
     assert "RANDOM_EXPORT" not in env
     # Nothing from the (all-disallowed) source env survives — only the harness's
-    # own injected vars remain.
-    assert set(env) == {KIRO_NATIVE_BRIDGE_DIR_ENV_VAR, KIRO_ACP_RECORD_PATH_ENV_VAR}
+    # own injected vars and session identity remain.
+    assert set(env) == {
+        KIRO_NATIVE_BRIDGE_DIR_ENV_VAR,
+        KIRO_ACP_RECORD_PATH_ENV_VAR,
+        "OMNIGENT_SESSION_ID",
+    }
+    assert env["OMNIGENT_SESSION_ID"] == "sess-3"
 
 
 def test_terminal_env_drops_empty_allowlisted_var() -> None:

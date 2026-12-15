@@ -58,7 +58,12 @@ import httpx
 from fastapi.responses import JSONResponse, Response
 
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
-from omnigent.debug_logging import StageTimings, debug_event, runner_primary_session_id
+from omnigent.debug_logging import (
+    StageTimings,
+    build_session_identity_env,
+    debug_event,
+    runner_primary_session_id,
+)
 from omnigent.entities.session_resources import (
     SessionResourceView,
     session_resource_view_to_dict,
@@ -11469,6 +11474,34 @@ def _typed_spawn_env(value: object) -> dict[str, str]:
 
 
 async def _resolve_native_spawn_env(
+    harness_name: str,
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient,
+    optional_labels: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    """Build the spawn env for a native harness, plus the session's own identity.
+
+    Adds ``OMNIGENT_SESSION_ID`` / ``OMNIGENT_SESSION_URL`` for *session_id*, so a
+    child session in a shared runner gets its own rather than the primary's
+    (``OMNIGENT_RUNNER_PRIMARY_SESSION_ID`` is untouched). See
+    :func:`_resolve_native_spawn_env_base` for the rest.
+    """
+    env = await _resolve_native_spawn_env_base(
+        harness_name,
+        session_id,
+        server_client=server_client,
+        optional_labels=optional_labels,
+    )
+    if env is None:
+        return None
+    return {
+        **env,
+        **build_session_identity_env(session_id, os.environ.get("RUNNER_SERVER_URL")),
+    }
+
+
+async def _resolve_native_spawn_env_base(
     harness_name: str,
     session_id: str,
     *,

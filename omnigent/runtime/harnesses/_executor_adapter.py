@@ -24,7 +24,7 @@ from typing import Any
 
 from fastapi import Response
 
-from omnigent.debug_logging import phase_scope
+from omnigent.debug_logging import current_session_id_scope, phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
@@ -431,6 +431,8 @@ class ExecutorAdapter(HarnessApp):
                     _logger.debug("trace_context_for_response unavailable", exc_info=True)
             with (
                 session_scope(turn_session_id),
+                # Executors build their agent env in this scope; it names the session itself.
+                current_session_id_scope(ctx.session_id or current_session_id()),
                 phase_scope(ErrorPhase.TURN),
                 trace_cm,
                 input_delivery_scope(input_identity, response_id=ctx.response_id),
