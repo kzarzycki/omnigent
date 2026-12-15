@@ -632,10 +632,12 @@ def test_host_enable_keep_runners_on_restart(
     assert events == expected_events
 
 
+@pytest.mark.parametrize("previous_server", ["https://old.example.com", None])
 @pytest.mark.parametrize("keep_runners", [True, False])
 def test_host_enable_stops_previous_service_target_on_server_url_change(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    previous_server: str | None,
     keep_runners: bool,
 ) -> None:
     """``host enable --server <new>`` stops the previously installed service's daemon record."""
@@ -653,7 +655,7 @@ def test_host_enable_stops_previous_service_target_on_server_url_change(
         label=service_path.name,
         log_path=None,
     )
-    old_target = "https://old.example.com"
+    old_target = cli_module._normalize_daemon_target(previous_server)
     new_target = "https://new.example.com"
     events: list[tuple[str, str]] = []
 
@@ -695,7 +697,7 @@ def test_host_enable_stops_previous_service_target_on_server_url_change(
     )
     monkeypatch.setattr(
         "omnigent.host.service.installed_user_host_service",
-        lambda: (host_service, old_target),
+        lambda: (host_service, previous_server),
     )
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
