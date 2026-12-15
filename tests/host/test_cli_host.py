@@ -339,6 +339,7 @@ def test_host_enable_subcommand_installs_user_service(
         "omnigent.cli._build_host_daemon_env",
         lambda *, server_url: {"HOME": str(tmp_path)},
     )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
     result = CliRunner().invoke(cli, ["host", "enable", "--server", ""])
@@ -420,6 +421,7 @@ def test_host_enable_lets_running_turns_finish_before_replacing_the_host(
         "omnigent.cli._build_host_daemon_env",
         lambda *, server_url: {"HOME": str(tmp_path)},
     )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
     result = CliRunner().invoke(cli, ["host", "enable", "--server", target, *args])
@@ -463,6 +465,7 @@ def test_host_enable_does_not_wait_on_a_dead_daemon(
         lambda *, server_url: {"HOME": str(tmp_path)},
     )
     service_path = tmp_path / "omnigent-host.service"
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr(
         "omnigent.host.service.enable_user_host_service",
         lambda server_url, *, environment: HostService(
@@ -620,6 +623,7 @@ def test_host_enable_keep_runners_on_restart(
     monkeypatch.setattr(
         "omnigent.host.service._service_for_current_platform", lambda: host_service
     )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
     result = CliRunner().invoke(cli, ["host", "enable", "--server", target])
