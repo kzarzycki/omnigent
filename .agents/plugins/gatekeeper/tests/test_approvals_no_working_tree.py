@@ -14,9 +14,9 @@ from approvals_harness import (
     lands,  # noqa: F401
 )
 
-LOOP = "docs/agents/loop.md"
+LOOP = ".gatekeeper.yml"
 REAL = approvals.judge_with_base  # the shared fixtures replace it per test
-MARK = "<!-- origin's main -->"
+MARK = "# origin's main"
 
 
 @pytest.fixture
@@ -87,7 +87,7 @@ def test_the_base_comparison_reads_the_policy_as_the_run_does(
     """Into the default branch, no drift by construction; into another base, its own files still judge."""
     assert approvals.base_drift("main") == []
     work = launch["work"]
-    (work / LOOP).write_text((work / LOOP).read_text() + "\na release branch's own rule\n")
+    (work / LOOP).write_text((work / LOOP).read_text() + "\n# a release branch's own rule\n")
     git_in(work, "commit", "-qam", "release rules")
     git_in(work, "push", "-q", "origin", "HEAD:refs/heads/release")
     git_in(
@@ -182,7 +182,7 @@ def push_policy_change(launch: dict[str, Any], text: str) -> None:
 def test_the_policy_is_origins_now_not_the_clones_last_fetched_copy(
     launch: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    push_policy_change(launch, "<!-- changed after the clone -->")
+    push_policy_change(launch, "# changed after the clone")
     monkeypatch.chdir(launch["here"])
     approvals.policy_ref.cache_clear()
     assert "changed after the clone" in (approvals.project()[1] or "")
@@ -196,7 +196,7 @@ def test_land_judges_by_the_policy_pushed_since_the_clone(
     launch: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launch["open"](7, {"7.txt": "7\n"})
-    push_policy_change(launch, "<!-- pre_land added -->")
+    push_policy_change(launch, "# pre_land added")
     monkeypatch.chdir(launch["here"])
     approvals.policy_ref.cache_clear()
     real = approvals.settings
@@ -241,7 +241,7 @@ def push_base(launch: dict[str, Any], name: str) -> None:
     """A stacked PR's base branch, created on origin after the launch clone was made, with a rule of its own."""
     work = launch["work"]
     git_in(work, "switch", "-q", "--detach", "origin/main")
-    (work / LOOP).write_text((work / LOOP).read_text() + f"\n<!-- {name}'s own rule -->\n")
+    (work / LOOP).write_text((work / LOOP).read_text() + f"\n# {name}'s own rule\n")
     git_in(work, "commit", "-qam", f"{name} rules")
     git_in(work, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
 

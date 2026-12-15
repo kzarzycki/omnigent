@@ -9,7 +9,7 @@
     uv run factory.py [--home <setup>] --once   # collect once, print the JSON
     uv run factory.py --check                   # offline self-check of the stage rules
 
-The setup's cos-values.yml names the Omnigent `server`, the `board` and the `dashboard.*` keys: the repos and
+The setup's cos.yml names the Omnigent `server`, the `board` and the `dashboard.*` keys: the repos and
 their short names, older names and Omnigent project ids that map to them, words kept off the page, Prometheus
 (optional) and the address it binds. A setup whose titles name private repos keeps the default 127.0.0.1.
 
@@ -53,7 +53,7 @@ SECRET = re.compile(r"\b(gh[pousr]_|github_pat_|sk-|xox[bpa]-|eyJ|AKIA)[A-Za-z0-
 
 
 def configure(values):
-    """Read the setup's `server`, `board` and `dashboard.*` values (cos-values.yml) into the module."""
+    """Read the setup's `server`, `board` and `dashboard.*` values (cos.yml) into the module."""
     global SERVER, LINK, PROM, BOARD, REPOS, PROJECTS, ALIASES, PRIVATE
     SERVER = (values.get("server") or os.environ.get("RUNNER_SERVER_URL") or "").rstrip("/")
     PROM = (values.get("dashboard.prometheus") or "").rstrip("/") or None
@@ -1266,9 +1266,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description="Factory Dashboard: serve the page, collect once, or run the offline self-check."
     )
-    p.add_argument(
-        "--file", help="the values file (default: $COS_VALUES, else cos-values.yml in --home)"
-    )
+    p.add_argument("--file", help="the values file (default: $COS_VALUES, else cos.yml in --home)")
     p.add_argument("--home", help="the setup's home folder (default: the current folder)")
     p.add_argument("--once", action="store_true", help="collect once and print the JSON")
     p.add_argument("--check", action="store_true", help="offline self-check of the stage rules")
@@ -1281,7 +1279,7 @@ def main(argv=None):
         sys.exit(f"error: {e}")
     configure(values)
     if not SERVER or not REPOS:
-        sys.exit("factory.py needs `server` and `dashboard.repos` in the setup's cos-values.yml")
+        sys.exit("factory.py needs `server` and `dashboard.repos` in the setup's cos.yml")
     # a missing omnigent-agents skill exits here with its message, not later inside the collector thread,
     # where the SystemExit would end the thread silently and leave an empty page
     import cos_page  # noqa: F401

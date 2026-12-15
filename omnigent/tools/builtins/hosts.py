@@ -24,7 +24,9 @@ class SysHostListTool(Tool):
             "harnesses, capabilities (tags), placement ('auto' or 'manual'), max_load, version, "
             "commit, live CPU/memory resources, running_sessions_count, and server "
             "orchestration/placement policy. "
-            "Optionally filter by status ('online', 'offline', or 'all')."
+            "Optionally filter by status ('online', 'offline', or 'all'), or pass "
+            "online_only true as a shorthand for status 'online'. Pass compact true to omit "
+            "each host's configured_harnesses map when you only need fleet state."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -43,6 +45,20 @@ class SysHostListTool(Tool):
                             "description": (
                                 "Filter hosts by status: 'online', 'offline', or 'all' "
                                 "(default 'all')."
+                            ),
+                        },
+                        "online_only": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: list only online hosts, the same as status "
+                                "'online'. Defaults to false."
+                            ),
+                        },
+                        "compact": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: omit each host's configured_harnesses map, the "
+                                "bulk of a host row. Defaults to false."
                             ),
                         },
                     },

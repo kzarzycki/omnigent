@@ -1,19 +1,19 @@
 
 [tasks."ci:narrowed"]
-description = "Says in CI's step output whether a PR or a push runs the narrowed check: loop.md names an `Affected tests:` command and not `Gate: full`, as the pack reads it."
+description = "Says in CI's step output whether a PR or a push runs the narrowed check: .gatekeeper.yml sets `checks.affected`, as the pack reads it."
 # The pack's own reader (gatekeeper.py narrowing) judges the text, so the grammar is the pack's. It runs under
 # uv with the dependencies the pack declares in its script header (it imports PyYAML, which a bare python3 may lack).
-# A PR reads loop.md from its base (HEAD^1, the first parent of the merge commit CI checks out), so a PR cannot loosen
+# A PR reads .gatekeeper.yml from its base (HEAD^1, the first parent of the merge commit CI checks out), so a PR cannot loosen
 # its own gate; a push to the default branch reads the working tree. A file the base lacks or an event that never narrows is
 # not narrowed and says nothing; a pack that cannot answer is not narrowed either, with a warning that names why.
 run = '''
 narrowed=false
 case "${GITHUB_EVENT_NAME:-}" in
-  pull_request) loop="$(git show HEAD^1:docs/agents/loop.md 2>/dev/null)" || loop="" ;;
-  push) loop="$(cat docs/agents/loop.md 2>/dev/null)" || loop="" ;;
+  pull_request) loop="$(git show HEAD^1:.gatekeeper.yml 2>/dev/null)" || loop="" ;;
+  push) loop="$(cat .gatekeeper.yml 2>/dev/null)" || loop="" ;;
   *) loop="" ;;
 esac
-scripts=.agents/skills/gatekeeper/scripts
+scripts=.agents/plugins/gatekeeper/skills/gatekeeper/scripts
 if [ -n "$loop" ]; then
   probe="$(mktemp -d)/probe.py"
   { sed -n '/^# \/\/\/ script$/,/^# \/\/\/$/p' "$scripts/gatekeeper.py" 2>/dev/null
@@ -28,7 +28,7 @@ PY
   if answer="$(printf '%s\n' "$loop" | uv run -q --script "$probe" "$PWD/$scripts" 2>"$probe.err")"; then
     [ "$answer" = narrowed ] && narrowed=true
   else
-    echo "::warning::ci:narrowed ran the full check: the pack's loop.md reader failed: $(tail -n 3 "$probe.err" | tr '\n' ' ')" >&2
+    echo "::warning::ci:narrowed ran the full check: the pack's .gatekeeper.yml reader failed: $(tail -n 3 "$probe.err" | tr '\n' ' ')" >&2
   fi
 fi
 echo "narrowed=$narrowed"
@@ -128,7 +128,7 @@ flag "--dry-run" help="Print the checks the ruleset would require and what label
 # The ruleset requires the `loop:approvals` status by name: rename it, update the ruleset, rerun this.
 run = '''
 command -v gh >/dev/null || { echo "error: gh is required; install the GitHub CLI and run 'gh auth login'" >&2; exit 127; }
-# The labels are the pack's: labels.py is their one definition, read from docs/agents/issue-tracker.md.
+# The labels are the pack's: labels.py is their one definition, read from .gatekeeper.yml's `tracker` section.
 # ponytail: the path is the codex target's copy; without codex, point it at .claude/skills.
 labels=.agents/skills/github-tracker/scripts/labels.py
 # Checked before any write, so a missing skill never leaves the ruleset applied and the labels not.

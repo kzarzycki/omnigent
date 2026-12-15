@@ -28,6 +28,7 @@ from approvals_harness import (
     verdict_on,
     writers,  # noqa: F401
 )
+from test_approvals import put_policy
 
 SCOPED = loop_md(
     "spec:\n  auto:\n    - bug\n    - paths:\n        - mise.toml\n        - docs/agents/**\n"
@@ -298,7 +299,7 @@ def test_land_lands_a_spec_paths_pr_inside_the_paths_and_refuses_one_crossing_th
     crossing: tuple[str, str, str | None],
     outside: str,
 ) -> None:
-    (lands["work"] / "docs" / "agents" / "loop.md").write_text(SCOPED)
+    put_policy(lands["work"], SCOPED)
     git_in(lands["work"], "add", "-A")
     git_in(lands["work"], "commit", "-qm", "the paths policy")
     git_in(lands["work"], "push", "-q", "origin", "HEAD:refs/heads/main")
@@ -318,7 +319,7 @@ def test_land_lands_a_spec_paths_pr_inside_the_paths_and_refuses_one_crossing_th
     changes(lands["pulls"][7], INSIDE)
     changes(lands["pulls"][8], INSIDE, crossing)
     renames["old"] = {crossing[0]: crossing[2]} if crossing[2] else {}
-    code, lines = lands["land"]("8")
+    code, lines = lands["land"]("8", "--all")
     assert code == 1
     assert (
         "#108: its spec is the owner's to approve, though it carries `spec:paths`, since the PR changes"
@@ -343,7 +344,7 @@ def test_a_paths_term_off_its_shape_is_refused_naming_the_key(term: str) -> None
     with pytest.raises(approvals.Refused) as raised:
         approvals.settings(loop_md(f"spec:\n  auto:\n{term}"))
     assert str(raised.value).startswith(
-        "loop.md's `spec.auto` term must be `paths`, a list of globs"
+        ".gatekeeper.yml's `spec.auto` term must be `paths`, a list of globs"
     )
 
 

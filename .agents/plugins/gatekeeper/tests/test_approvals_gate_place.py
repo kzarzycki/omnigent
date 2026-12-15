@@ -34,7 +34,6 @@ def agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(approvals, "agent_script", lambda: script)
     monkeypatch.setattr(approvals, "toplevel", lambda: tmp_path)
     monkeypatch.setattr(approvals, "project", lambda **kw: (None, "loop"))
-    monkeypatch.setattr(approvals, "settings", lambda loop: {"gate_exclude_hosts": ["node-keep"]})
     monkeypatch.setattr(sys, "argv", [str(tmp_path / "approvals.py")])
     return calls
 
@@ -46,7 +45,9 @@ def test_a_host_with_a_free_slot_runs_the_gate_and_its_exit_code_is_returned(
     code = approvals.placed_gate(["local-ci", "--record", "--place"])
     assert code == 7
     chooser, run = agent.read_text().splitlines()
-    assert chooser == "gate-host --exclude=node-keep"  # the policy's list reaches the chooser
+    assert (
+        chooser == "gate-host"
+    )  # the chooser picks by each host's capabilities: the repo names no host (#4040)
     assert run.startswith("gate-run --host node-b --checkout ")
     assert run.endswith(
         "-- uv run approvals.py local-ci --record"

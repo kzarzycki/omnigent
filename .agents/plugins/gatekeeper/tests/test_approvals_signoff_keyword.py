@@ -21,6 +21,7 @@ from approvals_harness import (
     lands,  # noqa: F401
     pull,
 )
+from test_approvals import put_policy
 
 RULE = "labels:\n  - area:web\npaths:\n  - app/**\n"
 SIGNED = add(LOOP, "signoff", RULE)
@@ -42,10 +43,13 @@ def linking(
 def test_land_of_a_pr_closing_a_signoff_issue_prints_the_line_and_exits_1(
     lands: dict[str, Any],
 ) -> None:
-    (lands["work"] / "docs" / "agents" / "loop.md").write_text(add(GITHUB_RULE, "signoff", RULE))
+    put_policy(lands["work"], add(GITHUB_RULE, "signoff", RULE))
     lands["open"](5, {"5.txt": "5\n"}, body="Closes #105\n\n## Evidence\n\nlog line\n")
     code, lines = lands["land"]("5")
-    assert (code, lines) == (1, [CLOSED])
+    assert (code, lines) == (
+        1,
+        [f"PR #5: {CLOSED}"],
+    )  # land names the PR each line is about (#3834)
     assert lands["merged"]() == []
 
 
@@ -148,9 +152,7 @@ def test_a_pre_land_refusal_prints_the_checks_last_lines_on_every_land(
     git_in(work, "push", "-q", "origin", "HEAD:main")
     git_in(work, "fetch", "-q", "origin")
     command = shlex.join([sys.executable, "check.py"])
-    (work / "docs" / "agents" / "loop.md").write_text(
-        add(GITHUB_RULE, "loop", f"pre_land: {command}\n")
-    )
+    put_policy(work, add(GITHUB_RULE, "loop", f"pre_land: {command}\n"))
     lands["open"](8, {"8.txt": "8\n"})
     for _ in range(2):
         code, lines = lands["land"]("8")

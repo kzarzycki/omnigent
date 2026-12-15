@@ -19,8 +19,8 @@ def test_a_ready_pr_carrying_needs_owner_is_no_candidate_for_land_and_check_merg
 ) -> None:
     lands["open"](7, {"7.txt": "7\n"}, labels=("needs-owner",))
     lands["open"](8, {"8.txt": "8\n"})
-    # the batch: another PR's land takes #8 and leaves the held #7
-    code, lines = lands["land"]("8")
+    # the batch: another PR's land with --all takes #8 and leaves the held #7
+    code, lines = lands["land"]("8", "--all")
     assert code == 0, lines
     assert HELD in lines
     assert lands["merged"]() == ["8"]

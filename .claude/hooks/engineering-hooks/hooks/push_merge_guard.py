@@ -8,8 +8,8 @@ engineering-loop's lead.md says a lead merges ``origin/main`` into its PR only w
 conflict, since the merge changes the head, voids the verifier's verdict on it and costs another pass,
 and ``land`` merges each head onto main itself. A lead read that and did it anyway, so this is the check
 in code. It reads the tool call's JSON on stdin and refuses (exit 2, the reason on stderr, as Claude
-Code's PreToolUse contract takes it) a ``git push`` run inside a loop repo (one with
-``docs/agents/loop.md``) when either:
+Code's PreToolUse contract takes it) a ``git push`` run inside a gated repo (one with
+``.gatekeeper.yml`` at its root) when either:
 
 - the checked-out HEAD is a merge of two parents, the second reachable from the base
   (``base_ref``: origin's default branch) and the first not, and the first parent merges cleanly
@@ -35,7 +35,16 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from heavy_run_guard import SHELL_DEPTH, loop_repo, repo_root, segments, shell_string, strip_leading
+from heavy_run_guard import (
+    SHELL_DEPTH,
+    gated_repo,
+    legacy_gated_files,
+    legacy_layout_refusal,
+    repo_root,
+    segments,
+    shell_string,
+    strip_leading,
+)
 
 BYPASS = "LOOP_MERGE_MAIN"
 REFUSAL = (
@@ -126,10 +135,10 @@ def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
     return git(cwd, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
 
 
-def clean_base_merge(cwd: Path) -> bool:
-    """Whether HEAD is a bare clean merge of the base into the branch (no text conflict and no
-    semantic-conflict edits beyond the mechanical merge tree)."""
-    parents = git(cwd, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()[1:]
+def clean_base_merge(cwd: Path, rev: str = "HEAD") -> bool:
+    """Whether ``rev`` (HEAD by default) is a bare clean merge of the base into the branch (no text conflict
+    and no semantic-conflict edits beyond the mechanical merge tree)."""
+    parents = git(cwd, "rev-list", "--parents", "-n", "1", rev).stdout.split()[1:]
     if len(parents) != 2 or (base := base_ref(cwd)) is None:
         return False
     first, second = parents
@@ -138,7 +147,7 @@ def clean_base_merge(cwd: Path) -> bool:
     merged = git(cwd, "merge-tree", "--write-tree", first, second)
     if merged.returncode != 0 or not merged.stdout.split():
         return False
-    head_tree = git(cwd, "rev-parse", "HEAD^{tree}")
+    head_tree = git(cwd, "rev-parse", f"{rev}^{{tree}}")
     if head_tree.returncode != 0 or not head_tree.stdout.strip():
         return False
     return head_tree.stdout.strip() == merged.stdout.split()[0]
@@ -375,7 +384,7 @@ def judge(command: str, cwd: Path, depth: int = 0, state: _State | None = None) 
         elif subcmd == "reset":
             st.pending_base_merge.discard(key)
         elif subcmd == "fetch":
-            if loop_repo(repo_dir) is not None and (base := base_ref(repo_dir)) is not None:
+            if gated_repo(repo_dir) is not None and (base := base_ref(repo_dir)) is not None:
                 st.fetched[key] = _fetch_kind(repo_dir, args, base, branch_head)
         elif subcmd == "merge":
             if "--abort" in args:
@@ -384,7 +393,7 @@ def judge(command: str, cwd: Path, depth: int = 0, state: _State | None = None) 
             if bypass or (targets := _merge_targets(args)) is None:
                 continue
             if (
-                loop_repo(repo_dir) is not None
+                gated_repo(repo_dir) is not None
                 and (base := base_ref(repo_dir)) is not None
                 and any(
                     _would_cleanly_merge_base(
@@ -402,7 +411,7 @@ def judge(command: str, cwd: Path, depth: int = 0, state: _State | None = None) 
             if bypass:
                 continue
             if (
-                loop_repo(repo_dir) is not None
+                gated_repo(repo_dir) is not None
                 and (base := base_ref(repo_dir)) is not None
                 and (target := _pull_base_target(args, base))
                 and _would_cleanly_merge_base(
@@ -415,11 +424,19 @@ def judge(command: str, cwd: Path, depth: int = 0, state: _State | None = None) 
             ):
                 st.pending_base_merge.add(key)
         elif subcmd == "push":
+            if (
+                not any(a in ("--delete", "-d") for a in args)
+                and gated_repo(run_in) is None
+                and (legacy := legacy_gated_files(run_in))
+            ):
+                return legacy_layout_refusal("push_merge_guard", legacy)
             if bypass or any(a in ("--delete", "-d") for a in args):
                 continue
             if key in st.pending_base_merge:
                 return CHAINED_REFUSAL
-            if loop_repo(run_in) is not None and clean_base_merge(run_in):
+            if gated_repo(run_in) is None:
+                continue
+            if clean_base_merge(run_in):
                 return REFUSAL
     return None
 
@@ -435,7 +452,77 @@ def verdict(payload: dict) -> tuple[int, str]:
     return (2, reason) if reason else (0, "")
 
 
+ZERO_OID = "0" * 40
+
+
+def pushed_refs(text: str, cwd: Path | None = None) -> list[tuple[str, str, str]]:
+    """``(local ref, local oid, remote ref)`` for each row git's ``pre-push`` hook feeds on stdin
+    (``<local ref> <local oid> <remote ref> <remote oid>``), skipping deletions (an all-zero local oid) and
+    anything malformed. Run through the ``pre-commit`` framework, which eats that stdin and exports
+    ``PRE_COMMIT_LOCAL_BRANCH``, ``PRE_COMMIT_REMOTE_BRANCH`` and (not on a new-branch push)
+    ``PRE_COMMIT_TO_REF`` instead, the one pushed ref comes from those (#3880)."""
+    rows = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and set(parts[1]) != {"0"}:
+            rows.append((parts[0], parts[1], parts[2]))
+    if rows or not os.environ.get("PRE_COMMIT"):
+        return rows
+    local_ref = os.environ.get("PRE_COMMIT_LOCAL_BRANCH", "").strip()
+    remote_ref = os.environ.get("PRE_COMMIT_REMOTE_BRANCH", "").strip()
+    oid = os.environ.get("PRE_COMMIT_TO_REF", "").strip()
+    if not local_ref:
+        return []
+    if not oid and cwd is not None:
+        oid = git(cwd, "rev-parse", "--verify", "-q", f"{local_ref}^{{commit}}").stdout.strip()
+    if not oid or set(oid) == {"0"}:
+        return []
+    return [(local_ref, oid, remote_ref or local_ref)]
+
+
+def clear_git_env() -> None:
+    """Drop the repository-local variables git exports to a hook (``GIT_DIR``, ``GIT_INDEX_FILE``, ...), so
+    a linked worktree's hook run neither corrupts nor misreads the main checkout."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        names = out.stdout.split() if out.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        names = []
+    for name in names or ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"):
+        os.environ.pop(name, None)
+
+
+def git_pre_push(text: str, cwd: Path) -> str:
+    """Refusal message for git's ``pre-push`` hook (``--git-pre-push``) when a pushed branch tip is a clean merge of
+    the base, by the same check as the PreToolUse mode; "" when allowed."""
+    if gated_repo(cwd) is None:
+        if legacy := legacy_gated_files(cwd):
+            return legacy_layout_refusal("push_merge_guard", legacy)
+        return ""
+    if os.environ.get(BYPASS, "").strip():
+        return ""
+    for _local_ref, oid, remote_ref in pushed_refs(text, cwd):
+        if remote_ref.startswith("refs/heads/") and clean_base_merge(cwd, oid):
+            return REFUSAL
+    return ""
+
+
 def main() -> int:
+    if "--git-pre-push" in sys.argv[1:]:
+        try:
+            clear_git_env()
+            line = git_pre_push(sys.stdin.read(), Path.cwd())
+        except Exception:  # noqa: BLE001  (a bug or an unreadable input must never block a push)
+            return 0
+        if line:
+            print(line, file=sys.stderr)
+        return 1 if line else 0
     try:
         payload = json.load(sys.stdin)
         code, line = verdict(payload) if isinstance(payload, dict) else (0, "")

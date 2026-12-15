@@ -1,4 +1,4 @@
-# Sample values file for a setup whose home is a project checkout, with delegation and nightly jobs.
+# Sample cos.yml for a setup whose home is a project checkout, with delegation and nightly jobs.
 # Placeholder values only; it holds just what differs from the pack defaults (scripts/cos_values.py keys).
 server: https://agents.example.invalid
 cos_session: session-cos-2
@@ -7,10 +7,6 @@ reports_dir: reports
 delegation:
   on: true
 owner_only: [publish, send, delete, credentials, public-packages]
-models:
-  tiers:
-    lead: model-large
-    scheduled: {model: model-small, until: 2030-01-31}
 budget:
   weekly_limit: 50
   until: 2030-01-31

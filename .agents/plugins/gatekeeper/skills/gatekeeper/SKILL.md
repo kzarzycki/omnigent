@@ -1,6 +1,6 @@
 ---
 name: gatekeeper
-description: Decide whether a change may take its next step - be built or merge - from proof on the forge and the team's policy in docs/agents/gatekeeper.md, and record the proofs (an approval, a verifier verdict, a check pass). Use when running a merge gate or required check, recording an approval, a verdict or a check pass, or landing a PR on its proofs.
+description: Decide whether a change may take its next step - be built or merge - from proof on the forge and the team's policy in .gatekeeper.yml, and record the proofs (an approval, a verifier verdict, a check pass). Use when running a merge gate or required check, recording an approval, a verdict or a check pass, or landing a PR on its proofs.
 metadata:
   requires: "gh uv"
 ---
@@ -12,7 +12,7 @@ proof on the forge (approval records, verifier reviews, check passes) and the te
 and never decides on an agent's word, so its answer on a laptop is CI's answer.
 
 Run `uv run <this skill's folder>/scripts/gatekeeper.py <verb>` anywhere in the checkout: it
-reads `docs/agents/` from `origin/<base>`, the ref `land` merges on, not the checkout's copy (the copy only with no origin ref or with `GATEKEEPER_POLICY_FROM_WORKING_TREE` set, and for `queue-config`, `timeouts` and `check setup`'s Mergify drift check). `uv run` installs PyYAML, the one package it
+reads `.gatekeeper.yml` from `origin/<base>`, the ref `land` merges on, not the checkout's copy (the copy only with no origin ref or with `GATEKEEPER_POLICY_FROM_WORKING_TREE` set, for `queue-config`, `timeouts` and `check setup`'s Mergify drift check, and for `local-ci` and `affected-tests` where `origin/<base>` has no `.gatekeeper.yml` yet). `uv run` installs PyYAML, the one package it
 needs beyond the standard library, from the script's inline header; a bare `python3` without
 it exits with one line saying so. It needs Python 3.9 or later and `gh`, logged in, for GitHub.
 
@@ -20,10 +20,11 @@ it exits with one line saying so. It needs Python 3.9 or later and `gh`, logged 
 |---|---|
 | `check build\|merge` | whether the change may be built, or merge |
 | `record approval\|verdict\|checks` | records a person's approval, a verifier report as a review, or a check pass on the head |
-| `land [--wait]` | every merge proof, then marks the PR ready and merges it, pinned to the head |
+| `land [<pr>... [--only\|--all]] [--wait]` | every merge proof, then marks the PR ready and merges it, pinned to the head (named PRs default to `--only`; bare `land` or `--all` batch-lands) |
+| `auto-land <pr> [--dry-run]` | opt-in forge auto-land: squash-merges `<pr>` pinned to its head only when `origin/<base>` sets `land.auto_land: true`, no `land.queue` is set, and `check merge` passes with `merge: gates` |
 | `report [--json]` | reads a verifier report as the gatekeeper does; `--json` prints its facts |
 | `claim <issue> [--takeover\|--release]` | an early claim as a record on the issue naming this session (none for a run with no session), `check build` exits 1 naming the holder when another session holds it, `--takeover` writes a `Handover:` record, `--release` a `Released:` one |
-| `durations --record <log> --out <file> [--tests-out <file>]\|--check <file> [--tests <file>]` | the nightly's per-file (and per-test) durations; `--check` lists the slowest and exits 1 naming each file or test over `timeouts.file_budget` or `timeouts.test_budget` |
+| `durations --record <log> --out <file> [--tests-out <file>]\|--check <file> [--tests <file>]` | the nightly's per-file (and per-test) durations; `--check` lists the slowest and exits 1 naming each file or test over `timeouts.file_budget` or `timeouts.test_budget`, judging by neither a test the log's `budget-exempt <node id>` lines name |
 | `timeouts [--json\|--mergify\|--check]` | every time limit the policy's `timeouts` derive; `--mergify` renders `.mergify.yml`, `--check` exits 1 where it is out of step |
 | `heavy [--override <reason>] <command>` | run a heavy command under a host gate slot and heavy wrapper until its process group exits; `--plan` prints the slot plan; `--check` preflights the host (exits `machine_exit` on an orchestration host) |
 
@@ -37,15 +38,17 @@ script's docstring is the manual: every proof each verb checks and every record 
 A PR carrying `needs-owner` or `loop:hold` is refused at merge, by `land` and `check merge` alike, with a line naming the
 label: `loop:hold` is a lead's hold, or another coordinator's claim, and its PR comment says who and why.
 
+When `check merge <pr>` exits `0` against `origin/<base>`'s `.gatekeeper.yml` with `merge: gates` (deterministic checks/paths and cross-family verifier risk evaluation), that machine-checked pass is the owner's standing repo policy authorization to run `land <pr>` without asking on an owner card; only `merge: go` or `merge: approval` (high-risk or critical paths, unless delegated) requires an owner card.
+
 The session that holds an issue: under Omnigent, `check build`'s claim adds `Session: <server>/c/<lead's session id>`
 to the issue's `Assigned:` record and sets the issue's `Session` issue field to the same link, so an issue, and a PR
-through the issue it closes, leads to its lead and the lead's children. The field is optional: the account's owner
-creates it once, as a text field, in the account's issue settings, since the loop's token can't. An account without
-it uses the gatekeeper unchanged: every command works, the record still carries the link, and the missing field costs
-one lookup and one informational line a run, never an error or a non-zero exit. Outside Omnigent neither is written.
+through the issue it closes, leads to its lead and the lead's children. The field is optional unless `loop.session_required: true`: the account's owner
+creates it once, as a text field, in the account's issue settings, since the loop's token can't. When `loop.session_required` is off and no `loop.session_field_id` write is refused, an account without
+it uses the gatekeeper unchanged: every command works, the record still carries the link when one is present, and the missing field costs
+one lookup and one informational line a run, never an error or a non-zero exit. Where `loop.session_field_id` records the field, a run that has a session link (`LOOP_SESSION_URL`, `OMNIGENT_SESSION_URL` or `OMNIGENT_SESSION_LINK`) must set it, and `check build` fails when that write is refused; a local run with no link is not blocked and still writes its assignment record (`Assigned:` without `Session:`), writing nothing to the issue field. When `loop.session_required: true`, a missing session link or an empty `Session` issue field (even when `loop.session_field_id` is unset) refuses `check session` and `check merge` with a non-zero exit.
 Where GitHub refuses GraphQL, REST checks the field exists and sets it, reading the field's id off an issue that
 already carries a value, or reading the id `check setup` recorded as `loop.session_field_id`, since no REST route lists a personal account's fields: with neither, the run says so in its
-one line, and the omnigent-agents supervisor, which runs where GraphQL works, sets the field from the claim's `Session:` line. `check setup` prints its findings under the two groups of policy.md § Where each setting lives (settings on GitHub, and keys in docs/agents/gatekeeper.md), and reports a missing field in one line, with the steps to create it on GitHub (Settings >
+one line, and the omnigent-agents supervisor, which runs where GraphQL works, sets the field from the claim's `Session:` line. `check setup` prints its findings under the two groups of policy.md § Where each setting lives (settings on GitHub, and keys in .gatekeeper.yml), and reports a missing field in one line, with the steps to create it on GitHub (Settings >
 Planning > Issue fields > New field, name `Session`, type Text), and exits as it would without it.
 
 ## Files
@@ -55,8 +58,11 @@ Planning > Issue fields > New field, name `Session`, type Text), and exits as it
   forge and the evidence store only through ports, each served by the adapter the policy's
   `adapters` section names; GitHub's is the only one, and `gatekeeper.py` loads it from
   beside itself.
-- `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, engineering-loop's `nightly.py` and `omnigent_agent.py` run on a text before posting it; an Omnigent session link is let through. Read it to change the rule.
+- `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, the loop's nightly run and `omnigent_agent.py` run on a text before posting it; an Omnigent session link is let through. Read it to change the rule.
 - `scripts/folding.py`: builds and reads the folded comments the gatekeeper and the loop post.
+- `scripts/issue_lint.py`: the tracker-agnostic linter of an issue or its spec (rule ids `HYG`, `LBL`, `INT`, `SPEC` in
+  its docstring), which `gatekeeper.py lint-issue` runs, and the Stage 2 spec verifier's seam (`--json`, the folded
+  `Spec Verdict` record). Read it to change a rule; verbs.md's `lint-issue` has the verb.
 - `scripts/verifier_pass.py`: the one predicate of a Codex verifier pass on a head, which the gatekeeper, `cloud_verifier.py` and `omnigent_agent.py` share (#3003).
 - `scripts/events.py` and [events.md](events.md): a step's state written as a small git ref
   (`emit`, `read`, `wait`, `clear`), which the gatekeeper reads and the loop and a runner write.
@@ -71,50 +77,80 @@ Planning > Issue fields > New field, name `Session`, type Text), and exits as it
   uses to hold a heavy slot until the job's whole process group and tracked descendants have exited.
 - [policy.md](policy.md): every policy key, its type and default, the rules the policy
   states, the batching queue, carry-over of a merge of main, `loop.required: false`, and
-  issue-tracker.md's settings block. Read it when writing or changing a project's policy, or
+  the `tracker:` section. Read it when writing or changing a project's policy, or
   when a refusal names a key.
 - [verbs.md](verbs.md): each verb's full usage line and what it checks, writes and refuses (what `gatekeeper.py`'s module
   docstring held until #2834). Read it when a verb's `--help` is not enough or a refusal needs its rule.
 - [breakglass.md](breakglass.md): the owner's break-glass land of a head with a red required check, its proof and
   the owner-side bypass setup. Read it when a required check blocks a PR the owner wants landed anyway.
 - [queue-only-ci.yml](queue-only-ci.yml): the CI of mergify.yml's "Gate in the queue only" variant, a gate that runs only on the queue's draft PRs and an always-on `lint` job (changed files, no tests, no build) that stays a required check. Read it when setting up or auditing that variant (#2687).
+- [auto-land.yml](auto-land.yml): opt-in GitHub Actions workflow template for forge-side auto-land (`land.auto_land: true` in `.gatekeeper.yml`, off by default), running `gatekeeper.py auto-land <pr>` from the default branch to squash-merge verified `merge: gates` PRs pinned to their head SHA (#4200). Read it when enabling forge-side auto-land in a repo without a merge queue.
 - `scripts/approvals.py`: the gatekeeper's former name, kept for one release line. It runs
   `gatekeeper.py` with today's verbs (`approve`, `verdict`, `local-ci`), so a project's
   `approvals.py` command keeps working.
 
 ## Host config
 
-`${XDG_CONFIG_HOME:-~/.config}/engineering-loop/host` holds per-host `key = value` settings (blank
-lines and `#` comments skipped; the first line of a key wins):
+A host's own settings live in the `host:` map of its machine layer, `~/.agents/loop.local.yml`
+(no other layer may set it). With Omnigent, a host's `capabilities` and `placement` come from
+Omnigent's generic host rows (`GET /v1/hosts`) instead; the tuning keys below stay local. A file
+that can't be read, is not YAML, or holds an unknown key or a value off its form is refused naming
+it where a step needs a capability (`land.needs`, `match-hosts`), and read as absent (one stderr
+line) by admission, which never fails the gate. A `heavy_wrapper` off its form is refused naming the
+file wherever a heavy step reads it, since it decides whether the step takes a host slot at all.
+
+```yaml
+host:
+  name: build-1                    # optional; LOOP_HOST_NAME wins, else the short hostname
+  capabilities: [env:loop-work, tool:xcode, orchestration]
+  placement: auto                  # or manual: never matched unasked
+  max_load: 8
+  heavy_wrapper: systemd-run --user --scope -p MemoryMax=12G --
+```
 
 | Key | Meaning |
 |---|---|
-| `heavy_wrapper` | command prefix every heavy step runs under (`LOOP_HEAVY_WRAPPED=1` prevents double-wrapping) |
-| `orchestration_host` | `true` marks a coordinating host where `heavy` and `heavy --check` refuse with the project's `loop.machine_exit` (default `78`) before starting; `--override <reason>` allows a one-off run and prints the reason in the log |
-| `max_load_1m` | 1-minute load ceiling; `take_slot()` waits while above it, reporting every `SLOT_SAY_SECONDS` |
+| `name` | this host's name (a non-empty string); `LOOP_HOST_NAME` wins over it |
+| `capabilities` | a list of capabilities (policy.md, Capability tags) this host offers beside its `os:` tag and `net:forge-direct`; `orchestration` marks a coordinating host where `heavy` and `heavy --check` refuse with the project's `checks.machine_exit` (default `78`) before starting; `--override <reason>` allows a one-off run and prints the reason in the log |
+| `placement` | `auto` (default) or `manual`: a manual host is never matched unasked |
+| `heavy_wrapper` | how heavy steps are throttled on this host, in the host gate slot's place (`verbs.md`, `local-ci`): unset, the slot as before (`${XDG_CACHE_HOME:-~/.cache}/gatekeeper/gate.<n>.lock`; `GATE_SLOTS=off` turns it off); `none`, every heavy step runs directly, with no slot and no slot folder (a pod or a VM of its own); a command prefix, split as a shell splits it and never run through one, every heavy step runs as `<prefix> <command>` with no slot, each in a call of its own: every step of `checks.steps` (a lint step there too), `pre_land`, `mutate.py`'s runs and `approvals.py heavy`, while lint run outside the gate (a PR push's `lint-changed`, pre-commit) stays unwrapped. Either way a step carries `GATE_SLOTS=off`, so a slot taker inside it (`gate-slot`, a nested `heavy`) takes none either, and `LOOP_HEAVY_WRAPPED=1` prevents double-wrapping; a custom wrapper must forward `LOOP_HEAVY_WRAPPED`, `GATE_SLOTS`, and (when set) `LOOP_HEAVY_ADMITTED` to the step (so a wrapper that clears the environment uses a small script that forwards them, e.g. `exec env -i PATH=/bin:/usr/bin HOME="$HOME" ${LOOP_HEAVY_WRAPPED:+"LOOP_HEAVY_WRAPPED=$LOOP_HEAVY_WRAPPED"} ${GATE_SLOTS:+"GATE_SLOTS=$GATE_SLOTS"} ${LOOP_HEAVY_ADMITTED:+"LOOP_HEAVY_ADMITTED=$LOOP_HEAVY_ADMITTED"} "$@"`). A prefix that can't be split, blank, `''` or holding a NUL byte is refused naming the file; one whose command is missing (no executable on `PATH`) prints one line and the step runs unwrapped under the normal host slot settings (the slot, none under `GATE_SLOTS=off`). Otherwise the prefix decides and is never run to probe it: its exit is the step's, so a busy wrapper (`flock -n <lock>` held elsewhere) or one that refuses never lets the step run, and one that can't be started (an exec error) is refused, the step not run |
+| `max_load` | 1-minute load ceiling, a positive number; `take_slot()` waits while above it, reporting every `SLOT_SAY_SECONDS` |
 | `load_wait_seconds` | bounded wait in seconds for load/memory/swap admission (default `300`); on expiry, frees the slot and exits with `machine_exit` |
 | `min_available_mb` | minimum live available RAM in MiB required before admitting a second (or subsequent) concurrent heavy job; a single job on an idle host is never held back |
 | `max_swap_used_mb` | maximum live swap used in MiB allowed before admitting a second (or subsequent) concurrent heavy job; a single job on an idle host is never held back |
 
 ## Policy
 
-The policy is the fenced `yaml` block under `## Policy` in the project's
-`docs/agents/gatekeeper.md`, and only the gatekeeper reads it. Without that file it reads the
-same block under `docs/agents/loop.md`'s `## Settings`, with a deprecation line, and it
-refuses a project with both, since two sources of the bar would drift. It refuses, naming
+The policy is the project's `.gatekeeper.yml`, pure YAML at the repo root, and only the gatekeeper reads it
+(omnigent-agents' `loop_config.py check` validates it in pre-commit). It refuses, naming
 the key, a section or key it doesn't know and a value of the wrong type, so a mistyped
 setting is never read as a rule nobody wrote. [policy.md](policy.md) has every key, with an
-example block, and `SCHEMA` in `gatekeeper.py` is the same list as code. Label names come
-from `docs/agents/issue-tracker.md`'s settings block (policy.md, Tracker settings).
+example file, and `SCHEMA` in `gatekeeper.py` is the same list as code. Label names come
+from its `tracker:` section (policy.md, `tracker`); the loop's operational settings are `.agents/loop.yml`'s
+(policy.md, Operational settings).
 
-A `gate_steps` step marked `on_demand: true` is no part of the gate: `local-ci` and `local-ci --record` skip it,
+A `checks.steps` step marked `on_demand: true` is no part of the gate: `local-ci` and `local-ci --record` skip it,
 each saying so in one line, `land` reads only the other steps' records, and the gate's pass never needs it, since
 every other step runs on each PR
 whose tree has no pass of it, and a check too costly for every PR (an hours-long run against a paid system) would
 then cost hours or go red without its credential. It runs only when named, `local-ci --record --step <name>`, and
 its pass is keyed by its `paths`, recorded, published and reused like any step's, so a spec that needs it asks for
-its pass on the head's inputs key, and an unchanged input never runs it again. A `gate_steps` whose every step is
+its pass on the head's inputs key, and an unchanged input never runs it again. A `checks.steps` whose every step is
 on demand is refused, since its gate would have no step and pass every head with no run.
+
+A `checks.steps` step may name `select`, the project's selector for it (#3745): a step it doesn't pick for a head needs
+no run. `local-ci --record` (and `--step <name>`), finding no pass, runs the selector from a detached worktree of the
+head's merge base with the base branch, never from the head, so a PR can't pick its own judge, with `GATE_BASE` (that
+merge base), `GATE_HEAD` and `GATE_STEP` set. Exit 0 picks the step, which runs as before; exit 10 doesn't, and the
+run writes and publishes a skip record instead, said on one line, under the step's command plus that base and a digest
+of the `checks.steps` setting; any other exit, or a selector that can't start, runs the step. `land`, `gate-record` and
+`local-ci` count a skip record as the step's pass only while its key holds: the same tree, the same merge base and the
+same setting, so a head that changes what the step covers, a merge of the base or an edit of the selector's setting
+needs the step's real record again. A `host` step not picked is skipped in a cloud session too, so a docs-only head
+gets a pass on the whole gate there; `select.unkeyed` steps and `--rerun` never skip. `check merge`, for a policy
+with `checks.steps`, lists each step `land` will need on the head and whether origin holds its pass, a skip record, or
+neither, read as `land` reads them (`gate-record`), so a missing record shows before `land` refuses; the lines are
+advice and change no exit code.
 
 ## Specs
 
@@ -157,9 +193,9 @@ shape (anything else in it is prose the review carries):
 - where it started the independent rerun a high-risk head needs, after the `Head:` line, a line `Rerun: <commit>`, the
   full commit of the record branch that rerun pushed ([policy.md](policy.md), Independent rerun), which the review
   carries;
-- where the verifier start wrote `<report>.routes` beside the report, `record
-  verdict` carries that route record into the review's closing lines for `verifier.same_family: when_unavailable`
-  ([policy.md](policy.md)).
+- where the verifier start wrote `<report>.harnesses` beside the report, `record
+  verdict` carries that `Harnesses:` record (each candidate harness's availability) into the review's closing lines for
+  `verifier.same_family: when_unavailable` ([policy.md](policy.md)).
 
 It refuses a report without the `Head:`, `Verifier:` or `Risk:` line, a `Rerun:` line naming no full commit, a `### ` heading with a
 `(<severity>)` it can't read, and finding headings that don't add up to the `VERDICT:`
@@ -177,8 +213,7 @@ reason links no issue. A skip for the environment (a missing tool) needs no issu
 
 ## The cap
 
-The cap is 3 passes, unless the project's gatekeeper.md sets its own with `cap` under `loop`
-in its policy. It is the last verifier pass that runs on its own: a head at it with a blocker
+The cap is 3 passes, unless the project's .gatekeeper.yml sets its own with `cap` under `loop`. It is the last verifier pass that runs on its own: a head at it with a blocker
 or major open lands only under the lead's recorded `Cap:` decision, which `check merge` reads, and `loop.py brief`
 starts no pass past the cap's one scoped pass without it. `gatekeeper.py` reads the default from this line, the one place to change it.
 

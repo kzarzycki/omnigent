@@ -10,15 +10,15 @@ import pytest
 from approvals_harness import approvals, gatekeeper_md, git_in
 
 POLICY_MD = Path(__file__).parents[1] / "skills" / "gatekeeper" / "policy.md"
-FENCED = gatekeeper_md("spec:\n  auto: true\n")
+YAML_POLICY = gatekeeper_md("spec:\n  auto: true\n")
 TASK = '[tasks."loop:approvals"]\nrun = "uv run .agents/skills/engineering-loop/scripts/approvals.py check merge"\n'
 
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "repo"
-    (root / "docs/agents").mkdir(parents=True)
-    (root / "docs/agents/gatekeeper.md").write_text(FENCED)
+    root.mkdir(parents=True)
+    (root / ".gatekeeper.yml").write_text(YAML_POLICY)
     (root / "mise.toml").write_text(TASK)
     monkeypatch.chdir(root)
     git_in(root, "init", "-q", "-b", "main")
@@ -84,10 +84,10 @@ def test_policy_md_section_names_every_schema_key() -> None:
     assert missing == []
 
 
-def test_a_policy_refusal_prints_under_the_gatekeeper_md_group(
+def test_a_policy_refusal_prints_under_the_policy_group(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (repo / "docs/agents/gatekeeper.md").write_text(gatekeeper_md("loop:\n  opt_out: true\n"))
+    (repo / ".gatekeeper.yml").write_text(gatekeeper_md("loop:\n  opt_out: true\n"))
     code, out = setup_with(monkeypatch, capsys, {"allow_auto_merge": True})
     lines = out.splitlines()
     group = lines.index(f"{approvals.POLICY_GROUP}:")
@@ -111,5 +111,8 @@ def test_the_adapter_reads_allow_auto_merge_from_the_repo_endpoint(
 ) -> None:
     asked: list[str] = []
     monkeypatch.setattr(github_adapter, "rest", lambda path: asked.append(path) or answer)
-    assert github_adapter.repo_settings() == {"allow_auto_merge": answer.get("allow_auto_merge")}
+    assert github_adapter.repo_settings() == {
+        "allow_auto_merge": answer.get("allow_auto_merge"),
+        "private": answer.get("private"),
+    }
     assert asked == ["repos/{owner}/{repo}"]

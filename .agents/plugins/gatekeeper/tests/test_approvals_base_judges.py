@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from approvals_harness import approvals, git_in, lands  # noqa: F401
 
-LOOP = "docs/agents/loop.md"
+LOOP = ".gatekeeper.yml"
 REAL_SCRIPTS = Path(approvals.__file__).parent  # before the fixture moves the running script
 REAL = approvals.judge_with_base  # the shared fixtures replace it per test
 
@@ -45,7 +45,7 @@ def judging(monkeypatch: pytest.MonkeyPatch, lands: dict[str, Any], pushed: None
 
 def edit(work: Path, name: str) -> None:
     """The checkout's own copy of `name`, as a PR's branch would carry it."""
-    (work / name).write_text((work / name).read_text() + "\n<!-- a PR's own edit -->\n")
+    (work / name).write_text((work / name).read_text() + "\n# a PR's own edit\n")
 
 
 def pr_by_number(monkeypatch: pytest.MonkeyPatch, lands: dict[str, Any], number: int) -> None:
@@ -61,8 +61,8 @@ def test_the_comparison_is_empty_when_the_checkout_holds_the_bases_files(
 
 @pytest.mark.parametrize(
     "name",
-    [LOOP, "docs/agents/issue-tracker.md", "scripts/approvals.py"],
-    ids=["loop.md", "the tracker file", "the running approvals.py"],
+    [LOOP, "scripts/approvals.py"],
+    ids=["the policy", "the running approvals.py"],
 )
 def test_the_comparison_names_each_file_that_differs_from_the_base(
     judging: dict[str, Any], name: str
@@ -71,7 +71,7 @@ def test_the_comparison_names_each_file_that_differs_from_the_base(
     assert approvals.base_drift("main") == [name]
 
 
-def test_a_land_from_a_checkout_whose_loop_md_differs_refuses_naming_it_and_merges_nothing(
+def test_a_land_from_a_checkout_whose_policy_differs_refuses_naming_it_and_merges_nothing(
     judging: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     judging["open"](7, {"7.txt": "7\n"})
@@ -102,18 +102,15 @@ def test_a_land_from_the_bases_files_merges(judging: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    [LOOP, "docs/agents/gatekeeper.md", "scripts/approvals.py"],
-    ids=["loop.md", "gatekeeper.md", "approvals.py"],
+    [LOOP, "scripts/approvals.py"],
+    ids=["the policy", "approvals.py"],
 )
 def test_check_merge_refuses_a_differing_file_naming_it(
     judging: dict[str, Any], monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     judging["open"](7, {"7.txt": "7\n"})
     pr_by_number(monkeypatch, judging, 7)
-    if (judging["work"] / name).exists():
-        edit(judging["work"], name)
-    else:  # a policy file the base has none of
-        (judging["work"] / name).write_text("a PR's own rules\n")
+    edit(judging["work"], name)
     with pytest.raises(approvals.Refused, match=name):
         approvals.check("merge", 7)
 
@@ -287,7 +284,7 @@ def stalled_lines(
 def test_check_stalled_judges_from_a_checkout_whose_policy_files_differ(
     judging: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A lead's worktree that edits loop.md, or lags a policy change on main: `check stalled` reads the base's policy
+    """A lead's worktree that edits .gatekeeper.yml, or lags a policy change on main: `check stalled` reads the base's policy
     and writes nothing, so the edit judges nothing and every PR is still judged (#1746)."""
     head = judging["open"](7, {"7.txt": "7\n"})
     edit(judging["work"], LOOP)
