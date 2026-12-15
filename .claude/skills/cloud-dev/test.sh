@@ -87,7 +87,7 @@ run "$tmp/ok"; rc=$?
   || { echo "!! failed uv install: exit $rc, log: $(cat "$tmp/init.log")"; exit 1; }
 echo "cloud-dev setup.sh: ok"
 # fork-env.sh: the env var beats the overlay, the overlay fills in, and neither fails naming the overlay
-printf 'OMNIGENT_BRIDGE_HOST=from-overlay\n' > "$tmp/overlay.env"
+printf 'OMNIGENT_BRIDGE_HOST=from-overlay\n' > "$tmp/overlay.env"  # pragma: allowlist secret
 fe() { env -u OMNIGENT_BRIDGE_HOST -u OMNIGENT_DEV_ENVIRONMENT_ID OMNIGENT_FORK_OVERLAY="$tmp/overlay.env" "$@"; }
 [ "$(fe "$here/fork-env.sh" OMNIGENT_BRIDGE_HOST)" = from-overlay ] \
   && [ "$(fe OMNIGENT_BRIDGE_HOST=from-env "$here/fork-env.sh" OMNIGENT_BRIDGE_HOST)" = from-env ] \

@@ -33,4 +33,3 @@ board:
   Sign-off: Sign-off
   Done: Done
 ```
-
