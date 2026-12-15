@@ -616,16 +616,22 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
 
     app, registry, _hs, _cs = fs_app
     monkeypatch.setattr(agy_launch, "agy_binary_path", lambda: "/fake/bin/agy")
-    monkeypatch.setattr(
-        agy_launch.subprocess,
-        "run",
-        lambda *_a, **_kw: SimpleNamespace(
+    real_run = agy_launch.subprocess.run
+
+    def fake_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        # Only the agy catalog call is faked: the patch lands on the shared subprocess
+        # module, so the omnigent-agents script's own git calls below must still reach git.
+        if not (isinstance(argv, (list, tuple)) and argv and argv[0] == "/fake/bin/agy"):
+            return real_run(argv, *args, **kwargs)
+        return SimpleNamespace(
+            returncode=0,
             stdout=(
                 "gemini-4-neon-high\tGemini 4 Neon (High)\n"
                 "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
-            )
-        ),
-    )
+            ),
+        )
+
+    monkeypatch.setattr(agy_launch.subprocess, "run", fake_run)
 
     host = HostProcess(
         identity=HostIdentity(host_id=_HOST_ID, name=_HOST_NAME),
@@ -717,6 +723,9 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
             return {_HOST_ID: _HOST_NAME}
 
         def call(self, method: str, path: str, body: object = None) -> dict[str, Any]:
+            if (method, path) == ("GET", "/v1/hosts"):
+                # The agy start's orchestration-host check: this host offers no `orchestration`.
+                return {"hosts": [{"host_id": _HOST_ID, "name": _HOST_NAME, "capabilities": []}]}
             assert (method, path) == (
                 "GET",
                 f"/v1/hosts/{_HOST_ID}/harnesses/antigravity-native/model-options",
