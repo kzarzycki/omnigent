@@ -115,6 +115,12 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.pr_watches import (
+    PR_WATCH_EVENT_NAMES,
+    SysPrUnwatchTool,
+    SysPrWatchesTool,
+    SysPrWatchTool,
+)
 from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
@@ -415,6 +421,9 @@ _SESSION_SUBSCRIPTION_TOOLS = frozenset(
         SysSessionSubscriptionsTool.name(),
     }
 )
+_PR_WATCH_TOOLS = frozenset(
+    {SysPrWatchTool.name(), SysPrUnwatchTool.name(), SysPrWatchesTool.name()}
+)
 _SESSION_CONTROL_TOOLS = frozenset(
     {
         SysSessionStopTool.name(),
@@ -612,6 +621,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_COMPACT_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _PR_WATCH_TOOLS
     | _SESSION_CONTROL_TOOLS
     | _ASYNC_INBOX_TOOLS
     | _SUBAGENT_TOOLS
@@ -792,6 +802,9 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionSubscribeTool,
             SysSessionUnsubscribeTool,
             SysSessionSubscriptionsTool,
+            SysPrWatchTool,
+            SysPrUnwatchTool,
+            SysPrWatchesTool,
             SysAgentGetTool,
             SysAgentListTool,
             SysAgentDownloadTool,
@@ -1163,6 +1176,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_COMPACT_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _PR_WATCH_TOOLS
     | _SESSION_CONTROL_TOOLS
     | _WEB_FETCH_TOOLS
     | _WEB_SEARCH_TOOLS
@@ -8297,6 +8311,80 @@ async def _session_subscription_via_rest(
         return json.dumps({"error": f"{tool_name} returned invalid JSON: {exc}"})
 
 
+async def _pr_watch_via_rest(
+    tool_name: str,
+    args: _JsonObject,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """Watch, unwatch or list linked-PR watches for the calling session through the server API.
+
+    Every failure becomes a tool-result envelope, like the subscription tools.
+    """
+    if server_client is None:
+        return json.dumps({"error": f"{tool_name} requires server access"})
+    if conversation_id is None:
+        return json.dumps({"error": f"{tool_name} requires a session id"})
+    base = f"/v1/sessions/{conversation_id}/pr-watches"
+    pr_url = args.get("pr_url")
+    if tool_name != SysPrWatchesTool.name() and (
+        not isinstance(pr_url, str) or not pr_url.strip()
+    ):
+        return json.dumps({"error": f"{tool_name} requires a string 'pr_url'"})
+    body: _JsonObject = {}
+    if tool_name == SysPrWatchTool.name():
+        events = args.get("events")
+        if (
+            not isinstance(events, list)
+            or not events
+            or not all(
+                isinstance(event, str) and event in PR_WATCH_EVENT_NAMES for event in events
+            )
+        ):
+            return json.dumps(
+                {
+                    "error": f"{tool_name} requires a non-empty list 'events' of "
+                    f"{list(PR_WATCH_EVENT_NAMES)}"
+                }
+            )
+        body = {"pr_url": cast(str, pr_url).strip(), "events": list(dict.fromkeys(events))}
+        label = args.get("label")
+        if label is not None:
+            if not isinstance(label, str) or not label.strip():
+                return json.dumps({"error": f"{tool_name}: 'label' must be a non-empty string"})
+            if "label_added" not in events:
+                return json.dumps({"error": f"{tool_name}: 'label' needs the label_added event"})
+            body["label"] = label.strip()
+    try:
+        if tool_name == SysPrWatchTool.name():
+            response = await server_client.post(base, json=body, timeout=30.0)
+        elif tool_name == SysPrUnwatchTool.name():
+            response = await server_client.delete(
+                base, params={"pr_url": cast(str, pr_url).strip()}, timeout=30.0
+            )
+        else:
+            after = args.get("after")
+            response = await server_client.get(
+                base,
+                params={"after": after} if isinstance(after, str) and after else None,
+                timeout=30.0,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"{tool_name} failed: {exc}"})
+    if response.status_code >= 400:
+        try:
+            detail = response.json()["error"]["message"]
+        except Exception:  # noqa: BLE001
+            detail = response.text[:500]
+        return json.dumps({"error": f"{tool_name} returned {response.status_code}: {detail}"})
+    if tool_name == SysPrUnwatchTool.name():
+        return json.dumps({"unwatched": cast(str, pr_url).strip()})
+    try:
+        return json.dumps(response.json())
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool_name} returned invalid JSON: {exc}"})
+
+
 async def _keep_current_session_via_rest(
     args: _JsonObject,
     conversation_id: str | None,
@@ -9523,6 +9611,8 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name in _PR_WATCH_TOOLS:
+            output = await _pr_watch_via_rest(tool_name, args, conversation_id, server_client)
         elif tool_name in _SESSION_QUERY_TOOLS:
             output = await _execute_session_query_tool(
                 tool_name,

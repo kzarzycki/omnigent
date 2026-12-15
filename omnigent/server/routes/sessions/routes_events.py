@@ -95,7 +95,13 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import idle_queue, presence, session_revival, session_subscriptions
+from omnigent.server import (
+    idle_queue,
+    pr_watches,
+    presence,
+    session_revival,
+    session_subscriptions,
+)
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -5086,6 +5092,7 @@ def register_events_routes(
         _cancel_runner_relays([session_id, *descendant_ids])
         for deleted_id in (session_id, *descendant_ids):
             forget_live_status(deleted_id)
+            await pr_watches.cleanup_session(deleted_id)
         # The session is gone, so is its launch-progress state. Failed
         # launches are retained in the cache for reload visibility while
         # the session exists; without this eviction every deleted

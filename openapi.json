@@ -8113,6 +8113,162 @@
         "title": "PolicySummary",
         "type": "object"
       },
+      "PrWatchCreateRequest": {
+        "description": "Request body for `POST /v1/sessions/{id}/pr-watches`.",
+        "properties": {
+          "events": {
+            "description": "Generic events to be woken for: `checks_settled`, `label_added`, `review_submitted`, `merged`, `closed`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Events",
+            "type": "array"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `label_added`, only wake for this exact label.",
+            "title": "Label"
+          },
+          "pr_url": {
+            "description": "Pull request URL, e.g. `\"https://github.com/acme/app/pull/7\"`.",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Pr Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pr_url",
+          "events"
+        ],
+        "title": "PrWatchCreateRequest",
+        "type": "object"
+      },
+      "PrWatchListResponse": {
+        "description": "One page of `GET /v1/sessions/{id}/pr-watches`, sorted by PR URL.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/PrWatchResponse"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "first_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "PR URL of the page's first entry.",
+            "title": "First Id"
+          },
+          "has_more": {
+            "default": false,
+            "description": "Whether another page follows.",
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "last_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "PR URL of the last entry; pass it as `after`.",
+            "title": "Last Id"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "PrWatchListResponse",
+        "type": "object"
+      },
+      "PrWatchResponse": {
+        "description": "One PR watch.",
+        "properties": {
+          "created_at": {
+            "description": "Epoch seconds the watch was created.",
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "events": {
+            "description": "Watched event types.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Label filter for `label_added`, when set.",
+            "title": "Label"
+          },
+          "number": {
+            "description": "PR number.",
+            "format": "int64",
+            "title": "Number",
+            "type": "integer"
+          },
+          "pr_url": {
+            "description": "Canonical PR URL.",
+            "title": "Pr Url",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Base repository, e.g. `\"acme/app\"`.",
+            "title": "Repository",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The watching session.",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "pr_url",
+          "provider",
+          "repository",
+          "number",
+          "events",
+          "created_at"
+        ],
+        "title": "PrWatchResponse",
+        "type": "object"
+      },
       "PresenceViewer": {
         "description": "One user currently viewing a session (holding its SSE stream open).",
         "properties": {
@@ -32871,6 +33027,174 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/pr-watches": {
+      "delete": {
+        "description": "Stop watching a pull request. Idempotent. Requires edit access.",
+        "operationId": "delete_pr_watch_v1_sessions__session_id__pr_watches_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pr_url",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Pr Url",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Pr Watch",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "description": "List one page of this session's PR watches, by PR URL. Requires read access.",
+        "operationId": "list_pr_watches_v1_sessions__session_id__pr_watches_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Previous page's `last_id`.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Previous page's `last_id`.",
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrWatchListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Pr Watches",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "post": {
+        "description": "Watch a pull request: wake this session when it changes in a watched way.\n\nCreating the same watch again updates its events. Requires edit access.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 for a bad URL, event list or label, 404 for an unknown session, 409 for an archived session or when the session already holds the most watches one session can.",
+        "operationId": "create_pr_watch_v1_sessions__session_id__pr_watches_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrWatchCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrWatchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Pr Watch",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/pull-requests": {
       "delete": {
         "description": "Unlink a pull request from the session, whether or not its host is online.\n\nThe server's unlink stands on its own; it is also passed to the runner\nor host when one is reachable, so its local list stops reporting the PR.\n\n**Returns:** The first page of the session's remaining linked PRs.",
@@ -37575,6 +37899,26 @@
         "summary": "Get Usage Telemetry",
         "tags": [
           "usage"
+        ]
+      }
+    },
+    "/v1/webhooks/github": {
+      "post": {
+        "description": "Receive a signed GitHub webhook and wake the sessions watching its PR.\n\nNeeds `OMNIGENT_GITHUB_WEBHOOK_SECRET`: 404 without one, 401 for a\nmissing or wrong `X-Hub-Signature-256`.",
+        "operationId": "github_webhook_v1_webhooks_github_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Github Webhook",
+        "tags": [
+          "webhooks"
         ]
       }
     },

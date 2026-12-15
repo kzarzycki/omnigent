@@ -4737,6 +4737,59 @@ class SessionSubscriptionList(BaseModel):
     has_more: bool = False
 
 
+class PrWatchCreateRequest(BaseModel):
+    """
+    Request body for ``POST /v1/sessions/{id}/pr-watches``.
+
+    :param pr_url: Pull request URL, e.g. ``"https://github.com/acme/app/pull/7"``.
+    :param events: Generic events to be woken for: ``checks_settled``,
+        ``label_added``, ``review_submitted``, ``merged``, ``closed``.
+    :param label: With ``label_added``, only wake for this exact label.
+    """
+
+    pr_url: str = Field(min_length=1, max_length=255)
+    events: list[str] = Field(min_length=1, max_length=5)
+    label: str | None = Field(default=None, min_length=1, max_length=255)
+
+
+class PrWatchResponse(BaseModel):
+    """
+    One PR watch.
+
+    :param session_id: The watching session.
+    :param pr_url: Canonical PR URL.
+    :param repository: Base repository, e.g. ``"acme/app"``.
+    :param number: PR number.
+    :param events: Watched event types.
+    :param label: Label filter for ``label_added``, when set.
+    :param created_at: Epoch seconds the watch was created.
+    """
+
+    session_id: str
+    pr_url: str
+    provider: str
+    repository: str
+    number: int
+    events: list[str]
+    label: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    created_at: int
+
+
+class PrWatchListResponse(BaseModel):
+    """
+    One page of ``GET /v1/sessions/{id}/pr-watches``, sorted by PR URL.
+
+    :param first_id: PR URL of the page's first entry.
+    :param last_id: PR URL of the last entry; pass it as ``after``.
+    :param has_more: Whether another page follows.
+    """
+
+    data: list[PrWatchResponse]
+    first_id: str | None = None
+    last_id: str | None = None
+    has_more: bool = False
+
+
 # ─────────────────────────────────────────────────────────────────────
 # STREAM EVENTS — typed Pydantic union for SSE event boundary
 # ─────────────────────────────────────────────────────────────────────

@@ -2157,6 +2157,88 @@ class SqlSessionSubscriptionDelivery(OmnigentBase):
     )
 
 
+class SqlPrWatch(OmnigentBase):
+    """
+    SQLAlchemy model for the ``pr_watches`` table.
+
+    One row per ``(session, pull request)``: the session wants a wake when the
+    PR changes in one of the watched generic ways. Server-owned; no DB foreign
+    keys (Rule R032), the watch module drops rows when the session goes.
+
+    :param pr_url: Canonical PR URL.
+    :param events_json: JSON list of watched event types.
+    :param label_filter: Exact label a ``label_added`` watch wants, or ``None``.
+    :param etag: Last HTTP ETag seen for the PR, for conditional requests.
+    :param last_snapshot_json: JSON of the last observed PR state, or ``None``
+        before the first poll.
+    """
+
+    __tablename__ = "pr_watches"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    session_id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    pr_url: Mapped[str] = mapped_column(String(255), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    repository: Mapped[str] = mapped_column(String(255), nullable=False)
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    events_json: Mapped[str] = mapped_column(Text, nullable=False)
+    label_filter: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        # "Who watches this PR" for webhook fan-out and the poller.
+        Index("ix_pr_watches_pr_url", "workspace_id", "pr_url", "session_id"),
+    )
+
+
+class SqlPrWatchDelivery(OmnigentBase):
+    """
+    SQLAlchemy model for the ``pr_watch_deliveries`` table.
+
+    The outbox of PR wakes owed to watching sessions. Inserting the row is the
+    dedupe: a repeated poll or webhook hits the primary key.
+
+    :param event_key: Deterministic identity of the transition, e.g. ``merged``.
+    :param state: ``pending``, ``delivered`` or ``dropped``.
+    :param due_at: Epoch seconds of the next attempt while pending.
+    :param attempts: Delivery attempts started so far.
+    """
+
+    __tablename__ = "pr_watch_deliveries"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    session_id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    pr_url: Mapped[str] = mapped_column(String(255), primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(190), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    message_text: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    due_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_pr_watch_deliveries_state_due_at",
+            "state",
+            "due_at",
+            "workspace_id",
+            "session_id",
+            "pr_url",
+            "event_key",
+        ),
+    )
+
+
 class SqlSessionJournalHead(OmnigentBase):
     """
     SQLAlchemy model for the ``session_journal_heads`` table.

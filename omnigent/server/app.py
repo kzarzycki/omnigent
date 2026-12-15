@@ -94,6 +94,7 @@ from omnigent.server import (
     managed_host_keepalive,
     open_questions,
     orphaned_background_work,
+    pr_watches,
     session_journal,
     session_live_state,
     session_pull_requests,
@@ -205,6 +206,7 @@ from omnigent.server.routes.sessions import (
     set_server_host_registry,
     set_server_runner_router,
 )
+from omnigent.server.routes.sessions.routes_pr_watches import create_github_webhook_router
 from omnigent.server.routes.sharing import create_sharing_router
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
@@ -2830,6 +2832,7 @@ def create_app(
         )
         # Prompts can be published off the loop; subscription notices hop back onto it.
         session_subscriptions.set_loop(asyncio.get_running_loop())
+        pr_watches.set_loop(asyncio.get_running_loop())
         session_recaps.configure(session_recap_coordinator)
         # Relaunches sessions whose runner died while the server holds work for them.
         session_revival.configure(app_inst, conversation_store, permission_store)
@@ -2838,6 +2841,7 @@ def create_app(
         idle_queue.start_resume()
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
+        pr_watch_task = asyncio.create_task(pr_watches.run_loop(), name="pr-watch-loop")
         turn_wedged_watchdog_task = asyncio.create_task(
             turn_wedged.run_watchdog_loop(conversation_store),
             name="turn-wedged-watchdog",
@@ -3114,6 +3118,7 @@ def create_app(
             idle_queue.cancel_tasks()
             turn_wedged_watchdog_task.cancel()
             subscription_retry_task.cancel()
+            pr_watch_task.cancel()
             if circuit_breaker is not None and get_circuit_breaker() is circuit_breaker:
                 set_circuit_breaker(None)
                 set_session_fence_check(None)
@@ -3160,6 +3165,9 @@ def create_app(
             subscription_retry_task.cancel()
             with suppress(asyncio.CancelledError):
                 await subscription_retry_task
+            with suppress(asyncio.CancelledError):
+                await pr_watch_task
+            pr_watches.set_loop(None)
             await idle_queue.shutdown()
             if harness_refresh_task is not None:
                 harness_refresh_task.cancel()
@@ -4899,6 +4907,7 @@ def create_app(
 
         app.state.post_server_message = post
         session_subscriptions.configure(conversation_store, permission_store, post_on_idle)
+        pr_watches.configure(conversation_store, post_on_idle)
         orphaned_background_work.configure(conversation_store, permission_store, post_on_idle)
 
     app.include_router(
@@ -4951,6 +4960,7 @@ def create_app(
     from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
     from omnigent.server.routes.mcp_gateway import create_mcp_gateway_router
 
+    app.include_router(create_github_webhook_router())
     app.include_router(
         create_mcp_gateway_router(
             McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store)

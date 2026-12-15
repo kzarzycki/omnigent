@@ -67,6 +67,11 @@ from omnigent.tools.builtins.memory import (
 )
 from omnigent.tools.builtins.nimble_extract import NimbleExtractTool
 from omnigent.tools.builtins.nimble_research import NimbleResearchTool
+from omnigent.tools.builtins.pr_watches import (
+    SysPrUnwatchTool,
+    SysPrWatchesTool,
+    SysPrWatchTool,
+)
 from omnigent.tools.builtins.read_skill_file import (
     ReadSkillFileTool,
 )
@@ -135,6 +140,9 @@ __all__ = [
     "SysJournalWritePlanTool",
     "SysJournalWriteStatusTool",
     "SysListModelsTool",
+    "SysPrUnwatchTool",
+    "SysPrWatchTool",
+    "SysPrWatchesTool",
     "SysProjectListTool",
     "SysProjectUpdateTool",
     "SysReadAnswerTool",
