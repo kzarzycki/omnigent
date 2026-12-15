@@ -6345,6 +6345,7 @@ _USER_INBOX_LIST_FIELDS = (
 )
 _USER_INBOX_BODY_PREVIEW_CHARS = 300
 _USER_INBOX_LIST_PAGE = 100
+_USER_INBOX_LIST_MAX_PAGES = 3
 
 
 async def _execute_user_inbox_tool(
@@ -6437,7 +6438,9 @@ async def _execute_user_inbox_tool(
         created_after = int(time.time()) - USER_INBOX_LIST_WINDOW_DAYS * 86_400
         items: list[_JsonObject] = []
         cursor: str | None = None
-        while len(items) < limit:
+        for _ in range(_USER_INBOX_LIST_MAX_PAGES):
+            if len(items) >= limit:
+                break
             params: dict[str, str | int | list[str]] = {
                 "created_after": created_after,
                 "limit": min(_USER_INBOX_LIST_PAGE, limit - len(items)),
