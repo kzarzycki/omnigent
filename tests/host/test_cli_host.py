@@ -339,6 +339,7 @@ def test_host_enable_subcommand_installs_user_service(
         "omnigent.cli._build_host_daemon_env",
         lambda *, server_url: {"HOME": str(tmp_path)},
     )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
     result = CliRunner().invoke(cli, ["host", "enable", "--server", ""])
@@ -420,6 +421,7 @@ def test_host_enable_lets_running_turns_finish_before_replacing_the_host(
         "omnigent.cli._build_host_daemon_env",
         lambda *, server_url: {"HOME": str(tmp_path)},
     )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
     result = CliRunner().invoke(cli, ["host", "enable", "--server", target, *args])
@@ -463,6 +465,7 @@ def test_host_enable_does_not_wait_on_a_dead_daemon(
         lambda *, server_url: {"HOME": str(tmp_path)},
     )
     service_path = tmp_path / "omnigent-host.service"
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr(
         "omnigent.host.service.enable_user_host_service",
         lambda server_url, *, environment: HostService(
@@ -620,12 +623,99 @@ def test_host_enable_keep_runners_on_restart(
     monkeypatch.setattr(
         "omnigent.host.service._service_for_current_platform", lambda: host_service
     )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
     monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
 
     result = CliRunner().invoke(cli, ["host", "enable", "--server", target])
 
     assert result.exit_code == 0, result.output
     assert events == expected_events
+
+
+@pytest.mark.parametrize("previous_server", ["https://old.example.com", None])
+@pytest.mark.parametrize("keep_runners", [True, False])
+def test_host_enable_stops_previous_service_target_on_server_url_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_server: str | None,
+    keep_runners: bool,
+) -> None:
+    """``host enable --server <new>`` stops the previously installed service's daemon record."""
+    from omnigent.host.identity import host_config_path
+    from omnigent.host.service import HostService
+
+    config_path = host_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(f"host:\n  keep_runners_on_restart: {str(keep_runners).lower()}\n")
+
+    service_path = tmp_path / "omnigent-host.service"
+    host_service = HostService(
+        kind="systemd",
+        path=service_path,
+        label=service_path.name,
+        log_path=None,
+    )
+    old_target = cli_module._normalize_daemon_target(previous_server)
+    new_target = "https://new.example.com"
+    events: list[tuple[str, str]] = []
+
+    def _find(target: str) -> cli_module._HostDaemonRecord | None:
+        return _record_for(old_target) if target == old_target else None
+
+    def _wait(count_running: object, *, force_hint: str) -> None:
+        del count_running, force_hint
+        events.append(("wait", old_target))
+
+    def _terminate_process(record: cli_module._HostDaemonRecord, *, force: bool) -> str:
+        assert force is False
+        events.append(("terminate_process", record.target))
+        return cli_module._STOP_TERMINATED
+
+    def _stop_runners(record: cli_module._HostDaemonRecord, sessions: object = None) -> None:
+        del sessions
+        events.append(("stop_runners", record.target))
+
+    def _enable(server_url: str | None, *, environment: dict[str, str]) -> HostService:
+        del environment
+        assert server_url == new_target
+        events.append(("enable", new_target))
+        return host_service
+
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: new_target)
+    monkeypatch.setattr("omnigent.cli._ensure_databricks_server_auth", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", _find)
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda record: True)
+    monkeypatch.setattr("omnigent.cli._wait_for_running_sessions", _wait)
+    monkeypatch.setattr("omnigent.cli._terminate_daemon_process", _terminate_process)
+    monkeypatch.setattr("omnigent.cli._stop_daemon_runners", _stop_runners)
+    monkeypatch.setattr(
+        "omnigent.cli._build_host_daemon_env",
+        lambda *, server_url: {"HOME": str(tmp_path)},
+    )
+    monkeypatch.setattr(
+        "omnigent.host.service._service_for_current_platform", lambda: host_service
+    )
+    monkeypatch.setattr(
+        "omnigent.host.service.installed_user_host_service",
+        lambda: (host_service, previous_server),
+    )
+    monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
+
+    result = CliRunner().invoke(cli, ["host", "enable", "--server", new_target])
+
+    assert result.exit_code == 0, result.output
+    if keep_runners:
+        assert events == [
+            ("terminate_process", old_target),
+            ("enable", new_target),
+        ]
+    else:
+        assert events == [
+            ("wait", old_target),
+            ("terminate_process", old_target),
+            ("stop_runners", old_target),
+            ("enable", new_target),
+        ]
 
 
 def test_host_disable_subcommand_removes_user_service(
@@ -1941,7 +2031,7 @@ def test_same_workspace_daemon_offline_reason_waits_out_a_reconnect(
 
 def test_offline_same_workspace_daemon_error_drops_url_credentials() -> None:
     """The refusal reaches terminal output and logs, so recorded userinfo is dropped."""
-    target = "https://user:secret-token@omnigent.example.com"
+    target = "https://user:secret-token@omnigent.example.com"  # pragma: allowlist secret
     sibling = replace(_same_workspace_sibling(), target=target, server_url=target)
 
     message = cli_module._offline_same_workspace_daemon_error(

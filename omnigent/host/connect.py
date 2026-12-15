@@ -191,6 +191,7 @@ from omnigent.host.runner_registry import (
     is_stale_runner,
     loaded_commit,
     runner_registry_path,
+    server_url_differs,
     session_leaders,
 )
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
@@ -1819,7 +1820,12 @@ class HostProcess:
         self._placement = placement or HostPlacement()
         # Runners on disk, so the next daemon for this target can adopt them.
         self._runner_registry = (
-            RunnerRegistry(runner_registry_path(lifecycle_lock.target))
+            RunnerRegistry(
+                runner_registry_path(lifecycle_lock.target),
+                host_id=self._identity.host_id,
+                server_url=self._server_url,
+                adopt_other_targets=True,
+            )
             if lifecycle_lock is not None
             else None
         )
@@ -2826,15 +2832,24 @@ class HostProcess:
         """Track a runner the previous daemon for this target left running."""
         _logger.info("Adopting runner %s (pid %d)", entry.runner_id, entry.pid)
         self._adopted_runner_commits[entry.runner_id] = entry.commit
-        if is_stale_runner(entry):
+        if is_stale_runner(entry, server_url=self._server_url):
             self._stale_adopted_runner_ids.add(entry.runner_id)
-            _logger.warning(
-                "Adopted runner %s (session %s) runs commit %s; this host runs %s",
-                entry.runner_id,
-                entry.session_id,
-                entry.commit or "unknown",
-                loaded_commit(),
-            )
+            if loaded_commit() is not None and entry.commit != loaded_commit():
+                _logger.warning(
+                    "Adopted runner %s (session %s) runs commit %s; this host runs %s",
+                    entry.runner_id,
+                    entry.session_id,
+                    entry.commit or "unknown",
+                    loaded_commit(),
+                )
+            if server_url_differs(entry.server_url, self._server_url):
+                _logger.warning(
+                    "Adopted runner %s (session %s) targets server %s; this host targets %s",
+                    entry.runner_id,
+                    entry.session_id,
+                    entry.server_url or "unknown",
+                    self._server_url,
+                )
         self._runners[entry.runner_id] = _RunnerHandle(
             proc=AdoptedRunnerProc(entry),
             log_path=Path(entry.log_path),
@@ -2870,6 +2885,7 @@ class HostProcess:
                 session_id=session_id,
                 log_path=log_path,
                 connect_marker=_connect_marker_path(log_path),
+                server_url=self._server_url,
             )
         return proc, log_path
 
