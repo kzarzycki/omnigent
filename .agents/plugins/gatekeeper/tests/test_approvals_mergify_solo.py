@@ -2,7 +2,7 @@
 
 `land` labels such a PR `loop:solo` before `loop:queued`; the rendered `.mergify.yml` has a `solo` queue rule
 (`batch_size: 1`) that takes it, and the `default` rule one without the label. The trigger is the project's own
-selection (`Gate: full`, no `Affected tests:` selector, a build input under `select.build_inputs_in_queue: full`),
+selection (no `checks.affected` selector, a build input under `select.build_inputs_in_queue: full`),
 never a path or a name the pack knows.
 """
 
@@ -26,9 +26,10 @@ from test_approvals_mergify_queue import land_statuses, mergify  # noqa: F401
 from test_approvals_timeouts import TEMPLATE, checkout, policy_md, verb  # noqa: F401
 
 
-def loop_with(state: dict[str, Any], *lines: str) -> None:
-    loop = state["work"] / "docs" / "agents" / "loop.md"
-    loop.write_text(loop.read_text() + "\n" + "\n".join(lines) + "\n")
+def selector(state: dict[str, Any]) -> None:
+    """The checkout's .gatekeeper.yml names `./select.sh` as its `checks.affected` selector."""
+    loop = state["work"] / ".gatekeeper.yml"
+    loop.write_text(add(loop.read_text(), "checks", "affected: ./select.sh\n"))
 
 
 def test_a_pr_with_no_selector_is_handed_over_alone(mergify: dict[str, Any]) -> None:
@@ -40,15 +41,8 @@ def test_a_pr_with_no_selector_is_handed_over_alone(mergify: dict[str, Any]) -> 
     assert {"loop:solo", "loop:queued"} <= labels_of(mergify, 7)
 
 
-def test_a_gate_full_project_is_handed_over_alone(mergify: dict[str, Any]) -> None:
-    loop_with(mergify, "Affected tests: ./select.sh", "Gate: full")
-    mergify["opened"](7)
-    assert mergify["land"]("7")[0] == 0
-    assert "loop:solo" in labels_of(mergify, 7)
-
-
 def test_an_affected_tests_pr_is_handed_over_as_before(mergify: dict[str, Any]) -> None:
-    loop_with(mergify, "Affected tests: ./select.sh")
+    selector(mergify)
     mergify["opened"](7, {"scripts/tool.py": "print('changed')\n"})
     code, lines = mergify["land"]("7")
     assert code == 0, lines
@@ -61,7 +55,7 @@ def test_a_stale_solo_label_comes_off_when_the_selection_narrows(mergify: dict[s
     assert mergify["land"]("7")[0] == 0
     assert "loop:solo" in labels_of(mergify, 7)
     # the project now names a selector, and the PR is pushed again: the new head is handed over anew
-    loop_with(mergify, "Affected tests: ./select.sh")
+    selector(mergify)
     work = mergify["work"]
     (work / "7.txt").write_text("7 again\n")
     git_in(work, "commit", "-q", "-am", "PR 7 again")
@@ -77,7 +71,6 @@ def test_a_stale_solo_label_comes_off_when_the_selection_narrows(mergify: dict[s
 def test_a_build_input_is_the_whole_suite_only_under_full(
     mergify: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    loop_with(mergify, "Affected tests: ./select.sh")
     pull = {"headRefOid": "h", "baseRefName": "main"}
     monkeypatch.setattr(approvals, "merge_base_of", lambda base, head: "b")
     monkeypatch.setattr(approvals, "selected", lambda base, head=None: (["build.cfg"], []))
@@ -86,7 +79,8 @@ def test_a_build_input_is_the_whole_suite_only_under_full(
             approvals,
             "settings",
             lambda _p, value=value: {
-                "select": {"build_inputs": ["build.cfg"], "build_inputs_in_queue": value}
+                "affected_tests": "./select.sh",
+                "select": {"build_inputs": ["build.cfg"], "build_inputs_in_queue": value},
             },
         )
         got = approvals.whole_suite(pull)

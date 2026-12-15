@@ -8,7 +8,7 @@ One page for what runs across the factory: what needs the owner, the owner's own
 
 ## Values
 
-The setup's `cos-values.yml` configures it, so every setup runs the same page:
+The setup's `cos.yml` configures it, so every setup runs the same page:
 
 | Key | What |
 |---|---|

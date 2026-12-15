@@ -2,8 +2,8 @@
 #
 # The Mergify merge queue `land` hands PRs to when the policy sets `land.queue: mergify` (gatekeeper's policy.md). The
 # pack ships this file as gatekeeper/skills/gatekeeper/mergify.yml; a repo commits it as `.mergify.yml` rendered by
-# `approvals.py queue-config`, which sets the queue rule's `batch_size` and `batch_max_wait_time` from gatekeeper.md's
-# `land` block (`batch_size`, 1 for one PR per entry, and `batch_wait_seconds`) and leaves the rest as it is here.
+# `approvals.py queue-config`, which sets the queue rule's `batch_size` and `batch_max_wait_time` from .gatekeeper.yml's
+# `land` section (`batch_size`, 1 for one PR per entry, and `batch_wait_seconds`) and leaves the rest as it is here.
 #
 # `land` judges each PR (its proofs, the owner's go where high risk, the base's required checks green on its head),
 # then posts the `land` status on that head and adds `loop:queued`. Mergify takes a PR in only with both, tests each
@@ -59,7 +59,7 @@
 # entry, `merge_conditions` gate the final merge, evaluated on the draft PR). `-conflict` is that difference: true on
 # every draft PR the queue builds, so it adds no check of its own.
 #
-# Refused without a queue run (engineering-loop SKILL.md, R6): a batch merges only on `check-success = queue-run`, a CI
+# Refused without a queue run (the gatekeeper skill's verbs.md, land): a batch merges only on `check-success = queue-run`, a CI
 # job that runs only on a `queue_branch_prefix` branch, after the required check, and passes only when the batch's test
 # step ran its selection (the unkeyed checks, the cross-change tests, and the affected tests of a PR with no record).
 # A path that skips that step (a renamed prefix, a drifted step-level `if`, a PR checked in place) leaves `queue-run`
@@ -81,7 +81,7 @@ queue_rules:
     # many rounds that takes; only it leaves the queue. A number would dequeue a part still holding several PRs once
     # it ran out
     batch_max_failure_resolution_attempts: null
-    # a batch whose checks never report leaves the queue instead of holding it. Set from gatekeeper.md's
+    # a batch whose checks never report leaves the queue instead of holding it. Set from .gatekeeper.yml's
     # `timeouts.run` (`approvals.py queue-config` writes this file), never by hand: `land --wait` and the CI
     # jobs derive their limits from the same value, and `gatekeeper.py timeouts --check` fails on a file out of step
     checks_timeout: 1 hour

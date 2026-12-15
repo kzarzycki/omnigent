@@ -254,7 +254,7 @@ def test_emit_pushes_under_a_lease_so_a_racing_writer_wins(
     winner = events.emit("lead", "x", "ok", cwd=b)
     assert git(bare, "rev-parse", ref).strip() == winner
     # a's ls-remote answered before b pushed, so its lease names the sha origin no longer holds
-    monkeypatch.setattr(events, "remote_refs", lambda cwd, pattern: {ref: stale})
+    monkeypatch.setattr(events, "remote_refs", lambda cwd, *patterns: {ref: stale})
     capsys.readouterr()
     events.emit("lead", "x", "waiting", cwd=a)
     assert git(bare, "rev-parse", ref).strip() == winner
@@ -341,3 +341,57 @@ def test_the_cli_emits_reads_and_waits_between_clones(
     read = run(b, "read", "--json")
     assert read.returncode == 0 and json.loads(read.stdout)["question"] == "Go?\n"
     assert run(b, "wait", "lead", "b1", "--timeout", "2").returncode == 2
+
+
+@pytest.mark.parametrize("idx", [0, 1])
+def test_emit_deletes_leftover_fallback_branch_when_ref_push_succeeds(
+    clones: tuple[Path, Path, Path], idx: int
+) -> None:
+    """#3712: when an earlier beat fell back to `loop-event/...` or `claude/loop-event/...` and a later beat
+    pushes to `refs/loop/...` successfully, `emit()` best-effort deletes the leftover fallback branch."""
+    origin, a, _ = clones
+    fallback = events.branch_refs("lead", "b1")[idx]
+    first = events.emit("lead", "b1", "working", url="https://example.test/1", cwd=a)
+    # simulate an earlier fallback branch left behind on origin
+    git(a, "push", "-q", "origin", f"{first}:{fallback}")
+    assert fallback in git(origin, "for-each-ref", "--format=%(refname)")
+
+    second = events.emit("lead", "b1", "done", url="https://example.test/1", cwd=a)
+    assert git(origin, "rev-parse", events.ref_of("lead", "b1")).strip() == second
+    assert fallback not in git(origin, "for-each-ref", "--format=%(refname)")
+
+
+def test_emit_fallback_cleanup_uses_lease_and_ignores_refused_delete(
+    clones: tuple[Path, Path, Path],
+) -> None:
+    """#3712: fallback branch cleanup uses `--force-with-lease` (so a branch that moved mid-emit is kept)
+    and never fails `emit()` when origin refuses deletion."""
+    origin, a, _ = clones
+    fallback = events.branch_refs("lead", "b2")[0]
+    first = events.emit("lead", "b2", "working", url="https://example.test/1", cwd=a)
+    git(a, "push", "-q", "origin", f"{first}:{fallback}")
+
+    # Hook refuses any delete of the fallback branch
+    hook = origin / "hooks" / "update"
+    hook.write_text(
+        "#!/bin/sh\n"
+        'if [ "$3" = "0000000000000000000000000000000000000000" ]; then exit 1; fi\n'
+        "exit 0\n"
+    )
+    hook.chmod(0o755)
+    second = events.emit("lead", "b2", "done", url="https://example.test/1", cwd=a)
+    assert git(origin, "rev-parse", events.ref_of("lead", "b2")).strip() == second
+    assert git(origin, "rev-parse", fallback).strip() == first
+
+    # Hook advances fallback during the ref push -> lease must keep the newer fallback commit
+    hook.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "{events.ref_of("lead", "b2")}" ]; then\n'
+        f"  git update-ref {fallback} {second}\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    hook.chmod(0o755)
+    third = events.emit("lead", "b2", "done", url="https://example.test/2", cwd=a)
+    assert git(origin, "rev-parse", events.ref_of("lead", "b2")).strip() == third
+    assert git(origin, "rev-parse", fallback).strip() == second

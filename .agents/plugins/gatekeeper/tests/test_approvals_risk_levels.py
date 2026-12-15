@@ -1,4 +1,4 @@
-"""approvals.py: risk is a rating, and gatekeeper.md's `levels` says what each level asks of the spec and the merge
+"""approvals.py: risk is a rating, and .gatekeeper.yml's `levels` says what each level asks of the spec and the merge
 (#1154). Without `levels` the defaults reproduce the rule before it, which the rest of the suite holds."""
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from approvals_harness import (
     specced,
     status,
 )
+from test_approvals import put_policy
 
 Gate = tuple[dict[str, Any], list[tuple[int, str]]]
 
@@ -39,7 +40,7 @@ OWNER_ONLY = (
 
 def policy(settings: str) -> None:
     """The checkout's policy: `settings`, YAML."""
-    Path("docs/agents/loop.md").write_text(loop_md(settings))
+    put_policy(Path(), loop_md(settings))
 
 
 def check_merge(capsys: pytest.CaptureFixture[str]) -> tuple[int, list[str], list[str]]:
@@ -156,7 +157,7 @@ def test_the_strictest_action_and_the_highest_level_are_what_the_rating_reports(
     policy(
         "risk:\n  critical_paths:\n    - app.py\nlevels:\n  high:\n    merge: approval\n  critical:\n    merge: go\n"
     )
-    loop = Path("docs/agents/loop.md").read_text()
+    loop = Path(".gatekeeper.yml").read_text()
     pr = judged_pr(judging("low — fine"), labels=("risk:high",))
     rated = approvals.rating(pr, [], loop)
     assert rated == approvals.Rated(
@@ -185,7 +186,7 @@ def test_a_critical_level_asking_only_a_go_takes_an_approvers_go(
     # the files it can't read hold for a person, not only the owner
     unread = judged_pr(judging("low — fine"))
     unread["files"]["totalCount"] = 101
-    assert approvals.critical(unread, Path("docs/agents/loop.md").read_text()) == (
+    assert approvals.critical(unread, Path(".gatekeeper.yml").read_text()) == (
         "the gate can't read every file the PR changes, so `risk.critical_paths` holds until a person judges them"
     )
 
@@ -224,7 +225,7 @@ def test_both_names_of_the_critical_paths_are_refused_naming_them() -> None:
     with pytest.raises(approvals.Refused) as refused:
         approvals.settings(loop)
     assert str(refused.value) == (
-        "loop.md's `risk` sets both `critical_paths` and `merge_paths`, its deprecated name: keep `critical_paths`"
+        ".gatekeeper.yml's `risk` sets both `critical_paths` and `merge_paths`, its deprecated name: keep `critical_paths`"
     )
 
 
@@ -233,11 +234,11 @@ def test_both_names_of_the_critical_paths_are_refused_naming_them() -> None:
     [
         (
             "  high:\n    merge: auto\n",
-            "loop.md's `levels.high.merge` must be one of gates, go, approval, not 'auto'",
+            ".gatekeeper.yml's `levels.high.merge` must be one of gates, go, approval, not 'auto'",
         ),
         (
             "  low:\n    spec: auto\n",
-            "loop.md's `levels.low.spec` must be one of policy, approval, not 'auto'",
+            ".gatekeeper.yml's `levels.low.spec` must be one of policy, approval, not 'auto'",
         ),
     ],
     ids=["merge", "spec"],
@@ -423,7 +424,7 @@ def test_land_prints_the_rating_and_the_action_it_applied(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(approvals, "label", lambda *args, **kwargs: None)
-    loop = lands["work"] / "docs" / "agents" / "loop.md"
+    loop = lands["work"] / ".gatekeeper.yml"
     loop.write_text(
         loop.read_text().replace("risk:\n", "levels:\n  high:\n    merge: gates\nrisk:\n", 1)
     )
