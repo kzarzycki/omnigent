@@ -37,14 +37,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
-
-import httpx
+from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorPhase, OmnigentError, classify_exception
 from omnigent.process_logging import redact_log_text
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 from omnigent.version import VERSION
+
+if TYPE_CHECKING:
+    # Imported where it is used: entry points that only need the identity helpers above
+    # (hooks, the sandbox launcher run under ``python -S``) must not pay for, or need, httpx.
+    import httpx
 
 CAPTURED_STACK_TRACE_FIELD = "captured_stack_trace"
 
@@ -151,19 +154,26 @@ _MINT_RETRY_MAX_S = 120.0
 _HELD_MAX_RECORDS = 1_000
 # At shutdown, don't start a request with less time than this left.
 _MIN_POST_BUDGET_S = 0.1
+
+
 # Transport errors raised before the request was fully sent, so a retry can't
 # duplicate it. Any other transport error (e.g. a read timeout) may mean the
 # insert already landed, so the batch is dropped rather than resent.
-_NOT_SENT_ERRORS: tuple[type[httpx.HTTPError], ...] = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-    httpx.PoolTimeout,
-    httpx.WriteError,
-    httpx.WriteTimeout,
-    httpx.ProxyError,
-    httpx.UnsupportedProtocol,
-    httpx.LocalProtocolError,
-)
+def _not_sent_errors() -> tuple[type[httpx.HTTPError], ...]:
+    import httpx
+
+    return (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.WriteError,
+        httpx.WriteTimeout,
+        httpx.ProxyError,
+        httpx.UnsupportedProtocol,
+        httpx.LocalProtocolError,
+    )
+
+
 # Logger-name prefixes the sink drops as noise: httpx/httpcore emit an
 # "HTTP Request: …" line per call — high-volume plumbing the debug view doesn't
 # want (and the sink's own uploads go through httpx).
@@ -527,6 +537,8 @@ def _probe_workspace_id(api_base: str) -> str | None:
     """
     if api_base in _probed_workspace_ids:
         return _probed_workspace_ids[api_base]
+    import httpx
+
     workspace_id: str | None = None
     try:
         from omnigent.telemetry.request_headers import client_identity_headers
@@ -879,6 +891,8 @@ class _TokenSource:
         )
 
     def _mint(self, *, deadline: float | None = None) -> tuple[str, float] | None:
+        import httpx
+
         client_secret = self._resolve_client_secret()
         if client_secret is None:
             return None
@@ -1163,6 +1177,8 @@ class ZerobusLogHandler(DebugLogHandler):
     def _start_worker(self) -> None:
         # Recreate the transport on every worker start. After a fork, inherited
         # httpx/token locks may be indeterminate and must not be reused.
+        import httpx
+
         self._client = httpx.Client(timeout=_HTTP_TIMEOUT_S)
         self._tokens = _TokenSource(self._config, self._client)
         # A forked child must not resend its parent's held rows.
@@ -1259,6 +1275,8 @@ class ZerobusLogHandler(DebugLogHandler):
 
         :returns: ``False`` when no token could be minted, so nothing was sent.
         """
+        import httpx
+
         payload = json.dumps(batch)
         for attempt in range(3):
             self._require_budget(batch)
@@ -1278,7 +1296,7 @@ class ZerobusLogHandler(DebugLogHandler):
                     content=payload,
                     timeout=_bounded_timeout(deadline),
                 )
-            except _NOT_SENT_ERRORS as exc:
+            except _not_sent_errors() as exc:
                 _diag(
                     "post_transport", "insert POST to %s failed: %s", self._config.insert_url, exc
                 )
