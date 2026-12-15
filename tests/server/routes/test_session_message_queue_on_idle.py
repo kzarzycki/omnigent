@@ -448,7 +448,7 @@ async def test_a_second_drain_waits_for_the_first_to_finish_handing_over(
     await entered.wait()
 
     second_drain = asyncio.ensure_future(idle_queue.drain(worker))
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.2)  # custom-lint: disable=sleep-then-assert -- proves lock blocks 2nd
     assert checks == 1  # the second drain is held back by the first one's lock
 
     release.set()

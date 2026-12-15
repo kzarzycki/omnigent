@@ -3598,7 +3598,8 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
-        :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
+        :param sid: Session id being routed, e.g.
+            ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.  # pragma: allowlist secret
         :param router: Real app runner router (unused in this staged
             resolver).
         :returns: ``None`` first, then the fake runner client.
@@ -3830,7 +3831,7 @@ async def test_relaunch_posts_session_init_before_forwarding_message(
         """Return the fake runner after the relaunch helper runs.
 
         :param session_id_arg: Session id being routed, e.g.
-            ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
+            ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.  # pragma: allowlist secret
         :param runner_router_arg: Real app runner router (unused here).
         :param tunnel_registry_arg: Real app tunnel registry (unused here).
         :param runner_id: Relaunched runner id expected to connect.
