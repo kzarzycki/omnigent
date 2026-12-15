@@ -556,7 +556,12 @@ class SysSessionListTool(Tool):
             "sessions running that agent, host_id to filter to a specific host, "
             "updated_after (Unix epoch seconds) to list sessions updated at or "
             "after a timestamp, and include_archived to also list "
-            "archived sessions (marked archived). 'sessions' returns the newest 50 by "
+            "archived sessions (marked archived). Pass active_only to list only sessions "
+            "that are running or wait on their user (an open approval or question card), "
+            "and include_pending_elicitations to give each row its open prompts "
+            "(pending_elicitation_count plus pending_elicitations: elicitation_id and "
+            "prompt), whose question ids sys_read_answer reads with that session_id. "
+            "'sessions' returns the newest 50 by "
             "default; when more remain, pass page.next_cursor as cursor to continue. "
             "sub_agents stays complete."
         )
@@ -635,6 +640,26 @@ class SysSessionListTool(Tool):
                                 "Optional: filter the global 'sessions' list to "
                                 "sessions with updated_at >= this Unix epoch "
                                 "timestamp (seconds). Does not affect 'sub_agents'."
+                            ),
+                        },
+                        "active_only": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: list only active sessions in the global "
+                                "'sessions' view: running, awaiting approval, or holding "
+                                "an open approval prompt or question card. Each row then "
+                                "carries pending_elicitation_count. Does not affect "
+                                "'sub_agents'. Defaults to false."
+                            ),
+                        },
+                        "include_pending_elicitations": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: give each global 'sessions' row "
+                                "pending_elicitation_count and pending_elicitations, the "
+                                "open prompts (elicitation_id, prompt, and session_id when "
+                                "the card is a child's), so open cards show without a "
+                                "history read per session. Defaults to false."
                             ),
                         },
                         "limit": {

@@ -39,6 +39,10 @@ _HOST_LIST_FIELDS = (
     "orchestration_allowed_agents",
     "placement_policy",
 )
+# The host row without its per-harness map, for fleet sweeps that only need state.
+_COMPACT_HOST_LIST_FIELDS = tuple(
+    field for field in _HOST_LIST_FIELDS if field != "configured_harnesses"
+)
 
 
 def _extract_error_detail(response: httpx.Response) -> str:
@@ -125,6 +129,22 @@ async def execute_host_list(
                 "detail": "status must be 'online', 'offline', or 'all'",
             }
         )
+    online_only = args.get("online_only", False)
+    compact = args.get("compact", False)
+    if not isinstance(online_only, bool) or not isinstance(compact, bool):
+        return json.dumps(
+            {"error": "invalid_arguments", "detail": "online_only and compact must be booleans"}
+        )
+    if online_only:
+        if status == "offline":
+            return json.dumps(
+                {
+                    "error": "invalid_arguments",
+                    "detail": "online_only cannot be combined with status 'offline'",
+                }
+            )
+        status = "online"
+    fields = _COMPACT_HOST_LIST_FIELDS if compact else _HOST_LIST_FIELDS
     try:
         response = await client.get("/v1/hosts", timeout=_REQUEST_TIMEOUT_S)
     except httpx.HTTPError as exc:
@@ -146,7 +166,7 @@ async def execute_host_list(
             continue
         if status != "all" and host.get("status") != status:
             continue
-        projected.append({field: host.get(field) for field in _HOST_LIST_FIELDS})
+        projected.append({field: host.get(field) for field in fields})
     return json.dumps({"hosts": projected})
 
 

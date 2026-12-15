@@ -202,3 +202,45 @@ async def test_peer_resolve_question_refuses_unauthorized_callers(
     )
     assert resp.status_code in (400, 403), resp.text
     assert (await _read_answer(auth_client, target["id"], question_id))["status"] == "waiting"
+
+
+async def test_read_answer_reads_an_owned_peer_card_and_refuses_another_users(
+    auth_client: httpx.AsyncClient, peer_sessions, db_uri: str
+) -> None:
+    """A coordinator reads its own user's sibling card; another user's stays hidden."""
+    source, target, _ = peer_sessions
+    question_id = await _ask(auth_client, target["id"], "Merge?")
+
+    async def read(session_id: str | None, qid: str) -> dict[str, Any]:
+        args: dict[str, Any] = {"question_id": qid}
+        if session_id is not None:
+            args["session_id"] = session_id
+        return json.loads(
+            await execute_tool(
+                tool_name="sys_read_answer",
+                arguments=json.dumps(args),
+                server_client=auth_client,
+                conversation_id=source["id"],
+            )
+        )
+
+    # Without session_id the card is looked up on the caller, which never asked it.
+    assert (await read(None, question_id))["status"] == "unknown"
+    assert await read(target["id"], question_id) == {
+        "question_id": question_id,
+        "status": "waiting",
+    }
+    assert (await read(target["id"], "question_nope"))["status"] == "unknown"
+
+    # Bob's card, shared with alice at edit level: the fleet read is refused.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    bob_session = await _create_session_as(auth_client, "", "bob")
+    permissions.grant("alice", bob_session["id"], LEVEL_EDIT)
+    bob_question = await _ask(auth_client, bob_session["id"], "Bob's call?")
+    refused = await read(bob_session["id"], bob_question)
+    assert "403" in refused["error"]
+    assert "waiting" not in json.dumps(refused)
+    # The asking session's own read, with no source header, is unchanged.
+    assert (await _read_answer(auth_client, bob_session["id"], bob_question))["status"] == (
+        "waiting"
+    )
