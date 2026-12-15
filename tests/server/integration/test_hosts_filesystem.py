@@ -946,7 +946,7 @@ async def test_list_filesystem_offline_host_returns_409(
         name="offline-host",
         user_id="local",
     )
-    host_store.set_offline("3d9665477127e41f42de3f4109418173")
+    host_store.set_offline("3d9665477127e41f42de3f4109418173")  # pragma: allowlist secret
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get("/v1/hosts/3d9665477127e41f42de3f4109418173/filesystem")
     assert resp.status_code == 409
