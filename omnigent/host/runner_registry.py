@@ -229,11 +229,11 @@ class RunnerRegistry:
             adopted = adoptable_runners(read_registry(self.path))
             if self._host_id:
                 known = {entry.runner_id for entry in adopted}
-                adopted += [
-                    entry
-                    for entry in moved_host_runners(self.path, self._host_id)
-                    if entry.runner_id not in known
-                ]
+                for entry in moved_host_runners(self.path, self._host_id):
+                    # A runner moved twice sits in two old files: take it once.
+                    if entry.runner_id not in known:
+                        known.add(entry.runner_id)
+                        adopted.append(entry)
             self._runners = {entry.runner_id: entry for entry in adopted}
             if self._write_locked():
                 return adopted

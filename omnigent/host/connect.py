@@ -2810,7 +2810,7 @@ class HostProcess:
         return zygote
 
     def _stale_adopted_runner_count(self) -> int:
-        """Adopted runners still tracked that run another commit than this host."""
+        """Adopted runners still tracked that run another commit or server URL than this host."""
         return len(self._stale_adopted_runner_ids & self._runners.keys())
 
     def _forget_runner(self, runner_id: str) -> _RunnerHandle | None:
@@ -2823,7 +2823,7 @@ class HostProcess:
         return self._runners.pop(runner_id, None)
 
     def _adopt_runner(self, entry: RegisteredRunner) -> None:
-        """Track a runner the previous daemon for this target left running."""
+        """Track a runner a previous daemon of this host left, here or under another URL."""
         _logger.info("Adopting runner %s (pid %d)", entry.runner_id, entry.pid)
         self._adopted_runner_commits[entry.runner_id] = entry.commit
         if is_stale_runner(entry):
@@ -6803,7 +6803,7 @@ class HostProcess:
             await asyncio.sleep(HOST_RESOURCES_INTERVAL_S)
 
     async def _check_stale_runners(self, ws: websockets.asyncio.client.ClientConnection) -> None:
-        """Offer one idle-able adopted runner on another build to the server for replacement.
+        """Offer one idle-able stale adopted runner (another build or server URL) for replacement.
 
         Re-reads the host setting and exclude list each time, so a change needs
         no restart. One runner at a time, so a bad build can't stop every session.

@@ -118,10 +118,10 @@ def test_runners_left_under_another_server_url_are_adopted_and_marked_stale(
     tmp_path: Path, spawn_process
 ) -> None:
     host = uuid.uuid4().hex
-    old_path, new_path, foreign_path = (
-        tmp_path / f"{n}.runners" for n in ("old", "new", "foreign")
+    old_path, older_path, new_path, foreign_path = (
+        tmp_path / f"{n}.runners" for n in ("old", "older", "new", "foreign")
     )
-    for name, host_id in (("old", host), ("foreign", uuid.uuid4().hex)):
+    for name, host_id in (("old", host), ("older", host), ("foreign", uuid.uuid4().hex)):
         (tmp_path / f"{name}.json").write_text(
             json.dumps(
                 {
@@ -136,6 +136,12 @@ def test_runners_left_under_another_server_url_are_adopted_and_marked_stale(
     daemon, other_daemon, mine, theirs = (spawn_process() for _ in range(4))
     _write(
         old_path, _owner(daemon, released=True), _runner("runner-moved", mine, tmp_path / "a.log")
+    )
+    # A second move left the same runner in an earlier file too: it is taken once.
+    _write(
+        older_path,
+        _owner(daemon, released=True),
+        _runner("runner-moved", mine, tmp_path / "a.log"),
     )
     _write(
         foreign_path,
