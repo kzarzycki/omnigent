@@ -1330,14 +1330,14 @@ async def test_a_delivery_has_one_claimant_until_its_lease_runs_out(
         session, PR, event_key="merged", event_type="merged", payload={}, message_text="x"
     )
     now = int(time.time())
-    key = (session, PR, "merged")
+    target = (session, PR, "merged")
 
-    assert store.claim_delivery(*key, now=now, lease_until=now + 60) is True
-    assert store.claim_delivery(*key, now=now, lease_until=now + 60) is False
+    assert store.claim_delivery(*target, now=now, lease_until=now + 60) is True
+    assert store.claim_delivery(*target, now=now, lease_until=now + 60) is False
     assert store.list_due_deliveries(now=now) == []
-    assert store.is_delivery_still_claimed(*key, lease_until=now + 60) is True
-    assert store.claim_delivery(*key, now=now + 61, lease_until=now + 121) is True
-    assert store.is_delivery_still_claimed(*key, lease_until=now + 60) is False
+    assert store.is_delivery_still_claimed(*target, lease_until=now + 60) is True
+    assert store.claim_delivery(*target, now=now + 61, lease_until=now + 121) is True
+    assert store.is_delivery_still_claimed(*target, lease_until=now + 60) is False
 
 
 async def test_a_failed_settle_keeps_the_lease_so_a_restart_does_not_post_twice(
