@@ -13,7 +13,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -74,6 +74,7 @@ class PrWatchDelivery:
     state: str
     due_at: int
     attempts: int
+    lease_until: int | None = None
 
 
 def _watch(row: SqlPrWatch) -> PrWatch:
@@ -106,6 +107,7 @@ def _delivery(row: SqlPrWatchDelivery) -> PrWatchDelivery:
         state=row.state,
         due_at=row.due_at,
         attempts=row.attempts,
+        lease_until=row.lease_until,
     )
 
 
@@ -371,7 +373,7 @@ class PrWatchStore:
                     SqlPrWatchDelivery.event_key == event_key,
                     SqlPrWatchDelivery.state == PENDING,
                 )
-                .values(state=state, updated_at=now_epoch())
+                .values(state=state, lease_until=None, updated_at=now_epoch())
             )
             return bool(_rowcount(result))
 
@@ -404,11 +406,55 @@ class PrWatchStore:
                 .values(
                     due_at=due_at,
                     attempts=SqlPrWatchDelivery.attempts + 1,
+                    lease_until=None,
                     updated_at=now_epoch(),
                 )
             )
 
         run_write_transaction(self._session_immediate, "reschedule_delivery", write)
+
+    def claim_delivery(
+        self,
+        session_id: str,
+        pr_url: str,
+        event_key: str,
+        *,
+        now: int,
+        lease_until: int,
+    ) -> bool:
+        """Atomically take a pending, due, unleased delivery; ``False`` if it is not claimable."""
+        ws = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            result = session.execute(
+                update(SqlPrWatchDelivery)
+                .where(
+                    SqlPrWatchDelivery.workspace_id == ws,
+                    SqlPrWatchDelivery.session_id == session_id,
+                    SqlPrWatchDelivery.pr_url == pr_url,
+                    SqlPrWatchDelivery.event_key == event_key,
+                    SqlPrWatchDelivery.state == PENDING,
+                    SqlPrWatchDelivery.due_at <= now,
+                    or_(
+                        SqlPrWatchDelivery.lease_until.is_(None),
+                        SqlPrWatchDelivery.lease_until <= now,
+                    ),
+                )
+                .values(lease_until=lease_until, updated_at=now_epoch())
+            )
+            return _rowcount(result) == 1
+
+        return run_write_transaction(self._session_immediate, "claim_delivery", write)
+
+    def is_delivery_still_claimed(
+        self, session_id: str, pr_url: str, event_key: str, *, lease_until: int
+    ) -> bool:
+        """Whether the delivery is still pending under the lease the caller took."""
+        with self._session("is_delivery_still_claimed") as session:
+            row = session.get(
+                SqlPrWatchDelivery, (current_workspace_id(), session_id, pr_url, event_key)
+            )
+            return row is not None and row.state == PENDING and row.lease_until == lease_until
 
     def list_due_deliveries(
         self, *, now: int | None = None, limit: int = 100
@@ -418,7 +464,14 @@ class PrWatchStore:
         with self._session("list_due_deliveries") as session:
             rows = session.scalars(
                 select(SqlPrWatchDelivery)
-                .where(SqlPrWatchDelivery.state == PENDING, SqlPrWatchDelivery.due_at <= cutoff)
+                .where(
+                    SqlPrWatchDelivery.state == PENDING,
+                    SqlPrWatchDelivery.due_at <= cutoff,
+                    or_(
+                        SqlPrWatchDelivery.lease_until.is_(None),
+                        SqlPrWatchDelivery.lease_until <= cutoff,
+                    ),
+                )
                 .order_by(SqlPrWatchDelivery.due_at, SqlPrWatchDelivery.event_key)
                 .limit(limit)
             )

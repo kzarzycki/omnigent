@@ -6129,3 +6129,44 @@ async def test_recovery_binding_is_durable_before_host_receives_launch(
     )
     assert (await task).runner_id == bound_id
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+async def test_a_pr_watch_wake_relaunches_an_idle_reaped_host_session(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watched PR merging posts through the real idle-queue path and relaunches the runner."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import pr_watches
+    from omnigent.server.pr_watches import Fetched, PrSnapshot
+    from omnigent.server.routes import sessions as sessions_module
+
+    pr_url = "https://github.com/acme/app/pull/7"
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+    reads = [Fetched(PrSnapshot()), Fetched(PrSnapshot(state="MERGED", merged=True))]
+
+    class _Github:
+        async def fetch(self, _pr: object, _etag: str | None) -> Fetched:
+            return reads.pop(0)
+
+    pr_watches._fetcher = _Github()
+    watched = await client.post(
+        f"/v1/sessions/{session_id}/pr-watches", json={"pr_url": pr_url, "events": ["merged"]}
+    )
+    assert watched.status_code == 200, watched.text
+
+    set_runner_client(None)
+    poll = asyncio.create_task(pr_watches.poll_once())
+    try:
+        launch_frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+    finally:
+        poll.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await poll
+
+    assert launch_frame is not None, "a PR wake must relaunch an idle-reaped runner"
+    assert launch_frame.workspace == _WORKSPACE

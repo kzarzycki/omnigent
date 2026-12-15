@@ -2185,7 +2185,7 @@ class SqlPrWatch(OmnigentBase):
     pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
     events_json: Mapped[str] = mapped_column(Text, nullable=False)
     label_filter: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    etag: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -2223,6 +2223,8 @@ class SqlPrWatchDelivery(OmnigentBase):
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     due_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Set while an attempt owns the row, so two workers never post it twice.
+    lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 

@@ -25,15 +25,16 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 import httpx
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.git_providers import ParsedPullRequest
+from omnigent.git_providers import EnvInstances, ParsedPullRequest
 from omnigent.git_providers.github import PROVIDER as _GITHUB
 from omnigent.runtime import session_stream
 from omnigent.stores import ConversationStore
@@ -53,6 +54,8 @@ _TERMINAL = ("merged", "closed")
 PostMessage = Callable[[str, str | None, str], Awaitable[object]]
 
 _RETRY_BASE_S = 1
+_LEASE_S = 60
+_SEED_TIMEOUT_S = 5.0
 _RETRY_CAP_S = 600
 _SETTLED_RETENTION_S = 7 * 24 * 3600
 _DEFAULT_POLL_S = 60.0
@@ -99,6 +102,10 @@ class PrSnapshot:
     head_sha: str | None = None
     review_ids: tuple[str, ...] = ()
     reviews: Mapping[str, str] = field(default_factory=dict)
+    # How often each label was added and checks settled again, so a repeat on the same
+    # commit is a new event with its own key rather than a duplicate of the first.
+    label_epochs: Mapping[str, int] = field(default_factory=dict)
+    checks_epoch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """JSON form stored on the watch."""
@@ -111,12 +118,16 @@ class PrSnapshot:
             "head_sha": self.head_sha,
             "review_ids": sorted(self.review_ids),
             "reviews": dict(self.reviews),
+            "label_epochs": dict(self.label_epochs),
+            "checks_epoch": self.checks_epoch,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PrSnapshot:
         """Rebuild a snapshot from its stored form."""
         reviews = data.get("reviews")
+        epochs = data.get("label_epochs")
+        checks_epoch = data.get("checks_epoch")
         return cls(
             state=str(data.get("state") or "OPEN"),
             merged=bool(data.get("merged")),
@@ -128,6 +139,10 @@ class PrSnapshot:
             reviews={str(k): str(v) for k, v in reviews.items()}
             if isinstance(reviews, Mapping)
             else {},
+            label_epochs={str(k): int(v) for k, v in epochs.items() if isinstance(v, int)}
+            if isinstance(epochs, Mapping)
+            else {},
+            checks_epoch=checks_epoch if isinstance(checks_epoch, int) else 0,
         )
 
     @property
@@ -157,46 +172,64 @@ class Transition:
     details: dict[str, Any]
 
 
-def diff(prev: PrSnapshot | None, new: PrSnapshot) -> list[Transition]:
-    """The transitions from ``prev`` to ``new``.
+def advance_snapshot(
+    prev: PrSnapshot | None, new: PrSnapshot
+) -> tuple[list[Transition], PrSnapshot]:
+    """The transitions from ``prev`` to ``new``, and ``new`` carrying the updated epochs.
 
     With no previous snapshot only terminal state counts: history is the
-    baseline, not news.
+    baseline, not news. A label added again, or checks settling again on the
+    same commit, gets an epoch-suffixed key so it is a new event, while the
+    same observation repeated stays a duplicate.
     """
     found: list[Transition] = []
+    epochs = dict(prev.label_epochs) if prev is not None else {}
+    checks_epoch = prev.checks_epoch if prev is not None else 0
     if prev is not None:
+        if new.head_sha != prev.head_sha:
+            checks_epoch = 0
         if new.checks_settled and new.checks_conclusion and new.head_sha:
             was = (prev.head_sha, prev.checks_settled, prev.checks_conclusion)
             if was != (new.head_sha, True, new.checks_conclusion):
-                found.append(
-                    _checks_transition(new.head_sha, new.checks_conclusion),
-                )
+                checks_epoch = checks_epoch + 1
+                found.append(_checks_transition(new.head_sha, new.checks_conclusion, checks_epoch))
         for label in sorted(set(new.labels) - set(prev.labels)):
-            found.append(_label_transition(label, new.head_sha))
+            epochs[label] = epochs.get(label, 0) + 1
+            found.append(_label_transition(label, new.head_sha, epochs[label]))
         for review_id in sorted(set(new.review_ids) - set(prev.review_ids)):
             found.append(_review_transition(review_id, new.reviews.get(review_id, "")))
     if new.is_merged and not (prev is not None and prev.is_merged):
         found.append(_MERGED)
     elif new.is_closed_unmerged and not (prev is not None and prev.state == "CLOSED"):
         found.append(_CLOSED)
-    return found
+    return found, replace(new, label_epochs=epochs, checks_epoch=checks_epoch)
+
+
+def diff(prev: PrSnapshot | None, new: PrSnapshot) -> list[Transition]:
+    """The transitions from ``prev`` to ``new``; see :func:`advance_snapshot`."""
+    return advance_snapshot(prev, new)[0]
 
 
 _MERGED = Transition("merged", "merged", "merged", {})
 _CLOSED = Transition("closed", "closed", "closed without merging", {})
 
 
-def _checks_transition(head_sha: str, conclusion: str) -> Transition:
+def _checks_transition(head_sha: str, conclusion: str, epoch: int = 1) -> Transition:
+    key = f"checks_settled:{head_sha}:{conclusion}"
+    if epoch > 1:
+        key += f":e{epoch}"
     return Transition(
         "checks_settled",
-        f"checks_settled:{head_sha}:{conclusion}",
+        key,
         f"checks {conclusion}",
         {"head_sha": head_sha, "conclusion": conclusion},
     )
 
 
-def _label_transition(label: str, head_sha: str | None = None) -> Transition:
+def _label_transition(label: str, head_sha: str | None = None, epoch: int = 1) -> Transition:
     key = f"label_added:{label}:{head_sha}" if head_sha else f"label_added:{label}"
+    if epoch > 1:
+        key += f":e{epoch}"
     details: dict[str, Any] = {"label": label}
     if head_sha:
         details["head_sha"] = head_sha
@@ -252,32 +285,111 @@ class PrStateFetcher(Protocol):
         ...
 
 
+def allowed_github_hosts() -> frozenset[str]:
+    """Hosts a watch may name: github.com plus the operator's configured Enterprise hosts."""
+    return frozenset({"github.com"}) | EnvInstances().hosts_for("github")
+
+
+@dataclass
+class _Pages:
+    """One paginated GitHub list read."""
+
+    not_modified: bool = False
+    items: list[Any] = field(default_factory=list)
+    total_count: int | None = None
+    truncated: bool = False
+    pages: int = 0
+    etag: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        """Whether every item the endpoint holds was read."""
+        if self.truncated:
+            return False
+        return self.total_count is None or self.total_count <= len(self.items)
+
+
+_MAX_PAGES = 20
+_NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+
+
+async def _get_paginated(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    item_key: str | None = None,
+    max_pages: int = _MAX_PAGES,
+) -> _Pages:
+    """Read every page of a list endpoint, following ``Link: rel="next"``.
+
+    The first request carries ``headers`` (a conditional ``If-None-Match``); a 304
+    there returns ``not_modified``. Any other non-200 raises. The ETag is kept
+    only for a single-page result, since a later page can change behind an
+    unchanged first page.
+    """
+    result = _Pages()
+    next_url: str | None = url
+    first = True
+    while next_url is not None:
+        if result.pages >= max_pages:
+            result.truncated = True
+            break
+        response = await client.get(next_url, headers=headers if first else {})
+        if first and response.status_code == 304:
+            result.not_modified = True
+            return result
+        response.raise_for_status()
+        body = response.json()
+        if first:
+            result.etag = response.headers.get("ETag")
+            if item_key is not None and isinstance(body, dict):
+                total = body.get("total_count")
+                result.total_count = total if isinstance(total, int) else None
+        items = body.get(item_key) if item_key is not None and isinstance(body, dict) else body
+        result.items.extend(items or [])
+        result.pages += 1
+        link = _NEXT_LINK.search(response.headers.get("Link", ""))
+        next_url = link.group(1) if link else None
+        first = False
+    if result.pages > 1:
+        result.etag = None
+    return result
+
+
 class GitHubFetcher:
-    """Fetches PR state from the GitHub REST API (github.com or Enterprise)."""
+    """Fetches PR state from the GitHub REST API (github.com or a configured Enterprise host)."""
 
     def __init__(
         self,
         token: str | None = None,
         *,
+        enterprise_token: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """
-        :param token: API token; defaults to ``OMNIGENT_GITHUB_TOKEN``,
+        :param token: Token for github.com only; defaults to ``OMNIGENT_GITHUB_TOKEN``,
             ``GITHUB_TOKEN`` or ``GH_TOKEN``. Unauthenticated reads are rate limited.
+        :param enterprise_token: Token for configured Enterprise hosts; defaults to
+            ``OMNIGENT_GITHUB_ENTERPRISE_TOKEN``. A github.com token is never sent there.
         :param transport: Optional httpx transport (used in tests).
         """
         self._token = token
+        self._enterprise_token = enterprise_token
         self._transport = transport
 
-    def _headers(self) -> dict[str, str]:
-        token = self._token or next(
-            (
-                value
-                for name in ("OMNIGENT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
-                if (value := os.environ.get(name))
-            ),
-            None,
-        )
+    def _headers(self, host: str) -> dict[str, str]:
+        if host == "github.com":
+            token = self._token or next(
+                (
+                    value
+                    for name in ("OMNIGENT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
+                    if (value := os.environ.get(name))
+                ),
+                None,
+            )
+        else:
+            token = self._enterprise_token or os.environ.get("OMNIGENT_GITHUB_ENTERPRISE_TOKEN")
         headers = {"Accept": "application/vnd.github+json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -322,17 +434,22 @@ class GitHubFetcher:
         GitHub's ``GET /pulls/{n}`` ETag does not reliably change when commit
         checks settle or reviews arrive, so when callers watch those events and
         ``prev`` is known, check-runs, commit status and reviews are polled
-        with their own ``If-None-Match`` ETags even on a PR 304.
+        with their own ``If-None-Match`` ETags even on a PR 304. A failed or
+        partial read raises, so the last good snapshot stays; checks that were
+        not fully read never settle.
+
+        :raises ValueError: ``pr`` is on a host the operator has not configured.
         """
+        if pr.host not in allowed_github_hosts():
+            raise ValueError(f"Unconfigured GitHub host: {pr.host}")
         base = f"{self._api(pr.host)}/repos/{pr.repository}"
-        headers = self._headers()
         etags = self._parse_etags(etag)
         new_etags = dict(etags)
         want_checks = wanted_events is None or "checks_settled" in wanted_events
         want_reviews = wanted_events is None or "review_submitted" in wanted_events
 
         async with httpx.AsyncClient(
-            timeout=20.0, headers=headers, transport=self._transport
+            timeout=20.0, headers=self._headers(pr.host), transport=self._transport
         ) as client:
             pr_headers = {"If-None-Match": etags["pr"]} if etags.get("pr") else {}
             response = await client.get(f"{base}/pulls/{pr.number}", headers=pr_headers)
@@ -354,38 +471,50 @@ class GitHubFetcher:
                 state = prev.state
                 labels = prev.labels
 
-            # Checks: send conditional ETags when the head SHA matches prev.
+            same_sha = prev is not None and prev.head_sha == sha
             checks_changed = False
-            settled = prev.checks_settled if prev is not None and sha == prev.head_sha else False
-            conclusion = (
-                prev.checks_conclusion if prev is not None and sha == prev.head_sha else None
-            )
+            settled = prev.checks_settled if same_sha and prev is not None else False
+            conclusion = prev.checks_conclusion if same_sha and prev is not None else None
             if sha and want_checks:
-                same_sha = prev is not None and prev.head_sha == sha
                 runs_hdr = (
                     {"If-None-Match": etags["runs"]} if same_sha and etags.get("runs") else {}
                 )
                 status_hdr = (
                     {"If-None-Match": etags["status"]} if same_sha and etags.get("status") else {}
                 )
-                runs = await client.get(
-                    f"{base}/commits/{sha}/check-runs?per_page=100", headers=runs_hdr
+                runs = await _get_paginated(
+                    client,
+                    f"{base}/commits/{sha}/check-runs?per_page=100",
+                    headers=runs_hdr,
+                    item_key="check_runs",
                 )
-                statuses = await client.get(f"{base}/commits/{sha}/status", headers=status_hdr)
-                if runs.status_code == 200 or statuses.status_code == 200:
+                status_resp = await client.get(f"{base}/commits/{sha}/status", headers=status_hdr)
+                if status_resp.status_code != 304:
+                    status_resp.raise_for_status()
+                if not runs.not_modified or status_resp.status_code != 304:
                     checks_changed = True
-                    if runs.status_code == 304:
-                        runs = await client.get(f"{base}/commits/{sha}/check-runs?per_page=100")
-                    if statuses.status_code == 304:
-                        statuses = await client.get(f"{base}/commits/{sha}/status")
-                    if runs_etag := runs.headers.get("ETag"):
-                        new_etags["runs"] = runs_etag
-                    if status_etag := statuses.headers.get("ETag"):
+                    if runs.not_modified:
+                        runs = await _get_paginated(
+                            client,
+                            f"{base}/commits/{sha}/check-runs?per_page=100",
+                            headers={},
+                            item_key="check_runs",
+                        )
+                    if status_resp.status_code == 304:
+                        status_resp = await client.get(f"{base}/commits/{sha}/status")
+                        status_resp.raise_for_status()
+                    if runs.etag:
+                        new_etags["runs"] = runs.etag
+                    else:
+                        new_etags.pop("runs", None)
+                    if status_etag := status_resp.headers.get("ETag"):
                         new_etags["status"] = status_etag
-                    settled, conclusion = _settle(
-                        runs.json() if runs.status_code == 200 else {},
-                        statuses.json() if statuses.status_code == 200 else {},
-                    )
+                    if runs.complete:
+                        settled, conclusion = _settle(
+                            {"check_runs": runs.items}, status_resp.json()
+                        )
+                    else:
+                        settled, conclusion = False, None
                 elif not same_sha:
                     new_etags.pop("runs", None)
                     new_etags.pop("status", None)
@@ -398,17 +527,19 @@ class GitHubFetcher:
                     if prev is not None and etags.get("reviews")
                     else {}
                 )
-                reviews = await client.get(
-                    f"{base}/pulls/{pr.number}/reviews?per_page=100", headers=rev_hdr
+                reviews = await _get_paginated(
+                    client, f"{base}/pulls/{pr.number}/reviews?per_page=100", headers=rev_hdr
                 )
-                if reviews.status_code == 200:
+                if not reviews.not_modified:
                     reviews_changed = True
-                    if rev_etag := reviews.headers.get("ETag"):
-                        new_etags["reviews"] = rev_etag
+                    if reviews.etag:
+                        new_etags["reviews"] = reviews.etag
+                    else:
+                        new_etags.pop("reviews", None)
                     review_map = {
                         str(item["id"]): f"{(item.get('user') or {}).get('login', 'someone')} "
                         f"{item.get('state', '')}".strip()
-                        for item in reviews.json()
+                        for item in reviews.items
                         if item.get("id") is not None and item.get("state") != "PENDING"
                     }
 
@@ -447,12 +578,7 @@ def _settle(runs: Mapping[str, Any], statuses: Mapping[str, Any]) -> tuple[bool,
 
 def parse_pr_url(url: str) -> ParsedPullRequest | None:
     """Parse a PR URL (github.com or Enterprise), or ``None``."""
-    return _GITHUB.parse_pr_url(url, _NoInstances())
-
-
-class _NoInstances:
-    def hosts_for(self, provider_id: str) -> frozenset[str]:  # noqa: ARG002
-        return frozenset()
+    return _GITHUB.parse_pr_url(url, EnvInstances())
 
 
 # ── configuration ───────────────────────────────────────────────────────
@@ -528,7 +654,8 @@ async def observe_snapshot(pr_url: str, snapshot: PrSnapshot, etag: str | None =
     recorded = 0
     for watch in watches:
         prev = PrSnapshot.from_dict(watch.last_snapshot) if watch.last_snapshot else None
-        recorded += await _apply(watch, diff(prev, snapshot), snapshot, etag)
+        transitions, advanced = advance_snapshot(prev, snapshot)
+        recorded += await _apply(watch, transitions, advanced, etag)
     return recorded
 
 
@@ -547,6 +674,24 @@ async def observe_transitions(
         unauthenticated webhooks that carry no workspace context).
     :returns: Number of new wakes recorded.
     """
+
+    def build(prev: PrSnapshot | None) -> tuple[list[Transition], PrSnapshot | None]:
+        return transitions, patch(prev) if patch is not None and prev is not None else None
+
+    return await observe_with(pr_url, build, all_workspaces=all_workspaces)
+
+
+async def observe_with(
+    pr_url: str,
+    build: Callable[[PrSnapshot | None], tuple[list[Transition], PrSnapshot | None]],
+    *,
+    all_workspaces: bool = False,
+) -> int:
+    """
+    Apply what ``build`` derives from each watch's stored snapshot (``None`` before a baseline).
+
+    :returns: Number of new wakes recorded.
+    """
     store = _store
     if store is None:
         return 0
@@ -555,9 +700,8 @@ async def observe_transitions(
     )
     recorded = 0
     for watch in watches:
-        snapshot = None
-        if patch is not None and watch.last_snapshot:
-            snapshot = patch(PrSnapshot.from_dict(watch.last_snapshot))
+        prev = PrSnapshot.from_dict(watch.last_snapshot) if watch.last_snapshot else None
+        transitions, snapshot = build(prev)
         with workspace_scope(watch.workspace_id):
             recorded += await _apply(watch, transitions, snapshot, None)
     return recorded
@@ -630,7 +774,13 @@ async def _deliver_pending(session_id: str, pr_url: str) -> None:
 
 
 async def _deliver(delivery: PrWatchDelivery) -> None:
-    """Post one pending delivery, or reschedule it. Never raises."""
+    """Claim one pending delivery and post it, or reschedule it. Never raises.
+
+    The claim is an atomic lease in the database, so a row another attempt holds,
+    or one an unwatch dropped after this batch was read, is skipped. A post that
+    succeeds but whose settle fails keeps the lease, so a retry waits it out
+    instead of posting twice.
+    """
     store, conversations, post = _store, _conversation_store, _post_on_idle
     if store is None or conversations is None:
         return
@@ -641,6 +791,17 @@ async def _deliver(delivery: PrWatchDelivery) -> None:
     try:
         with workspace_scope(delivery.workspace_id):
             sid, url, event_key = delivery.session_id, delivery.pr_url, delivery.event_key
+            now = int(time.time())
+            lease_until = now + _LEASE_S
+            try:
+                claimed = await asyncio.to_thread(
+                    store.claim_delivery, sid, url, event_key, now=now, lease_until=lease_until
+                )
+            except Exception:
+                _logger.warning("Could not claim a PR wake for %s", sid, exc_info=True)
+                return
+            if not claimed:
+                return
             try:
                 conv = await asyncio.to_thread(conversations.get_conversation, sid)
                 if conv is None or conv.archived:
@@ -651,6 +812,16 @@ async def _deliver(delivery: PrWatchDelivery) -> None:
                 from omnigent.server.session_subscriptions import _owner
 
                 owner = await asyncio.to_thread(_owner, conversations, conv)
+                # An unwatch between the claim and the post drops the row; honour it.
+                if not await asyncio.to_thread(
+                    store.is_delivery_still_claimed, sid, url, event_key, lease_until=lease_until
+                ):
+                    return
+                if delivery.event_type not in _TERMINAL and not await asyncio.to_thread(
+                    store.get_watch, sid, url
+                ):
+                    await asyncio.to_thread(store.mark_delivery_dropped, sid, url, event_key)
+                    return
                 await post(sid, owner, delivery.message_text)
             except Exception:
                 _logger.warning(
@@ -672,6 +843,7 @@ async def _deliver(delivery: PrWatchDelivery) -> None:
             try:
                 await asyncio.to_thread(store.mark_delivery_delivered, sid, url, event_key)
             except Exception:
+                # The lease stays held until it expires, so a retry does not post it again.
                 _logger.warning("Could not settle a PR wake", exc_info=True)
     finally:
         _inflight.discard(key)
@@ -727,6 +899,56 @@ async def cleanup_session(session_id: str) -> int:
 # ── polling ─────────────────────────────────────────────────────────────
 
 
+async def _fetch(
+    fetcher: PrStateFetcher,
+    parsed: ParsedPullRequest,
+    etag: str | None,
+    prev: PrSnapshot | None,
+    wanted_events: frozenset[str] | None,
+) -> NotModified | Fetched:
+    if isinstance(fetcher, GitHubFetcher):
+        return await fetcher.fetch(parsed, etag, prev=prev, wanted_events=wanted_events)
+    return await fetcher.fetch(parsed, etag)
+
+
+async def _poll_group(
+    fetcher: PrStateFetcher,
+    workspace_id: int,
+    pr_url: str,
+    group: list[PrWatch],
+    *,
+    conditional: bool = True,
+) -> int:
+    """Fetch one PR once for every session in a workspace that watches it. Never raises."""
+    parsed = parse_pr_url(pr_url)
+    if parsed is None:
+        return 0
+    etags = {w.etag for w in group}
+    all_have_baseline = all(w.last_snapshot for w in group)
+    same_baseline = (
+        all_have_baseline
+        and len({json.dumps(w.last_snapshot, sort_keys=True) for w in group}) == 1
+    )
+    etag = next(iter(etags)) if conditional and len(etags) == 1 and same_baseline else None
+    prev_snapshot = (
+        PrSnapshot.from_dict(group[0].last_snapshot)
+        if etag is not None and group[0].last_snapshot
+        else None
+    )
+    wanted_events = frozenset(e for w in group for e in w.events)
+    try:
+        result = await _fetch(fetcher, parsed, etag, prev_snapshot, wanted_events)
+        if isinstance(result, NotModified):
+            return 0
+        with workspace_scope(workspace_id):
+            return await observe_snapshot(pr_url, result.snapshot, result.etag)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.warning("Could not poll PR watch %s", pr_url, exc_info=True)
+        return 0
+
+
 async def poll_once() -> int:
     """
     Fetch every watched PR once and apply what changed. Never raises.
@@ -751,41 +973,67 @@ async def poll_once() -> int:
 
     async def poll(workspace_id: int, pr_url: str, group: list[PrWatch]) -> int:
         async with limit:
-            parsed = parse_pr_url(pr_url)
-            if parsed is None:
-                return 0
-            etags = {w.etag for w in group}
-            all_have_baseline = all(w.last_snapshot for w in group)
-            same_baseline = (
-                all_have_baseline
-                and len({json.dumps(w.last_snapshot, sort_keys=True) for w in group}) == 1
-            )
-            etag = next(iter(etags)) if len(etags) == 1 and same_baseline else None
-            prev_snapshot = (
-                PrSnapshot.from_dict(group[0].last_snapshot)
-                if etag is not None and group[0].last_snapshot
-                else None
-            )
-            wanted_events = frozenset(e for w in group for e in w.events)
-            try:
-                if isinstance(fetcher, GitHubFetcher):
-                    result = await fetcher.fetch(
-                        parsed, etag, prev=prev_snapshot, wanted_events=wanted_events
-                    )
-                else:
-                    result = await fetcher.fetch(parsed, etag)
-                if isinstance(result, NotModified):
-                    return 0
-                with workspace_scope(workspace_id):
-                    return await observe_snapshot(pr_url, result.snapshot, result.etag)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _logger.warning("Could not poll PR watch %s", pr_url, exc_info=True)
-                return 0
+            return await _poll_group(fetcher, workspace_id, pr_url, group)
 
     counts = await asyncio.gather(*(poll(ws, url, grp) for (ws, url), grp in groups.items()))
     return sum(counts)
+
+
+async def poll_pr_url(pr_url: str, *, only_sha: str | None = None) -> int:
+    """
+    Re-read one PR now, unconditionally, for every watcher in every workspace. Never raises.
+
+    :param only_sha: When given, watchers whose known head commit differs are
+        left out: an event for an older commit says nothing about the current one.
+    :returns: Number of new wakes recorded.
+    """
+    store, fetcher = _store, _fetcher
+    if store is None or fetcher is None:
+        return 0
+    try:
+        watches = await asyncio.to_thread(store.list_watches_for_pr, pr_url, all_workspaces=True)
+    except Exception:
+        _logger.warning("Could not list PR watches", exc_info=True)
+        return 0
+    groups: dict[int, list[PrWatch]] = {}
+    for watch in watches:
+        known = (watch.last_snapshot or {}).get("head_sha")
+        if only_sha is not None and known and known != only_sha:
+            continue
+        groups.setdefault(watch.workspace_id, []).append(watch)
+    counts = [
+        await _poll_group(fetcher, ws, pr_url, group, conditional=False)
+        for ws, group in groups.items()
+    ]
+    return sum(counts)
+
+
+async def seed_baseline(watch: PrWatch) -> None:
+    """
+    Record a new watch's current PR state, so the first poll diffs against it.
+
+    Without it the first poll becomes the baseline and an event that landed
+    between registering and that poll would be lost. A PR already merged or
+    closed settles at once. A missing fetcher, a failed read or a timeout leaves
+    the watch to its first poll. Never raises.
+    """
+    store, fetcher = _store, _fetcher
+    parsed = parse_pr_url(watch.pr_url)
+    if store is None or fetcher is None or parsed is None or watch.last_snapshot is not None:
+        return
+    try:
+        result = await asyncio.wait_for(
+            _fetch(fetcher, parsed, None, None, frozenset(watch.events)), _SEED_TIMEOUT_S
+        )
+        if isinstance(result, NotModified):
+            return
+        with workspace_scope(watch.workspace_id):
+            transitions, advanced = advance_snapshot(None, result.snapshot)
+            await _apply(watch, transitions, advanced, result.etag)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.warning("Could not read the baseline of PR watch %s", watch.pr_url, exc_info=True)
 
 
 async def run_loop() -> None:
@@ -830,16 +1078,7 @@ def note_pr_state(pr_url: str, state: str) -> None:
 
 
 def _with_state(snapshot: PrSnapshot, state: str) -> PrSnapshot:
-    return PrSnapshot(
-        state=state,
-        merged=state == "MERGED",
-        labels=snapshot.labels,
-        checks_conclusion=snapshot.checks_conclusion,
-        checks_settled=snapshot.checks_settled,
-        head_sha=snapshot.head_sha,
-        review_ids=snapshot.review_ids,
-        reviews=snapshot.reviews,
-    )
+    return replace(snapshot, state=state, merged=state == "MERGED")
 
 
 # ── webhooks ────────────────────────────────────────────────────────────
@@ -854,10 +1093,12 @@ def _html_url(host_url: str | None, repository: str, number: int) -> str | None:
 
 async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
     """
-    Turn a GitHub webhook into generic transitions and apply them.
+    Turn a GitHub webhook into wakes.
 
-    Handles ``pull_request`` (``labeled``, ``closed``), ``pull_request_review``
-    (``submitted``), ``check_suite`` (``completed``) and ``status``.
+    ``pull_request`` (``labeled``, ``closed``) and ``pull_request_review``
+    (``submitted``) name their transition directly. ``check_suite`` (``completed``) and
+    ``status`` only say that checks moved: the PR is re-read in full, since one suite or
+    status context says nothing about the other checks on the current head.
 
     :returns: Number of new wakes recorded.
     """
@@ -865,7 +1106,7 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
     repo = payload.get("repository") or {}
     repository = str(repo.get("full_name") or "").lower()
     base_url = _origin(str(repo.get("html_url") or ""))
-    pulls: list[tuple[str, list[Transition], Callable[[PrSnapshot], PrSnapshot] | None]] = []
+    recorded = 0
     if event == "pull_request":
         pr = payload.get("pull_request") or {}
         url = parse_pr_url(str(pr.get("html_url") or ""))
@@ -873,21 +1114,21 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
             return 0
         if action == "labeled":
             label = (payload.get("label") or {}).get("name")
-            head_sha = (pr.get("head") or {}).get("sha")
-            head_sha_str = head_sha if isinstance(head_sha, str) and head_sha else None
+            head = (pr.get("head") or {}).get("sha")
+            head_sha = head if isinstance(head, str) and head else None
             if isinstance(label, str) and label:
-                added = _label_transition(label, head_sha_str)
-                pulls.append(
-                    (url.url, [added], lambda s, n=label: _with_labels(s, {*s.labels, n}))
+                recorded += await observe_with(
+                    url.url,
+                    lambda prev, n=label, h=head_sha: _labeled(prev, n, h),
+                    all_workspaces=True,
                 )
         elif action == "closed":
             merged = bool(pr.get("merged"))
-            pulls.append(
-                (
-                    url.url,
-                    [_MERGED if merged else _CLOSED],
-                    lambda s, m=merged: _with_state(s, "MERGED" if m else "CLOSED"),
-                )
+            recorded += await observe_transitions(
+                url.url,
+                [_MERGED if merged else _CLOSED],
+                patch=lambda s, m=merged: _with_state(s, "MERGED" if m else "CLOSED"),
+                all_workspaces=True,
             )
     elif event == "pull_request_review" and action == "submitted":
         review = payload.get("review") or {}
@@ -898,50 +1139,50 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
         rid = str(review["id"])
         who = (review.get("user") or {}).get("login", "someone")
         text = f"{who} {str(review.get('state', '')).upper()}".strip()
-        pulls.append(
-            (url.url, [_review_transition(rid, text)], lambda s: _with_review(s, rid, text))
+        recorded += await observe_transitions(
+            url.url,
+            [_review_transition(rid, text)],
+            patch=lambda s: _with_review(s, rid, text),
+            all_workspaces=True,
         )
     elif event == "check_suite" and action == "completed":
         suite = payload.get("check_suite") or {}
-        sha, conclusion = suite.get("head_sha"), _verdict(suite.get("conclusion"))
-        if not sha or conclusion is None:
+        sha = suite.get("head_sha")
+        if not isinstance(sha, str) or not sha:
             return 0
         for item in suite.get("pull_requests") or ():
             number = item.get("number")
             url_text = _html_url(base_url, repository, number) if isinstance(number, int) else None
             if url_text:
-                pulls.append(
-                    (
-                        url_text,
-                        [_checks_transition(sha, conclusion)],
-                        lambda s, a=sha, c=conclusion: _with_checks(s, a, c),
-                    )
-                )
+                recorded += await poll_pr_url(url_text, only_sha=sha)
     elif event == "status":
-        sha, conclusion = payload.get("sha"), _verdict(payload.get("state"))
-        if not sha or conclusion is None or _store is None:
+        sha = payload.get("sha")
+        if not isinstance(sha, str) or not sha or _store is None:
             return 0
         watches = await asyncio.to_thread(_store.list_all_active_watches, all_workspaces=True)
-        for url_text in sorted(
+        urls = sorted(
             {
                 w.pr_url
                 for w in watches
                 if w.repository == repository and (w.last_snapshot or {}).get("head_sha") == sha
             }
-        ):
-            pulls.append(
-                (
-                    url_text,
-                    [_checks_transition(sha, conclusion)],
-                    lambda s, a=sha, c=conclusion: _with_checks(s, a, c),
-                )
-            )
-    recorded = 0
-    for url_text, transitions, patch in pulls:
-        recorded += await observe_transitions(
-            url_text, transitions, patch=patch, all_workspaces=True
         )
+        for url_text in urls:
+            recorded += await poll_pr_url(url_text, only_sha=sha)
     return recorded
+
+
+def _labeled(
+    prev: PrSnapshot | None, label: str, head_sha: str | None
+) -> tuple[list[Transition], PrSnapshot | None]:
+    """The wake and the next snapshot for a ``labeled`` webhook."""
+    if prev is None:
+        return [_label_transition(label, head_sha)], None
+    if label in prev.labels:
+        return [], None
+    new = replace(prev, labels=tuple(sorted({*prev.labels, label})), head_sha=prev.head_sha)
+    transitions, advanced = advance_snapshot(prev, new)
+    return transitions, advanced
 
 
 def _origin(url: str) -> str | None:
@@ -949,38 +1190,9 @@ def _origin(url: str) -> str | None:
     return f"https://{parsed.host}" if parsed else None
 
 
-def _verdict(value: object) -> str | None:
-    """Map a conclusion or commit status to success/failure; ``None`` if unsettled."""
-    if not isinstance(value, str) or value in ("pending", "queued", "in_progress", ""):
-        return None
-    return "failure" if value in _FAILING else "success"
-
-
-def _with_labels(s: PrSnapshot, labels: set[str]) -> PrSnapshot:
-    return PrSnapshot(
-        s.state,
-        s.merged,
-        tuple(sorted(labels)),
-        s.checks_conclusion,
-        s.checks_settled,
-        s.head_sha,
-        s.review_ids,
-        s.reviews,
-    )
-
-
 def _with_review(s: PrSnapshot, review_id: str, text: str) -> PrSnapshot:
-    return PrSnapshot(
-        s.state,
-        s.merged,
-        s.labels,
-        s.checks_conclusion,
-        s.checks_settled,
-        s.head_sha,
-        tuple(sorted({*s.review_ids, review_id})),
-        {**s.reviews, review_id: text},
+    return replace(
+        s,
+        review_ids=tuple(sorted({*s.review_ids, review_id})),
+        reviews={**s.reviews, review_id: text},
     )
-
-
-def _with_checks(s: PrSnapshot, sha: str, conclusion: str) -> PrSnapshot:
-    return PrSnapshot(s.state, s.merged, s.labels, conclusion, True, sha, s.review_ids, s.reviews)

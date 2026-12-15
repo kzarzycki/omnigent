@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 
 from fastapi import APIRouter, Query, Request
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import pr_watches
+from omnigent.server import session_pull_requests as server_prs
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access as _require_access
 from omnigent.server.routes._auth_helpers import require_user as _require_user
@@ -29,6 +31,8 @@ from omnigent.stores.pr_watch_store import (
     PrWatch,
     PrWatchLimitError,
 )
+
+_logger = logging.getLogger(__name__)
 
 WEBHOOK_SECRET_ENV = "OMNIGENT_GITHUB_WEBHOOK_SECRET"  # pragma: allowlist secret
 _MAX_WEBHOOK_BYTES = 5 * 1024 * 1024
@@ -64,6 +68,21 @@ def register_pr_watch_routes(
             )
         return store
 
+    async def _vouch_for(session_id: str, pr_url: str) -> None:
+        """Refuse a PR the session's synced linked-PR list does not hold."""
+        pr_store = server_prs.open_store(conversation_store)
+        if pr_store is None:
+            return
+        try:
+            stored = await asyncio.to_thread(pr_store.read, session_id)
+        except Exception:  # Storage trouble must not block watching.
+            _logger.warning("Could not read session pull requests", exc_info=True)
+            return
+        try:
+            server_prs.vouch(stored, pr_url)
+        except server_prs.NotAssociatedError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.FORBIDDEN) from None
+
     async def _live_session(session_id: str) -> None:
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
@@ -94,6 +113,12 @@ def register_pr_watch_routes(
                 "pr_url must be a pull request URL like https://github.com/owner/repo/pull/1.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if parsed.host not in pr_watches.allowed_github_hosts():
+            raise OmnigentError(
+                f"{parsed.host!r} is not a configured GitHub host; github.com and hosts in "
+                "OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS can be watched.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         unknown = sorted(set(body.events) - set(pr_watches.PR_WATCH_EVENTS))
         if unknown:
             raise OmnigentError(
@@ -110,6 +135,7 @@ def register_pr_watch_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         await _live_session(session_id)
+        await _vouch_for(session_id, parsed.url)
         try:
             watch = await asyncio.to_thread(
                 _store().upsert_watch,
@@ -127,6 +153,8 @@ def register_pr_watch_routes(
                 "requests, the most one session can; unwatch one first.",
                 code=ErrorCode.CONFLICT,
             ) from None
+        if watch.last_snapshot is None:
+            await pr_watches.seed_baseline(watch)
         return _response(watch)
 
     @router.delete("/sessions/{session_id}/pr-watches", status_code=204)
