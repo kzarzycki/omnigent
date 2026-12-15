@@ -51,6 +51,14 @@ ANTIGRAVITY_NATIVE_AGENT_NAME = ANTIGRAVITY_NATIVE_CODING_AGENT.agent_name
 QWEN_NATIVE_AGENT_NAME = QWEN_NATIVE_CODING_AGENT.agent_name
 KIMI_NATIVE_AGENT_NAME = KIMI_NATIVE_CODING_AGENT.agent_name
 
+# Native agents whose forwarder stamps ``turn_completed`` on the idle edges of
+# genuinely finished turns (claude: the ``Stop`` hook, which never fires on an
+# interrupt). For these, a bare quiescence ``idle`` is NOT a completion; for every
+# other native agent a bare ``idle`` is how a finished turn is reported. Add a
+# key here only together with its forwarder's ``turn_completed`` plumbing,
+# or that harness's sub-agent completions stop reaching parent inboxes.
+TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS = frozenset({"claude", "pi"})
+
 
 def native_coding_agent_for_agent_name(name: str | None) -> NativeCodingAgent | None:
     """Return the native coding-agent metadata for *name*, if any."""
@@ -84,6 +92,17 @@ def native_coding_agent_for_harness(harness: str | None) -> NativeCodingAgent | 
     terminal-first presentation labels.
     """
     return _BY_HARNESS.get(canonicalize_harness(harness) or "")
+
+
+def confirms_turn_ends(harness: str | None) -> bool:
+    """Whether *harness*'s forwarder marks finished turns, so a bare idle may be a quiet pane.
+
+    :param harness: A harness id, e.g. ``"claude-native"`` or ``"codex-native"``.
+    :returns: ``True`` only for a native harness in
+        :data:`TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS`.
+    """
+    agent = native_coding_agent_for_harness(harness)
+    return agent is not None and agent.key in TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS
 
 
 def native_coding_agent_for_spec(spec: object) -> NativeCodingAgent | None:

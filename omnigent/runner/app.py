@@ -81,6 +81,7 @@ from omnigent.llms.errors import detect_request_size_overflow
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
+    confirms_turn_ends,
     native_coding_agent_for_harness,
 )
 from omnigent.runner import native as _native
@@ -623,12 +624,6 @@ async def _get_server_version(server_client: httpx.AsyncClient) -> str | None:
 
 
 _NO_BODY_STATUS_CODES = {204, 304}
-# Native agents whose forwarder stamps ``turn_completed`` on the idle edges of
-# genuinely finished turns (claude: the ``Stop`` hook, which never fires on an
-# interrupt). For these, a bare quiescence ``idle`` is NOT a completion. Add a
-# key here only together with its forwarder's ``turn_completed`` plumbing,
-# or that harness's sub-agent completions stop reaching parent inboxes.
-_TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS = frozenset({"claude", "pi"})
 
 
 # Not in the retryable-harness-error allowlist — desync is terminal, not transient.
@@ -4834,8 +4829,7 @@ def create_runner_app(
 
     def _native_turn_outcome_is_forwarder_confirmed(conv_id: str) -> bool:
         """Whether this session's forwarder distinguishes finished from aborted turns."""
-        agent = native_coding_agent_for_harness(_session_harness_name(conv_id))
-        return agent is not None and agent.key in _TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS
+        return confirms_turn_ends(_session_harness_name(conv_id))
 
     def _publish_turn_status(
         conv_id: str,
