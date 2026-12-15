@@ -63,7 +63,10 @@ from omnigent.server.schemas import (
     ElicitationRequestParams,
     ElicitationResult,
 )
-from omnigent.server.session_orchestration import require_orchestration_source
+from omnigent.server.session_orchestration import (
+    require_orchestration_source,
+    require_owned_session,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import OpenQuestionLimitError
 from omnigent.stores.permission_store import PermissionStore
@@ -472,7 +475,13 @@ def register_elicitations_routes(
             (the same fields plus ``resolved_by`` and ``note``) when an ancestor session
             resolved the card instead of the user, ``"waiting"`` while the card is
             open, or ``"unknown"`` for an id this session's user never answered.
-        :raises OmnigentError: 404 if no session exists.
+        A request whose orchestration source header names another session is
+        a coordinator reading a card in its fleet: it is answered only when the
+        caller owns *session_id* outright (an owner grant on it or its root, no
+        administrator bypass), so an edit share never exposes another user's cards.
+
+        :raises OmnigentError: 404 if no session exists; 403 when another session
+            asks about a session its user does not own.
         """
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
@@ -482,6 +491,27 @@ def register_elicitations_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
+        source_id = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        if source_id and source_id != session_id and permission_store is not None:
+            if not user_id:
+                raise OmnigentError(
+                    "Reading another session's question requires ownership",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            try:
+                await asyncio.to_thread(
+                    require_owned_session,
+                    session_id,
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                    allow_archived=True,
+                )
+            except OmnigentError as exc:
+                raise OmnigentError(
+                    "Reading another session's question requires owning that session",
+                    code=ErrorCode.FORBIDDEN,
+                ) from exc
         answer = question_answers.lookup(question_id, session_id=session_id)
         if answer is not None and answer.resolved_by:
             # Another session resolved it: never ``answered``, which means the user did.
