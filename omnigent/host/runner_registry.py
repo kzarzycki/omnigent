@@ -33,10 +33,12 @@ from omnigent.host.daemon_lifecycle import (
     _target_digest,
     daemon_registry_dir,
     normalize_daemon_target,
+    read_daemon_record,
 )
 from omnigent.inner._proc import _process_start_stamp
 from omnigent.native.owner_claim import current_boot_id
 from omnigent.update_check import source_install_commit
+from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -269,10 +271,16 @@ class RunnerRegistry:
                 snapshot = read_registry(sibling_path)
                 if snapshot is None:
                     continue
+                sibling_record = read_daemon_record(sibling_path.with_suffix(".json"))
+                if sibling_record is not None and sibling_record.mode == _LOCAL_DAEMON_MARKER:
+                    continue
+                sibling_host_id = snapshot.owner.host_id or (
+                    sibling_record.host_id if sibling_record is not None else None
+                )
                 if (
                     self._host_id is not None
-                    and snapshot.owner.host_id is not None
-                    and snapshot.owner.host_id != self._host_id
+                    and sibling_host_id is not None
+                    and normalize_uuid(sibling_host_id) != normalize_uuid(self._host_id)
                 ):
                     continue
                 sibling_entries = adoptable_runners(snapshot)
