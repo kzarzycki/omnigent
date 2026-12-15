@@ -274,6 +274,18 @@ _SIGN_IN_HOLD_MAX_REPEATS = 3
 # before each resend; the refusal after the last wait stands.
 _CLAUDE_RESUBMIT_CODE = "claude_submit_not_accepted"
 _CLAUDE_RESUBMIT_WAITS_S = (5.0, 15.0, 45.0, 120.0)
+# Code of a Claude message whose pane never rendered its prompt, so the delivery timeout
+# closed it. The terminal is recycled and the message resent once after this wait; the
+# replacement timing out too fails the message. Mirrors the bridge's code.
+_CLAUDE_PROMPT_TIMEOUT_CODE = "claude_prompt_timeout"
+_CLAUDE_PROMPT_TIMEOUT_RECYCLES = 1
+_CLAUDE_PROMPT_TIMEOUT_RECYCLE_WAIT_S = 3.0
+# Every refusal code a main-session Claude message is held for.
+_HELD_REFUSAL_CODES = (
+    "databricks_sign_in_pending",
+    _CLAUDE_RESUBMIT_CODE,
+    _CLAUDE_PROMPT_TIMEOUT_CODE,
+)
 
 
 @dataclasses.dataclass
@@ -292,6 +304,8 @@ class _SignInHold:
         one timed wait.
     :param resume_at: ``time.monotonic()`` at which a timed wait resends; ``None``
         while the wait is for a sign-in.
+    :param prompt_timeout_recycles: Terminals recycled for a message whose pane never
+        rendered its prompt; bounded by :data:`_CLAUDE_PROMPT_TIMEOUT_RECYCLES`.
     """
 
     deadline: float
@@ -301,6 +315,7 @@ class _SignInHold:
     resent: bool = False
     resubmits: int = 0
     resume_at: float | None = None
+    prompt_timeout_recycles: int = 0
 
 
 def _sign_in_hold_deadline(body: Mapping[str, Any]) -> float:
@@ -5905,7 +5920,7 @@ def create_runner_app(
         """
         if (
             error is None
-            or error.get("code") not in ("databricks_sign_in_pending", _CLAUDE_RESUBMIT_CODE)
+            or error.get("code") not in _HELD_REFUSAL_CODES
             or not error.get("undelivered")
             or _session_harness_name(conv_id) != "claude-native"
             or conv_id not in _turn_message_bodies
@@ -5917,7 +5932,9 @@ def create_runner_app(
         if hold is None:
             # A message the server queued too long ago fails while it can still be recorded.
             return time.monotonic() < _sign_in_hold_deadline(_turn_message_bodies[conv_id])
-        if error.get("code") == _CLAUDE_RESUBMIT_CODE:
+        if error.get("code") == _CLAUDE_PROMPT_TIMEOUT_CODE:
+            exhausted = hold.prompt_timeout_recycles >= _CLAUDE_PROMPT_TIMEOUT_RECYCLES
+        elif error.get("code") == _CLAUDE_RESUBMIT_CODE:
             exhausted = hold.resubmits >= len(_CLAUDE_RESUBMIT_WAITS_S)
         else:
             exhausted = hold.holds >= _SIGN_IN_HOLD_MAX_REPEATS
@@ -5953,6 +5970,22 @@ def create_runner_app(
         hold = _sign_in_holds.get(conv_id)
         if hold is None:
             hold = _sign_in_holds[conv_id] = _SignInHold(deadline=_sign_in_hold_deadline(body))
+        if error.get("code") == _CLAUDE_PROMPT_TIMEOUT_CODE:
+            # The turn's own reap closed the pane; the resend finds it gone and the
+            # terminal self-heals. One wait, one recycle: a replacement that also
+            # times out is a real failure, not a reason to loop.
+            hold.prompt_timeout_recycles += 1
+            hold.waiting = True
+            hold.resume_at = time.monotonic() + _CLAUDE_PROMPT_TIMEOUT_RECYCLE_WAIT_S
+            _logger.info(
+                "Holding a message for %s to resend on a recycled terminal in %.0fs: its "
+                "prompt never rendered (recycle %d)",
+                conv_id,
+                _CLAUDE_PROMPT_TIMEOUT_RECYCLE_WAIT_S,
+                hold.prompt_timeout_recycles,
+                extra={"session_id": conv_id, "event_name": "native_input_held_for_recycle"},
+            )
+            return
         if error.get("code") == _CLAUDE_RESUBMIT_CODE:
             wait_s = _CLAUDE_RESUBMIT_WAITS_S[hold.resubmits]
             hold.resubmits += 1
@@ -8094,8 +8127,7 @@ def create_runner_app(
                                     if (
                                         harness_name == "claude-native"
                                         and isinstance(error, dict)
-                                        and error.get("code")
-                                        in ("databricks_sign_in_pending", _CLAUDE_RESUBMIT_CODE)
+                                        and error.get("code") in _HELD_REFUSAL_CODES
                                         and error.get("undelivered") is True
                                         and (
                                             "input_stable_id" in turn_input_identity

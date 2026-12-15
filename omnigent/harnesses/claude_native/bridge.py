@@ -723,6 +723,11 @@ def validate_claude_hook_interpreter_compatibility(
     raise _windows_native_claude_error(claude_path)
 
 
+# Code of the turn error a prompt-readiness timeout reports. The runner reads it
+# to recycle the reaped terminal and resend the message once.
+CLAUDE_PROMPT_TIMEOUT_CODE = "claude_prompt_timeout"
+
+
 class ClaudePromptTimeout(RuntimeError):
     """Claude Code's input box did not render before delivery timed out."""
 
@@ -1146,8 +1151,9 @@ class ClaudeHookRecord:
         payload, e.g. ``"/home/user/.claude/projects/x/session.jsonl"``,
         or ``None`` when absent.
     :param agent_id: Claude subagent id from the hook payload, e.g.
-        ``"a4892977eed616593"``. Claude Code sets it only for hooks fired
-        inside a subagent; ``None`` for the parent process.
+        ``"a4892977eed616593"``  # pragma: allowlist secret
+        (Claude Code sets it only for hooks fired inside a subagent;
+        ``None`` for the parent process).
     :param previous_claude_session_id: Claude session id that was
         active immediately before this hook, e.g.
         ``"a1b2c3d4-1234-5678-9abc-def012345678"``, or ``None``
@@ -6129,6 +6135,14 @@ def kill_session(
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     private_dir = Path(info["socket_path"]).parent
     markers = [private_dir / _OMNIGENT_KILL_FILE]
+    # A pane that never rendered its prompt may hold a wedged `claude` that
+    # ignores the SIGHUP `kill-session` sends. Left running it still owns the
+    # conversation, so the relaunch that follows would stick the same way.
+    wedged = (
+        _wedged_pane_processes(info["socket_path"], info["tmux_target"], bridge_dir)
+        if expected_close
+        else []
+    )
     if expected_close:
         markers.append(private_dir / _EXPECTED_CLOSE_FILE)
     for marker in markers:
@@ -6146,6 +6160,180 @@ def kill_session(
         for marker in markers:
             marker.unlink(missing_ok=True)
         raise
+    _terminate_processes(wedged)
+
+
+def _pane_process_tree(socket_path: str, tmux_target: str) -> list[Any]:
+    """
+    Return a pane's leader process and all its descendants.
+
+    One lookup shared by the repaint (which signals the whole tree) and the
+    timeout reap (which filters it); each caller owns its own signalling policy.
+
+    :param socket_path: The terminal's tmux socket.
+    :param tmux_target: The pane's tmux target.
+    :returns: ``[leader, *descendants]`` as ``psutil.Process`` objects, or ``[]``
+        when the pane is gone, tmux does not answer, its pid is not valid, or the
+        platform has no process tree to read.
+    """
+    import subprocess
+
+    import psutil
+
+    if IS_WINDOWS:
+        return []
+    try:
+        proc = subprocess.run(
+            ["tmux", "-S", socket_path, "display-message", "-p", "-t", tmux_target, "#{pane_pid}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+        fields = proc.stdout.split() if proc.returncode == 0 else []
+        if not fields or not fields[0].isdigit():
+            return []
+        root = psutil.Process(int(fields[0]))
+        return [root, *root.children(recursive=True)]
+    except (subprocess.SubprocessError, OSError, psutil.Error):
+        return []
+
+
+def _wedged_pane_processes(
+    socket_path: str, tmux_target: str, bridge_dir: Path | None
+) -> list[Any]:
+    """
+    Pick the processes a timeout reap may force-end after the pane is killed.
+
+    Two sets, both owned by this pane and nothing else:
+
+    - Pane-tree processes still in the pane's own POSIX session. A tool that
+      detached into a new session (``setsid``, ``start_new_session=True``) is
+      independent background work the person may want kept, so it is left alone.
+    - A pre-started worker a fast launcher pumps the pane to. It runs outside
+      the pane's tree, and Claude Code's session registry names it, but a
+      session id alone also matches unrelated background jobs. The terminal's
+      own environment carries no bridge marker (that variable is only the
+      harness process's), so ownership is the pty link instead: an interactive
+      registry record for this session whose stdio is a pty slave whose master
+      a pane-tree process holds, which is what pumping the pane to it means.
+      Linux only (``/proc``); elsewhere nothing outside the tree is owned.
+
+    Must run before ``tmux kill-session``, which dissolves the tree.
+
+    :param socket_path: The terminal's tmux socket.
+    :param tmux_target: The pane's tmux target.
+    :param bridge_dir: This pane's bridge directory, or ``None``.
+    :returns: Processes to end, or ``[]`` when the pane cannot be inspected.
+    """
+    import psutil
+
+    tree = _pane_process_tree(socket_path, tmux_target)
+    if not tree:
+        return []
+    try:
+        pane_sid = os.getsid(tree[0].pid)
+    except OSError:
+        return []
+
+    def _in_pane_session(process: Any) -> bool:
+        try:
+            return os.getsid(process.pid) == pane_sid
+        except OSError:
+            return False
+
+    owned = [process for process in tree if _in_pane_session(process)]
+    claude_session_id = read_claude_session_id(bridge_dir) if bridge_dir is not None else None
+    if claude_session_id is not None and bridge_dir is not None:
+        from omnigent.harnesses.claude_native.status_file import interactive_session_pids
+
+        # Only an in-session holder authorizes: a detached forwarder is left alone,
+        # and so is the worker it pumps.
+        pumped = _pty_slaves_with_master_in(owned)
+        known = {process.pid for process in owned}
+        for pid in interactive_session_pids(claude_session_id):
+            if pid in known or not pumped:
+                continue
+            if _stdio_ptys(pid) & pumped:
+                try:
+                    owned.append(psutil.Process(pid))
+                except psutil.Error:
+                    continue
+    return owned
+
+
+def _pty_slaves_with_master_in(processes: Sequence[Any]) -> set[str]:
+    """
+    Return the pty slave paths whose master any of *processes* holds open.
+
+    :param processes: ``psutil.Process`` objects, e.g. a pane's tree.
+    :returns: Paths like ``"/dev/pts/7"``; empty where ``/proc`` is unavailable.
+    """
+    slaves: set[str] = set()
+    for process in processes:
+        fd_dir = f"/proc/{process.pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                # ``/dev/ptmx``, or ``/dev/pts/ptmx`` where it is a devpts alias.
+                if not os.readlink(f"{fd_dir}/{fd}").endswith("/ptmx"):
+                    continue
+                with open(f"/proc/{process.pid}/fdinfo/{fd}", encoding="utf-8") as handle:
+                    info = handle.read()
+            except OSError:
+                continue
+            match = re.search(r"^tty-index:\s*(\d+)", info, re.MULTILINE)
+            if match is not None:
+                slaves.add(f"/dev/pts/{match.group(1)}")
+    return slaves
+
+
+def _stdio_ptys(pid: int) -> set[str]:
+    """Return the pty slave paths *pid* has as stdin, stdout or stderr."""
+    ptys: set[str] = set()
+    for fd in (0, 1, 2):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/dev/pts/"):
+            ptys.add(target)
+    return ptys
+
+
+def _terminate_processes(processes: Sequence[Any], *, grace_s: float = 1.5) -> None:
+    """
+    Make sure *processes* are gone after their pane was killed.
+
+    Sends ``SIGTERM`` to any still alive, then ``SIGKILL`` to those that outlast
+    *grace_s*. Bounded and best-effort: a process that cannot be signalled is
+    left, and nothing here raises.
+
+    :param processes: ``psutil.Process`` objects taken before the pane was killed.
+    :param grace_s: Seconds a process gets after ``SIGTERM``, e.g. ``1.5``.
+    """
+    import psutil
+
+    if not processes:
+        return
+    # psutil copes with processes that are gone or zombies: terminate() raises
+    # NoSuchProcess (suppressed) and wait_procs counts them as exited.
+    alive = list(processes)
+    for process in alive:
+        with contextlib.suppress(psutil.Error):
+            process.terminate()
+    _gone, alive = psutil.wait_procs(alive, timeout=grace_s)
+    for process in alive:
+        _logger.warning(
+            "claude-native: pane process %s ignored SIGTERM; killing it",
+            process.pid,
+        )
+        with contextlib.suppress(psutil.Error):
+            process.kill()
+    psutil.wait_procs(alive, timeout=grace_s)
 
 
 def pane_closed_by_omnigent(private_dir: Path) -> bool:
@@ -7369,7 +7557,6 @@ def _request_claude_repaint(
         process could not be found.
     """
     import signal
-    import subprocess
 
     import psutil
 
@@ -7378,23 +7565,8 @@ def _request_claude_repaint(
     if IS_WINDOWS:
         return 0
     _check_injection_cancelled()
-    try:
-        proc = subprocess.run(
-            ["tmux", "-S", socket_path, "display-message", "-p", "-t", tmux_target, "#{pane_pid}"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_TMUX_SEND_TIMEOUT_S,
-        )
-    except (subprocess.SubprocessError, OSError):
-        return 0
-    fields = proc.stdout.split() if proc.returncode == 0 else []
-    if not fields or not fields[0].isdigit():
-        return 0
-    try:
-        root = psutil.Process(int(fields[0]))
-        tree = [root, *root.children(recursive=True)]
-    except psutil.Error:
+    tree = _pane_process_tree(socket_path, tmux_target)
+    if not tree:
         return 0
     claude_session_id = read_claude_session_id(bridge_dir) if bridge_dir is not None else None
     if claude_session_id is not None:
