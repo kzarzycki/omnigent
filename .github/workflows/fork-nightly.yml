@@ -5,7 +5,7 @@ name: Fork nightly
 # "Nightly red since <sha>" issue through the engineering pack's nightly.py
 # (deployed under .claude/skills/engineering-loop/, pinned in apm.yml).
 
-# The merge queue runs only a floor for a build input (.gatekeeper.yml, `select`), so a push to
+# The merge queue runs only a floor for a build input (docs/agents/gatekeeper.md, `select`), so a push to
 # `mine` that touches one runs the full suite here after the merge.
 on: # timeouts: nightly
   schedule:
