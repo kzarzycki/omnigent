@@ -35,7 +35,7 @@ pytestmark = pytest.mark.asyncio
 
 PR = "https://github.com/acme/app/pull/7"
 OTHER_PR = "https://github.com/acme/app/pull/8"
-SECRET = "test-webhook-secret"
+SECRET = "test-webhook-secret"  # pragma: allowlist secret
 
 
 class _Runner:
@@ -741,7 +741,7 @@ async def test_the_webhook_rejects_a_missing_or_wrong_signature(
     payload = _pr_payload("closed", pull_request={"merged": True})
 
     unsigned = await client.post("/v1/webhooks/github", json=payload)
-    wrong = await _hook(client, "pull_request", payload, secret="other")
+    wrong = await _hook(client, "pull_request", payload, secret=f"{SECRET}-wrong")
     await _settle()
 
     assert (unsigned.status_code, wrong.status_code) == (401, 401)
@@ -946,3 +946,140 @@ async def test_cleanup_watches_are_workspace_scoped(
         assert _store(db_uri).delete_watches_for_session(session) == 0
 
     assert len(_store(db_uri).list_watches(session)) == 1
+
+
+async def test_github_fetcher_detects_settled_checks_on_pr_304(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    """Checks settling still wakes a polling watcher when GET /pulls/{n} returns 304."""
+    session = (await create_test_session(client))["id"]
+    await _watch(client, session, ["checks_settled"])
+    phase = {"poll": 0}
+    seen_headers: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        inm = request.headers.get("If-None-Match")
+        seen_headers.append((path, inm))
+        if path.endswith("/pulls/7"):
+            if inm == '"pr-1"':
+                return httpx.Response(304)
+            return httpx.Response(
+                200,
+                headers={"ETag": '"pr-1"'},
+                json={"state": "open", "merged": False, "labels": [], "head": {"sha": "abc123"}},
+            )
+        if path.endswith("/commits/abc123/check-runs"):
+            if phase["poll"] == 1:
+                return httpx.Response(
+                    200,
+                    headers={"ETag": '"runs-1"'},
+                    json={"check_runs": [{"status": "in_progress", "conclusion": None}]},
+                )
+            if inm == '"runs-2"':
+                return httpx.Response(304)
+            return httpx.Response(
+                200,
+                headers={"ETag": '"runs-2"'},
+                json={"check_runs": [{"status": "completed", "conclusion": "success"}]},
+            )
+        if path.endswith("/commits/abc123/status"):
+            if inm == '"status-1"':
+                return httpx.Response(304)
+            return httpx.Response(
+                200,
+                headers={"ETag": '"status-1"'},
+                json={"state": "pending", "total_count": 0},
+            )
+        return httpx.Response(404)
+
+    pr_watches._fetcher = pr_watches.GitHubFetcher(
+        token="tok", transport=httpx.MockTransport(handler)
+    )
+
+    phase["poll"] = 1
+    assert await pr_watches.poll_once() == 0
+    phase["poll"] = 2
+    assert await pr_watches.poll_once() == 1
+    phase["poll"] = 3
+    assert await pr_watches.poll_once() == 0
+    await _settle()
+
+    assert runner.notices(session) == [
+        f"[System: PR acme/app#7 checks_settled (checks success) \u2014 {PR}]"
+    ]
+    # Poll 3 sent conditional ETags on every endpoint and received all 304s.
+    assert ("/repos/acme/app/pulls/7", '"pr-1"') in seen_headers
+    assert ("/repos/acme/app/commits/abc123/check-runs", '"runs-2"') in seen_headers
+    assert ("/repos/acme/app/commits/abc123/status", '"status-1"') in seen_headers
+
+
+async def test_readded_label_on_new_head_sha_wakes_again(
+    client: httpx.AsyncClient, runner: _Runner, fetcher: _Fetcher
+) -> None:
+    """A label removed and re-added on a newer commit wakes again instead of deduplicating away."""
+    session = (await create_test_session(client))["id"]
+    await _watch(client, session, ["label_added"], label="needs-work")
+    fetcher.push(
+        PR,
+        _snap(head_sha="sha1"),
+        _snap(head_sha="sha1", labels=("needs-work",)),
+        _snap(head_sha="sha2", labels=()),
+        _snap(head_sha="sha2", labels=("needs-work",)),
+    )
+
+    for _ in range(2):
+        await pr_watches.poll_once()
+    await _settle()
+    # Mark the session idle after handling the first wake so the second arrives immediately.
+    await client.post(
+        f"/v1/sessions/{session}/events",
+        json={
+            "type": "external_session_status",
+            "data": {"status": "idle", "turn_completed": True, "response_id": "turn_1"},
+        },
+    )
+    for _ in range(2):
+        await pr_watches.poll_once()
+    await _settle()
+
+    expected = f"[System: PR acme/app#7 label_added (label needs-work) \u2014 {PR}]"
+    assert runner.notices(session) == [expected, expected]
+
+
+async def test_webhook_wakes_watches_in_non_default_workspace(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signed webhooks route to watches in any workspace, not only workspace 0."""
+    monkeypatch.setenv("OMNIGENT_GITHUB_WEBHOOK_SECRET", SECRET)
+    with workspace_scope(7):
+        conv = SqlAlchemyConversationStore(db_uri).create_conversation(
+            agent_id="00000000000000000000000000000001", title="ws7-watcher"
+        )
+        _store(db_uri).upsert_watch(
+            conv.id,
+            PR,
+            provider="github",
+            repository="acme/app",
+            pr_number=7,
+            events=["label_added"],
+            label_filter=None,
+        )
+
+    res = await _hook(
+        client,
+        "pull_request",
+        {
+            "action": "labeled",
+            "repository": {"full_name": "acme/app", "html_url": "https://github.com/acme/app"},
+            "pull_request": {"html_url": PR, "head": {"sha": "abc"}},
+            "label": {"name": "ready"},
+        },
+    )
+    await _settle()
+
+    assert res.status_code == 200
+    assert res.json() == {"recorded": 1}
+    assert runner.notices(conv.id) == [
+        f"[System: PR acme/app#7 label_added (label ready) \u2014 {PR}]"
+    ]

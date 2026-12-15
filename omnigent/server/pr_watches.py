@@ -22,6 +22,7 @@ entry point is a no-op.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -171,7 +172,7 @@ def diff(prev: PrSnapshot | None, new: PrSnapshot) -> list[Transition]:
                     _checks_transition(new.head_sha, new.checks_conclusion),
                 )
         for label in sorted(set(new.labels) - set(prev.labels)):
-            found.append(_label_transition(label))
+            found.append(_label_transition(label, new.head_sha))
         for review_id in sorted(set(new.review_ids) - set(prev.review_ids)):
             found.append(_review_transition(review_id, new.reviews.get(review_id, "")))
     if new.is_merged and not (prev is not None and prev.is_merged):
@@ -194,8 +195,12 @@ def _checks_transition(head_sha: str, conclusion: str) -> Transition:
     )
 
 
-def _label_transition(label: str) -> Transition:
-    return Transition("label_added", f"label_added:{label}", f"label {label}", {"label": label})
+def _label_transition(label: str, head_sha: str | None = None) -> Transition:
+    key = f"label_added:{label}:{head_sha}" if head_sha else f"label_added:{label}"
+    details: dict[str, Any] = {"label": label}
+    if head_sha:
+        details["head_sha"] = head_sha
+    return Transition("label_added", key, f"label {label}", details)
 
 
 def _review_transition(review_id: str, text: str) -> Transition:
@@ -250,12 +255,19 @@ class PrStateFetcher(Protocol):
 class GitHubFetcher:
     """Fetches PR state from the GitHub REST API (github.com or Enterprise)."""
 
-    def __init__(self, token: str | None = None) -> None:
+    def __init__(
+        self,
+        token: str | None = None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         """
         :param token: API token; defaults to ``OMNIGENT_GITHUB_TOKEN``,
             ``GITHUB_TOKEN`` or ``GH_TOKEN``. Unauthenticated reads are rate limited.
+        :param transport: Optional httpx transport (used in tests).
         """
         self._token = token
+        self._transport = transport
 
     def _headers(self) -> dict[str, str]:
         token = self._token or next(
@@ -275,47 +287,145 @@ class GitHubFetcher:
     def _api(host: str) -> str:
         return "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
 
-    async def fetch(self, pr: ParsedPullRequest, etag: str | None) -> NotModified | Fetched:
-        """Fetch the PR, its checks and its reviews."""
+    @staticmethod
+    def _parse_etags(etag: str | None) -> dict[str, str]:
+        if not etag:
+            return {}
+        if etag.startswith("{"):
+            try:
+                loaded = json.loads(etag)
+                if isinstance(loaded, dict):
+                    return {str(k): str(v) for k, v in loaded.items() if isinstance(v, str) and v}
+            except ValueError:
+                pass
+        return {"pr": etag}
+
+    @staticmethod
+    def _encode_etags(etags: Mapping[str, str]) -> str | None:
+        cleaned = {k: v for k, v in etags.items() if v}
+        if not cleaned:
+            return None
+        if set(cleaned) == {"pr"}:
+            return cleaned["pr"]
+        return json.dumps(cleaned, sort_keys=True, separators=(",", ":"))
+
+    async def fetch(
+        self,
+        pr: ParsedPullRequest,
+        etag: str | None,
+        *,
+        prev: PrSnapshot | None = None,
+        wanted_events: frozenset[str] | None = None,
+    ) -> NotModified | Fetched:
+        """Fetch the PR, its checks and its reviews using per-endpoint ETags.
+
+        GitHub's ``GET /pulls/{n}`` ETag does not reliably change when commit
+        checks settle or reviews arrive, so when callers watch those events and
+        ``prev`` is known, check-runs, commit status and reviews are polled
+        with their own ``If-None-Match`` ETags even on a PR 304.
+        """
         base = f"{self._api(pr.host)}/repos/{pr.repository}"
         headers = self._headers()
-        async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
-            conditional = {"If-None-Match": etag} if etag else {}
-            response = await client.get(f"{base}/pulls/{pr.number}", headers=conditional)
-            if response.status_code == 304:
+        etags = self._parse_etags(etag)
+        new_etags = dict(etags)
+        want_checks = wanted_events is None or "checks_settled" in wanted_events
+        want_reviews = wanted_events is None or "review_submitted" in wanted_events
+
+        async with httpx.AsyncClient(
+            timeout=20.0, headers=headers, transport=self._transport
+        ) as client:
+            pr_headers = {"If-None-Match": etags["pr"]} if etags.get("pr") else {}
+            response = await client.get(f"{base}/pulls/{pr.number}", headers=pr_headers)
+            pr_changed = response.status_code != 304
+            if pr_changed:
+                response.raise_for_status()
+                body = response.json()
+                if pr_etag := response.headers.get("ETag"):
+                    new_etags["pr"] = pr_etag
+                sha = (body.get("head") or {}).get("sha")
+                merged = bool(body.get("merged"))
+                state = "MERGED" if merged else str(body.get("state", "open")).upper()
+                labels = tuple(sorted(x["name"] for x in body.get("labels") or ()))
+            elif prev is None:
                 return NotModified()
-            response.raise_for_status()
-            body = response.json()
-            sha = (body.get("head") or {}).get("sha")
-            settled, conclusion = False, None
-            if sha:
-                runs = await client.get(f"{base}/commits/{sha}/check-runs?per_page=100")
-                statuses = await client.get(f"{base}/commits/{sha}/status")
-                settled, conclusion = _settle(
-                    runs.json() if runs.status_code == 200 else {},
-                    statuses.json() if statuses.status_code == 200 else {},
+            else:
+                sha = prev.head_sha
+                merged = prev.merged
+                state = prev.state
+                labels = prev.labels
+
+            # Checks: send conditional ETags when the head SHA matches prev.
+            checks_changed = False
+            settled = prev.checks_settled if prev is not None and sha == prev.head_sha else False
+            conclusion = (
+                prev.checks_conclusion if prev is not None and sha == prev.head_sha else None
+            )
+            if sha and want_checks:
+                same_sha = prev is not None and prev.head_sha == sha
+                runs_hdr = (
+                    {"If-None-Match": etags["runs"]} if same_sha and etags.get("runs") else {}
                 )
-            reviews = await client.get(f"{base}/pulls/{pr.number}/reviews?per_page=100")
-            review_map = {
-                str(item["id"]): f"{(item.get('user') or {}).get('login', 'someone')} "
-                f"{item.get('state', '')}".strip()
-                for item in (reviews.json() if reviews.status_code == 200 else [])
-                if item.get("id") is not None and item.get("state") != "PENDING"
-            }
-        merged = bool(body.get("merged"))
-        state = "MERGED" if merged else str(body.get("state", "open")).upper()
+                status_hdr = (
+                    {"If-None-Match": etags["status"]} if same_sha and etags.get("status") else {}
+                )
+                runs = await client.get(
+                    f"{base}/commits/{sha}/check-runs?per_page=100", headers=runs_hdr
+                )
+                statuses = await client.get(f"{base}/commits/{sha}/status", headers=status_hdr)
+                if runs.status_code == 200 or statuses.status_code == 200:
+                    checks_changed = True
+                    if runs.status_code == 304:
+                        runs = await client.get(f"{base}/commits/{sha}/check-runs?per_page=100")
+                    if statuses.status_code == 304:
+                        statuses = await client.get(f"{base}/commits/{sha}/status")
+                    if runs_etag := runs.headers.get("ETag"):
+                        new_etags["runs"] = runs_etag
+                    if status_etag := statuses.headers.get("ETag"):
+                        new_etags["status"] = status_etag
+                    settled, conclusion = _settle(
+                        runs.json() if runs.status_code == 200 else {},
+                        statuses.json() if statuses.status_code == 200 else {},
+                    )
+                elif not same_sha:
+                    new_etags.pop("runs", None)
+                    new_etags.pop("status", None)
+
+            reviews_changed = False
+            review_map: dict[str, str] = dict(prev.reviews) if prev is not None else {}
+            if want_reviews:
+                rev_hdr = (
+                    {"If-None-Match": etags["reviews"]}
+                    if prev is not None and etags.get("reviews")
+                    else {}
+                )
+                reviews = await client.get(
+                    f"{base}/pulls/{pr.number}/reviews?per_page=100", headers=rev_hdr
+                )
+                if reviews.status_code == 200:
+                    reviews_changed = True
+                    if rev_etag := reviews.headers.get("ETag"):
+                        new_etags["reviews"] = rev_etag
+                    review_map = {
+                        str(item["id"]): f"{(item.get('user') or {}).get('login', 'someone')} "
+                        f"{item.get('state', '')}".strip()
+                        for item in reviews.json()
+                        if item.get("id") is not None and item.get("state") != "PENDING"
+                    }
+
+        if not pr_changed and not checks_changed and not reviews_changed:
+            return NotModified()
         return Fetched(
             PrSnapshot(
                 state=state,
                 merged=merged,
-                labels=tuple(sorted(x["name"] for x in body.get("labels") or ())),
+                labels=labels,
                 checks_conclusion=conclusion,
                 checks_settled=settled,
                 head_sha=sha,
                 review_ids=tuple(sorted(review_map)),
                 reviews=review_map,
             ),
-            response.headers.get("ETag"),
+            self._encode_etags(new_etags),
         )
 
 
@@ -427,23 +537,29 @@ async def observe_transitions(
     transitions: list[Transition],
     *,
     patch: Callable[[PrSnapshot], PrSnapshot] | None = None,
+    all_workspaces: bool = False,
 ) -> int:
     """
     Apply transitions a webhook or runner report named directly.
 
     :param patch: Updates a watch's stored snapshot, when it has one.
+    :param all_workspaces: Match watches across all workspaces (used by
+        unauthenticated webhooks that carry no workspace context).
     :returns: Number of new wakes recorded.
     """
     store = _store
     if store is None:
         return 0
-    watches = await asyncio.to_thread(store.list_watches_for_pr, pr_url)
+    watches = await asyncio.to_thread(
+        store.list_watches_for_pr, pr_url, all_workspaces=all_workspaces
+    )
     recorded = 0
     for watch in watches:
         snapshot = None
         if patch is not None and watch.last_snapshot:
             snapshot = patch(PrSnapshot.from_dict(watch.last_snapshot))
-        recorded += await _apply(watch, transitions, snapshot, None)
+        with workspace_scope(watch.workspace_id):
+            recorded += await _apply(watch, transitions, snapshot, None)
     return recorded
 
 
@@ -639,13 +755,25 @@ async def poll_once() -> int:
             if parsed is None:
                 return 0
             etags = {w.etag for w in group}
-            etag = (
-                next(iter(etags))
-                if len(etags) == 1 and all(w.last_snapshot for w in group)
+            all_have_baseline = all(w.last_snapshot for w in group)
+            same_baseline = (
+                all_have_baseline
+                and len({json.dumps(w.last_snapshot, sort_keys=True) for w in group}) == 1
+            )
+            etag = next(iter(etags)) if len(etags) == 1 and same_baseline else None
+            prev_snapshot = (
+                PrSnapshot.from_dict(group[0].last_snapshot)
+                if etag is not None and group[0].last_snapshot
                 else None
             )
+            wanted_events = frozenset(e for w in group for e in w.events)
             try:
-                result = await fetcher.fetch(parsed, etag)
+                if isinstance(fetcher, GitHubFetcher):
+                    result = await fetcher.fetch(
+                        parsed, etag, prev=prev_snapshot, wanted_events=wanted_events
+                    )
+                else:
+                    result = await fetcher.fetch(parsed, etag)
                 if isinstance(result, NotModified):
                     return 0
                 with workspace_scope(workspace_id):
@@ -745,8 +873,10 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
             return 0
         if action == "labeled":
             label = (payload.get("label") or {}).get("name")
+            head_sha = (pr.get("head") or {}).get("sha")
+            head_sha_str = head_sha if isinstance(head_sha, str) and head_sha else None
             if isinstance(label, str) and label:
-                added = _label_transition(label)
+                added = _label_transition(label, head_sha_str)
                 pulls.append(
                     (url.url, [added], lambda s, n=label: _with_labels(s, {*s.labels, n}))
                 )
@@ -791,7 +921,7 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
         sha, conclusion = payload.get("sha"), _verdict(payload.get("state"))
         if not sha or conclusion is None or _store is None:
             return 0
-        watches = await asyncio.to_thread(_store.list_all_active_watches)
+        watches = await asyncio.to_thread(_store.list_all_active_watches, all_workspaces=True)
         for url_text in sorted(
             {
                 w.pr_url
@@ -808,7 +938,9 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
             )
     recorded = 0
     for url_text, transitions, patch in pulls:
-        recorded += await observe_transitions(url_text, transitions, patch=patch)
+        recorded += await observe_transitions(
+            url_text, transitions, patch=patch, all_workspaces=True
+        )
     return recorded
 
 
