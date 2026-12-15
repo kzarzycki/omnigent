@@ -5924,6 +5924,16 @@ def _publish_status(
         # archives publish idle without persisting it, and skip both.
         session_pull_requests.notify_turn_end(session_id)
         background_session_titles.notify_turn_end(session_id)
+    # Messages held for this session go out once a confirmed turn end arrives, one per turn.
+    from omnigent.server import idle_queue
+
+    idle_queue.note_status(
+        session_id,
+        status,
+        turn_completed=turn_completed,
+        previous=previous_status,
+        response_id=response_id,
+    )
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.

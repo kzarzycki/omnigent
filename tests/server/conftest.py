@@ -41,6 +41,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import (
     _elicitation_registry,
+    idle_queue,
     managed_host_keepalive,
     presence,
     session_subscriptions,
@@ -464,6 +465,8 @@ def _reset_elicitation_state() -> Iterator[None]:
     _elicitation_registry.reset_for_tests()
     # create_app wires subscriptions to this test's stores; unwire them.
     session_subscriptions.configure(None, None, None)
+    idle_queue.configure(None, None, None)
+    idle_queue._locks.clear()
     # create_app also stashes its runner router and host registry for
     # background tasks; a stale real router would route a later test's app.
     sessions_routes.set_server_runner_router(None)
