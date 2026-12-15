@@ -67,6 +67,11 @@ from omnigent.tools.builtins.memory import (
 )
 from omnigent.tools.builtins.nimble_extract import NimbleExtractTool
 from omnigent.tools.builtins.nimble_research import NimbleResearchTool
+from omnigent.tools.builtins.pr_watches import (
+    SysPrUnwatchTool,
+    SysPrWatchesTool,
+    SysPrWatchTool,
+)
 from omnigent.tools.builtins.read_skill_file import (
     ReadSkillFileTool,
 )
@@ -135,6 +140,9 @@ __all__ = [
     "SysJournalWritePlanTool",
     "SysJournalWriteStatusTool",
     "SysListModelsTool",
+    "SysPrUnwatchTool",
+    "SysPrWatchTool",
+    "SysPrWatchesTool",
     "SysProjectListTool",
     "SysProjectUpdateTool",
     "SysReadAnswerTool",
@@ -363,7 +371,7 @@ def get_builtin_tool(
     :param name: The tool name from ``tools.builtins`` in
         config.yaml, e.g. ``"web_search"``.
     :param config: Tool-specific key-value pairs from the spec,
-        e.g. ``{"api_key": "sk-...", "engine_id": "abc"}``.
+        e.g. ``{"engine_id": "abc", "timeout_s": 10}``.
         ``None`` or empty dict means no spec-level config was
         provided.
     :returns: A :class:`Tool` instance, or ``None`` if the

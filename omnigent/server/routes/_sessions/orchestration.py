@@ -174,6 +174,7 @@ from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import (
     open_questions,
     orphaned_background_work,
+    pr_watches,
     question_answers,
     session_live_state,
     session_revival,
@@ -1213,6 +1214,7 @@ async def _archive_stop(
             exc_info=True,
             extra={"session_id": session_id},
         )
+    await pr_watches.cleanup_session(session_id)
     # Past the point of no return: unregister so a late cancel (an Undo racing
     # this teardown) can't interrupt it mid-stop and strand the intentional-
     # stop marker below, which would exclude the session from child recovery.

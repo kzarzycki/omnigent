@@ -43,6 +43,7 @@ from omnigent.server import (
     _elicitation_registry,
     idle_queue,
     managed_host_keepalive,
+    pr_watches,
     presence,
     session_subscriptions,
 )
@@ -465,6 +466,8 @@ def _reset_elicitation_state() -> Iterator[None]:
     _elicitation_registry.reset_for_tests()
     # create_app wires subscriptions to this test's stores; unwire them.
     session_subscriptions.configure(None, None, None)
+    pr_watches.configure(None, None)
+    pr_watches.set_loop(None)
     idle_queue.configure(None, None, None)
     idle_queue._locks.clear()
     # create_app also stashes its runner router and host registry for

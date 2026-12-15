@@ -417,9 +417,13 @@ async def enqueue(
         SessionStartupInput.model_validate(event.model_dump())
     except ValueError as exc:
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-    item = _build_new_item(event, PENDING_INPUT_RESPONSE_ID, created_by=user_id).model_copy(
-        update={"status": "in_progress"}
-    )
+    item = _build_new_item(
+        event, PENDING_INPUT_RESPONSE_ID, created_by=user_id, adopt_stable_id=True
+    ).model_copy(update={"status": "in_progress"})
+    if item.stable_id is not None:
+        existing = await asyncio.to_thread(store.get_item, session_id, item.stable_id)
+        if existing is not None:
+            return existing
     item.data = item.data.model_copy(
         update={
             "startup_options": StartupInputOptions(
