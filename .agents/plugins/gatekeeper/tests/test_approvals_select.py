@@ -1,4 +1,4 @@
-"""approvals.py affected-tests: gatekeeper.md's `select` cuts the narrowed gate by build input (#1631)."""
+"""approvals.py affected-tests: .gatekeeper.yml's `select` cuts the narrowed gate by build input (#1631)."""
 
 from __future__ import annotations
 
@@ -11,12 +11,13 @@ from typing import Any
 
 import pytest
 from approvals_harness import approvals, gatekeeper_md, git_in
+from test_approvals import put_policy
 
 # the real read: conftest.py's autouse `_land_heads_recorded` stubs approvals.head_recorded to True in every module but
 # test_approvals_land_record, so the name is taken here, at import, before the fixture replaces it
 HEAD_RECORDED = approvals.head_recorded
 
-# the project's `Affected tests:` command: it logs that it ran, so a test sees whether the cut let it through
+# the project's `checks.affected` command: it logs that it ran, so a test sees whether the cut let it through
 SELECTOR = """import pathlib, sys
 (pathlib.Path(__file__).parent / "ran.log").open("a").write("selector\\n")
 """
@@ -49,7 +50,7 @@ WHOLE = SELECT.replace(
 
 @pytest.fixture
 def worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """A clone on a branch of its own whose base holds loop.md's `Affected tests:` line and gatekeeper.md with the
+    """A clone on a branch of its own whose base holds a .gatekeeper.yml with a `checks.affected` selector and the
     policy `start(policy)` gives; `commit(path)` commits a file on the branch, `ran()` lists what ran."""
     origin, repo = tmp_path / "origin.git", tmp_path / "repo"
     tools = tmp_path / "tools"
@@ -72,14 +73,11 @@ def worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         git_in(repo, "config", "user.email", "loop@example.com")
         git_in(repo, "config", "user.name", "loop")
         git_in(repo, "checkout", "-q", "-b", "main")
-        agents = repo / "docs" / "agents"
-        agents.mkdir(parents=True)
-        line = f"Affected tests: {sys.executable} {tools / 'selector.py'}\n" if selector else ""
-        (agents / "loop.md").write_text(f"# Loop\n\n{line}")
-        if policy is not None:
-            (agents / "gatekeeper.md").write_text(
-                gatekeeper_md(policy.format(check=check, release_exit=release_exit))
-            )
+        line = (
+            f"checks:\n  affected: {sys.executable} {tools / 'selector.py'}\n" if selector else ""
+        )
+        rules = "" if policy is None else policy.format(check=check, release_exit=release_exit)
+        put_policy(repo, gatekeeper_md(line + rules))
         (repo / "src").mkdir()
         (repo / "src" / "app.py").write_text("value = 1\n")
         git_in(repo, "add", "-A")
@@ -94,8 +92,10 @@ def worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             target = (
                 repo / path
-            )  # appended to, so a changed loop.md keeps its `Affected tests:` line
-            target.write_text((target.read_text() if target.exists() else "") + f"changed {path}\n")
+            )  # appended to, as a YAML comment, so a changed policy keeps its `checks.affected`
+            target.write_text(
+                (target.read_text() if target.exists() else "") + f"# changed {path}\n"
+            )
         git_in(repo, "add", "-A")
         git_in(repo, "commit", "-qm", "change")
 
@@ -137,7 +137,7 @@ def test_a_check_still_running_at_timeouts_run_is_stopped_and_exits_124(
     monkeypatch: pytest.MonkeyPatch,
     capsys: Any,
 ) -> None:
-    """#2346: a `select.checks` command is held to `timeouts.run` like the `Affected tests:` run: killed with its
+    """#2346: a `select.checks` command is held to `timeouts.run` like the `checks.affected` run: killed with its
     process group, exit 124, one line naming the budget."""
     worker["start"](HANGING)
     worker["commit"]("apm.yml")
@@ -161,8 +161,6 @@ def test_a_failing_check_fails_the_run(worker: dict[str, Any]) -> None:
         "package.json",
         "Makefile",  # in neither list: unclear, so it tests
         ".github/workflows/ci.yml",
-        "docs/agents/gatekeeper.md",  # the selection's own policy
-        "docs/agents/loop.md",
     ],
 )
 def test_a_build_input_or_an_unclear_path_runs_the_selector(
@@ -282,6 +280,7 @@ def test_classify_names_inputs_and_dedupes_checks() -> None:
         ".claude/settings.json",  # .claude/* alone
         "apm.yml",
         "apm.lock.yaml",
+        ".gatekeeper.yml",
     ],
 )
 def test_each_non_product_entry_is_no_build_input_without_checks(path: str) -> None:
@@ -365,6 +364,7 @@ def test_the_narrowed_gate_of_a_build_input_runs_the_selector(worker: dict[str, 
 def test_a_moved_build_input_still_tests(worker: dict[str, Any]) -> None:
     """`git mv src/app.py docs/app.md`: the old name is a build input, though the new one is prose (--no-renames)."""
     worker["start"](SELECT)
+    Path("docs").mkdir()
     git_in(Path.cwd(), "mv", "src/app.py", "docs/app.md")
     git_in(Path.cwd(), "commit", "-qm", "move")
     assert approvals.main(["affected-tests"]) == 0
@@ -386,7 +386,7 @@ def test_a_diff_git_cannot_list_runs_the_selector(worker: dict[str, Any]) -> Non
     assert worker["ran"]() == ["selector"]
 
 
-# uncommitted work: the cut can't tell what the run is on, so the `Affected tests:` command runs
+# uncommitted work: the cut can't tell what the run is on, so the `checks.affected` command runs
 
 
 def test_an_uncommitted_build_input_on_a_docs_head_runs_the_selector(
@@ -540,7 +540,7 @@ def test_land_finds_the_prs_record_from_any_checkout(
     assert HEAD_RECORDED({"number": 7, "headRefOid": head, "baseRefName": "main"})
 
 
-# --- #2217: the narrowest set affected-tests can name, with no `Affected tests:` line or no base ---
+# --- #2217: the narrowest set affected-tests can name, with no `checks.affected` or no base ---
 
 
 @pytest.mark.parametrize(
@@ -571,7 +571,7 @@ def test_without_the_line_the_select_cut_runs_then_the_full_check(
 def test_a_build_input_without_the_line_says_the_full_check_runs(
     worker: dict[str, Any], capsys: Any
 ) -> None:
-    """With no `Affected tests:` line, the build input's line names no command that isn't there."""
+    """With no `checks.affected`, the build input's line names no command that isn't there."""
     worker["start"](SELECT, selector=False)
     worker["commit"]("src/app.py")
     assert approvals.main(["affected-tests"]) == 0
@@ -580,7 +580,7 @@ def test_a_build_input_without_the_line_says_the_full_check_runs(
         "build input src/app.py: the cut can't settle it" in said
         and "the project's full check runs" in said
     )
-    assert "the `Affected tests:` command runs" not in said
+    assert "the `checks.affected` command runs" not in said
 
 
 def test_a_non_product_change_without_the_line_selects_zero_and_says_so(
@@ -660,3 +660,133 @@ def test_a_diff_touching_a_checks_own_config_still_selects_that_check(
     worker["commit"]("docs/guide.md", ".gitignore", "docker/compose.yml")
     assert approvals.main(["affected-tests"]) == 0
     assert worker["ran"]() == ["docker"]
+
+
+def test_list_mode_narrowed_cut_prints_checks_without_running(
+    worker: dict[str, Any], capsys: Any
+) -> None:
+    """#4245: --list on a narrowed select.checks cut prints commands to stdout without executing them."""
+    worker["start"](SELECT)
+    worker["commit"]("apm.yml", "scripts/release.sh")
+    assert approvals.main(["affected-tests", "--list"]) == 0
+    out = capsys.readouterr()
+    assert worker["ran"]() == []
+    lines = out.out.strip().splitlines()
+    assert len(lines) == 2
+    assert "agent-sync" in lines[0]
+    assert "release" in lines[1]
+    assert "affected-tests: no build input changed:" in out.err
+
+
+def test_list_mode_empty_cut_prints_nothing_on_stdout(worker: dict[str, Any], capsys: Any) -> None:
+    """#4245: --list on a non-product-only diff prints nothing on stdout and 0 selected on stderr."""
+    worker["start"](SELECT)
+    worker["commit"]("docs/guide.md")
+    assert approvals.main(["affected-tests", "--list"]) == 0
+    out = capsys.readouterr()
+    assert worker["ran"]() == []
+    assert out.out == ""
+    assert "affected-tests: 0 selected: non-product" in out.err
+
+
+def test_list_mode_build_input_fallback_prints_reason_and_command(
+    worker: dict[str, Any], capsys: Any
+) -> None:
+    """#4245: --list on a build input prints the fallback reason on stderr and selector command on stdout."""
+    worker["start"](SELECT)
+    worker["commit"]("src/app.py")
+    base = base_of_work()
+    assert approvals.main(["affected-tests", "--list"]) == 0
+    out = capsys.readouterr()
+    assert worker["ran"]() == []
+    assert f"GATE_BASE={base}" in out.out
+    assert "selector" in out.out
+    assert "affected-tests: build input src/app.py: the cut can't settle it" in out.err
+
+
+def test_list_mode_without_affected_command_prints_full_check(
+    worker: dict[str, Any], capsys: Any
+) -> None:
+    """#4245: --list falls back to mise run check when checks.affected is not set."""
+    worker["start"](SELECT, selector=False)
+    worker["commit"]("src/app.py")
+    assert approvals.main(["affected-tests", "--list"]) == 0
+    out = capsys.readouterr()
+    assert worker["ran"]() == []
+    assert out.out.strip() == "mise run check"
+    assert "affected-tests: build input src/app.py: the cut can't settle it" in out.err
+    assert "names no `checks.affected` selector" in out.err
+
+
+def test_list_mode_whole_suite_under_ci_prints_ci_reason_and_checks(
+    worker: dict[str, Any], capsys: Any
+) -> None:
+    """#4245: --list on a whole_suite input without --local prints select.checks on stdout and CI reason on stderr."""
+    worker["start"](WHOLE)
+    worker["commit"]("conftest.py", "apm.yml")
+    assert approvals.main(["affected-tests", "--list"]) == 0
+    out = capsys.readouterr()
+    assert worker["ran"]() == []
+    assert len(out.out.strip().splitlines()) == 1
+    assert "agent-sync" in out.out
+    assert "whole suite selected; CI runs it" in out.err
+
+
+def test_list_mode_refuses_record(worker: dict[str, Any], capsys: Any) -> None:
+    """#4245: --list cannot be combined with --record."""
+    worker["start"](SELECT)
+    worker["commit"]("docs/guide.md")
+    assert approvals.main(["affected-tests", "--list", "--record"]) == 1
+    assert worker["ran"]() == []
+    assert "`--list` cannot be combined with `--record`" in capsys.readouterr().out
+
+
+def test_policy_edit_not_in_build_inputs_is_non_product(
+    worker: dict[str, Any], capsys: Any
+) -> None:
+    """#4244: editing .gatekeeper.yml when not in select.build_inputs or any check's paths is non-product."""
+    worker["start"](SELECT)
+    worker["commit"](".gatekeeper.yml")
+    assert approvals.main(["affected-tests"]) == 0
+    assert worker["ran"]() == []
+    assert "affected-tests: 0 selected: non-product" in capsys.readouterr().err
+    assert approvals.classify([".gatekeeper.yml"], {"build_inputs": ["src/*"], "checks": []}) == (
+        [],
+        [],
+    )
+
+
+def test_policy_edit_in_check_paths_runs_only_that_check(
+    worker: dict[str, Any], capsys: Any
+) -> None:
+    """#4244: .gatekeeper.yml in a select.checks step's paths runs only that check, not the fallback."""
+    policy_with_check = SELECT.replace(
+        "    - paths: [apm.yml, apm.lock.yaml, .agents/skills/*, .claude/skills/*]\n",
+        "    - paths: [apm.yml, apm.lock.yaml, .agents/skills/*, .claude/skills/*, .gatekeeper.yml]\n",
+    )
+    worker["start"](policy_with_check)
+    worker["commit"](".gatekeeper.yml")
+    assert approvals.main(["affected-tests"]) == 0
+    assert worker["ran"]() == ["agent-sync"]
+    err = capsys.readouterr().err
+    assert "no build input changed" in err
+    assert "build input .gatekeeper.yml" not in err
+
+
+def test_policy_edit_in_build_inputs_runs_selector(worker: dict[str, Any], capsys: Any) -> None:
+    """#4244: listing .gatekeeper.yml in select.build_inputs still treats it as a build input."""
+    policy_with_input = SELECT.replace(
+        "    - package.json\n",
+        "    - package.json\n    - .gatekeeper.yml\n",
+    )
+    worker["start"](policy_with_input)
+    worker["commit"](".gatekeeper.yml")
+    assert approvals.main(["affected-tests"]) == 0
+    assert worker["ran"]() == ["selector"]
+    assert "affected-tests: build input .gatekeeper.yml: the cut can't settle it" in (
+        capsys.readouterr().err
+    )
+    assert approvals.classify(
+        [".gatekeeper.yml"],
+        {"build_inputs": ["src/*", ".gatekeeper.yml"], "checks": []},
+    ) == ([".gatekeeper.yml"], [])

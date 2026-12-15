@@ -168,7 +168,7 @@ def test_a_land_names_its_pr_and_moves_the_lock_to_its_batchs_last_pr_before_mer
     lands["open"](7, {"7.txt": "7\n"})
     lands["open"](8, {"8.txt": "8\n"})
     pid = os.getpid()
-    assert lands["land"]("7")[0] == 0
+    assert lands["land"]("7", "--all")[0] == 0
     assert lands["merged"]() == ["7", "8"]
     assert lock_bodies(lands) == [
         f"held: pid {pid}, PR #7, beats",

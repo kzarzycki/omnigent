@@ -2,19 +2,18 @@
 
 ## Cloud worker
 
-With the loop.md line `Cloud worker: <agent>, gate <task>`, the lead runs on
-the host and the workers run in the cloud, with the verifier in the worker's VM unless `Placement:` says otherwise (SKILL.md, Where work runs), as sessions of `<agent>`, a registered
-Omnigent agent whose tools run in a cloud VM, which the lead starts. Without the line the
-same holds with `claude-cloud` as the agent and the policy's `gate` as the gate, so a project
-needs no setup before its heavy runs leave the host. The cloud worker's test run is one rule, which overrides that default where loop.md has an `Affected tests:` line: `affected-tests` when loop.md has an `Affected tests:` line, else the `Cloud worker:` line's gate task, else the policy's `gate`. A line that opens `Cloud worker: none`,
-with the project's reason after it, keeps workers on hosts: nothing in this section applies
-and every role file reads as written. A project that has the line keeps its meaning. `env <name>` on the
-line (`Cloud worker: <agent>, gate <task>, env <name>`) names the project's cloud environment, the one
+With `.agents/loop.yml`'s `cloud.worker: <agent>` (and optionally `cloud.gate: <task>`), the lead runs on
+the host and the workers run in the cloud, with the verifier in the worker's VM unless `placement` says otherwise (SKILL.md, Where work runs), as sessions of `<agent>`, a registered
+Omnigent agent whose tools run in a cloud VM, which the lead starts. Without `cloud.worker` the
+same holds with `claude-cloud` as the agent and the policy's `checks.gate` as the gate, so a project
+needs no setup before its heavy runs leave the host. The cloud worker's test run is one rule: `affected-tests` when `.gatekeeper.yml` has `checks.affected`, else `cloud.gate`, else the policy's `checks.gate`. `cloud.worker: none`,
+with the project's reason in a comment beside it, keeps workers on hosts: nothing in this section applies
+and every role file reads as written. `cloud.env: <name>` names the project's cloud environment, the one
 whose setup installs its tools: `start` and `launch-dir` resolve the name on the host's claude
-login to that environment's id and pin it, so loop.md holds no id of one account; with no `env`,
-the environment named after the repository is used, else the account's `Default`. orchestrating-agents'
+login to that environment's id, so the config holds no id of one account; with no `cloud.env`,
+a `start` refuses a checkout that names none, and `launch-dir` pins the environment named after the repository, never the account's `Default` (#3751). orchestrating-agents'
 `omnigent_agent.py cloud-env <checkout>` (also `claude-cloud-env`) creates the environment, or updates it,
-from the checkout's committed `.claude/claude-cloud-setup.sh` (the older `.claude/cloud-setup.sh` is still read) and `.claude/claude-cloud-environment.json`, with no secrets; a colleague without Omnigent runs `claude_cloud.py setup` (a project's `mise run claude-cloud:setup`), which adds the private registries' network secrets and a proof run. The split takes coding,
+from the checkout's committed `.agents/scripts/cloud-setup.sh` (or the script `cloud.setup_script` names) and `.claude/claude-cloud-environment.json`, with no secrets; a colleague without Omnigent runs `claude_cloud.py setup` (a project's `mise run claude-cloud:setup`), which adds the private registries' network secrets and a proof run. The split takes coding,
 compiling and unit tests off the host. What stays there is what the VM can't do: every
 thread resolution, since GitHub's GraphQL API answers 403 in the VM (`approvals.py` reads REST
 there, so its `check`, `local-ci`, `verdict` and `land` also run in the VM, `land` on a base that requires GitHub's merge queue with no key, and on a signed-squash repo only with its `signing_key_env`); the signed land without that key, since the VM holds none; a verifier of the other family, since Codex
@@ -25,7 +24,7 @@ or the owner's private network.
   triage, the fetch and merge (or fast-forward) of each worker's reported branch into the
   PR branch, the instance, the verdict's post, thread
   resolution, `land` and acceptance. The worker's affected-test run (worker.md, Gates and push; on a fix round too)
-  runs in the worker's VM, on its checkout and build; `Placement:` never moves it, since that line places the verifier only; a `local-ci --record` pass it makes (its one run on its final head, worker.md, Report, and where references/check-rules.md, Records a head still needs, needs one: a `head_proof`, a `host` step) is reused by the host's
+  runs in the worker's VM, on its checkout and build; `placement` never moves it, since it places the verifier only; a `local-ci --record` pass it makes (its one run on its final head, worker.md, Report, and where references/check-rules.md, Records a head still needs, needs one: a `head_proof`, a `host` step) is reused by the host's
   `local-ci <pr>`, `check merge` and `land`, and its `affected-tests --record` run is the record R6's floor reads. The worker codes and compiles, runs `mise run <task>`,
   its affected tests (what the VM can run: compile, unit tests, headless web tests on its
   Chromium), before each push, and pushes to the `claude/…` branch its session was given,
@@ -33,7 +32,7 @@ or the owner's private network.
   peer's brief is not that; no brief names another push target. A worker's `local-ci --record`
   pass is pushed as its record branch as a host's is, and the host's `local-ci <pr>`,
   `check merge` and `land` reuse it from there, so nobody pastes or copies the record. Its brief names the role
-  file by its path in the repo, since the host's worktrees and paths don't exist in the VM. The verifier runs in the worker's VM by default (SKILL.md, Where work runs), else on a host in a detached worktree at the head, or on another host loop.md's `Placement: hosts:` line lists, as lead.md step 7 says.
+  file by its path in the repo, since the host's worktrees and paths don't exist in the VM. The verifier runs in the worker's VM by default (SKILL.md, Where work runs), else on a host in a detached worktree at the head, or on another eligible Omnigent host (`placement: auto`), as lead.md step 7 says.
 - **The PR is the interface for content.** The code is the worker's pushed branch; reports, logs and verifier output are never pushed, only posted as comments (a file too large for one goes in a follow-up comment, or is trimmed with its path named). Its
   report is one comment on the PR: its branch and head SHA, each light-gate command with its
   exit code, what it left out and why. If the post fails, since the session's proxy-injected
@@ -67,7 +66,7 @@ or the owner's private network.
   working tree. The newest gate signal wins, so a failure after a recorded pass is exit 1, and
   `--since <ISO time>` ignores signals older than a run restarted on the same head. Exit 6 is the
   budget: call it again. Where the failure status cannot be written (a cloud VM's proxy refuses
-  status writes), a failed run reads as exit 6 until the budget; with `gate_steps`, exit 0 is one
+  status writes), a failed run reads as exit 6 until the budget; with `checks.steps`, exit 0 is one
   step's pass, and `local-ci <pr>` says whether the whole gate has one.
 - **Proof.** The worker proves what the VM runs. The host-only tests the change needs (emulator,
   simulator and device tests), the instance, the acceptance examples and the evidence are
@@ -82,7 +81,7 @@ or the owner's private network.
   session link (`<scheme>://<host>[:port]/c/<32 hex id>`) may go in issues, PRs and comments, and the
   deny-list check lets a term inside one through; the same host name outside a link, and any
   filesystem path, still stay off GitHub.
-- **Verifier in the worker's VM.** With `Placement: same machine` (or the old `Cloud verifier: worker session`), the verifier of a
+- **Verifier in the worker's VM.** With `placement: same machine` (the default) and `cloud.verifier: worker session`, the verifier of a
   Claude-written PR is Codex run in the kept worker's VM, in its checkout, so a pass reuses the clone, the
   installed tools, the build and the running containers instead of paying for them again on a host; the sharing a
   host verifier gets from lead.md step 7's shared worktree.
@@ -101,9 +100,11 @@ or the owner's private network.
   the pass: the lead sends it the brief `loop.py brief` prints, with `send --pr --wait`, asking it to save the
   brief to a file, run that command detached, poll it and end its turn with the URL it prints, changing and
   reviewing nothing itself. `wait --pr` writes the comment to the report path, and the lead posts the verdict
-  from it as for a host verifier. The VM has no Codex configuration: `cloud_verifier.py` reads the checkout's and the VM's
-  `agents.yml` verifier entry itself (`by_risk` by the PR's rating), and `--model` and `--effort` outrank it; with
-  neither, the CLI's own default runs. It also passes `--requested <unix seconds>`, the time the lead asked for
+  from it as for a host verifier. The VM has no Codex configuration: `cloud_verifier.py` reads the loop config's
+  `agents.verifier` itself (the VM's `~/.agents/loop.yml`, which `seed` exports from the host's setup, and the checkout's
+  `.agents/loop.yml`; `by_risk` by the PR's rating, the `fallback` entry on the pass's harness), and `--model` and
+  `--effort` outrank it; with no model resolved, or a config that does not validate, the pass exits 2 before any CLI
+  runs, never on the CLI's own default. It also passes `--requested <unix seconds>`, the time the lead asked for
   the pass (`date +%s` when it sends the brief), so the comment's `Seconds:` footer and the run's JSON line can
   show how long the pass waited to start. Exit 3 means the verifier stopped on a question, posted as that
   comment: answer it and send the pass again. Exit 4 means the pass left the checkout changed, whatever else it did (the
@@ -116,14 +117,16 @@ or the owner's private network.
   session, picks the head and posts the report; the environment holds a ChatGPT login that every process in
   the VM can read, good for up to 10 days, so it suits PRs the owner's own agents wrote and not ones from
   forks; and the carrier spends its quota while it waits.
-- **Gemini verifier in the worker's VM.** When Codex has no quota, `scripts/cloud_verifier.py verify --harness gemini`
+- **agy verifier in the worker's VM.** When Codex has no quota, `scripts/cloud_verifier.py verify --harness agy`
   runs Antigravity's `agy` (installed in the VM with its public install script when missing) on the same brief,
   checkout, report and PR comment as the Codex pass, on the owner's Google subscription login and no API key, headless
-  as `agy -p` with `--model`, `--effort` and a `--print-timeout` (a run with no login prints nothing and waits until
-  killed, so the route checks for the login first and always bounds the run). The one route choice is `gemini_route`
-  in that script: a cloud VM with a login runs the pass there; a cloud VM without one prints one line (`no agy login
-  in this environment`) and exits 5, and a worker on a host runs no pass here (exit 5, no line): in both, start the
-  host route (`--verifier-route gemini --host <name>`, lead.md step 7). Never fall back to a Claude verifier silently.
+  as `agy -p` with `--model` (the loop config's model for agy: its `agents.verifier` entry or `fallback` entry on
+  `agy`, never another harness's), `--effort` and a `--print-timeout` (a run with no login prints nothing and waits
+  until killed, so the pass checks for the login first and always bounds the run). The one placement choice is
+  `agy_route` in that script: a cloud VM with a login runs the pass there; a cloud VM without one prints one line (`no
+  agy login in this environment`) and exits 5, and a worker on a host runs no pass here (exit 5, no line): in both,
+  start it on a host (`omnigent_agent.py start --harness agy --host <name>`, lead.md step 7). Never fall back to a
+  Claude verifier silently.
   - *Login files:* with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (which the script sets for `agy`), `agy` reads
     `~/.gemini/antigravity-cli/antigravity-oauth-token` and also looks for `~/.config/antigravity/credential-user-scope`;
     it tries no keyring.
@@ -140,11 +143,12 @@ or the owner's private network.
   - *Model and effort:* `--model` and `--effort` go to `agy` as given (an id from a host's `agy models`).
     `agy -p` ignores stdin, so the brief is its prompt argument. **Open:** that a host's id works in a VM,
     which one pass with a login shows.
-- **Verifier on a Codex Cloud thread.** With `Placement: same machine` (or the old `Cloud verifier: worker session, else codex thread`), a
+- **Verifier on a Codex Cloud thread.** With `placement: same machine` and `cloud.verifier: worker session, else codex thread`, a
   pass with no worker VM to carry it (the PR has no Claude cloud worker, or Claude tokens are short) runs on a Codex Cloud
   thread, driven from the host: `scripts/cloud_verifier.py thread --pr <n> --brief <file> --model M --effort E`. The
   host's own Codex login goes to OpenAI's endpoint only, never to a VM. It starts a thread (a VM that keeps its files and
-  Docker images), checks out the PR's head there, sends the brief as a turn, reads the report back from the thread's
+  Docker images), checks out the PR's head there, writes into that checkout each `- Proof log:` file the brief names by a relative path
+  inside the lead's checkout (a fresh clone has no `tmp/loop/`), sends the brief as a turn, reads the report back from the thread's
   checkout (else the final message) and writes it at the brief's `- Report:` path on the host; the lead posts the
   verdict from it as for a host verifier. It prints the weekly Codex quota before and after, the thread id and its
   environment id; a later pass passes `--thread` and `--env` to run on the same machine. Use the routes in this order:

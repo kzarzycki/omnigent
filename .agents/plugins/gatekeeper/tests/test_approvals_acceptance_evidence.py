@@ -16,6 +16,7 @@ from approvals_harness import (
     HEAD,
     LOOP,
     SCRIPTS,
+    add,
     approvals,
     pull,
 )
@@ -195,7 +196,7 @@ def test_report_json_gives_the_criteria_and_each_line_taken_on_evidence(
 
 @pytest.fixture
 def briefing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """`brief` for PR #7, its body in `state["body"]`, with loop.md's text in `state["loop"]`."""
+    """`brief` for PR #7, its body in `state["body"]`, with .gatekeeper.yml's text in `state["loop"]`."""
     monkeypatch.chdir(tmp_path)  # no clone here, so the unforced-merge read's fetch fails at once
     state: dict[str, Any] = {"loop": LOOP, "body": "Closes #12.\nSpec deviations: none\n"}
     monkeypatch.setattr(approvals, "pull_request", lambda _n: pull(body=state["body"]))
@@ -210,13 +211,16 @@ def acceptance_lines(capsys: pytest.CaptureFixture[str]) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(
-    "line", ["Acceptance tests: mise run acceptance", "Acceptance tests: `mise run acceptance`  "]
-)
-def test_brief_prints_loop_md_s_acceptance_command_for_the_spec(
-    briefing: dict[str, Any], capsys: pytest.CaptureFixture[str], line: str
+def acceptance(command: str) -> str:
+    """The fixture policy with `command`, YAML, as its `checks.acceptance.tests`."""
+    return add(LOOP, "checks", f"acceptance:\n  tests: {command}\n")
+
+
+@pytest.mark.parametrize("command", ["mise run acceptance", '"`mise run acceptance`"'])
+def test_brief_prints_the_policys_acceptance_command_for_the_spec(
+    briefing: dict[str, Any], capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
-    briefing["loop"] = LOOP + f"\n{line}\n"
+    briefing["loop"] = acceptance(command)
     briefing["body"] = "Closes #12.\nSpec deviations: none\n"
     assert approvals.main(["brief", "7"]) == 0
     assert acceptance_lines(capsys) == ["- Acceptance tests: mise run acceptance 12"]
@@ -225,7 +229,7 @@ def test_brief_prints_loop_md_s_acceptance_command_for_the_spec(
 def test_brief_prints_one_acceptance_line_per_spec(
     briefing: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    briefing["loop"] = LOOP + "\nAcceptance tests: mise run acceptance\n"
+    briefing["loop"] = acceptance("mise run acceptance")
     briefing["body"] = "Closes #13.\n\nCloses #12.\nSpec deviations: none\n"
     assert approvals.main(["brief", "7"]) == 0
     assert acceptance_lines(capsys) == [
@@ -234,16 +238,16 @@ def test_brief_prints_one_acceptance_line_per_spec(
     ]
 
 
-def test_brief_prints_the_fallback_runner_when_loop_md_has_no_line(
+def test_brief_prints_the_fallback_runner_when_the_policy_names_no_command(
     briefing: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     briefing["body"] = "Closes #12.\nSpec deviations: none\n"
-    assert "Acceptance tests:" not in LOOP
+    assert approvals.check_setting(LOOP, "acceptance.tests") is None
     assert approvals.main(["brief", "7"]) == 0
     runner = os.path.relpath(SCRIPTS / "acceptance.py")
     assert acceptance_lines(capsys) == [f"- Acceptance tests: uv run {runner} 12"]
-    # an empty line names no command, so the fallback runs
-    briefing["loop"] = LOOP + "\nAcceptance tests: ``\n"
+    # an empty command names none, so the fallback runs
+    briefing["loop"] = acceptance('"``"')
     assert approvals.main(["brief", "7"]) == 0
     assert acceptance_lines(capsys) == [f"- Acceptance tests: uv run {runner} 12"]
 
