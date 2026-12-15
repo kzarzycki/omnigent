@@ -8576,6 +8576,22 @@
             "default": null,
             "title": "Remote Url"
           },
+          "required_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Required Capabilities"
+          },
           "sandbox_profile_id": {
             "anyOf": [
               {
@@ -11812,6 +11828,22 @@
             ],
             "default": null,
             "title": "Remote Url"
+          },
+          "required_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Required Capabilities"
           },
           "sandbox_profile_id": {
             "anyOf": [
