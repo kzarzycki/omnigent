@@ -105,6 +105,11 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     assert groups.pop("user_inbox") is True
     # Gadgets stay on as a group for older runners' sake; a policy denies their tools instead.
     assert groups.pop("gadgets") is True
+    # Groups extracted from always-on tools in #3367 default to True and cannot be named in
+    # config.yaml without breaking older runners; the bundle uses session_read (sys_session_list)
+    # and omits terminals: so terminal tools never register.
+    for group in ("session_read", "session_control", "host_inspect", "terminals", "ui_open_file"):
+        assert groups.pop(group) is True
     assert not any(groups.values()), groups
     raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
     assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
