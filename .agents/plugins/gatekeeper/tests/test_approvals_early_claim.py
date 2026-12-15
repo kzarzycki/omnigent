@@ -21,8 +21,9 @@ def held(session: str, head: str = "Assigned: @owner") -> str:
 
 @pytest.fixture
 def omnigent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RUNNER_SERVER_URL", f"{SERVER}/")
-    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", LEAD)
+    monkeypatch.setenv(
+        "OMNIGENT_SESSION_LINK", f"{SERVER}/c/{LEAD}"
+    )  # never the runner's primary session (#4287)
     monkeypatch.setenv("OMNIGENT_SESSION_ID", "worker-session")
 
 
@@ -161,8 +162,7 @@ def test_a_run_with_no_session_writes_reads_and_refuses_nothing(
     posted: list[tuple[int, str]],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
-    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_SESSION_LINK", raising=False)
     assert build(monkeypatch, LOOP, held(THEIRS)) == 0
     claim_args(monkeypatch, LOOP, held(THEIRS))
     assert approvals.main(["claim", "1"]) == 0

@@ -3,13 +3,13 @@
 # requires-python = ">=3.9"
 # dependencies = ["PyYAML==6.0.3"]
 # ///
-"""Acceptance checks (engineering-loop): run one spec's checks from its folder.
+"""Acceptance checks: run one spec's checks from its folder.
 
     uv run scripts/acceptance.py <issue>
     uv run scripts/acceptance.py --all
     uv run scripts/acceptance.py <issue> --live
 
-The fallback for a project whose `docs/agents/loop.md` has no `Acceptance tests: <command>` line
+The fallback for a project whose `.gatekeeper.yml` has no `checks.acceptance.tests` command
 (references/check-rules.md, Acceptance checks). It runs the checks in `acceptance/<issue>/` at the repo root (the top
 of the git checkout it is run in, else the current directory), in name order, each from the repo
 root with no input: a shell script, a SQL client call, an HTTP call, any language, since the runner
@@ -35,10 +35,10 @@ A file that cannot be started (no shebang, say) is a FAIL with the reason. `--al
 (a `skip` marker with no issue linked is not honoured: that check runs, after a `NOTE` line saying so).
 
 The budget: one spec's run should finish within 10 min and the `--all` run within 90 min, or the
-minutes loop.md sets with `Acceptance budget: <spec minutes>, <nightly minutes>`. Over it, one more
+minutes `.gatekeeper.yml` sets in `checks.acceptance.budget` (`spec`, `nightly`). Over it, one more
 line says so (`OVER BUDGET ...`) and the exit code is still the checks' own, since the budget is a
-signal to split a slow check or move it to the nightly, not a gate. A malformed budget line is
-reported and the defaults apply.
+signal to split a slow check or move it to the nightly, not a gate. A policy off its schema stops the run, naming the
+key.
 
 Exit codes: 0 every check passed; 1 a check failed; 2 nothing to run (the folder is missing or holds
 no check to run, or under `--all` no folder does, or one folder holds none and nothing failed),
@@ -57,7 +57,7 @@ import time
 from pathlib import Path
 
 FOLDER = "acceptance"
-LOOP_MD = Path("docs") / "agents" / "loop.md"
+POLICY = Path(".gatekeeper.yml")
 DEFAULT_BUDGET = (10.0, 90.0)  # minutes: one spec's run, the --all run
 
 
@@ -76,7 +76,7 @@ def repo_root() -> Path:
 
 
 def gatekeeper() -> object:
-    """gatekeeper.py beside this script, loaded by path: its `loop_setting` is the one reader of loop.md's values."""
+    """gatekeeper.py beside this script, loaded by path: its `check_setting` is the one reader of the policy's checks."""
     spec = importlib.util.spec_from_file_location(
         "acceptance_gatekeeper", Path(__file__).resolve().with_name("gatekeeper.py")
     )
@@ -88,21 +88,16 @@ def gatekeeper() -> object:
 
 
 def budget(root: Path) -> tuple[float, float]:
-    """The (spec, nightly) minutes loop.md sets with `acceptance.budget` in its `## Loop settings` block, or with the
-    line `Acceptance budget:`, else the defaults. A malformed line is reported and the defaults apply; a block off its
-    schema stops the run, naming the key."""
-    path = root / LOOP_MD
+    """The (spec, nightly) minutes the checkout's .gatekeeper.yml sets in `checks.acceptance.budget`, else the defaults;
+    a policy off its schema stops the run, naming the key."""
+    path = root / POLICY
     if not path.is_file():
         return DEFAULT_BUDGET
-    text = path.read_text(errors="replace")
     gk = gatekeeper()
     try:
-        found = gk.loop_setting(text, "acceptance.budget")  # type: ignore[attr-defined]
+        found = gk.check_setting(gk.Policy(path.read_text(errors="replace")), "acceptance.budget")  # type: ignore[attr-defined]
     except gk.Refused as e:  # type: ignore[attr-defined]
-        if gk.loop_heads(text):  # type: ignore[attr-defined]
-            sys.exit(f"acceptance: {LOOP_MD}: {e}")
-        print(f"acceptance: {LOOP_MD}: {e}; using 10, 90", file=sys.stderr)
-        return DEFAULT_BUDGET
+        sys.exit(f"acceptance: {POLICY}: {e}")
     return DEFAULT_BUDGET if found is None else found
 
 

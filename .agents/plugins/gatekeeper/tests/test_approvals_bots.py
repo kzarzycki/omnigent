@@ -199,7 +199,7 @@ def test_a_policy_with_a_removed_key_is_ignored_saying_an_approval_is_the_label(
     assert name not in read and read == approvals.settings(LOOP)
     approvals.settings(loop)  # a second read in the same run says nothing more
     assert capsys.readouterr().err.splitlines() == [
-        f"ignored: loop.md's `loop.{name}` is gone (#3181): {approvals.APPROVERS_WHY}"
+        f"ignored: .gatekeeper.yml's `loop.{name}` is gone (#3181): {approvals.APPROVERS_WHY}"
     ]
 
 
@@ -224,13 +224,12 @@ def test_a_strict_read_refuses_a_removed_key_saying_an_approval_is_the_label(key
 
 
 def setup_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str, tree: str) -> int:
-    """`check setup` where the base's policy (project()'s) is `base` and the working tree's loop.md is `tree`."""
+    """`check setup` where the base's policy (project()'s) is `base` and the working tree's .gatekeeper.yml is `tree`."""
 
     def project(**_k: Any) -> Any:
-        return None, approvals.chosen(base, None)
+        return None, approvals.chosen(base)
 
-    (tmp_path / approvals.LOOP).parent.mkdir(parents=True, exist_ok=True)
-    (tmp_path / approvals.LOOP).write_text(tree)
+    (tmp_path / approvals.POLICY).write_text(tree)
     monkeypatch.setattr(approvals, "toplevel", lambda: tmp_path)
     monkeypatch.setattr(approvals, "project", project)
     monkeypatch.setattr(approvals, "setup_problems", lambda _root: [])
@@ -261,7 +260,7 @@ def test_check_setup_passes_a_tree_that_deletes_a_key_the_base_still_sets(
     captured = capsys.readouterr()
     assert code == 0, captured.out
     assert "is gone" not in captured.out
-    assert "ignored: loop.md's `loop.delegate` is gone (#3181)" in captured.err
+    assert "ignored: .gatekeeper.yml's `loop.delegate` is gone (#3181)" in captured.err
 
 
 def test_check_setup_lists_no_refusal_of_the_trees_but_a_removal(
@@ -337,7 +336,7 @@ def test_check_setup_still_lists_the_bases_refusals_that_are_no_removal(
     """A base off its schema still stops every loop step, so `check setup` still lists it."""
 
     def project(**_k: Any) -> Any:
-        raise approvals.Refused("loop.md's `loop.cap` must be a whole number, not 'x'")
+        raise approvals.Refused(".gatekeeper.yml's `loop.cap` must be a whole number, not 'x'")
 
     setup_on(tmp_path, monkeypatch, LOOP, LOOP)
     monkeypatch.setattr(approvals, "project", project)
@@ -379,7 +378,7 @@ def test_a_removed_level_value_reads_as_its_replacement(
     err = capsys.readouterr().err.splitlines()
     assert err == [
         (
-            f"ignored: loop.md's `levels.low.{level}` is `owner`, which is gone (#3181): "
+            f"ignored: .gatekeeper.yml's `levels.low.{level}` is `owner`, which is gone (#3181): "
             f"{approvals.OWNER_RENAMED}; read as `approval`"
         )
     ]

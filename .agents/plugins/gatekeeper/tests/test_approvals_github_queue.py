@@ -22,6 +22,7 @@ from approvals_harness import (
     lands,  # noqa: F401
     loop_md,
 )
+from test_approvals import put_policy
 
 RED_AT, AGAIN_AT, PUSHED_LATER, NEW_RED_AT = (
     "2026-10-02T09:00:00Z",
@@ -407,7 +408,7 @@ def test_an_entry_waiting_less_long_with_a_check_suite_or_not_for_checks_is_left
     assert (queue["dequeued"], queue["enqueued"]) == ([], [])
 
 
-SYNC = GITHUB_RULE.replace("```yaml\n", "```yaml\nland:\n  merge_commit_heads:\n    - pr7\n")
+SYNC = f"land:\n  merge_commit_heads:\n    - pr7\n{GITHUB_RULE}"
 
 
 @pytest.mark.parametrize(
@@ -416,7 +417,7 @@ SYNC = GITHUB_RULE.replace("```yaml\n", "```yaml\nland:\n  merge_commit_heads:\n
 def test_a_merge_commit_head_enters_only_a_queue_that_merges_with_merge_commits(
     queue: dict[str, Any], method: str, enqueued: bool
 ) -> None:
-    (queue["work"] / "docs" / "agents" / "loop.md").write_text(SYNC)
+    put_policy(queue["work"], SYNC)
     queue["rules"].queue = method
     queue["opened"](7)
     code, lines = queue["land"]("7")
@@ -433,7 +434,7 @@ def test_a_merge_commit_head_enters_only_a_queue_that_merges_with_merge_commits(
 
 def test_a_queue_base_refuses_a_signed_squash(queue: dict[str, Any]) -> None:
     signed = loop_md("land:\n  signed_squash_to: main\n  allowed_signers: /dev/null\n")
-    (queue["work"] / "docs" / "agents" / "loop.md").write_text(signed)
+    put_policy(queue["work"], signed)
     queue["opened"](7)
     code, lines = queue["land"]("7")
     assert code == 1 and "`land.signed_squash_to`" in lines[-1], lines
@@ -442,7 +443,7 @@ def test_a_queue_base_refuses_a_signed_squash(queue: dict[str, Any]) -> None:
 
 def test_a_policy_naming_the_github_queue_enqueues_as_the_rules_do(queue: dict[str, Any]) -> None:
     """`land.queue: github` on a base whose rules require the queue changes nothing: the PR is enqueued at its head."""
-    (queue["work"] / "docs" / "agents" / "loop.md").write_text(loop_md("land:\n  queue: github\n"))
+    put_policy(queue["work"], loop_md("land:\n  queue: github\n"))
     head = queue["opened"](7)
     assert queue["land"]("7") == (0, [f"PR #7 enqueued at {head}, position 1"])
     assert (queue["enqueued"], queue["merged"]()) == ([(7, head)], [])
@@ -453,7 +454,7 @@ def test_a_policy_naming_the_github_queue_is_refused_on_a_base_without_one(
 ) -> None:
     """Rules with no `merge_queue` rule would have land merge the PR itself while the policy claims GitHub's queue."""
     queue["rules"] = approvals.github.Required({"qualify"})
-    (queue["work"] / "docs" / "agents" / "loop.md").write_text(loop_md("land:\n  queue: github\n"))
+    put_policy(queue["work"], loop_md("land:\n  queue: github\n"))
     queue["opened"](7)
     code, lines = queue["land"]("7")
     assert code == 1, lines

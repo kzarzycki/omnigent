@@ -53,8 +53,9 @@ if [ "${GH_QUOTA_LOGGED:-}" != "$$" ]; then {
 	grand=${parent%%[!0-9 ]*}
 	# a token in the parent command is masked before the cut, so a cut never leaves part of one
 	mask() { sed -E 's/([Tt][Oo][Kk][Ee][Nn]=)[^ ]+/\1***/g; s/[0-9a-f]{40}/***/g'; }
-	# and each path cut to its file name first, so a long interpreter path never cuts off the script's name
-	short() { sed -E 's#(^| )[^ ]*/([^ /]+)#\1\2#g'; }
+	# and each path cut to its file name first, so a long interpreter path never cuts off the script's name; macOS's
+	# framework Python re-execs itself as .../Python.app/Contents/MacOS/Python, logged as python3 as on Linux
+	short() { sed -E 's#(^| )[^ ]*/Python\.app/Contents/MacOS/Python( |$)#\1python3\2#g; s#(^| )[^ ]*/([^ /]+)#\1\2#g'; }
 	parent=$(printf '%s' "${parent#"$grand"}" | mask | short | cut -c1-200)
 	# a shell running gh says little: name the command that ran the shell too
 	case $parent in

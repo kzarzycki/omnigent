@@ -48,10 +48,11 @@ def test_the_given_link_wins_over_the_server_variables(monkeypatch: pytest.Monke
     assert approvals.session_link() == LINK
 
 
-def test_a_malformed_given_link_falls_back_to_the_server_variables(
+def test_a_malformed_given_link_names_no_session_whatever_the_server_variables_hold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The runner's primary session is never read, so a malformed link is no session at all (#4287)."""
     monkeypatch.setenv("RUNNER_SERVER_URL", "https://a.test")
     monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "root")
     monkeypatch.setenv("OMNIGENT_SESSION_LINK", "https://example.test/c/id?token=abc")
-    assert approvals.session_link() == "https://a.test/c/root"
+    assert approvals.session_link() is None

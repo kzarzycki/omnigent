@@ -12,6 +12,7 @@ from approvals_harness import (
     gatekeeper_md,
     git_in,
 )
+from test_approvals import put_policy
 
 OLD = gatekeeper_md("loop:\n  gate: mise run check\n")
 NEW = gatekeeper_md(
@@ -40,9 +41,9 @@ def checkout(repo: Path) -> None:
 
 
 def policy(repo: Path, text: str, message: str) -> str:
-    agents = repo / "docs" / "agents"
+    agents = repo
     agents.mkdir(parents=True, exist_ok=True)
-    (agents / "gatekeeper.md").write_text(text)
+    put_policy(agents, text)
     git_in(repo, "add", "-A")
     git_in(repo, "commit", "-qm", message)
     return git_in(repo, "rev-parse", "HEAD").strip()
@@ -65,7 +66,7 @@ def test_a_checkout_behind_its_base_gates_under_the_bases_steps(
     monkeypatch.chdir(repo)
     assert [step["name"] for step in approvals.gate_plan()] == ["lint", "unit"]
     assert capsys.readouterr().err == (
-        f"approvals.py: docs/agents/gatekeeper.md in the working tree (at {old}) differs from origin/main's"
+        f"approvals.py: .gatekeeper.yml in the working tree (at {old}) differs from origin/main's"
         f" (at {new}): using origin/main's\n"
     )
     approvals.gate_plan()
@@ -78,7 +79,7 @@ def test_a_checkout_without_origin_reads_the_working_tree_and_says_so(
     repo = tmp_path / "repo"
     checkout(repo)
     policy(repo, OLD, "one gate")
-    (repo / "docs" / "agents" / "gatekeeper.md").write_text(NEW)  # uncommitted, and still read
+    put_policy(repo, NEW)  # uncommitted, and still read
     monkeypatch.chdir(repo)
     assert [step["name"] for step in approvals.gate_plan()] == ["lint", "unit"]
     assert capsys.readouterr().err == UNBASED

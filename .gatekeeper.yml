@@ -1,8 +1,5 @@
 # The gatekeeper's policy (the gatekeeper skill's policy.md has every key), read from origin/mine.
 # Why each setting is what it is, and how to undo it: .agents/loop.md, Approvals.
-# Until the pack pin in apm.yml passes engineering-v0.37.44, the pinned pack still reads
-# docs/agents/gatekeeper.md, docs/agents/loop.md and docs/agents/issue-tracker.md; their values must equal
-# these (.claude/skills/cloud-dev/legacy-policy-test.py), and the pack bump deletes them.
 
 spec:
   auto:
@@ -10,7 +7,6 @@ spec:
         - mise.toml
         - .agents/loop.md
         - .agents/loop.yml
-        - docs/agents/loop.md
         - AGENTS.md
         - CLAUDE.md
         - .claude/skills/cloud-dev/**

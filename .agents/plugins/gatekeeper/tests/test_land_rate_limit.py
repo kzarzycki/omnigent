@@ -252,13 +252,14 @@ def test_the_waits_status_reads_go_through_rest(monkeypatch: pytest.MonkeyPatch)
         "merged": True,
         "mergeable": None,
         "base": {"ref": "main"},
-        "head": {"sha": "abc"},
+        "head": {"ref": "feat", "sha": "abc"},
     }
     monkeypatch.setattr(github, "gh", lambda *args, **_k: asked.append(args) or json.dumps(found))
     assert github.pull_status(7) == {
         "number": 7,
         "state": "MERGED",
         "baseRefName": "main",
+        "headRefName": "feat",
         "headRefOid": "abc",
         "mergeable": "UNKNOWN",
     }
