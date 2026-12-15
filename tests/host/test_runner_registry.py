@@ -865,6 +865,43 @@ def test_claim_adopts_released_sibling_remote_runners_and_syncs_watchdog(
     assert not old_path.exists()
 
 
+def test_sibling_registry_synced_on_remove_pid_and_clear(tmp_path: Path, spawn_process) -> None:
+    """``remove_pid`` and ``clear`` sync adopted sibling ``.runners`` files and unlink them."""
+    old_path = runner_registry.runner_registry_path("https://old.example.com", base_dir=tmp_path)
+    new_path = runner_registry.runner_registry_path("https://new.example.com", base_dir=tmp_path)
+    old_daemon, r1, r2 = spawn_process(), spawn_process(), spawn_process()
+    owner = RegistryOwner(
+        pid=old_daemon.pid,
+        started_at=process_start_stamp(old_daemon.pid) or 0.0,
+        released=True,
+        boot_id=current_boot_id(),
+        host_id="host-1",
+        server_url="https://old.example.com",
+    )
+    _end(old_daemon)
+    e1 = _runner("runner-1", r1, tmp_path / "r1.log")
+    e2 = _runner("runner-2", r2, tmp_path / "r2.log")
+    _write(old_path, owner, e1, e2)
+
+    registry = RunnerRegistry(
+        new_path,
+        host_id="host-1",
+        server_url="https://new.example.com",
+        adopt_other_targets=True,
+    )
+    assert {entry.runner_id for entry in registry.claim()} == {"runner-1", "runner-2"}
+
+    # remove_pid removes the entry from old_path while keeping the remaining runner.
+    registry.remove_pid(r1.pid)
+    assert old_path.exists()
+    assert next_owner(old_path, "runner-1") is False
+    assert isinstance(next_owner(old_path, "runner-2"), tuple)
+
+    # clear removes all remaining entries and unlinks old_path.
+    registry.clear()
+    assert not old_path.exists()
+
+
 def test_claim_respects_local_remote_and_host_id_boundaries(tmp_path: Path, spawn_process) -> None:
     """Cross-target claim never crosses local/remote or mismatched host_id boundaries."""
     local_path = runner_registry.runner_registry_path("local", base_dir=tmp_path)
