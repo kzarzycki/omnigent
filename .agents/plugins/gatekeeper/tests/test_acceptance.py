@@ -88,6 +88,18 @@ def test_a_check_runs_from_the_repo_root_even_from_a_subfolder(repo: Path) -> No
     assert verdicts(result.stdout) == ["PASS acceptance/7/root.sh"]
 
 
+def test_a_check_another_issue_owns_runs_through_a_symlink(repo: Path) -> None:
+    """An issue reuses a slow check another issue owns by linking it into its own folder (#3836)."""
+    check(repo, "acceptance/186/01-shared.sh", PASSING)
+    (repo / "acceptance" / "197").mkdir()
+    (repo / "acceptance" / "197" / "01-shared.sh").symlink_to("../186/01-shared.sh")
+
+    result = acceptance(repo, "197")
+
+    assert result.returncode == 0, result
+    assert verdicts(result.stdout) == ["PASS acceptance/197/01-shared.sh"]
+
+
 def test_a_missing_folder_exits_2(repo: Path) -> None:
     check(repo, "acceptance/8/ok.sh", PASSING)
 
@@ -277,17 +289,18 @@ def test_all_with_one_folder_of_no_checks_exits_2_when_the_rest_pass(repo: Path)
     assert verdicts(result.stdout) == ["PASS acceptance/9/ok.sh"]
 
 
-def budget(repo: Path, line: str) -> None:
-    path = repo / "docs" / "agents" / "loop.md"
-    path.parent.mkdir(parents=True)
-    path.write_text(f"# Loop\n\n{line}\n")
+def budget(repo: Path, spec: object, nightly: object) -> None:
+    """The checkout's .gatekeeper.yml with `spec` and `nightly` as its `checks.acceptance.budget`."""
+    (repo / ".gatekeeper.yml").write_text(
+        f"checks:\n  acceptance:\n    budget:\n      spec: {spec}\n      nightly: {nightly}\n"
+    )
 
 
 @pytest.mark.parametrize(("body", "code"), [(PASSING, 0), (FAILING, 1)])
 def test_over_the_spec_budget_prints_a_line_and_exits_on_the_checks(
     repo: Path, body: str, code: int
 ) -> None:
-    budget(repo, "- `Acceptance budget: 0, 90`")
+    budget(repo, 0, 90)
     check(repo, "acceptance/7/check.sh", body)
 
     result = acceptance(repo, "7")
@@ -300,25 +313,26 @@ def test_over_the_spec_budget_prints_a_line_and_exits_on_the_checks(
 def test_all_reads_the_nightly_budget(repo: Path) -> None:
     check(repo, "acceptance/7/ok.sh", PASSING)
 
-    budget(repo, "Acceptance budget: 0, 90")
+    budget(repo, 0, 90)
     assert "OVER BUDGET" not in acceptance(repo, "--all").stdout
     assert "OVER BUDGET" in acceptance(repo, "7").stdout
 
-    (repo / "docs" / "agents" / "loop.md").write_text("Acceptance budget: 90, 0\n")
+    budget(repo, 90, 0)
     over = acceptance(repo, "--all")
     assert over.returncode == 0, over
     assert "> 0 min, the nightly budget" in over.stdout
 
 
-def test_a_malformed_budget_line_is_reported_and_the_defaults_apply(repo: Path) -> None:
-    budget(repo, "Acceptance budget: soon")
+def test_a_malformed_budget_stops_the_run_naming_the_key(repo: Path) -> None:
+    budget(repo, "soon", 90)
     check(repo, "acceptance/7/ok.sh", PASSING)
 
     result = acceptance(repo, "7")
 
-    assert result.returncode == 0, result
-    assert "is not `<spec minutes>, <nightly minutes>`" in result.stderr
-    assert "OVER BUDGET" not in result.stdout
+    assert result.returncode == 1, result
+    assert "acceptance: .gatekeeper.yml: " in result.stderr
+    assert "checks.acceptance.budget.spec" in result.stderr
+    assert verdicts(result.stdout) == []
 
 
 def test_an_issue_that_is_not_a_number_is_a_usage_error(repo: Path) -> None:
@@ -337,7 +351,7 @@ def flat(name: str) -> str:
 
 def test_skill_states_the_acceptance_lines_and_names_the_runner() -> None:
     skill = flat("references/check-rules.md")
-    assert "`Acceptance tests: <command>`" in skill
-    assert "`Acceptance budget: <spec minutes>, <nightly minutes>`" in skill
+    assert "`.gatekeeper.yml`'s optional `checks.acceptance.tests: <command>`" in skill
+    assert "the minutes of `checks.acceptance.budget` (`spec`, `nightly`)" in skill
     assert "`uv run <gatekeeper>/scripts/acceptance.py <issue>`" in skill
     assert "`acceptance/<issue>/`" in skill

@@ -15,8 +15,9 @@ LINK = f"{SERVER}/c/{LEAD}"
 
 @pytest.fixture
 def omnigent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RUNNER_SERVER_URL", f"{SERVER}/")
-    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", LEAD)
+    monkeypatch.setenv(
+        "OMNIGENT_SESSION_LINK", f"{SERVER}/c/{LEAD}"
+    )  # never the runner's primary session (#4287)
 
 
 @pytest.fixture
@@ -77,8 +78,7 @@ def test_check_build_exits_1_when_the_record_cannot_be_written(
 def test_a_run_with_no_session_writes_no_record_and_is_not_refused(
     monkeypatch: pytest.MonkeyPatch, posted: list[tuple[int, str]]
 ) -> None:
-    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
-    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_SESSION_LINK", raising=False)
     assert build(monkeypatch) == 0
     assert owner_notes(posted) == []
 

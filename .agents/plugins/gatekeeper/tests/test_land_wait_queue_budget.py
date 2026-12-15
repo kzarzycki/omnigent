@@ -10,8 +10,7 @@ protection). Reproduced here, it had two causes, both in the old code:
 - inside a round, a refused `api user` read was never kept, so each viewer() asked it again: four times a round here,
   each also reading the viewer's own permission.
 
-On a GitHub-queue base `--wait` no longer waits on the queue at all (#1287: land enqueues and exits, so the queue
-is never polled); the Mergify wait still reads only its queue state (queue_watch, one call a QUEUE_WATCH). A refused login is kept KEPT seconds, and a read refused or rate-limited is not
+On a GitHub-queue base `--wait` enqueues a PR and exits (#1287), but waits out one already in the queue (#4335); the Mergify wait still reads only its queue state (queue_watch, one call a QUEUE_WATCH). A refused login is kept KEPT seconds, and a read refused or rate-limited is not
 asked again inside its round. Driven on the `queue` fake GitHub (test_approvals_github_queue.py), with `gh` faked at
 subprocess.run under the real github.gh(), its quota guard included, and a fake clock.
 """
@@ -306,7 +305,7 @@ def mergify_wait(wait: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[
     """`wait` on a base whose rules require `qualify` and no GitHub merge queue, the policy naming Mergify."""
     rules = approvals.github.Required({"qualify"})
     monkeypatch.setattr(approvals, "required_checks", lambda _base: rules)
-    loop = wait["work"] / "docs" / "agents" / "loop.md"
+    loop = wait["work"] / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", "queue: mergify\n"))
     return wait
 
@@ -385,13 +384,43 @@ def test_wait_on_a_github_queue_base_enqueues_and_exits_without_polling(
     assert wait["pulls"][7]["mergeQueueEntry"]  # in the queue when it exits
 
 
-def test_wait_on_a_pr_already_in_the_queue_says_so_and_exits_0_at_once(
+def test_wait_on_a_pr_already_in_the_queue_waits_until_the_queue_merges_it(
+    wait: dict[str, Any],
+) -> None:
+    """#4335: a wait on a queued PR exits with its merge, never the 0 of a PR still queued."""
+    head = wait["queued"]()
+    wait["at"](600, lambda: wait["queue_merge"](7))
+    code, lines = wait["land"]("7", "--wait")
+    assert code == 0 and lines[0] == f"PR #7 is in the merge queue at {head}, position 1", lines
+    assert "PR #7 is merged" in lines
+    assert 600 <= wait["now"] <= 600 + approvals.QUEUE_WATCH + approvals.POLL
+    assert wait["enqueued"] == [(7, head)]
+
+
+def test_wait_on_a_queued_pr_ends_when_the_queue_drops_it_and_reads_the_removal(
     wait: dict[str, Any],
 ) -> None:
     head = wait["queued"]()
+
+    def dropped() -> None:
+        wait["remove"](7, approvals.FAILED_CHECKS, at="2026-10-02T12:00:00Z", group="g1")
+        red_group(wait, "g1", 440)
+
+    wait["at"](300, dropped)
     code, lines = wait["land"]("7", "--wait")
+    assert code == 0, lines
+    assert 300 <= wait["now"] <= 300 + approvals.QUEUE_WATCH + approvals.POLL
+    assert wait["enqueued"] == [
+        (7, head),
+        (7, head),
+    ]  # the round read the red and enqueued it once more
+
+
+def test_a_plain_land_on_a_queued_pr_still_exits_0_at_once(wait: dict[str, Any]) -> None:
+    head = wait["queued"]()
+    code, lines = wait["land"]("7")
     assert code == 0 and lines[:1] == [f"PR #7 is in the merge queue at {head}, position 1"], lines
-    assert wait["now"] == 0 and polls(wait) == [] and wait["enqueued"] == [(7, head)]
+    assert wait["now"] == 0 and polls(wait) == []
 
 
 def test_wait_reconciles_a_removed_entry_once_with_a_comment_and_one_enqueue_then_drafts(

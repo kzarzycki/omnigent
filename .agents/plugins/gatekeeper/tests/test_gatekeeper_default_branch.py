@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from approvals_harness import approvals
+from test_approvals import put_policy
 
 events = approvals.loop_events
 
@@ -27,7 +28,7 @@ def test_the_recorded_origin_head_answers_only_when_origin_cant_be_reached(stale
 def test_the_policy_is_read_from_the_branch_origin_names(
     stale_head: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`check setup` and every other policy read: the base's gatekeeper.md, origin/trunk's, not the stale main's."""
+    """`check setup` and every other policy read: the base's .gatekeeper.yml, origin/trunk's, not the stale main's."""
     monkeypatch.chdir(stale_head.repo)
     monkeypatch.setattr(approvals, "one_repo", lambda: None)
     tip = stale_head.git(stale_head.repo, "rev-parse", "origin/trunk").strip()
@@ -71,10 +72,9 @@ def test_the_forge_remote_setting_is_read_from_the_branch_origin_names(
     stale_head: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, seed = stale_head.repo, stale_head.origin.parent / "seed"
-    (seed / "docs" / "agents" / "gatekeeper.md").write_text(
-        "# Gatekeeper\n\n## Policy\n\n```yaml\nloop:\n  gate: echo trunk\n  forge_remote: fork\n```\n"
-    )
-    stale_head.git(seed, "commit", "-qam", "names the fork")
+    put_policy(seed, "checks:\n  gate: echo trunk\nloop:\n  forge_remote: fork\n")
+    stale_head.git(seed, "add", ".gatekeeper.yml")
+    stale_head.git(seed, "commit", "-qm", "names the fork")
     stale_head.git(seed, "push", "-q", str(stale_head.origin), "trunk")
     stale_head.git(repo, "fetch", "-q", "origin")
     stale_head.git(repo, "remote", "add", "fork", str(stale_head.origin))

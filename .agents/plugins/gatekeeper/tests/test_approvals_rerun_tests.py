@@ -15,8 +15,9 @@ from approvals_harness import (
     approvals,
     git_in,
 )
+from test_approvals import put_policy
 
-# a selector: the tests a change affects since the base it reads from GATE_BASE (or the variable `Gate base:` names), none
+# a selector: the tests a change affects since the base it reads from GATE_BASE (or the variable `checks.gate_base` names), none
 # for a docs-only change; it logs what it selected and runs
 SELECTOR = """import os, pathlib, subprocess, sys
 var = sys.argv[1] if len(sys.argv) > 1 else "GATE_BASE"
@@ -35,7 +36,7 @@ echo "mise $* base=${GATE_BASE:-unset}" >> "$(dirname "$0")/ran.log"
 
 @pytest.fixture
 def worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """A clone of an origin holding `main`, on a branch of its own, with loop.md's text settable and a fake `mise`
+    """A clone of an origin holding `main`, on a branch of its own, with .gatekeeper.yml's text settable and a fake `mise`
     on the path. `ran()` lists what the selector and `mise` logged; `commit(path, text)` commits a file."""
     origin, repo = tmp_path / "origin.git", tmp_path / "repo"
     git_in(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
@@ -43,7 +44,7 @@ def worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     git_in(repo, "config", "user.email", "loop@example.com")
     git_in(repo, "config", "user.name", "loop")
     git_in(repo, "checkout", "-q", "-b", "main")
-    (repo / "docs" / "agents").mkdir(parents=True)
+    repo.mkdir(parents=True, exist_ok=True)
     (repo / "app.py").write_text("value = 1\n")
     (repo / "other.py").write_text("other = 1\n")
     git_in(repo, "add", "-A")
@@ -73,9 +74,7 @@ def worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         git_in(repo, "commit", "-qm", path)
 
     def set_loop(text: str) -> None:
-        # git drops the folder on a checkout without loop.md
-        (repo / "docs" / "agents").mkdir(parents=True, exist_ok=True)
-        (repo / "docs" / "agents" / "loop.md").write_text(text)
+        put_policy(repo, text)
 
     return {
         "commit": commit,
@@ -90,7 +89,7 @@ def red_head(worker: dict[str, Any]) -> str:
     """A PR head that changed two files, and the failed-tests file a red run on it wrote: app.py's test failed."""
     worker["commit"]("app.py", "value = 2\n")
     worker["commit"]("other.py", "other = 2\n")
-    worker["set_loop"](f"# Loop\n\nAffected tests: {worker['selector']}\n")
+    worker["set_loop"](f"checks:\n  affected: {worker['selector']}\n")
     git_in(worker["repo"], "add", "-A")
     git_in(worker["repo"], "commit", "-qm", "loop")
     path = worker["repo"].parent / "failed-tests.json"
@@ -183,7 +182,9 @@ def test_a_rerun_that_is_red_again_stays_red(
     worker: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     red_head(worker)
-    worker["set_loop"]("# Loop\n\nAffected tests: false\n")
+    worker["set_loop"](
+        "checks:\n  affected: 'false'\n"
+    )  # quoted: YAML reads a bare false as a boolean
     git_in(worker["repo"], "commit", "-qam", "a red selection")  # the red run's own selection fails
     red = git_in(worker["repo"], "rev-parse", "HEAD").strip()
     code, err = rerun(worker, red, capsys)
@@ -246,21 +247,21 @@ exit 1
 
 
 def red_with_loop(worker: dict[str, Any], loop: str) -> str:
-    """A red head whose own loop.md is `loop`, committed with it, so the red run's selection is that line's."""
+    """A red head whose own .gatekeeper.yml is `loop`, committed with it, so the red run's selection is that line's."""
     red_head(worker)
     worker["set_loop"](loop)
-    git_in(worker["repo"], "commit", "-qam", "the red run's loop.md")
+    git_in(worker["repo"], "commit", "-qam", "the red run's policy")
     return git_in(worker["repo"], "rev-parse", "HEAD").strip()
 
 
 def test_a_rerun_runs_the_red_heads_selection_never_the_bases(
     worker: dict[str, Any], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The base's loop.md names a task the red head lacks (a head behind its base): the rerun is the red run's own
+    """The base's .gatekeeper.yml names a task the red head lacks (a head behind its base): the rerun is the red run's own
     selection, so it runs the red head's command and never the base's (#2275)."""
     repo = worker["repo"]
     git_in(repo, "checkout", "-q", "main")
-    worker["commit"]("docs/agents/loop.md", "# Loop\n\nAffected tests: mise run check-affected\n")
+    worker["commit"](".gatekeeper.yml", "checks:\n  affected: mise run check-affected\n")
     git_in(repo, "push", "-q", "origin", "main")
     git_in(repo, "checkout", "-q", "work")
     # the policy is origin/main's, as on a real PR
@@ -277,7 +278,7 @@ def test_a_rerun_whose_task_mise_lacks_did_not_run(
 ) -> None:
     """mise exits 1 for an unknown task, as for a red test: the rerun ran no test, so it is never red again (#2275)."""
     (worker["repo"].parent / "tools" / "mise").write_text(NO_TASKS)
-    red = red_with_loop(worker, "# Loop\n\nAffected tests: mise run check-affected\n")
+    red = red_with_loop(worker, "checks:\n  affected: mise run check-affected\n")
     code, err = rerun(worker, red, capsys)
     assert code == approvals.DID_NOT_RUN
     assert (
@@ -290,7 +291,7 @@ def test_a_rerun_whose_task_mise_lacks_did_not_run(
 def test_a_selection_that_cannot_start_did_not_run(
     worker: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    red = red_with_loop(worker, "# Loop\n\nAffected tests: /no/such/selector\n")
+    red = red_with_loop(worker, "checks:\n  affected: /no/such/selector\n")
     code, err = rerun(worker, red, capsys)
     assert code == approvals.DID_NOT_RUN
     assert "rerun did not run" in err and "the change caused it" not in err
@@ -299,12 +300,12 @@ def test_a_selection_that_cannot_start_did_not_run(
 def test_a_red_head_with_no_selector_did_not_run(
     worker: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """With no `Affected tests:` line the selection runs nothing and exits 0, which a rerun would read as a flake
+    """With no `checks.affected` the selection runs nothing and exits 0, which a rerun would read as a flake
     that passed: it ran no test, so it says so instead (#2275)."""
-    red = red_with_loop(worker, "# Loop\n")
+    red = red_with_loop(worker, "")
     code, err = rerun(worker, red, capsys)
     assert code == approvals.DID_NOT_RUN
-    assert "names no `Affected tests:` selector" in err and "Flaky" not in err
+    assert "names no `checks.affected` selector" in err and "Flaky" not in err
     assert worker["ran"]() == []
 
 
@@ -320,13 +321,13 @@ sys.exit(code)
 
 
 def red_with_report(worker: dict[str, Any], count: int | str, code: int = 0) -> str:
-    """A red head whose loop.md's selection writes a report of `count` tests to the `Test report:` path and exits
+    """A red head whose .gatekeeper.yml's selection writes a report of `count` tests to the `checks.report` path and exits
     `code`."""
     reporter = worker["repo"].parent / "tools" / "reporter.py"
     reporter.write_text(REPORTER)
     return red_with_loop(
         worker,
-        f"# Loop\n\nAffected tests: {sys.executable} {reporter} {count} {code}\n\nTest report: report.xml\n",
+        f"checks:\n  affected: {sys.executable} {reporter} {count} {code}\n  report: report.xml\n",
     )
 
 
@@ -360,7 +361,7 @@ def test_a_report_an_earlier_run_left_is_never_counted(
 ) -> None:
     """A report from before the rerun shows tests this rerun never ran: it is removed first (#2277)."""
     red = red_with_loop(
-        worker, f"# Loop\n\nAffected tests: {worker['selector']}\n\nTest report: report.xml\n"
+        worker, f"checks:\n  affected: {worker['selector']}\n  report: report.xml\n"
     )
     (worker["repo"] / "report.xml").write_text(
         '<testsuite><testcase classname="a" name="b"/></testsuite>'

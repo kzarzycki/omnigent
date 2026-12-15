@@ -91,6 +91,10 @@ class Refused(Exception):
     """A post refused, or a call that failed: the message says why, and nothing was posted."""
 
 
+class NotFound(Refused):
+    """GitHub returned HTTP 404 for the requested resource."""
+
+
 class Usage(Exception):
     """A usage or git error: exit 2."""
 
@@ -106,9 +110,11 @@ def gh(*args: str) -> Any:
     """One `gh api` call, its JSON answer parsed."""
     result = subprocess.run(["gh", "api", *args], capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise Refused(
-            f"gh api {' '.join(args)}: {result.stderr.strip() or f'exit {result.returncode}'}"
-        )
+        stderr = result.stderr.strip()
+        msg = f"gh api {' '.join(args)}: {stderr or f'exit {result.returncode}'}"
+        if "HTTP 404" in stderr:
+            raise NotFound(msg)
+        raise Refused(msg)
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
@@ -188,8 +194,13 @@ class GitHub:
         self.issues.setdefault(parent["number"], parent)
         return parent
 
-    def pull(self, number: int) -> dict[str, Any]:
-        return gh(f"repos/{self.repo}/pulls/{number}")
+    def pull(self, number: int, *, tolerate_404: bool = False) -> dict[str, Any] | None:
+        try:
+            return gh(f"repos/{self.repo}/pulls/{number}")
+        except NotFound:
+            if tolerate_404:
+                return None
+            raise
 
     def made(self, sha: str) -> int | None:
         """The PR whose merge made commit `sha`, by GitHub's commit-to-PR lookup."""
@@ -256,9 +267,13 @@ def line(hub: GitHub, sha: str, subject: str, parents: int) -> str:
     short = sha[:SHORT]
     found = SQUASHED.search(subject) or MERGED.match(subject)
     number = int(found.group(1)) if found else hub.made(sha)
-    if number is None:
+    pull = hub.pull(number, tolerate_404=bool(found)) if number is not None else None
+    if pull is None and found:
+        # subject ended in an issue number (not a PR), so fall back to GitHub's commit-to-PR lookup (#1527)
+        number = hub.made(sha)
+        pull = hub.pull(number) if number is not None else None
+    if pull is None or number is None:
         return f"- `{short}` {subject} (no PR: a direct push)"
-    pull = hub.pull(number)
     how = "merge" if parents > 1 else "squash"
     text = f"- #{number} {pull.get('title', '')} ({how} `{short}`)"
     linked = []
@@ -329,7 +344,7 @@ def red(args: argparse.Namespace) -> int:
 # `actions: read`), never local state or an authenticated gh. It writes `skip=true|false` to `GITHUB_OUTPUT` and, with
 # the run that did the work (`Skipped: ... <link>`), to the step summary and the log:
 #   push      skip when a successful run of the same workflow on the merge queue's batch branch tested a commit whose
-#             tree is the tree of `GITHUB_SHA`. The queue is the checkout's `docs/agents/gatekeeper.md` `land.queue`,
+#             tree is the tree of `GITHUB_SHA`. The queue is the checkout's `.gatekeeper.yml` `land.queue`,
 #             read with the gatekeeper's own reader: `mergify` batches are draft PRs on `mergify/merge-queue/*` (a
 #             `pull_request` run), `github` batches are `gh-readonly-queue/*` refs (a `merge_group` run). Unset or
 #             unreadable, both are read: GitHub's queue is chosen by the base's rules, not by the policy, which an

@@ -30,6 +30,7 @@ from test_approvals import (
     POLICY,
     PROJECT,
     PUSHED,
+    REPOSITORY,
     SCRIPTS,
     TEXTED,
     TRACKER,
@@ -61,6 +62,8 @@ from test_approvals import (
     node,
     note,
     pull,
+    put_policy,
+    put_tracker,
     record,
     rest_comment,
     specced,
@@ -86,6 +89,7 @@ AUTOUSE = (
     "merging",
     "reran",
     "green_base",
+    "untracked",
 )
 
 
@@ -103,11 +107,24 @@ def attached(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def pushed(monkeypatch: pytest.MonkeyPatch) -> None:
+def pushed(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     """The head was pushed at PUSHED, before the PR's labels were added (LABELED), and the directory a test runs in
-    is the checkout's root; a test says otherwise."""
+    is the checkout's root; a test says otherwise. The machine is the test's own, standalone: its
+    ~/.agents/loop.local.yml (approvals.machine_file(), absent until a test writes it) and ~/.omnigent/config.yaml
+    (absent) live in a fresh folder, never the live home's, so a host's capabilities or its Omnigent server never
+    change what a test checks (#4040)."""
+    machine = tmp_path_factory.mktemp("machine")
+    monkeypatch.setattr(approvals, "machine_file", lambda: machine / ".agents" / "loop.local.yml")
+    monkeypatch.setattr(approvals, "omnigent_config", lambda: machine / ".omnigent" / "config.yaml")
+    monkeypatch.delenv(approvals.HOSTS_JSON_VAR, raising=False)
+    monkeypatch.delenv(approvals.OMNIGENT_SERVER_VAR, raising=False)
+    monkeypatch.setattr(approvals, "host_said", set())
     monkeypatch.setattr(approvals, "head_pushed", lambda _pull: PUSHED)
-    monkeypatch.setattr(approvals, "toplevel", Path.cwd)
+    # a test left at the repository's root reads the fixture project's policy, never the live repo's, whose next edit
+    # would change what these tests check
+    monkeypatch.setattr(
+        approvals, "toplevel", lambda: PROJECT if Path.cwd() == REPOSITORY else Path.cwd()
+    )
     monkeypatch.setattr(approvals, "viewer", lambda: "loop")
     monkeypatch.setattr(approvals, "merged_high", lambda _branch: [])
     # the checkout under test is not the one judged against origin/<base>: test_approvals_base_judges.py covers it
@@ -198,6 +215,14 @@ def reran(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def untracked(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every loop PR holds the tracking rules (`Impl:`, an active claim, assignees, tracking_gaps, #4287), instead of
+    the fixtures carrying them; a module of those rules sets `TRACKING = True` and gets the real check."""
+    if not getattr(request.module, "TRACKING", False):
+        monkeypatch.setattr(approvals, "tracking_gaps", lambda _pull, _issues, _loop: [])
+
+
+@pytest.fixture
 def green_base(monkeypatch: pytest.MonkeyPatch) -> None:
     """The base's latest push run is green, instead of read from the forge (red_base, #2565); test_approvals_red_base.py
     puts the real read back."""
@@ -278,6 +303,8 @@ def session_fields(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
     GitHub."""
     calls: list[tuple[Any, ...]] = []
     for name in (
+        "LOOP_SESSION_URL",
+        "OMNIGENT_SESSION_URL",
         "OMNIGENT_RUNNER_PRIMARY_SESSION_ID",
         "OMNIGENT_SESSION_ID",
         "OMNIGENT_SESSION_LINK",
@@ -332,6 +359,7 @@ __all__ = [
     "POLICY",
     "PROJECT",
     "PUSHED",
+    "REPOSITORY",
     "SCRIPTS",
     "TEXTED",
     "TRACKER",
@@ -375,6 +403,8 @@ __all__ = [
     "others_open",
     "pull",
     "pushed",
+    "put_policy",
+    "put_tracker",
     "record",
     "refs",
     "repo_template",
@@ -384,6 +414,7 @@ __all__ = [
     "session_fields",
     "specced",
     "status",
+    "untracked",
     "verdict_on",
     "writers",
 ]

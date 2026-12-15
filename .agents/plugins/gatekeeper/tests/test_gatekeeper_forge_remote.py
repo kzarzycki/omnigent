@@ -1,4 +1,4 @@
-"""gatekeeper.py: the forge's remote is the branch's upstream's, else gatekeeper.md's `forge_remote`, else `origin` (#2710)."""
+"""gatekeeper.py: the forge's remote is the branch's upstream's, else .gatekeeper.yml's `forge_remote`, else `origin` (#2710)."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def test_the_setting_then_origin_are_the_fallbacks(
 def test_a_detached_head_whose_own_policy_names_another_remote_still_uses_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A PR's working-tree gatekeeper.md never picks the remote its base and policy are judged against (#2710)."""
+    """A PR's working-tree .gatekeeper.yml never picks the remote its base and policy are judged against (#2710)."""
     _origin, _fork, repo = two_remotes(tmp_path)
     monkeypatch.chdir(repo)
     policy(
