@@ -48,13 +48,18 @@ from typing import Any, Literal, cast
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation, MessageData
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import is_native_harness
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.permissions import check_session_access
 from omnigent.server.subagent_activity import latest_turn_id
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import SessionSubscription, SubscriptionDelivery
+from omnigent.stores.conversation_store import (
+    MAX_SUBSCRIPTIONS_PER_SESSION,
+    SessionSubscription,
+    SubscriptionDelivery,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -130,6 +135,15 @@ def configure(
     _post_limit = None
     _standing_blocks.clear()
     pending_elicitations.add_elicitation_observer(observe_elicitation)
+
+
+def subscription_limit_error(session_id: str) -> OmnigentError:
+    """The 409 for a session that already watches the most sessions one session can."""
+    return OmnigentError(
+        f"Session {session_id!r} already watches {MAX_SUBSCRIPTIONS_PER_SESSION} "
+        "sessions, the most one session can; unsubscribe from one first.",
+        code=ErrorCode.CONFLICT,
+    )
 
 
 def turn_notice(title: str | None, target_id: str, outcome: str) -> str:
