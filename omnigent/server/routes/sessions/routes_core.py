@@ -1933,6 +1933,26 @@ def register_core_routes(
                     else item
                     for item in body.initial_items
                 ]
+        if body.required_capabilities:
+            # Before any check or write that reads ``host_id`` (the orchestration host
+            # allowlist, the scripted placement policy, workspace validation), so a
+            # picked host is treated exactly as a named one and a refusal leaves no
+            # stored session.
+            from omnigent.server.routes._host_capability_placement import resolve_capability_host
+
+            body = body.model_copy(
+                update={
+                    "host_id": await resolve_capability_host(
+                        required_capabilities=body.required_capabilities,
+                        host_id=body.host_id,
+                        user_id=user_id,
+                        host_store=getattr(request.app.state, "host_store", None),
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        machine_access=machine_access_for(request, user_id),
+                        host_check=await _capability_host_check(request, body),
+                    )
+                }
+            )
         project_placement = None
         if orchestration_source is not None:
             # Recheck source permissions and placement after asynchronous validation.
@@ -2135,6 +2155,22 @@ def register_core_routes(
         # A stored session gets its first input and launch even if the client
         # gives up, so a cancelled request never strands it half-made.
         return await _finish_despite_cancellation(create, name="create-session")
+
+    async def _capability_host_check(
+        request: Request, body: SessionCreateInput
+    ) -> Callable[[Any], None] | None:
+        """The orchestration-host allowlist as a check a picked host must pass, if one is set."""
+        marks = getattr(request.app.state, "orchestration_hosts", None)
+        if marks is None:
+            return None
+        from omnigent.server.orchestration_hosts import check_host_allows_agent
+
+        agent = (
+            await asyncio.to_thread(agent_store.get, body.agent_id)
+            if body.agent_id is not None
+            else None
+        )
+        return lambda host: check_host_allows_agent(marks, host, agent, agent_cache)
 
     async def _create_validated_session(
         request: Request,
