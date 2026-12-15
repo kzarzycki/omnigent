@@ -43,6 +43,11 @@ from typing import IO
 import httpx
 from packaging.version import InvalidVersion, Version
 
+from omnigent.debug_logging import (
+    SESSION_ID_ENV_VAR,
+    SESSION_URL_ENV_VAR,
+    build_session_identity_env,
+)
 from omnigent.git_providers.github import gh_config_dir
 from omnigent.harnesses.diagnostics import (
     MAX_STDERR_RECORD_BYTES,
@@ -314,6 +319,8 @@ def filtered_server_env(
         for name in os.environ.get(_RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
         if name.strip()
     } | forwarded_session_env_names()
+    # The spawn env carries this session's own identity; keep it through the filter.
+    extra_names |= {SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR}
     env: dict[str, str] = {}
     for key, value in os.environ.items():
         if key in _ENV_OPENCODE_DENYLIST:
@@ -434,11 +441,18 @@ class OpenCodeNativeServer:
     @property
     def env(self) -> dict[str, str]:
         """:returns: The launch environment for the server process."""
-        return filtered_server_env(
+        env = filtered_server_env(
             bridge_dir=self.bridge_dir,
             auth_secret=self.auth_secret,
             extra_env=self._extra_env,
         )
+        # This session's own pair, never an inherited (primary's) one, even without a
+        # server URL or with the policy plugin off.
+        identity = build_session_identity_env(self.session_id, os.environ.get("RUNNER_SERVER_URL"))
+        if identity:
+            env.pop(SESSION_URL_ENV_VAR, None)
+            env.update(identity)
+        return env
 
     def build_argv(self) -> list[str]:
         """
