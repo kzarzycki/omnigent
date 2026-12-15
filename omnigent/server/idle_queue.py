@@ -606,6 +606,22 @@ def start_resume() -> None:
     _spawn(resume_after_restart())
 
 
+def cancel_tasks() -> None:
+    """Request cancellation of every background task owned by the idle queue."""
+    for task in list(_tasks):
+        task.cancel()
+
+
+async def shutdown() -> None:
+    """Cancel and await every background task owned by the idle queue."""
+    tasks = list(_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _tasks.clear()
+
+
 async def resume_after_restart() -> None:
     """Find the sessions a restart left holding messages, and deliver to those now idle."""
     store = _store

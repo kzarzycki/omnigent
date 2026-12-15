@@ -3109,6 +3109,11 @@ def create_app(
             with monitor_event_loop():
                 yield
         finally:
+            # Cancel background DB pollers before any shutdown await so short-lived
+            # lifespans never launch unawaited worker-thread queries past teardown.
+            idle_queue.cancel_tasks()
+            turn_wedged_watchdog_task.cancel()
+            subscription_retry_task.cancel()
             if circuit_breaker is not None and get_circuit_breaker() is circuit_breaker:
                 set_circuit_breaker(None)
                 set_session_fence_check(None)
@@ -3155,6 +3160,7 @@ def create_app(
             subscription_retry_task.cancel()
             with suppress(asyncio.CancelledError):
                 await subscription_retry_task
+            await idle_queue.shutdown()
             if harness_refresh_task is not None:
                 harness_refresh_task.cancel()
                 with suppress(asyncio.CancelledError):
