@@ -21,6 +21,10 @@ from omnigent.tools.base import Tool
 
 # How far back sys_user_inbox_list reads, so the agent sees what it already posted.
 USER_INBOX_LIST_WINDOW_DAYS = 30
+# Statuses an Inbox item can be in, as the server's ``status`` filter takes them.
+USER_INBOX_STATUSES = ("unread", "read", "done", "dismissed")
+# Most items one sys_user_inbox_list call returns: three server pages of 100.
+USER_INBOX_LIST_MAX_ITEMS = 300
 
 
 class SysUserInboxPostTool(Tool):
@@ -167,7 +171,8 @@ class SysUserInboxListTool(Tool):
             "every status, with each item's topic and how the user responded: read, done (an "
             "action taken, or already done), or a Dismiss reason (useful, not relevant, "
             "incorrect, not now). Use it before posting to avoid repeats and to learn what the "
-            "user wants."
+            "user wants. Pass status (e.g. 'unread') to list only items in those statuses "
+            "and limit to cap how many of the newest items come back."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -179,7 +184,37 @@ class SysUserInboxListTool(Tool):
                 "description": self.description(),
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "status": {
+                            "description": (
+                                "Optional: list only items in this status, or any of these "
+                                "statuses, e.g. 'unread' or ['unread', 'read']. Defaults to "
+                                "every status."
+                            ),
+                            "anyOf": [
+                                {"type": "string", "enum": list(USER_INBOX_STATUSES)},
+                                {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string",
+                                        "enum": list(USER_INBOX_STATUSES),
+                                    },
+                                    "minItems": 1,
+                                    "uniqueItems": True,
+                                },
+                            ],
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": USER_INBOX_LIST_MAX_ITEMS,
+                            "description": (
+                                "Optional: return at most this many of the newest matching "
+                                f"items (1-{USER_INBOX_LIST_MAX_ITEMS}). Defaults to every "
+                                "item in the window, up to that cap."
+                            ),
+                        },
+                    },
                     "required": [],
                     "additionalProperties": False,
                 },
