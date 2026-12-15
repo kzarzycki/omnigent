@@ -13,6 +13,7 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.server import idle_queue
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import (
     FEATURES_ENV_VAR,
@@ -120,6 +121,69 @@ async def test_private_sender_can_message_shared_receiver(
     store = SqlAlchemyConversationStore(db_uri)
     assert store.get_conversation(target["id"]).parent_conversation_id is None
     assert store.get_conversation(source["id"]).parent_conversation_id is None
+
+
+async def _peer_status(client, session_id, status, turn):
+    data = {"status": status, "response_id": turn}
+    if status == "idle":
+        data["turn_completed"] = True
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_session_status", "data": data},
+    )
+    assert response.status_code == 202, response.text
+    await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
+
+
+async def _send_with_delivery(client, source, target, message, **extra):
+    return json.loads(
+        await execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps({"session_id": target["id"], "message": message, **extra}),
+            server_client=client,
+            conversation_id=source["id"],
+        )
+    )
+
+
+async def test_peer_message_queue_on_idle_is_held_until_the_target_turn_ends(auth_client, peers):
+    source, target, captured = peers
+    await _peer_status(auth_client, target["id"], "running", "t1")
+
+    held = await _send_with_delivery(
+        auth_client, source, target, "Wake up", delivery="queue_on_idle"
+    )
+
+    assert held["queued"] is True and held["held"] is True, held
+    assert "Wake up" not in json.dumps(captured)
+    await _peer_status(auth_client, target["id"], "idle", "t1")
+    assert sum("Wake up" in json.dumps(post) for post in captured["posts"]) == 1
+    assert (
+        f"[Message from session {source['id']}]"
+        in (await auth_client.get(f"/v1/sessions/{target['id']}/items")).text
+    )
+
+
+@pytest.mark.parametrize("extra", [{}, {"delivery": "steer"}])
+async def test_peer_message_steers_a_busy_target_unless_asked_to_queue(auth_client, peers, extra):
+    source, target, captured = peers
+    await _peer_status(auth_client, target["id"], "running", "t1")
+
+    result = await _send_with_delivery(auth_client, source, target, "Steer now", **extra)
+
+    assert result["queued"] is True and "held" not in result, result
+    assert "Steer now" in json.dumps(captured)
+
+
+async def test_peer_message_queue_on_idle_reaches_an_idle_target_at_once(auth_client, peers):
+    source, target, captured = peers
+
+    result = await _send_with_delivery(
+        auth_client, source, target, "Right away", delivery="queue_on_idle"
+    )
+
+    assert result["queued"] is True and "held" not in result, result
+    assert "Right away" in json.dumps(captured)
 
 
 async def test_message_long_enough_for_automation_instructions_is_delivered(auth_client, peers):

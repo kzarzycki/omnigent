@@ -2224,6 +2224,93 @@ async def test_a_subscription_notice_relaunches_a_stopped_subscriber(
     assert launch_frame is not None, "the notice must relaunch the subscriber's runner"
 
 
+async def _message_to_a_stopped_session(
+    client: httpx.AsyncClient, comm: ApplicationCommunicator, session_id: str, *, text: str
+) -> asyncio.Task[httpx.Response]:
+    from omnigent.runtime import set_runner_client
+
+    set_runner_client(None)
+    return asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "delivery": "queue_on_idle",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            },
+        )
+    )
+
+
+async def test_a_queue_on_idle_message_relaunches_an_idle_reaped_host_session(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An idle session with no runner gets its runner relaunched at once for the message."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+
+    post_task = await _message_to_a_stopped_session(client, comm, session_id, text="wake")
+    try:
+        launch_frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+    finally:
+        post_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await post_task
+
+    assert launch_frame is not None, "an idle session's queue_on_idle message must relaunch it"
+    assert launch_frame.workspace == _WORKSPACE
+
+
+async def test_a_held_message_relaunches_an_idle_reaped_host_session_once_its_turn_ends(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message held behind a running turn relaunches the reaped runner when that turn ends."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import idle_queue
+    from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+
+    async def report(status: str, turn: str) -> None:
+        data: dict[str, Any] = {"status": status, "response_id": turn}
+        if status == "idle":
+            data["turn_completed"] = True
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_session_status", "data": data},
+        )
+        assert response.status_code == 202, response.text
+
+    await report("running", "t1")
+    held = await _message_to_a_stopped_session(client, comm, session_id, text="wake")
+    response = await held
+    assert response.json().get("held") is True, response.text
+
+    set_runner_client(None)
+    await report("idle", "t1")
+    try:
+        launch_frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+    finally:
+        for task in list(idle_queue._tasks):
+            task.cancel()
+        await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
+
+    assert launch_frame is not None, (
+        "ending the turn must relaunch the runner for the held message"
+    )
+
+
 @pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
 @pytest.mark.parametrize("liveness_source", ["missing", "local", "sibling"])
 async def test_message_relaunch_classifies_replacement_runner_liveness(
@@ -3511,7 +3598,8 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
-        :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
+        :param sid: Session id being routed, e.g.
+            ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.  # pragma: allowlist secret
         :param router: Real app runner router (unused in this staged
             resolver).
         :returns: ``None`` first, then the fake runner client.
@@ -3743,7 +3831,7 @@ async def test_relaunch_posts_session_init_before_forwarding_message(
         """Return the fake runner after the relaunch helper runs.
 
         :param session_id_arg: Session id being routed, e.g.
-            ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
+            ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.  # pragma: allowlist secret
         :param runner_router_arg: Real app runner router (unused here).
         :param tunnel_registry_arg: Real app tunnel registry (unused here).
         :param runner_id: Relaunched runner id expected to connect.
