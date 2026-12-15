@@ -632,13 +632,7 @@ def creation_body(
             control_event({"subtype": "set_permission_mode", "mode": src["permission_mode"]})
         )
     settings: dict = json.loads(NO_ATTRIBUTION_SETTINGS)
-    session_env = {
-        key: value
-        for key in ("OMNIGENT_SESSION_ID", "OMNIGENT_SESSION_URL")
-        if (value := os.environ.get(key))
-    }
-    if session_env:
-        settings["env"] = session_env
+    # No `settings["env"]`: the Sessions API rejects it (HTTP 400, #3417).
     events.append(control_event({"subtype": "apply_flag_settings", "settings": settings}))
     events.append(
         {
@@ -673,13 +667,20 @@ def create_cloud_session(
     `resolve_source`); what it leaves out comes from *cwd*'s checkout.
     """
     src = resolve_source(cwd, source)
+    doing = "could not create the cloud session"
     try:
         reply = call_api("/v1/code/sessions", creation_body(text, src, model, effort))
     except urllib.error.HTTPError as exc:
+        message = describe_api_error(exc, doing)  # reads the API's error body once
         if exc.code not in FALLBACK_STATUSES:
-            raise
-        log(f"POST /v1/code/sessions answered {exc.code}; trying /v1/sessions")
-        reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
+            raise RuntimeError(message) from exc
+        log(f"POST /v1/code/sessions failed ({message}); trying /v1/sessions")
+        try:
+            reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc2:
+            raise RuntimeError(describe_api_error(exc2, doing)) from exc2
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(describe_api_error(exc, doing)) from exc
     session_id = str(reply.get("id") or (reply.get("session") or {}).get("id") or "")
     if not SESSION_ID_RE.fullmatch(session_id):
         raise RuntimeError(f"the sessions API created no session id: {json.dumps(reply)[:300]}")
@@ -748,8 +749,7 @@ class McpProxy:
         if self.proc is not None and self.proc.poll() is None:
             return
         # os.environ already carries this session's OMNIGENT_SESSION_ID / OMNIGENT_SESSION_URL
-        # (the ACP executor's clean_agent_env stamps them), so the local MCP proxy sees them,
-        # while creation_body forwards them into the cloud VM via apply_flag_settings.env.
+        # (the ACP executor's clean_agent_env stamps them), so the local MCP proxy inherits them.
         env = {**os.environ, **{e["name"]: e["value"] for e in self.spec.get("env") or []}}
         with _spawn_lock:
             if _shutting_down.is_set():
@@ -2622,16 +2622,13 @@ def check_direct_creation(work: Path) -> None:
             "settings": json.loads(NO_ATTRIBUTION_SETTINGS),
         }
         assert user["type"] == "user" and user["message"] == {"role": "user", "content": "do it"}
-        assert "env" not in attribution["request"]["settings"]  # no identity set: no env key
-        # With the session's identity set, the cloud VM's settings carry both variables.
+        assert "env" not in attribution["request"]["settings"]
+        # The identity variables never go into apply_flag_settings: the API answers 400 (#3417).
         os.environ["OMNIGENT_SESSION_ID"] = "c" * 32
         os.environ["OMNIGENT_SESSION_URL"] = "https://omnigent.example.com/c/" + "c" * 32
         with_env = creation_body("x", named, None, None)["events"][1]["payload"]["request"]
         assert with_env["subtype"] == "apply_flag_settings"
-        assert with_env["settings"]["env"] == {
-            "OMNIGENT_SESSION_ID": "c" * 32,
-            "OMNIGENT_SESSION_URL": "https://omnigent.example.com/c/" + "c" * 32,
-        }
+        assert with_env["settings"] == json.loads(NO_ATTRIBUTION_SETTINGS)
         del os.environ["OMNIGENT_SESSION_ID"], os.environ["OMNIGENT_SESSION_URL"]
         # A new branch push does not reuse; an unknown mode sends no mode event.
         body = creation_body(
@@ -2684,8 +2681,21 @@ def check_direct_creation(work: Path) -> None:
         try:
             create_cloud_session("hi", str(repo))
             raise AssertionError("a 500 fell back")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 500
+        except RuntimeError as exc:
+            assert "HTTP 500" in str(exc), exc
+
+        # The API's own error message reaches the caller, from either endpoint.
+        def api_error(path, _body=None, _method=None):
+            msg = json.dumps({"error": {"message": f"bad {path}"}}).encode()
+            raise urllib.error.HTTPError(path, 400, "no", {}, io.BytesIO(msg))
+
+        globals()["call_api"] = api_error
+        try:
+            create_cloud_session("hi", str(repo))
+            raise AssertionError("a 400 on both endpoints was accepted")
+        except RuntimeError as exc:
+            assert "HTTP 400" in str(exc) and "bad /v1/sessions" in str(exc), exc
+        globals()["call_api"] = fake_api
         # A reply with no session id is an error naming the reply.
         fail.clear()
         globals()["call_api"] = lambda *_a, **_k: {"oops": 1}
