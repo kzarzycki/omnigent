@@ -24,7 +24,7 @@ def open_pr(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(
         approvals,
         "open_pulls",
-        lambda: [{"number": 7, "headRefName": "feat/x", "baseRefName": "main"}],
+        lambda: [{"number": 7, "headRefName": "feat/x", "headRefOid": HEAD, "baseRefName": "main"}],
     )
     monkeypatch.setattr(
         approvals, "pull_status", lambda _n: {"headRefOid": HEAD, "baseRefName": "main"}
@@ -120,7 +120,7 @@ def test_a_refused_record_run_names_the_host_command(
     record = refs[approvals.record_name(TREE, approvals.gate()[0])]
     approvals.publish(HEAD, {**record, "published": True})
     out = capsys.readouterr().out
-    assert "write-pending" in out
+    assert "write-pending <PR>" in out
     assert "the record is on origin" in out
 
 
@@ -155,4 +155,4 @@ def test_an_unreachable_origin_is_said_and_leaves_the_rest_of_the_run(
 
     monkeypatch.setattr(approvals.loop_events, "remote_refs", down)
     assert approvals.pending_events("feat/x") == 0
-    assert "not pushed" in capsys.readouterr().err
+    assert "write-pending <PR>` pushes it" in capsys.readouterr().err

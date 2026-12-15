@@ -24,13 +24,13 @@ change touches, it selects the narrowest set it can still name, never nothing fo
   says `0 selected: non-product`. The task then runs no test, since pytest with no target runs the whole suite.
 - A selection over half the test files runs as picked: only the nightly runs the whole suite.
 
-In a merge queue's check (`GATE_IN_QUEUE=1`), under gatekeeper.md's `select.build_inputs_in_queue: floor` (the
+In a merge queue's check (`GATE_IN_QUEUE=1`), under .gatekeeper.yml's `select.build_inputs_in_queue: floor` (the
 default), a build input adds nothing itself, and a changed `uv.lock` selects the test files that import a package
 whose version moved; under `full` it selects the whole suite, as outside the queue.
 
 The rules, each with its default:
 
-- docs/agents/gatekeeper.md, the `select:` block of its `## Policy`, keys the pack's gatekeeper also reads and
+- .gatekeeper.yml, its `select:` section, keys the pack's gatekeeper also reads and
   checks: `build_inputs` (default pyproject.toml, uv.lock and the root conftest.py) and `non_product` (added to
   docs/*, *CHANGELOG.md, .agents/* and .claude/*; a glob starting with `/` matches from the root, its `*` crossing
   no `/`; any other is fnmatch's, whose `*` crosses `/`).
@@ -64,7 +64,7 @@ try:
 except ImportError:  # Python 3.10: pytest installs tomli there
     import tomli as tomllib  # type: ignore[no-redef]
 
-POLICY = Path("docs/agents/gatekeeper.md")
+POLICY = Path(".gatekeeper.yml")
 PYPROJECT = Path("pyproject.toml")
 # the runner's config, the lock and the root conftest: every test reads them
 DEFAULT_BUILD_INPUTS = ("pyproject.toml", "uv.lock", "conftest.py")
@@ -109,24 +109,16 @@ def strings(table: dict[str, Any], key: str, where: str) -> list[str] | None:
 
 
 def policy_select() -> dict[str, Any]:
-    """The `select:` section of gatekeeper.md's `## Policy` YAML block; {} without the file, block or section."""
+    """The `select:` section of .gatekeeper.yml; {} without the file or section."""
     if not POLICY.is_file():
         return {}
     try:
         import yaml
     except ImportError:
         raise SystemExit(
-            "affected-tests: reading docs/agents/gatekeeper.md needs PyYAML: run it with `uv run --with PyYAML`"
+            "affected-tests: reading .gatekeeper.yml needs PyYAML: run it with `uv run --with PyYAML`"
         ) from None
-    policy = re.search(
-        r"^## Policy[ \t]*\n(.*?)(?=^## |\Z)", POLICY.read_text(), re.DOTALL | re.MULTILINE
-    )
-    block = (
-        re.search(r"^```yaml[ \t]*\n(.*?)^```", policy[1], re.DOTALL | re.MULTILINE)
-        if policy
-        else None
-    )
-    data = yaml.safe_load(block[1]) if block else None
+    data = yaml.safe_load(POLICY.read_text())
     select = data.get("select") if isinstance(data, dict) else None
     return select if isinstance(select, dict) else {}
 
@@ -211,10 +203,10 @@ def under(path: str, root: str) -> bool:
 
 
 def rules() -> Rules:
-    """The selection's rules, from gatekeeper.md's `select`, pyproject.toml's `[tool.affected_tests]` and pytest's own
+    """The selection's rules, from .gatekeeper.yml's `select`, pyproject.toml's `[tool.affected_tests]` and pytest's own
     config, each with the default the module docstring names."""
     select, own, config = policy_select(), own_rules(), pytest_config()
-    where = "docs/agents/gatekeeper.md select:"
+    where = ".gatekeeper.yml select:"
     roots = strings(own, "test_roots", "pyproject.toml [tool.affected_tests]")
     addopts = [*ini_args(config.get("addopts")), *shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))]
     build_inputs = strings(select, "build_inputs", where)

@@ -1,5 +1,5 @@
-"""approvals.py: `check merge` and `land` name the base's failed push run, refuse one that failed before any test
-ran, and say nothing of a green one (#2565)."""
+"""approvals.py: `check merge` and `land` name the base's failed push run as advice (including when its jobs show the
+pipeline down, #4092) and say nothing of a green one (#2565)."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def test_a_green_latest_push_run_says_nothing(monkeypatch: pytest.MonkeyPatch) -
     assert approvals.red_base("main") == ([], [])
 
 
-def test_a_run_that_failed_before_any_test_ran_is_a_refusal(
+def test_a_run_that_failed_before_any_test_ran_is_advice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(approvals, "commit_checks", lambda ref: checks("FAILURE"))
@@ -52,7 +52,44 @@ def test_a_run_that_failed_before_any_test_ran_is_a_refusal(
         approvals, "run_jobs", lambda run: [{"conclusion": "cancelled", "steps": []}]
     )
     advice, refusals = approvals.red_base("main")
-    assert advice == [] and "no test ran" in refusals[0]
+    assert refusals == [] and len(advice) == 1 and "no test ran" in advice[0]
+
+
+def test_skipped_jobs_without_steps_are_not_pipeline_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4135: a run with a failed job plus downstream skipped jobs (no steps) is red, not pipeline down."""
+    monkeypatch.setattr(approvals, "commit_checks", lambda ref: checks("FAILURE"))
+    monkeypatch.setattr(
+        approvals,
+        "run_jobs",
+        lambda run: [
+            {"conclusion": "success", "steps": [{"name": "lint"}]},
+            {"conclusion": "failure", "steps": [{"name": "pytest"}]},
+            {"conclusion": "skipped", "steps": []},
+        ],
+    )
+    assert approvals.pipeline_down(9) is False
+    advice, refusals = approvals.red_base("main")
+    assert refusals == [] and len(advice) == 1
+    assert "main is red" in advice[0] and "no test ran" not in advice[0]
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [{"conclusion": "failure", "steps": []}],
+        [{"conclusion": "failure", "steps": []}, {"conclusion": "skipped", "steps": []}],
+        [{"conclusion": "timed_out", "steps": [{"name": "pytest"}]}],
+        [{"conclusion": "startup_failure", "steps": [{"name": "init"}]}],
+    ],
+)
+def test_non_skipped_broken_or_stepless_jobs_are_still_pipeline_down(
+    monkeypatch: pytest.MonkeyPatch, jobs: list[dict[str, object]]
+) -> None:
+    """#4135: failure with no steps (alone or alongside skipped) and broken conclusions with steps still read as down."""
+    monkeypatch.setattr(approvals, "run_jobs", lambda run: jobs)
+    assert approvals.pipeline_down(9) is True
 
 
 def test_an_unreadable_forge_is_said_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -64,11 +101,16 @@ def test_an_unreadable_forge_is_said_not_swallowed(monkeypatch: pytest.MonkeyPat
     assert refusals == [] and "could not be read" in advice[0]
 
 
-def merge_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+def merge_ready(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    required: set[str] | None = None,
+    pr_checks: tuple[tuple[str, str], ...] = (),
+) -> None:
     in_project(monkeypatch)
-    monkeypatch.setattr(approvals, "required_checks", lambda base: set())
+    monkeypatch.setattr(approvals, "required_checks", lambda base: required or set())
     monkeypatch.setattr(approvals, "project", lambda: (TRACKER, LOOP))
-    pr = pull(reviews=(VERDICT,), checks=(), files=("app.py",))
+    pr = pull(reviews=(VERDICT,), checks=pr_checks, files=("app.py",))
     pr["closingIssuesReferences"]["nodes"] = [approved(1, "area:web", "kind:bug")]
     monkeypatch.setattr(approvals, "pull_request", lambda _n: pr)
 
@@ -82,19 +124,26 @@ def test_check_merge_prints_a_red_base_and_still_passes(
     assert "main is red" in capsys.readouterr().out
 
 
-def test_check_merge_refuses_a_base_that_failed_before_any_test(
+def test_check_merge_prints_a_pipeline_down_base_and_still_passes(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    merge_ready(monkeypatch)
+    merge_ready(monkeypatch, required={"test"}, pr_checks=(("test", "SUCCESS"),))
     monkeypatch.setattr(approvals, "commit_checks", lambda ref: checks("FAILURE"))
     monkeypatch.setattr(
         approvals, "run_jobs", lambda run: [{"conclusion": "cancelled", "steps": []}]
     )
-    assert approvals.main(["check", "merge", "7"]) == 1
+    # Green PR passes check merge while warning that main's pipeline was down
+    assert approvals.main(["check", "merge", "7"]) == 0
     assert "no test ran" in capsys.readouterr().out
 
+    # A PR whose own required check is red is still held (blocking stays on PR checks)
+    merge_ready(monkeypatch, required={"test"}, pr_checks=(("test", "FAILURE"),))
+    assert approvals.main(["check", "merge", "7"]) == approvals.WAITING
+    out = capsys.readouterr().out
+    assert "`test`" in out and "no test ran" in out
 
-def test_land_prints_a_red_base_and_refuses_one_that_failed_before_any_test(
+
+def test_land_prints_a_red_base_and_continues_when_pipeline_down(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(approvals, "commit_checks", lambda ref: checks("FAILURE"))
@@ -109,11 +158,12 @@ def test_land_prints_a_red_base_and_refuses_one_that_failed_before_any_test(
     monkeypatch.setattr(
         approvals, "run_jobs", lambda run: [{"conclusion": "cancelled", "steps": []}]
     )
-    with pytest.raises(approvals.Refused, match="no test ran"):
+    with pytest.raises(RuntimeError, match="past the red-base read"):
         approvals.landing_here([], "main", 0, TRACKER, LOOP, rules={"test"}, ready=False)
+    assert "no test ran" in capsys.readouterr().out
 
 
-def test_a_failed_jobs_read_keeps_the_refusals_already_found(
+def test_a_failed_jobs_read_keeps_the_advice_already_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     both = {
@@ -130,4 +180,6 @@ def test_a_failed_jobs_read_keeps_the_refusals_already_found(
 
     monkeypatch.setattr(approvals, "run_jobs", jobs)
     advice, refusals = approvals.red_base("main")
-    assert "no test ran" in refusals[0] and "could not be read" in advice[0]
+    assert refusals == []
+    assert any("no test ran" in line for line in advice)
+    assert any("could not be read" in line for line in advice)

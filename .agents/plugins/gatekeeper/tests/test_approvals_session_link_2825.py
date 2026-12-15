@@ -1,5 +1,7 @@
 """A PR made under a session carries the session's link (#2825): `claim <issue>` writes it on the issue before any PR
-exists (lead.md step 1 runs it: tests/test_loop_rule_registry.py, claim-issue), and `check session` / `check merge` fail an `Impl:` line that lacks it."""
+exists (lead.md step 1 runs it: tests/test_loop_rule_registry.py, claim-issue), and, where the policy opts into sessions
+(`loop.session_required`, #4287), `check session` / `check merge` fail an `Impl:` line that lacks it; a body with no
+`Impl:` line fails either way."""
 
 from __future__ import annotations
 
@@ -8,7 +10,10 @@ from typing import Any
 
 import pytest
 from approvals_harness import approvals, approved, pull
-from test_approvals import TRACKER, VERDICT, in_project, loop_md
+from test_approvals import TRACKER, in_project, loop_md
+from test_approvals_tracking_fail_closed import issue, tracked
+
+TRACKING = True  # the harness's `untracked` stub leaves this module the real rules (#4287)
 
 SERVER, LEAD = "https://example.test", "0123456789abcdef0123456789abcdef"
 LINK = f"{SERVER}/c/{LEAD}"
@@ -39,26 +44,31 @@ def test_claim_on_an_issue_with_no_pr_writes_the_assigned_record_with_the_sessio
 
 @pytest.mark.parametrize(
     ("body", "fails"),
-    [(WITHOUT_SESSION, True), (WITH_SESSION, False), (NO_IMPL, False)],
+    [(WITHOUT_SESSION, True), (WITH_SESSION, False), (NO_IMPL, True)],
     ids=["no-session-part", "session-part", "no-impl-line"],
 )
-def test_check_session_fails_only_an_impl_line_with_no_session_part(
+def test_check_session_fails_an_impl_line_with_no_session_part_where_sessions_are_required(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     body: str,
     fails: bool,
 ) -> None:
-    pr = pull(body=body)
+    pr = tracked(body)
+    pr["closingIssuesReferences"]["nodes"] = [issue()]
     monkeypatch.setattr(approvals, "pull_request", lambda _n: pr)
     monkeypatch.setattr(approvals, "toplevel", lambda: Path("."))
+    monkeypatch.setattr(approvals, "session_opted_in", lambda _loop: True)
+    monkeypatch.setattr(
+        approvals, "session_tracking_gaps", lambda _pull, _issues: []
+    )  # tracking_fail_closed's
     assert approvals.main(["check", "session", "7"]) == (1 if fails else 0)
     said = capsys.readouterr().out
-    assert ("no session part" in said and "check build" in said) == fails
+    assert ("no session part" in said and "check build" in said) == (body == WITHOUT_SESSION)
 
 
 @pytest.mark.parametrize(
     ("body", "fails"),
-    [(WITHOUT_SESSION, True), (WITH_SESSION, False), (NO_IMPL, False)],
+    [(WITHOUT_SESSION, True), (WITH_SESSION, False), (NO_IMPL, True)],
     ids=["no-session-part", "session-part", "no-impl-line"],
 )
 def test_check_merge_fails_on_the_same_bodies(
@@ -70,11 +80,15 @@ def test_check_merge_fails_on_the_same_bodies(
 ) -> None:
     in_project(monkeypatch)
     monkeypatch.setattr(approvals, "project", lambda: (TRACKER, LOOP))
-    pr: dict[str, Any] = pull(body=body, reviews=(VERDICT,), checks=(), files=("app.py",))
-    pr["closingIssuesReferences"]["nodes"] = [approved(1, "area:web", "kind:bug")]
+    pr: dict[str, Any] = tracked(body, checks=(), files=("app.py",))
+    pr["closingIssuesReferences"]["nodes"] = [issue()]
     monkeypatch.setattr(approvals, "pull_request", lambda _n: pr)
+    monkeypatch.setattr(approvals, "session_opted_in", lambda _loop: True)
+    monkeypatch.setattr(
+        approvals, "session_tracking_gaps", lambda _pull, _issues: []
+    )  # tracking_fail_closed's
     assert approvals.main(["check", "merge", "7"]) == (1 if fails else 0)
-    assert ("no session part" in capsys.readouterr().out) == fails
+    assert ("no session part" in capsys.readouterr().out) == (body == WITHOUT_SESSION)
     assert required == ["main"]
 
 

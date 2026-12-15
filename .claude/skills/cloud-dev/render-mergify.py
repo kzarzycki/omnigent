@@ -6,7 +6,7 @@ Usage: render-mergify.py [--check]   (no flag rewrites .mergify.yml; --check exi
 The pack's template with the policy's limits (`checks_timeout` from `timeouts.run`) and this
 fork's values: base `mine`, the `gate` merge condition in place of `queue-run`, batch size 5,
 and a `sync` queue that merges `sync/*` heads with a merge commit (`land.merge_commit_heads` in
-docs/agents/gatekeeper.md). Rerun after `apm install` moves the pack.
+.gatekeeper.yml). Rerun after `apm install` moves the pack.
 """
 
 import re
@@ -28,7 +28,7 @@ HEADER = """\
 # draft PRs alone, `.github/workflows/gate.yml`); `batch_size` 5; `checks_timeout` from the
 # policy's `timeouts.run` (`approvals.py timeouts --mergify`); the `default` queue leaves
 # `sync/*` heads to the `sync` queue, which merges them with a merge commit so `mine` keeps
-# upstream's parent (`land.merge_commit_heads`, docs/agents/gatekeeper.md); and
+# upstream's parent (`land.merge_commit_heads`, .gatekeeper.yml); and
 # `commands_restrictions` limits `@mergifyio queue` to write access.
 
 """
@@ -46,7 +46,7 @@ EDITS = [
 ]
 
 SYNC_QUEUE = """\
-  # An upstream-sync PR keeps upstream's parent (docs/agents/gatekeeper.md).
+  # An upstream-sync PR keeps upstream's parent (.gatekeeper.yml).
   - name: sync
     merge_method: merge
     batch_size: 1

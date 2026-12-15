@@ -2,7 +2,7 @@
 
 ### Adopting the loop
 
-Every agent reads `docs/agents/loop.md` on every step, like a system prompt, so it holds only what agents act on, with a reason only where it changes a decision; history and evidence go in the PR or issue that set the line.
+Every agent reads `.agents/loop.md` on every step, like a system prompt, so it holds only what agents act on, with a reason only where it changes a decision; history and evidence go in the PR or issue that set the line.
 
 kzarzycki/project-templates holds the repo files the loop runs on, so the pack keeps no
 second copy. A new repo starts from it with Copier
@@ -40,7 +40,7 @@ repo's `project_type` into a scratch directory with `copier copy` and copy the r
   (`rulesets.py snapshot` writes them from a repo set up by hand): GitHub sends no alert when
   a ruleset is deleted, disabled, narrowed or given a bypass actor, so a project runs the check
   on a schedule, for example from its hygiene job.
-  Which settings live on GitHub and which in `docs/agents/gatekeeper.md`, with what each does when off: the gatekeeper's policy.md, § Where each setting lives.
+  Which settings live on GitHub and which in `.gatekeeper.yml`, with what each does when off: the gatekeeper's policy.md, § Where each setting lives.
 
 **Which token the agents use.** What the token can do bounds what a misbehaving agent can undo.
 
@@ -77,8 +77,8 @@ Merge-queue (`merge_group`) runs have no draft.
 
 #### Moving a repo onto the rule set
 
-A repo keeps only what really differs per repo: its loop configuration, the `docs/agents/gatekeeper.md`
-block (step 2) and the `Affected tests:`, `Acceptance tests:` and `Acceptance budget:` lines in `loop.md`.
+A repo keeps only what really differs per repo: its loop configuration (`.agents/loop.yml`) and its
+`.gatekeeper.yml` (step 2), its `checks` section included.
 Anything else repo-local that implements a loop rule is a copy to delete (step 3), since a rule fix in the
 pack reaches a copy only by hand and each copy drifts on its own. A repo's migration story is then the
 release tag, the config block and one row per deleted file with its kind from step 3, and links here.
@@ -90,7 +90,7 @@ release tag, the config block and one row per deleted file with its kind from st
      script that copies skill files in.
    - `apm audit` shows no local edit to a deployed skill. A needed change goes upstream as an agent-skills
      issue.
-2. **State the project's facts in `docs/agents/gatekeeper.md`.** The rules are the pack's; the repo supplies
+2. **State the project's facts in `.gatekeeper.yml`.** The rules are the pack's; the repo supplies
    only its facts:
 
    | Key | What the repo says | Rule |
@@ -103,8 +103,8 @@ release tag, the config block and one row per deleted file with its kind from st
    | `select.shards` | optional, only where runners allow | R3 |
    | `timeouts` | `test` and `run` | every run's limit |
 
-   `docs/agents/loop.md` names the selector, `Affected tests: <command>` (R3), and, where the project has
-   acceptance checks, `Acceptance tests: <command>` and `Acceptance budget: <spec minutes>, <nightly minutes>`.
+   Its `checks` section names the selector, `affected: <command>` (R3), and, where the project has
+   acceptance checks, `acceptance: {tests: <command>, budget: {spec: <minutes>, nightly: <minutes>}}`.
 3. **Delete the local copies, by kind.**
 
    | Kind | What it looks like | Replaced by |
@@ -117,12 +117,12 @@ release tag, the config block and one row per deleted file with its kind from st
    | Release or tag run | a full-suite run on a tagged tree the queue or nightly already tested | a read of the record (R1) |
    | Hook | a pre-push hook that runs product tests | the recorded head run (R1) |
    | Limits | per-test timeouts, job `timeout-minutes`, queue timeouts set by hand | `timeouts` |
-   | Carry rule | prose in `loop.md` saying when a result carries to a new tree | R1 |
+   | Carry rule | prose in `.agents/loop.md` saying when a result carries to a new tree | R1 |
    | Duplicate skill text | a second copy of a pack skill under another path | one path |
 
    Keep only the loop configuration from step 2, plus the project's own check commands (`check:*` tasks and
    the like), which are the product's checks, not loop rules. A file that decides when, where or how often a
    check runs is a loop rule: if it isn't step 2's configuration, it's a copy to delete.
 
-After a migration, the repo's loop-specific content is the `gatekeeper.md` block and the `Affected tests:`,
-`Acceptance tests:` and `Acceptance budget:` lines, and nothing else.
+After a migration, the repo's loop-specific content is its `.gatekeeper.yml` and `.agents/loop.yml`, and
+nothing else.
