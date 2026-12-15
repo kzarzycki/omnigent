@@ -30,7 +30,7 @@ from omnigent.stores.pr_watch_store import (
     PrWatchLimitError,
 )
 
-WEBHOOK_SECRET_ENV = "OMNIGENT_GITHUB_WEBHOOK_SECRET"
+WEBHOOK_SECRET_ENV = "OMNIGENT_GITHUB_WEBHOOK_SECRET"  # pragma: allowlist secret
 _MAX_WEBHOOK_BYTES = 5 * 1024 * 1024
 
 

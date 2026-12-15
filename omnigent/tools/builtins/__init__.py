@@ -371,7 +371,7 @@ def get_builtin_tool(
     :param name: The tool name from ``tools.builtins`` in
         config.yaml, e.g. ``"web_search"``.
     :param config: Tool-specific key-value pairs from the spec,
-        e.g. ``{"api_key": "sk-...", "engine_id": "abc"}``.
+        e.g. ``{"engine_id": "abc", "timeout_s": 10}``.
         ``None`` or empty dict means no spec-level config was
         provided.
     :returns: A :class:`Tool` instance, or ``None`` if the
