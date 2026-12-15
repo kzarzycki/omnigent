@@ -5928,7 +5928,11 @@ def _publish_status(
     from omnigent.server import idle_queue
 
     idle_queue.note_status(
-        session_id, status, turn_completed=turn_completed, previous=previous_status
+        session_id,
+        status,
+        turn_completed=turn_completed,
+        previous=previous_status,
+        response_id=response_id,
     )
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's

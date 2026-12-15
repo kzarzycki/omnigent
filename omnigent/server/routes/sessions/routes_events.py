@@ -1612,6 +1612,25 @@ def register_events_routes(
         body: SessionEventInput,
         in_flight: contextlib.ExitStack | None = None,
     ) -> dict[str, bool | str]:
+        """Submit a session event, undoing a ``queue_on_idle`` reservation if it fails.
+
+        See :func:`_post_event_unreserved` for what each event type does.
+        """
+        try:
+            result = await _post_event_unreserved(request, session_id, body, in_flight)
+        except BaseException:
+            await idle_queue.release_admission()
+            raise
+        if result.get("denied"):
+            await idle_queue.release_admission()
+        return result
+
+    async def _post_event_unreserved(
+        request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,
+        session_id: str,
+        body: SessionEventInput,
+        in_flight: contextlib.ExitStack | None = None,
+    ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
         approval, or interrupt).

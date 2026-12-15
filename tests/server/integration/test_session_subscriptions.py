@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -85,6 +86,23 @@ async def _status(client: httpx.AsyncClient, session_id: str, **data: Any) -> No
         json={"type": "external_session_status", "data": data},
     )
     assert response.status_code == 202, response.text
+
+
+_finished = itertools.count(1)
+
+
+async def _finish_turns(client: httpx.AsyncClient, *session_ids: str) -> None:
+    """Report that each session's turn, started by the notice it just got, has ended."""
+    for session_id in session_ids:
+        await _status(
+            client,
+            session_id,
+            status="idle",
+            turn_completed=True,
+            response_id=f"wake-{next(_finished)}",
+        )
+    await _settle()
+    await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
 
 
 async def _turn_end(target: str, outcome: str, response_id: str) -> None:
@@ -232,6 +250,7 @@ async def test_a_repeated_turn_end_is_delivered_once(
     for _ in range(2):
         await _status(client, worker, status="idle", turn_completed=True, response_id="resp_1")
         await _settle()
+    await _finish_turns(client, watcher)  # the first notice's turn ends
     await _status(client, worker, status="idle", turn_completed=True, response_id="resp_2")
     await _settle()
 
@@ -394,7 +413,8 @@ async def test_two_subscribers_and_three_targets_each_hear_every_event(
 
     for worker in workers:
         await _status(client, worker, status="idle", turn_completed=True, response_id="resp_1")
-    await _settle()
+        await _settle()
+        await _finish_turns(client, *watchers)  # each notice's turn ends before the next
 
     for watcher in watchers:
         heard = runner.notices(watcher)
@@ -575,6 +595,7 @@ async def test_subscribing_again_with_two_pending_prompts_delivers_two_notices(
     for _ in range(3):
         assert (await _subscribe(client, watcher, worker)).status_code == 200
         await _settle()
+        await _finish_turns(client, watcher)  # the notice's turn ends
 
     assert runner.notices(watcher) == [_waiting("worker", worker)] * 2
 
@@ -1065,8 +1086,10 @@ async def test_a_native_permission_block_wakes_subscribers_once_and_replays_whil
             client, worker, status="running", blocked_on="permission", response_id="resp_1"
         )
         await _settle()
+        await _finish_turns(client, early)  # each notice's turn ends before the next
     await _subscribe(client, late, worker)
     await _settle()
+    await _finish_turns(client, late)
     await _status(client, worker, status="running", response_id="resp_1")
     await _subscribe(client, after, worker)
     await _status(client, worker, status="running", blocked_on="permission", response_id="resp_2")

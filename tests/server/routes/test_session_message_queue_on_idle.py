@@ -13,9 +13,11 @@ from fastapi import FastAPI
 from starlette.datastructures import Headers
 
 from omnigent.runner.session_message import execute_message_tool
+from omnigent.runtime import pending_inputs
 from omnigent.server import idle_queue
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
@@ -227,57 +229,6 @@ async def test_a_later_message_never_overtakes_an_earlier_held_one(
     assert runner.texts(worker) == ["first", "later"]
 
 
-async def test_a_runner_that_cannot_be_reached_keeps_the_message_for_the_next_try(
-    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    worker = await _worker(client)
-    await _status(client, worker, "running", "t1")
-    await _send(client, worker, "first", delivery="queue_on_idle")
-    await _send(client, worker, "second", delivery="queue_on_idle")
-    real = idle_queue._dispatch
-    assert real is not None
-
-    async def unreachable(*_args: Any, **_kwargs: Any) -> Any:
-        raise httpx.ConnectError("runner is down")
-
-    monkeypatch.setattr(idle_queue, "_dispatch", unreachable)
-    monkeypatch.setattr(idle_queue, "_later", lambda _delay, _call: None)
-    await _status(client, worker, "idle", "t1")
-    assert runner.texts(worker) == []
-
-    monkeypatch.setattr(idle_queue, "_dispatch", real)
-    assert await idle_queue.drain(worker) is True
-
-    assert runner.texts(worker) == ["first"]  # still first, nothing lost or reordered
-    await _status(client, worker, "running", "t2")
-    await _status(client, worker, "idle", "t2")
-    assert runner.texts(worker) == ["first", "second"]
-
-
-async def test_a_failure_after_the_hand_over_is_not_sent_again(
-    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    worker = await _worker(client)
-    await _status(client, worker, "running", "t1")
-    await _send(client, worker, "once", delivery="queue_on_idle")
-    real = idle_queue._dispatch
-    assert real is not None
-
-    async def fails_after_claim(context: Any, session_id: str, event: Any) -> Any:
-        await real(context, session_id, event)
-        raise httpx.ReadTimeout("no acknowledgement")
-
-    monkeypatch.setattr(idle_queue, "_dispatch", fails_after_claim)
-    await _status(client, worker, "idle", "t1")
-    assert runner.texts(worker) == ["once"]
-
-    await idle_queue.drain(worker)
-    await _status(client, worker, "running", "t2")
-    await _status(client, worker, "idle", "t2")
-
-    assert runner.texts(worker) == ["once"]
-
-
 async def test_the_orphaned_work_notice_waits_for_a_busy_session(
     client: httpx.AsyncClient, runner: _Runner
 ) -> None:
@@ -330,27 +281,6 @@ async def test_held_messages_stay_apart_from_a_startup_input_on_the_same_session
 
     remaining = store.list_pending_inputs(session_id)
     assert [idle_queue.is_idle_queued(i) for i in remaining] == [True]
-
-
-async def test_a_message_queued_as_the_turn_ends_is_not_lost(
-    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    worker = await _worker(client)
-    await _status(client, worker, "running", "t1")
-    real_enqueue = idle_queue.enqueue
-
-    async def enqueue_as_turn_ends(*args: Any, **kwargs: Any) -> Any:
-        saved = await real_enqueue(*args, **kwargs)
-        # The idle edge lands after the busy check but before the notify.
-        await _status(client, worker, "idle", "t1", settle=False)
-        return saved
-
-    monkeypatch.setattr(idle_queue, "enqueue", enqueue_as_turn_ends)
-
-    await _send(client, worker, "racing", delivery="queue_on_idle")
-    await _settle()
-
-    assert runner.texts(worker) == ["racing"]
 
 
 async def test_an_idle_session_gets_a_queued_message_at_once(
@@ -454,3 +384,252 @@ async def test_server_startup_looks_for_held_messages(
 ) -> None:
     async with app.router.lifespan_context(app):
         assert resume_calls == [1]
+
+
+def _stored_status(store: SqlAlchemyConversationStore, session_id: str) -> str | None:
+    conv = store.get_conversation(session_id)
+    return conv.live_status if conv is not None else None
+
+
+def _restart() -> None:
+    """Forget everything a server keeps in memory, as a restart does."""
+    sessions_facade._session_status_cache.clear()
+    idle_queue._may_hold.clear()
+    idle_queue._quiet.clear()
+    idle_queue._reserved.clear()
+    idle_queue._consumed.clear()
+    idle_queue._retries.clear()
+
+
+async def test_a_message_queued_as_the_turn_ends_is_not_lost(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    real_enqueue = idle_queue.enqueue
+
+    async def enqueue_after_the_turn_ended(*args: Any, **kwargs: Any) -> Any:
+        # The idle edge lands before the message is saved, so it finds nothing to deliver.
+        await _status(client, worker, "idle", "t1", settle=False)
+        return await real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(idle_queue, "enqueue", enqueue_after_the_turn_ended)
+
+    await _send(client, worker, "racing", delivery="queue_on_idle")
+    await _settle()
+
+    assert runner.texts(worker) == ["racing"]
+
+
+async def test_a_second_drain_waits_for_the_first_to_finish_handing_over(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "first", delivery="queue_on_idle")
+    await _send(client, worker, "second", delivery="queue_on_idle")
+    await _settle()
+    # A drain of an idle session, parked just before it hands anything over.
+    sessions_facade._session_status_cache[worker] = "idle"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    checks = 0
+    real_check = idle_queue.message_drop_reason
+
+    async def parked_check(*args: Any, **kwargs: Any) -> Any:
+        nonlocal checks
+        checks += 1
+        entered.set()
+        await release.wait()
+        return await real_check(*args, **kwargs)
+
+    monkeypatch.setattr(idle_queue, "message_drop_reason", parked_check)
+    first_drain = asyncio.ensure_future(idle_queue.drain(worker))
+    await entered.wait()
+
+    second_drain = asyncio.ensure_future(idle_queue.drain(worker))
+    await asyncio.sleep(0.2)
+    assert checks == 1  # the second drain is held back by the first one's lock
+
+    release.set()
+    await asyncio.gather(first_drain, second_drain)
+    assert runner.texts(worker) == ["first"]
+
+
+async def test_a_runner_that_cannot_be_reached_is_tried_again_after_a_backoff(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "first", delivery="queue_on_idle")
+    await _send(client, worker, "second", delivery="queue_on_idle")
+    real = idle_queue._dispatch
+    assert real is not None
+
+    async def unreachable(*_args: Any, **_kwargs: Any) -> Any:
+        raise httpx.ConnectError("runner is down")
+
+    timers: list[tuple[float, Any]] = []
+    real_later = idle_queue._later
+    monkeypatch.setattr(idle_queue, "_dispatch", unreachable)
+    monkeypatch.setattr(idle_queue, "_later", lambda delay, call: timers.append((delay, call)))
+    await _status(client, worker, "idle", "t1")
+    assert runner.texts(worker) == []
+    retries = [timer for timer in timers if timer[0] < 60]
+    assert min(delay for delay, _call in retries) == 1.0  # a retry was scheduled
+
+    monkeypatch.setattr(idle_queue, "_dispatch", real)
+    monkeypatch.setattr(idle_queue, "_later", real_later)
+    retries[0][1]()  # the timer fires
+    await _settle()
+
+    assert runner.texts(worker) == ["first"]  # still first, nothing lost or reordered
+    await _status(client, worker, "running", "t2")
+    await _status(client, worker, "idle", "t2")
+    assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_a_failure_after_the_hand_over_is_not_sent_again_and_keeps_the_session_reserved(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    held = await _send(client, worker, "once", delivery="queue_on_idle")
+    await _send(client, worker, "next", delivery="queue_on_idle")
+    real = idle_queue._dispatch
+    assert real is not None
+    seen: list[Any] = []
+
+    async def fails_after_claim(context: Any, session_id: str, event: Any) -> Any:
+        seen.append(event)
+        await real(context, session_id, event)
+        raise httpx.ReadTimeout("no acknowledgement")
+
+    monkeypatch.setattr(idle_queue, "_dispatch", fails_after_claim)
+    await _status(client, worker, "idle", "t1")
+
+    assert runner.texts(worker) == ["once"]  # the second one is not sent into that turn
+    # The saved row's id is the event's id, so the delivery replaces the saved copy.
+    assert [pending_inputs.make_pending_id(worker, event.data["stable_id"]) for event in seen] == [
+        held.json()["pending_id"]
+    ]
+
+    await idle_queue.drain(worker)
+    assert runner.texts(worker) == ["once"]
+    await _status(client, worker, "running", "t2")
+    await _status(client, worker, "idle", "t2")
+    assert runner.texts(worker) == ["once", "next"]
+
+
+async def test_a_quiet_pane_is_remembered_across_a_restart(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "one", delivery="queue_on_idle")
+    await _send(client, worker, "two", delivery="queue_on_idle")
+    await _status(client, worker, "idle", "t1", confirmed=False)  # the pane went quiet
+    _restart()
+
+    await idle_queue.resume_after_restart()
+    await _settle()
+    assert runner.texts(worker) == []  # a stored idle is not a finished turn
+
+    await _status(client, worker, "idle", "t1")
+    assert runner.texts(worker) == ["one"]
+
+
+async def test_a_quiet_pane_seen_by_a_cold_server_still_holds_new_messages(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    store = SqlAlchemyConversationStore(db_uri)
+    await poll_until_async(lambda: _stored_status(store, worker) == "running")
+    _restart()  # the server came up after the turn began
+    await _status(client, worker, "idle", "t1", confirmed=False)
+
+    held = await _send(client, worker, "wake", delivery="queue_on_idle")
+    await _settle()
+
+    assert held.json()["held"] is True
+    assert runner.texts(worker) == []
+    _restart()
+    await idle_queue.resume_after_restart()  # and a restart in this state keeps it too
+    await _settle()
+    assert runner.texts(worker) == []
+    await _status(client, worker, "idle", "t1")
+    assert runner.texts(worker) == ["wake"]
+
+
+async def test_a_retried_turn_end_releases_one_message_not_two(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "first", delivery="queue_on_idle")
+    await _send(client, worker, "second", delivery="queue_on_idle")
+
+    await _status(client, worker, "idle", "t1")
+    await _status(client, worker, "idle", "t1")  # the forwarder retried the same report
+
+    assert runner.texts(worker) == ["first"]
+    await _status(client, worker, "idle", "t2")
+    assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_a_hand_over_is_remembered_across_a_restart(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "first", delivery="queue_on_idle")
+    await _send(client, worker, "second", delivery="queue_on_idle")
+    await _status(client, worker, "idle", "t1")
+    assert runner.texts(worker) == ["first"]  # handed over; its turn has not shown running
+    _restart()
+
+    await idle_queue.resume_after_restart()
+    await _settle()
+    assert runner.texts(worker) == ["first"]  # the second does not join that turn
+
+    await _status(client, worker, "idle", "t2")
+    assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_two_immediate_queue_on_idle_messages_enter_separate_turns(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _worker(client)
+
+    first = await _send(client, worker, "first", delivery="queue_on_idle")
+    second = await _send(client, worker, "second", delivery="queue_on_idle")
+
+    assert "held" not in first.json()
+    assert second.json()["held"] is True
+    assert runner.texts(worker) == ["first"]
+    await _status(client, worker, "running", "t1")
+    await _status(client, worker, "idle", "t1")
+    assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_a_message_that_is_refused_before_the_runner_releases_its_reservation(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes.sessions import routes_events
+
+    worker = await _worker(client)
+
+    async def deny(*_args: Any, **_kwargs: Any) -> Any:
+        return {"verdict": "deny", "reason": "not today"}
+
+    with monkeypatch.context() as denying:
+        denying.setattr(routes_events, "_evaluate_input_policy", deny)
+        refused = await _send(client, worker, "refused", delivery="queue_on_idle")
+    assert refused.json().get("denied") is True
+    assert runner.texts(worker) == []
+
+    accepted = await _send(client, worker, "accepted", delivery="queue_on_idle")
+
+    assert "held" not in accepted.json()
+    assert runner.texts(worker) == ["accepted"]

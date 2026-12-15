@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import json
 import logging
 import math
 import time
@@ -51,6 +53,9 @@ _logger = logging.getLogger(__name__)
 
 # Marks a session that may hold messages, so a restart can find them without a scan.
 QUEUE_LABEL = "omnigent.queue_on_idle"
+# The state a restart must not lose: a quiet native pane, a message handed over whose turn
+# has not shown as running, and the last turn end already acted on (JSON, no schema change).
+STATE_LABEL = "omnigent.queue_on_idle.state"
 # How long a delivery that has not yet shown a running turn keeps followers behind it.
 _RESERVE_TTL_S = 60.0
 # A message that could not be sent is retried after 1, 2, 4... seconds, at most this many times.
@@ -69,10 +74,17 @@ _tasks: set[asyncio.Task[Any]] = set()
 # custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
 _may_hold: set[str] = set()
 # Sessions with a delivery in flight, mapped to (edge count when reserved, monotonic seconds
-# when reserved, or infinity once its turn has shown as running). Cleared when a status edge
-# newer than the reservation ends that turn.
+# when reserved or infinity once its turn has shown as running, wall-clock seconds when
+# reserved). Cleared when a status edge newer than the reservation ends that turn.
 # custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
-_reserved: dict[str, tuple[int, float]] = {}
+_reserved: dict[str, tuple[int, float, float]] = {}
+# The turn end last acted on for a session, so a retried report of it is not counted twice.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_consumed: dict[str, str] = {}
+# The session whose message this request just let through, for undoing it if the request fails.
+_admitted: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "idle_queue_admitted", default=None
+)
 # Counts status edges, so an edge that predates a delivery cannot end that delivery's turn.
 _edges = 0
 # Sessions whose last edge was an idle that did not confirm the end of a turn.
@@ -91,6 +103,7 @@ def configure(app: Any, store: ConversationStore | None, dispatch: StartupDispat
         _reserved.clear()
         _quiet.clear()
         _retries.clear()
+        _consumed.clear()
 
 
 def session_lock(session_id: str) -> asyncio.Lock:
@@ -145,19 +158,77 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
 
 def _reserve(session_id: str) -> None:
     """Keep later messages behind a delivery that has not started its turn yet."""
-    _reserved[session_id] = (_edges, time.monotonic())
-    _later(_RESERVE_TTL_S + 1, lambda: _expire_reservation(session_id))
+    _reserved[session_id] = (_edges, time.monotonic(), time.time())
+    _later(_RESERVE_TTL_S + 1, lambda: _spawn(_expire_reservation(session_id)))
 
 
-def _expire_reservation(session_id: str) -> None:
+async def _expire_reservation(session_id: str) -> None:
+    async with session_lock(session_id):
+        reservation = _reserved.get(session_id)
+        if (
+            reservation is not None
+            and reservation[1] != math.inf
+            and time.monotonic() - reservation[1] >= _RESERVE_TTL_S
+        ):
+            _reserved.pop(session_id, None)
+            await _persist(session_id)
+            await _drain_guarded(session_id)
+
+
+async def _persist(session_id: str) -> None:
+    """
+    Save the session's in-memory queue state in its labels, so a restart keeps it.
+
+    Called under the session's lock. Never raises: a failed write only means a restart may
+    not see this state.
+    """
+    store = _store
+    if store is None:
+        return
+    state: dict[str, Any] = {}
+    if session_id in _quiet:
+        state["quiet"] = True
     reservation = _reserved.get(session_id)
-    if (
-        reservation is not None
-        and reservation[1] != math.inf
-        and time.monotonic() - reservation[1] >= _RESERVE_TTL_S
-    ):
-        _reserved.pop(session_id, None)
-        notify_idle(session_id)
+    if reservation is not None:
+        state["handoff_at"] = reservation[2]
+        state["running"] = reservation[1] == math.inf
+    if session_id in _consumed:
+        state["consumed"] = _consumed[session_id]
+    try:
+        if state:
+            await asyncio.to_thread(
+                store.set_labels,
+                session_id,
+                {STATE_LABEL: json.dumps(state), QUEUE_LABEL: "1"},
+            )
+        else:
+            with _suppress_missing():
+                await asyncio.to_thread(store.delete_label, session_id, STATE_LABEL)
+    except Exception:
+        _logger.warning("Could not save the queue state of %s", session_id, exc_info=True)
+
+
+def _restore(session_id: str, labels: dict[str, str]) -> None:
+    """Load the state :func:`_persist` saved for *session_id*."""
+    try:
+        state = json.loads(labels.get(STATE_LABEL, "{}"))
+    except ValueError:
+        return
+    if not isinstance(state, dict):
+        return
+    if state.get("quiet") is True:
+        _quiet.add(session_id)
+    consumed = state.get("consumed")
+    if isinstance(consumed, str):
+        _consumed[session_id] = consumed
+    handoff_at = state.get("handoff_at")
+    if isinstance(handoff_at, (int, float)):
+        age = time.time() - handoff_at
+        if state.get("running") is True:
+            _reserved[session_id] = (_edges, math.inf, float(handoff_at))
+        elif 0 <= age < _RESERVE_TTL_S:
+            _reserved[session_id] = (_edges, time.monotonic() - age, float(handoff_at))
+            _later(_RESERVE_TTL_S - age + 1, lambda: _spawn(_expire_reservation(session_id)))
 
 
 def _later(delay: float, call: Callable[[], None]) -> None:
@@ -168,7 +239,12 @@ def _later(delay: float, call: Callable[[], None]) -> None:
 
 
 def note_status(
-    session_id: str, status: str, *, turn_completed: bool, previous: str | None
+    session_id: str,
+    status: str,
+    *,
+    turn_completed: bool,
+    previous: str | None,
+    response_id: str | None = None,
 ) -> None:
     """
     Record a session status edge, and deliver the next held message once its turn has ended.
@@ -178,23 +254,64 @@ def note_status(
     open, and a later confirmed idle ends it.
     """
     global _edges
+    confirmed = turn_completed or status == "failed"
+    if (
+        confirmed
+        and response_id is not None
+        and _consumed.get(session_id) == response_id
+        and status == "idle"
+    ):
+        return  # a retried report of a turn end already acted on
     _edges += 1
     edge = _edges
+    relevant = session_id in _may_hold or session_id in _reserved
     if status == "running":
         _quiet.discard(session_id)
         if session_id in _reserved:
-            _reserved[session_id] = (_reserved[session_id][0], math.inf)
+            _reserved[session_id] = (
+                *_reserved[session_id][:1],
+                math.inf,
+                _reserved[session_id][2],
+            )
+        if relevant:
+            _spawn(_persist_locked(session_id))
         return
     if status not in ("idle", "failed"):
         return
-    confirmed = turn_completed or status == "failed"
-    if not confirmed and (previous in ("running", "waiting") or session_id in _quiet):
-        _quiet.add(session_id)
-    if session_id not in _may_hold and session_id not in _reserved:
+    if not confirmed:
+        # Whether this ends the turn depends on the harness; a quiet native pane does not.
+        # A server that has not seen the session yet asks the store whether it was running.
+        if (
+            previous in ("running", "waiting")
+            or session_id in _quiet
+            or (previous is None and _stored_running(session_id))
+        ):
+            _quiet.add(session_id)
+    elif status == "idle" and response_id is not None and relevant:
+        _consumed[session_id] = response_id
+    if not relevant:
         if confirmed:
             _quiet.discard(session_id)
         return
     _spawn(_settle_edge(session_id, confirmed, edge))
+
+
+def _stored_running(session_id: str) -> bool:
+    """Whether the store says the session was running, for a server that just started."""
+    store = _store
+    if store is None:
+        return False
+    try:
+        conv = store.get_conversation(session_id)
+    except Exception:
+        _logger.warning("Could not read the status of %s", session_id, exc_info=True)
+        return False
+    return conv is not None and conv.live_status == "running"
+
+
+async def _persist_locked(session_id: str) -> None:
+    async with session_lock(session_id):
+        await _persist(session_id)
 
 
 async def _settle_edge(session_id: str, confirmed: bool, edge: int) -> None:
@@ -202,12 +319,14 @@ async def _settle_edge(session_id: str, confirmed: bool, edge: int) -> None:
         if not confirmed:
             conv = await _get_conversation(session_id)
             if conv is not None and await asyncio.to_thread(_native, conv):
-                return  # a quiet pane: the turn may still be running
+                await _persist(session_id)  # a quiet pane: the turn may still be running
+                return
         _quiet.discard(session_id)
         reservation = _reserved.get(session_id)
         if reservation is not None and reservation[0] < edge:
             # The edge came after the delivery was handed over: that turn is over.
             _reserved.pop(session_id, None)
+        await _persist(session_id)
         await _drain_guarded(session_id)
 
 
@@ -249,8 +368,9 @@ async def hold_or_admit(
     Order a new message behind the ones already waiting, or let it through.
 
     Under the session's lock, a message is held when the session is busy or already holds
-    an earlier one, so a later message never overtakes an earlier one. Otherwise ``None`` is
-    returned and the caller delivers it now.
+    an earlier one, so a later message never overtakes an earlier one. Otherwise the session
+    is reserved for the message, ``None`` is returned and the caller delivers it now; the
+    caller calls :func:`release_admission` if that fails before reaching the runner.
 
     :returns: The saved held message, or ``None`` to deliver immediately.
     """
@@ -258,10 +378,27 @@ async def hold_or_admit(
         if await has_waiting(store, session_id) or await is_busy(session_id, conv):
             saved = await enqueue(store, session_id, event, user_id=user_id, headers=headers)
         else:
+            # Delivered now, so the session is spoken for until that turn ends: a message
+            # sent before it reports running waits for it instead of joining it.
+            _reserve(session_id)
+            await _persist(session_id)
+            _admitted.set(session_id)
             return None
     # The turn may have ended just as this was saved: look again once the lock is free.
     notify_idle(session_id)
     return saved
+
+
+async def release_admission() -> None:
+    """Undo this request's reservation when its message did not reach the runner."""
+    session_id = _admitted.get()
+    if session_id is None:
+        return
+    _admitted.set(None)
+    async with session_lock(session_id):
+        if _reserved.pop(session_id, None) is not None:
+            await _persist(session_id)
+    notify_idle(session_id)
 
 
 async def enqueue(
@@ -298,6 +435,8 @@ async def enqueue(
     _may_hold.add(session_id)
     saved = await asyncio.to_thread(store.append, session_id, [item])
     await asyncio.to_thread(store.set_labels, session_id, {QUEUE_LABEL: "1"})
+    if session_id in _quiet or session_id in _reserved:
+        await _persist(session_id)
     return saved[0]
 
 
@@ -381,10 +520,13 @@ async def _drain_locked(
         ]
         waiting = [item for item in held if item.status == "in_progress"]
         if not waiting:
-            if not held:
+            if not held and not (
+                session_id in _quiet or session_id in _reserved or session_id in _consumed
+            ):
                 _may_hold.discard(session_id)
                 with _suppress_missing():
                     await asyncio.to_thread(store.delete_label, session_id, QUEUE_LABEL)
+                    await asyncio.to_thread(store.delete_label, session_id, STATE_LABEL)
             return False
         _may_hold.add(session_id)
         if conv.archived or await is_busy(session_id, conv):
@@ -423,6 +565,7 @@ async def _drain_locked(
         event = startup_input_event(item, delivery="steer")
         # Reserved before the hand-over, so a second trigger cannot start a message in this turn.
         _reserve(session_id)
+        await _persist(session_id)
         try:
             response = await dispatch(context, session_id, event)
             if response.get("denied"):
@@ -438,6 +581,7 @@ async def _drain_locked(
             if context.submitted:
                 return True  # handed over: never sent again, its receipt settles the row
             _reserved.pop(session_id, None)
+            await _persist(session_id)
             if _recoverable(exc):
                 _retry_later(session_id)  # kept in order, to go out when the runner is back
                 return False
@@ -447,6 +591,7 @@ async def _drain_locked(
         if not context.submitted:
             # Accepted without being sent (e.g. dropped): it must not block the ones behind.
             _reserved.pop(session_id, None)
+            await _persist(session_id)
             await _fail(store, session_id, item.id)
             continue
         return True
@@ -473,4 +618,7 @@ async def resume_after_restart() -> None:
         return
     for session_id in ids:
         _may_hold.add(session_id)
+        conv = await asyncio.to_thread(store.get_conversation, session_id)
+        if conv is not None:
+            _restore(session_id, conv.labels)
         notify_idle(session_id)
