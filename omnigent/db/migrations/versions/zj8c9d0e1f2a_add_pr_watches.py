@@ -67,6 +67,7 @@ def upgrade() -> None:
             sa.Column("due_at", sa.BigInteger(), nullable=False),
             sa.Column("attempts", sa.Integer(), nullable=False),
             sa.Column("lease_until", sa.BigInteger(), nullable=True),
+            sa.Column("message_stable_id", sa.String(32), nullable=True),
             sa.Column("created_at", sa.BigInteger(), nullable=False),
             sa.Column("updated_at", sa.BigInteger(), nullable=False),
             sa.PrimaryKeyConstraint("workspace_id", "session_id", "pr_url", "event_key"),

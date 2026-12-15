@@ -22,11 +22,13 @@ entry point is a no-op.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -51,7 +53,34 @@ PR_WATCH_EVENTS: tuple[str, ...] = (
 )
 _TERMINAL = ("merged", "closed")
 
-PostMessage = Callable[[str, str | None, str], Awaitable[object]]
+PostMessage = Callable[..., Awaitable[object]]
+
+
+def delivery_stable_id(workspace_id: int, session_id: str, pr_url: str, event_key: str) -> str:
+    """Deterministic 32-hex message id for durable deduplication across retries."""
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"pr-watch:{workspace_id}:{session_id}:{pr_url}:{event_key}"
+    ).hex
+
+
+def _invoke_poster(
+    post: PostMessage,
+    session_id: str,
+    owner: str | None,
+    text: str,
+    stable_id: str,
+) -> Awaitable[object]:
+    """Pass ``stable_id`` to posters that accept it; test doubles get 3 positional args."""
+    try:
+        params = inspect.signature(post).parameters
+    except (TypeError, ValueError):
+        return post(session_id, owner, text)
+    if "stable_id" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return post(session_id, owner, text, stable_id=stable_id)
+    return post(session_id, owner, text)
+
 
 _RETRY_BASE_S = 1
 _LEASE_S = 60
@@ -300,6 +329,7 @@ class _Pages:
     truncated: bool = False
     pages: int = 0
     etag: str | None = None
+    first_body: dict[str, Any] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -343,9 +373,11 @@ async def _get_paginated(
         body = response.json()
         if first:
             result.etag = response.headers.get("ETag")
-            if item_key is not None and isinstance(body, dict):
-                total = body.get("total_count")
-                result.total_count = total if isinstance(total, int) else None
+            if isinstance(body, dict):
+                result.first_body = body
+                if item_key is not None:
+                    total = body.get("total_count")
+                    result.total_count = total if isinstance(total, int) else None
         items = body.get(item_key) if item_key is not None and isinstance(body, dict) else body
         result.items.extend(items or [])
         result.pages += 1
@@ -488,10 +520,13 @@ class GitHubFetcher:
                     headers=runs_hdr,
                     item_key="check_runs",
                 )
-                status_resp = await client.get(f"{base}/commits/{sha}/status", headers=status_hdr)
-                if status_resp.status_code != 304:
-                    status_resp.raise_for_status()
-                if not runs.not_modified or status_resp.status_code != 304:
+                statuses = await _get_paginated(
+                    client,
+                    f"{base}/commits/{sha}/status?per_page=100",
+                    headers=status_hdr,
+                    item_key="statuses",
+                )
+                if not runs.not_modified or not statuses.not_modified:
                     checks_changed = True
                     if runs.not_modified:
                         runs = await _get_paginated(
@@ -500,19 +535,31 @@ class GitHubFetcher:
                             headers={},
                             item_key="check_runs",
                         )
-                    if status_resp.status_code == 304:
-                        status_resp = await client.get(f"{base}/commits/{sha}/status")
-                        status_resp.raise_for_status()
+                    if statuses.not_modified:
+                        statuses = await _get_paginated(
+                            client,
+                            f"{base}/commits/{sha}/status?per_page=100",
+                            headers={},
+                            item_key="statuses",
+                        )
                     if runs.etag:
                         new_etags["runs"] = runs.etag
                     else:
                         new_etags.pop("runs", None)
-                    if status_etag := status_resp.headers.get("ETag"):
-                        new_etags["status"] = status_etag
-                    if runs.complete:
-                        settled, conclusion = _settle(
-                            {"check_runs": runs.items}, status_resp.json()
-                        )
+                    if statuses.etag:
+                        new_etags["status"] = statuses.etag
+                    else:
+                        new_etags.pop("status", None)
+                    has_status_list = "statuses" in statuses.first_body
+                    status_complete = (
+                        statuses.complete if has_status_list else not statuses.truncated
+                    )
+                    if runs.complete and status_complete:
+                        status_payload = {
+                            **statuses.first_body,
+                            "statuses": statuses.items,
+                        }
+                        settled, conclusion = _settle({"check_runs": runs.items}, status_payload)
                     else:
                         settled, conclusion = False, None
                 elif not same_sha:
@@ -563,16 +610,23 @@ class GitHubFetcher:
 def _settle(runs: Mapping[str, Any], statuses: Mapping[str, Any]) -> tuple[bool, str | None]:
     """Whether the checks on a commit are settled, and the verdict if so."""
     run_list = runs.get("check_runs") or []
-    status_total = int(statuses.get("total_count") or 0)
+    status_list = statuses.get("statuses") or []
+    status_total = int(statuses.get("total_count") or len(status_list) or 0)
     if not run_list and not status_total:
         return False, None
     if any(run.get("status") != "completed" for run in run_list):
         return False, None
+    if any(item.get("state") == "pending" for item in status_list):
+        return False, None
+    if status_list and status_total > len(status_list):
+        return False, None
     if status_total and statuses.get("state") == "pending":
         return False, None
-    failing = any(run.get("conclusion") in _FAILING for run in run_list) or statuses.get(
-        "state"
-    ) in ("failure", "error")
+    failing = (
+        any(run.get("conclusion") in _FAILING for run in run_list)
+        or any(item.get("state") in ("failure", "error") for item in status_list)
+        or statuses.get("state") in ("failure", "error")
+    )
     return True, "failure" if failing else "success"
 
 
@@ -812,17 +866,20 @@ async def _deliver(delivery: PrWatchDelivery) -> None:
                 from omnigent.server.session_subscriptions import _owner
 
                 owner = await asyncio.to_thread(_owner, conversations, conv)
-                # An unwatch between the claim and the post drops the row; honour it.
+                # Explicit unwatch/archive/delete marks pending rows dropped, whereas
+                # terminal cleanup leaves co-event rows pending; checking our lease
+                # distinguishes cancellation from terminal cleanup.
                 if not await asyncio.to_thread(
                     store.is_delivery_still_claimed, sid, url, event_key, lease_until=lease_until
                 ):
                     return
-                if delivery.event_type not in _TERMINAL and not await asyncio.to_thread(
-                    store.get_watch, sid, url
-                ):
-                    await asyncio.to_thread(store.mark_delivery_dropped, sid, url, event_key)
+                stable_id = delivery.message_stable_id or delivery_stable_id(
+                    delivery.workspace_id, sid, url, event_key
+                )
+                if await asyncio.to_thread(conversations.get_item, sid, stable_id) is not None:
+                    await asyncio.to_thread(store.mark_delivery_delivered, sid, url, event_key)
                     return
-                await post(sid, owner, delivery.message_text)
+                await _invoke_poster(post, sid, owner, delivery.message_text, stable_id)
             except Exception:
                 _logger.warning(
                     "Could not deliver a PR wake to %s (attempt %d)",
@@ -1008,32 +1065,36 @@ async def poll_pr_url(pr_url: str, *, only_sha: str | None = None) -> int:
     return sum(counts)
 
 
-async def seed_baseline(watch: PrWatch) -> None:
+async def seed_baseline(watch: PrWatch) -> bool:
     """
     Record a new watch's current PR state, so the first poll diffs against it.
 
-    Without it the first poll becomes the baseline and an event that landed
-    between registering and that poll would be lost. A PR already merged or
-    closed settles at once. A missing fetcher, a failed read or a timeout leaves
-    the watch to its first poll. Never raises.
+    A PR already merged or closed settles at once. Returns ``True`` once a
+    baseline (or terminal outcome) is captured, or ``False`` when the read
+    fails or times out so registration can fail closed instead of silently
+    absorbing events added after acknowledgement.
     """
     store, fetcher = _store, _fetcher
     parsed = parse_pr_url(watch.pr_url)
-    if store is None or fetcher is None or parsed is None or watch.last_snapshot is not None:
-        return
+    if watch.last_snapshot is not None:
+        return True
+    if store is None or fetcher is None or parsed is None:
+        return False
     try:
         result = await asyncio.wait_for(
             _fetch(fetcher, parsed, None, None, frozenset(watch.events)), _SEED_TIMEOUT_S
         )
         if isinstance(result, NotModified):
-            return
+            return False
         with workspace_scope(watch.workspace_id):
             transitions, advanced = advance_snapshot(None, result.snapshot)
             await _apply(watch, transitions, advanced, result.etag)
+        return True
     except asyncio.CancelledError:
         raise
     except Exception:
         _logger.warning("Could not read the baseline of PR watch %s", watch.pr_url, exc_info=True)
+        return False
 
 
 async def run_loop() -> None:
@@ -1122,6 +1183,14 @@ async def ingest_webhook_event(event: str, payload: Mapping[str, Any]) -> int:
                     lambda prev, n=label, h=head_sha: _labeled(prev, n, h),
                     all_workspaces=True,
                 )
+        elif action == "unlabeled":
+            label = (payload.get("label") or {}).get("name")
+            if isinstance(label, str) and label:
+                await observe_with(
+                    url.url,
+                    lambda prev, n=label: _unlabeled(prev, n),
+                    all_workspaces=True,
+                )
         elif action == "closed":
             merged = bool(pr.get("merged"))
             recorded += await observe_transitions(
@@ -1183,6 +1252,13 @@ def _labeled(
     new = replace(prev, labels=tuple(sorted({*prev.labels, label})), head_sha=prev.head_sha)
     transitions, advanced = advance_snapshot(prev, new)
     return transitions, advanced
+
+
+def _unlabeled(prev: PrSnapshot | None, label: str) -> tuple[list[Transition], PrSnapshot | None]:
+    """Remove *label* from the stored snapshot while preserving its epoch counter."""
+    if prev is None or label not in prev.labels:
+        return [], None
+    return [], replace(prev, labels=tuple(item for item in prev.labels if item != label))
 
 
 def _origin(url: str) -> str | None:

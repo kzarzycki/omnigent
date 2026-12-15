@@ -2225,6 +2225,8 @@ class SqlPrWatchDelivery(OmnigentBase):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False)
     # Set while an attempt owns the row, so two workers never post it twice.
     lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Per-row 32-hex message id: retries deduplicate, fresh watches deliver again.
+    message_stable_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 

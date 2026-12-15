@@ -90,7 +90,7 @@ class _Fetcher:
 
     async def fetch(self, pr: ParsedPullRequest, etag: str | None) -> NotModified | Fetched:
         if not self.script.get(pr.url):
-            raise LookupError(f"nothing scripted for {pr.url}")
+            return Fetched(PrSnapshot())
         self.etags.append((pr.url, etag))
         result = self.script[pr.url].pop(0)
         if isinstance(result, Exception):
@@ -481,9 +481,12 @@ async def test_added_labels_wake_the_session_through_the_filter(
     expected: list[str],
 ) -> None:
     session = (await create_test_session(client))["id"]
+    fetcher.push(PR, _snap(labels=("old",)))
     await _watch(client, session, ["label_added"], label=label)
 
-    await _poll_twice(fetcher, _snap(labels=("old",)), _snap(labels=("old", "ready", "wip")))
+    fetcher.push(PR, _snap(labels=("old", "ready", "wip")))
+    await pr_watches.poll_once()
+    await _settle()
 
     assert _wakes(db_uri, session) == [
         f"[System: PR acme/app#7 label_added (label {name}) \u2014 {PR}]" for name in expected
@@ -554,7 +557,6 @@ async def test_the_baseline_emits_no_history(
     client: httpx.AsyncClient, runner: _Runner, fetcher: _Fetcher, db_uri: str
 ) -> None:
     session = (await create_test_session(client))["id"]
-    await _watch(client, session, ["label_added", "review_submitted", "checks_settled"])
     fetcher.push(
         PR,
         _snap(
@@ -565,8 +567,7 @@ async def test_the_baseline_emits_no_history(
             head_sha="abc",
         ),
     )
-
-    await pr_watches.poll_once()
+    await _watch(client, session, ["label_added", "review_submitted", "checks_settled"])
     await _settle()
 
     assert runner.notices(session) == []
@@ -1004,10 +1005,7 @@ async def test_cleanup_a_runner_reported_merge_ends_the_watch(
     pr_watches.set_loop(asyncio.get_running_loop())
 
     pr_watches.note_pr_state(PR, "MERGED")
-    for _ in range(20):
-        await asyncio.sleep(0.05)
-        if _store(db_uri).get_watch(session, PR) is None:
-            break
+    await asyncio.wait_for(runner.arrived.wait(), 5)
     await _settle()
 
     assert _store(db_uri).get_watch(session, PR) is None
@@ -1431,17 +1429,17 @@ async def test_a_watch_registered_on_a_merged_pr_settles_during_registration(
     assert len(runner.notices(session)) == 1
 
 
-async def test_registration_survives_a_failed_baseline_read(
-    client: httpx.AsyncClient, fetcher: _Fetcher, db_uri: str
+@pytest.mark.parametrize("error", [RuntimeError("github is down"), TimeoutError()])
+async def test_registration_fails_closed_when_baseline_read_fails(
+    client: httpx.AsyncClient, fetcher: _Fetcher, db_uri: str, error: Exception
 ) -> None:
     session = (await create_test_session(client))["id"]
-    fetcher.push(PR, RuntimeError("github is down"))
+    fetcher.push(PR, error)
 
     response = await _watch(client, session, ["merged"])
 
-    assert response.status_code == 200
-    watch = _store(db_uri).get_watch(session, PR)
-    assert watch is not None and watch.last_snapshot is None
+    assert response.status_code == 503
+    assert _store(db_uri).get_watch(session, PR) is None
 
 
 # ── F5: a repeat on one commit is a new event ───────────────────────────
@@ -1766,6 +1764,11 @@ async def test_native_harnesses_see_the_pr_watch_tools(spec: AgentSpec | None) -
 
 
 async def test_a_long_etag_round_trips(client: httpx.AsyncClient, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlPrWatch
+
+    assert isinstance(SqlPrWatch.__table__.c.etag.type, sa.Text)
     session = (await create_test_session(client))["id"]
     await _watch(client, session, ["merged"])
     long_etag = '{"pr":"' + "x" * 600 + '"}'
@@ -1774,3 +1777,208 @@ async def test_a_long_etag_round_trips(client: httpx.AsyncClient, db_uri: str) -
 
     stored = _store(db_uri).get_watch(session, PR)
     assert stored is not None and stored.etag == long_etag
+
+
+# ── Pass-2 regression coverage (F3, F5, F6, F7, F8, F9) ─────────────────
+
+
+async def test_failed_settle_after_lease_expiry_deduplicates_via_stable_id(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    fetcher: _Fetcher,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even after lease expiry following a failed settle, durable stable_id stops a second post."""
+    session = (await create_test_session(client))["id"]
+    fetcher.push(PR, _snap(head_sha="abc"))
+    assert (await _watch(client, session, ["merged"])).status_code == 200
+    store = pr_watches.get_store()
+    assert store is not None
+    real_settle = store.mark_delivery_delivered
+    failed_once = {"done": False}
+
+    def fail_first_settle(*args: Any, **kwargs: Any) -> bool:
+        if not failed_once["done"]:
+            failed_once["done"] = True
+            raise RuntimeError("commit unavailable")
+        return real_settle(*args, **kwargs)
+
+    monkeypatch.setattr(store, "mark_delivery_delivered", fail_first_settle)
+    fetcher.push(PR, _snap(state="MERGED", merged=True))
+    assert await pr_watches.poll_once() == 1
+    await _settle()
+    assert len(runner.notices(session)) == 1
+
+    # Reopen store past lease_until: retry finds the durable item and settles without re-posting.
+    reopened = PrWatchStore(db_uri)
+    row = reopened.get_delivery(session, PR, "merged")
+    assert row is not None and row.state == "pending" and row.lease_until is not None
+    expired = row.lease_until + 1
+    pr_watches._store = reopened
+    monkeypatch.setattr(time, "time", lambda: float(expired))
+    monkeypatch.setattr("omnigent.stores.pr_watch_store.now_epoch", lambda: expired)
+
+    assert await pr_watches.retry_due_deliveries() == 1
+    await _settle()
+    assert len(runner.notices(session)) == 1
+    settled = reopened.get_delivery(session, PR, "merged")
+    assert settled is not None and settled.state == "delivered"
+
+
+async def test_unlabeled_webhook_allows_subsequent_labeled_wake(
+    client: httpx.AsyncClient, runner: _Runner, fetcher: _Fetcher, secret: None
+) -> None:
+    """labeled -> unlabeled -> labeled on the same commit between polls wakes twice."""
+    session = (await create_test_session(client))["id"]
+    fetcher.push(PR, _snap(head_sha="abc"))
+    await _watch(client, session, ["label_added"])
+    for action, expected_recorded in (("labeled", 1), ("unlabeled", 0), ("labeled", 1)):
+        res = await _hook(
+            client,
+            "pull_request",
+            _pr_payload(action, label={"name": "ready"}, pull_request={"head": {"sha": "abc"}}),
+        )
+        assert res.status_code == 200
+        assert res.json() == {"recorded": expected_recorded}
+        if expected_recorded:
+            await _settle()
+            await client.post(
+                f"/v1/sessions/{session}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "idle", "turn_completed": True, "response_id": "t"},
+                },
+            )
+    await _settle()
+    expected = f"[System: PR acme/app#7 label_added (label ready) \u2014 {PR}]"
+    assert runner.notices(session) == [expected, expected]
+
+
+async def test_label_and_merge_in_same_poll_delivers_both_wakes(
+    client: httpx.AsyncClient, runner: _Runner, fetcher: _Fetcher, db_uri: str
+) -> None:
+    """Terminal cleanup must not drop co-events recorded in the same poll as the merge."""
+    session = (await create_test_session(client))["id"]
+    fetcher.push(PR, _snap(head_sha="abc"))
+    await _watch(client, session, ["label_added", "merged"])
+    fetcher.push(PR, _snap(head_sha="abc", labels=("ready",), state="MERGED", merged=True))
+
+    assert await pr_watches.poll_once() == 2
+    await _settle()
+
+    rows = _store(db_uri).list_deliveries(session)
+    assert sorted((r.event_type, r.state) for r in rows) == [
+        ("label_added", "delivered"),
+        ("merged", "delivered"),
+    ]
+    assert _store(db_uri).get_watch(session, PR) is None
+
+
+async def test_reregistering_after_unwatch_wakes_again_on_same_commit(
+    client: httpx.AsyncClient, runner: _Runner, fetcher: _Fetcher
+) -> None:
+    """Unwatching and registering again on the same commit must not be suppressed by old rows."""
+    session = (await create_test_session(client))["id"]
+    for _ in range(2):
+        fetcher.push(PR, _snap(head_sha="abc"))
+        assert (await _watch(client, session, ["label_added"])).status_code == 200
+        fetcher.push(PR, _snap(head_sha="abc", labels=("ready",)))
+        assert await pr_watches.poll_once() == 1
+        await _settle()
+        assert (
+            await client.delete(f"/v1/sessions/{session}/pr-watches", params={"pr_url": PR})
+        ).status_code == 204
+        await client.post(
+            f"/v1/sessions/{session}/events",
+            json={
+                "type": "external_session_status",
+                "data": {"status": "idle", "turn_completed": True, "response_id": "t"},
+            },
+        )
+    expected = f"[System: PR acme/app#7 label_added (label ready) \u2014 {PR}]"
+    assert runner.notices(session) == [expected, expected]
+
+
+async def test_failed_status_with_pending_context_does_not_settle(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    """Aggregate status=failure stays unsettled while any individual context is still pending."""
+    assert pr_watches._settle(
+        {},
+        {
+            "total_count": 2,
+            "state": "failure",
+            "statuses": [{"state": "failure"}, {"state": "pending"}],
+        },
+    ) == (False, None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls/7"):
+            return httpx.Response(
+                200,
+                json={"state": "open", "merged": False, "labels": [], "head": {"sha": "abc"}},
+            )
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={"total_count": 0, "check_runs": []})
+        if path.endswith("/status"):
+            if request.url.params.get("page") == "2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "total_count": 2,
+                        "state": "failure",
+                        "statuses": [{"state": "pending"}],
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={"Link": f'<{request.url}&page=2>; rel="next"'},
+                json={"total_count": 2, "state": "failure", "statuses": [{"state": "failure"}]},
+            )
+        return httpx.Response(404)
+
+    pr_watches._fetcher = pr_watches.GitHubFetcher(
+        token="tok", transport=httpx.MockTransport(handler)
+    )
+    snap = await pr_watches._fetcher.fetch(
+        pr_watches.parse_pr_url(PR),
+        None,
+        wanted_events=frozenset({"checks_settled"}),  # type: ignore[arg-type]
+    )
+    assert isinstance(snap, Fetched)
+    assert snap.snapshot.checks_settled is False
+    assert snap.snapshot.checks_conclusion is None
+
+
+async def test_deliver_skips_row_already_claimed_at_same_deadline(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When another store holds the row at the exact same lease deadline, _deliver skips it."""
+    session = (await create_test_session(client))["id"]
+    store_a = _store(db_uri)
+    store_b = _store(db_uri)
+    store_a.record_delivery(
+        session, PR, event_key="merged", event_type="merged", payload={}, message_text="wake"
+    )
+    fixed_now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: float(fixed_now))
+    monkeypatch.setattr("omnigent.stores.pr_watch_store.now_epoch", lambda: fixed_now)
+    # Second worker claims the row with the exact same lease_until deadline.
+    assert (
+        store_b.claim_delivery(
+            session, PR, "merged", now=fixed_now, lease_until=fixed_now + pr_watches._LEASE_S
+        )
+        is True
+    )
+    row = store_a.get_delivery(session, PR, "merged")
+    assert row is not None
+    posted: list[str] = []
+
+    async def fake_post(*args: Any, **_kwargs: Any) -> None:
+        posted.append(str(args[-1]))
+
+    monkeypatch.setattr(pr_watches, "_post_on_idle", fake_post)
+    await pr_watches._deliver(row)
+    assert posted == []

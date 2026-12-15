@@ -90,10 +90,10 @@ def register_pr_watch_routes(
         if conv.archived:
             raise OmnigentError(f"Session {session_id!r} is archived.", code=ErrorCode.CONFLICT)
 
-    @router.post("/sessions/{session_id}/pr-watches")
+    @router.post("/sessions/{session_id}/pr-watches", response_model=PrWatchResponse)
     async def create_pr_watch(
         request: Request, session_id: str, body: PrWatchCreateRequest
-    ) -> PrWatchResponse:
+    ) -> PrWatchResponse | JSONResponse:
         """
         Watch a pull request: wake this session when it changes in a watched way.
 
@@ -136,6 +136,7 @@ def register_pr_watch_routes(
             )
         await _live_session(session_id)
         await _vouch_for(session_id, parsed.url)
+        existing = await asyncio.to_thread(_store().get_watch, session_id, parsed.url)
         try:
             watch = await asyncio.to_thread(
                 _store().upsert_watch,
@@ -154,7 +155,22 @@ def register_pr_watch_routes(
                 code=ErrorCode.CONFLICT,
             ) from None
         if watch.last_snapshot is None:
-            await pr_watches.seed_baseline(watch)
+            seeded = await pr_watches.seed_baseline(watch)
+            if not seeded:
+                if existing is None:
+                    await asyncio.to_thread(_store().delete_watch, session_id, parsed.url)
+                return JSONResponse(
+                    {
+                        "error": {
+                            "code": "upstream_unavailable",
+                            "message": (
+                                "Could not read the pull request's current state to establish "
+                                "a watch baseline."
+                            ),
+                        }
+                    },
+                    status_code=503,
+                )
         return _response(watch)
 
     @router.delete("/sessions/{session_id}/pr-watches", status_code=204)

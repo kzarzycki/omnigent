@@ -1589,16 +1589,30 @@ def register_events_routes(
         user_id: str | None,
         text: str,
         delivery: Literal["queue_on_idle", "steer"] = "steer",
+        stable_id: str | None = None,
     ) -> dict[str, bool | str]:
         """Post a ``[System: …]`` notice into a session as ``user_id``'s message.
 
         Takes the user-message path, so a host-bound session whose runner is
         gone is relaunched to receive it. With ``delivery="queue_on_idle"`` a
         session that is mid-turn holds the notice until the turn settles.
+        When ``stable_id`` (a 32-hex id) is given and an item with that id is
+        already persisted on the session, the call is a no-op so retries after
+        a lost settlement cannot deliver twice.
         """
+        if stable_id is not None:
+            existing = await asyncio.to_thread(conversation_store.get_item, session_id, stable_id)
+            if existing is not None:
+                return {"queued": False, "item_id": existing.id}
+        data: dict[str, Any] = {
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        if stable_id is not None:
+            data["stable_id"] = stable_id
         body = SessionEventInput(
             type="message",
-            data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+            data=data,
             delivery=delivery,
         )
         with contextlib.ExitStack() as in_flight:

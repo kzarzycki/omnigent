@@ -10,6 +10,7 @@ across workspaces and acts on each row under its own workspace.
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -75,6 +76,7 @@ class PrWatchDelivery:
     due_at: int
     attempts: int
     lease_until: int | None = None
+    message_stable_id: str | None = None
 
 
 def _watch(row: SqlPrWatch) -> PrWatch:
@@ -108,6 +110,7 @@ def _delivery(row: SqlPrWatchDelivery) -> PrWatchDelivery:
         due_at=row.due_at,
         attempts=row.attempts,
         lease_until=row.lease_until,
+        message_stable_id=row.message_stable_id,
     )
 
 
@@ -158,6 +161,17 @@ class PrWatchStore:
                 )
                 if (count or 0) >= MAX_PR_WATCHES_PER_SESSION:
                     raise PrWatchLimitError(session_id)
+                # A fresh registration after an unwatch or terminal end starts a new
+                # watch lifecycle, so settled rows from an earlier watch do not suppress
+                # transitions on this one.
+                session.execute(
+                    delete(SqlPrWatchDelivery).where(
+                        SqlPrWatchDelivery.workspace_id == ws,
+                        SqlPrWatchDelivery.session_id == session_id,
+                        SqlPrWatchDelivery.pr_url == pr_url,
+                        SqlPrWatchDelivery.state != "pending",
+                    )
+                )
                 row = SqlPrWatch(
                     workspace_id=ws,
                     session_id=session_id,
@@ -326,6 +340,7 @@ class PrWatchStore:
                             state=PENDING,
                             due_at=now,
                             attempts=0,
+                            message_stable_id=uuid.uuid4().hex,
                             created_at=now,
                             updated_at=now,
                         )

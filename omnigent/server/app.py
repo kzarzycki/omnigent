@@ -4895,15 +4895,24 @@ def create_app(
         def post(session_id: str, user_id: str | None, text: str) -> Awaitable[object]:
             return handler(app=app, session_id=session_id, user_id=user_id, text=text)
 
-        def post_on_idle(session_id: str, user_id: str | None, text: str) -> Awaitable[object]:
+        def post_on_idle(
+            session_id: str,
+            user_id: str | None,
+            text: str,
+            *,
+            stable_id: str | None = None,
+        ) -> Awaitable[object]:
             # A wake must not land mid-turn: a busy session holds it until the turn settles.
-            return handler(
-                app=app,
-                session_id=session_id,
-                user_id=user_id,
-                text=text,
-                delivery="queue_on_idle",
-            )
+            kwargs: dict[str, Any] = {
+                "app": app,
+                "session_id": session_id,
+                "user_id": user_id,
+                "text": text,
+                "delivery": "queue_on_idle",
+            }
+            if stable_id is not None:
+                kwargs["stable_id"] = stable_id
+            return handler(**kwargs)
 
         app.state.post_server_message = post
         session_subscriptions.configure(conversation_store, permission_store, post_on_idle)
