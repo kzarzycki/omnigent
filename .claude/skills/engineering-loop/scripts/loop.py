@@ -121,6 +121,11 @@ def stamp(
             raise gatekeeper.Refused(
                 f"stamp: `omnigent_agent.py signature` failed ({said.stderr.strip()[-200:]}): {hint}"
             )
+    if "?" in signature.split(", ")[0].split("/"):
+        raise gatekeeper.Refused(
+            f"stamp: signature {signature!r} has a `?` part: pass --signature with the value of the "
+            "brief's AGENT_SIGNATURE= line"
+        )
     kept: list[str] = []
     risk, fence = None, ""
     for line in text.splitlines():
@@ -173,6 +178,8 @@ def fenced(text: str) -> list[str]:
 
 # a verifier pass's tool-call budget: past it the pass stops and reports what it checked (#2870). Passes seen ran 11-62
 # calls, most under 30; 40 leaves a full pass room and stops a pass that explores the tree on a resent ~100k context.
+# the loop's pure-prose runbook for this repo, whose `## Verifier brief` section goes into every verifier brief
+RUNBOOK = Path(".agents/loop.md")
 TOOL_CALL_BUDGET = 40
 FILE_LIST_CAP = 120
 # lines of a PR body a verifier gains nothing from, since no criterion is about them
@@ -333,8 +340,8 @@ def brief(
     verifier role, the base (the merge-base with the PR's own base branch), the head, the spec, the pass (one after the
     newest verdict review's) and its report path, from pass 2 the previous report and its head, then the PR's labels, its title and body verbatim (fenced, so a verifier with no GitHub access reads them),
     then the priorities
-    file as is and loop.md's `## Verifier brief`, read from loop.md where the policy is gatekeeper.md's. For each spec it
-    prints `- Acceptance tests: <command> <issue>`, the command loop.md's `acceptance.tests` (its old `Acceptance tests:` line) names, else the
+    file as is and the runbook's `## Verifier brief` (.agents/loop.md). For each spec it
+    prints `- Acceptance tests: <command> <issue>`, the command .gatekeeper.yml's `checks.acceptance.tests` names, else the
     fallback `uv run <this folder>/acceptance.py`, so the verifier runs the one the worker ran. A proof log whose first line isn't the head is refused, since the
     verifier counts a stale proof as missing and spends the pass on it. With `far` (a verifier on another host, `far` an
     absolute path there holding a clone of the repo) its paths are that host's: it fetches the head and makes its own
@@ -346,10 +353,9 @@ def brief(
         _, loop = gatekeeper.project()
         # read under the PR's own base's policy, so a stacked PR's gate is its base's, not the default branch's
         gate_line = gates_line(pull["headRefOid"])
-    policy = loop  # the cap's setting is the policy's, not loop.md's
-    if isinstance(loop, gatekeeper.Policy):
-        where = gatekeeper.toplevel() / gatekeeper.LOOP
-        loop = gatekeeper.read(where) if where.exists() else None
+    policy = loop
+    runbook = gatekeeper.toplevel() / RUNBOOK
+    notes = gatekeeper.read(runbook) if runbook.exists() else ""
     head = pull["headRefOid"]
     # first, before anything is written: a pass on a head that conflicts with its base is spent on a head that can't land
     if not allow_conflict and (files := gatekeeper.conflicted(pr, pull["baseRefName"], head)):
@@ -360,12 +366,22 @@ def brief(
     if missing := [str(log) for log in proofs if not log.is_file()]:
         raise gatekeeper.Refused(f"PR #{pr}: no proof log at {', '.join(missing)}")
     # byte for byte, as lead.md's `head -1 <log> | grep -qx <head>` compares: a trailing space or CR is another line
-    if stale := [
-        str(log) for log in proofs if log.read_bytes().split(b"\n", 1)[0] != head.encode()
-    ]:
-        raise gatekeeper.Refused(
-            f"PR #{pr}: stale proof, its first line isn't the head {head}: {', '.join(stale)}; rerun it"
+    firsts = {log: log.read_bytes().split(b"\n", 1)[0].decode(errors="replace") for log in proofs}
+    wrong = {log: first for log, first in firsts.items() if first != head}
+    sha = {log for log, first in wrong.items() if re.fullmatch(r"[0-9a-f]{40}", first)}
+    problems = []  # both kinds in one refusal, so a mixed set is repaired in one round
+    if stale := [f"{log} ({first})" for log, first in wrong.items() if log in sha]:
+        problems.append(
+            f"stale proof, its first line is another commit than the head {head}: {', '.join(stale)}; rerun it"
         )
+    if found := [f"{log} ({first!r})" for log, first in wrong.items() if log not in sha]:
+        # a label or a stray character on line 1: the log may be fresh, only its stamp is misshapen (#3835)
+        problems.append(
+            "proof not stamped with the head: line 1 must be the bare `git rev-parse HEAD` output "
+            f"{head} and nothing else, found {', '.join(found)}"
+        )
+    if problems:
+        raise gatekeeper.Refused(f"PR #{pr}: " + "; ".join(problems))
     if problem := deviations_gap(pull["body"] or ""):
         raise gatekeeper.Refused(f"PR #{pr}: {problem}")
     reviewed = gatekeeper.passes(pull)
@@ -401,7 +417,7 @@ def brief(
         gate_line,
     ]
     # the command the worker ran for each spec's checks, so the verifier runs the same one (references/check-rules.md, Acceptance checks)
-    command = gatekeeper.loop_setting(loop or "", "acceptance.tests") or (
+    command = gatekeeper.check_setting(policy, "acceptance.tests") or (
         f"uv run {runner if far else os.path.relpath(runner)}"
     )
     lines += [f"- Acceptance tests: {command} {n}" for n in issues]
@@ -485,7 +501,7 @@ def brief(
     if priorities is not None:
         lines += ["", "Priorities:", priorities.read_text().rstrip()]
     # as written, but for the blank lines around it: indentation may be a snippet's
-    if (own := gatekeeper.section(loop or "", "Verifier brief").strip("\n")).strip():
+    if (own := gatekeeper.section(notes, "Verifier brief").strip("\n")).strip():
         lines += ["", own]
     # a warning for the lead, on stderr: the brief on stdout is the verifier's and stays as it is
     try:

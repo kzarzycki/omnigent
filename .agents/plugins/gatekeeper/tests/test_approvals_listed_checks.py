@@ -1,4 +1,4 @@
-"""#3023: `loop.required_checks` lists checks that must be green on the head though the forge requires none (a base with
+"""#3023: `checks.required` lists checks that must be green on the head though the forge requires none (a base with
 no rules or protection, or a plan with no rules API); `check merge` and `land` hold the merge on a listed check that is
 missing or not green, and a policy without the key behaves as before."""
 
@@ -13,7 +13,7 @@ from approvals_harness import (
     git_in,
     lands,  # noqa: F401  (fixture)
 )
-from test_approvals import VERDICT, approved, in_project, loop_md, pull
+from test_approvals import VERDICT, approved, in_project, loop_md, pull, put_policy
 
 LISTED = loop_md("loop:\n  required_checks:\n    - ci-tests\n    - lint\n")
 
@@ -87,15 +87,13 @@ def test_a_loop_status_in_the_list_is_never_waited_on(monkeypatch: pytest.Monkey
 
 
 def listed_policy(lands: dict[str, Any], names: str) -> None:
-    """The base's loop.md with `loop.required_checks` set (or none), committed to origin's main before a PR opens."""
+    """The base's .gatekeeper.yml with `checks.required` set (or none), committed to origin's main before a PR opens."""
     work = lands["work"]
     setting = (
         f"loop:\n  required_checks:\n{names}\n" if names else "land:\n  batch_wait_seconds: 0\n"
     )
-    (work / "docs" / "agents" / "loop.md").write_text(
-        GITHUB_RULE.replace("```yaml\n", f"```yaml\n{setting}", 1)
-    )
-    git_in(work, "add", "docs")
+    put_policy(work, loop_md(f"{setting}{GITHUB_RULE}"))
+    git_in(work, "add", ".gatekeeper.yml")
     git_in(work, "commit", "-q", "-m", "policy")
     git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
     git_in(work, "fetch", "-q", "origin")
@@ -152,7 +150,7 @@ def test_land_without_the_key_merges_a_pr_the_forge_requires_no_check_of(
 
 def test_the_key_is_a_list_of_names_and_a_string_is_refused() -> None:
     assert approvals.settings(LISTED)["required_checks"] == ["ci-tests", "lint"]
-    with pytest.raises(approvals.Refused, match="required_checks"):
+    with pytest.raises(approvals.Refused, match="checks\\.required"):
         approvals.settings(loop_md("loop:\n  required_checks: lint\n"))
 
 
@@ -250,5 +248,5 @@ def test_a_conflicting_draft_land_readied_goes_back_to_draft_when_the_lock_adds_
 
 @pytest.mark.parametrize("name", ["''", "'  '"])
 def test_a_blank_check_name_in_the_list_is_refused_naming_the_key(name: str) -> None:
-    with pytest.raises(approvals.Refused, match="required_checks.*blank"):
+    with pytest.raises(approvals.Refused, match="checks\\.required.*blank"):
         approvals.settings(loop_md(f"loop:\n  required_checks:\n    - {name}\n"))

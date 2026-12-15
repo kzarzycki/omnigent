@@ -15,7 +15,9 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any, NamedTuple
 
 sys.dont_write_bytecode = True
@@ -24,11 +26,26 @@ sys.dont_write_bytecode = True
 
 MAX_ACTIVITY_SESSIONS = 100  # default highest-cost sessions analyzed (0 = all)
 IDLE_GAP_SECONDS = 300.0  # inter-turn/user gaps past this count as idle, not active
+SIGNIFICANT_IDLE_GAP_SECONDS = 900.0  # >= 15m idle gaps surfaced in the idle-gap breakdown
 MAX_STEP_SECONDS = 1800.0  # cap on one single tool/step wall duration
 FETCH_WORKERS = 8  # concurrent session-item requests on cache miss
 ITEMS_PAGE_LIMIT = 1000
 ITEMS_MAX_PAGES = 200
 ITEMS_TIMEOUT = 60.0
+
+TIMELINE_CATEGORIES = (
+    "coding",
+    "exploring",
+    "building",
+    "testing",
+    "verifying",
+    "overhead",
+    "waiting",
+    "unclassified",
+)
+MAX_CONTEXT_BARS = 24  # max downsampled bars per session in offline HTML context-growth chart
+_PASS_RE = re.compile(r"(?:-p|\bpass\s*)(\d+)\b", re.IGNORECASE)
+_RETRY_RE = re.compile(r"-r(\d+)\b", re.IGNORECASE)
 
 HIGH_OVERHEAD_SHARE = 0.25  # overhead >= 25% of active time
 HIGH_BLOCKING_WAIT_SHARE = 0.20  # blocking wait >= 20% of (active + blocking wait)
@@ -99,14 +116,25 @@ def infer_role(s: dict[str, Any]) -> str:
     if s.get("sub_agent_name"):
         return f"subagent:{str(s['sub_agent_name']).strip().lower()}"
     title = (s.get("title") or "").lower()
-    if any(tok in title for tok in ("security audit", "pass-", "pass ", "review")):
-        return "verifier"
-    if title.startswith(("build ", "fix ", "spike:", "implement ", "feat:")):
-        return "worker"
     words = re.findall(r"[a-z]+", title)
-    for rw in ROLE_WORDS:
-        if rw in words:
-            return rw
+    if "verifier" in words:
+        return "verifier"
+    if (
+        any(w in words for w in ("lead", "lane", "coordinator"))
+        or re.search(r"\bweekend\s*:", title) is not None
+        or "chief of staff" in title
+    ):
+        return "lead"
+    if "pm" in words:
+        return "pm"
+    if "worker" in words or title.startswith(("build ", "fix ", "spike:", "implement ", "feat:")):
+        return "worker"
+    if any(tok in title for tok in ("security audit", "pass-", "pass ", "review")) or (
+        "verify" in words
+    ):
+        return "verifier"
+    if "land" in words:
+        return "land"
     return "interactive"
 
 
@@ -326,6 +354,61 @@ def fetch_session_items(
         "errors": errors,
         "incomplete": incomplete,
     }
+
+
+def fetch_usage_timelines(
+    client: Any,
+    sessions: list[dict[str, Any]],
+    *,
+    max_workers: int = FETCH_WORKERS,
+    error_types: tuple[type[BaseException], ...] = (OSError, ValueError, RuntimeError),
+) -> dict[str, list[dict[str, Any]]]:
+    """Fetch ``GET /v1/sessions/{id}/usage-timeline`` for sessions advertising ``has_usage_timeline``."""
+    timelines: dict[str, list[dict[str, Any]]] = {}
+    targets: list[dict[str, Any]] = []
+    for s in sessions:
+        sid = s.get("id")
+        if not sid:
+            continue
+        embedded = s.get("usage_timeline")
+        if isinstance(embedded, list) and embedded:
+            timelines[sid] = [x for x in embedded if isinstance(x, dict)]
+        elif s.get("has_usage_timeline"):
+            targets.append(s)
+    if not targets:
+        return timelines
+
+    def _fetch_one(sid: str) -> list[dict[str, Any]]:
+        doc = client.call("GET", f"/v1/sessions/{sid}/usage-timeline", timeout=ITEMS_TIMEOUT)
+        if isinstance(doc, list):
+            return [x for x in doc if isinstance(x, dict)]
+        if isinstance(doc, dict):
+            rows = doc.get("turns") or doc.get("items") or doc.get("data") or []
+            if isinstance(rows, list):
+                return [x for x in rows if isinstance(x, dict)]
+        return []
+
+    workers = max(1, min(max_workers, len(targets)))
+    if workers == 1:
+        for s in targets:
+            try:
+                rows = _fetch_one(s["id"])
+                if rows:
+                    timelines[s["id"]] = rows
+            except error_types:
+                pass
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fut_map = {pool.submit(_fetch_one, s["id"]): s["id"] for s in targets}
+            for fut in as_completed(fut_map):
+                sid = fut_map[fut]
+                try:
+                    rows = fut.result()
+                    if rows:
+                        timelines[sid] = rows
+                except error_types:
+                    pass
+    return timelines
 
 
 # --- hierarchical deterministic classifier ---------------------------------------------------
@@ -1597,6 +1680,546 @@ def _empty_metrics() -> dict[str, float]:
     }
 
 
+def _extract_item_text(it: dict[str, Any] | None) -> str:
+    """Extract concise human-readable text from an item (message, tool call, or event)."""
+    if not isinstance(it, dict):
+        return ""
+    for key in ("text", "message", "summary", "reason"):
+        val = it.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    content = it.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for blk in content:
+            if isinstance(blk, str) and blk.strip():
+                parts.append(blk.strip())
+            elif isinstance(blk, dict):
+                txt = blk.get("text") or blk.get("content")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+        if parts:
+            return " ".join(parts)
+    if it.get("type") == "function_call":
+        name = str(it.get("name") or "")
+        args = str(it.get("arguments") or "")
+        return f"tool:{name} {args}".strip()
+    if it.get("type") == "function_call_output":
+        out = it.get("output")
+        if isinstance(out, str) and out.strip():
+            return f"tool_output: {out.strip()}"
+        return "tool_output"
+    return ""
+
+
+def _short_preview(text: str, limit: int = 80) -> str:
+    flat = " ".join((text or "").split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _format_item_label(it: dict[str, Any] | None) -> str:
+    if not isinstance(it, dict):
+        return "-"
+    t = str(it.get("type") or "")
+    role = str(it.get("role") or "")
+    txt = _extract_item_text(it)
+    if t == "message":
+        prefix = f"{role}: " if role else ""
+        return _short_preview(f"{prefix}{txt}" if txt else (role or "message"))
+    if t == "function_call":
+        name = str(it.get("name") or "tool")
+        return _short_preview(f"call {name}: {txt[len(f'tool:{name}') :].strip()}" if txt else name)
+    if t == "function_call_output":
+        return _short_preview(txt or "tool_output")
+    if txt:
+        return _short_preview(f"{t}: {txt}" if t else txt)
+    return _short_preview(t or "-")
+
+
+def _extract_structured_wait(
+    items_window: list[dict[str, Any] | None],
+) -> tuple[str | None, str | None, str | None]:
+    """Read structured wait_kind/wait_target/wake_trigger fields when recorded by the server."""
+    wait_kind: str | None = None
+    wait_target: str | None = None
+    wake_trigger: str | None = None
+    for it in items_window:
+        if not isinstance(it, dict):
+            continue
+        sources = [it]
+        for subkey in ("wait", "metadata", "wait_state", "idle_reason"):
+            sub = it.get(subkey)
+            if isinstance(sub, dict):
+                sources.append(sub)
+        for src in sources:
+            if wait_kind is None:
+                wk = src.get("wait_kind") or src.get("idle_kind")
+                if isinstance(wk, str) and wk.strip():
+                    wait_kind = wk.strip().lower()
+            if wait_target is None:
+                wt = src.get("wait_target") or src.get("target_id") or src.get("wait_target_id")
+                if isinstance(wt, str) and wt.strip():
+                    wait_target = wt.strip()
+            if wake_trigger is None:
+                wg = src.get("wake_trigger")
+                if isinstance(wg, str) and wg.strip():
+                    wake_trigger = wg.strip()
+    return wait_kind, wait_target, wake_trigger
+
+
+def _infer_wait_kind(
+    preceding_text: str,
+    wake_text: str,
+    *,
+    gap_kind: str = "between_turns",
+    wake_is_user: bool | None = None,
+) -> str:
+    """Deterministically infer an idle gap's cause when structured ``wait_kind`` is absent."""
+    pre = (preceding_text or "").lower()
+    wake = (wake_text or "").lower()
+    both = f"{pre}\n{wake}"
+    if any(
+        tok in both
+        for tok in ("usage limit", "rate limit", "rate_limit", "hit your", "quota", "resets ")
+    ):
+        return "quota_wall"
+    if any(
+        tok in both
+        for tok in (
+            "runner_relaunched",
+            "no live runner",
+            "host_offline",
+            "session was restarted",
+            "runner went away",
+            "revived",
+        )
+    ):
+        return "runner_offline"
+    if any(
+        tok in both
+        for tok in (
+            ".lock",
+            "flock",
+            "gate slot",
+            "host slot",
+            "host build",
+            "mac build",
+            "build lock",
+            "lock contention",
+            "waiting on lock",
+        )
+    ):
+        return "host_lock"
+    if any(
+        tok in both
+        for tok in (
+            "mergify",
+            "merge queue",
+            "loop:queued",
+            "waiting on ci",
+            "ci checks",
+            "actions/runs",
+            "queue check",
+            "waits: ci",
+        )
+    ):
+        return "ci_queue"
+    if any(
+        tok in both
+        for tok in (
+            "sub-agent",
+            "[system: session",
+            "omnigent_agent.py wait",
+            "omnigent_agent:wait",
+            "waiting on verifier",
+            "waiting on worker",
+            "waiting on lead",
+            "waits: session",
+            "verifier pass",
+        )
+    ):
+        return "child_session"
+    if any(
+        tok in wake
+        for tok in (
+            "resume line",
+            "no progress",
+            "your turn ended with no ending",
+            "unwatched",
+            "nudge",
+        )
+    ):
+        return "silent_stall"
+    is_user_wake = wake_is_user if wake_is_user is not None else (gap_kind == "between_turns")
+    if (
+        any(
+            tok in wake
+            for tok in (
+                "[answer to ",
+                "[relayed by ",
+                "[message from session",
+                "supervisor:",
+            )
+        )
+        or any(tok in pre for tok in ("user needed", "done:", "parked:", "sys_ask_user"))
+        or (is_user_wake and bool(wake.strip()))
+    ):
+        return "user_or_pm"
+    return "unknown"
+
+
+def _make_usage_snapshot(
+    inp: float,
+    out: float,
+    cache: float,
+    cost_val: float,
+    ctx: float,
+    *,
+    has_cost: bool,
+    has_uncached: bool,
+    has_cache: bool,
+) -> dict[str, Any]:
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "uncached_tokens": inp + out,
+        "cache_read_tokens": cache,
+        "cost_usd": cost_val,
+        "context_tokens": ctx,
+        "has_cost": has_cost,
+        "has_uncached": has_uncached,
+        "has_cache": has_cache,
+    }
+
+
+def _extract_usage_dict(obj: Any) -> dict[str, Any] | None:
+    """Normalize a per-turn usage snapshot dict if it contains at least one token/cost metric."""
+    if not isinstance(obj, dict):
+        return None
+    has_any = any(
+        obj.get(k) is not None
+        for k in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cost_usd",
+            "context_tokens",
+        )
+    )
+    if not has_any:
+        return None
+    has_uncached = obj.get("input_tokens") is not None or obj.get("output_tokens") is not None
+    inp = float(obj.get("input_tokens") or 0.0)
+    out = float(obj.get("output_tokens") or 0.0)
+    cache_raw = obj.get("cache_read_input_tokens")
+    if cache_raw is None:
+        cache_raw = obj.get("cache_read_tokens")
+    has_cache = cache_raw is not None
+    cache = float(cache_raw or 0.0)
+    has_cost = obj.get("cost_usd") is not None
+    cost_val = float(obj.get("cost_usd") or 0.0)
+    ctx_raw = obj.get("context_tokens")
+    ctx = float(ctx_raw) if ctx_raw is not None else (inp + cache)
+    return _make_usage_snapshot(
+        inp,
+        out,
+        cache,
+        cost_val,
+        ctx,
+        has_cost=has_cost,
+        has_uncached=has_uncached,
+        has_cache=has_cache,
+    )
+
+
+def _extract_turn_usage_from_items(t_items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate per-turn usage snapshots embedded on items within one turn."""
+    found = False
+    has_cost = has_uncached = has_cache = False
+    inp = out = cache = cost_val = ctx = 0.0
+    for it in t_items:
+        u = _extract_usage_dict(it.get("usage"))
+        if u is None and it.get("type") in ("usage", "turn_usage", "turn_complete"):
+            u = _extract_usage_dict(it)
+        if u is None:
+            continue
+        found = True
+        has_cost = has_cost or bool(u["has_cost"])
+        has_uncached = has_uncached or bool(u["has_uncached"])
+        has_cache = has_cache or bool(u["has_cache"])
+        inp += u["input_tokens"]
+        out += u["output_tokens"]
+        cache += u["cache_read_tokens"]
+        cost_val += u["cost_usd"]
+        ctx = max(ctx, u["context_tokens"])
+    if not found:
+        return None
+    return _make_usage_snapshot(
+        inp,
+        out,
+        cache,
+        cost_val,
+        ctx,
+        has_cost=has_cost,
+        has_uncached=has_uncached,
+        has_cache=has_cache,
+    )
+
+
+def _allocate_turn_metric(
+    active_turns: list[dict[str, Any]],
+    sess_total: float,
+    *,
+    snap_key: str,
+    has_key: str,
+    use_token_weights: bool = False,
+) -> list[float]:
+    """Allocate a session metric across active turns, honoring snapshots and conserving total."""
+    known_flags = [
+        tr["usage_snapshot"] is not None and bool(tr["usage_snapshot"].get(has_key))
+        for tr in active_turns
+    ]
+    if not any(known_flags):
+        if use_token_weights:
+            tok_weights = [
+                float(
+                    tr["usage_snapshot"]["uncached_tokens"]
+                    + tr["usage_snapshot"]["cache_read_tokens"]
+                )
+                if tr["usage_snapshot"] is not None
+                else 0.0
+                for tr in active_turns
+            ]
+            w_tok = sum(tok_weights)
+            if w_tok > 0:
+                return [sess_total * (wt / w_tok) for wt in tok_weights]
+        sum_active = sum(tr["active_s"] for tr in active_turns)
+        if sum_active > 0:
+            weights = [tr["active_s"] for tr in active_turns]
+        else:
+            weights = [
+                float(sum(tr["cmd_calls"].values()) or len(tr["buckets_s"])) for tr in active_turns
+            ]
+        w_sum = sum(weights)
+        return [sess_total * (wt / w_sum) if w_sum > 0 else 0.0 for wt in weights]
+
+    used = sum(
+        float(tr["usage_snapshot"][snap_key])
+        for tr, is_known in zip(active_turns, known_flags)
+        if is_known
+    )
+    rem = max(0.0, sess_total - used)
+    missing_idx = [i for i, is_known in enumerate(known_flags) if not is_known]
+    if not missing_idx:
+        if rem > 0.0 and used > 0.0:
+            return [
+                float(tr["usage_snapshot"][snap_key]) * (1.0 + rem / used) for tr in active_turns
+            ]
+        return [float(tr["usage_snapshot"][snap_key]) for tr in active_turns]
+
+    m_weights: dict[int, float] = {}
+    if use_token_weights:
+        cand = {
+            i: float(
+                active_turns[i]["usage_snapshot"]["uncached_tokens"]
+                + active_turns[i]["usage_snapshot"]["cache_read_tokens"]
+            )
+            if active_turns[i]["usage_snapshot"] is not None
+            else 0.0
+            for i in missing_idx
+        }
+        if sum(cand.values()) > 0.0:
+            m_weights = cand
+    if not m_weights:
+        m_active = sum(active_turns[i]["active_s"] for i in missing_idx)
+        if m_active > 0:
+            m_weights = {i: active_turns[i]["active_s"] for i in missing_idx}
+        else:
+            m_weights = {
+                i: float(
+                    sum(active_turns[i]["cmd_calls"].values()) or len(active_turns[i]["buckets_s"])
+                )
+                for i in missing_idx
+            }
+    m_wsum = sum(m_weights.values())
+    out: list[float] = []
+    for i, (tr, is_known) in enumerate(zip(active_turns, known_flags)):
+        if is_known:
+            out.append(float(tr["usage_snapshot"][snap_key]))
+        elif m_wsum > 0:
+            out.append(rem * (m_weights[i] / m_wsum))
+        else:
+            out.append(0.0)
+    return out
+
+
+def _align_usage_timeline(
+    turn_records: list[dict[str, Any]],
+    timeline_rows: list[dict[str, Any]] | None,
+) -> None:
+    """Attach optional ``GET /v1/sessions/{id}/usage-timeline`` snapshots to turns lacking item usage."""
+    if not timeline_rows or not turn_records:
+        return
+    by_turn: dict[int, dict[str, float]] = {}
+    positional: list[dict[str, float]] = []
+    for row in timeline_rows:
+        snap = _extract_usage_dict(row.get("usage") if isinstance(row.get("usage"), dict) else row)
+        if snap is None:
+            continue
+        idx_raw = row.get("turn_index")
+        if idx_raw is None:
+            idx_raw = row.get("turn")
+        if isinstance(idx_raw, int) and idx_raw >= 1:
+            by_turn[idx_raw] = snap
+        else:
+            positional.append(snap)
+    for pos, tr in enumerate(turn_records, start=1):
+        if tr["usage_snapshot"] is not None:
+            continue
+        if pos in by_turn:
+            tr["usage_snapshot"] = by_turn[pos]
+        elif pos - 1 < len(positional):
+            tr["usage_snapshot"] = positional[pos - 1]
+
+
+def _choose_bucket_seconds(span_seconds: float) -> int:
+    """Pick a readable UTC-aligned timeline bucket width for the observed span."""
+    if span_seconds <= 2 * 3600:
+        return 900  # 15m
+    if span_seconds <= 6 * 3600:
+        return 1800  # 30m
+    if span_seconds <= 18 * 3600:
+        return 3600  # 1h
+    if span_seconds <= 48 * 3600:
+        return 7200  # 2h
+    if span_seconds <= 96 * 3600:
+        return 14400  # 4h
+    if span_seconds <= 7 * 86400:
+        return 21600  # 6h
+    return 86400  # 24h
+
+
+def _format_bucket_label(start_ts: float, end_ts: float, bucket_s: int) -> str:
+    st = datetime.fromtimestamp(start_ts, tz=timezone.utc)
+    en = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+    if bucket_s >= 86400:
+        return st.strftime("%Y-%m-%d")
+    if st.date() == en.date():
+        return f"{st.strftime('%m-%d %H:%M')}-{en.strftime('%H:%M')}"
+    return f"{st.strftime('%m-%d %H:%M')}..{en.strftime('%m-%d %H:%M')}"
+
+
+def _fmt_utc_ts(ts: float | None) -> str:
+    if ts is None:
+        return "-"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%m-%d %H:%M")
+
+
+def _build_timeline(
+    events: list[tuple[float, str, float, float, float, float]],
+    *,
+    bucket_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Bucket timestamped ``(ts, category, active_s, wait_s, calls, cost_usd)`` chronologically."""
+    if not events:
+        return {"bucket_seconds": int(bucket_seconds or 3600), "buckets": []}
+    ts_vals = [ev[0] for ev in events]
+    span = max(ts_vals) - min(ts_vals)
+    bs = (
+        int(bucket_seconds)
+        if bucket_seconds and bucket_seconds > 0
+        else _choose_bucket_seconds(span)
+    )
+    grouped: dict[int, dict[str, Any]] = {}
+    for ts, cat, active_s, wait_s, calls, cost_usd in events:
+        b_start = int(ts // bs) * bs
+        slot = grouped.setdefault(
+            b_start,
+            {
+                "active_seconds": 0.0,
+                "blocking_wait_seconds": 0.0,
+                "calls": 0.0,
+                "cost_usd": 0.0,
+                "cat_s": Counter(),
+                "cat_calls": Counter(),
+            },
+        )
+        slot["active_seconds"] += active_s
+        slot["blocking_wait_seconds"] += wait_s
+        slot["calls"] += calls
+        slot["cost_usd"] += cost_usd
+        slot["cat_s"][cat] += wait_s if cat == "waiting" else active_s
+        slot["cat_calls"][cat] += calls
+
+    buckets_out: list[dict[str, Any]] = []
+    for b_start in sorted(grouped):
+        slot = grouped[b_start]
+        b_end = b_start + bs
+        engaged = slot["active_seconds"] + slot["blocking_wait_seconds"]
+        tot_calls = slot["calls"]
+        cats_out: dict[str, dict[str, float]] = {}
+        for cat in TIMELINE_CATEGORIES:
+            sec = float(slot["cat_s"].get(cat, 0.0))
+            c_calls = float(slot["cat_calls"].get(cat, 0.0))
+            if engaged > 0:
+                share = sec / engaged
+            elif tot_calls > 0:
+                share = c_calls / tot_calls
+            else:
+                share = 0.0
+            cats_out[cat] = {
+                "seconds": round(sec, 1),
+                "share": round(share, 4),
+                "calls": round(c_calls, 1),
+            }
+        dominant = max(
+            TIMELINE_CATEGORIES,
+            key=lambda c: (cats_out[c]["seconds"], cats_out[c]["calls"], c),
+        )
+        buckets_out.append(
+            {
+                "start_ts": float(b_start),
+                "end_ts": float(b_end),
+                "label": _format_bucket_label(float(b_start), float(b_end), bs),
+                "active_seconds": round(slot["active_seconds"], 1),
+                "blocking_wait_seconds": round(slot["blocking_wait_seconds"], 1),
+                "calls": round(slot["calls"], 1),
+                "cost_usd": round(slot["cost_usd"], 4),
+                "dominant_category": dominant,
+                "categories": cats_out,
+            }
+        )
+    return {"bucket_seconds": bs, "buckets": buckets_out}
+
+
+def _downsample_points(
+    points: list[dict[str, Any]], max_bars: int = MAX_CONTEXT_BARS
+) -> list[dict[str, Any]]:
+    """Downsample a long turn curve to at most ``max_bars`` representative points while keeping first, peak, and last."""
+    if len(points) <= max_bars:
+        return points
+    peak_idx = max(range(len(points)), key=lambda i: points[i]["context_tokens"])
+    step = (len(points) - 1) / float(max_bars - 1)
+    idxs = {round(i * step) for i in range(max_bars)}
+    idxs.add(0)
+    idxs.add(len(points) - 1)
+    idxs.add(peak_idx)
+    ordered = sorted(idxs)
+    while len(ordered) > max_bars:
+        # Drop an interior non-peak index closest to its neighbors
+        cand = next(
+            (i for i in ordered[1:-1] if i != peak_idx),
+            ordered[1],
+        )
+        ordered.remove(cand)
+    return [points[i] for i in ordered]
+
+
 def analyze_activities(
     sessions: list[dict[str, Any]],
     items_by_sid: dict[str, list[dict[str, Any]]],
@@ -1604,6 +2227,8 @@ def analyze_activities(
     total_matched: int | None = None,
     cache_stats: dict[str, int] | None = None,
     scope_desc: str = "all sessions",
+    bucket_seconds: int | None = None,
+    usage_timeline_by_sid: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Build hierarchical activity telemetry over selected sessions and their items."""
     sub_metrics: dict[str, dict[str, float]] = defaultdict(_empty_metrics)
@@ -1625,12 +2250,21 @@ def analyze_activities(
 
     analyzed = 0
     exact_pair_sessions = 0
+    per_turn_usage_sessions = 0
     total_calls = 0
     packed_calls = 0
     low_conf_calls = 0
     unclassified_calls = 0.0
     unknown_cmds: Counter[str] = Counter()
     low_conf_samples: Counter[str] = Counter()
+
+    timeline_events: list[tuple[float, str, float, float, float, float]] = []
+    session_rows: list[dict[str, Any]] = []
+    idle_gaps: list[dict[str, Any]] = []
+    turn_usage_sessions: list[dict[str, Any]] = []
+    ttfc_values: list[float] = []
+    min_created_at: float | None = None
+    min_first_code_at: float | None = None
 
     for s in sessions:
         sid = s.get("id")
@@ -1641,15 +2275,25 @@ def analyze_activities(
             continue
         analyzed += 1
         role = infer_role(s)
+        title = str(s.get("title") or "")
         u = s.get("usage") or {}
         sess_cost = float(u.get("cost_usd") or 0.0)
         sess_uncached = int((u.get("input_tokens") or 0) + (u.get("output_tokens") or 0))
         sess_cache_read = int(u.get("cache_read_input_tokens") or 0)
-        cal_span = max(0.0, float((s.get("updated_at") or 0) - (s.get("created_at") or 0)))
+        created_raw = s.get("created_at")
+        updated_raw = s.get("updated_at")
+        created_at = float(created_raw) if created_raw is not None else None
+        updated_at = float(updated_raw) if updated_raw is not None else None
+        cal_span = (
+            max(0.0, updated_at - created_at)
+            if created_at is not None and updated_at is not None
+            else 0.0
+        )
+        if created_at is not None:
+            min_created_at = (
+                created_at if min_created_at is None else min(min_created_at, created_at)
+            )
 
-        total_cost += sess_cost
-        total_uncached += sess_uncached
-        total_cache_read += sess_cache_read
         total_calendar_s += cal_span
 
         rt = role_totals.setdefault(
@@ -1665,9 +2309,6 @@ def analyze_activities(
             },
         )
         rt["sessions"] += 1
-        rt["cost_usd"] += sess_cost
-        rt["uncached_tokens"] += sess_uncached
-        rt["cache_read_tokens"] += sess_cache_read
 
         has_exact_pairs = _has_exact_pair_timestamps(items)
         if has_exact_pairs:
@@ -1687,7 +2328,68 @@ def analyze_activities(
             turns.append(cur)
 
         prev_turn_end: float | None = None
+        prev_turn_tail_items: list[dict[str, Any]] = []
         turn_records: list[dict[str, Any]] = []
+        sess_active_s = 0.0
+        sess_wait_s = 0.0
+        sess_idle_s = 0.0
+        first_code_at: float | None = None
+        error_item_count = sum(1 for it in items if it.get("type") == "error")
+
+        def _maybe_record_gap(
+            gap_s: float,
+            start_ts: float,
+            end_ts: float,
+            kind: str,
+            pre_item: dict[str, Any] | None,
+            wake_item: dict[str, Any] | None,
+            *,
+            extra_items: list[dict[str, Any]] | None = None,
+            _sid: str = sid,
+            _title: str = title,
+            _role: str = role,
+        ) -> None:
+            if gap_s < SIGNIFICANT_IDLE_GAP_SECONDS:
+                return
+            struct_kind, struct_target, struct_wake = _extract_structured_wait(
+                [pre_item, *(extra_items or []), wake_item]
+            )
+            pre_text = _extract_item_text(pre_item)
+            wake_text = _extract_item_text(wake_item)
+            if struct_kind:
+                wk = struct_kind
+                wk_src = "structured"
+            else:
+                wake_is_user = bool(
+                    isinstance(wake_item, dict)
+                    and wake_item.get("type") == "message"
+                    and wake_item.get("role") == "user"
+                )
+                wk = _infer_wait_kind(
+                    pre_text,
+                    wake_text,
+                    gap_kind=kind,
+                    wake_is_user=wake_is_user,
+                )
+                wk_src = "inferred"
+            gap_entry: dict[str, Any] = {
+                "session_id": _sid,
+                "session_title": _title,
+                "role": _role,
+                "start_ts": round(start_ts, 1),
+                "end_ts": round(end_ts, 1),
+                "duration_seconds": round(gap_s, 1),
+                "kind": kind,
+                "wait_kind": wk,
+                "wait_kind_source": wk_src,
+                "preceding_state": _format_item_label(pre_item),
+                "wake_trigger": _short_preview(struct_wake)
+                if struct_wake
+                else _format_item_label(wake_item),
+            }
+            if struct_target:
+                gap_entry["wait_target"] = struct_target
+            idle_gaps.append(gap_entry)
 
         for t_items in turns:
             timestamps = [
@@ -1696,11 +2398,31 @@ def analyze_activities(
             if not timestamps:
                 continue
             turn_start = timestamps[0]
+            first_item_in_turn = next(
+                (it for it in t_items if it.get("created_at") is not None), t_items[0]
+            )
             if prev_turn_end is not None:
                 gap = max(0.0, turn_start - prev_turn_end)
                 if gap > IDLE_GAP_SECONDS:
                     total_idle_s += gap
+                    sess_idle_s += gap
+                    _maybe_record_gap(
+                        gap,
+                        prev_turn_end,
+                        turn_start,
+                        "between_turns",
+                        prev_turn_tail_items[-1] if prev_turn_tail_items else None,
+                        first_item_in_turn,
+                        extra_items=prev_turn_tail_items[:-1],
+                    )
             prev_turn_end = max(timestamps)
+            meaningful = [
+                it
+                for it in t_items
+                if it.get("type")
+                in ("message", "function_call", "error", "wait_state", "resource_event")
+            ]
+            tail_items_for_next = meaningful[-3:] if meaningful else t_items[-1:]
 
             out_by_id = {
                 it["call_id"]: it
@@ -1714,7 +2436,10 @@ def analyze_activities(
             turn_cmd_llm: Counter[tuple[str, str]] = Counter()
             turn_cmd_tool: Counter[tuple[str, str]] = Counter()
             turn_cmd_calls: Counter[tuple[str, str]] = Counter()
+            # (ts, top_category, active_s, wait_s, calls)
+            turn_events: list[tuple[float, str, float, float, float]] = []
             prev_ts = turn_start
+            prev_item: dict[str, Any] | None = first_item_in_turn
             seen_calls: set[str] = set()
 
             for it in t_items:
@@ -1739,6 +2464,10 @@ def analyze_activities(
                     if conf < LOW_CONFIDENCE_CUTOFF:
                         low_conf_calls += 1
                         low_conf_samples[f"{buckets[0][0]}:{buckets[0][2]}"] += 1
+                    if any(b == "coding.edit" and w > 0 for b, w, _ in buckets) and (
+                        first_code_at is None or ts < first_code_at
+                    ):
+                        first_code_at = ts
 
                     out_item = out_by_id.get(cid)
                     out_ts = (
@@ -1752,6 +2481,8 @@ def analyze_activities(
                         raw_llm_gap = max(0.0, ts - prev_ts)
                         if raw_llm_gap > IDLE_GAP_SECONDS:
                             total_idle_s += raw_llm_gap
+                            sess_idle_s += raw_llm_gap
+                            _maybe_record_gap(raw_llm_gap, prev_ts, ts, "intra_turn", prev_item, it)
                             llm_dt = 0.0
                         else:
                             llm_dt = min(MAX_STEP_SECONDS, raw_llm_gap)
@@ -1763,11 +2494,16 @@ def analyze_activities(
                         raw_step = max(0.0, end_ts - prev_ts)
                         if raw_step > IDLE_GAP_SECONDS and not has_wait:
                             total_idle_s += raw_step
+                            sess_idle_s += raw_step
+                            _maybe_record_gap(
+                                raw_step, prev_ts, end_ts, "intra_turn", prev_item, it
+                            )
                             step_dt = 0.0
                         else:
                             step_dt = min(MAX_STEP_SECONDS, raw_step)
                         llm_dt = tool_dt = 0.0
                         prev_ts = max(prev_ts, end_ts)
+                    prev_item = it
 
                     for b, w, tag in buckets:
                         if b.startswith("unclassified."):
@@ -1775,25 +2511,29 @@ def analyze_activities(
                             unknown_cmds[tag] += 1
                         if b == "waiting.sync_poll":
                             if has_exact_pairs:
-                                # Only tool execution duration is blocking wait; any pre-call
-                                # LLM thinking belongs to active orchestration, not wait.
                                 wait_s = tool_dt * w
                                 total_blocking_wait_s += wait_s
+                                sess_wait_s += wait_s
                                 rt["blocking_wait_seconds"] += wait_s
+                                turn_events.append((ts, "waiting", 0.0, wait_s, w))
                                 pre_llm = llm_dt * w
                                 if pre_llm > 0:
                                     turn_bucket_s["overhead.orchestration"] += pre_llm
                                     turn_llm_s["overhead.orchestration"] += pre_llm
+                                    turn_events.append((ts, "overhead", pre_llm, 0.0, 0.0))
                             else:
                                 wait_s = step_dt * w
                                 total_blocking_wait_s += wait_s
+                                sess_wait_s += wait_s
                                 rt["blocking_wait_seconds"] += wait_s
+                                turn_events.append((ts, "waiting", 0.0, wait_s, w))
                         else:
                             sub_metrics[b]["calls"] += w
                             part_s = step_dt * w
                             turn_bucket_s[b] += part_s
                             turn_cmd_s[(tag, b)] += part_s
                             turn_cmd_calls[(tag, b)] += w
+                            turn_events.append((ts, b.split(".")[0], part_s, 0.0, w))
                             if has_exact_pairs:
                                 turn_llm_s[b] += llm_dt * w
                                 turn_tool_s[b] += tool_dt * w
@@ -1802,10 +2542,15 @@ def analyze_activities(
 
                 elif t == "message" and it.get("role") == "assistant":
                     raw_dt = max(0.0, ts - prev_ts)
+                    gap_start = prev_ts
                     prev_ts = max(prev_ts, ts)
                     if raw_dt > IDLE_GAP_SECONDS:
                         total_idle_s += raw_dt
+                        sess_idle_s += raw_dt
+                        _maybe_record_gap(raw_dt, gap_start, ts, "intra_turn", prev_item, it)
+                        prev_item = it
                         continue
+                    prev_item = it
                     dt = min(MAX_STEP_SECONDS, raw_dt)
                     if dt > 0:
                         if turn_bucket_s:
@@ -1814,6 +2559,7 @@ def analyze_activities(
                             for b, v in list(turn_bucket_s.items()):
                                 share = dt * (v / tot_b) if tot_b > 0 else dt / n_b
                                 turn_bucket_s[b] += share
+                                turn_events.append((ts, b.split(".")[0], share, 0.0, 0.0))
                                 if has_exact_pairs:
                                     turn_llm_s[b] += share
                         else:
@@ -1825,14 +2571,18 @@ def analyze_activities(
                                 else "coding.edit"
                             )
                             turn_bucket_s[default_b] += dt
+                            turn_events.append((ts, default_b.split(".")[0], dt, 0.0, 0.0))
                             if has_exact_pairs:
                                 turn_llm_s[default_b] += dt
 
+            prev_turn_tail_items = tail_items_for_next
             t_active = sum(turn_bucket_s.values())
             total_active_s += t_active
+            sess_active_s += t_active
             rt["active_seconds"] += t_active
             turn_records.append(
                 {
+                    "ts": prev_turn_end,
                     "buckets_s": turn_bucket_s,
                     "llm": turn_llm_s,
                     "tool": turn_tool_s,
@@ -1841,25 +2591,98 @@ def analyze_activities(
                     "cmd_tool": turn_cmd_tool,
                     "cmd_calls": turn_cmd_calls,
                     "active_s": t_active,
+                    "events": turn_events,
+                    "usage_snapshot": _extract_turn_usage_from_items(t_items),
                 }
             )
 
+        # Attach optional per-session usage_timeline rows (from server API or session payload)
+        ext_timeline = (usage_timeline_by_sid or {}).get(sid) or (
+            s.get("usage_timeline") if isinstance(s.get("usage_timeline"), list) else None
+        )
+        _align_usage_timeline(turn_records, ext_timeline)
+
+        # Record context-growth curve if any turn carries a usage snapshot
+        snapped_turns = [
+            (i, tr)
+            for i, tr in enumerate(turn_records, start=1)
+            if tr["usage_snapshot"] is not None
+        ]
+        if snapped_turns:
+            per_turn_usage_sessions += 1
+            points = [
+                {
+                    "turn": idx,
+                    "ts": round(float(tr["ts"]), 1),
+                    "cost_usd": round(tr["usage_snapshot"]["cost_usd"], 4),
+                    "uncached_tokens": round(tr["usage_snapshot"]["uncached_tokens"]),
+                    "cache_read_tokens": round(tr["usage_snapshot"]["cache_read_tokens"]),
+                    "context_tokens": round(tr["usage_snapshot"]["context_tokens"]),
+                }
+                for idx, tr in snapped_turns
+            ]
+            turn_usage_sessions.append(
+                {
+                    "session_id": sid,
+                    "session_title": title,
+                    "role": role,
+                    "turns_recorded": len(points),
+                    "start_context_tokens": points[0]["context_tokens"],
+                    "peak_context_tokens": max(p["context_tokens"] for p in points),
+                    "end_context_tokens": points[-1]["context_tokens"],
+                    "total_cost_usd": round(sum(p["cost_usd"] for p in points), 4),
+                    "points": points,
+                }
+            )
+            snap_cost_sum = sum(tr["usage_snapshot"]["cost_usd"] for _, tr in snapped_turns)
+            snap_unc_sum = sum(tr["usage_snapshot"]["uncached_tokens"] for _, tr in snapped_turns)
+            snap_cache_sum = sum(
+                tr["usage_snapshot"]["cache_read_tokens"] for _, tr in snapped_turns
+            )
+            if sess_cost <= 0.0 and snap_cost_sum > 0.0:
+                sess_cost = snap_cost_sum
+            if sess_uncached <= 0 and snap_unc_sum > 0.0:
+                sess_uncached = round(snap_unc_sum)
+            if sess_cache_read <= 0 and snap_cache_sum > 0.0:
+                sess_cache_read = round(snap_cache_sum)
+
+        total_cost += sess_cost
+        total_uncached += sess_uncached
+        total_cache_read += sess_cache_read
+        rt["cost_usd"] += sess_cost
+        rt["uncached_tokens"] += sess_uncached
+        rt["cache_read_tokens"] += sess_cache_read
+
+        # Pure wait turns still emit waiting events into the chronological timeline
+        for tr in turn_records:
+            if not tr["buckets_s"] and tr["events"]:
+                for ev_ts, ev_cat, ev_act, ev_wait, ev_calls in tr["events"]:
+                    timeline_events.append((ev_ts, ev_cat, ev_act, ev_wait, ev_calls, 0.0))
+
         active_turns = [tr for tr in turn_records if tr["buckets_s"]]
         if active_turns:
-            sum_active = sum(tr["active_s"] for tr in active_turns)
-            if sum_active > 0:
-                weights = [tr["active_s"] for tr in active_turns]
-            else:
-                weights = [
-                    float(sum(tr["cmd_calls"].values()) or len(tr["buckets_s"]))
-                    for tr in active_turns
-                ]
-            w_sum = sum(weights)
+            turn_costs = _allocate_turn_metric(
+                active_turns,
+                sess_cost,
+                snap_key="cost_usd",
+                has_key="has_cost",
+                use_token_weights=True,
+            )
+            turn_uncs = _allocate_turn_metric(
+                active_turns,
+                float(sess_uncached),
+                snap_key="uncached_tokens",
+                has_key="has_uncached",
+            )
+            turn_caches = _allocate_turn_metric(
+                active_turns,
+                float(sess_cache_read),
+                snap_key="cache_read_tokens",
+                has_key="has_cache",
+            )
+            turn_allocs = list(zip(turn_costs, turn_uncs, turn_caches))
 
-            for tr, wt in zip(active_turns, weights):
-                t_cost = sess_cost * (wt / w_sum) if w_sum > 0 else 0.0
-                t_unc = sess_uncached * (wt / w_sum) if w_sum > 0 else 0.0
-                t_cache = sess_cache_read * (wt / w_sum) if w_sum > 0 else 0.0
+            for tr, (t_cost, t_unc, t_cache) in zip(active_turns, turn_allocs):
                 tot_b = sum(tr["buckets_s"].values())
                 n_b = len(tr["buckets_s"])
 
@@ -1887,6 +2710,20 @@ def analyze_activities(
                         llm_s=llm_v,
                         tool_s=tool_v,
                     )
+
+                # Feed timestamped timeline events with each active event's share of turn cost
+                ev_act_sum = sum(ev[2] for ev in tr["events"])
+                ev_nonwait_calls = sum(ev[4] for ev in tr["events"] if ev[1] != "waiting")
+                for ev_ts, ev_cat, ev_act, ev_wait, ev_calls in tr["events"]:
+                    if ev_cat == "waiting":
+                        ev_cost = 0.0
+                    elif ev_act_sum > 0:
+                        ev_cost = t_cost * (ev_act / ev_act_sum)
+                    elif ev_nonwait_calls > 0:
+                        ev_cost = t_cost * (ev_calls / ev_nonwait_calls)
+                    else:
+                        ev_cost = 0.0
+                    timeline_events.append((ev_ts, ev_cat, ev_act, ev_wait, ev_calls, ev_cost))
 
                 tot_cmd = sum(tr["cmd_s"].values())
                 cmd_denom = max(tot_b, tot_cmd)
@@ -1921,6 +2758,78 @@ def analyze_activities(
             _add_metrics(
                 role_subs[role][fallback_b], 0.0, sess_cost, sess_uncached, sess_cache_read
             )
+
+        # Per-session summary row + time_to_first_code
+        ttfc_s: float | None = None
+        if first_code_at is not None:
+            min_first_code_at = (
+                first_code_at
+                if min_first_code_at is None
+                else min(min_first_code_at, first_code_at)
+            )
+            if created_at is not None:
+                ttfc_s = round(max(0.0, first_code_at - created_at), 1)
+                ttfc_values.append(ttfc_s)
+        pass_matches = [int(m) for m in _PASS_RE.findall(title)]
+        retry_matches = [int(m) for m in _RETRY_RE.findall(title)]
+        session_rows.append(
+            {
+                "id": sid,
+                "title": title,
+                "role": role,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "first_code_at": first_code_at,
+                "time_to_first_code_seconds": ttfc_s,
+                "active_seconds": round(sess_active_s, 1),
+                "blocking_wait_seconds": round(sess_wait_s, 1),
+                "idle_seconds": round(sess_idle_s, 1),
+                "calendar_span_seconds": round(cal_span, 1),
+                "turns": len(turn_records) or int(s.get("turns") or 0),
+                "cost_usd": round(sess_cost, 4),
+                "uncached_tokens": sess_uncached,
+                "cache_read_tokens": sess_cache_read,
+                "pass_num": max(pass_matches) if pass_matches else None,
+                "retry_count": (max(retry_matches) if retry_matches else 0) + error_item_count,
+            }
+        )
+
+    session_rows.sort(
+        key=lambda r: (
+            r["created_at"] if r["created_at"] is not None else float("inf"),
+            r["id"],
+        )
+    )
+    idle_gaps.sort(key=lambda g: (g["start_ts"], -g["duration_seconds"], g["session_id"]))
+    turn_usage_sessions.sort(key=lambda u: (-u["peak_context_tokens"], u["session_id"]))
+
+    gap_by_kind: dict[str, dict[str, Any]] = {}
+    total_sig_gap_s = sum(g["duration_seconds"] for g in idle_gaps)
+    for g in idle_gaps:
+        row = gap_by_kind.setdefault(
+            g["wait_kind"], {"wait_kind": g["wait_kind"], "count": 0, "total_seconds": 0.0}
+        )
+        row["count"] += 1
+        row["total_seconds"] += g["duration_seconds"]
+    idle_gap_summary = [
+        {
+            "wait_kind": row["wait_kind"],
+            "count": row["count"],
+            "total_seconds": round(row["total_seconds"], 1),
+            "share": round(row["total_seconds"] / total_sig_gap_s, 4)
+            if total_sig_gap_s > 0
+            else 0.0,
+        }
+        for row in sorted(gap_by_kind.values(), key=lambda x: (-x["total_seconds"], x["wait_kind"]))
+    ]
+
+    timeline = _build_timeline(timeline_events, bucket_seconds=bucket_seconds)
+    median_ttfc = round(float(median(ttfc_values)), 1) if ttfc_values else None
+    epic_ttfc = (
+        round(max(0.0, min_first_code_at - min_created_at), 1)
+        if min_first_code_at is not None and min_created_at is not None
+        else None
+    )
 
     # Roll up top-level categories
     cat_map: dict[str, dict[str, float]] = defaultdict(_empty_metrics)
@@ -2083,6 +2992,25 @@ def analyze_activities(
             f"Time outside active work: {_fmt_hours(total_blocking_wait_s)} blocking wait,"
             f" {_fmt_hours(total_idle_s)} between-turns idle (calendar span {_fmt_hours(total_calendar_s)})."
         )
+    if median_ttfc is not None:
+        epic_note = (
+            f"; epic first code {_fmt_hours(epic_ttfc)} after earliest launch"
+            if epic_ttfc is not None
+            else ""
+        )
+        insights.append(
+            f"Time to first code ({len(ttfc_values)}/{analyzed} sessions edited code):"
+            f" median {_fmt_hours(median_ttfc)}{epic_note}."
+        )
+    if idle_gaps:
+        top_gap_causes = ", ".join(
+            f"{g['wait_kind']} {_fmt_hours(g['total_seconds'])} ({g['count']}x)"
+            for g in idle_gap_summary[:3]
+        )
+        insights.append(
+            f"Significant idle gaps (>= 15m): {len(idle_gaps)} totaling {_fmt_hours(total_sig_gap_s)}"
+            f" — {top_gap_causes}."
+        )
 
     matched_n = total_matched if total_matched is not None else len(sessions)
     cstats = cache_stats or {"hits": 0, "misses": 0, "errors": 0}
@@ -2099,18 +3027,32 @@ def analyze_activities(
             "cost_usd": round(total_cost, 4),
             "uncached_tokens": total_uncached,
             "cache_read_tokens": total_cache_read,
+            "sessions_with_code": len(ttfc_values),
+            "median_time_to_first_code_seconds": median_ttfc,
+            "epic_time_to_first_code_seconds": epic_ttfc,
+            "significant_idle_gap_count": len(idle_gaps),
+            "significant_idle_gap_seconds": round(total_sig_gap_s, 1),
         },
         "insights": insights,
         "flags": flags,
+        "timeline": timeline,
         "categories": categories,
         "subactivities": subactivities[:TOP_SUBACTIVITIES],
         "command_sinks": command_sinks,
+        "sessions": session_rows,
+        "idle_gaps": idle_gaps,
+        "idle_gap_summary": idle_gap_summary,
+        "turn_usage": {
+            "sessions_with_per_turn_usage": per_turn_usage_sessions,
+            "sessions": turn_usage_sessions,
+        },
         "by_role": by_role,
         "coverage": {
             "total_matched": matched_n,
             "analyzed_sessions": analyzed,
             "capped": matched_n > len(sessions),
             "exact_pair_sessions": exact_pair_sessions,
+            "per_turn_usage_sessions": per_turn_usage_sessions,
             "total_calls": total_calls,
             "packed_calls": packed_calls,
             "classified_pct": round(100 * (1.0 - unc_call_share), 1) if total_calls else 100.0,
@@ -2190,17 +3132,138 @@ def _category_rows(act: dict[str, Any]) -> list[list[str]]:
     ]
 
 
+_TIMELINE_COLS = ("coding", "exploring", "building", "testing", "verifying", "overhead", "waiting")
+_TIMELINE_HEAD = [
+    "window (UTC)",
+    "active",
+    "wait",
+    "calls",
+    "cost",
+    *_TIMELINE_COLS,
+]
+_SESSION_HEAD = [
+    "session",
+    "role",
+    "created -> updated",
+    "1st code",
+    "active",
+    "wait",
+    "idle",
+    "span",
+    "turns",
+    "cost",
+    "uncached / cache",
+    "pass/retry",
+    "title",
+]
+_GAP_HEAD = [
+    "session",
+    "window (UTC)",
+    "duration",
+    "wait_kind",
+    "preceding state",
+    "wake trigger",
+]
+_CAT_COLORS = {
+    "coding": "#2e7d32",
+    "exploring": "#3a6ea5",
+    "building": "#7b5ea7",
+    "testing": "#d48806",
+    "verifying": "#00838f",
+    "overhead": "#c62828",
+    "waiting": "#757575",
+    "unclassified": "#9e9e9e",
+}
+
+
+def _timeline_rows(act: dict[str, Any]) -> list[list[str]]:
+    tl = act.get("timeline") or {}
+    rows: list[list[str]] = []
+    for b in tl.get("buckets") or []:
+        cats = b.get("categories") or {}
+        row = [
+            b["label"],
+            _fmt_hours(b["active_seconds"]),
+            _fmt_hours(b["blocking_wait_seconds"]),
+            f"{b['calls']:.0f}",
+            f"${_fmt_cost(b['cost_usd'])}",
+        ]
+        for col in _TIMELINE_COLS:
+            sh = (cats.get(col) or {}).get("share", 0.0)
+            row.append(f"{100 * sh:.0f}%" if sh > 0 else "-")
+        rows.append(row)
+    return rows
+
+
+def _pass_retry_str(row: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if row.get("pass_num") is not None:
+        parts.append(f"p{row['pass_num']}")
+    if row.get("retry_count"):
+        parts.append(f"r{row['retry_count']}")
+    return "/".join(parts) if parts else "-"
+
+
+def _session_summary_rows(act: dict[str, Any]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for s in act.get("sessions") or []:
+        ttfc = s.get("time_to_first_code_seconds")
+        win = f"{_fmt_utc_ts(s.get('created_at'))} -> {_fmt_utc_ts(s.get('updated_at'))}"
+        rows.append(
+            [
+                s["id"][:8],
+                s["role"],
+                win,
+                _fmt_hours(ttfc) if ttfc is not None else "-",
+                _fmt_hours(s["active_seconds"]),
+                _fmt_hours(s["blocking_wait_seconds"]),
+                _fmt_hours(s["idle_seconds"]),
+                _fmt_hours(s["calendar_span_seconds"]),
+                str(s["turns"]),
+                f"${_fmt_cost(s['cost_usd'])}",
+                f"{_fmt_mtok(s['uncached_tokens'])} / {_fmt_mtok(s['cache_read_tokens'])}",
+                _pass_retry_str(s),
+                _short_preview(s["title"], 48),
+            ]
+        )
+    return rows
+
+
+def _idle_gap_rows(act: dict[str, Any]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for g in act.get("idle_gaps") or []:
+        wk = g["wait_kind"]
+        if g.get("wait_kind_source") == "structured":
+            wk += " [server]"
+        if g.get("wait_target"):
+            wk += f" ({g['wait_target'][:16]})"
+        win = f"{_fmt_utc_ts(g['start_ts'])}-{_fmt_utc_ts(g['end_ts'])}"
+        rows.append(
+            [
+                f"{g['session_id'][:8]} ({g['role']})",
+                win,
+                _fmt_hours(g["duration_seconds"]),
+                wk,
+                g["preceding_state"],
+                g["wake_trigger"],
+            ]
+        )
+    return rows
+
+
 def _coverage_summary(cov: dict[str, Any]) -> str:
     notes = ""
     if cov.get("fetch_errors"):
         notes += f" ({cov['fetch_errors']} fetch errors)"
     if cov.get("incomplete_sessions"):
         notes += f" ({cov['incomplete_sessions']} incomplete)"
+    ptu = cov.get("per_turn_usage_sessions", 0)
     return (
         f"Coverage: {cov['total_calls']} calls ({cov['packed_calls']} packed),"
         f" {cov['classified_pct']:.1f}% classified, {cov['low_confidence_pct']:.1f}% low-confidence,"
         f" {cov['unclassified_pct']:.1f}% unclassified,"
-        f" exact LLM/Tool on {cov['exact_pair_sessions']}/{cov['analyzed_sessions']} sessions;"
+        f" exact LLM/Tool on {cov['exact_pair_sessions']}/{cov['analyzed_sessions']} sessions,"
+        f" per-turn usage on {ptu}/{cov['analyzed_sessions']} sessions;"
         f" cache {cov['cache_hits']} hit / {cov['cache_misses']} miss{notes}"
     )
 
@@ -2220,6 +3283,11 @@ def render_activities_text(act: dict[str, Any]) -> list[str]:
         (
             f"  Cost ${_fmt_cost(s['cost_usd'])} | Uncached {_fmt_mtok(s['uncached_tokens'])}"
             f" | Cache read {_fmt_mtok(s['cache_read_tokens'])}"
+            + (
+                f" | Median 1st code {_fmt_hours(s['median_time_to_first_code_seconds'])}"
+                if s.get("median_time_to_first_code_seconds") is not None
+                else ""
+            )
         ),
     ]
     if act["insights"]:
@@ -2232,6 +3300,14 @@ def render_activities_text(act: dict[str, Any]) -> list[str]:
     def table(title: str, head: list[str], rows: list[list[str]]) -> None:
         out.extend(["", title, "  " + " | ".join(head)])
         out.extend("  " + " | ".join(row) for row in rows)
+
+    tl = act.get("timeline") or {}
+    if tl.get("buckets"):
+        table(
+            f"Chronological timeline (bucket {_fmt_hours(tl['bucket_seconds'])})",
+            _TIMELINE_HEAD,
+            _timeline_rows(act),
+        )
 
     table("Activity categories", _CATEGORY_HEAD, _category_rows(act))
     if act["command_sinks"]:
@@ -2251,6 +3327,47 @@ def render_activities_text(act: dict[str, Any]) -> list[str]:
                 for c in act["command_sinks"]
             ],
         )
+
+    if act.get("sessions"):
+        table(
+            f"Per-session summary ({len(act['sessions'])} sessions, chronological)",
+            _SESSION_HEAD,
+            _session_summary_rows(act),
+        )
+
+    if act.get("idle_gaps"):
+        cause_line = ", ".join(
+            f"{g['wait_kind']}: {_fmt_hours(g['total_seconds'])} ({g['count']}x, {100 * g['share']:.0f}%)"
+            for g in act.get("idle_gap_summary") or []
+        )
+        table(
+            f"Idle gaps >= 15m ({len(act['idle_gaps'])} gaps)",
+            _GAP_HEAD,
+            _idle_gap_rows(act),
+        )
+        if cause_line:
+            out.append(f"  Causes: {cause_line}")
+
+    tu = act.get("turn_usage") or {}
+    if tu.get("sessions"):
+        table(
+            f"Per-turn usage & context growth ({tu['sessions_with_per_turn_usage']} sessions)",
+            ["session", "role", "turns", "start ctx", "peak ctx", "end ctx", "cost", "title"],
+            [
+                [
+                    u["session_id"][:8],
+                    u["role"],
+                    str(u["turns_recorded"]),
+                    _fmt_mtok(u["start_context_tokens"]),
+                    _fmt_mtok(u["peak_context_tokens"]),
+                    _fmt_mtok(u["end_context_tokens"]),
+                    f"${_fmt_cost(u['total_cost_usd'])}",
+                    _short_preview(u["session_title"], 48),
+                ]
+                for u in tu["sessions"]
+            ],
+        )
+
     if act["by_role"]:
         out.extend(["", "Role x sub-activity"])
         for r in act["by_role"]:
@@ -2291,20 +3408,23 @@ def render_activities_html(act: dict[str, Any]) -> list[str]:
     s = act["summary"]
     cov = act["coverage"]
     cap_note = " (capped by --max-activity-sessions)" if cov["capped"] else ""
+    cards = [
+        ("Active time", _fmt_hours(s["active_seconds"])),
+        ("Blocking wait", _fmt_hours(s["blocking_wait_seconds"])),
+        ("Between-turns idle", _fmt_hours(s["idle_seconds"])),
+        ("Calendar span", _fmt_hours(s["calendar_span_seconds"])),
+        ("Uncached tok", _fmt_mtok(s["uncached_tokens"])),
+        ("Cache read", _fmt_mtok(s["cache_read_tokens"])),
+    ]
+    if s.get("median_time_to_first_code_seconds") is not None:
+        cards.append(("Median 1st code", _fmt_hours(s["median_time_to_first_code_seconds"])))
     out = [
         f"<h2>Activities ({e(act['scope'])})</h2>",
         f"<div class=muted>{s['sessions_analyzed']} of {cov['total_matched']} matched sessions{e(cap_note)}</div>",
         "<div class=cards>"
         + "".join(
             f"<div class=card><span class=muted>{e(label)}</span><b>{e(val)}</b></div>"
-            for label, val in (
-                ("Active time", _fmt_hours(s["active_seconds"])),
-                ("Blocking wait", _fmt_hours(s["blocking_wait_seconds"])),
-                ("Between-turns idle", _fmt_hours(s["idle_seconds"])),
-                ("Calendar span", _fmt_hours(s["calendar_span_seconds"])),
-                ("Uncached tok", _fmt_mtok(s["uncached_tokens"])),
-                ("Cache read", _fmt_mtok(s["cache_read_tokens"])),
-            )
+            for label, val in cards
         )
         + "</div>",
     ]
@@ -2324,6 +3444,46 @@ def render_activities_html(act: dict[str, Any]) -> list[str]:
             "<tr>" + "".join(f"<td>{e(cell)}</td>" for cell in row) + "</tr>" for row in rows
         )
         out.append("</table></div>")
+
+    tl = act.get("timeline") or {}
+    if tl.get("buckets"):
+        legend = " ".join(
+            f"<span class=swatch><i style='background:{_CAT_COLORS[c]}'></i>{e(c)}</span>"
+            for c in TIMELINE_CATEGORIES
+            if any((b["categories"].get(c) or {}).get("share", 0.0) > 0 for b in tl["buckets"])
+        )
+        out.append(
+            f"<h3>Chronological timeline (bucket {e(_fmt_hours(tl['bucket_seconds']))})</h3>"
+            f"<div class='muted legend'>{legend}</div><div class=timeline>"
+        )
+        for b in tl["buckets"]:
+            segs = []
+            for cat in TIMELINE_CATEGORIES:
+                sh = (b["categories"].get(cat) or {}).get("share", 0.0)
+                if sh <= 0:
+                    continue
+                sec = (b["categories"].get(cat) or {}).get("seconds", 0.0)
+                tip = f"{cat}: {100 * sh:.0f}% ({_fmt_hours(sec)})"
+                segs.append(
+                    f"<span class=seg style='width:{100 * sh:.2f}%;background:{_CAT_COLORS[cat]}'"
+                    f" title='{e(tip)}'></span>"
+                )
+            meta = (
+                f"{_fmt_hours(b['active_seconds'])} act"
+                + (
+                    f" / {_fmt_hours(b['blocking_wait_seconds'])} wait"
+                    if b["blocking_wait_seconds"] > 0
+                    else ""
+                )
+                + f", {b['calls']:.0f} calls"
+            )
+            out.append(
+                f"<span class=tl-lbl>{e(b['label'])}</span>"
+                f"<div class=stack>{''.join(segs)}</div>"
+                f"<span class=tl-meta>{e(meta)}</span>"
+            )
+        out.append("</div>")
+        table("Timeline mix by window", _TIMELINE_HEAD, _timeline_rows(act))
 
     if act["categories"]:
         top_s = max(c["active_seconds"] for c in act["categories"]) or 1.0
@@ -2355,6 +3515,58 @@ def render_activities_html(act: dict[str, Any]) -> list[str]:
                 for c in act["command_sinks"]
             ],
         )
+
+    if act.get("sessions"):
+        table(
+            f"Per-session summary ({len(act['sessions'])} sessions)",
+            _SESSION_HEAD,
+            _session_summary_rows(act),
+        )
+
+    if act.get("idle_gaps"):
+        if act.get("idle_gap_summary"):
+            top_g = max(g["total_seconds"] for g in act["idle_gap_summary"]) or 1.0
+            out.append(
+                f"<h3>Idle gaps &gt;= 15m ({len(act['idle_gaps'])} gaps)</h3><div class=bars>"
+            )
+            for g in act["idle_gap_summary"]:
+                pct = 100.0 * g["total_seconds"] / top_g
+                out.append(
+                    f"<span>{e(g['wait_kind'])}</span>"
+                    f"<div class=bar style='width:{pct:.1f}%'></div>"
+                    f"<span>{e(_fmt_hours(g['total_seconds']))} ({g['count']}x, {100 * g['share']:.0f}%)</span>"
+                )
+            out.append("</div>")
+        table("Idle-gap breakdown (>= 15m)", _GAP_HEAD, _idle_gap_rows(act))
+
+    tu = act.get("turn_usage") or {}
+    if tu.get("sessions"):
+        out.append(
+            f"<h3>Per-turn usage &amp; context growth ({tu['sessions_with_per_turn_usage']} sessions)</h3>"
+        )
+        for u in tu["sessions"]:
+            pts = _downsample_points(u["points"])
+            peak = max((p["context_tokens"] for p in pts), default=1) or 1
+            summary_txt = (
+                f"{u['session_id'][:8]} ({u['role']}) {u['session_title'][:48]} — "
+                f"{u['turns_recorded']} turns, ctx {_fmt_mtok(u['start_context_tokens'])} -> "
+                f"peak {_fmt_mtok(u['peak_context_tokens'])} (end {_fmt_mtok(u['end_context_tokens'])}), "
+                f"${_fmt_cost(u['total_cost_usd'])}"
+            )
+            bar_parts: list[str] = []
+            for p in pts:
+                tip = f"T{p['turn']}: ctx {_fmt_mtok(p['context_tokens'])}, ${_fmt_cost(p['cost_usd'])}"
+                h_pct = max(2.0, 100.0 * p["context_tokens"] / peak)
+                bar_parts.append(
+                    f"<div class=ctx-col title='{e(tip)}'>"
+                    f"<div class=ctx-fill style='height:{h_pct:.1f}%'></div>"
+                    f"<span>T{p['turn']}</span></div>"
+                )
+            bars_html = "".join(bar_parts)
+            out.append(
+                f"<details open><summary>{e(summary_txt)}</summary>"
+                f"<div class=ctx-chart>{bars_html}</div></details>"
+            )
 
     if act["by_role"]:
         out.append("<h3>Role drill-down</h3>")

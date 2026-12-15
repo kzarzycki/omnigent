@@ -3,7 +3,7 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""Loop events (engineering-loop): a step's state written as a small git ref, where a reader finds it in a typed field.
+"""Loop events: a step's state written as a small git ref, where a reader finds it in a typed field.
 
     uv run scripts/events.py emit <kind> <branch> <state> [--url U] [--question FILE] [--beat S]   # always exit 0
     uv run scripts/events.py read [<kind>] [--json]       # every event on origin, one line each (exit 0)
@@ -173,7 +173,7 @@ def default_branch(
 
 def forge_remote(cwd: Path | str | None = None, git: Callable[..., str] | None = None) -> str:
     """The remote the forge's repo is on, for the checkout at `cwd`: the current branch's upstream's remote
-    (`git rev-parse --abbrev-ref @{u}`), else `forge_remote` in docs/agents/gatekeeper.md's policy as origin's default branch holds it (never the working tree's), else `origin`.
+    (`git rev-parse --abbrev-ref @{u}`), else `loop.forge_remote` in .gatekeeper.yml as origin's default branch holds it (never the working tree's), else `origin`.
     A worktree whose branch tracks a fork then fetches, pushes and reads policy from the fork's repo, whatever
     `origin` is. Both the gatekeeper and omnigent-agents' `claude-cloud-run` call it, so they agree. A name that is
     no remote of the checkout is passed over. `git` runs one git call and returns its output (default: `run` in
@@ -205,7 +205,7 @@ def forge_remote(cwd: Path | str | None = None, git: Callable[..., str] | None =
     default = default_branch(cwd, "origin", ask)
     for ref in dict.fromkeys(f"refs/remotes/origin/{name}" for name in (default, "main") if name):
         try:
-            found = FORGE_SETTING.search(ask("show", f"{ref}:docs/agents/gatekeeper.md"))
+            found = FORGE_SETTING.search(ask("show", f"{ref}:.gatekeeper.yml"))
         except (OSError, subprocess.SubprocessError):
             continue
         break
@@ -255,7 +255,7 @@ def mirror_of(ref: str) -> str:
 def warn(what: str, exc: Exception) -> None:
     """One stderr line: `what` and the error's text, whitespace folded and cut at 300 characters."""
     reason = " ".join((getattr(exc, "stderr", None) or str(exc)).split())[:300]
-    hint = "; the host's `approvals.py write-pending` pushes it" if "403" in reason else ""
+    hint = "; the host's `approvals.py write-pending <PR>` pushes it" if "403" in reason else ""
     print(f"events: {what}: {reason}{hint}", file=sys.stderr)
 
 
@@ -341,14 +341,20 @@ def emit(
     run(cwd, "update-ref", ref, commit)
     # the ref first; a cloud session's proxy refuses it but takes a branch, which the record workflow moves to the
     # ref and deletes (#2821), so a refused push falls back to the branch
+    fallbacks = branch_refs(kind, branch)
     first: Exception | None = None
-    for target in [ref, *branch_refs(kind, branch)[:1]]:
+    for target in [ref, *fallbacks[:1]]:
         try:
             # the lease is the sha origin holds now: this writer rewrites its own ref, and only a push that races
             # another writer between the two calls is refused
             # ponytail: one ls-remote per beat, not a lease on a remembered sha, so a producer restarted on another
             # host takes the ref over instead of failing for good
-            held = remote_refs(cwd, target).get(target, "")
+            if target == ref:
+                seen = remote_refs(cwd, ref, *fallbacks)
+                held = seen.get(ref, "")
+            else:
+                seen = {}
+                held = remote_refs(cwd, target).get(target, "")
             push(cwd, f"{commit}:{target}", lease=f"{target}:{held}")
         except UNREACHABLE as exc:
             text = str(getattr(exc, "stderr", ""))
@@ -359,6 +365,12 @@ def emit(
                 break
             first = first or exc
             continue
+        if target == ref:
+            # best-effort cleanup of any leftover fallback branch from an earlier failed ref push (#3712)
+            for leftover in fallbacks:
+                if old_sha := seen.get(leftover):
+                    with contextlib.suppress(UNREACHABLE):
+                        push(cwd, f":{leftover}", lease=f"{leftover}:{old_sha}")
         break
     else:
         warn(f"{ref} written here, not pushed", first or RuntimeError("no push made"))
