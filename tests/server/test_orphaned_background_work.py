@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
 
+import httpx
 import pytest
 
-from omnigent.server import orphaned_background_work
+from omnigent.server import idle_queue, orphaned_background_work
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until_async
+from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
 
 _RUNNER = "runner-gone"
+_NATIVE = {"type": "omnigent", "config": {"harness": "claude-native"}}
 
 
 @pytest.fixture
@@ -131,3 +135,56 @@ async def test_a_failed_post_lets_the_next_resume_post_once(
     assert posted == [session_id, session_id]
     told = store.get_conversation(session_id)
     assert told is not None and told.background_work_lost_at is None
+
+
+class _Runner:
+    """Stands in for every session's runner and records the messages it gets."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(self._handle), base_url="http://runner"
+        )
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "message":
+            self.texts.append(body["content"][0]["text"])
+        return httpx.Response(200, json={"queued": False})
+
+
+async def _status(client: httpx.AsyncClient, session_id: str, status: str, turn: str) -> None:
+    data = {"status": status, "response_id": turn}
+    if status == "idle":
+        data["turn_completed"] = True
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_session_status", "data": data},
+    )
+    assert response.status_code == 202, response.text
+    await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
+
+
+async def test_the_notice_the_server_sends_waits_for_a_busy_session_to_finish_its_turn(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _Runner()
+
+    async def get_runner_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        return runner.client
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", get_runner_client)
+    worker = (await create_test_session(client, executor=_NATIVE))["id"]
+    await _status(client, worker, "running", "t1")
+    # The poster the server configured itself, not a stand-in.
+    post = orphaned_background_work._post
+    assert post is not None
+
+    await post(worker, None, orphaned_background_work.NOTICE)
+    await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
+    assert runner.texts == []  # not pasted into the turn that is running
+
+    await _status(client, worker, "idle", "t1")
+
+    assert runner.texts == [orphaned_background_work.NOTICE]
+    await runner.client.aclose()
