@@ -32,7 +32,11 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.cli_invocation import cli_invocation
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import (
+    SESSION_URL_ENV_VAR,
+    build_session_identity_env,
+    debug_event,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native import owner_claim
 from omnigent.process_logging import redact_log_text
@@ -2077,6 +2081,14 @@ class TerminalInstance:
             launch_environment=launch_environment,
             sandbox_policy=self.sandbox_policy,
         )
+        # The pane's shell is this session's own, whatever the runner (a shared primary)
+        # inherited: stamp its identity after the overrides, and drop a stale inherited URL.
+        identity = build_session_identity_env(
+            self.lifecycle_trace.launch_session_id, os.environ.get("RUNNER_SERVER_URL")
+        )
+        if identity:
+            env.pop(SESSION_URL_ENV_VAR, None)
+            env.update(identity)
         if self._clipboard_bridge is not None:
             self._clipboard_bridge.prepare_environment(env)
 

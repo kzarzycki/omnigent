@@ -47,7 +47,12 @@ if TYPE_CHECKING:
     from omnigent.spec.types import AgentSpec, RetryPolicy
 
 from omnigent.cli_invocation import cli_invocation
-from omnigent.debug_logging import PRIMARY_SESSION_ID_ENV_VAR, SESSION_ID_ENV_VAR, debug_event
+from omnigent.debug_logging import (
+    PRIMARY_SESSION_ID_ENV_VAR,
+    SESSION_URL_ENV_VAR,
+    build_session_identity_env,
+    debug_event,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.codex_egress import CertificateFailure, detect_certificate_failure
 from omnigent.harnesses.codex_native.bridge import (
@@ -87,6 +92,8 @@ from omnigent.harnesses.codex_native.process_registry import (
 )
 from omnigent.harnesses.codex_native.shell_identity import (
     IDENTITY_FILE_ENV_VAR,
+    ORIG_BASH_ENV_VAR,
+    env_file_for_bridge_dir,
     identity_file_for_bridge_dir,
     write_shell_identity,
 )
@@ -4684,19 +4691,24 @@ def build_codex_native_server(
         )
     env = _clean_codex_env()
     # The app-server runs the agent's shell; its tools read which session called them.
-    # ponytail: these two are fixed at app-server launch, so a native /clear rotation
-    # leaves them naming the old session. The identity file named below follows the
-    # rotation; per-thread env (Codex shell_environment_policy.set) would lift this.
+    # The launch env names the launch session; BASH_ENV (set below) re-exports the current one
+    # in every new shell, so a native /clear rotation shows up there.
     if primary_session_id:
         env[PRIMARY_SESSION_ID_ENV_VAR] = primary_session_id
     if session_id:
-        env[SESSION_ID_ENV_VAR] = session_id
+        env.pop(SESSION_URL_ENV_VAR, None)  # never this session's id with another's URL
+        env.update(build_session_identity_env(session_id, os.environ.get("RUNNER_SERVER_URL")))
         write_shell_identity(
             bridge_dir,
             session_id=session_id,
             primary_session_id=primary_session_id or session_id,
         )
         env[IDENTITY_FILE_ENV_VAR] = str(identity_file_for_bridge_dir(bridge_dir))
+        # Each shell the app-server spawns sources BASH_ENV, which the forwarder rewrites on
+        # a /clear rotation; the user's own BASH_ENV is chained from inside that file.
+        if original_bash_env := os.environ.get("BASH_ENV"):
+            env[ORIG_BASH_ENV_VAR] = original_bash_env
+        env["BASH_ENV"] = str(env_file_for_bridge_dir(bridge_dir))
     config_overrides: list[str] = []
     pinned_model = model
     if profile is not None:

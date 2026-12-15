@@ -631,11 +631,15 @@ def creation_body(
         events.append(
             control_event({"subtype": "set_permission_mode", "mode": src["permission_mode"]})
         )
-    events.append(
-        control_event(
-            {"subtype": "apply_flag_settings", "settings": json.loads(NO_ATTRIBUTION_SETTINGS)}
-        )
-    )
+    settings: dict = json.loads(NO_ATTRIBUTION_SETTINGS)
+    session_env = {
+        key: value
+        for key in ("OMNIGENT_SESSION_ID", "OMNIGENT_SESSION_URL")
+        if (value := os.environ.get(key))
+    }
+    if session_env:
+        settings["env"] = session_env
+    events.append(control_event({"subtype": "apply_flag_settings", "settings": settings}))
     events.append(
         {
             "payload": {
@@ -743,6 +747,9 @@ class McpProxy:
     def _start(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
             return
+        # os.environ already carries this session's OMNIGENT_SESSION_ID / OMNIGENT_SESSION_URL
+        # (the ACP executor's clean_agent_env stamps them), so the local MCP proxy sees them,
+        # while creation_body forwards them into the cloud VM via apply_flag_settings.env.
         env = {**os.environ, **{e["name"]: e["value"] for e in self.spec.get("env") or []}}
         with _spawn_lock:
             if _shutting_down.is_set():
@@ -2545,7 +2552,14 @@ def check_direct_creation(work: Path) -> None:
         return {"id": "cse_01DirectDirectDirect"}
 
     real_api, real_home, real_effort = call_api, os.environ.get("HOME"), EFFORT
-    env_keys = [*SOURCE_ENV.values(), "CLAUDE_CLOUD_ORG_UUID", "CLAUDE_CLOUD_TOKEN"]
+    # The self-check may run inside an agent session that inherits its own identity.
+    env_keys = [
+        *SOURCE_ENV.values(),
+        "CLAUDE_CLOUD_ORG_UUID",
+        "CLAUDE_CLOUD_TOKEN",
+        "OMNIGENT_SESSION_ID",
+        "OMNIGENT_SESSION_URL",
+    ]
     saved = {k: os.environ.pop(k, None) for k in env_keys}
     home = Path(tempfile.mkdtemp())
     os.environ["HOME"], os.environ["CLAUDE_CLOUD_TOKEN"] = str(home), "tok"
@@ -2608,6 +2622,17 @@ def check_direct_creation(work: Path) -> None:
             "settings": json.loads(NO_ATTRIBUTION_SETTINGS),
         }
         assert user["type"] == "user" and user["message"] == {"role": "user", "content": "do it"}
+        assert "env" not in attribution["request"]["settings"]  # no identity set: no env key
+        # With the session's identity set, the cloud VM's settings carry both variables.
+        os.environ["OMNIGENT_SESSION_ID"] = "c" * 32
+        os.environ["OMNIGENT_SESSION_URL"] = "https://omnigent.example.com/c/" + "c" * 32
+        with_env = creation_body("x", named, None, None)["events"][1]["payload"]["request"]
+        assert with_env["subtype"] == "apply_flag_settings"
+        assert with_env["settings"]["env"] == {
+            "OMNIGENT_SESSION_ID": "c" * 32,
+            "OMNIGENT_SESSION_URL": "https://omnigent.example.com/c/" + "c" * 32,
+        }
+        del os.environ["OMNIGENT_SESSION_ID"], os.environ["OMNIGENT_SESSION_URL"]
         # A new branch push does not reuse; an unknown mode sends no mode event.
         body = creation_body(
             "x",
