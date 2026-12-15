@@ -686,6 +686,17 @@ th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);white-
 th{color:var(--muted);font-weight:600}td:last-child{white-space:normal}
 .bars{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;align-items:center}
 .bar{height:14px;background:var(--bar);border-radius:3px;min-width:1px}
+.legend{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 8px;font-size:12px}
+.swatch{display:inline-flex;align-items:center;gap:4px}
+.swatch i{display:inline-block;width:10px;height:10px;border-radius:2px}
+.timeline{display:grid;grid-template-columns:auto 1fr auto;gap:5px 10px;align-items:center;margin-bottom:10px}
+.tl-lbl,.tl-meta{font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.stack{display:flex;height:16px;border-radius:3px;overflow:hidden;background:var(--line)}
+.seg{display:block;height:100%}
+.ctx-chart{display:flex;align-items:flex-end;gap:4px;height:90px;padding:8px 4px 2px;border:1px solid var(--line);border-radius:6px;overflow-x:auto}
+.ctx-col{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;min-width:22px;flex:1}
+.ctx-col span{font-size:10px;color:var(--muted);margin-top:2px}
+.ctx-fill{width:100%;max-width:24px;background:var(--bar);border-radius:2px 2px 0 0}
 ul.flags li{color:var(--flag);margin:4px 0}
 details{margin:6px 0}summary{cursor:pointer;font-weight:600}
 """
@@ -848,6 +859,12 @@ def main(argv: list[str] | None = None) -> int:
         "--workspace",
         help="with --activities, filter to sessions whose workspace contains this substring",
     )
+    p.add_argument(
+        "--timeline-bucket-minutes",
+        type=int,
+        default=None,
+        help="with --activities, pin chronological timeline bucket width in minutes (default: auto-scaled)",
+    )
     args = p.parse_args(argv)
     if args.values:
         vals = json.loads(Path(args.values).read_text())
@@ -859,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error(f"--days must be 1 to {MAX_DAYS}: the server serves at most {MAX_DAYS} days")
     if args.max_activity_sessions < 0:
         p.error("--max-activity-sessions must be >= 0 (0 means all matched sessions)")
+    if args.timeline_bucket_minutes is not None and args.timeline_bucket_minutes <= 0:
+        p.error("--timeline-bucket-minutes must be > 0")
     now = time.time()
     left_out: dict[str, str] = {}
     usage = db = activities = None
@@ -890,6 +909,11 @@ def main(argv: list[str] | None = None) -> int:
                 use_cache=not args.no_activity_cache,
                 error_types=(Fail, OSError, ValueError, RuntimeError),
             )
+            usage_timelines = activity_telemetry.fetch_usage_timelines(
+                client,
+                selected,
+                error_types=(Fail, OSError, ValueError, RuntimeError),
+            )
             parts = []
             if args.loop_only:
                 parts.append("loop-only")
@@ -906,6 +930,12 @@ def main(argv: list[str] | None = None) -> int:
                 total_matched=total_matched,
                 cache_stats=cache_stats,
                 scope_desc=scope_desc,
+                bucket_seconds=(
+                    args.timeline_bucket_minutes * 60
+                    if args.timeline_bucket_minutes is not None
+                    else None
+                ),
+                usage_timeline_by_sid=usage_timelines,
             )
     r = build(
         usage,

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from approvals_repos import committed, git_in
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -74,8 +75,9 @@ board = importlib.util.module_from_spec(BOARD_SPEC)
 BOARD_SPEC.loader.exec_module(board)
 
 PROJECT = Path(__file__).resolve().parent / "fixtures" / "loop-project"
-TRACKER = (PROJECT / "docs" / "agents" / "issue-tracker.md").read_text()
-LOOP = (PROJECT / "docs" / "agents" / "loop.md").read_text()
+# the fixture project's .gatekeeper.yml: LOOP whole, TRACKER its `tracker:` section alone
+LOOP = (PROJECT / ".gatekeeper.yml").read_text()
+TRACKER = LOOP[LOOP.index("tracker:\n") :]
 
 
 def in_project(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -85,23 +87,78 @@ def in_project(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GATEKEEPER_POLICY_FROM_WORKING_TREE", "1")
 
 
+# the checks a test writes under `loop:`, by the `checks:` key that holds each in .gatekeeper.yml
+TO_CHECKS = {
+    "gate": "gate",
+    "gate_steps": "steps",
+    "machine_exit": "machine_exit",
+    "required_checks": "required",
+}
+
+
+def as_checks(settings: str) -> str:
+    """`settings`, YAML, with the checks it sets under `loop:` (TO_CHECKS) moved to `checks:` under their names there; as
+    written where it moves none or is no YAML mapping (a test of a malformed file)."""
+    try:
+        data = yaml.load(settings, Loader=approvals.yaml12())
+    except yaml.YAMLError:
+        return settings
+    loop = data.get("loop") if isinstance(data, dict) else None
+    if not isinstance(loop, dict) or not set(loop) & set(TO_CHECKS):
+        return settings
+    checks = data.get("checks") if isinstance(data.get("checks"), dict) else {}
+    for key in [key for key in loop if key in TO_CHECKS]:
+        checks[TO_CHECKS[key]] = loop.pop(key)
+    data["checks"] = checks
+    if not loop:
+        del data["loop"]
+    return yaml.safe_dump(data, sort_keys=False, default_flow_style=False, width=1000)
+
+
 def loop_md(settings: str = "") -> str:
-    """A loop.md whose settings block holds `settings`, YAML."""
-    return f"# Loop facts\n\n## Settings\n\n```yaml\n{settings}```\n\nThe prose for people.\n"
+    """A .gatekeeper.yml holding `settings`, YAML (as_checks: a check written under `loop:` goes to `checks:`)."""
+    return as_checks(settings)
+
+
+def put_policy(root: Path, text: str) -> None:
+    """Write the policy `text` to `root`'s .gatekeeper.yml, keeping the `tracker:` section put_tracker wrote there
+    unless `text` holds its own (a test writes the rules and the tracker apart, as two files once held them)."""
+    path = root / ".gatekeeper.yml"
+    kept = tracker_of(path.read_text()) if path.exists() else ""
+    if kept and tracker_of(text) == "":
+        text = f"{text.rstrip(chr(10))}\n{kept}" if text.strip() else kept
+    path.write_text(text)
+
+
+def put_tracker(root: Path, text: str) -> None:
+    """Write the tracker `text` (a `tracker:` section) into `root`'s .gatekeeper.yml, in place of the one there."""
+    path = root / ".gatekeeper.yml"
+    held = path.read_text() if path.exists() else ""
+    rest = held.replace(tracker_of(held), "") if tracker_of(held) else held
+    path.write_text(f"{rest.rstrip(chr(10))}\n{text}" if rest.strip() else text)
+
+
+def tracker_of(text: str) -> str:
+    """The `tracker:` section of a .gatekeeper.yml's `text` (its lines up to the next top-level key), "" without one."""
+    found = re.search(r"^tracker:[ \t]*\n(?:(?:[ \t]+.*|[ \t]*)\n?)*", text, re.MULTILINE)
+    return found[0] if found else ""
 
 
 CAP = approvals.cap(None)  # SKILL.md § The cap: the default these tests pin
-BARE = loop_md()  # a loop.md with no settings, so no rules
+BARE = loop_md()  # a .gatekeeper.yml with no settings, so no rules
 
 
 def add(loop: str, section: str, settings: str) -> str:
-    """`loop` with `settings`, keys written flush left, added to its `section`, made at the block's end where it has
-    none."""
-    header, settings = f"\n{section}:\n", textwrap.indent(settings, "  ")
-    if header in loop:
-        return loop.replace(header, header + settings, 1)
-    end = loop.index("```", loop.index("```yaml\n") + len("```yaml\n"))
-    return loop[:end] + header[1:] + settings + loop[end:]
+    """`loop` with `settings`, keys written flush left, added to its `section`, made at the end where it has none
+    (as_checks: a check added under `loop:` goes to `checks:`)."""
+    header, settings = f"{section}:\n", textwrap.indent(settings, "  ")
+    if loop.startswith(header):
+        return as_checks(header + settings + loop[len(header) :])
+    if f"\n{header}" in loop:
+        return as_checks(loop.replace(f"\n{header}", f"\n{header}{settings}", 1))
+    return as_checks(
+        f"{loop.rstrip(chr(10))}\n{header}{settings}" if loop.strip() else header + settings
+    )
 
 
 HEAD, BASE = "a" * 40, "b" * 40
@@ -330,7 +387,7 @@ def test_the_label_rule_is_the_loops_fixed_set_plus_the_tracker_files_sections()
         "size": {"size:XS", "size:S", "size:M", "size:L", "size:XL"},
     }
     assert approvals.label_names(
-        loop_md('components:\n  area:web: ""\ncategories:\n  kind:ops: ""\n')
+        'tracker:\n  components:\n    area:web: ""\n  categories:\n    kind:ops: ""\n'
     ) == {
         "category": approvals.CATEGORIES | {"kind:ops"},
         "component": {"area:web"},
@@ -341,11 +398,15 @@ def test_the_label_rule_is_the_loops_fixed_set_plus_the_tracker_files_sections()
 @pytest.mark.parametrize(
     ("settings", "refused"),
     [
-        ("components: api\n", "issue-tracker.md has a setting `components` outside a section"),
-        ("[components]\napi\n", "issue-tracker.md's settings block is not YAML"),
+        ("tracker: api\n", ".gatekeeper.yml's `tracker` must be a section"),
         (
-            "components:\n  api: 1\n",
-            "issue-tracker.md's `components.api` must be a string, not 1",
+            "tracker:\n  components: api\n",
+            ".gatekeeper.yml's `tracker.components` must be a section of names",
+        ),
+        ("[components]\napi\n", ".gatekeeper.yml is not YAML"),
+        (
+            "tracker:\n  components:\n    api: 1\n",
+            ".gatekeeper.yml's `tracker.components.api` must be a string, not 1",
         ),
     ],
 )
@@ -353,9 +414,9 @@ def test_a_tracker_block_off_its_schema_is_refused_naming_the_key(
     settings: str, refused: str
 ) -> None:
     with pytest.raises(approvals.Refused) as raised:
-        approvals.label_names(loop_md(settings))
+        approvals.label_names(settings)
     assert str(raised.value).startswith(refused)
-    with pytest.raises(approvals.Refused, match="issue-tracker.md has no ```yaml settings block"):
+    with pytest.raises(approvals.Refused, match=r"\.gatekeeper\.yml is not YAML"):
         approvals.label_names("## Components\n\n- `billing`: invoices.\n")
 
 
@@ -531,7 +592,7 @@ def test_a_specced_issue_without_a_component_or_exactly_one_size_is_named() -> N
 def test_a_tracker_file_without_components_says_so() -> None:
     assert (
         approvals.problems([specced(1, "kind:bug")], approvals.label_names(BARE))[-1]
-        == "#1 needs a component label (docs/agents/issue-tracker.md lists none)"
+        == "#1 needs a component label (.gatekeeper.yml's `tracker.components` lists none)"
     )
 
 
@@ -575,7 +636,7 @@ def test_each_link_keeps_its_kind_and_a_closing_keyword_wins() -> None:
 # --- approval rules ---
 
 
-def test_loop_md_settings_are_read_from_its_yaml_block() -> None:
+def test_the_policys_settings_are_read_from_its_yaml() -> None:
     assert approvals.settings(LOOP) == {
         "spec": {"auto": ["bug", "follow-up", "sub-issue"]},
         "practice": {"spec": "to-spec"},
@@ -583,6 +644,7 @@ def test_loop_md_settings_are_read_from_its_yaml_block() -> None:
             "labels": ["size:L", "size:XL", "area:api"],
             "paths": ["billing/**", ".github/**"],
         },
+        "tracker": approvals.tracker_settings(LOOP),
     }
     assert approvals.settings(None) == approvals.settings(BARE) == {}
     commented = loop_md(
@@ -596,75 +658,78 @@ def test_loop_md_settings_are_read_from_its_yaml_block() -> None:
         {"login": "dependabot[bot]", "paths": ["uv.lock"]},
         {"login": "renovate[bot]", "paths": ["a", "b"]},
     ]
-    # only the first yaml block is the settings: a later one is an example in the prose
-    later = loop_md("loop:\n  cap: 3\n") + "```yaml\nloop:\n  cap: 4\n```\n"
-    assert approvals.settings(later) == {"cap": 3}
 
 
 @pytest.mark.parametrize(
     ("settings", "refused"),
     [
-        ("loop:\n  caps: 3\n", "loop.md has an unknown setting `loop.caps`: did you mean `cap`?"),
+        (
+            "loop:\n  caps: 3\n",
+            ".gatekeeper.yml has an unknown setting `loop.caps`: did you mean `cap`?",
+        ),
         (
             "risk:\n  path:\n    - a/**\n",
-            "loop.md has an unknown setting `risk.path`: did you mean `paths`?",
+            ".gatekeeper.yml has an unknown setting `risk.path`: did you mean `paths`?",
         ),
         (
             "practice:\n  reviews: code-review\n",
-            "loop.md has an unknown setting `practice.reviews`: did you mean `review`?",
+            ".gatekeeper.yml has an unknown setting `practice.reviews`: did you mean `review`?",
         ),
-        ("spec: auto\n", "loop.md has a setting `spec` outside a section"),
+        ("spec: auto\n", ".gatekeeper.yml has a setting `spec` outside a section"),
         (
             "bot:\n  paths:\n    - uv.lock\n",
-            "loop.md's `bot.paths` must be a section holding `paths`",
+            ".gatekeeper.yml's `bot.paths` must be a section holding `paths`",
         ),
         (
             "loop:\n  cap: three\n",
-            "loop.md's `loop.cap` must be a whole number, not 'three'",
+            ".gatekeeper.yml's `loop.cap` must be a whole number, not 'three'",
         ),
-        ("loop:\n  cap: true\n", "loop.md's `loop.cap` must be a whole number, not True"),
+        ("loop:\n  cap: true\n", ".gatekeeper.yml's `loop.cap` must be a whole number, not True"),
         (
             "spec:\n  auto: auto unless risk\n",
-            "loop.md's `spec.auto` must be true, false or a list of bug, follow-up, sub-issue, not 'auto unless risk'",
+            ".gatekeeper.yml's `spec.auto` must be true, false or a list of bug, follow-up, sub-issue, not 'auto unless risk'",
         ),
         (
             "spec:\n  auto:\n    - bugs\n",
-            "loop.md's `spec.auto` must be true, false or a list of bug, follow-up, sub-issue, not ['bugs']",
+            ".gatekeeper.yml's `spec.auto` must be true, false or a list of bug, follow-up, sub-issue, not ['bugs']",
         ),
         (
             "risk:\n  labels: size:L, size:XL\n",
-            "loop.md's `risk.labels` must be a list of strings, not 'size:L, size:XL'",
+            ".gatekeeper.yml's `risk.labels` must be a list of strings, not 'size:L, size:XL'",
         ),
         (
             "risk:\n  labels:\n    - 1\n",
-            "loop.md's `risk.labels` must be a list of strings, not [1]",
+            ".gatekeeper.yml's `risk.labels` must be a list of strings, not [1]",
         ),
-        ("bot:\n  dependabot[bot]:\n", "loop.md's `bot.dependabot[bot]` lacks `paths`"),
-        ("land:\n  signed_squash_to: main\n", "loop.md's `land` lacks `allowed_signers`"),
+        ("bot:\n  dependabot[bot]:\n", ".gatekeeper.yml's `bot.dependabot[bot]` lacks `paths`"),
+        ("land:\n  signed_squash_to: main\n", ".gatekeeper.yml's `land` lacks `allowed_signers`"),
         (
-            "land:\n  needs: [loop-work]\n",
+            "land:\n  needs: [Loop-work]\n",
             (
-                "loop.md's `land.needs`: 'loop-work' is no capability tag; write it as `<namespace>:<name>`,"
-                " such as `env:loop-work` (namespace in lowercase letters, digits and `-`; name in letters, digits,"
-                " `.`, `_` and `-`)"
+                ".gatekeeper.yml's `land.needs`: 'Loop-work' is no capability tag; write it as `<namespace>:<name>`,"
+                " such as `env:loop-work`, or as a plain name, such as `orchestration` (a lowercase letter, then"
+                " lowercase letters, digits, `.`, `_` and `-`; a name after `:` in letters, digits, `.`, `_` and `-`)"
             ),
         ),
         (
             "land:\n  needs: Env:loop-work\n",
-            "loop.md's `land.needs` must be a list of strings, not 'Env:loop-work'",
+            ".gatekeeper.yml's `land.needs` must be a list of strings, not 'Env:loop-work'",
         ),
         (
             'land:\n  signed_squash_to: ""\n  allowed_signers: s\n',
-            "loop.md's `land.signed_squash_to` is empty",
+            ".gatekeeper.yml's `land.signed_squash_to` is empty",
         ),
         (
             "loop:\n  head_proof: gate-ui\n",
-            "loop.md's `loop.head_proof` must be a section holding `status`, `env`",
+            ".gatekeeper.yml's `loop.head_proof` must be a section holding `status`, `env`",
         ),
-        ("loop:\n  head_proof:\n    status: gate-ui\n", "loop.md's `loop.head_proof` lacks `env`"),
+        (
+            "loop:\n  head_proof:\n    status: gate-ui\n",
+            ".gatekeeper.yml's `loop.head_proof` lacks `env`",
+        ),
         (
             "loop:\n  head_proof:\n    status: gate-ui\n    env: GATE_UI_TESTS\n",
-            "loop.md's `loop.head_proof.env` must be a list of strings, not 'GATE_UI_TESTS'",
+            ".gatekeeper.yml's `loop.head_proof.env` must be a list of strings, not 'GATE_UI_TESTS'",
         ),
     ],
 )
@@ -676,64 +741,80 @@ def test_settings_that_do_not_match_the_schema_are_refused_naming_the_key(
     assert str(raised.value) == refused
 
 
-def test_a_loop_md_without_its_settings_block_or_with_one_that_is_not_yaml_is_refused() -> None:
+def test_a_policy_that_is_not_yaml_sections_is_refused() -> None:
     """A project still on the line form would otherwise lose its risk rules unnoticed."""
-    with pytest.raises(approvals.Refused, match="loop.md has no ```yaml settings block"):
+    with pytest.raises(approvals.Refused, match=r"\.gatekeeper\.yml is not YAML sections"):
         approvals.settings("## Approvals\n\n- risk: path `.github/**`\n")
     for broken in ("loop:\n  cap: 3\n ci: true\n", "risk:\n  paths: [a/**\n", "loop:\n\tcap: 3\n"):
-        with pytest.raises(approvals.Refused, match="loop.md's settings block is not YAML:"):
-            approvals.settings(loop_md(broken))
-    with pytest.raises(approvals.Refused, match="loop.md's settings block is not YAML sections"):
-        approvals.settings(loop_md("- loop\n"))
+        with pytest.raises(approvals.Refused, match=r"\.gatekeeper\.yml is not YAML:"):
+            approvals.settings(broken)
+    with pytest.raises(approvals.Refused, match=r"\.gatekeeper\.yml is not YAML sections"):
+        approvals.settings("- loop\n")
     for twice, key in (
         ("loop:\n  cap: 3\n  cap: 4\n", "loop.cap"),
         ("risk: {}\nrisk: {}\n", "risk"),
     ):
-        with pytest.raises(approvals.Refused, match=f"loop.md's `{key}` is set twice"):
-            approvals.settings(loop_md(twice))
+        with pytest.raises(approvals.Refused, match=rf"\.gatekeeper\.yml's `{key}` is set twice"):
+            approvals.settings(twice)
 
 
 @pytest.mark.parametrize(
     ("settings", "refused"),
     [
-        ("practice:\n  plan: no\n", "loop.md's `practice.plan` must be a string, not False"),
-        ("practice:\n  plan: 1.10\n", "loop.md's `practice.plan` must be a string, not 1.1"),
         (
-            "risk:\n  labels:\n    - on\n",
-            "loop.md's `risk.labels` must be a list of strings, not [True]",
+            "practice:\n  plan: 1.10\n",
+            ".gatekeeper.yml's `practice.plan` must be a string, not 1.1",
         ),
         (
             "loop:\n  local_ci_env:\n    - 1.10\n",
-            "loop.md's `loop.local_ci_env` must be a list of strings",
+            ".gatekeeper.yml's `loop.local_ci_env` must be a list of strings",
         ),
-        ("bot:\n  yes:\n    paths: []\n", "loop.md's `bot.True` is no name: quote it"),
+        ("bot:\n  1.10:\n    paths: []\n", ".gatekeeper.yml's `bot.1.1` is no name: quote it"),
+        (
+            "risk:\n  always: yes\n",
+            ".gatekeeper.yml's `risk.always` must be true or false, not 'yes'",
+        ),
     ],
 )
-def test_what_yaml_1_1_reads_as_another_type_is_refused_naming_the_key(
+def test_what_yaml_reads_as_another_type_is_refused_naming_the_key(
     settings: str, refused: str
 ) -> None:
-    """PyYAML follows YAML 1.1: `no`, `on` and `yes` are booleans and `1.10` the number 1.1, never the name written."""
+    """YAML reads `1.10` as the number 1.1, never the name written; under YAML 1.2 only `true` and `false` are
+    booleans, so a bare `yes` meant as one is refused."""
     with pytest.raises(approvals.Refused) as raised:
-        approvals.settings(loop_md(settings))
+        approvals.settings(settings)
     assert str(raised.value).startswith(refused)
-    quoted = settings.replace("no\n", '"no"\n').replace("1.10", '"1.10"').replace("on\n", '"on"\n')
+    quoted = settings.replace("1.10", '"1.10"')
     if quoted != settings:
-        approvals.settings(loop_md(quoted))
+        approvals.settings(quoted)
 
 
-def test_a_tracker_name_yaml_reads_as_a_boolean_is_refused_naming_it() -> None:
-    with pytest.raises(
-        approvals.Refused, match="issue-tracker.md's `components.True` is no name: quote it"
-    ):
-        approvals.label_names(loop_md("components:\n  on: the on-call rota.\n"))
+def test_what_yaml_1_1_reads_as_a_boolean_is_the_name_written() -> None:
+    """YAML 1.2: `no`, `on` and `yes` are strings, as written."""
+    assert approvals.settings("practice:\n  plan: no\n")["practice"] == {"plan": "no"}
+    assert approvals.settings("risk:\n  labels:\n    - on\n")["risk"] == {"labels": ["on"]}
+    assert approvals.settings("bot:\n  yes:\n    paths: []\n")["bot"] == [
+        {"login": "yes", "paths": []}
+    ]
+
+
+def test_a_tracker_name_yaml_reads_as_a_boolean_or_a_number_is_refused_naming_it() -> None:
+    for name, said in (("true", "True"), ("1.10", "1.1")):
+        with pytest.raises(
+            approvals.Refused,
+            match=rf"\.gatekeeper\.yml's `tracker\.components\.{re.escape(said)}` is no name: quote it",
+        ):
+            approvals.label_names(f"tracker:\n  components:\n    {name}: x.\n")
     assert (
         "area:on"
-        in approvals.label_names(loop_md('components:\n  "on": the on-call rota.\n'))["component"]
+        in approvals.label_names("tracker:\n  components:\n    on: the on-call rota.\n")[
+            "component"
+        ]
     )
 
 
 def test_skill_mds_settings_examples_pass_their_schema() -> None:
-    """policy.md shows the policy's block, then issue-tracker.md's: each is what the scripts read."""
+    """policy.md shows the policy's block, then its `tracker:` section: each is what the scripts read."""
     skill = (SCRIPTS.parent / "policy.md").read_text()
     loop, tracker = re.findall(r"^```yaml\n(.*?)^```$", skill, re.DOTALL | re.MULTILINE)[:2]
     assert approvals.settings(loop_md(loop))["bot"] == [
@@ -762,81 +843,38 @@ def test_a_script_run_without_pyyaml_says_in_one_line_how_to_run_it() -> None:
     ]
 
 
-EXAMPLE = "## Example\n\n```yaml\nloop:\n  cap: 5\n```\n\n"
-
-
-def test_a_yaml_example_outside_settings_is_never_read_as_the_settings() -> None:
-    """Only the block under `## Settings` is read: an example in the prose neither replaces nor stands in for it."""
-    document = EXAMPLE + loop_md("loop:\n  required: false\nrisk:\n  always: true\n")
-    assert approvals.settings(document)["required"] is False
-    assert approvals.ruled(set(), [], document) == "it matches a risk rule (always)"
-    with pytest.raises(approvals.Refused, match="loop.md has no ```yaml settings block"):
-        approvals.settings("## Approvals\n\n- risk: always\n\n" + EXAMPLE)
-    tracker = EXAMPLE + loop_md("components:\n  billing: invoices\n")
-    assert approvals.label_names(tracker)["component"] == {"area:billing"}
-    with pytest.raises(approvals.Refused, match="issue-tracker.md has no ```yaml settings block"):
-        approvals.label_names("## Components\n\n- `billing`: invoices.\n\n" + EXAMPLE)
-
-
 def gatekeeper_md(settings: str = "") -> str:
-    """A gatekeeper.md whose policy block holds `settings`, YAML."""
-    return f"# Gatekeeper\n\n## Policy\n\n```yaml\n{settings}```\n"
+    """A .gatekeeper.yml holding `settings`, YAML (loop_md)."""
+    return loop_md(settings)
 
 
 @pytest.fixture
 def agents(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """A checkout's docs/agents/ under tmp_path, empty, and no deprecation line of either kind printed yet this run,
-    so a test's stderr doesn't depend on which tests ran before it."""
+    """A checkout under tmp_path, empty, and no deprecation line printed yet this run, so a test's stderr doesn't
+    depend on which tests ran before it."""
     monkeypatch.setattr(approvals, "toplevel", lambda: tmp_path)
     monkeypatch.setattr(approvals, "DEPRECATED", set())
-    approvals.moved.cache_clear()
-    (tmp_path / "docs" / "agents").mkdir(parents=True)
-    return tmp_path / "docs" / "agents"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    return tmp_path
 
 
-def test_the_policy_is_read_from_gatekeeper_md_under_its_policy_heading(
+def test_the_policy_is_read_from_gatekeeper_yml_whose_messages_name_it(
     agents: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """loop.md keeps its prose: a gatekeeper.md beside it is the one source of the bar, and its messages name it."""
-    (agents / "loop.md").write_text("# Loop facts\n\nWorker model: mid\n")
-    (agents / "gatekeeper.md").write_text(gatekeeper_md("loop:\n  gate: mise run check\n"))
+    """.gatekeeper.yml is the one source of the bar: pure YAML, so a Markdown policy there is refused, not read."""
+    put_policy(agents, gatekeeper_md("loop:\n  gate: mise run check\n"))
     _, policy = approvals.project()
     assert approvals.settings(policy)["gate"] == "mise run check"
+    assert approvals.source(policy) == ".gatekeeper.yml"
     assert capsys.readouterr().err == ""
-    (agents / "gatekeeper.md").write_text(gatekeeper_md("loop:\n  cap: no-ish\n"))
+    put_policy(agents, gatekeeper_md("loop:\n  cap: no-ish\n"))
     with pytest.raises(
-        approvals.Refused, match="gatekeeper.md's `loop.cap` must be a whole number"
+        approvals.Refused, match=r"\.gatekeeper\.yml's `loop\.cap` must be a whole number"
     ):
         approvals.project()
-    (agents / "gatekeeper.md").write_text(loop_md("loop:\n  cap: 5\n"))
-    with pytest.raises(
-        approvals.Refused, match="gatekeeper.md has no ```yaml settings block under ## Policy"
-    ):
+    put_policy(agents, "## Policy\n\n```yaml\nloop:\n  cap: 5\n```\n")
+    with pytest.raises(approvals.Refused, match=r"\.gatekeeper\.yml is not YAML"):
         approvals.project()
-
-
-def test_loop_md_settings_without_gatekeeper_md_are_read_with_one_deprecation_line(
-    agents: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    (agents / "loop.md").write_text(loop_md("loop:\n  gate: mise run check\n"))
-    for _ in range(2):
-        assert approvals.settings(approvals.project()[1])["gate"] == "mise run check"
-    assert capsys.readouterr().err == (
-        "docs/agents/loop.md's ## Settings is deprecated: move the block to docs/agents/gatekeeper.md under"
-        " ## Policy (the gatekeeper skill's policy.md)\n"
-    )
-
-
-def test_a_policy_in_both_gatekeeper_md_and_loop_md_is_refused_naming_both(agents: Path) -> None:
-    """Two sources of the bar would drift."""
-    (agents / "loop.md").write_text(loop_md("loop:\n  cap: 5\n"))
-    (agents / "gatekeeper.md").write_text(gatekeeper_md("loop:\n  cap: 5\n"))
-    with pytest.raises(approvals.Refused) as raised:
-        approvals.project()
-    assert str(raised.value) == (
-        "both docs/agents/gatekeeper.md and docs/agents/loop.md's ## Settings hold a policy:"
-        " keep it in docs/agents/gatekeeper.md alone"
-    )
 
 
 @pytest.mark.parametrize(
@@ -1514,10 +1552,10 @@ def test_a_wayfinder_ticket_and_a_repo_without_loop_md_are_not_checked() -> None
 # commit and of the reverts' merge base and heads.
 REVERTED = Path(__file__).resolve().parent / "fixtures" / "reverts"
 REVERT_BASE, REVERT_HEAD = (
-    "340b9aa38acac5a0d84e8c6d276a6ed2f3afdbe4",
-    "47e28a794ff0884f8631342b8ed1aae4733e1ba6",
+    "340b9aa38acac5a0d84e8c6d276a6ed2f3afdbe4",  # pragma: allowlist secret
+    "47e28a794ff0884f8631342b8ed1aae4733e1ba6",  # pragma: allowlist secret
 )
-HEADS = {2: REVERT_HEAD, 3: "89cfd913d7696aafeb9cd6b4ac444aa131717e5b"}
+HEADS = {2: REVERT_HEAD, 3: "89cfd913d7696aafeb9cd6b4ac444aa131717e5b"}  # pragma: allowlist secret
 REVERT_BODY = "Reverts kzarzycki/scratch-gate-revert#1\n\n## Evidence\n\n#1 set the wrong rate.\n"
 
 
@@ -1649,7 +1687,7 @@ def held_revert(
     original: dict[str, Any],
     loop: str = BARE,
 ) -> tuple[int, list[str]]:
-    """check merge on an exact revert of `original` (#1), by default under a loop.md with no risk rule, so only the
+    """check merge on an exact revert of `original` (#1), by default under a .gatekeeper.yml with no risk rule, so only the
     risk of what it reverts can hold it."""
     monkeypatch.setattr(approvals, "project", lambda: (TRACKER, loop))
     monkeypatch.setattr(approvals, "pull_request", lambda n: original if n == 1 else revert)
@@ -2005,7 +2043,7 @@ def test_the_owners_own_label_after_the_last_edit_is_their_approval(
     at: str,
     said: str | None,
 ) -> None:
-    """With loop.md's `owner`, the owner's `approved:spec` added after the spec's last edit is recorded as their word
+    """With .gatekeeper.yml's `owner`, the owner's `approved:spec` added after the spec's last edit is recorded as their word
     and `needs-owner` comes off, so the gate proceeds; an older label or anyone else's leaves the refusal."""
     loop = LOOP
     spec = issue(1, "kind:enhancement", "area:web", "size:S", "needs-owner", "approved:spec")
@@ -2085,7 +2123,7 @@ def test_an_edit_after_the_owners_label_is_never_recorded_under_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The spec is read again to record it: an edit between the check and the record is refused, not approved, and
-    loop.md's owner matches the label's actor whatever its casing, as GitHub's logins do."""
+    .gatekeeper.yml's owner matches the label's actor whatever its casing, as GitHub's logins do."""
     loop = LOOP
     spec = issue(1, "kind:enhancement", "area:web", "size:S", "needs-owner", "approved:spec")
     spec["timelineItems"] = {
@@ -2181,7 +2219,7 @@ def test_approve_merge_refuses_a_head_other_than_the_one_the_owner_was_shown(
     assert (github, hub) == ([], {})
     out = capsys.readouterr().out
     assert f"PR #7's head is {HEAD}, not {'c' * 40}" in out and "needs --head <sha>" in out
-    assert "belong to `approve merge`" in out
+    assert "belongs to `approve merge`" in out
 
 
 def test_withdrawing_a_go_removes_the_label_so_it_stays_withdrawn_into_a_feature_branch(
@@ -2381,9 +2419,14 @@ def test_brief_fills_the_facts_from_the_pr_and_refuses_a_stale_proof(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The base is the merge-base with the default branch, the head the PR's, the pass one after the newest verdict
-    review's, whose commit is the previous report's head; loop.md's `## Verifier brief` is appended."""
+    review's, whose commit is the previous report's head; the runbook's (.agents/loop.md) `## Verifier brief` is
+    appended."""
     # no clone here, so the unforced-merge read's fetch of the made-up head fails at once
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(approvals, "toplevel", lambda: tmp_path)
+    runbook = tmp_path / ".agents" / "loop.md"
+    runbook.parent.mkdir()
+    runbook.write_text("## Verifier brief\n\n- Run the full gate bare.\n    indented snippet  \n\n")
     earlier = "c" * 40
     reviews = (
         verdict_on(earlier, heading="Verifier (codex), pass 1"),
@@ -2398,10 +2441,7 @@ def test_brief_fills_the_facts_from_the_pr_and_refuses_a_stale_proof(
     monkeypatch.setattr(
         approvals,
         "project",
-        lambda: (
-            None,
-            LOOP + "\n## Verifier brief\n\n- Run the full gate bare.\n    indented snippet  \n\n",
-        ),
+        lambda: (None, approvals.Policy(LOOP)),
     )
     priorities, proof, stale = tmp_path / "p.md", tmp_path / "gate.log", tmp_path / "old.log"
     priorities.write_text("- the revert path\n")
@@ -2453,13 +2493,25 @@ def test_brief_fills_the_facts_from_the_pr_and_refuses_a_stale_proof(
     assert approvals.main(["brief", "7", "--proof", str(proof), "--proof", str(stale)]) == 1
     assert (
         capsys.readouterr().out
-        == f"PR #7: stale proof, its first line isn't the head {HEAD}: {stale}; rerun it\n"
+        == f"PR #7: stale proof, its first line is another commit than the head {HEAD}: {stale} ({earlier}); rerun it\n"
     )
-    # the first line exactly: a trailing space or a CR is not the head; a missing log is named, not a traceback
-    for line in (f"{HEAD} ", f"{HEAD}\r"):
+    # the first line exactly: a label, a trailing space or a CR is not the head, and is named as a stamp's shape,
+    # not as a stale run (#3835); a missing log is named, not a traceback
+    for line in (f"HEAD {HEAD}", f"{HEAD} ", f"{HEAD}\r"):
         stale.write_bytes(f"{line}\nok\n".encode())
         assert approvals.main(["brief", "7", "--proof", str(stale)]) == 1
-        assert "stale proof" in capsys.readouterr().out
+        assert capsys.readouterr().out == (
+            "PR #7: proof not stamped with the head: line 1 must be the bare `git rev-parse HEAD` output "
+            f"{HEAD} and nothing else, found {stale} ({line!r})\n"
+        )
+    # a stale log and a misshapen one together: both named in one refusal
+    proof.write_text(f"{earlier}\nok\n")
+    assert approvals.main(["brief", "7", "--proof", str(proof), "--proof", str(stale)]) == 1
+    assert capsys.readouterr().out == (
+        f"PR #7: stale proof, its first line is another commit than the head {HEAD}: {proof} ({earlier}); rerun it; "
+        "proof not stamped with the head: line 1 must be the bare `git rev-parse HEAD` output "
+        f"{HEAD} and nothing else, found {stale} ({line!r})\n"
+    )
     assert approvals.main(["brief", "7", "--proof", str(tmp_path / "absent.log")]) == 1
     assert capsys.readouterr().out == f"PR #7: no proof log at {tmp_path / 'absent.log'}\n"
     # the previous pass's findings travel in the brief: a cloud verifier can't read the host's report file
@@ -2492,11 +2544,8 @@ def test_brief_fills_the_facts_from_the_pr_and_refuses_a_stale_proof(
     out = capsys.readouterr().out.splitlines()
     assert "- Report: tmp/loop/pr7-v1.md" in out
     assert not [line for line in out if line.startswith("- Previous report")]
-    # a policy in gatekeeper.md leaves the Verifier brief in loop.md, the loop's prose
-    agents = tmp_path / "docs" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "loop.md").write_text("## Verifier brief\n\n- Read the loop file's brief.\n")
-    monkeypatch.setattr(approvals, "toplevel", lambda: tmp_path)
+    # the Verifier brief is the runbook's, the loop's prose, whatever the policy holds
+    runbook.write_text("# Runbook\n\n## Verifier brief\n\n- Read the loop file's brief.\n")
     monkeypatch.setattr(approvals, "project", lambda: (None, approvals.Policy(gatekeeper_md())))
     assert approvals.main(["brief", "7"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == "- Read the loop file's brief."
@@ -3276,10 +3325,10 @@ def landing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """A checkout with the fixture's tracker and a `risk: paths .github/**` rule, against a stubbed GitHub: the PR (one
     approved issue, a verdict on the head, `check` green), the checks the base's rulesets and branch protection
     require; `calls` holds each `gh pr` command."""
-    agents = tmp_path / "docs" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "issue-tracker.md").write_text(TRACKER)
-    (agents / "loop.md").write_text(GITHUB_RULE)
+    agents = tmp_path
+    agents.mkdir(parents=True, exist_ok=True)
+    put_tracker(agents, TRACKER)
+    put_policy(agents, GITHUB_RULE)
     pr = pull(reviews=(VERDICT,), files=("app.py",))
     pr["closingIssuesReferences"]["nodes"] = [approved(1, "area:web", "kind:bug")]
     state: dict[str, Any] = {
@@ -3451,10 +3500,10 @@ def lands(
     git_in(work, "remote", "add", "origin", str(origin))
     git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
     git_in(work, "fetch", "-q", "origin")
-    agents = work / "docs" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "issue-tracker.md").write_text(TRACKER)
-    (agents / "loop.md").write_text(GITHUB_RULE)
+    agents = work
+    agents.mkdir(parents=True, exist_ok=True)
+    put_tracker(agents, TRACKER)
+    put_policy(agents, GITHUB_RULE)
     (tmp_path / "gate.py").write_text(GATE_SCRIPT)
     runs = tmp_path / "runs.log"
     monkeypatch.setattr(
@@ -3665,7 +3714,7 @@ def test_with_head_proof_land_refuses_a_head_without_its_status_and_lands_it_onc
 ) -> None:
     """The refusal names the command that records the proof; a status on an older head, or naming another tree,
     proves nothing about this one."""
-    (lands["work"] / "docs" / "agents" / "loop.md").write_text(add(GITHUB_RULE, "loop", HEAD_PROOF))
+    put_policy(lands["work"], add(GITHUB_RULE, "loop", HEAD_PROOF))
     older = lands["open"](7, {"7.txt": "7\n"})
     hub[older] = [
         status("gate-ui", f"Tree {approvals.tree_of(older)} on {older[:12]}: GATE_UI_TESTS=smoke")
@@ -3683,7 +3732,7 @@ def test_with_head_proof_land_refuses_a_head_without_its_status_and_lands_it_onc
     assert (code, lands["runs"](), lands["merged"]()) == (1, 0, [])
     assert lines == [
         (
-            f"PR #7: its head {head} has no green `gate-ui` status for its tree (loop.md `head_proof`): run"
+            f"PR #7: its head {head} has no green `gate-ui` status for its tree (.gatekeeper.yml `head_proof`): run"
             " `approvals.py local-ci --record --head-proof` on a clean checkout of it, with the tier set in"
             " GATE_UI_TESTS"
         )
@@ -3748,9 +3797,7 @@ def test_a_low_risk_pr_carrying_approved_merge_is_a_candidate_like_any_other(
 def test_a_pr_with_no_loop_trail_is_never_a_candidate_under_required_false(
     lands: dict[str, Any],
 ) -> None:
-    (lands["work"] / "docs" / "agents" / "loop.md").write_text(
-        add(GITHUB_RULE, "loop", "required: false\n")
-    )
+    put_policy(lands["work"], add(GITHUB_RULE, "loop", "required: false\n"))
     lands["open"](7, {"7.txt": "7\n"}, reviews=())
     lands["pulls"][7]["closingIssuesReferences"]["nodes"] = [specced(1, "kind:bug")]
     lands["open"](8, {"8.txt": "8\n"})
@@ -3787,7 +3834,7 @@ if os.environ["STALE"] in files.stdout.split():
 
 def pre_land(lands: dict[str, Any], configured: bool = True) -> Path:
     """main holds `check.py`, which refuses a head whose tree holds the file `STALE` names and leaves a file behind,
-    and loop.md's `pre_land` runs it with `STALE=old.txt`, unless not `configured`; the log of its runs, one
+    and .gatekeeper.yml's `pre_land` runs it with `STALE=old.txt`, unless not `configured`; the log of its runs, one
     `<LAND_HEAD> <LAND_BASE>` line each."""
     work, runs = lands["work"], lands["work"].parent / "pre_land.log"
     git_in(work, "switch", "-q", "--detach", "origin/main")
@@ -3797,12 +3844,13 @@ def pre_land(lands: dict[str, Any], configured: bool = True) -> Path:
     git_in(work, "push", "-q", "origin", "HEAD:main")
     git_in(work, "fetch", "-q", "origin")
     if configured:
-        (work / "docs" / "agents" / "loop.md").write_text(
+        put_policy(
+            work,
             add(
                 GITHUB_RULE,
                 "loop",
                 f"pre_land: {shlex.join(['STALE=old.txt', sys.executable, 'check.py', str(runs)])}\n",
-            )
+            ),
         )
     return runs
 
@@ -3946,7 +3994,7 @@ def refuse_merge_method(lands: dict[str, Any], mp: pytest.MonkeyPatch) -> str:
 
 def refuse_session(lands: dict[str, Any], mp: pytest.MonkeyPatch) -> str:
     said = "PR #7: its `Impl:` line has no session part"
-    mp.setattr(approvals, "session_gap", lambda _pull: [said])
+    mp.setattr(approvals, "tracking_gaps", lambda _pull, _issues, _loop: [said])
     return said
 
 
@@ -4052,9 +4100,7 @@ def test_check_merge_without_a_working_tree_says_pre_land_is_not_run(
 
 
 def configure_pre_land(lands: dict[str, Any], command: list[str]) -> None:
-    (lands["work"] / "docs" / "agents" / "loop.md").write_text(
-        add(GITHUB_RULE, "loop", f"pre_land: {shlex.join(command)}\n")
-    )
+    put_policy(lands["work"], add(GITHUB_RULE, "loop", f"pre_land: {shlex.join(command)}\n"))
 
 
 def test_a_pre_land_refusal_too_long_for_a_comment_posts_its_end(lands: dict[str, Any]) -> None:
@@ -4099,7 +4145,8 @@ def test_a_head_missing_from_origin_is_not_judged_by_pre_land(lands: dict[str, A
 
 def test_a_pre_land_with_a_shell_operator_is_refused() -> None:
     with pytest.raises(
-        approvals.Refused, match="loop.md's `pre_land` is 'a && b': variables to set"
+        approvals.Refused,
+        match=r"\.gatekeeper\.yml's `loop\.pre_land` is 'a && b': variables to set",
     ):
         approvals.command_line("a && b", "pre_land")
 
@@ -4163,7 +4210,7 @@ def test_a_high_risk_pr_without_the_owners_go_waits_and_never_merges(
     lands["open"](7, {".github/ci.yml": "on: push\n"})
     lands["pulls"][7]["files"] = {"nodes": [{"path": ".github/ci.yml"}]}
     lands["open"](8, {"8.txt": "8\n"})
-    code, lines = lands["land"]("7")
+    code, lines = lands["land"]("7", "--all")
     assert code == approvals.WAITING
     assert any(line.startswith("PR #7 waits for an approver's go on its head") for line in lines)
     assert lands["merged"]() == ["8"]
@@ -4175,7 +4222,7 @@ def test_a_pr_whose_required_check_is_red_is_no_candidate(
     monkeypatch.setattr(approvals, "required_checks", lambda _base: {"check"})
     lands["open"](7, {"7.txt": "7\n"}, checks=(("check", "FAILURE"),))
     lands["open"](8, {"8.txt": "8\n"})
-    assert lands["land"]("7")[0] == 1
+    assert lands["land"]("7", "--all")[0] == 1
     assert lands["merged"]() == ["8"]
 
 
@@ -4756,7 +4803,7 @@ def test_the_gate_keys_are_ignored_with_one_line_each(capsys: pytest.CaptureFixt
     read = approvals.settings(loop)
     assert read["land"] == {"batch_wait_seconds": 5}
     assert capsys.readouterr().err.splitlines() == [
-        f"ignored: loop.md's `land.{key}` does nothing, since land runs no gate (#1872): remove it"
+        f"ignored: .gatekeeper.yml's `land.{key}` does nothing, since land runs no gate (#1872): remove it"
         for key in ("gate_on", "cloud_gate_timeout_seconds", "host_gate")
     ]
 
@@ -4775,7 +4822,7 @@ def test_a_policy_naming_a_removed_setting_is_refused_naming_it_in_a_strict_read
 ) -> None:
     """#654: the settings of the retired landing paths are refused by `check setup`'s strict read of the working
     tree, so a project that still sets one learns it is gone (#3428)."""
-    with pytest.raises(approvals.Gone, match=f"loop.md's `{gone}` is gone \\(#654\\)"):
+    with pytest.raises(approvals.Gone, match=f"\\.gatekeeper\\.yml's `{gone}` is gone \\(#654\\)"):
         approvals.settings(add(LOOP, section, setting), strict=True)
 
 
@@ -4802,7 +4849,9 @@ def test_a_policy_naming_a_removed_setting_reads_without_it_saying_so_once(
     assert approvals.settings(loop) == approvals.settings(LOOP)
     approvals.settings(loop)
     err = capsys.readouterr().err.splitlines()
-    assert len(err) == 1 and err[0].startswith(f"ignored: loop.md's `{gone}` is gone (#654): "), err
+    assert len(err) == 1 and err[0].startswith(
+        f"ignored: .gatekeeper.yml's `{gone}` is gone (#654): "
+    ), err
 
 
 def test_a_policy_with_opt_out_is_refused_naming_required_in_a_strict_read(
@@ -4816,7 +4865,7 @@ def test_a_policy_with_opt_out_is_refused_naming_required_in_a_strict_read(
         approvals.settings(add(LOOP, "loop", "opt_out: true\n"), strict=True)
     monkeypatch.setattr(approvals, "DEPRECATED", set())
     assert approvals.opted_out(add(LOOP, "loop", "opt_out: true\n")) is False
-    assert "ignored: loop.md's `loop.opt_out` is gone (#3183)" in capsys.readouterr().err
+    assert "ignored: .gatekeeper.yml's `loop.opt_out` is gone (#3183)" in capsys.readouterr().err
     assert approvals.opted_out(add(LOOP, "loop", "required: false\n")) is True
     assert approvals.opted_out(add(LOOP, "loop", "required: true\n")) is False
     assert approvals.opted_out(LOOP) is False  # the default holds a PR with no loop trail
@@ -4903,7 +4952,7 @@ def test_a_policy_with_a_removed_setting_keeps_its_run_budget(
     monkeypatch.setattr(approvals, "project", lambda: (None, loop))
     assert approvals.run_budget() == 5400
     err = capsys.readouterr().err
-    assert "ignored: loop.md's `loop.ci` is gone (#654)" in err
+    assert "ignored: .gatekeeper.yml's `loop.ci` is gone (#654)" in err
     assert "can't be read" not in err
 
 
@@ -4932,7 +4981,7 @@ def test_the_queue_verbs_are_gone() -> None:
         )
 
 
-# --- land: a local signed squash, where loop.md says so ---
+# --- land: a local signed squash, where .gatekeeper.yml says so ---
 
 REPO = "https://github.com/kzarzycki/scratch-gate-revert"
 SIGNED_LAND = "signed_squash_to: main\nallowed_signers: signers\n"
@@ -4946,7 +4995,7 @@ def sh(*args: str, cwd: Path) -> str:
 def signing(landing: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     """`landing` in a real checkout whose `origin` names the PR's repo and reaches a local bare repo: `main` and the
     PR's branch `feature` (also `refs/pull/7/head`) one commit ahead, an SSH signing key, and an allowed signers file
-    `signers` holding it. The PR's head and verdict are the real commit; loop.md has the `land` table."""
+    `signers` holding it. The PR's head and verdict are the real commit; .gatekeeper.yml has the `land` table."""
     remote = tmp_path.parent / f"{tmp_path.name}-remote.git"
     sh("git", "init", "-q", "--bare", "-b", "main", str(remote), cwd=tmp_path)
     git = lambda *args: sh("git", "-c", "commit.gpgsign=false", *args, cwd=tmp_path)
@@ -4955,9 +5004,9 @@ def signing(landing: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     git("config", "user.email", "lander@example.com")
     git("remote", "add", "origin", REPO)
     git("config", f"url.{remote.as_uri()}.insteadOf", REPO)
-    loop = tmp_path / "docs" / "agents" / "loop.md"
+    loop = tmp_path / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", SIGNED_LAND))
-    git("add", "docs")
+    git("add", ".gatekeeper.yml")
     git("commit", "-qm", "base")
     git("push", "-q", "origin", "main")
     git("switch", "-qc", "feature")
@@ -5137,12 +5186,12 @@ def test_land_with_the_line_refuses_another_base_and_a_line_it_cannot_read(
     assert refused_untouched(landing, signing, capsys) == [
         "PR #7 targets release, but the policy lands signed squashes only to main"
     ]
-    loop = tmp_path / "docs" / "agents" / "loop.md"
+    loop = tmp_path / ".gatekeeper.yml"
     loop.write_text(loop.read_text().replace("  allowed_signers: signers\n", ""))
     signing["git"]("commit", "-qam", "no signers")  # the policy is main's (#1047)
     signing["git"]("push", "-q", "origin", "main")
     assert refused_untouched(landing, signing, capsys) == [
-        "loop.md's `land` lacks `allowed_signers`"
+        ".gatekeeper.yml's `land` lacks `allowed_signers`"
     ]
 
 
@@ -5172,7 +5221,7 @@ def test_a_batch_squash_lands_the_gated_tree_on_the_commit_before_it(
 
 OPTED = add(LOOP, "loop", "required: false\n")
 OUTSIDE = (
-    "PR #7 is outside the loop (loop.md `required: false`, no verifier review, claim, approval record, loop label,"
+    "PR #7 is outside the loop (.gatekeeper.yml `required: false`, no verifier review, claim, approval record, loop label,"
     " revert or bot exemption): land refuses it, and its author merges it"
 )
 
@@ -5189,7 +5238,7 @@ def test_a_green_signed_batch_gives_each_pr_a_commit_of_its_own_change(
     git_in(work, "config", "gpg.format", "ssh")
     git_in(work, "config", "user.signingkey", str(key))
     (work / "signers").write_text(f"loop@example.com {key.with_suffix('.pub').read_text()}")
-    loop = work / "docs" / "agents" / "loop.md"
+    loop = work / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", SIGNED_LAND))
     lands["open"](7, {"7.txt": "7\n"})
     lands["open"](8, {"8.txt": "8\n"})
@@ -5212,7 +5261,7 @@ VM_SIGNER = "#!/bin/sh\necho 'the session signer was used' >&2\nexit 1\n"
 def cloud_land(
     lands: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, Any]:
-    """`lands` as a cloud session runs it: the cloud marker set, PR 7 open, loop.md's `land` section with `where:
+    """`lands` as a cloud session runs it: the cloud marker set, PR 7 open, .gatekeeper.yml's `land` section with `where:
     cloud` and `signing_key_env: LAND_KEY`, the variable holding a landing key listed in `signers`, and the VM's own
     config (`commit.gpgsign`, a session key, a signing program that fails). The temporary directory is a fresh one,
     `tmp`, so a key folder left behind shows. `out(code, lines)` checks the key's text was printed nowhere."""
@@ -5236,7 +5285,7 @@ def cloud_land(
             cwd=keys,
         )
     (work / "signers").write_text(f"loop@example.com {(keys / 'landing.pub').read_text()}")
-    loop = work / "docs" / "agents" / "loop.md"
+    loop = work / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", CLOUD_LAND))
     head = lands["open"](7, {"7.txt": "7\n"})
     signer = tmp_path / "code-sign"
@@ -5336,19 +5385,19 @@ def test_a_cloud_land_signs_the_squash_with_the_environments_key_not_the_vms(
 @pytest.mark.parametrize(
     ("key", "why"),
     [
-        (None, "the variable LAND_KEY (loop.md's `land.signing_key_env`) is not set"),
-        ("", "the variable LAND_KEY (loop.md's `land.signing_key_env`) is empty"),
-        (" \n", "the variable LAND_KEY (loop.md's `land.signing_key_env`) is empty"),
+        (None, "the variable LAND_KEY (.gatekeeper.yml's `land.signing_key_env`) is not set"),
+        ("", "the variable LAND_KEY (.gatekeeper.yml's `land.signing_key_env`) is empty"),
+        (" \n", "the variable LAND_KEY (.gatekeeper.yml's `land.signing_key_env`) is empty"),
         (
             "stranger",
             (
-                "the key in the variable LAND_KEY (loop.md's `land.signing_key_env`) is not in signers: add its"
+                "the key in the variable LAND_KEY (.gatekeeper.yml's `land.signing_key_env`) is not in signers: add its"
                 " public key there"
             ),
         ),
         (
             "garbage",
-            "the variable LAND_KEY (loop.md's `land.signing_key_env`) holds no SSH private key without a passphrase",
+            "the variable LAND_KEY (.gatekeeper.yml's `land.signing_key_env`) holds no SSH private key without a passphrase",
         ),
     ],
 )
@@ -5383,7 +5432,7 @@ def test_a_cloud_land_refuses_a_section_naming_no_key_variable(
     )
     assert cloud_land["out"](capsys, cloud_land["land"]("7")) == [
         (
-            "land in a cloud session signs with the key in the variable loop.md's `land.signing_key_env` names,"
+            "land in a cloud session signs with the key in the variable .gatekeeper.yml's `land.signing_key_env` names,"
             " and it names none"
         )
     ]
@@ -5441,9 +5490,7 @@ def rest_land(cloud_land: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> di
     """`cloud_land` with a land section that names no signed squash and no key, and GitHub's GraphQL (`gh pr merge`)
     refused as a cloud session's proxy does; `puts` keeps each REST merge call, `PUT pulls/N/merge`, made as GitHub
     does: a `sha` that is not the PR's head is a 409, else it squashes the head onto main."""
-    cloud_land["loop"].write_text(
-        GITHUB_RULE.replace("```yaml\n", "```yaml\nland:\n  needs: [env:loop-work]\n")
-    )
+    cloud_land["loop"].write_text(add(GITHUB_RULE, "land", "needs: [env:loop-work]\n"))
     monkeypatch.delenv("LAND_KEY")
     puts: list[tuple[str, ...]] = []
     faked = approvals.github.gh
@@ -5513,10 +5560,7 @@ def test_a_cloud_rest_land_of_a_merge_commit_head_sends_merge_with_no_body(
     """A PR whose head matches `land.merge_commit_heads` lands as a merge commit: `merge_method=merge`, and no
     `commit_message`, which only a squash carries."""
     rest_land["loop"].write_text(
-        GITHUB_RULE.replace(
-            "```yaml\n",
-            "```yaml\nland:\n  needs: [env:loop-work]\n  merge_commit_heads: [sync/*]\n",
-        )
+        add(GITHUB_RULE, "land", "needs: [env:loop-work]\nmerge_commit_heads: [sync/*]\n")
     )
     git_in(rest_land["work"], "config", "commit.gpgsign", "false")  # the VM's signer fails
     head = rest_land["open"](9, {"9.txt": "9\n"})
@@ -5657,7 +5701,7 @@ def test_a_cloud_land_takes_a_pr_rest_cannot_say_is_queued_only_on_the_projects_
     cloud_land: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """REST says neither whether a PR is in a merge queue nor whether classic branch protection requires one: a cloud
-    session refuses such a PR unless loop.md's `land` section says `merge_queue: false`. A host still refuses it."""
+    session refuses such a PR unless .gatekeeper.yml's `land` section says `merge_queue: false`. A host still refuses it."""
     pull = cloud_land["pulls"][7] | {"isInMergeQueue": None}
     with approvals.placed(approvals.project()[1]):
         assert "`merge_queue: false`" in approvals.unsignable(pull, "main", Path("signers"))
@@ -5707,7 +5751,7 @@ def gate(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, list[str]
 def test_a_pr_with_no_loop_trail_is_outside_the_loop_where_required_is_false(
     landing: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    Path("docs/agents/loop.md").write_text(OPTED)
+    put_policy(Path(), OPTED)
     mine = landing["pull"]
     mine["reviews"]["nodes"] = []
     mine["closingIssuesReferences"]["nodes"] = [specced(1, "kind:bug")]
@@ -5718,7 +5762,7 @@ def test_a_pr_with_no_loop_trail_is_outside_the_loop_where_required_is_false(
     assert OUTSIDE not in gate(capsys, "check", "merge", "7")[1]
     mine["reviews"]["nodes"] = []
     # without the setting, the same PR fails the gate as before
-    Path("docs/agents/loop.md").write_text(LOOP)
+    put_policy(Path(), LOOP)
     code, lines = gate(capsys, "check", "merge", "7")
     assert code == 1 and "PR #7: no verifier review posted (approvals.py verdict)" in lines
 
@@ -5772,7 +5816,7 @@ def test_a_persons_pr_with_approved_spec_on_its_issue_is_outside_the_loop(
 ) -> None:
     """#3218 point 2: a team may label every issue `approved:spec` as its own approval, so the bare label puts no PR
     into the loop, and a person's PR passes `loop:approvals` on exit 4."""
-    Path("docs/agents/loop.md").write_text(OPTED)
+    put_policy(Path(), OPTED)
     mine = landing["pull"]
     mine["reviews"]["nodes"] = []
     mine["closingIssuesReferences"]["nodes"] = [specced(1, "kind:bug", "approved:spec")]
@@ -5784,7 +5828,7 @@ def test_a_loop_pr_with_a_review_and_no_spec_record_fails_where_required_is_fals
     landing: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """#3218 point 1: the verifier's review makes it a loop PR, so it fails the gate (1) until approved, never 4."""
-    Path("docs/agents/loop.md").write_text(OPTED)
+    put_policy(Path(), OPTED)
     mine = landing["pull"]
     mine["closingIssuesReferences"]["nodes"] = [issue(1, "area:web", "size:S", "kind:feature")]
     code, lines = gate(capsys, "check", "merge", "7")
@@ -5803,7 +5847,7 @@ def test_an_outside_pr_on_a_risk_rule_waits_for_a_persons_merge_label_after_its_
 ) -> None:
     """#3218 point 3: `risk.paths` and `risk:high` hold a person's PR until a person labels `approved:merge` after the
     head's last push (owner_waits' label rule); a later push voids it, and a bot's label never counts."""
-    Path("docs/agents/loop.md").write_text(add(GITHUB_RULE, "loop", "required: false\n"))
+    put_policy(Path(), add(GITHUB_RULE, "loop", "required: false\n"))
     mine = landing["pull"]
     mine["reviews"]["nodes"] = []
     mine["closingIssuesReferences"]["nodes"] = [specced(1, "kind:bug", "approved:spec")]
@@ -5869,11 +5913,10 @@ def test_a_policy_covered_spec_is_no_trail(landing: dict[str, Any]) -> None:
 # --- a repo without the loop's files ---
 
 
-def test_without_loop_md_an_issue_needs_only_approved_spec_and_no_needs_owner(
+def test_without_gatekeeper_yml_an_issue_needs_only_approved_spec_and_no_needs_owner(
     landing: dict[str, Any], capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    for name in ("issue-tracker.md", "loop.md"):
-        (tmp_path / "docs" / "agents" / name).unlink()
+    (tmp_path / ".gatekeeper.yml").unlink()
     bare = issue(1, "approved:spec")  # no category, component, size or approval record
     landing["pull"]["closingIssuesReferences"]["nodes"] = [bare]
     landing["pull"]["files"]["nodes"] = [{"path": ".github/ci.yml"}]
@@ -5891,7 +5934,7 @@ def test_without_loop_md_an_issue_needs_only_approved_spec_and_no_needs_owner(
 def test_without_the_tracker_file_no_label_shape_is_checked(
     landing: dict[str, Any], capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    (tmp_path / "docs" / "agents" / "issue-tracker.md").unlink()
+    (tmp_path / ".gatekeeper.yml").unlink()
     landing["pull"]["closingIssuesReferences"]["nodes"] = [approved(1)]  # no category or component
     assert approvals.main(["check", "build", "7"]) == 0
     assert capsys.readouterr().out == ""
@@ -5902,10 +5945,10 @@ def test_a_run_from_a_subdirectory_reads_the_checkouts_loop_files(
 ) -> None:
     repo = tmp_path / "repo"
     committed(repo)
-    agents = repo / "docs" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "issue-tracker.md").write_text(TRACKER)
-    (agents / "loop.md").write_text(loop_md("practice:\n  plan: writing-plans\n"))
+    agents = repo
+    agents.mkdir(parents=True, exist_ok=True)
+    put_tracker(agents, TRACKER)
+    put_policy(agents, loop_md("practice:\n  plan: writing-plans\n"))
     (repo / "src").mkdir()
     pr = pull()
     pr["closingIssuesReferences"]["nodes"] = [approved(1, "area:web", "kind:bug")]
@@ -5975,12 +6018,10 @@ def test_run_outside_a_git_checkout_fails_with_the_reason(
 def test_check_reads_the_projects_own_components_and_categories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    agents = tmp_path / "docs" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "issue-tracker.md").write_text(
-        loop_md('components:\n  billing: invoices.\ncategories:\n  research: ""\n')
-    )
-    (agents / "loop.md").write_text(BARE)
+    agents = tmp_path
+    agents.mkdir(parents=True, exist_ok=True)
+    put_tracker(agents, loop_md('components:\n  billing: invoices.\ncategories:\n  research: ""\n'))
+    put_policy(agents, BARE)
     pr = pull()
     pr["closingIssuesReferences"]["nodes"] = [approved(1, "area:billing", "kind:research")]
     monkeypatch.setattr(approvals, "pull_request", lambda _pr: pr)
@@ -6070,7 +6111,7 @@ def test_a_passing_check_on_the_clean_head_is_recorded(
         ({"exit": 2}, "mise run check:all exited 2: nothing recorded"),
         (
             {"exit": 78, "loop": add(BARE, "loop", "machine_exit: 78\n")},
-            "mise run check:all hit a machine fault (exit 78, loop.md's `machine_exit`): nothing recorded",
+            "mise run check:all hit a machine fault (exit 78, .gatekeeper.yml's `checks.machine_exit`): nothing recorded",
         ),
         ({"exit": 78}, "mise run check:all exited 78: nothing recorded"),
         ({"after": " M uv.lock\n"}, "mise run check:all changed the checkout"),
@@ -6397,7 +6438,7 @@ def test_record_head_proof_on_a_checkout_with_changes_is_refused_and_publishes_n
         ),
     ],
     ids=[
-        "no head_proof in loop.md",
+        "no head_proof in .gatekeeper.yml",
         "with a PR",
         "an env naming no variable",
         "the gate's own status",
@@ -6480,7 +6521,7 @@ def test_a_gate_that_runs_nothing_or_sets_no_variable_is_refused(
     checkout["loop"] = add(LOOP, "loop", f"gate: {gate}\n")
     assert approvals.main(["local-ci", "7", "--run"]) == 1
     assert (checkout["runs"], github) == (0, [])
-    assert "loop.md's `gate`" in capsys.readouterr().out
+    assert ".gatekeeper.yml's `checks.gate`" in capsys.readouterr().out
 
 
 def test_a_gate_whose_command_is_not_there_is_refused_naming_it(
@@ -6923,7 +6964,7 @@ def test_without_github_or_origin_the_pass_is_recorded_here_and_says_what_was_no
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A refused status is said and is no error, since the record branch is the pass; a refused push leaves the pass
-    in this clone, which still reuses it."""
+    in this clone, which still reuses it, and exits 1, since no other gate reads it (#3783)."""
 
     def offline(*_args: Any) -> Any:
         raise subprocess.CalledProcessError(1, "gh", stderr="error connecting to api.github.com")
@@ -6945,11 +6986,13 @@ def test_without_github_or_origin_the_pass_is_recorded_here_and_says_what_was_no
         )
 
     monkeypatch.setattr(approvals, "push_record", no_origin)
-    assert approvals.main(["local-ci", "--record"]) == 0
+    assert approvals.main(["local-ci", "--record"]) == 1
+    out = capsys.readouterr().out
     assert (
         "not pushed to origin, so only this clone reuses it: could not read from remote repository"
-        in capsys.readouterr().out
+        in out
     )
+    assert "the record was not pushed to origin" in out
     assert record_at().exists()
     assert approvals.reusable(HEAD)["head"] == HEAD
 
@@ -6962,6 +7005,10 @@ def gate_faked(
     gives up after 60 s, so a red test leaves no process looping), prints, counts its runs, exits."""
     repo = tmp_path / "repo"
     head = committed(repo)
+    # an origin to push the record to: with none the push fails and the run exits 1 (#3783)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "mise"
@@ -7042,8 +7089,8 @@ def test_status_of_a_detached_head_proof_run_reads_the_command_it_ran(tmp_path: 
     loop = add(
         add(ENV_LOOP, "loop", "gate: GATE_UI_TESTS=0 mise run check:all\n"), "loop", HEAD_PROOF
     )
-    (repo / "docs" / "agents").mkdir(parents=True)
-    (repo / "docs" / "agents" / "loop.md").write_text(loop)
+    repo.mkdir(parents=True, exist_ok=True)
+    put_policy(repo, loop)
     git_in(repo, "add", "-A")
     git_in(repo, "commit", "-qm", "loop")
     head = git_in(repo, "rev-parse", "HEAD").strip()
@@ -7654,7 +7701,7 @@ def test_a_low_risk_agent_pr_lands_with_no_approval_record_and_no_label(
     capsys: pytest.CaptureFixture[str],
     added: list[tuple[int, str, bool]],
 ) -> None:
-    Path("docs/agents/loop.md").write_text(LOOP)
+    put_policy(Path(), LOOP)
     follow_up = issue(
         1, "kind:enhancement", "area:web", "size:S", body="The fix.\n\nFound while #5 landing.\n"
     )
@@ -7993,19 +8040,30 @@ def test_being_assigned_is_no_go_ahead() -> None:
     ]
 
 
-def test_building_assigns_the_approver_only_when_no_one_is_and_the_pr_follows(
+def test_building_records_the_claim_where_none_is_and_the_pr_follows(
     assigned: list[tuple[Any, ...]],
 ) -> None:
+    """A record on each issue with no active claim, assigned or not (#4287); an assignee only where the issue has none."""
     free = held(approved(1), events=(labelled("ann"),))
     claimed = held(approved(2), "ann", events=(labelled("ann"),))
     assert approvals.claim(pull(), [free, claimed]) == []
     assert assigned == [
         (1, "Assigned: @ann\nBy: loop\nPR: #7\n"),
         (1, "ann", True),
+        (2, "Assigned: @ann\nBy: claim\nPreassigned: yes\nPR: #7\n"),
         (7, "ann", True),
     ]
     assigned.clear()
-    assert approvals.claim(held(pull(), "ann"), [claimed]) == []
+    recorded = {
+        **claimed,
+        "comments": {
+            "nodes": [
+                *claimed["comments"]["nodes"],
+                note(approvals.fold("Assigned: @ann", details="By: loop\nPR: #7")),
+            ]
+        },
+    }
+    assert approvals.claim(held(pull(), "ann"), [recorded]) == []
     assert assigned == []
 
 
@@ -8140,11 +8198,11 @@ def judging(risk: str | None, commit: str = HEAD, **fields: Any) -> dict[str, An
 def gating(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[dict[str, Any], list[tuple[int, str]]]:
-    """`check merge` in a checkout with a `risk: verifier` loop.md: the PR it reads, and every comment it posts."""
-    agents = tmp_path / "docs" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "issue-tracker.md").write_text(TRACKER)
-    (agents / "loop.md").write_text(VERIFIED)
+    """`check merge` in a checkout with a `risk: verifier` .gatekeeper.yml: the PR it reads, and every comment it posts."""
+    agents = tmp_path
+    agents.mkdir(parents=True, exist_ok=True)
+    put_tracker(agents, TRACKER)
+    put_policy(agents, VERIFIED)
     state: dict[str, Any] = {}
     comments: list[tuple[int, str]] = []
     monkeypatch.setattr(approvals, "pull_request", lambda _n: state["pull"])
@@ -8864,7 +8922,7 @@ OWNER_RECORD = f"Approved by the owner.\nApproved: merge\nBy: owner\nHead: {HEAD
 def approving(landing: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
     """The landing checkout with a high-risk PR into main; each comment posted lands on the PR, as GitHub reads it
     back."""
-    Path("docs/agents/loop.md").write_text(GITHUB_RULE)
+    put_policy(Path(), GITHUB_RULE)
     landing["pull"]["files"]["nodes"] = [{"path": ".github/ci.yml"}]
     landing["pull"]["labels"]["nodes"] = [{"name": "risk:high"}]
     posted: list[tuple[int, str]] = []
@@ -8931,7 +8989,7 @@ def test_the_go_record_opens_with_its_plain_line_and_a_withdrawal_takes_it_back(
 def test_land_says_whose_go_it_landed_on(
     lands: dict[str, Any], hub: dict[str, list[dict[str, Any]]]
 ) -> None:
-    (lands["work"] / "docs" / "agents" / "loop.md").write_text(GITHUB_RULE)
+    put_policy(lands["work"], GITHUB_RULE)
     head = lands["open"](1, {".github/ci.yml": "on: push\n"}, labels=("risk:high",))
     pr = lands["pulls"][1]
     pr["comments"]["nodes"].append(note(OWNER_RECORD.replace(HEAD, head)))
@@ -9673,9 +9731,7 @@ def test_merge_paths_take_no_label_into_any_branch_but_an_approvers_go_on_the_he
 def ordering(landing: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """The landing checkout with `risk.merge_paths`, a low-risk PR touching a listed path; each
     comment and label lands on the PR, as GitHub reads it back."""
-    Path("docs/agents/loop.md").write_text(
-        add(GITHUB_RULE, "risk", "merge_paths:\n  - src/orders/**\n")
-    )
+    put_policy(Path(), add(GITHUB_RULE, "risk", "merge_paths:\n  - src/orders/**\n"))
     landing["pull"]["files"]["nodes"] = [{"path": "src/orders/place.py"}]
     landing["pull"]["reviews"]["nodes"] = [LOW]
     landing["posted"] = []
@@ -9717,7 +9773,7 @@ def test_land_never_merges_a_merge_path_pr_without_the_owners_go_on_its_head(
     lands: dict[str, Any], hub: dict[str, list[dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(approvals, "label", lambda *args, **kwargs: None)
-    loop = lands["work"] / "docs" / "agents" / "loop.md"
+    loop = lands["work"] / ".gatekeeper.yml"
     loop.write_text(add(GITHUB_RULE, "risk", "merge_paths:\n  - src/orders/**\n"))
     head = lands["open"](7, {"src/orders/place.py": "orders\n"})
     pr = lands["pulls"][7]
@@ -9850,8 +9906,8 @@ def gate_sees(tmp_path: Path, launcher: list[str], env: dict[str, str]) -> dict[
     """The VIRTUAL_ENV, PATH and UV_RUN_RECURSION_DEPTH the gate command sees when the real script, started by
     `launcher` with `env` over a bare one, runs `local-ci --record` in a checkout whose gate dumps them."""
     repo, seen = tmp_path / "repo", tmp_path / "seen.json"
-    (repo / "docs" / "agents").mkdir(parents=True)
-    (repo / "docs" / "agents" / "loop.md").write_text(loop_md("loop:\n  gate: python3 dump.py\n"))
+    repo.mkdir(parents=True, exist_ok=True)
+    put_policy(repo, loop_md("loop:\n  gate: python3 dump.py\n"))
     (repo / "dump.py").write_text(
         "import json, os\n"
         f"keys = ('VIRTUAL_ENV', 'PATH', 'UV_RUN_RECURSION_DEPTH')\n"
@@ -9864,6 +9920,10 @@ def gate_sees(tmp_path: Path, launcher: list[str], env: dict[str, str]) -> dict[
             check=True,
             capture_output=True,
         )
+    # a record is pushed there; with no origin the run exits 1 (#3783)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True)
     script = SCRIPTS / "approvals.py"
     run = subprocess.run(
         [*launcher, str(script), "local-ci", "--record"],
@@ -10125,7 +10185,7 @@ def cloud_routes(spec: str = "the spec", record_of: str | None = None) -> dict[s
         "pulls?state=open&per_page=100": [
             {
                 "number": 7,
-                "head": {"ref": "feature"},
+                "head": {"ref": "feature", "sha": HEAD},
                 "base": {"ref": "main"},
                 "draft": False,
                 "body": "Closes #1",
@@ -10236,10 +10296,14 @@ def test_in_a_cloud_session_each_command_completes_with_no_graphql_call_past_the
     out = capsys.readouterr().out
     assert "has no `Approved: spec`" not in out and "verifier" not in out.lower(), out
     posted = [path for path, _data in cloud.writes]
-    assert posted == [
-        "repos/{owner}/{repo}/issues/7/comments",  # local-ci's pass
-        "repos/{owner}/{repo}/pulls/7/reviews",  # verdict's review
-    ]
+    assert (
+        posted
+        == [
+            "repos/{owner}/{repo}/issues/1/comments",  # check build's `Assigned:` record, which names the claim (#4287)
+            "repos/{owner}/{repo}/issues/7/comments",  # local-ci's pass
+            "repos/{owner}/{repo}/pulls/7/reviews",  # verdict's review
+        ]
+    )
 
 
 def test_without_graphql_check_merge_still_fails_a_missing_proof(

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from approvals_harness import SCRIPTS, add, approvals, git_in
-from test_approvals import ENV_LOOP, HEAD_PROOF, caller, gate_faked, polled
+from test_approvals import ENV_LOOP, HEAD_PROOF, caller, gate_faked, polled, put_policy
 
 
 def _write_step_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
@@ -35,19 +35,16 @@ def _write_step_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
     step_b.chmod(0o755)
 
     policy = (
-        "# Gatekeeper\n\n## Policy\n\n```yaml\n"
-        "loop:\n"
-        "  gate_steps:\n"
+        "checks:\n"
+        "  steps:\n"
         "    - name: step_a\n"
         f"      command: {step_a}\n"
         "      where: any\n"
         "    - name: step_b\n"
         f"      command: {step_b}\n"
         "      where: any\n"
-        "```\n"
     )
-    (repo / "docs" / "agents").mkdir(parents=True, exist_ok=True)
-    (repo / "docs" / "agents" / "gatekeeper.md").write_text(policy)
+    put_policy(repo, policy)
     git_in(repo, "add", "-A")
     git_in(repo, "commit", "-qm", "gate_steps")
     head = git_in(repo, "rev-parse", "HEAD").strip()
@@ -62,9 +59,11 @@ def test_waiting_behind_other_args_names_args_pid_and_stop_command_and_recovers_
     and `kill -- -<pid>`; after killing that process group, the next call starts without moving state files."""
     repo, head, env = gate_faked(tmp_path, held=True)
     # Also allow --head-proof so a second call has distinct argv on the same head
-    (repo / "docs" / "agents").mkdir(parents=True, exist_ok=True)
-    (repo / "docs" / "agents" / "loop.md").write_text(
-        add(add(ENV_LOOP, "loop", "gate: GATE_UI_TESTS=0 mise run check:all\n"), "loop", HEAD_PROOF)
+    put_policy(
+        repo,
+        add(
+            add(ENV_LOOP, "loop", "gate: GATE_UI_TESTS=0 mise run check:all\n"), "loop", HEAD_PROOF
+        ),
     )
     git_in(repo, "add", "-A")
     git_in(repo, "commit", "-qm", "head-proof")

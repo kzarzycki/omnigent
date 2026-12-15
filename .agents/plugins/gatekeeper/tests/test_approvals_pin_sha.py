@@ -93,3 +93,24 @@ def test_a_tag_pin_reads_no_tag_list(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(approvals, "repo_tags", unread)
     assert gate(MID, files, monkeypatch) == []
+
+
+@pytest.mark.parametrize("tag", ["engineering-v0.99.0-dev", "engineering-v0.99.0-next"])
+def test_a_sha_pin_at_a_dev_or_next_tag_is_a_pin_target(
+    monkeypatch: pytest.MonkeyPatch, tag: str
+) -> None:
+    files = bump(monkeypatch, ref=TAGGED, tags={tag: TAGGED})
+    assert approvals.sha_tag(TAGGED) == tag
+    assert gate(MID, files, monkeypatch) == []
+
+
+def test_sha_tag_prefers_stable_over_dev_and_next_on_same_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tags = {
+        "engineering-v0.99.0-dev": TAGGED,
+        "engineering-v0.99.0-next": TAGGED,
+        "engineering-v0.99.0": TAGGED,
+    }
+    bump(monkeypatch, ref=TAGGED, tags=tags)
+    assert approvals.sha_tag(TAGGED) == "engineering-v0.99.0"

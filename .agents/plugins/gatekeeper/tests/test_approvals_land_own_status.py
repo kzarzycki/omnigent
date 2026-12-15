@@ -8,11 +8,8 @@ import pytest
 from approvals_harness import (
     approvals,
     lands,  # noqa: F401
+    loop_md,
 )
-
-
-def settings_md(block: str) -> str:
-    return f"# Loop\n\n## Settings\n\n```yaml\n{block}```\n"
 
 
 @pytest.fixture
@@ -64,9 +61,7 @@ def test_a_required_land_does_not_keep_a_draft_from_being_readied(
         approvals,
         "project",
         lambda **kw: (
-            (project(**kw)[0], settings_md("loop:\n  gate: echo ok\n"))
-            if changed
-            else project(**kw)
+            (project(**kw)[0], loop_md("checks:\n  gate: echo ok\n")) if changed else project(**kw)
         ),
     )
     lands["pulls"][7]["isDraft"] = True
@@ -99,7 +94,7 @@ def test_unreadied_judges_a_draft_without_the_statuses_the_loop_posts(
 
 
 def test_head_proof_refuses_land_as_its_status() -> None:
-    loop = settings_md("loop:\n  head_proof:\n    status: land\n    env: []\n")
+    loop = loop_md("loop:\n  head_proof:\n    status: land\n    env: []\n")
     with pytest.raises(approvals.Refused, match="`head_proof.status` is 'land'"):
         approvals.head_proof(loop)
 

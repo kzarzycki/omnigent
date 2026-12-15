@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from approvals_harness import approvals, pull
 from test_approvals import LOOP, add, authored
-from test_approvals_pin_bump import BLOB, OLD, VENDORED, bump, change
+from test_approvals_pin_bump import BLOB, OLD, TAGGED, VENDORED, bump, change
 
 # the consumer's section: its sync writes `.claude/skills/` copies too, so its paths name them
 PACK_BUMP = add(
@@ -109,3 +109,70 @@ def test_a_rename_the_tag_makes_is_proven_and_one_unproven_still_refuses(
     assert not approvals.exempt(
         agent_bump(shown, moved=(VENDORED,), commits=((None, None),)), PACK_BUMP
     )
+
+
+@pytest.mark.parametrize("tag", ["engineering-v0.99.0-dev", "engineering-v0.99.0-next"])
+def test_dev_and_next_pack_bumps_match_bot_pack_bump(
+    monkeypatch: pytest.MonkeyPatch, tag: str
+) -> None:
+    """#4275: a cloud pack-bump PR pinning a `-dev` or legacy `-next` tag matches `bot.pack-bump` via `pin_target`
+    even when commits are attributed to `claude`."""
+    files = bump(monkeypatch, ref=tag, tags={tag: TAGGED})
+    pr = agent_bump(files, branch=f"claude/ready-pack-bump-{tag}")
+    assert approvals.pin_target(pr) == tag
+    assert approvals.exempt(pr, PACK_BUMP)
+    assert approvals.proofs("merge", pr, [], PACK_BUMP) == []
+
+
+def test_renovate_pack_bump_pinning_dev_tag_matches_bot_pack_bump(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4275: a Renovate pack-bump PR pinning a `-dev` tag matches `pin_target` and `bot.pack-bump` (both login-based
+    and branch-based Renovate configs)."""
+    tag = "engineering-v0.99.0-dev"
+    files = bump(monkeypatch, ref=tag, tags={tag: TAGGED})
+
+    renovate_login = add(
+        LOOP,
+        "bot",
+        'renovate[bot]:\n  paths:\n    - apm.yml\n    - apm.lock.yaml\n    - ".agents/**"\n    - ".claude/**"\n',
+    )
+    bot_pr = {
+        **agent_bump(
+            files, branch="renovate/agent-skills-engineering", commits=(("renovate", "renovate"),)
+        ),
+        "author": {"__typename": "Bot", "login": "renovate"},
+    }
+    assert approvals.pin_target(bot_pr) == tag
+    assert approvals.exempt(bot_pr, renovate_login)
+    assert approvals.proofs("merge", bot_pr, [], renovate_login) == []
+
+    renovate_branch = add(
+        LOOP,
+        "bot",
+        'pack-bump:\n  branch: renovate/\n  paths:\n    - apm.yml\n    - apm.lock.yaml\n    - ".agents/**"\n    - ".claude/**"\n',
+    )
+    branch_pr = agent_bump(files, branch="renovate/agent-skills-engineering")
+    assert approvals.exempt(branch_pr, renovate_branch)
+    assert approvals.proofs("merge", branch_pr, [], renovate_branch) == []
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "engineering-v0.99.0-rc1",
+        "engineering-v0.99.0-dev-evil",
+        "engineering-v0.99.0-dev.1",
+        "engineering-v0.99.0-beta",
+        "research-v1.0.0-dev",
+        "gatekeeper-v0.1.0-dev",
+    ],
+)
+def test_malformed_or_non_pack_dev_tags_do_not_match(
+    monkeypatch: pytest.MonkeyPatch, tag: str
+) -> None:
+    """#4275: suffixes outside `-dev`/`-next` and tags of other packs still fail `pin_target` and `bot.pack-bump`."""
+    files = bump(monkeypatch, ref=tag, tags={tag: TAGGED})
+    pr = agent_bump(files, branch=f"claude/ready-pack-bump-{tag}")
+    assert approvals.pin_target(pr) is None
+    assert not approvals.exempt(pr, PACK_BUMP)

@@ -28,7 +28,7 @@ def test_an_unknown_key_far_from_every_known_one_warns_once_and_is_left_out(
     assert parsed("loop:\n  cap: 3\n  burst_budget: 9\n") == parsed("loop:\n  cap: 3\n")
     first = capsys.readouterr().err
     assert first.count("\n") == 1 and first.startswith(
-        "loop.md sets `loop.burst_budget`, which this gatekeeper ("
+        ".gatekeeper.yml sets `loop.burst_budget`, which this gatekeeper ("
     )
     assert approvals.pack_version() in first
     assert first.endswith("doesn't know: this repo's policy needs a newer pack; merge main\n") or (

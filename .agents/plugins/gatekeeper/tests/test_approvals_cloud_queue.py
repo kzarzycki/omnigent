@@ -72,7 +72,7 @@ def cloud_queue(queue: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[
     pulls, clock = state["pulls"], count()
     state.update(timeline={}, readonly={}, made={}, suites={}, group_runs=[], moved={}, methods=[])
     monkeypatch.setenv(approvals.CLOUD, "true")
-    loop = state["work"] / "docs" / "agents" / "loop.md"
+    loop = state["work"] / ".gatekeeper.yml"
     loop.write_text(add(loop.read_text(), "land", "needs: [env:loop-work]\n"))
     monkeypatch.setattr(approvals.github, "_rest_only", True)
     monkeypatch.setattr(approvals.github, "required_checks", lambda _base: state["rules"])
@@ -223,7 +223,7 @@ def test_a_cloud_land_enqueues_through_auto_merge_with_the_queues_method_and_the
     ]
     assert (cloud_queue["tips"](), cloud_queue["runs"](), cloud_queue["merged"]()) == ([], 0, [])
     # in the queue now, by their timelines: left alone
-    assert cloud_queue["land"]("7") == (
+    assert cloud_queue["land"]("7", "--all") == (
         0,
         [
             f"PR #7 is in the merge queue at {seven}, position None",
