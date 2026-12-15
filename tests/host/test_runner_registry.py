@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import signal
@@ -116,7 +117,11 @@ def test_released_registry_is_adopted_by_the_next_daemon(tmp_path: Path, spawn_p
 def test_a_runner_entry_carries_the_commit_it_loaded(
     tmp_path: Path, spawn_process, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(runner_registry, "loaded_commit", lambda: "abc123def")
+    monkeypatch.setattr(
+        runner_registry,
+        "loaded_commit",
+        lambda: "abc123def",  # pragma: allowlist secret
+    )
     runner = spawn_process()
     path = tmp_path / "target.runners"
     registry = RunnerRegistry(path)
@@ -125,7 +130,7 @@ def test_a_runner_entry_carries_the_commit_it_loaded(
     )
     snapshot = read_registry(path)
     assert snapshot is not None
-    assert snapshot.runners["runner_a"].commit == "abc123def"
+    assert snapshot.runners["runner_a"].commit == "abc123def"  # pragma: allowlist secret
 
 
 def test_unreleased_registry_is_not_adopted(tmp_path: Path, spawn_process) -> None:
@@ -782,3 +787,290 @@ def test_end_runner_sessions_ends_a_job_a_member_starts_while_it_is_swept() -> N
         with contextlib.suppress(ProcessLookupError):
             os.killpg(member.pid, signal.SIGKILL)
         member.wait()
+
+
+def test_claim_adopts_released_sibling_remote_runners_and_syncs_watchdog(
+    tmp_path: Path, spawn_process, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switching remote --server URL adopts released runners and updates their old registry."""
+    monkeypatch.setattr(runner_registry, "loaded_commit", lambda: "same111111")
+    old_path = runner_registry.runner_registry_path("https://old.example.com", base_dir=tmp_path)
+    new_path = runner_registry.runner_registry_path("https://new.example.com", base_dir=tmp_path)
+    old_daemon, r1, r2 = spawn_process(), spawn_process(), spawn_process()
+    owner = RegistryOwner(
+        pid=old_daemon.pid,
+        started_at=process_start_stamp(old_daemon.pid) or 0.0,
+        released=True,
+        boot_id=current_boot_id(),
+        host_id="host-1",
+        server_url="https://old.example.com",
+    )
+    _end(old_daemon)
+    e1 = RegisteredRunner(
+        runner_id="runner-1",
+        pid=r1.pid,
+        started_at=process_start_stamp(r1.pid) or 0.0,
+        session_id="sess-1",
+        log_path=str(tmp_path / "r1.log"),
+        connect_marker=None,
+        commit="same111111",
+        server_url="https://old.example.com",
+    )
+    # Legacy entry with server_url=None from an older build.
+    e2 = RegisteredRunner(
+        runner_id="runner-2",
+        pid=r2.pid,
+        started_at=process_start_stamp(r2.pid) or 0.0,
+        session_id="sess-2",
+        log_path=str(tmp_path / "r2.log"),
+        connect_marker=None,
+        commit="same111111",
+        server_url=None,
+    )
+    _write(old_path, owner, e1, e2)
+
+    registry = RunnerRegistry(
+        new_path,
+        host_id="host-1",
+        server_url="https://new.example.com",
+        adopt_other_targets=True,
+    )
+    adopted = {entry.runner_id: entry for entry in registry.claim()}
+
+    assert set(adopted) == {"runner-1", "runner-2"}
+    assert adopted["runner-1"].server_url == "https://old.example.com"
+    assert adopted["runner-2"].server_url == "https://old.example.com"
+    assert runner_registry.is_stale_runner(
+        adopted["runner-1"], server_url="https://new.example.com"
+    )
+    assert runner_registry.is_stale_runner(
+        adopted["runner-2"], server_url="https://new.example.com"
+    )
+
+    # Already-running old runners polling old_path immediately adopt this daemon.
+    owner_from_old = next_owner(old_path, "runner-1")
+    assert isinstance(owner_from_old, tuple)
+    assert owner_from_old[0] == os.getpid()
+
+    # Releasing keeps old_path released too until runners are replaced.
+    registry.release()
+    old_snap = read_registry(old_path)
+    assert old_snap is not None and old_snap.owner.released is True
+
+    # Removing runners keeps old_path synced and unlinks it once empty.
+    registry.remove("runner-1")
+    assert old_path.exists()
+    assert next_owner(old_path, "runner-1") is False
+    registry.remove("runner-2")
+    assert not old_path.exists()
+
+
+def test_claim_respects_local_remote_and_host_id_boundaries(tmp_path: Path, spawn_process) -> None:
+    """Cross-target claim never crosses local/remote or mismatched host_id boundaries."""
+    local_path = runner_registry.runner_registry_path("local", base_dir=tmp_path)
+    other_host_path = runner_registry.runner_registry_path(
+        "https://other.example.com", base_dir=tmp_path
+    )
+    new_remote_path = runner_registry.runner_registry_path(
+        "https://new.example.com", base_dir=tmp_path
+    )
+    old_local, old_other, r_local, r_other = (
+        spawn_process(),
+        spawn_process(),
+        spawn_process(),
+        spawn_process(),
+    )
+    local_owner = RegistryOwner(
+        pid=old_local.pid,
+        started_at=process_start_stamp(old_local.pid) or 0.0,
+        released=True,
+        boot_id=current_boot_id(),
+        host_id="host-a",
+        server_url="http://127.0.0.1:6767",
+    )
+    other_owner = RegistryOwner(
+        pid=old_other.pid,
+        started_at=process_start_stamp(old_other.pid) or 0.0,
+        released=True,
+        boot_id=current_boot_id(),
+        host_id="host-b",
+        server_url="https://other.example.com",
+    )
+    _end(old_local)
+    _end(old_other)
+    _write(local_path, local_owner, _runner("runner-local", r_local, tmp_path / "l.log"))
+    _write(other_host_path, other_owner, _runner("runner-other", r_other, tmp_path / "o.log"))
+
+    # Remote daemon with host-a must adopt neither local nor host-b runners.
+    remote_reg = RunnerRegistry(
+        new_remote_path,
+        host_id="host-a",
+        server_url="https://new.example.com",
+        adopt_other_targets=True,
+    )
+    assert remote_reg.claim() == []
+
+    # Local daemon must not adopt remote runners even if host_id matches.
+    local_reg = RunnerRegistry(
+        local_path,
+        host_id="host-b",
+        server_url="http://127.0.0.1:6767",
+        adopt_other_targets=True,
+    )
+    claimed_ids = {e.runner_id for e in local_reg.claim()}
+    assert claimed_ids == {"runner-local"}
+
+
+def test_is_stale_runner_detects_server_url_mismatch_on_same_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner_registry, "loaded_commit", lambda: "same111111")
+    base = RegisteredRunner(
+        runner_id="r-1",
+        pid=1234,
+        started_at=1.0,
+        session_id="s-1",
+        log_path="/tmp/r.log",
+        connect_marker=None,
+        commit="same111111",
+    )
+    assert not runner_registry.is_stale_runner(
+        dataclasses.replace(base, server_url="https://new.example.com/"),
+        server_url="https://new.example.com",
+    )
+    assert runner_registry.is_stale_runner(
+        dataclasses.replace(base, server_url="https://old.example.com"),
+        server_url="https://new.example.com",
+    )
+    assert runner_registry.is_stale_runner(
+        dataclasses.replace(base, server_url=""),
+        server_url="https://new.example.com",
+    )
+    assert not runner_registry.is_stale_runner(
+        dataclasses.replace(base, server_url=None),
+        server_url="https://new.example.com",
+    )
+
+
+async def test_host_server_url_change_adopts_marks_stale_stops_and_launches_with_new_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Changing --server with keep_runners_on_restart adopts, marks stale, and stops runners."""
+    import logging
+
+    import yaml
+
+    from omnigent.host.connect import HostProcess, _build_runner_env
+    from omnigent.host.frames import (
+        SERVER_CAP_REPLACE_RUNNER,
+        HostReplaceRunnerResultFrame,
+        HostStopRunnerFrame,
+    )
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setattr(runner_registry, "loaded_commit", lambda: "same111111")
+    monkeypatch.setattr("omnigent.host.connect.loaded_commit", lambda: "same111111")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({"host": {"replace_stale_runners": True}}))
+
+    old_path = runner_registry.runner_registry_path("https://old.example.com", base_dir=tmp_path)
+    new_path = runner_registry.runner_registry_path("https://new.example.com", base_dir=tmp_path)
+    old_daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    runner = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    host = HostProcess(
+        HostIdentity(host_id="host_url_migration", name="test-laptop"),
+        "https://new.example.com",
+        config_path=config_path,
+    )
+    host._server_capabilities = frozenset({SERVER_CAP_REPLACE_RUNNER})
+    try:
+        owner = RegistryOwner(
+            pid=old_daemon.pid,
+            started_at=process_start_stamp(old_daemon.pid) or 0.0,
+            released=True,
+            boot_id=current_boot_id(),
+            host_id="host_url_migration",
+            server_url="https://old.example.com",
+        )
+        old_daemon.kill()
+        old_daemon.wait()
+        entry = RegisteredRunner(
+            runner_id="runner_old_url",
+            pid=runner.pid,
+            started_at=process_start_stamp(runner.pid) or 0.0,
+            session_id="session-migrated",
+            log_path=str(tmp_path / "runner.log"),
+            connect_marker=None,
+            commit="same111111",
+            server_url="https://old.example.com",
+        )
+        _write(old_path, owner, entry)
+
+        host._runner_registry = RunnerRegistry(
+            new_path,
+            host_id="host_url_migration",
+            server_url="https://new.example.com",
+            adopt_other_targets=True,
+        )
+        with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+            for claimed in host._runner_registry.claim():
+                host._adopt_runner(claimed)
+
+        assert "runner_old_url" in host._runners
+        assert "runner_old_url" in host._stale_adopted_runner_ids
+        assert any("targets server" in record.getMessage() for record in caplog.records)
+
+        # replace_stale_runners offers the old-URL runner even though commit is unchanged.
+        sent: list[str] = []
+
+        async def _capture(_ws: object, payload: str) -> None:
+            sent.append(payload)
+            parsed = json.loads(payload)
+            req_id = parsed["request_id"]
+            host._pending_replacements[req_id].set_result(
+                HostReplaceRunnerResultFrame(req_id, "skipped", "owner_active")
+            )
+
+        monkeypatch.setattr(host, "_send_text", _capture)
+        await host._check_stale_runners(None)  # type: ignore[arg-type]
+        if host._replacement_task is not None:
+            await host._replacement_task
+        assert any(json.loads(payload).get("runner_id") == "runner_old_url" for payload in sent)
+
+        # HostStopRunnerFrame (used by sys_session_stop(mode="stop")) stops the adopted runner.
+        stop_result = await host._handle_stop(
+            HostStopRunnerFrame(
+                request_id="req-stop-1",
+                runner_id="runner_old_url",
+                session_id="session-migrated",
+                reason="stop",
+            )
+        )
+        assert stop_result.status == "stopped"
+        assert runner.wait(timeout=5) is not None
+        assert "runner_old_url" not in host._runners
+        assert not old_path.exists()
+
+        # Any newly launched runner receives the host's current --server URL.
+        new_env = _build_runner_env(
+            {},
+            server_url=host._server_url,
+            runner_id="runner_new_url",
+            binding_token="tok",
+            workspace=str(tmp_path),
+            parent_pid=os.getpid(),
+        )
+        assert new_env["RUNNER_SERVER_URL"] == "https://new.example.com"
+    finally:
+        if old_daemon.poll() is None:
+            old_daemon.kill()
+            old_daemon.wait()
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
+        for task in list(host._watcher_tasks):
+            task.cancel()

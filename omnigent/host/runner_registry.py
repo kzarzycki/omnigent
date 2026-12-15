@@ -22,13 +22,18 @@ import subprocess
 import threading
 import time
 from collections.abc import Collection
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
 import psutil
 
-from omnigent.host.daemon_lifecycle import _target_digest, daemon_registry_dir
+from omnigent.host.daemon_lifecycle import (
+    _LOCAL_DAEMON_MARKER,
+    _target_digest,
+    daemon_registry_dir,
+    normalize_daemon_target,
+)
 from omnigent.inner._proc import _process_start_stamp
 from omnigent.native.owner_claim import current_boot_id
 from omnigent.update_check import source_install_commit
@@ -54,6 +59,9 @@ class RegisteredRunner:
     connect_marker: str | None
     # Commit of the code the runner loaded; ``None`` from a build that did not record it.
     commit: str | None = None
+    # Server URL the runner was launched for; ``None`` from a build that did not record it,
+    # ``""`` for a legacy runner adopted from another target's registry.
+    server_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +72,8 @@ class RegistryOwner:
     started_at: float
     released: bool
     boot_id: str | None
+    host_id: str | None = None
+    server_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -86,10 +96,26 @@ def loaded_commit() -> str | None:
     return source_install_commit()
 
 
-def is_stale_runner(entry: RegisteredRunner) -> bool:
-    """Whether *entry* runs another commit than this process, or one that was not recorded."""
+def server_url_differs(recorded: str | None, current: str | None) -> bool:
+    """Whether *recorded* names a different server URL than *current*.
+
+    ``None`` means unrecorded on the same target (preserves legacy commit-only
+    staleness). ``""`` marks a legacy runner adopted from another target's
+    registry, which always differs from any *current* server URL.
+    """
+    if current is None or recorded is None:
+        return False
+    if not recorded:
+        return True
+    return normalize_daemon_target(recorded) != normalize_daemon_target(current)
+
+
+def is_stale_runner(entry: RegisteredRunner, *, server_url: str | None = None) -> bool:
+    """Whether *entry* runs another commit or server URL than this host."""
     mine = loaded_commit()
-    return mine is not None and entry.commit != mine
+    if mine is not None and entry.commit != mine:
+        return True
+    return server_url_differs(entry.server_url, server_url)
 
 
 def process_start_stamp(pid: int) -> float | None:
@@ -179,32 +205,101 @@ def adoptable_runners(snapshot: RegistrySnapshot | None) -> list[RegisteredRunne
 class RunnerRegistry:
     """The registry of the running daemon. Safe to call from any thread."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        host_id: str | None = None,
+        server_url: str | None = None,
+        adopt_other_targets: bool = False,
+    ) -> None:
         self.path = path
         self._lock = threading.Lock()
+        self._host_id = host_id
+        self._server_url = server_url.rstrip("/") if server_url else None
+        self._adopt_other_targets = adopt_other_targets
         self._owner = RegistryOwner(
             pid=os.getpid(),
             started_at=process_start_stamp(os.getpid()) or 0.0,
             released=False,
             boot_id=current_boot_id(),
+            host_id=host_id,
+            server_url=self._server_url,
         )
         self._runners: dict[str, RegisteredRunner] = {}
+        # Runners adopted from other target registries, kept in sync so already-running
+        # runners polling their original registry path see this daemon as their owner.
+        self._sibling_runners: dict[Path, dict[str, RegisteredRunner]] = {}
+
+    @staticmethod
+    def _is_local_registry_path(path: Path) -> bool:
+        return path.name == f"{_target_digest(_LOCAL_DAEMON_MARKER)}.runners"
+
+    def _sibling_registry_paths(self) -> list[Path]:
+        if not self._adopt_other_targets or self._is_local_registry_path(self.path):
+            return []
+        try:
+            candidates = sorted(self.path.parent.glob("*.runners"))
+        except OSError:
+            return []
+        return [
+            candidate
+            for candidate in candidates
+            if candidate != self.path and not self._is_local_registry_path(candidate)
+        ]
 
     def claim(self) -> list[RegisteredRunner]:
         """Take over the file and return the previous daemon's adoptable runners.
 
         The new file names this daemon and the adopted runners in one write, so
         a waiting runner sees either the old owner or the new one with itself
-        listed, never a new owner that has not decided yet.
+        listed, never a new owner that has not decided yet. When
+        *adopt_other_targets* is enabled on a remote daemon, also adopts live
+        runners from released sibling remote registries matching *host_id* (or
+        legacy registries without one) and updates those files so waiting
+        runners switch their orphan watchdog to this daemon.
         """
         with self._lock:
-            adopted = adoptable_runners(read_registry(self.path))
-            self._runners = {entry.runner_id: entry for entry in adopted}
+            own_adopted = adoptable_runners(read_registry(self.path))
+            adopted_by_id: dict[str, RegisteredRunner] = {
+                entry.runner_id: entry for entry in own_adopted
+            }
+            sibling_claims: dict[Path, dict[str, RegisteredRunner]] = {}
+            for sibling_path in self._sibling_registry_paths():
+                snapshot = read_registry(sibling_path)
+                if snapshot is None:
+                    continue
+                if (
+                    self._host_id is not None
+                    and snapshot.owner.host_id is not None
+                    and snapshot.owner.host_id != self._host_id
+                ):
+                    continue
+                sibling_entries = adoptable_runners(snapshot)
+                if not sibling_entries:
+                    continue
+                claimed_here: dict[str, RegisteredRunner] = {}
+                for entry in sibling_entries:
+                    if entry.server_url is None:
+                        entry = replace(entry, server_url=snapshot.owner.server_url or "")
+                    claimed_here[entry.runner_id] = entry
+                    existing = adopted_by_id.get(entry.runner_id)
+                    if existing is None or (
+                        existing.server_url is None and entry.server_url is not None
+                    ):
+                        adopted_by_id[entry.runner_id] = entry
+                sibling_claims[sibling_path] = claimed_here
+
+            adopted = list(adopted_by_id.values())
+            self._runners = dict(adopted_by_id)
+            self._sibling_runners = sibling_claims
             if self._write_locked():
+                self._write_siblings_locked()
                 return adopted
             # The runners cannot see an owner that is not on disk, so they would
             # serve on with no daemon to stop them. End them as a crash would.
             self._runners = {}
+            self._sibling_runners = {}
         leaders, seen_at = session_leaders({entry.pid for entry in adopted}), time.time()
         _end_recorded(adopted, grace_s=5.0)
         end_runner_sessions(leaders, started_before=seen_at)
@@ -218,8 +313,10 @@ class RunnerRegistry:
         session_id: str | None,
         log_path: Path,
         connect_marker: Path | None,
+        server_url: str | None = None,
     ) -> None:
         """Record a runner this daemon just started."""
+        resolved_server_url = server_url.rstrip("/") if server_url else self._server_url
         entry = RegisteredRunner(
             runner_id=runner_id,
             pid=pid,
@@ -228,6 +325,7 @@ class RunnerRegistry:
             log_path=str(log_path),
             connect_marker=str(connect_marker) if connect_marker is not None else None,
             commit=loaded_commit(),
+            server_url=resolved_server_url,
         )
         with self._lock:
             self._runners[runner_id] = entry
@@ -238,6 +336,7 @@ class RunnerRegistry:
         with self._lock:
             if self._runners.pop(runner_id, None) is not None:
                 self._write_locked()
+            self._remove_from_siblings_locked({runner_id})
 
     def remove_pid(self, pid: int) -> None:
         """Forget the runner with *pid*, for one that never got a tracked handle."""
@@ -247,27 +346,63 @@ class RunnerRegistry:
                 del self._runners[runner_id]
             if stale:
                 self._write_locked()
+            sibling_stale = {
+                rid
+                for entries in self._sibling_runners.values()
+                for rid, entry in entries.items()
+                if entry.pid == pid
+            }
+            self._remove_from_siblings_locked(set(stale) | sibling_stale)
 
     def clear(self) -> None:
         """Forget every runner, after the daemon stopped them all itself."""
         with self._lock:
             self._runners = {}
             self._write_locked()
+            for sibling_path in list(self._sibling_runners):
+                with contextlib.suppress(OSError):
+                    sibling_path.unlink()
+            self._sibling_runners = {}
 
     def release(self) -> None:
         """Mark the runners as free to outlive this daemon."""
         with self._lock:
             self._owner = RegistryOwner(**{**asdict(self._owner), "released": True})
             self._write_locked()
+            self._write_siblings_locked()
 
-    def _write_locked(self) -> bool:
+    def _remove_from_siblings_locked(self, runner_ids: Collection[str]) -> None:
+        if not runner_ids or not self._sibling_runners:
+            return
+        for sibling_path in list(self._sibling_runners):
+            entries = self._sibling_runners[sibling_path]
+            removed = False
+            for runner_id in runner_ids:
+                if entries.pop(runner_id, None) is not None:
+                    removed = True
+            if not removed:
+                continue
+            if not entries:
+                del self._sibling_runners[sibling_path]
+                with contextlib.suppress(OSError):
+                    sibling_path.unlink()
+            else:
+                self._write_registry_path(sibling_path, entries)
+
+    def _write_siblings_locked(self) -> None:
+        for sibling_path, entries in list(self._sibling_runners.items()):
+            self._write_registry_path(sibling_path, entries)
+
+    def _write_registry_path(self, path: Path, runners: dict[str, RegisteredRunner]) -> bool:
         try:
-            _write_registry(self.path, RegistrySnapshot(self._owner, dict(self._runners)))
+            _write_registry(path, RegistrySnapshot(self._owner, dict(runners)))
         except OSError:
-            # Without the file runners fall back to exiting with the daemon.
-            _logger.warning("Could not write runner registry %s", self.path, exc_info=True)
+            _logger.warning("Could not write runner registry %s", path, exc_info=True)
             return False
         return True
+
+    def _write_locked(self) -> bool:
+        return self._write_registry_path(self.path, self._runners)
 
 
 class AdoptedRunnerProc:

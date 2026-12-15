@@ -1379,7 +1379,7 @@ def _display_db_uri(db_uri: str) -> str:
     passing it via the environment.
 
     :param db_uri: The resolved store DB URI, e.g.
-        ``"postgresql://omnigent:pw@db:5432/omnigent"``.
+        ``"postgresql://omnigent:pw@db:5432/omnigent"``.  # pragma: allowlist secret
     :returns: The URI with the password replaced by ``***``, or the
         original string when it is not a parseable SQLAlchemy URL.
     """
@@ -9997,7 +9997,8 @@ def _registration_target_display(record: _HostDaemonRecord) -> str:
 
     The result reaches terminal output and persistent exception text, and a
     configured server URL may carry basic-auth userinfo
-    (``https://user:token@host``) that daemon-target normalization preserves.
+    (``https://user:token@host``)  # pragma: allowlist secret
+    that daemon-target normalization preserves.
     Strip the userinfo the same way ``omnigent.cli_auth._safe_log_url`` does,
     so registration diagnostics never echo embedded credentials. The query is
     kept: ``ServerUrl`` strips arbitrary queries from the API base, and the
@@ -11671,6 +11672,7 @@ def host_enable(
     from omnigent.host.service import (
         HostServiceError,
         enable_user_host_service,
+        installed_user_host_service,
         validate_user_host_service,
     )
 
@@ -11686,8 +11688,19 @@ def host_enable(
         raise click.ClickException(str(exc)) from exc
 
     target = _normalize_daemon_target(resolved_server)
-    record = _find_daemon_record(target)
-    if record is not None:
+    targets_to_stop = [target]
+    try:
+        previous_service = installed_user_host_service()
+    except HostServiceError:
+        previous_service = None
+    if previous_service is not None:
+        previous_target = _normalize_daemon_target(previous_service[1])
+        if previous_target != target:
+            targets_to_stop.append(previous_target)
+    for stop_target in targets_to_stop:
+        record = _find_daemon_record(stop_target)
+        if record is None:
+            continue
         if keep_runners:
             _record_daemon_stop_requested(record, reason="host_enable", force=False)
             # On macOS, let launchd's bootout stop an installed service so KeepAlive
@@ -11698,7 +11711,7 @@ def host_enable(
             # Replacing the daemon kills its runners, so let running turns finish first.
             if not force and _daemon_owner_is_live(record):
                 _wait_for_running_sessions(
-                    lambda: _count_running_daemon_sessions(record),
+                    lambda rec=record: _count_running_daemon_sessions(rec),
                     force_hint="re-run with --force to replace the host now",
                 )
             _record_daemon_stop_requested(record, reason="host_enable", force=False)
