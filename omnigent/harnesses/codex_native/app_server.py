@@ -384,6 +384,9 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_session_subscriptions": (
         "Lists session subscriptions; outside codex's framework pre-approval set."
     ),
+    "sys_pr_watch": "Subscribes to PR events; requires approval in codex.",
+    "sys_pr_unwatch": "Mutates PR event watches; requires approval in codex.",
+    "sys_pr_watches": "Lists PR event watches; outside codex's framework pre-approval set.",
     "sys_project_update": "Mutates project metadata; requires approval in codex.",
     "sys_project_list": "Lists projects; outside codex's framework pre-approval set.",
     "sys_scheduled_task_delete": (
