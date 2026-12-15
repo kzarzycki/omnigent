@@ -1922,6 +1922,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        initial_subscription: tuple[str, int | None] | None = None,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1970,7 +1971,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             terminal.
         :param conversation_id: Optional caller-supplied identifier.
             ``None`` generates a new random id.
+        :param initial_subscription: Optional ``(subscriber_id, quiet_seconds)``:
+            the subscriber's subscription to the new conversation is stored in the
+            same transaction that publishes it, so no reader sees the conversation
+            without it. ``quiet_seconds`` is as on :meth:`add_session_subscription`.
         :returns: The newly created :class:`Conversation`.
+        :raises SubscriptionLimitError: If the subscriber already watches
+            :data:`MAX_SUBSCRIPTIONS_PER_SESSION` sessions; nothing is created.
         :raises NameAlreadyExistsError: If
             ``parent_conversation_id`` is set and a sibling row
             with the same ``title`` already exists.
@@ -2006,6 +2013,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             }
         )
         prepared_labels = _prepare_label_updates(labels) if labels else {}
+        # One database holds both phases: the subscription commits with the first row, so no
+        # reader finds the conversation without it. Split databases can only do it in the second.
+        subscribe_with_row = initial_subscription is not None and self._conv_engine is self._engine
         try:
             # Get parent's root from AP, then write AP row and Omnigent meta separately.
             root_id = new_id
@@ -2093,6 +2103,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ap_sess.add(row)
                 if creation_labels:
                     _upsert_prepared_labels(ap_sess, new_id, creation_labels, now)
+                if subscribe_with_row:
+                    self._add_initial_subscription(ap_sess, initial_subscription, new_id)
                 return row, creation_labels
 
             row, creation_labels = run_write_transaction(
@@ -2131,6 +2143,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     side_chat_parent_id=side_chat_parent_id,
                 )
                 meta_sess.add(meta)
+                if initial_subscription is not None and not subscribe_with_row:
+                    self._add_initial_subscription(meta_sess, initial_subscription, new_id)
                 return meta
 
             try:
@@ -2139,9 +2153,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "insert_conversation_metadata",
                     insert_metadata,
                 )
-            except OmnigentError:
+            except (OmnigentError, SubscriptionLimitError):
                 self._discard_unbound_conversation(new_id)
                 raise
+            if initial_subscription is not None:
+                self._invalidate_subscribers(new_id)
             if runner_id is not None:
                 self._invalidate_runner_liveness_debounce(runner_id)
             self._invalidate_conv(
@@ -8501,6 +8517,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        initial_subscription: tuple[str, int | None] | None = None,
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -8578,6 +8595,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             host_id=host_id,
             inference_snapshot=inference_snapshot,
             created_by=created_by,
+            initial_subscription=initial_subscription,
         )
 
     def _create_session_with_agent_with_id(
@@ -8601,6 +8619,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        initial_subscription: tuple[str, int | None] | None = None,
     ) -> CreatedSession:
         """Body of :meth:`create_session_with_agent` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -8639,6 +8658,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
         _validate_inference_snapshot(encoded_inference_snapshot)
+        # See create_conversation: with one database the subscription commits with the first row.
+        subscribe_with_row = initial_subscription is not None and self._conv_engine is self._engine
 
         def insert_ap(ap_sess: Session) -> SqlConversation:
             conversation_row = _new_session_conversation_row(
@@ -8653,6 +8674,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             ap_sess.add(conversation_row)
             if prepared_labels:
                 _upsert_prepared_labels(ap_sess, conversation_id, prepared_labels, now)
+            if subscribe_with_row:
+                self._add_initial_subscription(ap_sess, initial_subscription, conversation_id)
             return conversation_row
 
         conversation_row = run_write_transaction(
@@ -8686,6 +8709,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             session.add(agent_row)
             session.add(meta_row)
+            if initial_subscription is not None and not subscribe_with_row:
+                self._add_initial_subscription(session, initial_subscription, conversation_id)
             return meta_row, agent_row
 
         try:
@@ -8694,9 +8719,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "create_session_with_agent_metadata",
                 insert_metadata,
             )
-        except OmnigentError:
+        except (OmnigentError, SubscriptionLimitError):
             self._discard_unbound_conversation(conversation_id)
             raise
+        if initial_subscription is not None:
+            self._invalidate_subscribers(conversation_id)
 
         self._invalidate_conv(
             conversation_id,
@@ -9731,21 +9758,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if existing is not None:
                 existing.quiet_seconds = quiet_seconds
                 return False
-            # Counted on the primary key's (workspace, subscriber) prefix, and
-            # never past the cap.
-            held = session.scalar(
-                select(func.count()).select_from(
-                    select(SqlSessionSubscription.target_id)
-                    .where(
-                        SqlSessionSubscription.workspace_id == key[0],
-                        SqlSessionSubscription.subscriber_id == subscriber_id,
-                    )
-                    .limit(MAX_SUBSCRIPTIONS_PER_SESSION)
-                    .subquery()
-                )
-            )
-            if held is not None and held >= MAX_SUBSCRIPTIONS_PER_SESSION:
-                raise SubscriptionLimitError()
+            self._refuse_full_subscriber(session, subscriber_id)
             self._refuse_subscription_cycle(session, subscriber_id, target_id)
             session.add(
                 SqlSessionSubscription(
@@ -9775,6 +9788,35 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ):
                     raise
         raise AssertionError("unreachable")
+
+    def _add_initial_subscription(
+        self, session: Session, subscription: tuple[str, int | None], target_id: str
+    ) -> None:
+        """Store a brand-new conversation's first subscription in *session*'s transaction."""
+        subscriber_id, quiet_seconds = subscription
+        self._refuse_full_subscriber(session, subscriber_id)
+        session.add(
+            SqlSessionSubscription(
+                subscriber_id=subscriber_id, target_id=target_id, quiet_seconds=quiet_seconds
+            )
+        )
+
+    def _refuse_full_subscriber(self, session: Session, subscriber_id: str) -> None:
+        """Raise when *subscriber_id* already watches the most sessions one session can."""
+        # Counted on the primary key's (workspace, subscriber) prefix, and never past the cap.
+        held = session.scalar(
+            select(func.count()).select_from(
+                select(SqlSessionSubscription.target_id)
+                .where(
+                    SqlSessionSubscription.workspace_id == current_workspace_id(),
+                    SqlSessionSubscription.subscriber_id == subscriber_id,
+                )
+                .limit(MAX_SUBSCRIPTIONS_PER_SESSION)
+                .subquery()
+            )
+        )
+        if held is not None and held >= MAX_SUBSCRIPTIONS_PER_SESSION:
+            raise SubscriptionLimitError()
 
     def _refuse_subscription_cycle(
         self, session: Session, subscriber_id: str, target_id: str

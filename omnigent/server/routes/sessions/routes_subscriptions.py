@@ -104,11 +104,7 @@ def register_subscriptions_routes(
                 quiet_seconds=quiet_seconds,
             )
         except SubscriptionLimitError:
-            raise OmnigentError(
-                f"Session {session_id!r} already watches {MAX_SUBSCRIPTIONS_PER_SESSION} "
-                "sessions, the most one session can; unsubscribe from one first.",
-                code=ErrorCode.CONFLICT,
-            ) from None
+            raise session_subscriptions.subscription_limit_error(session_id) from None
         except SubscriptionCycleError as cycle:
             raise OmnigentError(
                 f"Session {target_id!r} could not be checked for a subscription loop back to "

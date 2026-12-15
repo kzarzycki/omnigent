@@ -361,6 +361,7 @@ from omnigent.stores.conversation_store import (
     ConversationLineage,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    SubscriptionLimitError,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -12677,6 +12678,21 @@ def _require_cost_control_label_authority(
     )
 
 
+def _initial_subscription(
+    metadata: SessionCreateMetadata, subscriber_session_id: str | None
+) -> tuple[str, int | None] | None:
+    """The create-time subscription a bundled create asks for, as the store takes it."""
+    if subscriber_session_id is None:
+        return None
+    return subscriber_session_id, metadata.subscribe_quiet_seconds or None
+
+
+def _subscription_limit_error(subscriber_session_id: str | None) -> OmnigentError:
+    from omnigent.server import session_subscriptions
+
+    return session_subscriptions.subscription_limit_error(str(subscriber_session_id))
+
+
 def _persist_stored_session_bundle(
     conversation_store: ConversationStore,
     artifact_store: ArtifactStore,
@@ -12691,6 +12707,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    subscriber_session_id: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -12738,8 +12755,12 @@ def _persist_stored_session_bundle(
             project_id=metadata.project_id,
             host_id=metadata.host_id,
             created_by=created_by,
+            initial_subscription=_initial_subscription(metadata, subscriber_session_id),
             **inference_kwargs,
         )
+    except SubscriptionLimitError:
+        _delete_stored_session_bundle_after_failure(artifact_store, agent_bundle_location)
+        raise _subscription_limit_error(subscriber_session_id) from None
     except ConversationNotFoundError as exc:
         # Parent was authorized by the caller but vanished (deleted)
         # before the insert transaction ran.
@@ -12791,6 +12812,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    subscriber_session_id: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -12820,7 +12842,10 @@ def _persist_session_for_uploaded_agent(
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,
             model_override=inference_model,
+            initial_subscription=_initial_subscription(metadata, subscriber_session_id),
         )
+    except SubscriptionLimitError:
+        raise _subscription_limit_error(subscriber_session_id) from None
     except IntegrityError as exc:
         raise OmnigentError(
             f"session write failed integrity checks: {exc.orig}",

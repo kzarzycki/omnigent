@@ -531,7 +531,6 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
-    MAX_SUBSCRIPTIONS_PER_SESSION,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
@@ -16219,6 +16218,11 @@ async def _create_session_from_existing_agent(
         )
         with creation_stage("create_persistence_ms"):
             conv = conversation_store.create_conversation(
+                initial_subscription=(
+                    (subscriber_session_id, body.subscribe_quiet_seconds or None)
+                    if subscriber_session_id is not None
+                    else None
+                ),
                 agent_id=agent.id,
                 title=_created_session_title(body, workflow),
                 parent_conversation_id=body.parent_session_id,
@@ -16259,26 +16263,11 @@ async def _create_session_from_existing_agent(
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
-            if subscriber_session_id is not None:
-                # Before any first input or launch, so a session that fails at once
-                # still reaches its subscriber. A refusal removes the session again.
-                try:
-                    await asyncio.to_thread(
-                        conversation_store.add_session_subscription,
-                        subscriber_session_id,
-                        conv.id,
-                        quiet_seconds=body.subscribe_quiet_seconds or None,
-                    )
-                except BaseException as exc:
-                    await conversation_store.delete_conversation(conv.id)
-                    if isinstance(exc, SubscriptionLimitError):
-                        raise OmnigentError(
-                            f"Session {subscriber_session_id!r} already watches "
-                            f"{MAX_SUBSCRIPTIONS_PER_SESSION} sessions, the most one session "
-                            "can; unsubscribe from one first.",
-                            code=ErrorCode.CONFLICT,
-                        ) from None
-                    raise
+    except SubscriptionLimitError:
+        # Raised with the subscription in the create's own transaction: nothing was created.
+        raise session_subscriptions.subscription_limit_error(
+            cast(str, subscriber_session_id)
+        ) from None
     except NameAlreadyExistsError as exc:
         if (
             created_worktree_path is not None
@@ -16552,6 +16541,7 @@ def _create_session_from_bundle(
     created_by: str | None = None,
     agent_store: AgentStore | None = None,
     parent: Conversation | None = None,
+    subscriber_session_id: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -16658,6 +16648,7 @@ def _create_session_from_bundle(
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
                 git_branch=git_branch,
+                subscriber_session_id=subscriber_session_id,
             )
 
     agent_id = generate_agent_id()
@@ -16683,6 +16674,7 @@ def _create_session_from_bundle(
         inference_model=inference_model,
         git_branch=git_branch,
         created_by=created_by,
+        subscriber_session_id=subscriber_session_id,
     )
 
 

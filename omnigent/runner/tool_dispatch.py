@@ -4261,9 +4261,6 @@ async def _execute_session_create(
             subscribe_quiet_seconds, bool
         ):
             return json.dumps({"error": "subscribe_quiet_seconds must be an integer"})
-    if subscribe and has_config_path:
-        # A new agent from a config is created by the bundled path, which cannot subscribe.
-        return json.dumps({"error": "subscribe requires agent_id"})
     cloud_environment_id = args.get("cloud_environment_id")
     if cloud_environment_id is not None:
         from omnigent.acp_cloud_environment import validate_cloud_environment_id
@@ -4790,6 +4787,11 @@ async def _upload_config_bundle(
     }
     if mcp_registry_services is not None:
         metadata["mcp_registry_services"] = mcp_registry_services
+    if args.get("subscribe") is True:
+        # The server subscribes the caller before the child's first turn or launch.
+        metadata["subscribe"] = True
+        if args.get("subscribe_quiet_seconds") is not None:
+            metadata["subscribe_quiet_seconds"] = args["subscribe_quiet_seconds"]
     effort = metadata.get("reasoning_effort")
     if isinstance(effort, str):
         try:

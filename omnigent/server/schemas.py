@@ -2193,10 +2193,22 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     parent_session_id: str | None = None
     host_type: Literal["external", "managed"] = "external"
     sandbox_provider: str | None = None
+    subscribe: bool = False
+    subscribe_quiet_seconds: int | None = Field(
+        default=None, ge=0, le=MAX_SUBSCRIPTION_QUIET_SECONDS
+    )
 
     model_config = ConfigDict(extra="forbid")
 
     initial_input: SessionStartupInput | None = None
+
+    @model_validator(mode="after")
+    def _check_subscribe_quiet_seconds(self) -> Self:
+        if self.subscribe_quiet_seconds is not None and not self.subscribe:
+            raise ValueError("subscribe_quiet_seconds requires subscribe=true")
+        if self.subscribe and self.parent_session_id is None:
+            raise ValueError("subscribe needs parent_session_id: the session that subscribes")
+        return self
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:

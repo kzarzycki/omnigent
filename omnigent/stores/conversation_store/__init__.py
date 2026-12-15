@@ -1032,6 +1032,7 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        initial_subscription: tuple[str, int | None] | None = None,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -2941,6 +2942,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        initial_subscription: tuple[str, int | None] | None = None,
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.

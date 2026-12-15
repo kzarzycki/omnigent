@@ -14,6 +14,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime import pending_elicitations
 from omnigent.server import session_subscriptions
@@ -26,6 +27,10 @@ from omnigent.stores.conversation_store import MAX_SUBSCRIPTIONS_PER_SESSION
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import create_test_session
+from tests.server.integration.test_managed_startup_inputs import auth_app as auth_app
+from tests.server.integration.test_managed_startup_inputs import (
+    startup_permissions as startup_permissions,
+)
 from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
 
 pytestmark = pytest.mark.asyncio
@@ -1690,6 +1695,8 @@ async def test_the_subscribe_tool_passes_quiet_seconds(client: httpx.AsyncClient
 
 # --- atomic subscribe on create, and claude-cloud turn ends ---------------------------
 
+_CLOUD = "acp:claude-cloud"
+
 
 async def _create_child(client: httpx.AsyncClient, agent_id: str, **body: Any) -> httpx.Response:
     return await client.post("/v1/sessions", json={"agent_id": agent_id, **body})
@@ -1698,6 +1705,10 @@ async def _create_child(client: httpx.AsyncClient, agent_id: str, **body: Any) -
 async def _sessions(client: httpx.AsyncClient) -> set[str]:
     listed = (await client.get("/v1/sessions", params={"limit": 100})).json()
     return {row["id"] for row in listed["data"]}
+
+
+def _failed_notice(title: str, session_id: str) -> str:
+    return session_subscriptions.turn_notice(title, session_id, "failed")
 
 
 async def test_atomic_subscribe_stores_the_row_before_the_first_input_is_delivered(
@@ -1723,10 +1734,7 @@ async def test_atomic_subscribe_stores_the_row_before_the_first_input_is_deliver
         initial_items=[
             {
                 "type": "message",
-                "data": {
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "go"}],
-                },
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "go"}]},
             }
         ],
     )
@@ -1747,6 +1755,36 @@ async def test_atomic_subscribe_is_off_by_default(client: httpx.AsyncClient) -> 
 
     assert created.status_code in (200, 201), created.text
     assert (await client.get(f"/v1/sessions/{caller['id']}/subscriptions")).json()["data"] == []
+
+
+async def test_atomic_subscribe_a_launcher_session_is_subscribed_without_a_parent(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    launcher = await create_test_session(client, title="launcher")
+
+    created = await _create_child(
+        client,
+        launcher["agent_id"],
+        created_by_session_id=launcher["id"],
+        subscribe=True,
+        title="standalone",
+    )
+
+    assert created.status_code == 201, created.text
+    child = created.json()
+    assert child["parent_session_id"] is None
+    listed = (await client.get(f"/v1/sessions/{launcher['id']}/subscriptions")).json()
+    assert [row["session_id"] for row in listed["data"]] == [child["id"]]
+    helpers = orchestration_helpers()
+    helpers._publish_status(child["id"], "failed", failure_origin="host_launch_failed")
+    await _settle()
+    assert runner.notices(launcher["id"]) == [_failed_notice(child["title"], child["id"])]
+
+
+def orchestration_helpers() -> Any:
+    from omnigent.server.routes._sessions import helpers
+
+    return helpers
 
 
 async def test_atomic_subscribe_refusals_leave_no_session_behind(
@@ -1770,6 +1808,9 @@ async def test_atomic_subscribe_refusals_leave_no_session_behind(
         subscribe=True,
         subscribe_quiet_seconds=10**9,
     )
+    negative = await _create_child(
+        client, agent, parent_session_id=caller["id"], subscribe=True, subscribe_quiet_seconds=-1
+    )
     archived_creator = await _create_child(
         client, agent, parent_session_id=archived["id"], subscribe=True
     )
@@ -1784,6 +1825,7 @@ async def test_atomic_subscribe_refusals_leave_no_session_behind(
     assert no_creator.status_code == 400, no_creator.text
     assert quiet_alone.status_code == 422, quiet_alone.text
     assert too_long.status_code == 422, too_long.text
+    assert negative.status_code == 422, negative.text
     assert archived_creator.status_code in (404, 409), archived_creator.text
     assert unknown_creator.status_code == 404, unknown_creator.text
     assert full.status_code == 409, full.text
@@ -1791,197 +1833,107 @@ async def test_atomic_subscribe_refusals_leave_no_session_behind(
     orchestration._cancel_pending_archive_stop(archived["id"])
 
 
-async def test_atomic_subscribe_refuses_a_subscriber_the_caller_cannot_edit(
+async def test_atomic_subscribe_a_full_subscriber_found_at_insert_time_rolls_back(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    caller = await create_test_session(client, title="caller")
+    other = await create_test_session(client)
+    await _subscribe(client, caller["id"], other["id"])
+    before = await _sessions(client)
+    # The route's own check still sees room; only the create's transaction sees it full.
+    monkeypatch.setattr(sqlalchemy_store, "MAX_SUBSCRIPTIONS_PER_SESSION", 1)
+
+    full = await _create_child(
+        client, caller["agent_id"], parent_session_id=caller["id"], subscribe=True
+    )
+
+    assert full.status_code == 409, full.text
+    assert await _sessions(client) == before
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.list_session_subscriptions(caller["id"], limit=10) == [other["id"]]
+
+
+async def test_atomic_subscribe_the_session_is_never_visible_without_its_subscription(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    watcher = store.create_conversation()
+    new_id = "f" * 32
+    seen: list[Any] = []
+    real = SqlAlchemyConversationStore._refuse_full_subscriber
+
+    def peek(self: Any, session: Any, subscriber_id: str) -> None:
+        # Inside the transaction that publishes the session: another reader sees nothing.
+        seen.append(SqlAlchemyConversationStore(db_uri).get_conversation(new_id))
+        real(self, session, subscriber_id)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "_refuse_full_subscriber", peek)
+
+    created = store.create_conversation(
+        conversation_id=new_id, initial_subscription=(watcher.id, 7)
+    )
+
+    assert seen == [None]
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(new_id) is not None
+    assert store.list_session_subscription_settings(watcher.id)[0].quiet_seconds == 7
+    assert created.id == new_id
+
+
+async def test_atomic_subscribe_a_full_subscriber_creates_nothing_in_the_store(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import SubscriptionLimitError, sqlalchemy_store
+
+    store = SqlAlchemyConversationStore(db_uri)
+    watcher = store.create_conversation()
+    store.add_session_subscription(watcher.id, store.create_conversation().id)
+    monkeypatch.setattr(sqlalchemy_store, "MAX_SUBSCRIPTIONS_PER_SESSION", 1)
+
+    with pytest.raises(SubscriptionLimitError):
+        store.create_conversation(
+            conversation_id="e" * 32, initial_subscription=(watcher.id, None)
+        )
+
+    assert store.get_conversation("e" * 32) is None
+    assert len(store.list_session_subscriptions(watcher.id, limit=10)) == 1
+
+
+async def test_atomic_subscribe_needs_edit_access_to_the_subscriber(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
+    from tests.server.integration.test_sessions_permissions import _create_session_as
+
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
-    owner = await create_test_session(auth_client, title="owner's")
+    owner = await _create_session_as(auth_client, "", "alice@example.com", title="owner's")
     permissions.ensure_user("bob@example.com")
     permissions.grant("bob@example.com", owner["id"], LEVEL_READ)
-    before = (
-        {c.id for c in store.list_conversations(limit=100).data}
-        if hasattr(store, "list_conversations")
-        else set()
-    )
+    bob = {"X-Forwarded-Email": "bob@example.com"}
 
-    refused = await auth_client.post(
-        "/v1/sessions",
-        json={"agent_id": owner["agent_id"], "parent_session_id": owner["id"], "subscribe": True},
-        headers={"X-Forwarded-Email": "bob@example.com"},
-    )
-
-    assert refused.status_code in (403, 404), refused.text
-    assert store.list_session_subscriptions(owner["id"], limit=10) == []
-    after = (
-        {c.id for c in store.list_conversations(limit=100).data}
-        if hasattr(store, "list_conversations")
-        else set()
-    )
-    assert after == before
-
-
-async def test_atomic_subscribe_tells_the_subscriber_when_the_launch_fails_at_once(
-    client: httpx.AsyncClient, runner: _Runner
-) -> None:
-    from omnigent.server.routes._sessions import helpers
-
-    caller = await create_test_session(client, title="caller")
-    created = await _create_child(
-        client, caller["agent_id"], parent_session_id=caller["id"], subscribe=True, title="child"
-    )
-    child = created.json()["id"]
-
-    helpers._publish_status(child, "failed", failure_origin="host_launch_failed")
-    await _settle()
-
-    assert runner.notices(caller["id"]) == [
-        f"[System: session child ({child}) ended its turn (failed). "
-        "Read it with sys_session_get_history.]"
-    ]
-
-
-@pytest.mark.parametrize("placement", ["child", "same_host"])
-async def test_atomic_subscribe_tool_forwards_the_arguments(
-    client: httpx.AsyncClient, placement: str
-) -> None:
-    caller = await create_test_session(client, title="caller")
-    sent: list[dict[str, Any]] = []
-    real_post = client.post
-
-    async def post(url: str, **kwargs: Any) -> httpx.Response:
-        if url.startswith("/v1/sessions") and "/subscriptions" not in url:
-            sent.append(kwargs["json"])
-        return await real_post(url, **kwargs)
-
-    args = {
-        "agent_id": caller["agent_id"],
-        "placement": placement,
-        "subscribe": True,
-        "subscribe_quiet_seconds": 12,
-    }
-    with patch.object(client, "post", post):
-        output = json.loads(
-            await execute_tool(
-                tool_name="sys_session_create",
-                arguments=json.dumps(args),
-                server_client=client,
-                conversation_id=caller["id"],
-            )
+    def child(agent_id: str, **extra: Any) -> Any:
+        return auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": agent_id, "parent_session_id": owner["id"], **extra},
+            headers=bob,
         )
 
-    assert sent and sent[0]["subscribe"] is True and sent[0]["subscribe_quiet_seconds"] == 12
-    if placement == "child":
-        child = output["conversation_id"]
-        listed = (await client.get(f"/v1/sessions/{caller['id']}/subscriptions")).json()
-        assert listed["data"] == [
-            {"subscriber_id": caller["id"], "session_id": child, "quiet_seconds": 12}
-        ]
+    # Create-time authorization already needs edit on the parent, so read access is
+    # refused with or without subscribe; the subscription check agrees with it.
+    read_only = await child(owner["agent_id"], subscribe=True)
+    permissions.grant("bob@example.com", owner["id"], LEVEL_EDIT)
+    editor = await child(owner["agent_id"], subscribe=True, subscribe_quiet_seconds=3)
+
+    assert read_only.status_code == 403, read_only.text
+    assert editor.status_code == 201, editor.text
+    assert [
+        (s.target_id, s.quiet_seconds)
+        for s in store.list_session_subscription_settings(owner["id"])
+    ] == [(editor.json()["id"], 3)]
 
 
-@pytest.mark.parametrize(
-    ("extra", "message"),
-    [
-        ({"subscribe": "yes"}, "subscribe must be a boolean"),
-        ({"subscribe_quiet_seconds": 5}, "subscribe_quiet_seconds requires subscribe=true"),
-        (
-            {"subscribe": True, "subscribe_quiet_seconds": "5"},
-            "subscribe_quiet_seconds must be an integer",
-        ),
-        (
-            {"subscribe": True, "subscribe_quiet_seconds": True},
-            "subscribe_quiet_seconds must be an integer",
-        ),
-    ],
-)
-async def test_atomic_subscribe_tool_rejects_bad_arguments_before_creating(
-    client: httpx.AsyncClient, extra: dict[str, Any], message: str
-) -> None:
-    caller = await create_test_session(client)
-    before = await _sessions(client)
-
-    output = json.loads(
-        await execute_tool(
-            tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": caller["agent_id"], **extra}),
-            server_client=client,
-            conversation_id=caller["id"],
-        )
-    )
-
-    assert output == {"error": message}
-    assert await _sessions(client) == before
-
-
-async def test_a_cloud_harness_is_not_a_native_one() -> None:
-    from omnigent.harness_aliases import is_native_harness
-
-    assert not is_native_harness("acp:claude-cloud")
-
-
-@pytest.mark.parametrize(
-    ("terminal", "status", "outcome"),
-    [
-        ("completed", "idle", "completed"),
-        ("cancelled", "idle", "cancelled"),
-        ("failed", "failed", "failed"),
-    ],
-)
-async def test_cloud_turn_ends_reach_a_subscribed_idle_parent(
-    db_uri: str, terminal: str, status: str, outcome: str
-) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
-    parent = store.create_conversation()
-    cloud = store.create_conversation(
-        title="cloud", labels={"omnigent.harness": "acp:claude-cloud"}
-    )
-    store.add_session_subscription(parent.id, cloud.id)
-    posted: list[tuple[str, str]] = []
-
-    async def post(session_id: str, _user_id: str | None, text: str) -> None:
-        posted.append((session_id, text))
-
-    session_subscriptions.configure(store, None, post)
-    release = asyncio.Event()
-    release.set()
-    events = [
-        {"type": "response.in_progress", "response": {"id": "turn-1"}},
-        {"type": f"response.{terminal}", "response": {"id": "turn-1"}},
-        {"type": "session.status", "status": status},
-    ]
-    try:
-        await orchestration._relay_runner_stream_once(
-            cloud.id, _ScriptedRunnerClient(release, events), store
-        )
-        await _settle()
-    finally:
-        session_subscriptions.configure(None, None, None)
-
-    assert posted == [(parent.id, session_subscriptions.turn_notice("cloud", cloud.id, outcome))]
-
-
-async def test_cloud_setup_failures_reach_a_subscribed_parent(
-    client: httpx.AsyncClient, runner: _Runner
-) -> None:
-    from omnigent.server.routes._sessions import helpers
-
-    caller = await create_test_session(client, title="caller")
-    cloud = (await create_test_session(client, title="cloud"))["id"]
-    other = (await create_test_session(client, title="other"))["id"]
-    await _subscribe(client, caller["id"], cloud)
-    await _subscribe(client, caller["id"], other)
-
-    helpers._publish_sandbox_status(cloud, "failed", "provisioning failed")
-    helpers._publish_status(other, "failed", failure_origin="startup_input_failed")
-    await _settle()
-
-    assert sorted(runner.notices(caller["id"])) == sorted(
-        session_subscriptions.turn_notice(title, sid, "failed")
-        for title, sid in (("cloud", cloud), ("other", other))
-    )
-
-
-async def test_atomic_subscribe_hears_a_host_that_refuses_the_launch(
+async def test_atomic_subscribe_tells_the_subscriber_when_a_host_refuses_the_launch(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
@@ -2015,8 +1967,299 @@ async def test_atomic_subscribe_hears_a_host_that_refuses_the_launch(
         await _settle()
 
     assert created.status_code == 201, created.text
+    assert runner.notices(caller["id"]) == [_failed_notice("child", created.json()["id"])]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "host_launch_failed",
+        "native_terminal_boot_failed",
+        "startup_input_failed",
+        "host_session_recovery",
+    ],
+)
+async def test_atomic_subscribe_server_published_failures_reach_the_subscriber(
+    client: httpx.AsyncClient, runner: _Runner, origin: str
+) -> None:
+    caller = await create_test_session(client, title="caller")
+    created = await _create_child(
+        client, caller["agent_id"], parent_session_id=caller["id"], subscribe=True, title="child"
+    )
     child = created.json()["id"]
-    assert runner.notices(caller["id"]) == [
-        f"[System: session child ({child}) ended its turn (failed). "
-        "Read it with sys_session_get_history.]"
+
+    orchestration_helpers()._publish_status(child, "failed", failure_origin=origin)
+    await _settle()
+
+    assert runner.notices(caller["id"]) == [_failed_notice("child", child)]
+
+
+async def test_atomic_subscribe_telemetry_records_the_new_subscription(
+    client: httpx.AsyncClient,
+) -> None:
+    from omnigent.server import session_wait_telemetry
+
+    caller = await create_test_session(client, title="caller")
+
+    with patch.object(session_wait_telemetry, "on_subscription_added") as recorded:
+        created = await _create_child(
+            client, caller["agent_id"], parent_session_id=caller["id"], subscribe=True
+        )
+
+    assert created.status_code == 201, created.text
+    assert recorded.call_count == 1
+    assert recorded.call_args.args[1:] == (caller["id"], created.json()["id"])
+
+
+async def test_atomic_subscribe_is_declared_on_the_public_tool() -> None:
+    from omnigent.tools.builtins.spawn import SysSessionCreateTool
+
+    properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+
+    assert properties["subscribe"]["type"] == "boolean"
+    assert properties["subscribe_quiet_seconds"]["type"] == "integer"
+
+
+async def _call_create(client: httpx.AsyncClient, caller: str, **args: Any) -> Any:
+    return json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(args),
+            server_client=client,
+            conversation_id=caller,
+        )
+    )
+
+
+async def test_atomic_subscribe_tool_subscribes_a_child_before_anything_runs(
+    client: httpx.AsyncClient,
+) -> None:
+    caller = await create_test_session(client, title="caller")
+
+    output = await _call_create(
+        client,
+        caller["id"],
+        agent_id=caller["agent_id"],
+        subscribe=True,
+        subscribe_quiet_seconds=12,
+    )
+
+    listed = (await client.get(f"/v1/sessions/{caller['id']}/subscriptions")).json()
+    assert listed["data"] == [
+        {
+            "subscriber_id": caller["id"],
+            "session_id": output["conversation_id"],
+            "quiet_seconds": 12,
+        }
     ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"subscribe": "yes"}, "subscribe must be a boolean"),
+        ({"subscribe_quiet_seconds": 5}, "subscribe_quiet_seconds requires subscribe=true"),
+        (
+            {"subscribe": True, "subscribe_quiet_seconds": "5"},
+            "subscribe_quiet_seconds must be an integer",
+        ),
+        (
+            {"subscribe": True, "subscribe_quiet_seconds": True},
+            "subscribe_quiet_seconds must be an integer",
+        ),
+    ],
+)
+async def test_atomic_subscribe_tool_rejects_bad_arguments_before_creating(
+    client: httpx.AsyncClient, extra: dict[str, Any], message: str
+) -> None:
+    caller = await create_test_session(client)
+    before = await _sessions(client)
+
+    output = await _call_create(client, caller["id"], agent_id=caller["agent_id"], **extra)
+
+    assert output == {"error": message}
+    assert await _sessions(client) == before
+
+
+async def test_atomic_subscribe_tool_subscribes_a_config_path_child(
+    client: httpx.AsyncClient, runner: _Runner, tmp_path: Path
+) -> None:
+    from tests.server.helpers import build_agent_bundle
+
+    caller = await create_test_session(client, title="caller")
+    (tmp_path / "helper.tar.gz").write_bytes(build_agent_bundle(name="helper"))
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "config_path": "helper.tar.gz",
+                    "subscribe": True,
+                    "subscribe_quiet_seconds": 20,
+                    "title": "helper",
+                }
+            ),
+            server_client=client,
+            conversation_id=caller["id"],
+            runner_workspace=tmp_path,
+        )
+    )
+
+    assert "conversation_id" in output, output
+    child = output["conversation_id"]
+    listed = (await client.get(f"/v1/sessions/{caller['id']}/subscriptions")).json()
+    assert listed["data"] == [
+        {"subscriber_id": caller["id"], "session_id": child, "quiet_seconds": 20}
+    ]
+    orchestration_helpers()._publish_status(child, "failed", failure_origin="host_launch_failed")
+    await _settle()
+    assert runner.notices(caller["id"]) == [_failed_notice("helper", child)]
+
+
+async def test_atomic_subscribe_a_bundled_create_refuses_a_missing_subscriber(
+    client: httpx.AsyncClient,
+) -> None:
+    refused = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"subscribe": True})},
+        files={"bundle": ("a.tar.gz", b"x", "application/gzip")},
+    )
+
+    assert refused.status_code == 400, refused.text
+
+
+async def test_atomic_subscribe_orchestrated_session_subscribes_its_source(
+    auth_client: httpx.AsyncClient,
+    auth_app: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+    from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
+    from tests.server.integration.test_sessions_permissions import (
+        _create_session_as,
+        _register_online_host,
+    )
+
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
+    monkeypatch.setenv("OMNIGENT_FEATURES", "")
+    source = await _create_session_as(auth_client, "", "alice")
+    auth_client.headers.update(
+        {"X-Forwarded-Email": "alice", **_bind_runner(db_uri, source["id"])}
+    )
+    captured = _stub_late_runner_bind(monkeypatch)
+    host_id = "b" * 32
+    _register_online_host(auth_app, host_id, "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(source["id"], host_id, workspace="/tmp")
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", _answer_workspace_and_launch)
+
+    output = await _call_create(
+        auth_client,
+        source["id"],
+        agent_id=source["agent_id"],
+        placement="same_host",
+        subscribe=True,
+        subscribe_quiet_seconds=11,
+        title="worker",
+    )
+
+    worker = output["conversation_id"]
+    created = store.get_conversation(worker)
+    assert created is not None and created.parent_conversation_id is None
+    watched = store.list_session_subscription_settings(source["id"])
+    assert [(s.target_id, s.quiet_seconds) for s in watched] == [(worker, 11)]
+    orchestration_helpers()._publish_status(worker, "failed", failure_origin="host_launch_failed")
+    await _settle()
+    assert _failed_notice("worker", worker) in json.dumps(captured)
+
+
+def _cloud_pair(db_uri: str) -> tuple[SqlAlchemyConversationStore, Any, Any]:
+    """A subscribed claude-cloud parent and a claude-cloud child, both truly bound to it."""
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation(title="parent", harness_override=_CLOUD)
+    child = store.create_conversation(title="cloud", harness_override=_CLOUD)
+    store.add_session_subscription(parent.id, child.id)
+    for session in (parent, child):
+        row = store.get_conversation(session.id)
+        assert orchestration._native_pane_harness(row) == _CLOUD
+        assert not is_native_harness(_CLOUD)
+    return store, parent, child
+
+
+@pytest.mark.parametrize(
+    ("terminal", "status", "outcome"),
+    [
+        ("completed", "idle", "completed"),
+        ("cancelled", "idle", "cancelled"),
+        ("failed", "failed", "failed"),
+    ],
+)
+async def test_cloud_turn_ends_reach_a_subscribed_idle_parent(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    db_uri: str,
+    terminal: str,
+    status: str,
+    outcome: str,
+) -> None:
+    store, parent, child = _cloud_pair(db_uri)
+    release = asyncio.Event()
+    release.set()
+    events = [
+        {"type": "response.in_progress", "response": {"id": "turn-1"}},
+        {"type": f"response.{terminal}", "response": {"id": "turn-1"}},
+        {"type": "session.status", "status": status},
+    ]
+
+    await orchestration._relay_runner_stream_once(
+        child.id, _ScriptedRunnerClient(release, events), store
+    )
+    await _settle()
+
+    assert runner.notices(parent.id) == [
+        session_subscriptions.turn_notice("cloud", child.id, outcome)
+    ]
+
+
+async def test_cloud_setup_failure_reaches_a_subscribed_cloud_parent_through_the_real_launch(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm: Any,
+    runner: _Runner,
+) -> None:
+    from tests.server.conftest import _app_client
+    from tests.server.integration.test_session_host_launch import (
+        _connect_host,
+        _host_app,
+        _serve_one_launch,
+    )
+
+    app = _host_app(db_uri, tmp_path)
+    host_id = f"{11:032x}"
+    comm = await _connect_host(app, host_id, name="cloud-bridge")
+    cloud_agent = {"type": "omnigent", "config": {"harness": _CLOUD}}
+    async with _app_client(app, mock_llm, tmp_path) as client:
+        caller = await create_test_session(client, title="caller", executor=cloud_agent)
+        assert caller["harness"] == canonicalize_harness(_CLOUD)
+        responder = asyncio.create_task(_serve_one_launch(comm, launch_status="failed"))
+        created = await _create_child(
+            client,
+            caller["agent_id"],
+            parent_session_id=caller["id"],
+            subscribe=True,
+            title="cloud-child",
+            host_id=host_id,
+            workspace="/work/repo",
+        )
+        await responder
+        await _settle()
+        child = (await client.get(f"/v1/sessions/{created.json()['id']}")).json()
+
+    assert child["harness"] == canonicalize_harness(_CLOUD)
+    assert not is_native_harness(child["harness"])
+    assert runner.notices(caller["id"]) == [_failed_notice("cloud-child", child["id"])]

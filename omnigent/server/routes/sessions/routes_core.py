@@ -2162,6 +2162,42 @@ def register_core_routes(
         # gives up, so a cancelled request never strands it half-made.
         return await _finish_despite_cancellation(create, name="create-session")
 
+    async def _preflight_create_subscription(
+        user_id: str | None, creator_id: str | None
+    ) -> tuple[str, str | None]:
+        """
+        Check what the subscribe route checks, before the new session exists.
+
+        :param user_id: The caller.
+        :param creator_id: The session that subscribes, or ``None`` when none is identifiable.
+        :returns: The subscriber's canonical id and live status.
+        :raises OmnigentError: 400 with no subscriber, 403/404 without edit access or an
+            unknown session, 409 when it is archived or already watches the most it can.
+        """
+        if creator_id is None:
+            raise OmnigentError(
+                "subscribe=true needs a creating session: create as a child, from an "
+                "orchestrating session, or name created_by_session_id",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        subscriber_id = normalize_uuid(creator_id) or creator_id
+        await _require_access(
+            user_id, subscriber_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        subscriber = await asyncio.to_thread(conversation_store.get_conversation, subscriber_id)
+        if subscriber is None:
+            raise OmnigentError(f"Session {subscriber_id!r} not found", code=ErrorCode.NOT_FOUND)
+        if subscriber.archived:
+            raise OmnigentError(f"Session {subscriber_id!r} is archived.", code=ErrorCode.CONFLICT)
+        watched = await asyncio.to_thread(
+            conversation_store.list_session_subscriptions,
+            subscriber_id,
+            limit=MAX_SUBSCRIPTIONS_PER_SESSION,
+        )
+        if len(watched) >= MAX_SUBSCRIPTIONS_PER_SESSION:
+            raise session_subscriptions.subscription_limit_error(subscriber_id)
+        return subscriber_id, subscriber.live_status
+
     async def _capability_host_check(
         request: Request, body: SessionCreateInput
     ) -> Callable[[Any], None] | None:
@@ -2214,47 +2250,14 @@ def register_core_routes(
         subscriber_id: str | None = None
         subscriber_live_status: str | None = None
         if body.subscribe:
-            # Everything the subscribe route checks, before the session exists, so a
-            # refused request leaves nothing behind.
             creator_id = (
                 source.id
                 if source is not None
                 else body.parent_session_id or (launcher.id if launcher is not None else None)
             )
-            if creator_id is None:
-                raise OmnigentError(
-                    "subscribe=true needs a creating session: create as a child, from an "
-                    "orchestrating session, or name created_by_session_id",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            subscriber_id = normalize_uuid(creator_id) or creator_id
-            await _require_access(
-                user_id, subscriber_id, LEVEL_EDIT, permission_store, conversation_store
+            subscriber_id, subscriber_live_status = await _preflight_create_subscription(
+                user_id, creator_id
             )
-            subscriber = await asyncio.to_thread(
-                conversation_store.get_conversation, subscriber_id
-            )
-            if subscriber is None:
-                raise OmnigentError(
-                    f"Session {subscriber_id!r} not found", code=ErrorCode.NOT_FOUND
-                )
-            if subscriber.archived:
-                raise OmnigentError(
-                    f"Session {subscriber_id!r} is archived.", code=ErrorCode.CONFLICT
-                )
-            subscriber_live_status = subscriber.live_status
-            watched = await asyncio.to_thread(
-                conversation_store.list_session_subscriptions,
-                subscriber_id,
-                limit=MAX_SUBSCRIPTIONS_PER_SESSION,
-            )
-            if len(watched) >= MAX_SUBSCRIPTIONS_PER_SESSION:
-                raise OmnigentError(
-                    f"Session {subscriber_id!r} already watches "
-                    f"{MAX_SUBSCRIPTIONS_PER_SESSION} sessions, the most one session can; "
-                    "unsubscribe from one first.",
-                    code=ErrorCode.CONFLICT,
-                )
         resp, conv, resolved_body = await _create_session_from_existing_agent(
             conversation_store,
             agent_store,
@@ -2758,6 +2761,13 @@ def register_core_routes(
             except WorktreeError as exc:
                 raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
 
+        bundle_subscriber_id: str | None = None
+        bundle_subscriber_status: str | None = None
+        if parsed_metadata.subscribe:
+            bundle_subscriber_id, bundle_subscriber_status = await _preflight_create_subscription(
+                user_id, parsed_metadata.parent_session_id
+            )
+
         async def create(parsed_metadata: SessionCreateMetadata) -> CreatedSessionResponse:
             git_branch: str | None = None
             created_worktree_path: str | None = None
@@ -2806,6 +2816,15 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        subscriber_session_id=bundle_subscriber_id,
+                    )
+                if bundle_subscriber_id is not None:
+                    session_wait_telemetry.on_subscription_added(
+                        conversation_store,
+                        bundle_subscriber_id,
+                        result.session_id,
+                        live_status=session_live_state.last_live_status(bundle_subscriber_id)
+                        or bundle_subscriber_status,
                     )
                 if parsed_metadata.sibling_source_id is not None:
                     from omnigent.server.session_families import complete_sibling_creation
