@@ -1,0 +1,54 @@
+# The gatekeeper's policy (the gatekeeper skill's policy.md has every key), read from origin/mine.
+# Why each setting is what it is, and how to undo it: .agents/loop.md, Approvals.
+# Until the pack pin in apm.yml passes engineering-v0.37.44, the pinned pack still reads
+# docs/agents/gatekeeper.md, docs/agents/loop.md and docs/agents/issue-tracker.md; their values must equal
+# these (.claude/skills/cloud-dev/legacy-policy-test.py), and the pack bump deletes them.
+
+spec:
+  auto:
+    - paths:   # fork tooling only: the gate, loop settings, agent docs, the fork's own skills
+        - mise.toml
+        - .agents/loop.md
+        - .agents/loop.yml
+        - docs/agents/loop.md
+        - AGENTS.md
+        - CLAUDE.md
+        - .claude/skills/cloud-dev/**
+        - .claude/skills/fork-sync/**
+
+checks:
+  affected: mise run check-fast
+
+loop:
+  session_field_id: 50381584   # the `Session` issue field's REST id
+
+land:
+  queue: mergify
+  merge_commit_heads:
+    - sync/*
+
+timeouts:
+  run: 2h
+
+select:
+  build_inputs:
+    - pyproject.toml
+    - uv.lock
+    - mise.toml
+    - .github/**
+  build_inputs_in_queue: floor
+
+tracker:
+  components:
+    area:src: the package under `src/`
+    area:tests: the tests under `tests/`
+    area:tooling: mise tasks, git hooks, CI workflows and agent configuration
+    area:docs: the README and the docs outside `docs/agents/`
+  board:
+    Intent: Intent
+    Needs owner: Needs owner
+    Ready: Ready
+    Build: Build
+    Verify: Verify
+    Sign-off: Sign-off
+    Done: Done

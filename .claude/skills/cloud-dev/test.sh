@@ -87,7 +87,7 @@ run "$tmp/ok"; rc=$?
   || { echo "!! failed uv install: exit $rc, log: $(cat "$tmp/init.log")"; exit 1; }
 echo "cloud-dev setup.sh: ok"
 # fork-env.sh: the env var beats the overlay, the overlay fills in, and neither fails naming the overlay
-printf 'OMNIGENT_BRIDGE_HOST=from-overlay\n' > "$tmp/overlay.env"
+printf 'OMNIGENT_BRIDGE_HOST=from-overlay\n' > "$tmp/overlay.env"  # pragma: allowlist secret
 fe() { env -u OMNIGENT_BRIDGE_HOST -u OMNIGENT_DEV_ENVIRONMENT_ID OMNIGENT_FORK_OVERLAY="$tmp/overlay.env" "$@"; }
 [ "$(fe "$here/fork-env.sh" OMNIGENT_BRIDGE_HOST)" = from-overlay ] \
   && [ "$(fe OMNIGENT_BRIDGE_HOST=from-env "$here/fork-env.sh" OMNIGENT_BRIDGE_HOST)" = from-env ] \
@@ -99,6 +99,7 @@ python3 "$here/affected-tests-test.py" || exit 1
 bash "$here/run-affected-tests-test.sh" || exit 1
 bash "$here/record-flakes-test.sh" || exit 1
 bash "$here/queue-skip-test.sh" || exit 1
+uv run --no-sync --project "$repo_root" python "$here/legacy-policy-test.py" "$repo_root" || exit 1
 # the policy parses, and the same check fails on a copy whose working-tree `land.queue` is not one the pack
 # knows while its origin/mine ref still holds the good policy (so it fails if the working-tree switch is dropped)
 policy_check "$repo_root" >"$tmp/policy.log" 2>&1 || { cat "$tmp/policy.log"; exit 1; }
