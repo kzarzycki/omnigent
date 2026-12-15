@@ -1657,6 +1657,10 @@ def register_core_routes(
                     error_phase=ErrorPhase.RUNNER_LAUNCH.value,
                 ),
             )
+        if launch_failed:
+            # No runner will ever relay this session's end, so its subscribers (a JSON or a
+            # bundled create alike) hear the failed launch from here.
+            session_subscriptions.notify_turn_end(session_id, "failed", None)
         return runner_id, launch_failed
 
     def _side_chat_allowed_sync(
@@ -2434,10 +2438,6 @@ def register_core_routes(
                 )
             if launched is not None:
                 runner_id, launch_failed = launched
-                if launch_failed:
-                    # No runner will ever relay this session's end, so its
-                    # subscribers hear the failed launch from here.
-                    session_subscriptions.notify_turn_end(resp.id, "failed", None)
                 if launch_failed and _terminal_first_create:
                     # The runner never booted, so its pending=False clear
                     # will never fire. Clear the spin-up flag here so a

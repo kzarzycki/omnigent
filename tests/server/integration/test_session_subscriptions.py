@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,9 @@ from tests.server.helpers import create_test_session
 from tests.server.integration.test_managed_startup_inputs import auth_app as auth_app
 from tests.server.integration.test_managed_startup_inputs import (
     startup_permissions as startup_permissions,
+)
+from tests.server.integration.test_session_worktree_create import (
+    register_worktree_host as register_worktree_host,
 )
 from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
 
@@ -1855,48 +1859,152 @@ async def test_atomic_subscribe_a_full_subscriber_found_at_insert_time_rolls_bac
     assert store.list_session_subscriptions(caller["id"], limit=10) == [other["id"]]
 
 
-async def test_atomic_subscribe_the_session_is_never_visible_without_its_subscription(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
-    watcher = store.create_conversation()
-    new_id = "f" * 32
-    seen: list[Any] = []
-    real = SqlAlchemyConversationStore._refuse_full_subscriber
+_STORE_METHODS = ["create_conversation", "create_session_with_agent"]
+_STORE_AGENT = "28373c2f7c4d68719e6dbc4b9599b9b0"
 
-    def peek(self: Any, session: Any, subscriber_id: str) -> None:
-        # Inside the transaction that publishes the session: another reader sees nothing.
-        seen.append(SqlAlchemyConversationStore(db_uri).get_conversation(new_id))
-        real(self, session, subscriber_id)
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "_refuse_full_subscriber", peek)
+@pytest.fixture(params=["shared", "separate"])
+def either_store(request: pytest.FixtureRequest, db_uri: str, tmp_path: Path) -> Any:
+    """A store whose conversation rows share the metadata database, or sit in their own."""
+    conversations = None if request.param == "shared" else f"sqlite:///{tmp_path / 'c.db'}"
+    return SqlAlchemyConversationStore(db_uri, conversation_storage_location=conversations)
 
-    created = store.create_conversation(
-        conversation_id=new_id, initial_subscription=(watcher.id, 7)
+
+def _store_create(
+    store: SqlAlchemyConversationStore,
+    method: str,
+    new_id: str,
+    subscription: tuple[str, int | None] | None,
+) -> Any:
+    if method == "create_conversation":
+        return store.create_conversation(conversation_id=new_id, initial_subscription=subscription)
+    return store._create_session_with_agent_with_id(
+        new_id,
+        agent_id=uuid.uuid4().hex,
+        agent_name="a",
+        agent_bundle_location=f"{_STORE_AGENT}/bundle1",
+        agent_description=None,
+        initial_subscription=subscription,
     )
 
-    assert seen == [None]
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(new_id) is not None
-    assert store.list_session_subscription_settings(watcher.id)[0].quiet_seconds == 7
-    assert created.id == new_id
+
+@pytest.mark.parametrize("method", _STORE_METHODS)
+async def test_atomic_subscribe_store_subscribes_before_the_session_can_be_seen(
+    either_store: SqlAlchemyConversationStore, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store = either_store
+    watcher = store.create_conversation()
+    new_id = uuid.uuid4().hex
+    seen: list[tuple[str, bool, bool]] = []
+    real = sqlalchemy_store.run_write_transaction
+
+    def spy(factory: Any, name: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if "conversation" in name or "session_with_agent" in name:
+            seen.append(
+                (
+                    name,
+                    new_id in store.list_session_subscriptions(watcher.id, limit=10),
+                    store.get_conversation(new_id) is not None,
+                )
+            )
+        return real(factory, name, fn, *args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", spy)
+
+    _store_create(store, method, new_id, (watcher.id, 7))
+
+    # At every write of the new session (including the one after its row is already
+    # committed and listable) the subscription exists.
+    assert len(seen) == 2 and all(subscribed for _, subscribed, _ in seen), seen
+    assert seen[1][2], "the window between the two commits was not exercised"
+    assert [s.quiet_seconds for s in store.list_session_subscription_settings(watcher.id)] == [7]
 
 
-async def test_atomic_subscribe_a_full_subscriber_creates_nothing_in_the_store(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("method", _STORE_METHODS)
+async def test_atomic_subscribe_store_concurrent_creates_cannot_exceed_the_limit(
+    either_store: SqlAlchemyConversationStore, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from omnigent.stores.conversation_store import SubscriptionLimitError, sqlalchemy_store
+
+    store = either_store
+    monkeypatch.setattr(sqlalchemy_store, "MAX_SUBSCRIPTIONS_PER_SESSION", 1)
+    watcher = store.create_conversation()
+    ids = [uuid.uuid4().hex, uuid.uuid4().hex]
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    guarded: list[str] = []
+    real_add = store.add_session_subscription
+
+    def add(*args: Any, **kwargs: Any) -> bool:
+        guarded.append(args[1])  # the serializable, retrying subscribe path
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(store, "add_session_subscription", add)
+
+    def create(new_id: str) -> None:
+        barrier.wait()
+        try:
+            _store_create(store, method, new_id, (watcher.id, None))
+            outcomes.append("created")
+        except SubscriptionLimitError:
+            outcomes.append("full")
+
+    threads = [threading.Thread(target=create, args=(i,)) for i in ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(outcomes) == ["created", "full"]
+    assert sorted(guarded) == sorted(ids)
+    held = store.list_session_subscriptions(watcher.id, limit=10)
+    assert len(held) == 1
+    assert [i for i in ids if store.get_conversation(i) is not None] == held
+
+
+@pytest.mark.parametrize("method", _STORE_METHODS)
+async def test_atomic_subscribe_store_a_rejected_host_binding_leaves_nothing_behind(
+    either_store: SqlAlchemyConversationStore, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store = either_store
+    watcher = store.create_conversation()
+    new_id = uuid.uuid4().hex
+
+    def refuse(*_args: Any) -> None:
+        raise OmnigentError("host is going away", code=ErrorCode.CONFLICT)
+
+    monkeypatch.setattr(sqlalchemy_store, "lock_host_for_binding", refuse)
+
+    with pytest.raises(OmnigentError):
+        _store_create(store, method, new_id, (watcher.id, None))
+
+    assert store.get_conversation(new_id) is None
+    assert store.list_session_subscriptions(watcher.id, limit=10) == []
+
+
+@pytest.mark.parametrize("method", _STORE_METHODS)
+async def test_atomic_subscribe_store_a_full_subscriber_creates_nothing(
+    either_store: SqlAlchemyConversationStore, method: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.stores.conversation_store import SubscriptionLimitError, sqlalchemy_store
 
-    store = SqlAlchemyConversationStore(db_uri)
+    store = either_store
     watcher = store.create_conversation()
     store.add_session_subscription(watcher.id, store.create_conversation().id)
     monkeypatch.setattr(sqlalchemy_store, "MAX_SUBSCRIPTIONS_PER_SESSION", 1)
+    new_id = uuid.uuid4().hex
 
     with pytest.raises(SubscriptionLimitError):
-        store.create_conversation(
-            conversation_id="e" * 32, initial_subscription=(watcher.id, None)
-        )
+        _store_create(store, method, new_id, (watcher.id, None))
 
-    assert store.get_conversation("e" * 32) is None
+    assert store.get_conversation(new_id) is None
     assert len(store.list_session_subscriptions(watcher.id, limit=10)) == 1
 
 
@@ -2117,18 +2225,6 @@ async def test_atomic_subscribe_tool_subscribes_a_config_path_child(
     assert runner.notices(caller["id"]) == [_failed_notice("helper", child)]
 
 
-async def test_atomic_subscribe_a_bundled_create_refuses_a_missing_subscriber(
-    client: httpx.AsyncClient,
-) -> None:
-    refused = await client.post(
-        "/v1/sessions",
-        data={"metadata": json.dumps({"subscribe": True})},
-        files={"bundle": ("a.tar.gz", b"x", "application/gzip")},
-    )
-
-    assert refused.status_code == 400, refused.text
-
-
 async def test_atomic_subscribe_orchestrated_session_subscribes_its_source(
     auth_client: httpx.AsyncClient,
     auth_app: Any,
@@ -2263,3 +2359,219 @@ async def test_cloud_setup_failure_reaches_a_subscribed_cloud_parent_through_the
     assert child["harness"] == canonicalize_harness(_CLOUD)
     assert not is_native_harness(child["harness"])
     assert runner.notices(caller["id"]) == [_failed_notice("cloud-child", child["id"])]
+
+
+async def _post_bundle(client: httpx.AsyncClient, metadata: dict[str, Any], **headers: str) -> Any:
+    from tests.server.helpers import build_agent_bundle
+
+    return await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps(metadata)},
+        files={"bundle": ("a.tar.gz", build_agent_bundle(name="bundled"), "application/gzip")},
+        headers=headers or None,
+    )
+
+
+async def test_atomic_subscribe_a_refused_bundled_launch_tells_the_subscriber_once(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm: Any,
+    runner: _Runner,
+) -> None:
+    from tests.server.conftest import _app_client
+    from tests.server.integration.test_session_host_launch import (
+        _connect_host,
+        _host_app,
+        _serve_one_launch,
+    )
+
+    app = _host_app(db_uri, tmp_path)
+    host_id = f"{12:032x}"
+    comm = await _connect_host(app, host_id, name="mac")
+    async with _app_client(app, mock_llm, tmp_path) as client:
+        caller = await create_test_session(client, title="caller")
+        responder = asyncio.create_task(_serve_one_launch(comm, launch_status="failed"))
+        created = await _post_bundle(
+            client,
+            {
+                "parent_session_id": caller["id"],
+                "subscribe": True,
+                "title": "bundled",
+                "host_id": host_id,
+                "workspace": "/work/repo",
+            },
+        )
+        await responder
+        await _settle()
+
+    assert created.status_code == 201, created.text
+    child = created.json()["session_id"]
+    assert runner.notices(caller["id"]) == [_failed_notice("bundled", child)]
+
+
+async def test_atomic_subscribe_a_bundled_create_needs_edit_access_to_the_subscriber(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from tests.server.integration.test_sessions_permissions import _create_session_as
+
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    owner = await _create_session_as(auth_client, "", "alice@example.com", title="owner's")
+    permissions.ensure_user("bob@example.com")
+    permissions.grant("bob@example.com", owner["id"], LEVEL_READ)
+    bob = {"X-Forwarded-Email": "bob@example.com"}
+
+    plain = await _post_bundle(auth_client, {"parent_session_id": owner["id"]}, **bob)
+    refused = await _post_bundle(
+        auth_client, {"parent_session_id": owner["id"], "subscribe": True}, **bob
+    )
+    permissions.grant("bob@example.com", owner["id"], LEVEL_EDIT)
+    editor = await _post_bundle(
+        auth_client, {"parent_session_id": owner["id"], "subscribe": True}, **bob
+    )
+
+    assert plain.status_code == 201, plain.text
+    assert refused.status_code == 403, refused.text
+    assert editor.status_code == 201, editor.text
+    watched = store.list_session_subscription_settings(owner["id"])
+    assert [s.target_id for s in watched] == [editor.json()["session_id"]]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "reason"),
+    [
+        ({"subscribe": True}, "subscribe needs parent_session_id"),
+        (
+            {"subscribe": True, "subscribe_quiet_seconds": -1},
+            "greater than or equal to 0",
+        ),
+        (
+            {"subscribe": True, "subscribe_quiet_seconds": 10**9},
+            "less than or equal to 86400",
+        ),
+        ({"subscribe_quiet_seconds": 5}, "subscribe_quiet_seconds requires subscribe=true"),
+    ],
+)
+async def test_atomic_subscribe_a_bundled_create_validates_its_subscription_fields(
+    client: httpx.AsyncClient, metadata: dict[str, Any], reason: str
+) -> None:
+    caller = await create_test_session(client)
+    before = await _sessions(client)
+    body = {**metadata}
+    if "subscribe" in metadata and metadata.get("subscribe_quiet_seconds") is not None:
+        body["parent_session_id"] = caller["id"]
+
+    refused = await _post_bundle(client, body)
+
+    assert refused.status_code in (400, 422), refused.text
+    assert reason in refused.text
+    assert await _sessions(client) == before
+
+
+async def test_atomic_subscribe_a_bundled_full_subscriber_found_at_insert_time_rolls_back(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import SubscriptionLimitError
+
+    caller = await create_test_session(client)
+    before = await _sessions(client)
+
+    def full(*_args: Any, **_kwargs: Any) -> Any:
+        raise SubscriptionLimitError()
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_session_with_agent", full)
+
+    refused = await _post_bundle(client, {"parent_session_id": caller["id"], "subscribe": True})
+
+    assert refused.status_code == 409, refused.text
+    assert "already watches" in refused.text
+    assert await _sessions(client) == before
+
+
+async def test_atomic_subscribe_a_bundled_create_records_wait_telemetry(
+    client: httpx.AsyncClient,
+) -> None:
+    from omnigent.server import session_wait_telemetry
+
+    caller = await create_test_session(client)
+
+    with patch.object(session_wait_telemetry, "on_subscription_added") as recorded:
+        created = await _post_bundle(
+            client, {"parent_session_id": caller["id"], "subscribe": True}
+        )
+
+    assert created.status_code == 201, created.text
+    assert recorded.call_count == 1
+    assert recorded.call_args.args[1:] == (caller["id"], created.json()["session_id"])
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+async def test_atomic_subscribe_a_late_full_subscriber_removes_the_new_worktree(
+    register_worktree_host: Any,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    bundled: bool,
+) -> None:
+    from omnigent.stores.conversation_store import SubscriptionLimitError
+    from tests.server.helpers import create_test_agent
+    from tests.server.integration.test_session_worktree_create import _HOST_ID, _SOURCE_REPO
+
+    cap = register_worktree_host()
+    caller = await create_test_session(client, title="caller")
+    agent = await create_test_agent(client, name="wt-subscribe-agent")
+    before = await _sessions(client)
+
+    def full(*_args: Any, **_kwargs: Any) -> Any:
+        raise SubscriptionLimitError()
+
+    method = "create_session_with_agent" if bundled else "create_conversation"
+    monkeypatch.setattr(SqlAlchemyConversationStore, method, full)
+    placement = {"host_id": _HOST_ID, "workspace": _SOURCE_REPO}
+
+    async def create(git: dict[str, Any]) -> Any:
+        if bundled:
+            return await _post_bundle(
+                client,
+                {**placement, "git": git, "parent_session_id": caller["id"], "subscribe": True},
+            )
+        return await _create_child(
+            client,
+            agent["id"],
+            **placement,
+            git=git,
+            created_by_session_id=caller["id"],
+            subscribe=True,
+        )
+
+    refused = await create({"branch_name": "feature/subscribed"})
+    assert refused.status_code == 409, refused.text
+    assert len(cap.create) == 1 and len(cap.remove) == 1, (cap.create, cap.remove)
+    assert cap.remove[0].branch == "feature/subscribed" and cap.remove[0].delete_branch is True
+
+    cap.remove.clear()
+    existing = await create({"branch_name": "feature/existing", "existing_worktree": True})
+    assert existing.status_code == 409, existing.text
+    assert cap.remove == [], "the user's own worktree must survive"
+    assert await _sessions(client) == before
+
+
+async def test_cloud_managed_provisioning_failure_reaches_a_subscribed_cloud_parent(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    _store, parent, child = _cloud_pair(db_uri)
+
+    helpers._publish_sandbox_status(child.id, "failed", "provisioning failed")
+    await _settle()
+
+    assert runner.notices(parent.id) == [_failed_notice("cloud", child.id)]
+
+
+async def test_atomic_subscribe_tool_text_does_not_limit_subscribe_to_agent_id() -> None:
+    from omnigent.tools.builtins.spawn import SysSessionCreateTool
+
+    properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+
+    assert "agent_id only" not in properties["subscribe"]["description"]

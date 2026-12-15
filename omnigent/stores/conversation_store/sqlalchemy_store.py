@@ -2013,189 +2013,204 @@ class SqlAlchemyConversationStore(ConversationStore):
             }
         )
         prepared_labels = _prepare_label_updates(labels) if labels else {}
-        # One database holds both phases: the subscription commits with the first row, so no
-        # reader finds the conversation without it. Split databases can only do it in the second.
-        subscribe_with_row = initial_subscription is not None and self._conv_engine is self._engine
+        # Stored before the conversation exists, so no reader can find (or message) the session
+        # without it, whether the conversation and metadata share a database or not. Bounded
+        # by the same serializable retry as a plain subscribe.
+        subscriber_to_undo: str | None = None
+        if initial_subscription is not None:
+            self.add_session_subscription(
+                initial_subscription[0], new_id, quiet_seconds=initial_subscription[1]
+            )
+            subscriber_to_undo = initial_subscription[0]
         try:
-            # Get parent's root from AP, then write AP row and Omnigent meta separately.
-            root_id = new_id
-            if parent_conversation_id is not None:
-                with self._conv_session("select_parent_conversation") as ap_sess:
-                    parent_row = ap_sess.get(
-                        SqlConversation,
-                        (current_workspace_id(), parent_conversation_id),
-                    )
-                    if parent_row is None:
-                        raise ConversationNotFoundError(
-                            f"parent conversation {parent_conversation_id!r} does not exist"
-                        )
-                    root_id = parent_row.root_conversation_id
-                if inference_snapshot is None:
-                    parent_meta = self._get_meta(parent_conversation_id)
-                    encoded_inference_snapshot = (
-                        parent_meta.inference_snapshot if parent_meta else None
-                    )
-            _validate_inference_snapshot(encoded_inference_snapshot)
-            if parent_conversation_id is not None and not title:
-                title = f"untitled:{new_id}"
-
-            def insert_conversation(ap_sess: Session) -> tuple[SqlConversation, dict[str, str]]:
-                # Application-level (parent, title) uniqueness — there is no DB
-                # unique constraint. Only children are scoped; top-level sessions
-                # (NULL parent) may reuse titles freely. The SELECT seeks this
-                # parent's children via idx_conversations_parent and filters
-                # title as a residual. Best-effort: a concurrent same-name create
-                # can still race past this check, yielding a duplicate child
-                # rather than an error (the common repeat-send path is served by
-                # the runner's find-or-create pre-check, so this fires only on a
-                # genuine collision).
-                if parent_conversation_id is not None:
-                    with query_name_scope(
-                        "omnigent.conversation_store.select_duplicate_child_title"
-                    ):
-                        duplicate = ap_sess.execute(
-                            select(SqlConversation.id)
-                            .where(
-                                SqlConversation.workspace_id == current_workspace_id(),
-                                SqlConversation.parent_conversation_id == parent_conversation_id,
-                                SqlConversation.title == (title or ""),
-                            )
-                            .limit(1)
-                        ).first()
-                    if duplicate is not None:
-                        raise NameAlreadyExistsError(
-                            f"sub-agent name already exists under parent "
-                            f"{parent_conversation_id!r}: title={title!r}"
-                        )
-                creation_labels = dict(prepared_labels)
-                # Workers retain the automated work that launched them even if
-                # their parent later returns to an interactive turn. The creator
-                # label holds the id callers see, so look its labels up by the stored id.
-                creator_id = prepared_labels.get(CREATED_BY_SESSION_LABEL_KEY)
-                for source_id in dict.fromkeys(
-                    (
-                        self._conversation_storage_id(creator_id) if creator_id else None,
-                        parent_conversation_id,
-                    )
-                ):
-                    if source_id is None:
-                        continue
-                    inherited = {}
-                    for key in (SCHEDULED_TASK_ORIGIN_LABEL_KEY, SCHEDULED_TASK_RUN_LABEL_KEY):
-                        label = ap_sess.get(
-                            SqlConversationLabel, (current_workspace_id(), source_id, key)
-                        )
-                        if label is not None:
-                            inherited[key] = label.value
-                    if inherited:
-                        creation_labels = {**inherited, **creation_labels}
-                        break
-                row = SqlConversation(
-                    id=new_id,
-                    created_at=now,
-                    updated_at=now,
-                    title=title or "",
-                    parent_conversation_id=parent_conversation_id,
-                    root_conversation_id=root_id,
-                    agent_id=agent_id,
-                    session_overrides=encoded_overrides,
-                )
-                ap_sess.add(row)
-                if creation_labels:
-                    _upsert_prepared_labels(ap_sess, new_id, creation_labels, now)
-                if subscribe_with_row:
-                    self._add_initial_subscription(ap_sess, initial_subscription, new_id)
-                return row, creation_labels
-
-            row, creation_labels = run_write_transaction(
-                self._conv_session_immediate,
-                "insert_conversation",
-                insert_conversation,
-            )
-
-            def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
-                lock_host_for_binding(meta_sess, host_id)
-                previous = (
-                    meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
-                    if conversation_id is not None
-                    else None
-                )
-                if previous is not None:
-                    # ponytail: keep the binding so replacement can resume after a crash.
-                    if previous.host_id != host_id:
-                        raise OmnigentError(
-                            "Incomplete conversation replacement must reuse its host",
-                            code=ErrorCode.CONFLICT,
-                        )
-                    meta_sess.delete(previous)
-                    meta_sess.flush()
-                meta = SqlConversationMetadata(
-                    id=new_id,
-                    kind=encoded_kind,
-                    runner_id=runner_id,
-                    host_id=host_id,
-                    sub_agent_name=sub_agent_name,
-                    workspace=workspace,
-                    git_branch=git_branch,
-                    terminal_launch_args=encoded_terminal_launch_args,
-                    inference_snapshot=encoded_inference_snapshot,
-                    project_id=project_id,
-                    side_chat_parent_id=side_chat_parent_id,
-                )
-                meta_sess.add(meta)
-                if initial_subscription is not None and not subscribe_with_row:
-                    self._add_initial_subscription(meta_sess, initial_subscription, new_id)
-                return meta
-
             try:
-                meta = run_write_transaction(
-                    self._session_immediate,
-                    "insert_conversation_metadata",
-                    insert_metadata,
+                # Get parent's root from AP, then write AP row and Omnigent meta separately.
+                root_id = new_id
+                if parent_conversation_id is not None:
+                    with self._conv_session("select_parent_conversation") as ap_sess:
+                        parent_row = ap_sess.get(
+                            SqlConversation,
+                            (current_workspace_id(), parent_conversation_id),
+                        )
+                        if parent_row is None:
+                            raise ConversationNotFoundError(
+                                f"parent conversation {parent_conversation_id!r} does not exist"
+                            )
+                        root_id = parent_row.root_conversation_id
+                    if inference_snapshot is None:
+                        parent_meta = self._get_meta(parent_conversation_id)
+                        encoded_inference_snapshot = (
+                            parent_meta.inference_snapshot if parent_meta else None
+                        )
+                _validate_inference_snapshot(encoded_inference_snapshot)
+                if parent_conversation_id is not None and not title:
+                    title = f"untitled:{new_id}"
+
+                def insert_conversation(
+                    ap_sess: Session,
+                ) -> tuple[SqlConversation, dict[str, str]]:
+                    # Application-level (parent, title) uniqueness — there is no DB
+                    # unique constraint. Only children are scoped; top-level sessions
+                    # (NULL parent) may reuse titles freely. The SELECT seeks this
+                    # parent's children via idx_conversations_parent and filters
+                    # title as a residual. Best-effort: a concurrent same-name create
+                    # can still race past this check, yielding a duplicate child
+                    # rather than an error (the common repeat-send path is served by
+                    # the runner's find-or-create pre-check, so this fires only on a
+                    # genuine collision).
+                    if parent_conversation_id is not None:
+                        with query_name_scope(
+                            "omnigent.conversation_store.select_duplicate_child_title"
+                        ):
+                            duplicate = ap_sess.execute(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.parent_conversation_id
+                                    == parent_conversation_id,
+                                    SqlConversation.title == (title or ""),
+                                )
+                                .limit(1)
+                            ).first()
+                        if duplicate is not None:
+                            raise NameAlreadyExistsError(
+                                f"sub-agent name already exists under parent "
+                                f"{parent_conversation_id!r}: title={title!r}"
+                            )
+                    creation_labels = dict(prepared_labels)
+                    # Workers retain the automated work that launched them even if
+                    # their parent later returns to an interactive turn. The creator
+                    # label holds the id callers see, so look its labels up by the stored id.
+                    creator_id = prepared_labels.get(CREATED_BY_SESSION_LABEL_KEY)
+                    for source_id in dict.fromkeys(
+                        (
+                            self._conversation_storage_id(creator_id) if creator_id else None,
+                            parent_conversation_id,
+                        )
+                    ):
+                        if source_id is None:
+                            continue
+                        inherited = {}
+                        for key in (SCHEDULED_TASK_ORIGIN_LABEL_KEY, SCHEDULED_TASK_RUN_LABEL_KEY):
+                            label = ap_sess.get(
+                                SqlConversationLabel, (current_workspace_id(), source_id, key)
+                            )
+                            if label is not None:
+                                inherited[key] = label.value
+                        if inherited:
+                            creation_labels = {**inherited, **creation_labels}
+                            break
+                    row = SqlConversation(
+                        id=new_id,
+                        created_at=now,
+                        updated_at=now,
+                        title=title or "",
+                        parent_conversation_id=parent_conversation_id,
+                        root_conversation_id=root_id,
+                        agent_id=agent_id,
+                        session_overrides=encoded_overrides,
+                    )
+                    ap_sess.add(row)
+                    if creation_labels:
+                        _upsert_prepared_labels(ap_sess, new_id, creation_labels, now)
+                    return row, creation_labels
+
+                row, creation_labels = run_write_transaction(
+                    self._conv_session_immediate,
+                    "insert_conversation",
+                    insert_conversation,
                 )
-            except (OmnigentError, SubscriptionLimitError):
-                self._discard_unbound_conversation(new_id)
+
+                def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
+                    lock_host_for_binding(meta_sess, host_id)
+                    previous = (
+                        meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
+                        if conversation_id is not None
+                        else None
+                    )
+                    if previous is not None:
+                        # ponytail: keep the binding so replacement can resume after a crash.
+                        if previous.host_id != host_id:
+                            raise OmnigentError(
+                                "Incomplete conversation replacement must reuse its host",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        meta_sess.delete(previous)
+                        meta_sess.flush()
+                    meta = SqlConversationMetadata(
+                        id=new_id,
+                        kind=encoded_kind,
+                        runner_id=runner_id,
+                        host_id=host_id,
+                        sub_agent_name=sub_agent_name,
+                        workspace=workspace,
+                        git_branch=git_branch,
+                        terminal_launch_args=encoded_terminal_launch_args,
+                        inference_snapshot=encoded_inference_snapshot,
+                        project_id=project_id,
+                        side_chat_parent_id=side_chat_parent_id,
+                    )
+                    meta_sess.add(meta)
+                    return meta
+
+                try:
+                    meta = run_write_transaction(
+                        self._session_immediate,
+                        "insert_conversation_metadata",
+                        insert_metadata,
+                    )
+                except OmnigentError:
+                    self._discard_unbound_conversation(new_id)
+                    raise
+                if runner_id is not None:
+                    self._invalidate_runner_liveness_debounce(runner_id)
+                self._invalidate_conv(
+                    new_id,
+                    *(
+                        [parent_conversation_id, root_id]
+                        if parent_conversation_id is not None
+                        else []
+                    ),
+                    connectivity=True,
+                    usage_tree=parent_conversation_id is not None,
+                    children=parent_conversation_id is not None,
+                )
+                if agent_id is not None:
+                    invalidate_agent_cache_for_engine(self._engine, agent_id)
+                return _to_conversation(row, meta, creation_labels)
+            except IntegrityError as exc:
+                # Translate a caller-supplied-id PK collision into a clean exception
+                # type. Per-parent title uniqueness is enforced by the SELECT above,
+                # not a DB constraint, so only the id PK violation is handled here;
+                # other integrity violations (FK, check constraints) re-raise.
+                #
+                # Detection prefers the PK constraint name (Postgres/MySQL surface it
+                # directly), and falls back on SQLite's failed-column signature:
+                #   Postgres → "pk_conversations" (repo naming convention; the stock
+                #     "conversations_pkey" is kept as a defensive fallback)
+                #   MySQL    → duplicate entry ... for key '...PRIMARY'
+                #   SQLite   → "conversations.id" (dotted) in the failed-UNIQUE clause.
+                msg = str(exc).lower()
+                is_id_unique_violation = conversation_id is not None and (
+                    "pk_conversations" in msg
+                    or "conversations_pkey" in msg
+                    or (
+                        "duplicate entry" in msg
+                        and (
+                            "for key 'primary'" in msg or "for key 'conversations.primary'" in msg
+                        )
+                    )
+                    or ("unique" in msg and "conversations.id" in msg)
+                )
+                if is_id_unique_violation:
+                    raise ConversationAlreadyExistsError(
+                        f"conversation id {conversation_id!r} already exists"
+                    ) from exc
                 raise
-            if initial_subscription is not None:
-                self._invalidate_subscribers(new_id)
-            if runner_id is not None:
-                self._invalidate_runner_liveness_debounce(runner_id)
-            self._invalidate_conv(
-                new_id,
-                *([parent_conversation_id, root_id] if parent_conversation_id is not None else []),
-                connectivity=True,
-                usage_tree=parent_conversation_id is not None,
-                children=parent_conversation_id is not None,
-            )
-            if agent_id is not None:
-                invalidate_agent_cache_for_engine(self._engine, agent_id)
-            return _to_conversation(row, meta, creation_labels)
-        except IntegrityError as exc:
-            # Translate a caller-supplied-id PK collision into a clean exception
-            # type. Per-parent title uniqueness is enforced by the SELECT above,
-            # not a DB constraint, so only the id PK violation is handled here;
-            # other integrity violations (FK, check constraints) re-raise.
-            #
-            # Detection prefers the PK constraint name (Postgres/MySQL surface it
-            # directly), and falls back on SQLite's failed-column signature:
-            #   Postgres → "pk_conversations" (repo naming convention; the stock
-            #     "conversations_pkey" is kept as a defensive fallback)
-            #   MySQL    → duplicate entry ... for key '...PRIMARY'
-            #   SQLite   → "conversations.id" (dotted) in the failed-UNIQUE clause.
-            msg = str(exc).lower()
-            is_id_unique_violation = conversation_id is not None and (
-                "pk_conversations" in msg
-                or "conversations_pkey" in msg
-                or (
-                    "duplicate entry" in msg
-                    and ("for key 'primary'" in msg or "for key 'conversations.primary'" in msg)
-                )
-                or ("unique" in msg and "conversations.id" in msg)
-            )
-            if is_id_unique_violation:
-                raise ConversationAlreadyExistsError(
-                    f"conversation id {conversation_id!r} already exists"
-                ) from exc
+        except BaseException:
+            if subscriber_to_undo is not None:
+                # Nothing was created, so the subscription must not keep counting.
+                self.delete_session_subscription(subscriber_to_undo, new_id)
             raise
 
     def _discard_unbound_conversation(self, conversation_id: str) -> None:
@@ -8658,8 +8673,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
         _validate_inference_snapshot(encoded_inference_snapshot)
-        # See create_conversation: with one database the subscription commits with the first row.
-        subscribe_with_row = initial_subscription is not None and self._conv_engine is self._engine
 
         def insert_ap(ap_sess: Session) -> SqlConversation:
             conversation_row = _new_session_conversation_row(
@@ -8674,71 +8687,80 @@ class SqlAlchemyConversationStore(ConversationStore):
             ap_sess.add(conversation_row)
             if prepared_labels:
                 _upsert_prepared_labels(ap_sess, conversation_id, prepared_labels, now)
-            if subscribe_with_row:
-                self._add_initial_subscription(ap_sess, initial_subscription, conversation_id)
             return conversation_row
 
-        conversation_row = run_write_transaction(
-            self._conv_session_immediate,
-            "create_session_with_agent_conversation",
-            insert_ap,
-        )
-
-        def insert_metadata(
-            session: Session,
-        ) -> tuple[SqlConversationMetadata, SqlAgent]:
-            lock_host_for_binding(session, host_id)
-            agent_row = _new_session_agent_row(
-                created_by=created_by,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                agent_bundle_location=agent_bundle_location,
-                agent_description=agent_description,
-                now=now,
-            )
-            meta_row = _new_session_metadata_row(
-                conversation_id,
-                parent_conversation_id=parent_conversation_id,
-                runner_id=runner_id,
-                project_id=project_id,
-                workspace=workspace,
-                git_branch=git_branch,
-                terminal_launch_args=terminal_launch_args,
-                host_id=host_id,
-                inference_snapshot=encoded_inference_snapshot,
-            )
-            session.add(agent_row)
-            session.add(meta_row)
-            if initial_subscription is not None and not subscribe_with_row:
-                self._add_initial_subscription(session, initial_subscription, conversation_id)
-            return meta_row, agent_row
-
-        try:
-            meta_row, agent_row = run_write_transaction(
-                self._session_immediate,
-                "create_session_with_agent_metadata",
-                insert_metadata,
-            )
-        except (OmnigentError, SubscriptionLimitError):
-            self._discard_unbound_conversation(conversation_id)
-            raise
+        # Stored before the conversation exists, so no reader can find (or message) the session
+        # without it, whether the conversation and metadata share a database or not. Bounded
+        # by the same serializable retry as a plain subscribe.
+        subscriber_to_undo: str | None = None
         if initial_subscription is not None:
-            self._invalidate_subscribers(conversation_id)
+            self.add_session_subscription(
+                initial_subscription[0], conversation_id, quiet_seconds=initial_subscription[1]
+            )
+            subscriber_to_undo = initial_subscription[0]
+        try:
+            conversation_row = run_write_transaction(
+                self._conv_session_immediate,
+                "create_session_with_agent_conversation",
+                insert_ap,
+            )
 
-        self._invalidate_conv(
-            conversation_id,
-            *([parent_conversation_id] if parent_conversation_id is not None else []),
-            connectivity=True,
-            usage_tree=parent_conversation_id is not None,
-            children=parent_conversation_id is not None,
-        )
-        invalidate_agent_cache_for_engine(self._engine, agent_id)
-        return _created_session_from_rows(
-            conversation_row,
-            meta_row,
-            agent_row,
-            prepared_labels,
-        )
+            def insert_metadata(
+                session: Session,
+            ) -> tuple[SqlConversationMetadata, SqlAgent]:
+                lock_host_for_binding(session, host_id)
+                agent_row = _new_session_agent_row(
+                    created_by=created_by,
+                    agent_id=agent_id,
+                    agent_name=agent_name,
+                    agent_bundle_location=agent_bundle_location,
+                    agent_description=agent_description,
+                    now=now,
+                )
+                meta_row = _new_session_metadata_row(
+                    conversation_id,
+                    parent_conversation_id=parent_conversation_id,
+                    runner_id=runner_id,
+                    project_id=project_id,
+                    workspace=workspace,
+                    git_branch=git_branch,
+                    terminal_launch_args=terminal_launch_args,
+                    host_id=host_id,
+                    inference_snapshot=encoded_inference_snapshot,
+                )
+                session.add(agent_row)
+                session.add(meta_row)
+                return meta_row, agent_row
+
+            try:
+                meta_row, agent_row = run_write_transaction(
+                    self._session_immediate,
+                    "create_session_with_agent_metadata",
+                    insert_metadata,
+                )
+            except OmnigentError:
+                self._discard_unbound_conversation(conversation_id)
+                raise
+
+            self._invalidate_conv(
+                conversation_id,
+                *([parent_conversation_id] if parent_conversation_id is not None else []),
+                connectivity=True,
+                usage_tree=parent_conversation_id is not None,
+                children=parent_conversation_id is not None,
+            )
+            invalidate_agent_cache_for_engine(self._engine, agent_id)
+            return _created_session_from_rows(
+                conversation_row,
+                meta_row,
+                agent_row,
+                prepared_labels,
+            )
+        except BaseException:
+            if subscriber_to_undo is not None:
+                # Nothing was created, so the subscription must not keep counting.
+                self.delete_session_subscription(subscriber_to_undo, conversation_id)
+            raise
 
     def fork_conversation(
         self,
@@ -9788,18 +9810,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ):
                     raise
         raise AssertionError("unreachable")
-
-    def _add_initial_subscription(
-        self, session: Session, subscription: tuple[str, int | None], target_id: str
-    ) -> None:
-        """Store a brand-new conversation's first subscription in *session*'s transaction."""
-        subscriber_id, quiet_seconds = subscription
-        self._refuse_full_subscriber(session, subscriber_id)
-        session.add(
-            SqlSessionSubscription(
-                subscriber_id=subscriber_id, target_id=target_id, quiet_seconds=quiet_seconds
-            )
-        )
 
     def _refuse_full_subscriber(self, session: Session, subscriber_id: str) -> None:
         """Raise when *subscriber_id* already watches the most sessions one session can."""

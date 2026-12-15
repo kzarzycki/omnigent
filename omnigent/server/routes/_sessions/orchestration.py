@@ -16263,11 +16263,6 @@ async def _create_session_from_existing_agent(
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
-    except SubscriptionLimitError:
-        # Raised with the subscription in the create's own transaction: nothing was created.
-        raise session_subscriptions.subscription_limit_error(
-            cast(str, subscriber_session_id)
-        ) from None
     except NameAlreadyExistsError as exc:
         if (
             created_worktree_path is not None
@@ -16286,7 +16281,7 @@ async def _create_session_from_existing_agent(
                 reason="create-rollback",
             )
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
-    except Exception:
+    except Exception as exc:
         # Broad catch is intentional: ANY create_conversation failure
         # (integrity error, name clash, ...) must trigger orphan-worktree
         # cleanup before the error propagates. We re-raise unchanged
@@ -16309,6 +16304,11 @@ async def _create_session_from_existing_agent(
                 host_registry=getattr(request.app.state, "host_registry", None),
                 reason="create-rollback",
             )
+        if isinstance(exc, SubscriptionLimitError):
+            # The subscriber filled up after the preflight; nothing was created.
+            raise session_subscriptions.subscription_limit_error(
+                cast(str, subscriber_session_id)
+            ) from None
         raise
 
     # The create request has no conv id in its URL, so the path-based

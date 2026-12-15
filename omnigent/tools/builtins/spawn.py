@@ -1239,7 +1239,7 @@ class SysSessionCreateTool(Tool):
                         "subscribe": {
                             "type": "boolean",
                             "description": (
-                                "Optional (agent_id only). True subscribes you to the new "
+                                "Optional. True subscribes you to the new "
                                 "session's turn ends before its first turn or launch begins, "
                                 "so you are told even when it fails at once, with no gap "
                                 "between creating it and sys_session_subscribe. Default false."
