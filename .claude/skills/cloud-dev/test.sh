@@ -99,6 +99,7 @@ python3 "$here/affected-tests-test.py" || exit 1
 bash "$here/run-affected-tests-test.sh" || exit 1
 bash "$here/record-flakes-test.sh" || exit 1
 bash "$here/queue-skip-test.sh" || exit 1
+uv run --no-sync --project "$repo_root" python "$here/legacy-policy-test.py" "$repo_root" || exit 1
 # the policy parses, and the same check fails on a copy whose working-tree `land.queue` is not one the pack
 # knows while its origin/mine ref still holds the good policy (so it fails if the working-tree switch is dropped)
 policy_check "$repo_root" >"$tmp/policy.log" 2>&1 || { cat "$tmp/policy.log"; exit 1; }

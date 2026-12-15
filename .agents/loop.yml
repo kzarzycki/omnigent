@@ -1,0 +1,15 @@
+# The loop's operational config (omnigent-agents' loop_config.py; a checkout's own values go in the
+# gitignored .agents/loop.local.yml). Why each value: .agents/loop.md, Loop settings.
+agents:
+  lead:
+    autocompact: 150k
+  worker:
+    by_size:
+      XS: {model: sonnet}
+      S: {model: sonnet}
+
+cloud:
+  worker: claude-cloud
+  gate: check:all
+  env: omnigent-dev
+  verifier: worker session

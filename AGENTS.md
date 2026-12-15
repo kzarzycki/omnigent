@@ -245,7 +245,7 @@ land <pr> --wait`, run from a checkout of the PR's head (its worktree). It posts
 the `land` status on the head the gates checked and adds `loop:queued`, and
 Mergify merges it: an upstream-sync PR (head `sync/*`) as a merge commit, so
 `mine` keeps upstream's history, and every other PR as a squash
-(`land.queue` and `land.merge_commit_heads` in `docs/agents/gatekeeper.md`).
+(`land.queue` and `land.merge_commit_heads` in `.gatekeeper.yml`).
 Nothing is signed or checked against a signer list.
 The `gate` check, which GitHub Actions runs on Mergify's draft of the merge, is the proof,
 so no local gate is recorded first (`mise run check:all` stays the pre-push check;
