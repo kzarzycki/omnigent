@@ -295,6 +295,39 @@ async def test_an_idle_session_gets_a_queued_message_at_once(
     assert runner.texts(worker) == ["now"]
 
 
+_CODEX_NATIVE = {"type": "omnigent", "config": {"harness": "codex-native"}}
+
+
+async def test_an_idle_native_session_whose_harness_never_confirms_turns_gets_it_at_once(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    # codex-native reports a finished turn as a bare idle: there is no confirmed edge to wait for.
+    worker = (await create_test_session(client, title="worker", executor=_CODEX_NATIVE))["id"]
+    await _status(client, worker, "running", "t1")
+    await _status(client, worker, "idle", "t1", confirmed=False)
+
+    response = await _send(client, worker, "now", delivery="queue_on_idle")
+    await _settle()
+
+    assert response.status_code == 202, response.text
+    assert "held" not in response.json()
+    assert runner.texts(worker) == ["now"]
+
+
+async def test_a_held_message_drains_on_the_bare_idle_of_a_harness_that_never_confirms(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = (await create_test_session(client, title="worker", executor=_CODEX_NATIVE))["id"]
+    await _status(client, worker, "running", "t1")
+    assert (await _send(client, worker, "wake", delivery="queue_on_idle")).json()["held"]
+    await _settle()
+    assert runner.texts(worker) == []  # held while the turn runs
+
+    await _status(client, worker, "idle", "t1", confirmed=False)
+
+    assert runner.texts(worker) == ["wake"]
+
+
 async def test_steer_is_the_default_and_goes_through_a_busy_session(
     client: httpx.AsyncClient, runner: _Runner
 ) -> None:

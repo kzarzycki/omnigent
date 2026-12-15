@@ -112,13 +112,19 @@ def session_lock(session_id: str) -> asyncio.Lock:
 
 
 def _native(conv: Conversation) -> bool:
-    """Whether *conv* runs in a native terminal, whose idle edges can mean a quiet pane."""
-    from omnigent.harness_aliases import is_native_harness
+    """
+    Whether *conv*'s idle edges can mean a quiet pane rather than the end of its turn.
+
+    Only a native terminal whose forwarder marks finished turns (``turn_completed``) has
+    such edges; every other harness, native ones included, reports a finished turn as a
+    bare idle, so treating that idle as a quiet pane would hold its messages for good.
+    """
+    from omnigent.native.native_coding_agents import confirms_turn_ends
     from omnigent.server.routes._sessions.orchestration import _native_pane_harness
 
     state = getattr(_app, "state", None)
     try:
-        return is_native_harness(
+        return confirms_turn_ends(
             _native_pane_harness(
                 conv,
                 agent_store=getattr(state, "agent_store", None),
@@ -135,8 +141,8 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
     Whether a turn may be in flight for *session_id*.
 
     True while its status is running, while a held message has been handed over and its
-    turn has not ended, and, in a native terminal, after an idle edge that only reports a
-    quiet pane (the turn can still be going).
+    turn has not ended, and, in a native terminal that marks finished turns, after an idle
+    edge that only reports a quiet pane (the turn can still be going).
     """
     from omnigent.server.routes._sessions.helpers import _session_status_cache
 
@@ -250,8 +256,8 @@ def note_status(
     Record a session status edge, and deliver the next held message once its turn has ended.
 
     Only a confirmed end (a completed turn, a failure, or an idle edge from a harness that
-    is not a native terminal) releases a held message: a quiet native pane leaves the turn
-    open, and a later confirmed idle ends it.
+    does not mark finished turns) releases a held message: a quiet pane of a harness that
+    does (claude-native, pi-native) leaves the turn open, and a later confirmed idle ends it.
     """
     global _edges
     confirmed = turn_completed or status == "failed"
