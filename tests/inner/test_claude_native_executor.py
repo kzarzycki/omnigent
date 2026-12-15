@@ -19,6 +19,7 @@ import pytest
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native.bridge import (
     REQUEST_SESSION_ID_ENV_VAR,
+    ClaudeInputBoxOccupied,
     ClaudePromptTimeout,
     ClaudeSignInPending,
     ClaudeTerminalDialog,
@@ -2389,3 +2390,122 @@ async def test_run_turn_ignores_missing_tmux_during_timeout_reap(
 
     assert isinstance(events[0], ExecutorError)
     assert events[0].message == "terminal did not become ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ClaudeInputBoxOccupied("input box is in shell mode", surface="shell mode"),
+        ClaudeTerminalDialog("a dialog blocks the prompt"),
+        ClaudeSignInPending("sign-in pending", title="Sign in", remediation="open the link"),
+    ],
+)
+async def test_run_turn_does_not_reap_a_healthy_pane_for_a_non_timeout_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    refusal: Exception,
+) -> None:
+    """Only a readiness timeout recycles the pane; a dialog or sign-in must survive."""
+    killed: list[Path] = []
+
+    def refuse(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise refusal
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", refuse)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "kill_session",
+        lambda bridge_dir_arg, *, timeout_s, expected_close=False: killed.append(bridge_dir_arg),
+    )
+    monkeypatch.setattr(claude_native_executor, "_can_hold_refusal", lambda exc: False)
+
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+        )
+    ]
+
+    assert killed == []
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].undelivered is True
+
+
+@pytest.mark.asyncio
+async def test_run_turn_recycles_once_then_delivers_on_the_fresh_pane(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A timed-out turn reaps once; the next turn reaches a fresh pane and delivers."""
+    attempts: list[str] = []
+    kills: list[bool] = []
+
+    def inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, timeout_s
+        attempts.append(content)
+        if len(attempts) == 1:
+            raise ClaudePromptTimeout("terminal did not become ready")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", inject)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "kill_session",
+        lambda bridge_dir_arg, *, timeout_s, expected_close=False: kills.append(expected_close),
+    )
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+
+    async def turn() -> list[object]:
+        return [
+            event
+            async for event in executor.run_turn(
+                messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+            )
+        ]
+
+    first, second = await turn(), await turn()
+
+    assert isinstance(first[0], ExecutorError) and first[0].undelivered is True
+    assert kills == [True]
+    assert not isinstance(second[0], ExecutorError)
+    assert attempts == ["hi", "hi"]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_gives_up_cleanly_when_the_fresh_pane_also_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each turn reaps at most once and never retries inside itself."""
+    attempts: list[str] = []
+    kills: list[bool] = []
+
+    def inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, timeout_s
+        attempts.append(content)
+        raise ClaudePromptTimeout("terminal did not become ready")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", inject)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "kill_session",
+        lambda bridge_dir_arg, *, timeout_s, expected_close=False: kills.append(expected_close),
+    )
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    for _ in range(2):
+        events = [
+            event
+            async for event in executor.run_turn(
+                messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+            )
+        ]
+        assert len(events) == 1
+        assert isinstance(events[0], ExecutorError)
+        assert events[0].undelivered is True
+
+    assert attempts == ["hi", "hi"]  # one attempt per turn, no inner retry loop
+    assert kills == [True, True]

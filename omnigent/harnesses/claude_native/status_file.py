@@ -365,6 +365,23 @@ def session_pids(session_id: str, *, config_dir: Path | None = None) -> list[int
     return [pid for pid, _record in _live_session_records(session_id, config_dir)]
 
 
+def interactive_session_pids(session_id: str, *, config_dir: Path | None = None) -> list[int]:
+    """Return the live interactive Claude processes the registry names for *session_id*.
+
+    Unlike :func:`session_pids` this leaves out background jobs and daemons,
+    which can share the session id without belonging to its terminal.
+
+    :param session_id: Claude session uuid, matched case-insensitively.
+    :param config_dir: Explicit Claude config dir override (tests).
+    :returns: Their pids, e.g. ``[4242]``; empty when none is live.
+    """
+    return [
+        pid
+        for pid, record in _live_session_records(session_id, config_dir)
+        if record.get("kind") == "interactive"
+    ]
+
+
 def _is_recorded_process(pid: int, proc_start: object) -> bool:
     """Whether *pid* is still the live process a registry record describes.
 

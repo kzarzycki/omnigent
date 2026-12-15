@@ -3967,7 +3967,9 @@ def _hook_blocked_record(reason: str, prompt: str | None, **fields: Any) -> dict
     }
 
 
-_SECRET_REPORT = "Found the config.\nkey = FLAGGED-REPORT-VALUE\nDone."
+_SECRET_REPORT = (  # pragma: allowlist secret
+    "Found the config.\nkey = FLAGGED-REPORT-VALUE\nDone."
+)
 _QUOTED_ENVELOPE_REPORT = '<agent-message from="quoted">FLAGGED-REPORT-VALUE</agent-message>'
 
 
@@ -4890,12 +4892,12 @@ def test_augment_claude_args_threads_model_overrides_into_settings(tmp_path: Pat
     args = augment_claude_args(
         (),
         bridge_dir=tmp_path,
-        api_key_helper="printf tok",
+        api_key_helper="printf tok",  # pragma: allowlist secret
         model_overrides=overrides,
     )
 
     settings = _load_invocation_settings(args)
-    assert settings["apiKeyHelper"] == "printf tok"
+    assert settings["apiKeyHelper"] == "printf tok"  # pragma: allowlist secret
     assert settings["modelOverrides"] == overrides
 
 
@@ -7971,8 +7973,10 @@ def test_expected_close_marks_the_pane_before_the_kill(
     marked_at_kill: list[bool] = []
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        del cmd, kwargs
-        marked_at_kill.append(pane_closed_by_omnigent(private_dir))
+        del kwargs
+        # The pane's process tree is read first, before the marker and the kill.
+        if "kill-session" in cmd:
+            marked_at_kill.append(pane_closed_by_omnigent(private_dir))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
@@ -12860,7 +12864,7 @@ def test_compute_transcript_cumulative_cost_refreshes_changed_custom_pricing(
                     "default": True,
                     "anthropic": {
                         "base_url": "http://anthropic.local/v1",
-                        "api_key": "test",
+                        "api_key": "test",  # pragma: allowlist secret
                         "pricing": {
                             "input_per_million": input_per_million,
                             "output_per_million": 0.0,
