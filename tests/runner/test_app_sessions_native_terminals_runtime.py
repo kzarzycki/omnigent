@@ -80,6 +80,7 @@ async def test_create_session_threads_cursor_bridge_dir_without_dead_guard_env(
     guard env. Inject/stop/interrupt paths use the bridge dir and tmux target;
     none consume an active-session guard.
     """
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
     monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path / "cursor-bridge")
     spec = AgentSpec(
         spec_version=1,
@@ -118,7 +119,8 @@ async def test_create_session_threads_cursor_bridge_dir_without_dead_guard_env(
     assert env == {
         cursor_native_bridge.BRIDGE_DIR_ENV_VAR: str(
             cursor_native_bridge.bridge_dir_for_session_id("0229f28e408c700b084b2a2e265f9b3c")
-        )
+        ),
+        "OMNIGENT_SESSION_ID": "0229f28e408c700b084b2a2e265f9b3c",
     }
     assert "HARNESS_CURSOR_NATIVE_REQUEST_SESSION_ID" not in env
 
@@ -129,6 +131,7 @@ async def test_create_session_threads_kiro_bridge_dir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Kiro-native session pre-spawn emits the Kiro bridge dir env."""
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
     monkeypatch.setattr(kiro_native_bridge, "_BRIDGE_ROOT", tmp_path / "kiro-bridge")
     spec = AgentSpec(
         spec_version=1,
@@ -167,7 +170,8 @@ async def test_create_session_threads_kiro_bridge_dir(
     assert env == {
         kiro_native_bridge.KIRO_NATIVE_BRIDGE_DIR_ENV_VAR: str(
             kiro_native_bridge.bridge_dir_for_session_id("823dbd1aab969b5a813fac59bb977a77")
-        )
+        ),
+        "OMNIGENT_SESSION_ID": "823dbd1aab969b5a813fac59bb977a77",
     }
 
 
@@ -318,15 +322,21 @@ async def test_create_session_threads_runner_workspace_to_pi_cwd_when_session_wo
         # Host-spawned (web UI): bound to a host -> auto-create.
         (
             {
-                "id": "8af356d908005a65f872c246158c6293",
+                "id": "8af356d908005a65f872c246158c6293",  # pragma: allowlist secret
                 "host_id": "abb32306b80732bdfa6153b2f5f6eb92",
             },
             True,
         ),
         # Top-level CLI session: no host_id and no parent, but the runner
         # still owns the Codex app-server and terminal.
-        ({"id": "8af356d908005a65f872c246158c6293", "host_id": None}, True),
-        ({"id": "8af356d908005a65f872c246158c6293"}, True),
+        (
+            {
+                "id": "8af356d908005a65f872c246158c6293",  # pragma: allowlist secret
+                "host_id": None,
+            },  # pragma: allowlist secret
+            True,
+        ),  # pragma: allowlist secret
+        ({"id": "8af356d908005a65f872c246158c6293"}, True),  # pragma: allowlist secret
     ],
 )
 @pytest.mark.asyncio
@@ -355,7 +365,10 @@ async def test_codex_top_level_session_needs_runner_terminal_for_all_session_sha
             return httpx.Response(200, json=session_json, request=httpx.Request("GET", url))
 
     assert (
-        await _codex_session_needs_runner_terminal(_Client(), "8af356d908005a65f872c246158c6293")
+        await _codex_session_needs_runner_terminal(
+            _Client(),
+            "8af356d908005a65f872c246158c6293",  # pragma: allowlist secret
+        )  # pragma: allowlist secret
         is expected
     )
 
@@ -662,7 +675,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                     json={
                         "data": [
                             {
-                                "id": "b1649a5cbfec3f92bec12275c14f4b5f",
+                                "id": (  # pragma: allowlist secret
+                                    "b1649a5cbfec3f92bec12275c14f4b5f"  # pragma: allowlist secret
+                                ),
                                 "response_id": "codex_turn_1",
                                 "type": "message",
                                 "role": "user",
@@ -698,7 +713,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
         def __init__(self) -> None:
             """:returns: None."""
-            self.env = {"OPENAI_API_KEY": "sk-test", "IGNORED": "nope"}
+            self.env = {"OPENAI_API_KEY": "sk-test", "IGNORED": "nope"}  # pragma: allowlist secret
             self.codex_home = tmp_path / "unconfigured-codex-home"
             self.listen_url: str | None = None
             self.started = False
@@ -1034,7 +1049,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     ]
     assert app_server.listen_url is not None
     assert app_server.listen_url.startswith("ws://127.0.0.1:")
-    assert launched.env["OPENAI_API_KEY"] == "sk-test"
+    assert launched.env["OPENAI_API_KEY"] == "sk-test"  # pragma: allowlist secret
     assert "IGNORED" not in launched.env
     assert launched.env["CODEX_HOME"] == str(app_server.codex_home)
     assert launched.tmux_start_on_attach is False
@@ -1259,7 +1274,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
 
         def __init__(self) -> None:
             """:returns: None."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id(session_id))
             self.listen_url: str | None = None
             self.started = False
@@ -1567,7 +1582,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
 
         def __init__(self) -> None:
             """:returns: None."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id(session_id))
             self.listen_url: str | None = None
             self.started = False
@@ -1815,7 +1830,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
         def __init__(self) -> None:
             """:returns: None."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = tmp_path / "codex-home"
             self.listen_url: str | None = None
             self.started = False
@@ -2087,7 +2102,7 @@ async def test_auto_create_codex_terminal_fresh_launch_loads_relaunch_graph(
 
         def __init__(self) -> None:
             """:returns: None."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = tmp_path / "codex-home"
             self.listen_url: str | None = None
             self.config_overrides: list[str] = []
@@ -2341,7 +2356,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         def __init__(self) -> None:
             """:returns: None."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = tmp_path / "codex-home"
             self.listen_url: str | None = None
             # Provider/model -c overrides forwarded to the --remote TUI.
@@ -4244,7 +4259,8 @@ async def test_codex_subagent_always_needs_runner_terminal(
     ``False``, the regression has reappeared.
 
     :param parent_host_id: The parent session's ``host_id`` value to simulate;
-        ``"21506f91db53823dba9a99e9b0db742d"`` (web-UI parent) or ``None`` (CLI-driven parent).
+        ``"21506f91db53823dba9a99e9b0db742d"``  # pragma: allowlist secret
+        (web-UI parent) or ``None`` (CLI-driven parent).
     """
     from omnigent.runner.app import _codex_session_needs_runner_terminal
 
@@ -4269,7 +4285,7 @@ async def test_codex_subagent_always_needs_runner_terminal(
                 return httpx.Response(
                     200,
                     json={
-                        "id": "ff5cac23d0beb79fad914046049f32ff",
+                        "id": "ff5cac23d0beb79fad914046049f32ff",  # pragma: allowlist secret
                         "parent_session_id": "ead6d59a6b650d19dbdf61ec32426f4e",
                         "host_id": None,
                     },
@@ -4278,14 +4294,20 @@ async def test_codex_subagent_always_needs_runner_terminal(
             if url.endswith("/ead6d59a6b650d19dbdf61ec32426f4e"):
                 return httpx.Response(
                     200,
-                    json={"id": "ead6d59a6b650d19dbdf61ec32426f4e", "host_id": parent_host_id},
+                    json={
+                        "id": "ead6d59a6b650d19dbdf61ec32426f4e",  # pragma: allowlist secret
+                        "host_id": parent_host_id,
+                    },  # pragma: allowlist secret
                     request=httpx.Request("GET", url),
                 )
             return httpx.Response(404, request=httpx.Request("GET", url))
 
     # True for both parent host_ids; a False for the None parent = regressed.
     assert (
-        await _codex_session_needs_runner_terminal(_Client(), "ff5cac23d0beb79fad914046049f32ff")
+        await _codex_session_needs_runner_terminal(
+            _Client(),
+            "ff5cac23d0beb79fad914046049f32ff",  # pragma: allowlist secret
+        )  # pragma: allowlist secret
         is True
     )
 
@@ -4300,7 +4322,10 @@ async def test_codex_session_needs_runner_terminal_false_without_client() -> Non
     from omnigent.runner.app import _codex_session_needs_runner_terminal
 
     assert (
-        await _codex_session_needs_runner_terminal(None, "8af356d908005a65f872c246158c6293")
+        await _codex_session_needs_runner_terminal(
+            None,
+            "8af356d908005a65f872c246158c6293",  # pragma: allowlist secret
+        )  # pragma: allowlist secret
         is False
     )
 
@@ -5798,7 +5823,9 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
                     json={
                         "data": [
                             {
-                                "id": "b1649a5cbfec3f92bec12275c14f4b60",
+                                "id": (  # pragma: allowlist secret
+                                    "b1649a5cbfec3f92bec12275c14f4b60"  # pragma: allowlist secret
+                                ),
                                 "response_id": "codex_turn_1",
                                 "type": "message",
                                 "role": "user",
@@ -5823,7 +5850,7 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
 
         def __init__(self) -> None:
             """Initialize the fake app-server state."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = tmp_path / "unconfigured-codex-home"
             self.listen_url: str | None = None
             self.started = False
@@ -6042,7 +6069,9 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
                     json={
                         "data": [
                             {
-                                "id": "b1649a5cbfec3f92bec12275c14f4b61",
+                                "id": (  # pragma: allowlist secret
+                                    "b1649a5cbfec3f92bec12275c14f4b61"  # pragma: allowlist secret
+                                ),
                                 "response_id": "codex_turn_1",
                                 "type": "message",
                                 "role": "user",
@@ -6067,7 +6096,7 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
 
         def __init__(self) -> None:
             """Initialize the fake app-server state."""
-            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
             self.codex_home = tmp_path / "unconfigured-codex-home"
             self.listen_url: str | None = None
             self.started = False

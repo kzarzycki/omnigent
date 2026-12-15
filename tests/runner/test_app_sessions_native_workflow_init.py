@@ -206,6 +206,7 @@ async def test_resolve_native_spawn_env_bare_builder_takes_session_id_only() -> 
         return {"PI_BRIDGE": conversation_id}
 
     with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("RUNNER_SERVER_URL", raising=False)
         mp.setattr("omnigent.harnesses.pi_native.bridge.build_pi_native_spawn_env", _fake_build)
         async with httpx.AsyncClient(base_url="http://ap") as client:
             env = await _resolve_native_spawn_env(
@@ -215,7 +216,7 @@ async def test_resolve_native_spawn_env_bare_builder_takes_session_id_only() -> 
                 optional_labels=None,
             )
 
-    assert env == {"PI_BRIDGE": "conv_pi"}
+    assert env == {"PI_BRIDGE": "conv_pi", "OMNIGENT_SESSION_ID": "conv_pi"}
     assert captured == {"session_id": "conv_pi"}
 
 
@@ -236,6 +237,7 @@ async def test_resolve_native_spawn_env_label_builder_reads_bridge_id() -> None:
 
     transport = httpx.MockTransport(_labels_handler)
     with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("RUNNER_SERVER_URL", raising=False)
         mp.setattr(
             "omnigent.harnesses.codex_native.bridge.build_codex_native_spawn_env", _fake_build
         )
@@ -247,7 +249,7 @@ async def test_resolve_native_spawn_env_label_builder_reads_bridge_id() -> None:
                 optional_labels=None,
             )
 
-    assert env == {"CODEX_BRIDGE": "bridge_xyz"}
+    assert env == {"CODEX_BRIDGE": "bridge_xyz", "OMNIGENT_SESSION_ID": "conv_codex"}
     assert captured == {"session_id": "conv_codex", "bridge_id": "bridge_xyz"}
 
 
@@ -310,6 +312,7 @@ async def test_resolve_native_spawn_env_claude_uses_bridge_id_helper() -> None:
         return "claude_bridge_1"
 
     with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("RUNNER_SERVER_URL", raising=False)
         mp.setattr(
             "omnigent.harnesses.claude_native.bridge.build_claude_native_spawn_env", _fake_build
         )
@@ -325,7 +328,7 @@ async def test_resolve_native_spawn_env_claude_uses_bridge_id_helper() -> None:
                 optional_labels={"some": "label"},
             )
 
-    assert env == {"CLAUDE_BRIDGE": "claude_bridge_1"}
+    assert env == {"CLAUDE_BRIDGE": "claude_bridge_1", "OMNIGENT_SESSION_ID": "conv_claude"}
     assert captured["session_id"] == "conv_claude"
     assert captured["bridge_id"] == "claude_bridge_1"
     # Envelope labels are forwarded to the helper (which prefers them over a fetch).
@@ -345,6 +348,7 @@ async def test_resolve_native_spawn_env_hermes_writes_policy_hook_before_build()
         return {"HERMES_BRIDGE": session_id}
 
     with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("RUNNER_SERVER_URL", raising=False)
         mp.setattr("omnigent.harnesses.hermes_native.bridge.write_policy_hook_config", _fake_write)
         mp.setattr(
             "omnigent.harnesses.hermes_native.bridge.build_hermes_native_spawn_env", _fake_build
@@ -357,7 +361,7 @@ async def test_resolve_native_spawn_env_hermes_writes_policy_hook_before_build()
                 optional_labels=None,
             )
 
-    assert env == {"HERMES_BRIDGE": "conv_hermes"}
+    assert env == {"HERMES_BRIDGE": "conv_hermes", "OMNIGENT_SESSION_ID": "conv_hermes"}
     # Policy-hook config is written *before* the env is built.
     assert order == ["write_policy_hook", "build"]
 
