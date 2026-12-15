@@ -10183,6 +10183,14 @@ async def _auto_create_claude_terminal(
     )
 
     _pre_wipe_claude_sid = _read_csid_pre_wipe(_bridge_dir_for_bridge_id(bridge_id))
+    # prepare_bridge_dir below drops tmux.json, the only record of the pane this
+    # session ran in before. A pane this runner no longer tracks can still be
+    # running Claude there; launching now would resume the session a second time.
+    await _stop_untracked_live_claude_pane(
+        _bridge_dir_for_bridge_id(bridge_id),
+        session_id=session_id,
+        resource_registry=resource_registry,
+    )
     # The agent's declared os_env.sandbox, already overridden by any
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
@@ -11784,6 +11792,71 @@ async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:
         ensure_comment_relay=ctx.ensure_comment_relay,
         agent_spec=ctx.agent_spec,
     )
+
+
+async def _stop_untracked_live_claude_pane(
+    bridge_dir: Path,
+    *,
+    session_id: str,
+    resource_registry: SessionResourceRegistry,
+) -> bool:
+    """
+    Stop a still-running Claude pane of this session that this runner does not track.
+
+    The launch guards (the ensure path's existence check and
+    :meth:`TerminalRegistry.launch`) only see this runner's in-memory registry.
+    A pane outlives the runner that started it, so after the session moves to
+    another runner process (say the host restarted it after its connection to
+    the server dropped), the registry is empty while the old ``claude`` still
+    runs. The bridge dir's ``tmux.json`` still names that pane; this stops it
+    so the relaunch never runs a second ``claude --resume`` beside it.
+
+    A pane the registry tracks is left alone: the registry replaces it itself.
+    So is a bridge dir another session is active in, which a transfer owns.
+
+    :param bridge_dir: The session's claude-native bridge directory.
+    :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
+    :param resource_registry: Registry whose terminal registry holds this
+        runner's own panes.
+    :returns: ``True`` when a live pane was stopped, else ``False``.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        read_active_session_id,
+        read_tmux_target,
+        stop_live_advertised_pane,
+    )
+
+    advertised = read_tmux_target(bridge_dir)
+    if advertised is None:
+        return False
+    active_session_id = read_active_session_id(bridge_dir)
+    if active_session_id is not None and active_session_id != session_id:
+        return False
+    terminal_registry = resource_registry.terminal_registry
+    if terminal_registry is not None:
+        for entry in terminal_registry.list_for_conversation(session_id):
+            if str(entry.instance.socket_path) == advertised["socket_path"]:
+                return False
+    try:
+        stopped = await asyncio.to_thread(stop_live_advertised_pane, bridge_dir)
+    except RuntimeError:
+        # Launching anyway could leave two Claude processes on one session;
+        # failing the launch lets the caller retry once the pane is gone.
+        _logger.exception(
+            "Could not stop the live Claude pane left for session=%s; not relaunching",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        raise
+    if stopped:
+        _logger.warning(
+            "Stopped a live Claude pane this runner did not track before relaunching "
+            "session=%s tmux_target=%s",
+            session_id,
+            advertised["tmux_target"],
+            extra={"session_id": session_id},
+        )
+    return stopped
 
 
 async def _launch_claude(ctx: NativeLaunchContext) -> SessionResourceView:
