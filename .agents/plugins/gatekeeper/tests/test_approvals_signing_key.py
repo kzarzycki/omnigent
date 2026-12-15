@@ -62,7 +62,7 @@ def test_a_broken_one_line_key_is_refused_and_leaks_no_part_of_it(
     assert (code, lines) == (
         1,
         [
-            "the variable LAND_KEY (loop.md's `land.signing_key_env`) holds no SSH private key without a passphrase"
+            "the variable LAND_KEY (.gatekeeper.yml's `land.signing_key_env`) holds no SSH private key without a passphrase"
         ],
     )
     unmoved(cloud_land)

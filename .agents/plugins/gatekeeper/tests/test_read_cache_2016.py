@@ -30,7 +30,7 @@ def test_settled_head_reads_github_on_every_try(lag: int, monkeypatch: pytest.Mo
             "state": "open",
             "merged": False,
             "base": {"ref": "main"},
-            "head": {"sha": head},
+            "head": {"ref": "feat", "sha": head},
             "mergeable": True,
         }
         return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")

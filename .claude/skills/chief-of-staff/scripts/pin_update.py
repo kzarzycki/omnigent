@@ -39,12 +39,14 @@ or values error.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -192,28 +194,28 @@ def notify(values: cos_values.Values, line: str, omnigent: str | None) -> None:
         )
 
 
+def _resolver() -> Any:
+    """This folder's `_installed.py`, the one lookup of a skill another package ships, loaded by path under a name of
+    this module's: this script is imported from anywhere, and another skill's copy may already be loaded."""
+    name = f"{__name__}_installed"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().with_name("_installed.py")
+        )
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
 def installed_omnigent() -> Path:
-    """The installed ``omnigent-agents`` script, never a developer checkout of the pack."""
-    # ponytail: the same layouts cos_page.installed knows; that module runs code on import, so this
-    # keeps a short copy. A checkout counts only where AGENT_SKILLS_CHECKOUT is set.
-    own = Path(__file__).resolve().parents[1]
-    root = own.parent.parent.parent
-    checkout = (root / ".git").exists() and (root / ".claude-plugin" / "marketplace.json").is_file()
-    laid = not checkout or bool(os.environ.get("AGENT_SKILLS_CHECKOUT"))
-    cache = Path.home() / ".claude" / "plugins" / "cache"
-    cached = sorted(
-        cache.glob("[!.]*/[!.]*/[!.]*/skills/omnigent-agents"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for folder in [
-        *([own.parent / "omnigent-agents"] if laid else []),
-        *(sorted(root.glob("[!.]*/skills/omnigent-agents")) if laid else []),
-        *cached,
-    ]:
-        if (folder / "scripts" / "omnigent_agent.py").is_file():
-            return folder / "scripts" / "omnigent_agent.py"
-    raise PinError("needs the `omnigent-agents` skill: install the package that ships it")
+    """The ``omnigent-agents`` script of the tree this script runs from, else Claude Code's cached copy when that tree
+    holds none (`_installed.py`)."""
+    folder = _resolver().found("omnigent-agents")
+    if folder is None or not (folder / "omnigent_agent.py").is_file():
+        raise PinError("needs the `omnigent-agents` skill: install the package that ships it")
+    return folder / "omnigent_agent.py"
 
 
 def lock_refs(repo: Path) -> dict[str, tuple[str, str]]:

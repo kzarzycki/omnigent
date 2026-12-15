@@ -1,4 +1,4 @@
-"""approvals.py: loop.md's gate may name steps, each recorded, published and reused by itself (#940)."""
+"""approvals.py: .gatekeeper.yml's gate may name steps, each recorded, published and reused by itself (#940)."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def test_gate_steps_are_read_from_the_policy_and_a_malformed_one_is_refused(
             "loop:\n  gate: mise run check\n  gate_steps:\n    - name: a\n      command: echo a\n      where: any\n"
         )
     )
-    with pytest.raises(approvals.Refused, match="sets both `gate` and `gate_steps`"):
+    with pytest.raises(approvals.Refused, match="sets both `checks.gate` and `checks.steps`"):
         approvals.gate_plan()
 
 
@@ -349,12 +349,12 @@ def test_a_pushed_record_carries_its_seconds_and_a_record_pushed_before_them_sti
     assert new is not None and (new["seconds"], new["slot_wait_seconds"]) == (1008, 1688)
 
 
-def stepped(*rows: tuple[str, str]) -> str:
-    """A policy whose `gate_steps` are these (name, where) rows, each running the fixture's step script as `lint`."""
+def stepped(lint: str, *rows: tuple[str, str]) -> str:
+    """A policy whose `checks.steps` are these (name, where) rows, each running `lint`, the fixture's step script."""
     return gatekeeper_md(
         "loop:\n  gate_steps:\n"
         + "".join(
-            f"    - name: {name}\n      command: {{lint}} {name}\n      where: {where}\n"
+            f"    - name: {name}\n      command: {lint} {name}\n      where: {where}\n"
             for name, where in rows
         )
     )
@@ -365,7 +365,7 @@ def test_a_lone_host_step_named_gate_is_a_step_left_in_a_cloud_session(
 ) -> None:
     """S1: a step named `gate` is a step, not the legacy gate: alone and `where: host`, a cloud `--record` leaves it
     and says so, rather than reading the missing pass as the one gate's."""
-    steps["set_policy"](stepped(("gate", "host")).replace("{lint}", steps["commands"]["lint"]))
+    steps["set_policy"](stepped(steps["commands"]["lint"], ("gate", "host")))
     monkeypatch.setenv("CLAUDE_CODE_REMOTE", "true")
     assert approvals.main(["local-ci", "--record"]) == 0
     assert steps["ran"]() == []
@@ -383,7 +383,7 @@ def test_steps_named_gate_or_alone_record_and_print_as_steps(
     monkeypatch.setattr(approvals, "comment", lambda _n, body: posted.append(body))
     lint = steps["commands"]["lint"]
     for rows in ((("gate", "any"), ("unit", "any")), (("only", "any"),)):
-        steps["set_policy"](stepped(*rows).replace("{lint}", lint))
+        steps["set_policy"](stepped(lint, *rows))
         capsys.readouterr()
         assert approvals.main(["local-ci", "--record"]) == 0
         out = capsys.readouterr().out

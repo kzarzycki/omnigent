@@ -33,3 +33,30 @@ def test_land_wait_on_a_queue_base_waits_for_the_prs_own_running_check_then_enqu
     monkeypatch.setattr(approvals.github.random, "randint", lambda low, high: 0)
     code, lines = queue["land"]("7", "--wait")
     assert (code, queue["enqueued"]) == (0, [(7, head)]), lines
+
+
+def test_land_wait_readies_a_draft_then_enqueues_it_once_its_check_is_green(
+    queue: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4335 (a): a draft the wait itself marked ready, whose check then turns green, is enqueued by a later round."""
+    head = queue["opened"](7)
+    queue["pulls"][7]["isDraft"] = True
+    qualify(queue, 7, None)
+
+    def nap(seconds: float) -> None:
+        qualify(queue, 7, "SUCCESS")
+        queue["checks"][head] = [
+            {
+                "name": "qualify",
+                "conclusion": "success",
+                "id": 1,
+                "html_url": "https://github.com/o/r/actions/runs/1/job/1",
+            }
+        ]
+
+    monkeypatch.setattr(approvals.time, "sleep", nap)
+    monkeypatch.setattr(approvals.github.random, "randint", lambda low, high: 0)
+    code, lines = queue["land"]("7", "--wait")
+    assert (code, queue["enqueued"]) == (0, [(7, head)]), lines
+    assert not queue["pulls"][7]["isDraft"]

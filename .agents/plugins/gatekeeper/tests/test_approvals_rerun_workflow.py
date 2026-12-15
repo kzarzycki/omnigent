@@ -26,7 +26,7 @@ Gate = tuple[dict[str, Any], list[tuple[int, str]]]
 MISSING = (
     "`levels.high.rerun` asks an independent rerun, but no workflow under .github/workflows runs"
     " `local-ci --record --rerun` (directly or through a mise task), so the rerun record can't come: add a rerun"
-    " workflow, or set `levels.high.rerun: false` in docs/agents/gatekeeper.md"
+    " workflow, or set `levels.high.rerun: false` in .gatekeeper.yml"
 )
 RERUN_FLOW = ".github/workflows/rerun.yml"
 STEP = "uv run scripts/approvals.py local-ci --record --rerun"

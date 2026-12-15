@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,7 @@ STEP = """import pathlib, sys
 name, runs = sys.argv[1], pathlib.Path(sys.argv[2])
 runs.open("a").write(name + "\\n")
 """
-POLICY = "docs/agents/gatekeeper.md"
+POLICY = ".gatekeeper.yml"
 # each step's paths: `lint` reads app.py, `apple` (a host step) ios/, and `unit` names none, so it reads the tree
 PATHS: dict[str, list[str] | None] = {"lint": ["app.py"], "unit": None, "apple": ["ios/**"]}
 WHERE = {"lint": "any", "unit": "any", "apple": "host"}
@@ -375,7 +376,7 @@ def test_gate_step_paths_must_be_a_list_of_globs(inputs: dict[str, Any]) -> None
             f"    - name: lint\n      command: echo lint\n      where: any\n      {written}\n"
         )
         (inputs["repo"] / POLICY).write_text(text)
-        with pytest.raises(approvals.Refused, match="gate_steps.paths"):
+        with pytest.raises(approvals.Refused, match="checks\\.steps\\.paths"):
             approvals.gate_plan()
 
 
@@ -464,6 +465,84 @@ def test_a_step_local_ci_reuses_by_its_inputs_is_one_gate_record_and_the_land_re
     assert approvals.reusable(head) is not None
 
 
+@pytest.mark.parametrize(
+    "argv", [["local-ci", "--record"], ["local-ci", "--record", "--step", "lint"]]
+)
+def test_a_pass_reused_by_its_inputs_is_published_as_a_record_of_the_heads_tree(
+    inputs: dict[str, Any], refs: dict[str, dict[str, Any]], argv: list[str]
+) -> None:
+    """#3749: a step reused by its inputs from another tree is pushed under the head's own tree, on the head, keeping
+    its inputs key and naming where it ran, so a host whose pushes reach origin only as the head tree's records (shipped
+    back by bundle) still leaves a record `gate-record` and `land` count, read by tree or by inputs key."""
+    assert approvals.main(["local-ci", "--record"]) == 0
+    first_head = inputs["head"]()
+    second = inputs["commit"]({"docs/readme.md": "# docs only\n"})
+    head, lint = inputs["head"](), inputs["commands"]["lint"]
+    assert approvals.main(argv) == 0
+    pushed = refs[approvals.record_name(second, lint)]
+    assert (pushed["tree"], pushed["head"]) == (second, head)
+    assert pushed["inputs"] == approvals.inputs_key(second, step("lint"))
+    assert pushed["reused_from"] == f"tree {inputs['first']} on {first_head}"
+    assert f"Reused from: tree {inputs['first']} on {first_head}" in approvals.record_message(
+        pushed
+    )
+    # origin holds only what reached it as the head tree's records: the first tree's are gone
+    for name in [name for name, found in refs.items() if found["tree"] != second]:
+        del refs[name]
+    for path in approvals.local_ci_dir().glob("*.json"):
+        path.unlink()
+    assert approvals.record_ref(second, lint, pushed["env"]) is not None
+    assert approvals.main(["gate-record", head, "--", *lint.split()]) == 0
+
+
+@pytest.mark.parametrize("drop_local", [False, True])
+def test_local_ci_reusing_the_whole_pass_by_inputs_publishes_each_step_under_the_heads_tree(
+    inputs: dict[str, Any], refs: dict[str, dict[str, Any]], drop_local: bool
+) -> None:
+    """#3749: with every step keyed by its inputs, a docs-only commit's `local-ci --record` reuses the whole pass
+    (reusable) and runs no step, and still pushes each step's record under the head's tree, from this clone's records
+    or, with them gone, from origin's alone (each `published` under the old tree's name)."""
+    inputs["set_paths"]({"lint": ["app.py"], "unit": ["app.py"], "apple": ["ios/**"]})
+    first, first_head = inputs["tree"](), inputs["head"]()
+    assert approvals.main(["local-ci", "--record"]) == 0
+    ran = len(inputs["ran"]())
+    second = inputs["commit"]({"docs/readme.md": "# docs only\n"})
+    head = inputs["head"]()
+    if drop_local:
+        for path in approvals.local_ci_dir().glob("*.json"):
+            path.unlink()
+    assert approvals.main(["local-ci", "--record"]) == 0
+    assert len(inputs["ran"]()) == ran
+    for name, command in inputs["commands"].items():
+        pushed = refs[approvals.record_name(second, command)]
+        assert (pushed["tree"], pushed["head"]) == (second, head), name
+        assert pushed["reused_from"] == f"tree {first} on {first_head}", name
+    for name in [name for name, found in refs.items() if found["tree"] != second]:
+        del refs[name]
+    for path in approvals.local_ci_dir().glob("*.json"):
+        path.unlink()
+    assert approvals.main(["gate-record", head]) == 0
+
+
+def test_a_reused_pass_is_not_pushed_over_the_heads_own_record_on_origin(
+    inputs: dict[str, Any], refs: dict[str, dict[str, Any]]
+) -> None:
+    """#3749: where origin already holds a pass of the step on the head's tree (another host's run), the pass reused
+    by its inputs from another tree is not pushed over it: that record is the head's, left as it is."""
+    assert approvals.main(["local-ci", "--record"]) == 0
+    second = inputs["commit"]({"docs/readme.md": "# docs only\n"})
+    lint = inputs["commands"]["lint"]
+    name = approvals.record_name(second, lint)
+    own = refs[approvals.record_name(inputs["first"], lint)] | {
+        "tree": second,
+        "head": inputs["head"](),
+        "time": "2026-01-01T00:00:00Z",
+    }
+    refs[name] = dict(own)
+    assert approvals.main(["local-ci", "--record", "--step", "lint"]) == 0
+    assert refs[name] == own
+
+
 def test_a_change_to_a_steps_inputs_ends_its_reuse_in_local_ci_gate_record_and_land(
     inputs: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -509,3 +588,253 @@ def test_local_records_are_shared_by_every_worktree_of_the_clone(
     assert approvals.main(["local-ci", "--record"]) == 0
     assert inputs["ran"]()[ran:] == []
     assert "Reused by tree" in capsys.readouterr().out
+
+
+def test_drop_records_keeps_inputs_keyed_records_while_inputs_match_and_prunes_once_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4162: `drop_records` keeps an inputs-keyed step record across landing and past RECORD_AGE while its declared
+    inputs still match origin/main, and prunes it once those declared inputs change."""
+    monkeypatch.setattr(approvals, "record_ref", RECORD_REF)
+    monkeypatch.setattr(approvals, "push_record", PUSH_RECORD)
+    from test_approvals import DROP_RECORDS, loop_gate_branches
+
+    monkeypatch.setattr(approvals, "drop_records", DROP_RECORDS)
+    monkeypatch.setattr(approvals, "open_heads", list)
+    monkeypatch.setattr(approvals, "default_branch", lambda: "main")
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    git_in(tmp_path, "init", "-q", "--bare", str(origin))
+    work.mkdir()
+    git_in(work, "init", "-q", "-b", "main")
+    git_in(work, "config", "user.email", "loop@example.com")
+    git_in(work, "config", "user.name", "loop")
+    git_in(work, "remote", "add", "origin", str(origin))
+    command = "true lint"
+    text = gatekeeper_md(
+        "checks:\n  steps:\n"
+        f"    - name: lint\n      command: {command}\n      where: any\n      paths: [app.py]\n"
+    )
+    monkeypatch.setattr(approvals, "project", lambda: (None, approvals.Policy(text)))
+    monkeypatch.chdir(work)
+
+    def commit(name: str, body: str) -> tuple[str, str]:
+        (work / name).write_text(body)
+        git_in(work, "add", "-A")
+        git_in(work, "commit", "-qm", name)
+        return git_in(work, "rev-parse", "HEAD").strip(), git_in(
+            work, "rev-parse", "HEAD^{tree}"
+        ).strip()
+
+    a_head, a_tree = commit("app.py", "value = 1\n")
+    git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    git_in(work, "fetch", "-q", "origin")
+    lint = approvals.gate_plan()[0]
+    key = approvals.inputs_key(a_tree, lint)
+    assert key is not None
+    # Backdate the record commit past 1-day RECORD_AGE but within 30-day INPUTS_RECORD_AGE
+    within_retention = int(time.time()) - approvals.RECORD_AGE - 3600
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{within_retention} +0000")
+    approvals.push_record(
+        {
+            "head": a_head,
+            "tree": a_tree,
+            "command": command,
+            "env": {},
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(within_retention)),
+            "inputs": key,
+        }
+    )
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    assert len(loop_gate_branches(origin)) == 1
+    # Landing a_head keeps the record while app.py on origin/main still has `key`
+    approvals.drop_records([a_head])
+    assert len(loop_gate_branches(origin)) == 1
+    # Unrelated change on origin/main keeps `key` unchanged: record is still kept even when stale by RECORD_AGE
+    b_head, _ = commit("docs.md", "# unrelated\n")
+    git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    git_in(work, "fetch", "-q", "origin")
+    approvals.drop_records([])
+    assert len(loop_gate_branches(origin)) == 1
+    # Branch an open PR whose tree differs from a_tree (extra doc) but still has app.py == value 1 (`key`)
+    git_in(work, "checkout", "-q", "-b", "open-pr", b_head)
+    open_head, _ = commit("notes.md", "open pr\n")
+    git_in(work, "checkout", "-q", "main")
+    # Changing app.py on origin/main changes main's key, but the open PR still needs `key`: kept
+    commit("app.py", "value = 2\n")
+    git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    git_in(work, "fetch", "-q", "origin")
+    monkeypatch.setattr(approvals, "open_heads", lambda: [open_head])
+    approvals.drop_records([a_head])
+    assert len(loop_gate_branches(origin)) == 1
+    # Once no open PR holds `key` either, drop_records prunes the stale record
+    monkeypatch.setattr(approvals, "open_heads", list)
+    approvals.drop_records([])
+    assert loop_gate_branches(origin) == set()
+
+
+def _make_drop_records_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str = "true lint"
+) -> tuple[Path, Path, str, str, str]:
+    """Set up a bare origin + working repo with one paths-declaring step and return (origin, work, head, tree, key)."""
+    monkeypatch.setattr(approvals, "record_ref", RECORD_REF)
+    monkeypatch.setattr(approvals, "push_record", PUSH_RECORD)
+    from test_approvals import DROP_RECORDS
+
+    monkeypatch.setattr(approvals, "drop_records", DROP_RECORDS)
+    monkeypatch.setattr(approvals, "open_heads", list)
+    monkeypatch.setattr(approvals, "default_branch", lambda: "main")
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    git_in(tmp_path, "init", "-q", "--bare", str(origin))
+    work.mkdir()
+    git_in(work, "init", "-q", "-b", "main")
+    git_in(work, "config", "user.email", "loop@example.com")
+    git_in(work, "config", "user.name", "loop")
+    git_in(work, "remote", "add", "origin", str(origin))
+    text = gatekeeper_md(
+        "checks:\n  steps:\n"
+        f"    - name: lint\n      command: {command}\n      where: any\n      paths: [app.py]\n"
+    )
+    monkeypatch.setattr(approvals, "project", lambda: (None, approvals.Policy(text)))
+    monkeypatch.chdir(work)
+    (work / "app.py").write_text("value = 1\n")
+    git_in(work, "add", "-A")
+    git_in(work, "commit", "-qm", "init")
+    head = git_in(work, "rev-parse", "HEAD").strip()
+    tree = git_in(work, "rev-parse", "HEAD^{tree}").strip()
+    git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    git_in(work, "fetch", "-q", "origin")
+    key = approvals.inputs_key(tree, approvals.gate_plan()[0])
+    assert key is not None
+    return origin, work, head, tree, key
+
+
+def _iso(ts: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def test_drop_records_fails_closed_when_origin_default_branch_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4176: when origin/<default_branch> cannot be read, live_input_keys returns None and drop_records deletes nothing."""
+    from test_approvals import loop_gate_branches
+
+    origin, work, a_head, a_tree, key = _make_drop_records_repo(tmp_path, monkeypatch)
+    approvals.push_record(
+        {
+            "head": a_head,
+            "tree": a_tree,
+            "command": "true lint",
+            "env": {},
+            "time": _iso(int(time.time())),
+            "inputs": key,
+        }
+    )
+    assert len(loop_gate_branches(origin)) == 1
+    # Remove the local tracking ref for origin/main so tree_of("origin/main") fails
+    git_in(work, "update-ref", "-d", "refs/remotes/origin/main")
+    assert approvals.live_input_keys(set()) is None
+    approvals.drop_records([a_head])
+    assert len(loop_gate_branches(origin)) == 1
+
+
+def test_drop_records_keeps_newest_per_step_inputs_and_prunes_superseded_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4176: among landed records sharing (step, inputs_key) within 30 days, only the newest is kept."""
+    from test_approvals import loop_gate_branches
+
+    origin, work, a_head, a_tree, key = _make_drop_records_repo(tmp_path, monkeypatch)
+    now = int(time.time())
+    older_ts = now - approvals.RECORD_AGE - 7200
+    newer_ts = now - approvals.RECORD_AGE - 3600
+    old_ref = approvals.push_record(
+        {
+            "head": a_head,
+            "tree": a_tree,
+            "command": "true lint",
+            "env": {},
+            "time": _iso(older_ts),
+            "inputs": key,
+        }
+    )
+    (work / "readme.md").write_text("unrelated\n")
+    git_in(work, "add", "-A")
+    git_in(work, "commit", "-qm", "readme")
+    b_head = git_in(work, "rev-parse", "HEAD").strip()
+    b_tree = git_in(work, "rev-parse", "HEAD^{tree}").strip()
+    git_in(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    git_in(work, "fetch", "-q", "origin")
+    new_ref = approvals.push_record(
+        {
+            "head": b_head,
+            "tree": b_tree,
+            "command": "true lint",
+            "env": {},
+            "time": _iso(newer_ts),
+            "inputs": key,
+        }
+    )
+    assert len(loop_gate_branches(origin)) == 2
+    approvals.drop_records([a_head, b_head])
+    remaining = loop_gate_branches(origin)
+    assert len(remaining) == 1
+    assert new_ref in remaining
+    assert old_ref not in remaining
+
+
+def test_drop_records_excludes_rerun_records_from_inputs_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4176: rerun records (LOOP_RERUN) are never kept by live_inputs and never supersede normal records."""
+    from test_approvals import loop_gate_branches
+
+    origin, _, a_head, a_tree, key = _make_drop_records_repo(tmp_path, monkeypatch)
+    now = int(time.time())
+    normal_ref = approvals.push_record(
+        {
+            "head": a_head,
+            "tree": a_tree,
+            "command": "true lint",
+            "env": {},
+            "time": _iso(now - approvals.RECORD_AGE - 3600),
+            "inputs": key,
+        }
+    )
+    rerun_ref = approvals.push_record(
+        {
+            "head": a_head,
+            "tree": a_tree,
+            "command": "true lint",
+            "env": {approvals.RERUN_VAR: "1"},
+            "time": _iso(now - 60),
+            "inputs": key,
+        }
+    )
+    assert len(loop_gate_branches(origin)) == 2
+    approvals.drop_records([a_head])
+    remaining = loop_gate_branches(origin)
+    assert remaining == {normal_ref}
+    assert rerun_ref not in remaining
+
+
+def test_drop_records_prunes_expired_inputs_records_past_30_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4176: an inputs-keyed record older than 30 days (INPUTS_RECORD_AGE) is pruned even if inputs still match."""
+    from test_approvals import loop_gate_branches
+
+    origin, _, a_head, a_tree, key = _make_drop_records_repo(tmp_path, monkeypatch)
+    expired_ts = int(time.time()) - approvals.INPUTS_RECORD_AGE - 3600
+    approvals.push_record(
+        {
+            "head": a_head,
+            "tree": a_tree,
+            "command": "true lint",
+            "env": {},
+            "time": _iso(expired_ts),
+            "inputs": key,
+        }
+    )
+    assert len(loop_gate_branches(origin)) == 1
+    approvals.drop_records([])
+    assert loop_gate_branches(origin) == set()
