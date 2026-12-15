@@ -12277,6 +12277,23 @@
             "title": "Data",
             "type": "object"
           },
+          "delivery": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queue_on_idle",
+                  "steer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "How a message reaches a session that is mid-turn. `\"steer\"` (the default for people) sends it now, folded into the running turn where the harness allows. `\"queue_on_idle\"` (the default for server-posted wakes) saves it durably and delivers it, in order, once the session's active turn settles, without touching that turn. An idle session gets the message immediately either way. Each dropped input posts one notice to the sender's parent session, or to the sender itself when it has no parent and is still alive, naming the first 200 characters, the target session and the reason.",
+            "title": "Delivery"
+          },
           "expires_at": {
             "anyOf": [
               {
@@ -12351,7 +12368,7 @@
               }
             ],
             "default": null,
-            "description": "Optional plan-entry ID limiting a user message to that workflow run. A superseded run is rejected with HTTP 409. Each dropped input posts one notice to the sender's parent session, or to the sender itself when it has no parent and is still alive, naming the first 200 characters, the target session and the reason.",
+            "description": "Optional plan-entry ID limiting a user message to that workflow run. A superseded run is rejected with HTTP 409.",
             "title": "Workflow Run Id"
           }
         },
@@ -16439,6 +16456,22 @@
             "title": "Data",
             "type": "object"
           },
+          "delivery": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queue_on_idle",
+                  "steer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Delivery"
+          },
           "expires_at": {
             "anyOf": [
               {
@@ -18523,6 +18556,11 @@
               }
             ],
             "title": "Model Override"
+          },
+          "queue_on_idle": {
+            "default": false,
+            "title": "Queue On Idle",
+            "type": "boolean"
           },
           "scheduled_run": {
             "anyOf": [
@@ -21201,7 +21239,7 @@
         "description": "The automation whose scheduled run started a workflow run.",
         "properties": {
           "id": {
-            "description": "The automation's ID, e.g. `\"0123456789abcdef0123456789abcdef\"`. # pragma: allowlist secret",
+            "description": "The automation's ID, e.g. `\"00000000000000000000000000000001\"`.",
             "title": "Id",
             "type": "string"
           },
