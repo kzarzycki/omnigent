@@ -2811,7 +2811,9 @@ async def _run_antigravity_auto_create(
     # Pinned so the cold-start's state-2 branch never reads the HOST's process
     # table: default False models restricted /proc (attribution impossible for
     # anyone), where the lone candidate really is ours.
-    monkeypatch.setattr(rpc_mod, "_can_attribute_any_agy_port", lambda: lsof_attributes_ports)
+    monkeypatch.setattr(
+        rpc_mod, "_can_attribute_any_agy_port", lambda *_a, **_k: lsof_attributes_ports
+    )
     monkeypatch.setattr(
         rpc_mod,
         "get_available_models",
