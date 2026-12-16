@@ -85,9 +85,13 @@ async def test_session_tool_refuses_non_identifier_before_http(
                 server_client=client,
             )
         else:
+            # sys_session_get_info refuses keys outside its schema (#3458).
+            query_args = (
+                {"session_id": identifier} if tool_name == "sys_session_get_info" else args
+            )
             result = await _execute_session_query_tool(
                 tool_name,
-                json.dumps(args),
+                json.dumps(query_args),
                 conversation_id="conv_parent",
                 server_client=client,
                 agent_spec=AgentSpec(spec_version=1, agent_session_sharing=SharePolicy.NON_PUBLIC),
