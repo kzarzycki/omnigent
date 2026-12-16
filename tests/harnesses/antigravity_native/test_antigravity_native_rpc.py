@@ -39,6 +39,7 @@ _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 @pytest.fixture(autouse=True)
 def isolated_rpc_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_RPC_PORT_OWNERS", OrderedDict())
+    monkeypatch.setattr(rpc, "_RPC_PORT_SCHEMES", OrderedDict(), raising=False)
 
 
 @pytest.fixture
@@ -878,7 +879,9 @@ def test_heartbeat_ok_rejects_non_loopback_url(monkeypatch: pytest.MonkeyPatch) 
     The sync probe shares the loopback guard, so a discovered port that ever
     resolved off-host is refused before the ``verify=False`` client is used.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme=None: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")
@@ -1987,7 +1990,9 @@ async def test_stream_agent_state_updates_rejects_non_loopback_url(
     resolved off-host must be refused, since ``verify=False`` would otherwise
     silently trust any cert.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme=None: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")
@@ -2386,7 +2391,7 @@ def test_resolve_pane_state_found_with_port(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda _pid: 300)
     monkeypatch.setattr(rpc, "discover_language_server_port", lambda _pid: 61000)
     state = rpc.resolve_pane_agy_rpc_port_state(Path("/tmp/agy/tmux.sock"), "main")
-    assert state == rpc.PaneAgyResolution(agy_found=True, port=61000)
+    assert state == rpc.PaneAgyResolution(agy_found=True, port=61000, agy_pid=300)
 
 
 def test_resolve_pane_state_found_without_port(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2399,7 +2404,7 @@ def test_resolve_pane_state_found_without_port(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda _pid: 300)
     monkeypatch.setattr(rpc, "discover_language_server_port", lambda _pid: None)
     state = rpc.resolve_pane_agy_rpc_port_state(Path("/tmp/agy/tmux.sock"), "main")
-    assert state == rpc.PaneAgyResolution(agy_found=True, port=None)
+    assert state == rpc.PaneAgyResolution(agy_found=True, port=None, agy_pid=300)
 
 
 def test_resolve_pane_state_no_agy_when_no_pane_pid(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2487,7 +2492,7 @@ def test_cold_start_port_falls_back_when_agy_found_but_no_port(
     )
     # Restricted /proc: lsof attributes NO port for ANY agy, so the missing port
     # really is an attribution limit rather than a still-booting agy.
-    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: False)
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda *_a, **_k: False)
     monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [52548])
     assert rpc.resolve_cold_start_agy_rpc_port(Path("/tmp/agy/tmux.sock"), "main") == 52548
 
@@ -2506,7 +2511,7 @@ def test_cold_start_port_fallback_is_reported_once_per_log(
         ]
     )
     monkeypatch.setattr(rpc, "resolve_pane_agy_rpc_port_state", lambda _sock, _tgt: next(states))
-    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: False)
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda *_a, **_k: False)
     monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [52548])
     socket = Path("/tmp/agy/tmux.sock")
     log = rpc.ColdStartPortLog()
@@ -2546,7 +2551,7 @@ def test_cold_start_port_keeps_polling_when_lsof_works_but_our_agy_has_no_port(
         lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=True, port=None),
     )
     # lsof is functional on this host: it attributes a port for the other agy.
-    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: True)
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda *_a, **_k: True)
     monkeypatch.setattr(
         rpc,
         "_candidate_agy_rpc_ports",
@@ -2572,7 +2577,7 @@ def test_cold_start_port_attributes_own_agy_via_bridge_dir_with_foreign_agy_runn
         "resolve_pane_agy_rpc_port_state",
         lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=True, port=None),
     )
-    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: True)
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda *_a, **_k: True)
     monkeypatch.setattr(rpc, "_agy_pids_for_bridge_dir", lambda _d: [])
     monkeypatch.setattr(rpc, "_bridge_dir_launch_log_ports", lambda _d: [41234])
     monkeypatch.setattr(
@@ -2618,7 +2623,7 @@ def test_cold_start_port_bridge_dir_without_own_agy_still_polls(
         "resolve_pane_agy_rpc_port_state",
         lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=True, port=None),
     )
-    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: True)
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda *_a, **_k: True)
     monkeypatch.setattr(rpc, "_agy_pids_for_bridge_dir", lambda _d: [])
     monkeypatch.setattr(rpc, "_bridge_dir_launch_log_ports", lambda _d: [])
     assert (
@@ -2909,3 +2914,126 @@ def test_resolve_language_server_port_prefers_newest_bridge_dir_pid_and_scopes_l
 
     assert rpc._agy_pids_for_bridge_dir(bridge_dir) == [newer_pid, older_pid]
     assert rpc.resolve_language_server_port(_CONVERSATION_ID, bridge_dir=bridge_dir) == 45373
+
+
+# ---------------------------------------------------------------------------
+# agy 1.5.31 (TLS connect-RPC) vs 1.5.32+ (plain HTTP only)
+# ---------------------------------------------------------------------------
+
+_LOG_PREFIX = "I0101 00:00:00.000000 1234 server.go:99] "
+_LOG_PID_LINE = _LOG_PREFIX + "Starting language server process with pid 4242"
+_LOG_HTTPS_LINE = (
+    _LOG_PREFIX + "Language server listening on random port at 41000 for HTTPS (gRPC)"
+)
+_LOG_HTTP_LINE = _LOG_PREFIX + "Language server listening on random port at 41001 for HTTP"
+_LOG_HTTP_ONLY_LINE = _LOG_PREFIX + "Language server listening on random port at 43000 for HTTP"
+
+
+def test_launch_log_agy_1531_prefers_https_port() -> None:
+    """agy 1.5.31 announces HTTPS (gRPC) and HTTP ports; the HTTPS one is used."""
+    for lines in (
+        [_LOG_PID_LINE, _LOG_HTTPS_LINE, _LOG_HTTP_LINE],
+        [_LOG_PID_LINE, _LOG_HTTP_LINE, _LOG_HTTPS_LINE],  # order must not matter
+    ):
+        assert rpc._parse_launch_log_rpc_endpoint(lines, expected_pid=4242) == (41000, "https")
+        assert rpc._parse_launch_log_https_port(lines, expected_pid=4242) == 41000
+
+
+def test_launch_log_agy_1532_uses_plain_http_port() -> None:
+    """agy 1.5.32+ announces only ``for HTTP``; that port is used over plain HTTP."""
+    lines = [_LOG_PID_LINE, _LOG_HTTP_ONLY_LINE]
+    assert rpc._parse_launch_log_rpc_endpoint(lines, expected_pid=4242) == (43000, "http")
+    assert rpc._parse_launch_log_rpc_endpoint(lines, expected_pid=999) is None  # wrong pid
+
+
+def test_heartbeat_and_later_rpc_use_https_on_agy_1531(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A TLS port answers over https; later requests keep using https."""
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.scheme)
+        return httpx.Response(200, json={"metadata": {"rootConversationId": _CONVERSATION_ID}})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    assert rpc._heartbeat_ok(52548) is True
+    assert rpc._rpc_url(52548, "Heartbeat").startswith("https://")
+    rpc._conversation_matches(52548, _CONVERSATION_ID)
+    assert seen and set(seen) == {"https"}
+
+
+def test_heartbeat_and_later_rpc_use_http_on_agy_1532(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain-HTTP-only port fails TLS, is validated over http, and stays on http."""
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.scheme)
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("tls handshake failed", request=request)
+        return httpx.Response(200, json={"metadata": {"rootConversationId": _CONVERSATION_ID}})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    assert rpc._heartbeat_ok(43000) is True
+    assert rpc._rpc_url(43000, "Heartbeat").startswith("http://")
+    seen.clear()
+    assert rpc._conversation_matches(43000, _CONVERSATION_ID) is True
+    assert seen == ["http"]
+
+
+def test_heartbeat_failure_forgets_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A port that stops answering on either scheme falls back to the https default."""
+    rpc._remember_port_scheme(43000, "http")
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(404)))
+    assert rpc._heartbeat_ok(43000) is False
+    assert rpc._rpc_url(43000, "Heartbeat").startswith("https://")
+
+
+def test_discovery_on_agy_1532_http_only_launch_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Launch-log discovery with a ``for HTTP``-only log resolves and dials over http."""
+    agy_dir = tmp_path / "agy"
+    agy_dir.mkdir(mode=0o700)
+    log = agy_dir / "agy.log"
+    log.write_text(_LOG_PID_LINE + "\n" + _LOG_HTTP_ONLY_LINE + "\n")
+    process = Mock(pid=4242, is_running=lambda: True, create_time=lambda: log.stat().st_mtime - 1)
+    process.cmdline = lambda: ["/bin/agy", f"--log-file={log}"]
+    monkeypatch.setattr(rpc.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(rpc, "_namespace_pid", lambda pid: 4242)
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("tls handshake failed", request=request)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    assert rpc.discover_language_server_port(4242) == 43000
+    assert rpc._rpc_url(43000, "GetAvailableModels").startswith("http://")
+
+
+def test_can_attribute_any_agy_port_excludes_own_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pane's own agy never counts as "another agy"; a real foreign one still does."""
+    monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [10, 20])
+    monkeypatch.setattr(rpc, "_pid_rpc_ports", lambda pid: {10: [43000], 20: []}[pid])
+    assert rpc._can_attribute_any_agy_port() is True
+    assert rpc._can_attribute_any_agy_port(exclude_pids={10}) is False
+    monkeypatch.setattr(rpc, "_pid_rpc_ports", lambda pid: {10: [43000], 20: [43010]}[pid])
+    assert rpc._can_attribute_any_agy_port(exclude_pids={10}) is True
+
+
+def test_cold_start_single_agy_does_not_poll_on_its_own_port(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A lone pane agy with an unreachable port must not log "another agy's port"."""
+    monkeypatch.setattr(
+        rpc,
+        "resolve_pane_agy_rpc_port_state",
+        lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=True, port=None, agy_pid=10),
+    )
+    monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [10])
+    monkeypatch.setattr(rpc, "_pid_rpc_ports", lambda pid: [43000])
+    monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [43000])
+    with caplog.at_level("INFO", logger=rpc.__name__):
+        port = rpc.resolve_cold_start_agy_rpc_port(Path("/tmp/agy/tmux.sock"), "main")
+    assert port == 43000
+    assert "another agy's port" not in caplog.text

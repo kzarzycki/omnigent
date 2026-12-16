@@ -63,12 +63,13 @@ import json
 import logging
 import os
 import re
+import ssl
 import stat
 import struct
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
@@ -201,15 +202,45 @@ def _assert_loopback_url(url: str) -> None:
     raise ValueError(f"refusing non-loopback connect-RPC URL (verify is disabled): {url!r}")
 
 
-def _rpc_url(port: int, method: str) -> str:
+# Scheme each probed connect-RPC port answers on. agy <= 1.5.31 serves connect-RPC
+# over TLS (``https``); agy >= 1.5.32 dropped the TLS listener and serves plain
+# ``http`` only. ``_heartbeat_ok`` (and the launch-log parser) record the scheme
+# a port was validated on; every later request to that port follows it. A port
+# with no entry is dialled as ``https`` (the pre-1.5.32 behaviour).
+_RPC_PORT_SCHEMES: OrderedDict[int, str] = OrderedDict()
+_RPC_PORT_SCHEMES_LOCK = threading.Lock()
+_MAX_RPC_PORT_SCHEMES = 256
+
+
+def _remember_port_scheme(port: int, scheme: str | None) -> None:
+    """Record (or, with ``None``, forget) the scheme a connect-RPC port answers on."""
+    with _RPC_PORT_SCHEMES_LOCK:
+        if scheme is None:
+            _RPC_PORT_SCHEMES.pop(port, None)
+            return
+        _RPC_PORT_SCHEMES[port] = scheme
+        _RPC_PORT_SCHEMES.move_to_end(port)
+        while len(_RPC_PORT_SCHEMES) > _MAX_RPC_PORT_SCHEMES:
+            _RPC_PORT_SCHEMES.popitem(last=False)
+
+
+def _port_scheme(port: int) -> str:
+    """Return the URL scheme to dial *port* with (``"https"`` unless it was seen as plain HTTP)."""
+    with _RPC_PORT_SCHEMES_LOCK:
+        return _RPC_PORT_SCHEMES.get(port, "https")
+
+
+def _rpc_url(port: int, method: str, scheme: str | None = None) -> str:
     """
     Build the connect-RPC URL for a LanguageServerService method.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param method: RPC method name, e.g. ``"SendAgentMessage"``.
-    :returns: Full ``https://127.0.0.1:<port>/<service>/<method>`` URL.
+    :param scheme: ``"https"`` or ``"http"``; defaults to the scheme the port was
+        validated on (``https`` when unknown).
+    :returns: Full ``<scheme>://127.0.0.1:<port>/<service>/<method>`` URL.
     """
-    return f"https://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
+    return f"{scheme or _port_scheme(port)}://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -235,8 +266,12 @@ def _namespace_pid(pid: int) -> int:
 
 
 _LAUNCH_LOG_PREFIX = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
-_LAUNCH_LOG_HTTPS_PORT_RE = re.compile(
-    _LAUNCH_LOG_PREFIX + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)"
+# agy <= 1.5.31 logs both "... for HTTPS (gRPC)" and "... for HTTP"; agy >= 1.5.32 logs only
+# "... for HTTP" (plain connect-RPC). The ``for HTTP`` alternative is anchored by the
+# end-of-line ``fullmatch``, so it cannot swallow the HTTPS line.
+_LAUNCH_LOG_PORT_RE = re.compile(
+    _LAUNCH_LOG_PREFIX
+    + r"Language server listening on random port at (\d+) for (HTTPS \(gRPC\)|HTTP)"
 )
 
 
@@ -245,7 +280,22 @@ def _parse_launch_log_https_port(
     *,
     expected_pid: int | None = None,
 ) -> int | None:
-    """Parse the HTTPS connect-RPC port from an ``agy`` launch log header."""
+    """Parse the connect-RPC port from an ``agy`` launch log header (see below)."""
+    parsed = _parse_launch_log_rpc_endpoint(lines, expected_pid=expected_pid)
+    return parsed[0] if parsed else None
+
+
+def _parse_launch_log_rpc_endpoint(
+    lines: list[str],
+    *,
+    expected_pid: int | None = None,
+) -> tuple[int, str] | None:
+    """
+    Parse the connect-RPC ``(port, scheme)`` from an ``agy`` launch log header.
+
+    The HTTPS (gRPC) port is preferred when the log announces one (agy 1.5.31); a
+    plain ``for HTTP`` port is used only when no HTTPS line is present (agy 1.5.32+).
+    """
     if not lines:
         return None
     if expected_pid is not None:
@@ -257,12 +307,19 @@ def _parse_launch_log_https_port(
         scan_lines = lines[1:]
     else:
         scan_lines = lines
+    http_port: int | None = None
     for line in scan_lines:
-        match = _LAUNCH_LOG_HTTPS_PORT_RE.fullmatch(line)
-        if match:
-            port = int(match[1])
-            return port if 0 < port < 65536 else None
-    return None
+        match = _LAUNCH_LOG_PORT_RE.fullmatch(line)
+        if not match:
+            continue
+        port = int(match[1])
+        if not 0 < port < 65536:
+            continue
+        if match[2] != "HTTP":
+            return port, "https"
+        if http_port is None:
+            http_port = port
+    return (http_port, "http") if http_port is not None else None
 
 
 def _read_private_launch_log_lines(
@@ -299,9 +356,10 @@ def _logged_rpc_ports(pid: int) -> list[int]:
         lines = _read_private_launch_log_lines(Path(filename), min_mtime=process.create_time())
         if lines is None:
             return []
-        port = _parse_launch_log_https_port(lines, expected_pid=_namespace_pid(pid))
-        if port is not None and process.is_running():
-            return [port]
+        parsed = _parse_launch_log_rpc_endpoint(lines, expected_pid=_namespace_pid(pid))
+        if parsed is not None and process.is_running():
+            _remember_port_scheme(parsed[0], parsed[1])
+            return [parsed[0]]
     except (OSError, psutil.Error):
         pass
     return []
@@ -599,26 +657,33 @@ def _heartbeat_ok(port: int) -> bool:
     """
     Return whether a port answers the connect-RPC ``Heartbeat`` with HTTP 200.
 
-    This is the canonical "is this the TLS connect-RPC port" probe: agy's lower
-    port returns 200 for ``Heartbeat {}``; the higher plain-HTTP port does not
-    (it 404s, or the TLS handshake fails). Any transport/TLS error counts as
-    "not it".
+    This is the canonical "is this the connect-RPC port" probe. ``https`` is tried
+    first (agy <= 1.5.31: the lower TLS port returns 200 for ``Heartbeat {}``, the
+    higher plain-HTTP port 404s), then plain ``http`` (agy >= 1.5.32, which serves
+    connect-RPC over plain HTTP only). The scheme that answers is remembered for the
+    port so every later request to it uses the same one. Any transport/TLS error
+    counts as "not it" for that scheme.
 
     :param port: Candidate loopback port, e.g. ``52548``.
-    :returns: ``True`` only when ``Heartbeat`` returns HTTP 200.
+    :returns: ``True`` only when ``Heartbeat`` returns HTTP 200 on some scheme.
     """
-    url = _rpc_url(port, _METHOD_HEARTBEAT)
-    _assert_loopback_url(url)
-    try:
-        with _sync_client(_PROBE_TIMEOUT_S) as client:
-            response = client.post(
-                url,
-                headers=_rpc_headers(port),
-                content=b"{}",
-            )
-    except httpx.HTTPError:
-        return False
-    return response.status_code == 200
+    for scheme in ("https", "http"):
+        url = _rpc_url(port, _METHOD_HEARTBEAT, scheme)
+        _assert_loopback_url(url)
+        try:
+            with _sync_client(_PROBE_TIMEOUT_S) as client:
+                response = client.post(
+                    url,
+                    headers=_rpc_headers(port),
+                    content=b"{}",
+                )
+        except (httpx.HTTPError, ssl.SSLError):
+            continue
+        if response.status_code == 200:
+            _remember_port_scheme(port, scheme)
+            return True
+    _remember_port_scheme(port, None)
+    return False
 
 
 def _conversation_matches(port: int, conversation_id: str) -> bool:
@@ -1498,10 +1563,12 @@ class PaneAgyResolution(NamedTuple):
     :param agy_found: Whether an agy process was found at/under the pane pid.
     :param port: That agy's validated connect-RPC port, or ``None`` when agy was
         found but its port is not yet resolvable (or no agy was found).
+    :param agy_pid: The pane's own agy pid when one was found, else ``None``.
     """
 
     agy_found: bool
     port: int | None
+    agy_pid: int | None = None
 
 
 def resolve_pane_agy_rpc_port_state(socket_path: Path, tmux_target: str) -> PaneAgyResolution:
@@ -1557,7 +1624,7 @@ def resolve_pane_agy_rpc_port_state(socket_path: Path, tmux_target: str) -> Pane
             agy_pid,
             port,
         )
-    return PaneAgyResolution(agy_found=True, port=port)
+    return PaneAgyResolution(agy_found=True, port=port, agy_pid=agy_pid)
 
 
 def resolve_pane_agy_rpc_port(socket_path: Path, tmux_target: str) -> int | None:
@@ -1665,7 +1732,8 @@ def resolve_cold_start_agy_rpc_port(
         #     agy simply has not bound its listener yet, ~250ms into its boot.
         #     Scanning here returns a FOREIGN agy and durably cross-binds this
         #     session, so keep polling instead.
-        if _can_attribute_any_agy_port():
+        own_pids = {resolution.agy_pid} if resolution.agy_pid is not None else set()
+        if _can_attribute_any_agy_port(exclude_pids=own_pids):
             _logger.info(
                 "agy cold-start: pane agy for target=%s has not bound its "
                 "connect-RPC port yet (another agy's port is attributable); polling rather than "
@@ -1724,9 +1792,9 @@ def _bridge_scoped_agy_rpc_port(bridge_dir: Path | None) -> int | None:
     return ports[0] if ports else None
 
 
-def _can_attribute_any_agy_port() -> bool:
+def _can_attribute_any_agy_port(exclude_pids: Collection[int] = ()) -> bool:
     """
-    Whether a listening port is attributable to ANY running agy process.
+    Whether a listening port is attributable to ANY OTHER running agy process.
 
     The discriminator for the cold-start's state 2. Attribution
     (:func:`_pid_listen_ports`) returning nothing for one agy is ambiguous — it
@@ -1737,11 +1805,15 @@ def _can_attribute_any_agy_port() -> bool:
     separates the two: if lsof can name a port for some agy, attribution works
     on this host, so a missing port means still-booting.
 
-    :returns: ``True`` when at least one running agy pid has an attributable
+    :param exclude_pids: Pids to skip — the pane's OWN agy. Its own port can be
+        "attributable" yet unreachable (e.g. agy 1.5.32+ bound plain HTTP before the
+        probe knew to dial it), which would otherwise report "another agy's port" and
+        make the cold-start poll forever.
+    :returns: ``True`` when at least one other running agy pid has an attributable
         loopback LISTEN port. ``False`` when no agy is running, or when no
         source can attribute a port to any of them.
     """
-    return any(_pid_rpc_ports(pid) for pid in _list_agy_pids())
+    return any(_pid_rpc_ports(pid) for pid in _list_agy_pids() if pid not in exclude_pids)
 
 
 def _pid_create_time(pid: int) -> float:
@@ -1835,7 +1907,8 @@ def _bridge_dir_launch_log_ports(bridge_dir: Path) -> list[int]:
             continue
         if lines is None:
             continue
-        port = _parse_launch_log_https_port(lines)
+        parsed = _parse_launch_log_rpc_endpoint(lines)
+        port = parsed[0] if parsed else None
         if port is not None and port not in seen and _heartbeat_ok(port):
             seen.add(port)
             ports.append(port)
