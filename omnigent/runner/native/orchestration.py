@@ -8082,7 +8082,12 @@ async def _cold_start_agy_conversation(
         # Scope to THIS session's pane agy (avoids binding a foreign agy on a
         # multi-agy host); falls back to the lowest validated candidate when no
         # local pane is reachable or the pane is not resolvable yet.
-        port = await asyncio.to_thread(resolve_cold_start_agy_rpc_port, tmux_socket, tmux_target)
+        port = await asyncio.to_thread(
+            resolve_cold_start_agy_rpc_port,
+            tmux_socket,
+            tmux_target,
+            bridge_dir=bridge_dir,
+        )
         if port is not None:
             try:
                 catalog = await asyncio.to_thread(get_available_models, port)

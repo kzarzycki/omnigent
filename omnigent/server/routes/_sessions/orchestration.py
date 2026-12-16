@@ -9202,7 +9202,7 @@ async def _ensure_native_terminal_ready(
                 "ensure_native_terminal": True,
                 "persist_resource_event": persist_resource_event,
             },
-            timeout=10.0,
+            timeout=_NATIVE_TERMINAL_ENSURE_TIMEOUT_S,
         )
 
     def _is_tunnel_loss(exc: httpx.HTTPError | ConnectionError) -> bool:
@@ -11659,6 +11659,11 @@ _RELAY_TELEMETRY_SCHEMA = "runner_stream_recovery.v1"
 # stalled and re-registers once it can (observed: 24 s). Hold the message that
 # long before failing it instead of discarding it on a drop the runner outlives.
 _NATIVE_TERMINAL_ENSURE_RECONNECT_GRACE_S: float = 30.0
+# Per-request budget for the runner's native-terminal ensure. It must exceed the
+# slowest legitimate cold start the runner finishes inside that request (agy's
+# connect-RPC port + model-catalog poll of 20 s plus a 4 s settle, then
+# StartCascade); a shorter budget answers 503 while a healthy launch completes.
+_NATIVE_TERMINAL_ENSURE_TIMEOUT_S: float = 45.0
 # Session statuses that mean a turn was in flight. A runner going away
 # only interrupts work in one of these states; from any other state the
 # departure is a benign disconnect, carried by liveness rather than a
