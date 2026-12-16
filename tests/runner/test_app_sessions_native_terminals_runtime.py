@@ -3512,7 +3512,7 @@ async def test_cold_start_agy_conversation_waits_for_model_readiness(
     monkeypatch.setattr(
         rpc_mod,
         "resolve_cold_start_agy_rpc_port",
-        lambda *_args: 52548,
+        lambda *_args, **_kw: 52548,
     )
 
     def _models(port: int) -> dict[str, object]:
@@ -3576,7 +3576,7 @@ async def test_cold_start_agy_conversation_model_timeout_keeps_placeholder(
     monkeypatch.setattr(
         rpc_mod,
         "resolve_cold_start_agy_rpc_port",
-        lambda *_args: 52548,
+        lambda *_args, **_kw: 52548,
     )
     monkeypatch.setattr(rpc_mod, "get_available_models", lambda _port: {"models": {}})
 
@@ -5579,7 +5579,7 @@ async def test_cold_start_agy_conversation_rejects_a_foreign_agy_cascade(
         ),
     )
 
-    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t: 34601)
+    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kw: 34601)
     monkeypatch.setattr(rpc_mod, "start_cascade", lambda _port, _cid, **_k: None)
     # The conversations dir stays EMPTY: the foreign agy wrote the .db into its
     # own Gemini dir, not ours.
@@ -5619,7 +5619,7 @@ async def test_cold_start_agy_conversation_accepts_a_locally_owned_cascade(
     convs = bridge_mod.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations"
     convs.mkdir(parents=True, exist_ok=True)
 
-    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t: 34601)
+    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kw: 34601)
     # StartCascade waits for a ready model catalog first; hand it one immediately
     # and collapse the settling delay so this test exercises only ownership.
     monkeypatch.setattr(
@@ -5673,7 +5673,7 @@ async def test_cold_start_agy_conversation_discards_phantom_when_reader_adopted_
     convs.mkdir(parents=True, exist_ok=True)
     adopted_id = "2a6a4a8b-69da-4b90-ab6f-1c9e4a7d3f22"
 
-    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t: 34601)
+    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kw: 34601)
     monkeypatch.setattr(
         rpc_mod,
         "get_available_models",

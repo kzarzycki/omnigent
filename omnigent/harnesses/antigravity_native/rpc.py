@@ -1589,6 +1589,7 @@ def resolve_cold_start_agy_rpc_port(
     tmux_target: str | None,
     *,
     log: ColdStartPortLog | None = None,
+    bridge_dir: Path | None = None,
 ) -> int | None:
     """
     Pick the connect-RPC port a cold-start should ``StartCascade`` onto.
@@ -1628,6 +1629,12 @@ def resolve_cold_start_agy_rpc_port(
     :param tmux_socket: This session's tmux socket path, or ``None`` when no local
         pane is reachable (remote runner).
     :param tmux_target: This session's tmux target, or ``None`` as above.
+    :param bridge_dir: This session's native bridge directory, when known. Its isolated
+        ``agy-home`` / ``agy-*.log`` identify THIS session's agy independently of the
+        host process table, so the port is attributed even while another agy runs
+        concurrently or a restricted ``/proc`` hides the pane subtree / listener
+        (see :func:`_bridge_scoped_agy_rpc_port`). Tried before the pane-state
+        fallbacks; ``None`` skips it.
     :param log: Shared across a caller's repeated attempts so the restricted-
         ``/proc`` candidate-scan fallback is logged at WARNING the first time it is
         actually taken and at DEBUG afterwards; ``None`` always warns.
@@ -1638,6 +1645,12 @@ def resolve_cold_start_agy_rpc_port(
         resolution = resolve_pane_agy_rpc_port_state(tmux_socket, tmux_target)
         if resolution.port is not None:
             return resolution.port  # state 1: our agy, scoped port
+        bridge_port = _bridge_scoped_agy_rpc_port(bridge_dir)
+        if bridge_port is not None:
+            # Our own isolated agy-home identifies our agy even when the pane
+            # subtree / listener cannot be attributed (restricted /proc) or a
+            # foreign agy is running: never a foreign bind, never a 20s stall.
+            return bridge_port
         if not resolution.agy_found:
             # state 3: our agy is not up yet (CLI early-poll). Keep polling — do
             # NOT fall back to candidates, where a foreign agy could be the only
@@ -1681,6 +1694,34 @@ def resolve_cold_start_agy_rpc_port(
             port,
         )
     return port
+
+
+def _bridge_scoped_agy_rpc_port(bridge_dir: Path | None) -> int | None:
+    """
+    Resolve THIS session's agy port from its own bridge dir (host-independent).
+
+    Each native session launches agy with an isolated ``--gemini_dir`` under
+    its bridge dir and a ``--log-file`` inside it, so an agy whose argv names
+    that dir, and the launch log it writes there, belong to this session alone.
+    Unlike the pane-subtree walk and listener attribution, this does not depend
+    on seeing other processes' sockets or on a readable process tree, and it can
+    never name a foreign agy.
+
+    :param bridge_dir: The session's bridge directory, or ``None``.
+    :returns: A Heartbeat-validated connect-RPC port, or ``None`` when not (yet)
+        resolvable.
+    """
+    if bridge_dir is None:
+        return None
+    try:
+        for pid in _agy_pids_for_bridge_dir(bridge_dir):
+            port = discover_language_server_port(pid)
+            if port is not None:
+                return port
+        ports = _bridge_dir_launch_log_ports(bridge_dir)
+    except OSError:
+        return None
+    return ports[0] if ports else None
 
 
 def _can_attribute_any_agy_port() -> bool:

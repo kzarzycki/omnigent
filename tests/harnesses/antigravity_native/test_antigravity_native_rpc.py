@@ -2557,6 +2557,78 @@ def test_cold_start_port_keeps_polling_when_lsof_works_but_our_agy_has_no_port(
     assert rpc.resolve_cold_start_agy_rpc_port(Path("/tmp/agy/tmux.sock"), "main") is None
 
 
+def test_cold_start_port_attributes_own_agy_via_bridge_dir_with_foreign_agy_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A concurrent foreign agy plus a restricted /proc must not stall our cold start.
+
+    The pane's agy is found but its listener cannot be attributed, and lsof CAN
+    attribute another agy's port (the old path polled the full window). Our own
+    isolated bridge dir names our agy's launch-log port, so it is used at once and
+    the candidate scan (which could hit the foreign agy) is never consulted.
+    """
+    monkeypatch.setattr(
+        rpc,
+        "resolve_pane_agy_rpc_port_state",
+        lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=True, port=None),
+    )
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: True)
+    monkeypatch.setattr(rpc, "_agy_pids_for_bridge_dir", lambda _d: [])
+    monkeypatch.setattr(rpc, "_bridge_dir_launch_log_ports", lambda _d: [41234])
+    monkeypatch.setattr(
+        rpc,
+        "_candidate_agy_rpc_ports",
+        lambda: (_ for _ in ()).throw(AssertionError("must not scan foreign candidates")),
+    )
+    assert (
+        rpc.resolve_cold_start_agy_rpc_port(
+            Path("/tmp/agy/tmux.sock"), "main", bridge_dir=tmp_path
+        )
+        == 41234
+    )
+
+
+def test_cold_start_port_bridge_dir_covers_unreadable_pane_subtree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Restricted /proc hides the pane subtree; our bridge-dir agy pid still resolves."""
+    monkeypatch.setattr(
+        rpc,
+        "resolve_pane_agy_rpc_port_state",
+        lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=False, port=None),
+    )
+    monkeypatch.setattr(rpc, "_agy_pids_for_bridge_dir", lambda _d: [777])
+    monkeypatch.setattr(
+        rpc, "discover_language_server_port", lambda pid: 42000 if pid == 777 else None
+    )
+    assert (
+        rpc.resolve_cold_start_agy_rpc_port(
+            Path("/tmp/agy/tmux.sock"), "main", bridge_dir=tmp_path
+        )
+        == 42000
+    )
+
+
+def test_cold_start_port_bridge_dir_without_own_agy_still_polls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No port from our bridge dir yet, foreign agy attributable: keep polling."""
+    monkeypatch.setattr(
+        rpc,
+        "resolve_pane_agy_rpc_port_state",
+        lambda _sock, _tgt: rpc.PaneAgyResolution(agy_found=True, port=None),
+    )
+    monkeypatch.setattr(rpc, "_can_attribute_any_agy_port", lambda: True)
+    monkeypatch.setattr(rpc, "_agy_pids_for_bridge_dir", lambda _d: [])
+    monkeypatch.setattr(rpc, "_bridge_dir_launch_log_ports", lambda _d: [])
+    assert (
+        rpc.resolve_cold_start_agy_rpc_port(
+            Path("/tmp/agy/tmux.sock"), "main", bridge_dir=tmp_path
+        )
+        is None
+    )
+
+
 def test_cold_start_port_no_pane_uses_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
     """No pane supplied (remote runner) → lowest candidate; pane resolver untouched."""
     monkeypatch.setattr(
