@@ -688,7 +688,14 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                         request.headers["Authorization"] = f"Bearer {token}"
                         yield request
                     return
-                raise httpx.RequestError("Databricks token refresh returned no token")
+                # Not a definitive decline: the factory may only be inside its
+                # discovery back-off (e.g. an adopted runner whose host bearer
+                # expired across a server restart). Nothing was sent yet, so
+                # re-run discovery once before failing the request.
+                if _retry_auth_discovery_now(self._factory):
+                    token = self._factory()
+                if not token:
+                    raise httpx.RequestError("Databricks token refresh returned no token")
             request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
         if self._factory is None:
@@ -751,6 +758,19 @@ def _call_factory_with_declined(
     if callable(snapshot):
         return cast("tuple[str | None, bool]", snapshot())
     return factory(), getattr(factory, "declined", False)
+
+
+def _retry_auth_discovery_now(factory: Callable[[], str | None]) -> bool:
+    """Skip a factory's credential-discovery back-off so the next call re-probes.
+
+    :param factory: Runner auth token factory.
+    :returns: ``True`` when the factory supports it and was reset.
+    """
+    retry = getattr(factory, "retry_discovery_now", None)
+    if not callable(retry):
+        return False
+    retry()
+    return True
 
 
 def _invalidate_auth_token_factory(factory: Callable[[], str | None]) -> bool:
@@ -919,6 +939,11 @@ class _InitialAuthTokenFactory:
             reset = getattr(self._fallback_factory, "reset_decline", None)
             if callable(reset):
                 reset()
+
+    def retry_discovery_now(self) -> None:
+        """Clear the discovery back-off so the next call re-probes for a credential."""
+        with self._lock:
+            self._retry_discovery_at = 0.0
 
     def invalidate(self) -> bool:
         """Invalidate the host bearer or the resolved fallback credential."""
