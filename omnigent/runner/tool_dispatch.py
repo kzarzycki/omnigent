@@ -7063,6 +7063,10 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+# The keys ``SysSessionGetInfoTool``'s schema declares (``additionalProperties: false``).
+_SESSION_GET_INFO_ARGS = frozenset({"session_id", "include_usage"})
+
+
 async def _session_get_info_via_rest(
     args: _JsonObject,
     conversation_id: str,
@@ -7072,7 +7076,7 @@ async def _session_get_info_via_rest(
     Return a session's metadata snapshot via ``GET /v1/sessions/{id}``.
 
     Resolves the target from ``args["session_id"]`` (falling back to the
-    caller's own ``conversation_id`` when omitted), fetches the session
+    caller's own ``conversation_id`` only when omitted or ``None``), fetches the session
     snapshot, and projects the metadata fields — status, title, agent
     binding, runner binding, host and its reported harness readiness,
     reasoning effort, effective model, the server-resolved permission mode,
@@ -7099,12 +7103,32 @@ async def _session_get_info_via_rest(
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
-    :returns: JSON metadata object, or a JSON error object.
+    :returns: JSON metadata object, or a JSON error object. Argument keys
+        outside the schema and an explicit empty or non-string
+        ``session_id`` are errors, never a silent fallback to the caller.
     """
-    raw_target = args.get("session_id") or conversation_id
+    unexpected = sorted(set(args) - _SESSION_GET_INFO_ARGS)
+    if unexpected:
+        return json.dumps(
+            {
+                "error": (
+                    "sys_session_get_info got unexpected argument(s): "
+                    f"{', '.join(unexpected)}; pass 'session_id' to target another "
+                    "session (or omit it to describe your own)"
+                )
+            }
+        )
+    raw_target = args.get("session_id")
+    if raw_target is None:
+        raw_target = conversation_id
     if not isinstance(raw_target, str) or not raw_target:
         return json.dumps(
-            {"error": "sys_session_get_info requires a non-empty 'session_id' string"}
+            {
+                "error": (
+                    "sys_session_get_info requires a non-empty 'session_id' string "
+                    "(or omit 'session_id' to describe your own session)"
+                )
+            }
         )
     include_usage = args.get("include_usage") is True
     try:
