@@ -3069,6 +3069,11 @@ def main() -> None:
     set_client_component("runner")
 
     configure_process_logging("runner", force=True)
+    # A runner kept alive across an in-place package upgrade can lose the CA bundle
+    # file it started with; keep TLS verifying against the same roots from memory.
+    from omnigent.util.tls import install_ca_bundle_resilience
+
+    install_ca_bundle_resilience()
     _install_crash_logging()
     _maybe_prewarm_ambient_detection()
     try:
