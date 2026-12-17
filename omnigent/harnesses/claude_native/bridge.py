@@ -726,6 +726,11 @@ def validate_claude_hook_interpreter_compatibility(
 # Code of the turn error a prompt-readiness timeout reports. The runner reads it
 # to recycle the reaped terminal and resend the message once.
 CLAUDE_PROMPT_TIMEOUT_CODE = "claude_prompt_timeout"
+# Code of the same timeout while its pane is kept alive: a pane mid-tool-call has no
+# prompt to type into yet, so the runner resends later instead of recycling it.
+CLAUDE_PROMPT_BUSY_CODE = "claude_prompt_busy"
+# Prompt timeouts per terminal that leave its pane alive before the next one reaps it.
+CLAUDE_PROMPT_BUSY_KEEPS = 4
 
 
 class ClaudePromptTimeout(RuntimeError):

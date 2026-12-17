@@ -15,6 +15,8 @@ from pathlib import Path
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_PROMPT_BUSY_CODE,
+    CLAUDE_PROMPT_BUSY_KEEPS,
     CLAUDE_PROMPT_TIMEOUT_CODE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
@@ -85,6 +87,10 @@ _STALE_SESSION_MESSAGE = (
 # Report the result before the server's 600 s pending-input lifetime ends.
 _MESSAGE_HOLD_S = 8 * 60.0
 _MESSAGE_HOLD_POLL_S = 1.0
+# Prompt-readiness timeouts per bridge dir whose pane was kept alive, so a busy pane is not
+# killed mid-tool-call; cleared when a message is delivered.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by bridge dir
+_kept_prompt_timeouts: dict[str, int] = {}
 # How often a message held for the input box asks Claude Code to repaint it.
 _INPUT_BOX_REPAINT_INTERVAL_S = 10.0
 
@@ -462,6 +468,7 @@ class ClaudeNativeExecutor(Executor):
                 while True:
                     try:
                         await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
+                        _kept_prompt_timeouts.pop(str(self._bridge_dir), None)
                         break
                     except (
                         ClaudeUserPromptPending,
@@ -499,6 +506,18 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: prompt delivery to harness timed out",
                 extra={"session_id": self._request_session_id},
             )
+            key = str(self._bridge_dir)
+            kept = _kept_prompt_timeouts.get(key, 0)
+            if kept < CLAUDE_PROMPT_BUSY_KEEPS:
+                # The pane is alive, most likely mid-tool-call with no prompt drawn yet:
+                # closing it would kill that work. Leave it and let the runner resend later.
+                _kept_prompt_timeouts[key] = kept + 1
+                yield ExecutorError(
+                    message=describe_exception(exc),
+                    code=CLAUDE_PROMPT_BUSY_CODE,
+                    undelivered=True,
+                )
+                return
             # The pane is still alive here: this turn's error reports the close,
             # so the runner must not also report the pane's exit as a failure.
             cleanup_error = self._reap_failed_turn(expected_close=True)
