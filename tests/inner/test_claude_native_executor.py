@@ -18,6 +18,9 @@ import pytest
 
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native.bridge import (
+    CLAUDE_PROMPT_BUSY_CODE,
+    CLAUDE_PROMPT_BUSY_KEEPS,
+    CLAUDE_PROMPT_TIMEOUT_CODE,
     REQUEST_SESSION_ID_ENV_VAR,
     ClaudeInputBoxOccupied,
     ClaudePromptTimeout,
@@ -1755,12 +1758,19 @@ async def test_a_routed_first_message_switches_the_model_exactly_once(
     assert events == [TurnComplete(response=None)]
 
 
+@pytest.fixture(autouse=True)
+def _no_busy_keeps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test with a clean keep ledger and no keeps, so a timeout reaps at once."""
+    monkeypatch.setattr(claude_native_executor, "_kept_prompt_timeouts", {})
+    monkeypatch.setattr(claude_native_executor, "CLAUDE_PROMPT_BUSY_KEEPS", 0)
+
+
 @pytest.mark.asyncio
 async def test_run_turn_reaps_tmux_before_reporting_prompt_timeout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A readiness timeout cannot leave a failed turn's pane alive."""
+    """A readiness timeout cannot leave a failed turn's pane alive once its keeps are spent."""
     bridge_dir = tmp_path / "bridge"
     killed: list[Path] = []
 
@@ -1829,6 +1839,67 @@ async def test_run_turn_marks_its_timeout_reap_as_an_expected_close(
 
     assert kill_flags == [True]
     assert isinstance(events[0], ExecutorError)
+
+
+@pytest.mark.asyncio
+async def test_run_turn_keeps_a_live_pane_on_the_first_prompt_timeouts_then_reaps_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A pane mid-tool-call is not killed by a readiness timeout, until the keeps run out."""
+    bridge_dir = tmp_path / "bridge"
+    killed: list[Path] = []
+    monkeypatch.setattr(
+        claude_native_executor, "CLAUDE_PROMPT_BUSY_KEEPS", CLAUDE_PROMPT_BUSY_KEEPS
+    )
+
+    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise ClaudePromptTimeout("terminal did not become ready")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "kill_session",
+        lambda bridge_dir_arg, *, timeout_s, expected_close=False: killed.append(bridge_dir_arg),
+    )
+
+    codes = []
+    for _ in range(CLAUDE_PROMPT_BUSY_KEEPS + 1):
+        events = [
+            event
+            async for event in ClaudeNativeExecutor(bridge_dir).run_turn(
+                messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+            )
+        ]
+        assert isinstance(events[0], ExecutorError)
+        assert events[0].undelivered
+        codes.append(events[0].code)
+        if len(codes) <= CLAUDE_PROMPT_BUSY_KEEPS:
+            assert killed == []
+
+    assert codes == [CLAUDE_PROMPT_BUSY_CODE] * CLAUDE_PROMPT_BUSY_KEEPS + [
+        CLAUDE_PROMPT_TIMEOUT_CODE
+    ]
+    assert killed == [bridge_dir]
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_message_clears_the_kept_prompt_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Once the pane takes a message, the next stall starts its keeps afresh."""
+    bridge_dir = tmp_path / "bridge"
+    monkeypatch.setitem(claude_native_executor._kept_prompt_timeouts, str(bridge_dir), 2)
+    monkeypatch.setattr(
+        claude_native_executor, "inject_user_message", lambda *args, **kwargs: None
+    )
+    async for _ in ClaudeNativeExecutor(bridge_dir).run_turn(
+        messages=[{"role": "user", "content": "hi"}], tools=[], system_prompt=""
+    ):
+        pass
+    assert str(bridge_dir) not in claude_native_executor._kept_prompt_timeouts
 
 
 @pytest.mark.asyncio
