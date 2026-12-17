@@ -196,8 +196,15 @@ def install_ca_bundle_resilience() -> None:
         except ImportError:
             certifi = None  # type: ignore[assignment]
         _capture_ca_pem()
-        _original_load_verify_locations = ssl.SSLContext.load_verify_locations
-        ssl.SSLContext.load_verify_locations = _resilient_load_verify_locations  # type: ignore[method-assign,assignment]
+        current = ssl.SSLContext.load_verify_locations
+        if current is not _resilient_load_verify_locations:
+            _original_load_verify_locations = current
+            ssl.SSLContext.load_verify_locations = _resilient_load_verify_locations  # type: ignore[method-assign,assignment]
+        elif _original_load_verify_locations is None:
+            # Already wrapped but the real original is unknown: wrapping again (or
+            # capturing the wrapper as the original) would recurse forever, so leave
+            # the existing wrapper in place.
+            logger.debug("load_verify_locations already wrapped; original unknown")
         if certifi is not None:
             certifi.where = _resilient_certifi_where
         _installed = True
