@@ -89,10 +89,28 @@ describe("ComposerContextRing", () => {
   });
 
   describe("autocompaction window", () => {
+    it("words the tooltip as used of the autocompact limit, never a countdown", async () => {
+      const user = userEvent.setup();
+      renderCompactionRing(300_000, 300_000, 4_700);
+      await user.tab();
+      expect(await screen.findByText("2% of autocompact limit")).toBeInTheDocument();
+      expect(screen.getByText("4.7K / 300K tokens used (autocompact at 300K)")).toBeInTheDocument();
+      expect(screen.queryByText(/to autocompact/)).not.toBeInTheDocument();
+    });
+
+    it("shows the model window directly when no compaction window is given", async () => {
+      const user = userEvent.setup();
+      renderCompactionRing(1_000_000, null, 20_000);
+      await user.tab();
+      expect(await screen.findByText("2% context used")).toBeInTheDocument();
+      expect(screen.queryByText(/autocompact/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Click to measure/)).not.toBeInTheDocument();
+    });
+
     it("measures against the compaction window by default, for any harness", () => {
       // Claude 1M window compacting at 800K: 400K used is 50% of the way, 40% of the model.
       renderCompactionRing(1_000_000, 800_000, 400_000);
-      expect(screen.getByLabelText("50% of the way to autocompact")).toBeInTheDocument();
+      expect(screen.getByLabelText("50% of autocompact limit used")).toBeInTheDocument();
       expect(screen.getByTestId("composer-context-ring")).toHaveAttribute(
         "data-basis",
         "compaction",
@@ -103,8 +121,8 @@ describe("ComposerContextRing", () => {
       const user = userEvent.setup();
       renderCompactionRing(1_000_000, 800_000, 400_000);
       await user.tab();
-      expect(await screen.findByText("50% to autocompact")).toBeInTheDocument();
-      expect(screen.getByText("400K / 800K tokens to autocompact")).toBeInTheDocument();
+      expect(await screen.findByText("50% of autocompact limit")).toBeInTheDocument();
+      expect(screen.getByText("400K / 800K tokens used (autocompact at 800K)")).toBeInTheDocument();
       expect(screen.getByTestId("composer-context-ring-secondary-window")).toHaveTextContent(
         "Model window: 1M tokens (40% used)",
       );
@@ -118,7 +136,7 @@ describe("ComposerContextRing", () => {
       expect(await screen.findByText("40% context used")).toBeInTheDocument();
       expect(screen.getByText("400K / 1M tokens")).toBeInTheDocument();
       expect(screen.getByTestId("composer-context-ring-secondary-window")).toHaveTextContent(
-        "Autocompact window: 800K tokens (50% to autocompact)",
+        "Autocompact window: 800K tokens (50% used)",
       );
     });
 
@@ -138,7 +156,7 @@ describe("ComposerContextRing", () => {
 
     it("renders from the compaction window alone when the model window is unknown", () => {
       renderCompactionRing(null, 800, 400);
-      expect(screen.getByLabelText("50% of the way to autocompact")).toBeInTheDocument();
+      expect(screen.getByLabelText("50% of autocompact limit used")).toBeInTheDocument();
     });
 
     it("honours a persisted switch to the model window", () => {
@@ -153,13 +171,13 @@ describe("ComposerContextRing", () => {
       await user.click(screen.getByTestId("composer-context-ring"));
       expect(screen.getByLabelText("40% of context used")).toBeInTheDocument();
       await user.click(screen.getByTestId("composer-context-ring"));
-      expect(screen.getByLabelText("50% of the way to autocompact")).toBeInTheDocument();
+      expect(screen.getByLabelText("50% of autocompact limit used")).toBeInTheDocument();
     });
 
     it("clamps usage past the compaction window to 100% while the model window stays honest", async () => {
       const user = userEvent.setup();
       renderCompactionRing(1_000_000, 800_000, 900_000);
-      expect(screen.getByLabelText("100% of the way to autocompact")).toBeInTheDocument();
+      expect(screen.getByLabelText("100% of autocompact limit used")).toBeInTheDocument();
       await user.tab();
       expect(screen.getByTestId("composer-context-ring-secondary-window")).toHaveTextContent(
         "(90% used)",

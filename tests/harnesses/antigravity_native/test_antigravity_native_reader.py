@@ -2718,6 +2718,39 @@ async def test_planner_done_emits_session_usage(
 
 
 @pytest.mark.asyncio
+async def test_planner_done_context_tokens_include_cache_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """Context fill is uncached input plus cache reads, matching claude-native."""
+    frames = [
+        _frame(
+            [
+                _planner_with_model_usage(
+                    step_index=2,
+                    input_tokens="4000",
+                    output_tokens="10",
+                    cache_read_tokens="250000",
+                    model_enum="MODEL_PLACEHOLDER_M20",
+                ),
+            ]
+        )
+    ]
+    sink = _PostSink()
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    posts = [d for et, d in sink.posts if et == "external_session_usage"]
+    assert [d["context_tokens"] for d in posts] == [254000]
+
+
+@pytest.mark.asyncio
 async def test_planner_done_reports_context_fill_for_the_web_ring(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
