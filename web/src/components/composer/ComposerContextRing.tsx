@@ -96,7 +96,7 @@ export function ComposerContextRing({
   const canToggle =
     contextWindow != null && contextWindow > 0 && compactionWindow != null && compactionWindow > 0;
   const label = toCompaction
-    ? `${fill.percent}% of the way to autocompact`
+    ? `${fill.percent}% of autocompact limit used`
     : `${fill.percent}% of context used`;
 
   return (
@@ -139,11 +139,11 @@ export function ComposerContextRing({
       </TooltipTrigger>
       <TooltipContent side="top" className="flex-col items-start gap-0 px-3 py-2 text-left text-sm">
         <p className="tabular-nums text-ui leading-tight">
-          {toCompaction ? `${fill.percent}% to autocompact` : `${fill.percent}% context used`}
+          {toCompaction ? `${fill.percent}% of autocompact limit` : `${fill.percent}% context used`}
         </p>
         <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
           {formatTokenCount(tokensUsed)} / {formatTokenCount(fill.denominator)} tokens
-          {toCompaction ? " to autocompact" : ""}
+          {toCompaction ? ` used (autocompact at ${formatTokenCount(fill.denominator)})` : ""}
         </p>
         {/* The other window, so both denominators are always visible. */}
         {toCompaction && contextWindow != null && contextWindow > 0 && (
@@ -160,7 +160,7 @@ export function ComposerContextRing({
             className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground"
           >
             Autocompact window: {formatTokenCount(compactionWindow)} tokens (
-            {fill.compactionPercent}% to autocompact)
+            {fill.compactionPercent}% used)
           </p>
         )}
         {canToggle && (

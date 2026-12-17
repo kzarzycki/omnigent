@@ -284,6 +284,7 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
+import { harnessSupportsAutocompact } from "@/lib/autocompactSupport";
 import { useComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
@@ -4698,7 +4699,9 @@ function ComposerImpl(
               </div>
               <ComposerContextRing
                 contextWindow={composerContextWindow}
-                compactionWindow={composerCompactionWindow}
+                compactionWindow={
+                  harnessSupportsAutocompact(sessionHarness) ? composerCompactionWindow : null
+                }
                 tokensUsed={composerTokensUsed}
               />
             </div>
