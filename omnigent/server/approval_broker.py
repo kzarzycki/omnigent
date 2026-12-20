@@ -130,19 +130,6 @@ def _resolve_future(future: asyncio.Future[ApprovalDecision], decision: Approval
         )
 
 
-def _fail_future(future: asyncio.Future[ApprovalDecision], exc: BaseException) -> None:
-    loop = future.get_loop()
-    try:
-        running = asyncio.get_running_loop()
-    except RuntimeError:
-        running = None
-    if running is loop:
-        if not future.done():
-            future.set_exception(exc)
-    elif not loop.is_closed():
-        loop.call_soon_threadsafe(lambda: future.set_exception(exc) if not future.done() else None)
-
-
 @dataclass(frozen=True)
 class ApprovalDecision:
     """Outcome returned to an enforcement point awaiting broker resolution."""
@@ -1174,9 +1161,26 @@ class ApprovalBroker:
             raise _conflict_for_state(state)
         if self._pending.get(req.id) is not req:
             raise _conflict_for_state("timed_out")
+        # The request stays in _pending until _settle records its decision: the approve and deny
+        # routes run in a worker thread, and a wait call in between must still find it (#3490).
         req.state = new_state
-        self._pending.pop(req.id, None)
-        self._record_resolved_locked(req.id, user_id, new_state)
+
+    def _settle(
+        self,
+        req: PendingApprovalRequest,
+        *,
+        user_id: str,
+        state: RequestState,
+        decision: ApprovalDecision,
+    ) -> None:
+        """Record a transitioned request's decision, drop it from _pending, wake its waiters."""
+        with self._lock:
+            if self._pending.get(req.id) is req:
+                self._pending.pop(req.id)
+            self._record_resolved_locked(
+                req.id, user_id, state, host_id=req.host_id, decision=decision
+            )
+        _resolve_future(req.future, decision)
 
     def _resolve_scope_value(self, req: PendingApprovalRequest, scope: ScopeType) -> str | None:
         if scope == "session":
@@ -1643,20 +1647,26 @@ class ApprovalBroker:
                 },
                 now=now,
             )
-        except BaseException as exc:
-            _fail_future(req.future, exc)
+        except BaseException:
+            # Fail closed with a final answer, so a waiter neither hangs on "pending" nor gets 404.
+            self._settle(
+                req,
+                user_id=user_id,
+                state="denied",
+                decision=ApprovalDecision(
+                    approved=False,
+                    status="denied",
+                    reason="Approval failed: the grant could not be recorded",
+                ),
+            )
             raise
 
-        decision = ApprovalDecision(
-            approved=True,
-            status="approved",
-            grant=stored_grant,
+        self._settle(
+            req,
+            user_id=user_id,
+            state="approved",
+            decision=ApprovalDecision(approved=True, status="approved", grant=stored_grant),
         )
-        with self._lock:
-            self._record_resolved_locked(
-                req.id, user_id, "approved", host_id=req.host_id, decision=decision
-            )
-        _resolve_future(req.future, decision)
         return stored_grant
 
     def deny(
@@ -1668,6 +1678,7 @@ class ApprovalBroker:
             self._transition_pending_locked(req, user_id=user_id, new_state="denied")
         now = self.now()
         message = (reason or "").strip() or "Denied by owner"
+        decision = ApprovalDecision(approved=False, status="denied", reason=message)
         try:
             self.store.append_audit_event(
                 user_id=user_id,
@@ -1681,22 +1692,12 @@ class ApprovalBroker:
                 detail={"reason": message[:512]},
                 now=now,
             )
-        except BaseException as exc:
-            _fail_future(req.future, exc)
-            raise
-        decision = ApprovalDecision(
-            approved=False,
-            status="denied",
-            reason=message,
-        )
-        with self._lock:
-            self._record_resolved_locked(
-                req.id, user_id, "denied", host_id=req.host_id, decision=decision
-            )
-        if req.action_kind == EGRESS_ACTION_KIND:
-            with self._lock:
-                self._remember_egress_denial_locked(req)
-        _resolve_future(req.future, decision)
+        finally:
+            # The owner denied: that stands even when the audit write fails.
+            if req.action_kind == EGRESS_ACTION_KIND:
+                with self._lock:
+                    self._remember_egress_denial_locked(req)
+            self._settle(req, user_id=user_id, state="denied", decision=decision)
         return req
 
     def _remember_egress_denial_locked(self, req: PendingApprovalRequest) -> None:
