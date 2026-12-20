@@ -38,12 +38,29 @@ def _id(n: int) -> str:
     return f"{n:032x}"
 
 
+class _RunningSessions:
+    """A conversation store that only knows which sessions run on which host."""
+
+    def __init__(self) -> None:
+        self.by_host: dict[str, int] = {}
+
+    def list_unarchived_host_running_sessions(
+        self, host_ids: list[str], *, extra_session_ids: object = ()
+    ) -> list[tuple[str, str, str, str | None]]:
+        return [
+            (f"s{i}-{host_id}", f"s{i}-{host_id}", host_id, "running")
+            for host_id in host_ids
+            for i in range(self.by_host.get(host_id, 0))
+        ]
+
+
 class _World:
     """Real host rows and registry, with a helper to add hosts of every kind."""
 
     def __init__(self, db_uri: str) -> None:
         self.store = HostStore(db_uri)
         self.registry = HostRegistry()
+        self.sessions = _RunningSessions()
 
     def add(
         self,
@@ -53,6 +70,8 @@ class _World:
         caps: list[str] | None = None,
         placement: str | None = "auto",
         max_load: float | None = None,
+        max_running: int | None = None,
+        running: int = 0,
         load: float | None = None,
         online: bool = True,
         sandbox: str | None = None,
@@ -73,9 +92,11 @@ class _World:
                 host_capabilities=caps,
                 placement=placement,
                 max_load=max_load,
+                max_running_sessions=max_running,
             ),
             owner=owner,
         )
+        self.sessions.by_host[host_id] = running
         if not online:
             # The tunnel stays registered: only the row says offline.
             self.store.set_offline(host_id)
@@ -100,6 +121,7 @@ class _World:
             user_id=user_id,
             host_store=self.store,
             host_registry=self.registry,
+            conversation_store=self.sessions,
         )
 
 
@@ -184,6 +206,16 @@ async def test_hosts_at_or_above_max_load_are_skipped(
     assert await world.pick(["os:macos"]) == (busy if eligible else spare)
 
 
+@pytest.mark.parametrize(("running", "eligible"), [(1, True), (2, False), (5, False)])
+async def test_hosts_at_or_above_max_running_sessions_are_skipped(
+    world: _World, running: int, eligible: bool
+) -> None:
+    full = world.add(1, caps=_MAC, max_running=2, running=running, load=0.0)
+    spare = world.add(2, caps=_MAC, running=9, load=9.0)
+
+    assert await world.pick(["os:macos"]) == (full if eligible else spare)
+
+
 async def test_another_users_host_is_never_picked(world: _World) -> None:
     world.add(1, owner="bob", caps=_MAC, load=0.0)
     mine = world.add(2, owner="alice", caps=_MAC, load=8.0)
@@ -206,6 +238,25 @@ async def test_a_named_host_at_or_above_max_load_is_refused(world: _World, load:
 
     assert refusal.status_code == 422
     assert "max_load" in refusal.detail
+
+
+@pytest.mark.parametrize("running", [2, 4])
+async def test_a_named_host_at_or_above_max_running_sessions_is_refused(
+    world: _World, running: int
+) -> None:
+    host = world.add(1, caps=_MAC, placement="manual", max_running=2, running=running)
+
+    refusal = await _refusal(world.pick(_MAC, host_id=host))
+
+    assert refusal.status_code == 422
+    assert "max_running_sessions" in refusal.detail
+    assert f"running {running}" in refusal.detail
+
+
+async def test_a_named_host_below_max_running_sessions_is_accepted(world: _World) -> None:
+    host = world.add(1, caps=_MAC, placement="manual", max_running=2, running=1)
+
+    assert await world.pick(_MAC, host_id=host) == host
 
 
 @pytest.mark.parametrize(("max_load", "load"), [(2.0, 1.5), (None, 50.0), (2.0, None)])

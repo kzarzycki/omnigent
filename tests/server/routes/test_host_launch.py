@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from omnigent import debug_logging
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host_capabilities import HostPlacement
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -48,15 +49,25 @@ class _FakeHostStore:
 @dataclass
 class _FakeHostRegistry:
     conns: dict[str, object] = field(default_factory=dict)
+    placements: dict[str, HostPlacement] = field(default_factory=dict)
 
     def get(self, host_id: str) -> object | None:
         return self.conns.get(host_id)
+
+    def host_placement(self, host_id: str) -> HostPlacement:
+        return self.placements.get(host_id, HostPlacement())
 
 
 @dataclass
 class _FakeConversationStore:
     convs: dict[str, Conversation] = field(default_factory=dict)
     reads: list[str] = field(default_factory=list)
+    running: list[tuple[str, str, str, str | None]] = field(default_factory=list)
+
+    def list_unarchived_host_running_sessions(
+        self, host_ids: list[str], *, extra_session_ids: object = ()
+    ) -> list[tuple[str, str, str, str | None]]:
+        return [row for row in self.running if row[2] in host_ids]
 
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         self.reads.append(conversation_id)
@@ -108,6 +119,97 @@ class TestResolveHostOwner:
         store = _FakeHostStore(hosts={"host_1": host})
         result = resolve_host_owner(user_id=None, host_id="host_1", host_store=store)
         assert result.host_id == "host_1"
+
+
+# ── host admission on resolve_host_launch ────────────────────────────
+
+
+@dataclass
+class _LoadedConn:
+    resources: object | None = None
+
+
+def _admission_launch(
+    placement: HostPlacement,
+    *,
+    running: list[tuple[str, str, str, str | None]] | None = None,
+    load: float | None = None,
+) -> object:
+    from omnigent.host.frames import HostResourcesFrame
+
+    conn = _LoadedConn(
+        None
+        if load is None
+        else HostResourcesFrame(
+            load_1m=load, cpu_count=8, memory_total_mb=16000, memory_available_mb=8000
+        )
+    )
+    conv = Conversation(
+        id="s_new", created_at=1, updated_at=1, root_conversation_id="s_new", agent_id="ag_1"
+    )
+    return resolve_host_launch(
+        user_id=None,
+        host_id="host_1",
+        session_id="s_new",
+        host_store=_FakeHostStore(
+            hosts={"host_1": _FakeHost(host_id="host_1", name="shared-mac")}
+        ),
+        host_registry=_FakeHostRegistry(conns={"host_1": conn}, placements={"host_1": placement}),
+        conversation_store=_FakeConversationStore(convs={"s_new": conv}, running=running or []),
+        permission_store=None,
+    )
+
+
+_RUNNING = [
+    ("s_a", "s_a", "host_1", "running"),
+    ("s_b", "s_b", "host_1", "running"),
+    ("s_other", "s_other", "host_2", "running"),
+    ("s_idle", "s_idle", "host_1", "idle"),
+    ("s_new", "s_new", "host_1", "running"),
+]
+
+
+class TestHostAdmission:
+    def test_at_max_running_sessions_is_refused_with_a_structured_error(self) -> None:
+        with pytest.raises(OmnigentError) as exc_info:
+            _admission_launch(HostPlacement(max_running_sessions=2), running=_RUNNING)
+
+        assert exc_info.value.code == ErrorCode.HOST_AT_CAPACITY
+        message = str(exc_info.value)
+        assert "shared-mac" in message
+        assert "running 2" in message
+        assert "max_running_sessions 2" in message
+
+    def test_below_max_running_sessions_is_accepted(self) -> None:
+        result = _admission_launch(HostPlacement(max_running_sessions=3), running=_RUNNING)
+
+        assert result.host.host_id == "host_1"  # type: ignore[attr-defined]
+
+    @pytest.mark.parametrize("load", [4.0, 7.5])
+    def test_at_or_above_max_load_is_refused_with_a_structured_error(self, load: float) -> None:
+        with pytest.raises(OmnigentError) as exc_info:
+            _admission_launch(HostPlacement(max_load=4.0), load=load)
+
+        assert exc_info.value.code == ErrorCode.HOST_AT_CAPACITY
+        assert "shared-mac" in str(exc_info.value)
+        assert f"load {load:g}" in str(exc_info.value)
+        assert "max_load 4" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("placement", "load"),
+        [
+            (HostPlacement(max_load=4.0), 3.9),
+            (HostPlacement(max_load=4.0), None),
+            (HostPlacement(), 99.0),
+        ],
+    )
+    def test_a_host_below_its_limits_or_without_any_is_accepted(
+        self, placement: HostPlacement, load: float | None
+    ) -> None:
+        _admission_launch(placement, running=_RUNNING, load=load)
+
+    def test_the_refusal_maps_to_503(self) -> None:
+        assert OmnigentError("full", code=ErrorCode.HOST_AT_CAPACITY).http_status == 503
 
 
 # ── resolve_host_launch ──────────────────────────────────────────────

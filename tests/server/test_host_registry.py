@@ -792,19 +792,19 @@ def test_host_capabilities_are_cleared_on_deregister() -> None:
 def test_host_placement_defaults_normalizes_and_clears() -> None:
     """Unknown placement reads as auto; deregister forgets the report."""
     registry = HostRegistry()
-    assert registry.host_placement("host_p") == HostPlacement("auto", None)
+    assert registry.host_placement("host_p") == HostPlacement("auto", None, None)
     hello = _make_hello()
-    hello.placement, hello.max_load = "manual", 4.0
+    hello.placement, hello.max_load, hello.max_running_sessions = "manual", 4.0, 2
     registry.register("host_p", FakeWebSocket(), hello, owner="alice")
-    assert registry.host_placement("host_p") == HostPlacement("manual", 4.0)
+    assert registry.host_placement("host_p") == HostPlacement("manual", 4.0, 2)
 
     odd = _make_hello()
     odd.placement = "sometimes"
     registry.register("host_p", FakeWebSocket(), odd, owner="alice")
-    assert registry.host_placement("host_p") == HostPlacement("auto", None)
+    assert registry.host_placement("host_p") == HostPlacement("auto", None, None)
 
     assert registry.deregister("host_p") is True
-    assert registry.host_placement("host_p") == HostPlacement("auto", None)
+    assert registry.host_placement("host_p") == HostPlacement("auto", None, None)
 
 
 def test_voice_capable_hosts_enforces_workspace_availability_owner_and_priority() -> None:
