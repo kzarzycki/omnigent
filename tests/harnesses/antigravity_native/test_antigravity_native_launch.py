@@ -562,6 +562,31 @@ class TestAntigravityModelOptions:
             "gemini-4-neon-medium"
         )
 
+    @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+    def test_helium_family_without_generation_segment(
+        self, effort: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        options = parse_antigravity_cli_model_options(
+            "gemini-helium-xhigh\tGemini Helium (XHigh)\n"
+            "gemini-helium-high\tGemini Helium (High)\n"
+            "gemini-helium-medium\tGemini Helium (Medium)\n"
+            "gemini-helium-low\tGemini Helium (Low)\n"
+        )
+        expected = f"gemini-helium-{effort}"
+        # Family + effort composes to the concrete rung.
+        assert _mod.compose_antigravity_model("gemini-helium", effort, options=options) == expected
+        # Already-suffixed id passes through, and recomposes without double-suffixing.
+        assert _mod.compose_antigravity_model(expected, None, options=options) == expected
+        assert _mod.compose_antigravity_model("gemini-helium-low", effort, options=options) == (
+            expected
+        )
+
+        def _fail_probe() -> list[dict[str, object]]:
+            raise AssertionError("should not probe agy models for already-suffixed id")
+
+        monkeypatch.setattr(_mod, "list_antigravity_cli_model_options", _fail_probe)
+        assert _mod.resolve_antigravity_launch_model(expected, None) == expected
+
 
 class TestAntigravityCatalogCaching:
     """Tests for the antigravity model catalog caching via model_catalog_store."""
