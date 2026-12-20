@@ -700,7 +700,7 @@ class TestAntigravityCatalogCaching:
 
         # 5. Change only profile -> probe 5
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-beta",
+            api_key="secret-key-beta",  # pragma: allowlist secret
             base_url="https://api-b.example.com",
             profile="profile-b",
         )
