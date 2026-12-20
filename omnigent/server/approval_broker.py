@@ -546,8 +546,10 @@ class ApprovalBroker:
                         future.cancel()
             raise
         finally:
+            # A transitioned request stays until _settle records its decision, so a wait call
+            # on it never sees "not found" (#3490).
             with self._lock:
-                if self._pending.get(request_id) is pending:
+                if self._pending.get(request_id) is pending and pending.state == "pending":
                     self._pending.pop(request_id, None)
 
         if decision.approved and decision.grant is not None:
