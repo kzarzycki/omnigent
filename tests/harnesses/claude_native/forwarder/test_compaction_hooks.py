@@ -671,3 +671,87 @@ def test_turn_boundary_keeps_token_when_transcript_unreadable(tmp_path: Path) ->
     dedupe = forwarder._ForwardDedupeState()
     dedupe.transcript_unreadable_poll = True
     assert _held_stop_dismissal(tmp_path, dedupe) == []
+
+
+_TOOL_CALL_TS = "2026-05-27T22:53:13.245Z"  # == 1779922393.245
+
+
+async def _forward_tool_call_after_precompact(
+    tmp_path: Path, *, precompact_at: float
+) -> tuple[forwarder._ForwardDedupeState, int]:
+    """Forward one mid-turn tool call after a PreCompact; return dedupe and its seq."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": _TOOL_CALL_TS,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    await forwarder._note_precompact(
+        bridge_dir,
+        claude_session_id="claude-1",
+        transcript_path=str(transcript_path),
+        recorded_at=precompact_at,
+    )
+    seq = forwarder._read_compaction_state(bridge_dir).pending.seq
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript_path,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript_path, 0),
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    transport = httpx.MockTransport(lambda _request: httpx.Response(202, json={}))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_x",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            state=state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=dedupe,
+        )
+    return dedupe, seq
+
+
+async def test_tool_call_after_precompact_queues_stranded_spinner_dismissal(
+    tmp_path: Path,
+) -> None:
+    """
+    A tool call written after a PreCompact proves no compaction is running.
+
+    Claude writes no tool call while it compacts, so a later one means the
+    compaction was declined or aborted mid-turn. Without a dismissal the
+    "Compacting conversation..." banner ticks beside live tool calls until
+    the turn ends.
+    """
+    dedupe, seq = await _forward_tool_call_after_precompact(
+        tmp_path, precompact_at=1779922393.245 - 30
+    )
+
+    assert dedupe.pending_compaction_dismiss_seq == seq
+
+
+async def test_tool_call_before_precompact_keeps_the_pending_compaction(
+    tmp_path: Path,
+) -> None:
+    """A tool call older than the PreCompact (replayed history) dismisses nothing."""
+    dedupe, _seq = await _forward_tool_call_after_precompact(
+        tmp_path, precompact_at=1779922393.245 + 30
+    )
+
+    assert dedupe.pending_compaction_dismiss_seq is None
