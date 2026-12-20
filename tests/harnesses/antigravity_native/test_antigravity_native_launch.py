@@ -664,7 +664,7 @@ class TestAntigravityCatalogCaching:
 
         # 2. API key + base_url + profile -> probe 2; repeat hits cache
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-alpha",
+            api_key="secret-key-alpha",  # pragma: allowlist secret
             base_url="https://api-a.example.com",
             profile="profile-a",
         )
@@ -680,7 +680,7 @@ class TestAntigravityCatalogCaching:
 
         # 3. Change only api_key -> probe 3
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-beta",
+            api_key="secret-key-beta",  # pragma: allowlist secret
             base_url="https://api-a.example.com",
             profile="profile-a",
         )
