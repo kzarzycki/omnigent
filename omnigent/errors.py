@@ -244,6 +244,10 @@ class ErrorCode:
     :cvar SEARCH_TIMEOUT: A session search ran past the server's search
         ``statement_timeout`` and the database cancelled it (HTTP 504). Retrying
         the same query scans the same rows again, so clients don't retry it.
+    :cvar HOST_AT_CAPACITY: The host is at its configured ``max_load`` or
+        ``max_running_sessions`` and refuses a new session launch (HTTP 503). The
+        message names the host, its current value and the limit; the launch succeeds
+        once the host has room.
     :cvar SUBAGENT_DELIVERY_NOT_CONFIRMED: A sub-agent's terminal status
         reached no parent inbox: the child's runner refused it and no parent
         runner took it (HTTP 503). Distinct from ``RUNNER_UNAVAILABLE`` so a
@@ -275,6 +279,7 @@ class ErrorCode:
     STALE_CURSOR = "stale_cursor"
     SEARCH_TIMEOUT = "search_timeout"
     SUBAGENT_DELIVERY_NOT_CONFIRMED = "subagent_delivery_not_confirmed"
+    HOST_AT_CAPACITY = "host_at_capacity"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -305,6 +310,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.RUNNER_UNAVAILABLE: 503,
     # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
     ErrorCode.HOST_OFFLINE: 503,
+    # 503: the host's own configured admission limit; retry once it has room.
+    ErrorCode.HOST_AT_CAPACITY: 503,
     # 400, not 503: the request reached a replica that can't serve it, but the
     # request is valid — the fix is to re-address it (reissue without the key),
     # not to wait and retry. A 4xx also keeps this expected routing event out of
@@ -365,6 +372,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
+    ErrorCode.HOST_AT_CAPACITY: ErrorCategory.CONFIG,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
@@ -419,6 +427,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # outlives. No progress is lost.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorImpact.TRANSIENT,
     ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
+    ErrorCode.HOST_AT_CAPACITY: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
     ErrorCode.SUBAGENT_DELIVERY_NOT_CONFIRMED: ErrorImpact.TRANSIENT,
@@ -462,6 +471,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.HOST_AT_CAPACITY: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,

@@ -926,6 +926,7 @@ class HostRegistry:
                 self._host_placement[host_id] = HostPlacement(
                     hello.placement if hello.placement in PLACEMENTS else "auto",
                     hello.max_load,
+                    hello.max_running_sessions,
                 )
             else:
                 self._host_placement.pop(host_id, None)
@@ -1203,9 +1204,9 @@ class HostRegistry:
         return list(reported) if reported is not None else None
 
     def host_placement(self, host_id: str) -> HostPlacement:
-        """Return the ``host.placement``/``host.max_load`` last reported by *host_id*.
+        """Return the ``host.placement`` and admission limits last reported by *host_id*.
 
-        The defaults (``auto``, no load limit) when this replica has no report.
+        The defaults (``auto``, no load or running-session limit) when this replica has no report.
         """
         with self._lock:
             return self._host_placement.get(_canonical_host_id(host_id), HostPlacement())

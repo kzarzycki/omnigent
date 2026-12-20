@@ -1958,6 +1958,7 @@ def register_core_routes(
                         user_id=user_id,
                         host_store=getattr(request.app.state, "host_store", None),
                         host_registry=getattr(request.app.state, "host_registry", None),
+                        conversation_store=conversation_store,
                         machine_access=machine_access_for(request, user_id),
                         host_check=await _capability_host_check(request, body),
                     )
