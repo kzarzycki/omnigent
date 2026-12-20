@@ -672,7 +672,7 @@ class TestAntigravityCatalogCaching:
         assert rows is not None and rows[0]["id"] == "model-2"
         assert len(seen_envs) == 2
         assert seen_envs[-1] is not None
-        assert seen_envs[-1]["GEMINI_API_KEY"] == "secret-key-alpha"
+        assert seen_envs[-1]["GEMINI_API_KEY"] == "secret-key-alpha"  # pragma: allowlist secret
         assert seen_envs[-1]["GOOGLE_GEMINI_BASE_URL"] == "https://api-a.example.com"
         assert seen_envs[-1]["OMNIGENT_AGY_DATABRICKS_PROFILE"] == "profile-a"
         await antigravity_launch_catalog()
@@ -690,7 +690,7 @@ class TestAntigravityCatalogCaching:
 
         # 4. Change only base_url -> probe 4
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-beta",
+            api_key="secret-key-beta",  # pragma: allowlist secret
             base_url="https://api-b.example.com",
             profile="profile-a",
         )
