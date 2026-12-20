@@ -429,23 +429,23 @@ def test_find_catalog_models_family_match_does_not_mix_in_openrouter_fallback(
     monkeypatch.setitem(
         _FAKE_CATALOG,
         "gemini",
-        {"schema_version": "1.0", "models": {"gemini-4-hydrogen-lite": _priced(1.5)}},
+        {"schema_version": "1.0", "models": {"gemini-helium-lite": _priced(1.5)}},
     )
     monkeypatch.setitem(
         _FAKE_CATALOG,
         "openrouter",
         {
             "schema_version": "1.0",
-            "models": {"google/gemini-4-hydrogen-pro": _priced(3.0)},
+            "models": {"google/gemini-helium-pro": _priced(3.0)},
         },
     )
 
-    matches = find_catalog_models("gemini-4-hydrogen-med")
+    matches = find_catalog_models("gemini-helium-med")
 
     assert [(match.provider, match.name) for match in matches] == [
-        ("gemini", "gemini-4-hydrogen-lite")
+        ("gemini", "gemini-helium-lite")
     ]
-    pricing = fetch_model_pricing("gemini-4-hydrogen-med")
+    pricing = fetch_model_pricing("gemini-helium-med")
     assert pricing is not None
     assert pricing.cache_write_per_token == pytest.approx(1.5e-6)
 
@@ -457,21 +457,21 @@ def test_find_catalog_models_later_exact_match_beats_earlier_family_match(
     monkeypatch.setitem(
         _FAKE_CATALOG,
         "gemini",
-        {"schema_version": "1.0", "models": {"gemini-4-hydrogen-lite": {"mode": "chat"}}},
+        {"schema_version": "1.0", "models": {"gemini-helium-lite": {"mode": "chat"}}},
     )
     monkeypatch.setitem(
         _FAKE_CATALOG,
         "openrouter",
         {
             "schema_version": "1.0",
-            "models": {"google/gemini-4-hydrogen-med": {"mode": "chat"}},
+            "models": {"google/gemini-helium-med": {"mode": "chat"}},
         },
     )
 
-    matches = find_catalog_models("gemini-4-hydrogen-med")
+    matches = find_catalog_models("gemini-helium-med")
 
     assert [(match.provider, match.name) for match in matches] == [
-        ("openrouter", "google/gemini-4-hydrogen-med")
+        ("openrouter", "google/gemini-helium-med")
     ]
 
 
@@ -496,24 +496,24 @@ def test_find_catalog_models_ambiguous_primary_siblings_all_returned(
         {
             "schema_version": "1.0",
             "models": {
-                "gemini-4-hydrogen-lite": _priced(2.0),
-                "gemini-4-hydrogen-pro": _priced(4.0),
+                "gemini-helium-lite": _priced(2.0),
+                "gemini-helium-pro": _priced(4.0),
             },
         },
     )
     monkeypatch.setitem(
         _FAKE_CATALOG,
         "openrouter",
-        {"schema_version": "1.0", "models": {"google/gemini-4-hydrogen-max": _priced(2.0)}},
+        {"schema_version": "1.0", "models": {"google/gemini-helium-max": _priced(2.0)}},
     )
 
-    matches = find_catalog_models("gemini-4-hydrogen-med")
+    matches = find_catalog_models("gemini-helium-med")
 
     assert [(match.provider, match.name) for match in matches] == [
-        ("gemini", "gemini-4-hydrogen-lite"),
-        ("gemini", "gemini-4-hydrogen-pro"),
+        ("gemini", "gemini-helium-lite"),
+        ("gemini", "gemini-helium-pro"),
     ]
-    assert fetch_model_pricing("gemini-4-hydrogen-med") is None
+    assert fetch_model_pricing("gemini-helium-med") is None
 
 
 def test_find_catalog_models_family_match_falls_back_to_openrouter_when_primary_empty(
@@ -526,14 +526,14 @@ def test_find_catalog_models_family_match_falls_back_to_openrouter_when_primary_
         "openrouter",
         {
             "schema_version": "1.0",
-            "models": {"google/gemini-4-hydrogen-pro": {"mode": "chat"}},
+            "models": {"google/gemini-helium-pro": {"mode": "chat"}},
         },
     )
 
-    matches = find_catalog_models("gemini-4-hydrogen-med")
+    matches = find_catalog_models("gemini-helium-med")
 
     assert [(match.provider, match.name) for match in matches] == [
-        ("openrouter", "google/gemini-4-hydrogen-pro")
+        ("openrouter", "google/gemini-helium-pro")
     ]
 
 
