@@ -322,6 +322,18 @@ def resolve_host_launch(
         # Every direct runner launch passes here, so a marked host refuses its work agents.
         orchestration_check(host, conv)
 
+    # The host's own limits (``host.max_load``, ``host.max_running_sessions``) apply to an
+    # explicit-host start and a scheduled task as they do to capability placement.
+    from omnigent.server.routes._host_admission import require_host_capacity
+
+    require_host_capacity(
+        host=host,
+        conn=conn,
+        host_registry=host_registry,
+        conversation_store=conversation_store,
+        session_id=session_id,
+    )
+
     if sandbox_profiles is not None:
         sandbox_profiles.require_session_host(
             session_id,

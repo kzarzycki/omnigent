@@ -254,6 +254,49 @@ def test_direct_runner_launch_goes_through_the_slice(
     assert env["OMNIGENT_SESSION_SLICE"] == "omnigent-sessions.slice"
 
 
+def test_agent_wrapper_leads_the_runner_and_zygote_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``host.agent_wrapper`` goes in front of the slice launcher, for runner and zygote."""
+    from omnigent.host import connect
+    from omnigent.host.identity import HostIdentity
+    from omnigent.host.session_slice import SessionSliceLaunch
+
+    host = connect.HostProcess(
+        HostIdentity(host_id="host_agent_wrapper", name="wrapper-test"),
+        "http://localhost:8000",
+        session_slice=SessionSliceLaunch(name="omnigent-sessions.slice", command_prefix=_PREFIX),
+        agent_wrapper=("taskpolicy", "-b"),
+    )
+    host._zygote_disabled = True
+    _RecordedPopen.calls = []
+    monkeypatch.setattr(connect.subprocess, "Popen", _RecordedPopen)
+    host._spawn_runner_proc({"RUNNER_ID": "runner_wrapped"}, "slug", tmp_path)
+    (argv,) = _RecordedPopen.calls
+    expected = ("taskpolicy", "-b", *_PREFIX)
+    assert tuple(argv[: len(expected)]) == expected
+    assert argv[len(expected) :][1:] == ["-P", "-m", "omnigent.runner._entry"]
+    assert host._zygote is not None
+    assert host._zygote._command_prefix == expected
+
+
+def test_runner_launch_without_an_agent_wrapper_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.host import connect
+    from omnigent.host.identity import HostIdentity
+
+    host = connect.HostProcess(
+        HostIdentity(host_id="host_no_wrapper", name="plain-test"), "http://localhost:8000"
+    )
+    host._zygote_disabled = True
+    _RecordedPopen.calls = []
+    monkeypatch.setattr(connect.subprocess, "Popen", _RecordedPopen)
+    host._spawn_runner_proc({"RUNNER_ID": "runner_plain"}, "slug", tmp_path)
+    (argv,) = _RecordedPopen.calls
+    assert argv[1:] == ["-P", "-m", "omnigent.runner._entry"]
+
+
 def test_zygote_launch_goes_through_the_slice(monkeypatch: pytest.MonkeyPatch) -> None:
     """Runners the zygote forks inherit its scope, so the zygote starts in the slice."""
     from omnigent.host import runner_zygote

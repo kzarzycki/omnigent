@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -91,20 +92,24 @@ PLACEMENTS = ("auto", "manual")
 
 @dataclass(frozen=True)
 class HostPlacement:
-    """A host's ``host.placement`` and ``host.max_load`` settings."""
+    """A host's ``host.placement``, ``host.max_load`` and ``host.max_running_sessions``."""
 
     placement: str = "auto"
     max_load: float | None = None
+    max_running_sessions: int | None = None
 
 
 def load_host_placement(path: Path) -> HostPlacement:
-    """Read ``host.placement`` and ``host.max_load`` from the host's ``config.yaml``.
+    """Read the host's admission settings from its ``config.yaml``.
+
+    Reads ``host.placement``, ``host.max_load`` and ``host.max_running_sessions``.
 
     :param path: The host's config file.
-    :returns: The settings; ``auto`` and no load limit when the file or a key
-        is missing.
-    :raises ValueError: If ``placement`` is not ``auto``/``manual`` or
-        ``max_load`` is not a positive finite number.
+    :returns: The settings; ``auto`` and no limits when the file or a key is
+        missing.
+    :raises ValueError: If ``placement`` is not ``auto``/``manual``,
+        ``max_load`` is not a positive finite number or ``max_running_sessions``
+        is not a positive integer.
     """
     if not path.exists():
         return HostPlacement()
@@ -128,7 +133,53 @@ def load_host_placement(path: Path) -> HostPlacement:
         or max_load <= 0
     ):
         raise ValueError(f"host.max_load in {path} must be a positive number, got {max_load!r}.")
-    return HostPlacement(placement, None if max_load is None else float(max_load))
+    max_running = section.get("max_running_sessions")
+    if max_running is not None and (
+        isinstance(max_running, bool) or not isinstance(max_running, int) or max_running <= 0
+    ):
+        raise ValueError(
+            f"host.max_running_sessions in {path} must be a positive integer, got {max_running!r}."
+        )
+    return HostPlacement(
+        placement,
+        None if max_load is None else float(max_load),
+        max_running,
+    )
+
+
+def load_host_agent_wrapper(path: Path) -> tuple[str, ...]:
+    """Read ``host.agent_wrapper`` from the host's ``config.yaml``.
+
+    The wrapper is a command prefix, e.g. ``["taskpolicy", "-b"]``, put in front
+    of every session runner the host spawns so they all inherit its limits.
+
+    :param path: The host's config file.
+    :returns: The command tokens; empty when the file or key is missing or null.
+    :raises ValueError: If the value is not a non-empty list of non-empty strings,
+        or its executable is neither a path to an executable file nor on ``PATH``.
+    """
+    if not path.exists():
+        return ()
+    with open(path) as f:
+        cfg = yaml.safe_load(f) or {}
+    section = cfg.get("host") if isinstance(cfg, dict) else None
+    if not isinstance(section, dict) or section.get("agent_wrapper") is None:
+        return ()
+    value = section["agent_wrapper"]
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(t, str) and t.strip() for t in value)
+    ):
+        raise ValueError(
+            f"host.agent_wrapper in {path} must be a non-empty list of non-empty "
+            f"strings such as ['taskpolicy', '-b'], got {value!r}."
+        )
+    if shutil.which(value[0]) is None:
+        raise ValueError(
+            f"host.agent_wrapper in {path}: executable {value[0]!r} was not found on PATH."
+        )
+    return tuple(value)
 
 
 def missing_needs(needs: Iterable[str], capabilities: Iterable[str] | None) -> list[str]:

@@ -275,9 +275,9 @@ async def test_list_hosts_returns_placement_and_max_load(
     that reported none shows the defaults, auto with no load limit.
     """
     app, registry, host_store, _cs = host_api_app
-    for host_id, placement, max_load in (
-        ("d1c07bfb42f687d53af44f018adebee1", "manual", 6.0),  # pragma: allowlist secret
-        ("d2c07bfb42f687d53af44f018adebee2", None, None),  # pragma: allowlist secret
+    for host_id, placement, max_load, max_running in (
+        ("d1c07bfb42f687d53af44f018adebee1", "manual", 6.0, 3),  # pragma: allowlist secret
+        ("d2c07bfb42f687d53af44f018adebee2", None, None, None),  # pragma: allowlist secret
     ):
         host_store.upsert_on_connect(host_id, f"h-{host_id[:2]}", "local")
         registry.register(
@@ -289,6 +289,7 @@ async def test_list_hosts_returns_placement_and_max_load(
                 name="h",
                 placement=placement,
                 max_load=max_load,
+                max_running_sessions=max_running,
             ),
             owner="local",
         )
@@ -301,9 +302,12 @@ async def test_list_hosts_returns_placement_and_max_load(
     by_id = {h["host_id"]: h for h in listed.json()["hosts"]}
     configured = by_id["d1c07bfb42f687d53af44f018adebee1"]
     assert (configured["placement"], configured["max_load"]) == ("manual", 6.0)
+    assert configured["max_running_sessions"] == 3
     unset = by_id["d2c07bfb42f687d53af44f018adebee2"]
     assert (unset["placement"], unset["max_load"]) == ("auto", None)
+    assert unset["max_running_sessions"] is None
     assert (one.json()["placement"], one.json()["max_load"]) == ("manual", 6.0)
+    assert one.json()["max_running_sessions"] == 3
 
 
 async def test_list_hosts_returns_connected_host(
