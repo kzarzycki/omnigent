@@ -302,7 +302,7 @@ class ApprovalBroker:
         self._pending: dict[str, PendingApprovalRequest] = {}
         self._resolved_states: dict[str, tuple[str, RequestState, float]] = {}
         self._resolved_decisions: dict[
-            str, tuple[str, str | None, RequestState, ApprovalDecision, float]
+            str, tuple[PendingApprovalRequest, RequestState, ApprovalDecision, float]
         ] = {}
         self._challenges: dict[str, _PendingApprovalChallenge] = {}
         # (user, session, target) -> monotonic time until which a denied egress request is refused.
@@ -327,9 +327,10 @@ class ApprovalBroker:
         user_id: str,
         state: RequestState,
         *,
-        host_id: str | None = None,
+        req: PendingApprovalRequest | None = None,
         decision: ApprovalDecision | None = None,
     ) -> None:
+        """Remember a request's final state; with a decision, keep the request for late waiters."""
         now_mono = time.monotonic()
         if len(self._resolved_states) >= _MAX_RESOLVED_STATES:
             self._resolved_states = {
@@ -344,16 +345,16 @@ class ApprovalBroker:
             now_mono + _RESOLVED_STATE_TTL_SECONDS,
         )
         if decision is not None:
+            assert req is not None, "a recorded decision needs its request"
             if len(self._resolved_decisions) >= _MAX_RESOLVED_STATES:
                 self._resolved_decisions = {
-                    k: v for k, v in self._resolved_decisions.items() if v[4] > now_mono
+                    k: v for k, v in self._resolved_decisions.items() if v[3] > now_mono
                 }
                 if len(self._resolved_decisions) >= _MAX_RESOLVED_STATES:
                     oldest_dec_key = next(iter(self._resolved_decisions))
                     self._resolved_decisions.pop(oldest_dec_key, None)
             self._resolved_decisions[request_id] = (
-                user_id,
-                host_id,
+                req,
                 state,
                 decision,
                 now_mono + _RESOLVED_STATE_TTL_SECONDS,
@@ -553,36 +554,59 @@ class ApprovalBroker:
                     self._pending.pop(request_id, None)
 
         if decision.approved and decision.grant is not None:
-            use_now = self.now()
-            consume = decision.grant.duration_kind == "once"
-            updated_grant = await asyncio.to_thread(
-                self.store.record_grant_use,
-                decision.grant.id,
-                user_id,
-                consume=consume,
-                now=use_now,
-            )
-            await asyncio.to_thread(
-                self.store.append_audit_event,
-                user_id=user_id,
-                event_type="grant_used",
-                request_id=request_id,
-                grant_id=decision.grant.id,
-                action_kind=action_kind,
-                target=target,
-                session_id=session_id,
-                host_id=host_id,
-                harness=harness,
-                detail={"consumed": consume},
-                now=use_now,
-            )
-            return ApprovalDecision(
-                approved=True,
-                status=decision.status,
-                reason=decision.reason,
-                grant=updated_grant or decision.grant,
-            )
+            return (await self._deliver_grant(pending, user_id, decision))[1]
         return decision
+
+    async def _deliver_grant(
+        self, req: PendingApprovalRequest, user_id: str, decision: ApprovalDecision
+    ) -> tuple[RequestState, ApprovalDecision]:
+        """Hand an approved request's grant to a caller, recording its first use exactly once.
+
+        The first delivery records the use (consuming a once grant) and the `grant_used`
+        audit event. A later delivery of a lasting grant returns it as is; a once grant
+        was spent by the first, so it is refused.
+        """
+        grant = decision.grant
+        assert grant is not None
+        with self._lock:
+            first = not req.grant_use_recorded
+            req.grant_use_recorded = True
+        if not first:
+            if grant.duration_kind == "once":
+                return "denied", ApprovalDecision(
+                    approved=False,
+                    status="denied",
+                    reason="This one-time approval was already used",
+                )
+            return "approved", decision
+        use_now = self.now()
+        consume = grant.duration_kind == "once"
+        updated_grant = await asyncio.to_thread(
+            self.store.record_grant_use, grant.id, user_id, consume=consume, now=use_now
+        )
+        await asyncio.to_thread(
+            self.store.append_audit_event,
+            user_id=user_id,
+            event_type="grant_used",
+            request_id=req.id,
+            grant_id=grant.id,
+            action_kind=req.action_kind,
+            target=req.target,
+            session_id=req.session_id,
+            host_id=req.host_id,
+            harness=req.harness,
+            detail={"consumed": consume},
+            now=use_now,
+        )
+        decision = ApprovalDecision(
+            approved=True,
+            status=decision.status,
+            reason=decision.reason,
+            grant=updated_grant or grant,
+        )
+        with self._lock:
+            self._record_resolved_locked(req.id, user_id, "approved", req=req, decision=decision)
+        return "approved", decision
 
     def _expire_stale_pending_locked(self, now: int) -> list[PendingApprovalRequest]:
         expired: list[PendingApprovalRequest] = []
@@ -599,7 +623,7 @@ class ApprovalBroker:
                     req_id,
                     req.user_id,
                     "timed_out",
-                    host_id=req.host_id,
+                    req=req,
                     decision=timeout_decision,
                 )
                 expired.append(req)
@@ -851,6 +875,7 @@ class ApprovalBroker:
     ) -> tuple[RequestState, ApprovalDecision | None]:
         """Long-poll a submitted approval request until resolved, expired, or *timeout_seconds*."""
         now = self.now()
+        settled: tuple[PendingApprovalRequest, RequestState, ApprovalDecision] | None = None
         with self._lock:
             req = self._pending.get(request_id)
             if req is not None:
@@ -868,7 +893,7 @@ class ApprovalBroker:
                         request_id,
                         user_id,
                         "timed_out",
-                        host_id=req.host_id,
+                        req=req,
                         decision=timeout_decision,
                     )
                     expired_req: PendingApprovalRequest | None = req
@@ -878,14 +903,23 @@ class ApprovalBroker:
                 expired_req = None
                 resolved = self._resolved_decisions.get(request_id)
                 if resolved is not None:
-                    res_user, res_host, res_state, res_decision, res_exp = resolved
+                    res_req, res_state, res_decision, res_exp = resolved
                     if (
-                        res_user == user_id
-                        and (host_id is None or res_host == host_id)
+                        res_req.user_id == user_id
+                        and (host_id is None or res_req.host_id == host_id)
                         and res_exp > time.monotonic()
                     ):
-                        return res_state, res_decision
-                raise ApprovalNotFoundError("Pending approval request not found")
+                        settled = (res_req, res_state, res_decision)
+                if settled is None:
+                    raise ApprovalNotFoundError("Pending approval request not found")
+
+        if settled is not None:
+            # A late wait (say the gate's next poll) gets the grant through the same
+            # first-use bookkeeping as a waiter parked on the future (#3492).
+            settled_req, settled_state, settled_decision = settled
+            if settled_decision.approved and settled_decision.grant is not None:
+                return await self._deliver_grant(settled_req, user_id, settled_decision)
+            return settled_state, settled_decision
 
         if expired_req is not None:
             _resolve_future(
@@ -938,7 +972,7 @@ class ApprovalBroker:
                         request_id,
                         user_id,
                         "timed_out",
-                        host_id=req.host_id,
+                        req=req,
                         decision=timeout_decision,
                     )
                     timed_out_now = True
@@ -974,49 +1008,7 @@ class ApprovalBroker:
             return "pending", None
 
         if decision.approved and decision.grant is not None:
-            record_use = False
-            with self._lock:
-                if not req.grant_use_recorded:
-                    req.grant_use_recorded = True
-                    record_use = True
-            if record_use:
-                use_now = self.now()
-                consume = decision.grant.duration_kind == "once"
-                updated_grant = await asyncio.to_thread(
-                    self.store.record_grant_use,
-                    decision.grant.id,
-                    user_id,
-                    consume=consume,
-                    now=use_now,
-                )
-                await asyncio.to_thread(
-                    self.store.append_audit_event,
-                    user_id=user_id,
-                    event_type="grant_used",
-                    request_id=request_id,
-                    grant_id=decision.grant.id,
-                    action_kind=req.action_kind,
-                    target=req.target,
-                    session_id=req.session_id,
-                    host_id=req.host_id,
-                    harness=req.harness,
-                    detail={"consumed": consume},
-                    now=use_now,
-                )
-                decision = ApprovalDecision(
-                    approved=True,
-                    status=decision.status,
-                    reason=decision.reason,
-                    grant=updated_grant or decision.grant,
-                )
-                with self._lock:
-                    self._record_resolved_locked(
-                        request_id,
-                        user_id,
-                        "approved",
-                        host_id=req.host_id,
-                        decision=decision,
-                    )
+            return await self._deliver_grant(req, user_id, decision)
         final_state: RequestState = (
             "approved"
             if decision.approved
@@ -1042,10 +1034,10 @@ class ApprovalBroker:
             if req is None:
                 resolved = self._resolved_decisions.get(request_id)
                 if resolved is not None:
-                    res_user, res_host, _, _, res_exp = resolved
+                    res_req, _, _, res_exp = resolved
                     if (
-                        res_user == user_id
-                        and (host_id is None or res_host == host_id)
+                        res_req.user_id == user_id
+                        and (host_id is None or res_req.host_id == host_id)
                         and res_exp > time.monotonic()
                     ):
                         return False
@@ -1060,7 +1052,7 @@ class ApprovalBroker:
                 request_id,
                 user_id,
                 "cancelled",
-                host_id=req.host_id,
+                req=req,
                 decision=decision,
             )
         now = self.now()
@@ -1118,7 +1110,7 @@ class ApprovalBroker:
                     request_id,
                     user_id,
                     "timed_out",
-                    host_id=req.host_id,
+                    req=req,
                     decision=ApprovalDecision(
                         approved=False,
                         status="timed_out",
@@ -1130,7 +1122,7 @@ class ApprovalBroker:
                 state: RequestState = "cancelled" if req.future.cancelled() else "timed_out"
                 req.state = state
                 self._pending.pop(request_id, None)
-                self._record_resolved_locked(request_id, user_id, state, host_id=req.host_id)
+                self._record_resolved_locked(request_id, user_id, state)
                 raise _conflict_for_state(state)
             return req
         resolved = self._resolved_states.get(request_id)
@@ -1179,9 +1171,7 @@ class ApprovalBroker:
         with self._lock:
             if self._pending.get(req.id) is req:
                 self._pending.pop(req.id)
-            self._record_resolved_locked(
-                req.id, user_id, state, host_id=req.host_id, decision=decision
-            )
+            self._record_resolved_locked(req.id, user_id, state, req=req, decision=decision)
         _resolve_future(req.future, decision)
 
     def _resolve_scope_value(self, req: PendingApprovalRequest, scope: ScopeType) -> str | None:
