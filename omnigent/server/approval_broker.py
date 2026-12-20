@@ -1580,6 +1580,7 @@ class ApprovalBroker:
         with self._lock:
             self._transition_pending_locked(req, user_id=user_id, new_state="approved")
 
+        stored_grant: ApprovalGrant | None = None
         try:
             grant_id = f"grant_{uuid.uuid4().hex}"
             expires_at = compute_grant_expiry(
@@ -1651,16 +1652,22 @@ class ApprovalBroker:
             )
         except BaseException:
             # Fail closed with a final answer, so a waiter neither hangs on "pending" nor gets 404.
-            self._settle(
-                req,
-                user_id=user_id,
-                state="denied",
-                decision=ApprovalDecision(
-                    approved=False,
-                    status="denied",
-                    reason="Approval failed: the grant could not be recorded",
-                ),
-            )
+            # A grant already persisted (only its audit write failed) is revoked first, so the
+            # refusal is not contradicted by a lasting grant that later requests would match.
+            try:
+                if stored_grant is not None:
+                    self.store.revoke_grant(stored_grant.id, user_id, now=now)
+            finally:
+                self._settle(
+                    req,
+                    user_id=user_id,
+                    state="denied",
+                    decision=ApprovalDecision(
+                        approved=False,
+                        status="denied",
+                        reason="Approval failed: it could not be recorded",
+                    ),
+                )
             raise
 
         self._settle(
