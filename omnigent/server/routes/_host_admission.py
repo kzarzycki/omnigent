@@ -94,7 +94,11 @@ def require_host_capacity(
     :raises OmnigentError: ``HOST_AT_CAPACITY`` (503) naming the host, its current value
         and the configured limit.
     """
-    placement = host_registry.host_placement(host.host_id)
+    # A registry that reports no placement (a bare test double) has no limits to enforce.
+    host_placement = getattr(host_registry, "host_placement", None)
+    if host_placement is None:
+        return
+    placement = host_placement(host.host_id)
     if placement.max_load is None and placement.max_running_sessions is None:
         return
     running = (

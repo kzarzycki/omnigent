@@ -12,7 +12,6 @@ from fastapi import HTTPException
 
 from omnigent.entities import Conversation
 from omnigent.host.frames import HostHelloFrame
-from omnigent.host_capabilities import HostPlacement
 from omnigent.server.routes._host_launch import resolve_host_launch
 from omnigent.server.routes._host_min_build import (
     MIN_HOST_VERSION_ENV,
@@ -255,9 +254,6 @@ class _Registry:
 
     def get(self, host_id: str) -> _Conn | None:
         return self.conn
-
-    def host_placement(self, host_id: str) -> HostPlacement:
-        return HostPlacement()
 
 
 class _ConvStore:
