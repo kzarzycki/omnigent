@@ -85,6 +85,18 @@ def repo_from_pr(pr: str | None) -> str:
     return match.group("repo") if match else ""
 
 
+def repo_from_project_name(name: str | None) -> str:
+    """
+    Stand in for a repository with a project's name, when no git remote names one.
+
+    :param name: A project name, e.g. ``"Market Research"``.
+    :returns: The name lowercased with each run of other characters (``/`` included) as
+        one ``-``, e.g. ``"market-research"``; the stripped name when nothing is left.
+    """
+    stripped = (name or "").strip()
+    return re.sub(r"[^\w.]+", "-", stripped.lower()).strip("-") or stripped
+
+
 def repo_from_git_origin(workspace: str | None) -> str:
     """
     Read ``owner/name`` from the ``origin`` remote of a local checkout.

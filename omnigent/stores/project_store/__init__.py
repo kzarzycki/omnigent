@@ -90,6 +90,17 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
+    def get_workspace(self, project_id: str) -> str | None:
+        """
+        Return a project's default ``config.workspace`` regardless of owner, or ``None``.
+
+        For server-side attribution, like :meth:`get_name`.
+
+        :param project_id: Opaque project identifier.
+        """
+        ...
+
+    @abstractmethod
     def list(self, *, user_id: str | None) -> list[Project]:
         """
         List the owner's projects ordered by ``created_at ASC, id ASC``.

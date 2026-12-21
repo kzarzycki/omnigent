@@ -42,28 +42,30 @@ _TURN_SPLIT_KEYS = ("llm_ms", "external_wait_ms", "idle_ms")
 _tool_output_bytes: OrderedDict[str, int] = OrderedDict()
 
 
-def note_tool_output(session_id: str, item: Any) -> None:
+def note_tool_output(session_id: str, item: Any) -> int:
     """
     Count one tool result's output bytes toward the session's next usage span.
 
     :param session_id: Session id, e.g. ``"conv_abc"``.
     :param item: The ``function_call_output`` item, as a model or a mapping.
+    :returns: The result's UTF-8 byte length; ``0`` without output or with telemetry off.
     """
     if not telemetry.telemetry_enabled():
-        return
+        return 0
     fields = item if isinstance(item, Mapping) else getattr(item, "__dict__", {})
     output = fields.get("output")
     if output is None:
-        return
+        return 0
     if not isinstance(output, str):
         try:
-            output = json.dumps(output, default=str)
+            output = json.dumps(output, default=str, ensure_ascii=False)
         except (TypeError, ValueError):
-            return
+            return 0
     size = len(output.encode("utf-8", errors="replace"))
     _tool_output_bytes[session_id] = _tool_output_bytes.pop(session_id, 0) + size
     while len(_tool_output_bytes) > _MAX_TRACKED_SESSIONS:
         _tool_output_bytes.popitem(last=False)
+    return size
 
 
 def _int(value: Any) -> int | None:

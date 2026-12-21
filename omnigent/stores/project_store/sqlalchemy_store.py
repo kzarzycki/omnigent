@@ -250,6 +250,13 @@ class SqlAlchemyProjectStore(ProjectStore):
             row = session.get(SqlProject, (current_workspace_id(), project_id))
             return row.name if row is not None else None
 
+    def get_workspace(self, project_id: str) -> str | None:
+        """Return a project's default ``config.workspace`` regardless of owner, or ``None``."""
+        with self._session("select_project_workspace_by_id") as session:
+            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            workspace = _to_entity(row).config.get("workspace") if row is not None else None
+        return workspace if isinstance(workspace, str) else None
+
     def list(self, *, user_id: str | None) -> list[Project]:
         """List the owner's projects ordered by ``created_at ASC, id ASC``."""
         with self._session("list_projects") as session:

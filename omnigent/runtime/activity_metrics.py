@@ -312,6 +312,7 @@ def _emit_tool_call_span(
     is_error: bool,
     labels: Mapping[str, str],
     span_attrs: Mapping[str, str] | None,
+    output_bytes: int = 0,
 ) -> None:
     """Emit one ``omnigent.activity.tool_call`` OTel span with bounded tool metadata."""
     if not telemetry.telemetry_enabled():
@@ -325,6 +326,7 @@ def _emit_tool_call_span(
         "omnigent.tool.duration_s": float(duration_s),
         "omnigent.tool.timed": bool(timed),
         "omnigent.tool.is_error": bool(is_error),
+        "omnigent.tool.output_bytes": int(output_bytes),
     }
     if span_attrs:
         for key in _SPAN_ATTR_KEYS:
@@ -1274,6 +1276,7 @@ def observe_tool_result(
     is_error: bool = False,
     now: float | None = None,
     duration_s: float | None = None,
+    output_bytes: int = 0,
 ) -> float | None:
     """Match a ``function_call_output`` to its start time and emit activity seconds and a span."""
     if not telemetry.telemetry_enabled() or not call_id:
@@ -1328,6 +1331,7 @@ def observe_tool_result(
         is_error=is_error,
         labels=base,
         span_attrs=state.span_attrs,
+        output_bytes=output_bytes,
     )
     return elapsed
 

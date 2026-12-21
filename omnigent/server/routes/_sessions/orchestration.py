@@ -2496,7 +2496,8 @@ def _resolve_role(conv: Conversation) -> str:
 def _resolve_repo(conv: Conversation) -> str:
     """
     The session's ``owner/name``: ``omni.repo``, else the ``omni.pr`` prefix, else the managed
-    workspace's repo, else the ``origin`` remote of the session's checkout (cached per path).
+    workspace's repo, else the ``origin`` remote of the session's checkout (cached per path),
+    else the session's project (:func:`_resolve_project_repo`).
     """
     labels = conv.labels or {}
     return (
@@ -2506,6 +2507,28 @@ def _resolve_repo(conv: Conversation) -> str:
             next(iter(read_managed_repo_workspaces(labels)), None)
         )
         or usage_metrics.repo_from_git_origin(getattr(conv, "workspace", None))
+        or _resolve_project_repo(conv)
+    )
+
+
+def _resolve_project_repo(conv: Conversation) -> str:
+    """
+    The repo of the session's project: its default workspace's, else the project's name.
+
+    The name is normalized without a ``/``, so it never reads as an ``owner/name``.
+    ``""`` for a session with no project.
+    """
+    from omnigent.runtime import _globals
+
+    store = _globals._project_store
+    project_id = getattr(conv, "project_id", None)
+    if not project_id or store is None:
+        return ""
+    workspace = store.get_workspace(project_id)
+    return (
+        usage_metrics.repo_from_workspace(workspace)
+        or usage_metrics.repo_from_git_origin(workspace)
+        or usage_metrics.repo_from_project_name(store.get_name(project_id))
     )
 
 
@@ -2736,8 +2759,9 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
     :param item_type: ``"function_call"`` or ``"function_call_output"``; others are ignored.
     :param data: The item's data, as a model or a plain mapping.
     """
+    output_bytes = 0
     if item_type == "function_call_output":
-        usage_spans.note_tool_output(session_id, data)
+        output_bytes = usage_spans.note_tool_output(session_id, data)
     fields = data if isinstance(data, dict) else getattr(data, "__dict__", {})
     if item_type in _TOOL_ITEM_TYPES and telemetry.telemetry_enabled():
         try:
@@ -2769,6 +2793,7 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                     fields.get("call_id"),
                     is_error=tool_output_is_error(fields),
                     duration_s=exact_duration_s,
+                    output_bytes=output_bytes,
                 )
         except Exception:  # noqa: BLE001 - activity telemetry must never fail an item write
             _logger.warning("activity telemetry observation failed", exc_info=True)
