@@ -26,8 +26,15 @@ SPAN_NAME = "omnigent.usage.update"
 _COMPACTION_RATIO = 0.5
 # Sessions whose pending tool-output bytes are kept; the oldest is dropped past it.
 _MAX_TRACKED_SESSIONS = 2048
-# Harness whose forwarder already records token attributes on `claude_native.usage`.
-_TOKENS_ON_OWN_SPAN = frozenset({"claude-native"})
+# Harnesses whose forwarder already records token attributes on its own span. Empty: the
+# own-span name (`claude_native.usage`) is dropped by collectors that keep only `^omnigent\.`,
+# so every harness writes its tokens onto `omnigent.usage.update` too.
+_TOKENS_ON_OWN_SPAN: frozenset[str] = frozenset()
+# Optional cache-creation split by TTL, set only when the harness reports it.
+_CACHE_CREATION_TTL_ATTRIBUTES = {
+    "cache_creation_1h_tokens": "omnigent.usage.cache_creation_1h_tokens",
+    "cache_creation_5m_tokens": "omnigent.usage.cache_creation_5m_tokens",
+}
 
 _tool_output_bytes: OrderedDict[str, int] = OrderedDict()
 
@@ -149,6 +156,10 @@ def record_usage_update(
             reasoning = growth.get("reasoning_output_tokens")
             if isinstance(reasoning, (int, float)) and reasoning > 0:
                 span.set_attribute("omnigent.usage.reasoning_tokens", int(reasoning))
+            for key, attribute in _CACHE_CREATION_TTL_ATTRIBUTES.items():
+                split = _int(growth.get(key))
+                if split is not None and split > 0:
+                    span.set_attribute(attribute, split)
     except Exception:  # telemetry must never fail a usage write
         import logging
 

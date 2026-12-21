@@ -379,6 +379,31 @@ def gemini_catalog_id(model: str) -> str | None:
     return "-".join(stripped.lower().split())
 
 
+def _versioned_gemini_catalog_id(catalog_id: str) -> str:
+    """
+    Add the newest catalog version to a Gemini name the harness reports without one.
+
+    A display name such as ``"Gemini Neon"`` omits the version segment its catalog id
+    carries (``gemini-<version>-neon``), so it is looked up among the catalog's
+    ``gemini-<version>-<name>`` entries and resolved to the highest version.
+
+    :param catalog_id: Hyphenated candidate from :func:`gemini_catalog_id`.
+    :returns: The versioned catalog id, or *catalog_id* when the catalog has none.
+    """
+    from omnigent.onboarding.providers import get_models
+
+    suffix = catalog_id.removeprefix("gemini-")
+    if catalog_id == suffix or not suffix.isalpha():
+        return catalog_id
+    pattern = re.compile(rf"gemini-(\d+)-{re.escape(suffix)}")
+    versions = {
+        int(match.group(1)): candidate.name
+        for candidate in get_models("gemini")
+        if (match := pattern.fullmatch(candidate.name.lower())) is not None
+    }
+    return versions[max(versions)] if versions else catalog_id
+
+
 def fetch_model_pricing_with_provider(
     model: str,
     provider_config: dict[str, Any] | None = None,
@@ -501,7 +526,9 @@ def fetch_model_pricing_with_provider(
     # Antigravity reports Gemini display names; retry under the catalog id.
     catalog_id = gemini_catalog_id(model)
     if catalog_id is not None:
-        return fetch_model_pricing(catalog_id)
+        return fetch_model_pricing(catalog_id) or fetch_model_pricing(
+            _versioned_gemini_catalog_id(catalog_id)
+        )
 
     # Step 3: No pricing available
     return None

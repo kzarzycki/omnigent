@@ -3145,7 +3145,13 @@ def _accumulate_session_usage(
             delta["by_model"] = {llm_model: model_delta}
 
         new_current = conversation_store.increment_session_usage(session_id, delta)
-        _record_usage_metrics(delta, model=llm_model or None, conv=conv)
+        _record_usage_metrics(
+            delta,
+            model=llm_model or None,
+            conv=conv,
+            external_context_tokens=ctx_tokens,
+            emit_span=True,
+        )
         _observe_burn_rate_usage(delta, model=llm_model or None, conv=conv)
         # Per-user daily rollup (policy-gated; this is the per-turn delta).
         _record_daily_cost(conv, cost_delta, conversation_store)
