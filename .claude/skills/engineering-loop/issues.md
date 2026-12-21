@@ -58,9 +58,9 @@ read as approved.
   are the approval and the label means nothing).
 - **Risk**, `risk:high` on an issue or PR: the rating, saying its consequences are high (money,
   data, security, another team's contract); what a high change needs at merge, by default the
-  owner's go, is .gatekeeper.yml's `levels` (references/approvals-and-merge.md, Policy keys and levels). A person sets it, or the lead at
+  owner's go, is .gatekeeper.yml's `risk.levels` (references/approvals-and-merge.md, Policy keys and levels). A person sets it, or the lead at
   triage, and `approvals.py` adds it to a PR when .gatekeeper.yml's `risk` rule matches
-  or a path `risk.critical_paths` names is touched. It names consequences, not urgency: how soon a
+  or a path the top `risk.levels` rule names is touched. It names consequences, not urgency: how soon a
   thing matters is the tracker's priority (its realization file says where it lives), which the
   gate never reads.
 - **Queue**, `loop:queued` on a PR: `land` added it when it put the PR in GitHub's merge queue, and
@@ -102,7 +102,7 @@ The assignee says whose issue it is; who is working on it shows in its board col
   closes too, naming that PR and its branch, since each build runs its own verifier, gate
   and queue.
 - When building starts and no one is assigned, the loop assigns the approver, and the PR
-  gets its issue's assignee (`check build` does both, github.md, Assignee).
+  gets its issue's assignee (`loop.py claim --pr` does both, github.md, Assignee).
 - Parked or dropped, the loop removes only an assignment it made; a claim the owner made
   stays.
 - Agents are never assignees, since the column, not the assignee, says which agent is on it.

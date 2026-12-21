@@ -1,6 +1,6 @@
 
 [tasks."ci:narrowed"]
-description = "Says in CI's step output whether a PR or a push runs the narrowed check: .gatekeeper.yml sets `checks.affected`, as the pack reads it."
+description = "Says in CI's step output whether a PR or a push runs the narrowed check: .gatekeeper.yml sets `checks.changed`, as the pack reads it."
 # The pack's own reader (gatekeeper.py narrowing) judges the text, so the grammar is the pack's. It runs under
 # uv with the dependencies the pack declares in its script header (it imports PyYAML, which a bare python3 may lack).
 # A PR reads .gatekeeper.yml from its base (HEAD^1, the first parent of the merge commit CI checks out), so a PR cannot loosen
@@ -13,7 +13,7 @@ case "${GITHUB_EVENT_NAME:-}" in
   push) loop="$(cat .gatekeeper.yml 2>/dev/null)" || loop="" ;;
   *) loop="" ;;
 esac
-scripts=.agents/plugins/gatekeeper/skills/gatekeeper/scripts
+scripts=.claude/skills/gatekeeper/scripts
 if [ -n "$loop" ]; then
   probe="$(mktemp -d)/probe.py"
   { sed -n '/^# \/\/\/ script$/,/^# \/\/\/$/p' "$scripts/gatekeeper.py" 2>/dev/null

@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-APPROVALS = ROOT / ".agents/plugins/gatekeeper/skills/gatekeeper/scripts/approvals.py"
+APPROVALS = ROOT / ".claude/skills/gatekeeper/scripts/approvals.py"
 OUTPUT = ROOT / ".mergify.yml"
 
 HEADER = """\

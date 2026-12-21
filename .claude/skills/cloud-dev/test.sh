@@ -12,7 +12,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # Policy check: the deployed approvals.py's `check setup` reads .gatekeeper.yml as the loop steps do.
 # The working tree's policy is read, since a repo with an origin/<base> ref would read that ref's copy instead.
 repo_root=$(cd "$here/../../.." && pwd)
-approvals="$repo_root/.agents/plugins/gatekeeper/skills/gatekeeper/scripts/approvals.py"
+approvals="$repo_root/.claude/skills/gatekeeper/scripts/approvals.py"
 policy_check() {  # policy_check <repo dir>: exit 0 when that repo's working-tree policy parses
   (cd "$1" && GATEKEEPER_POLICY_FROM_WORKING_TREE=1 uv run --no-sync --project "$repo_root" python "$approvals" check setup)
 }
