@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1  # zizmor: ignore[artipacked]
         with:
           fetch-depth: 0
 
@@ -79,7 +79,7 @@ jobs:
       issues: write  # comment on or open the `Flaky:` issues
     steps:
       - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1  # zizmor: ignore[artipacked]
         with:
           fetch-depth: 0
 
@@ -128,7 +128,7 @@ jobs:
           # another title finds nothing and the full selection runs.
           pr=$(printf '%s\n' "$TITLE" | sed -n 's/.*checking #\([0-9][0-9]*\).*/\1/p' | head -1)
           if [ -z "$pr" ]; then echo "No PR number in the title '$TITLE': the full selection runs."; exit 0; fi
-          run= sha=
+          run='' sha=''
           read -r run sha < <(gh run list --workflow gate.yml --status failure --limit 100 --json databaseId,displayTitle,headSha \
             --jq ".[] | select(.displayTitle | test(\"checking #$pr([^0-9]|\$)\")) | [.databaseId, .headSha] | @tsv" < /dev/null | head -1) || true
           if [ -z "$run" ]; then echo "No red gate run for #$pr: the full selection runs."; exit 0; fi
@@ -154,6 +154,7 @@ jobs:
       - name: Sample memory
         run: |
           echo "SHARD_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          # shellcheck disable=SC2016  # the sampler is awk inside bash -c: single quotes are meant
           setsid nohup bash -c 'while :; do awk "/^MemTotal/{t=\$2} /^MemAvailable/{a=\$2} END{print int((t-a)/1024)}" /proc/meminfo; sleep 5; done' > "$RUNNER_TEMP/memory-used-mb" 2>&1 < /dev/null &
 
       # check-fast (mise.toml): check:all, then pytest on the tests the change touches. Shard 0 alone runs
@@ -195,17 +196,18 @@ jobs:
           done
           if [ "$GATE_BASE" = "$DRAFT_HEAD" ]; then GATE_BASE=$BASE_SHA; fi
           echo "GATE_BASE=$GATE_BASE"
+          export GATE_BASE
           set -o pipefail
           # After a red run, the pack's rerun (its output kept for the flake step); else the full selection.
           if [ -n "$EARLIER_FAILED" ]; then
             mise run check:setup
-            GATE_BASE=$GATE_BASE uv run .claude/skills/gatekeeper/scripts/approvals.py \
+            uv run .claude/skills/gatekeeper/scripts/approvals.py \
               rerun-tests "$EARLIER_FAILED" --red "$EARLIER_SHA" --base "$GATE_BASE" 2>&1 | tee "$RUNNER_TEMP/rerun-tests.log"
           elif [ "$AFFECTED_TESTS_SHARD" = 0 ]; then
-            GATE_BASE=$GATE_BASE mise run check-fast
+            mise run check-fast
           else
             mise run check:setup
-            GATE_BASE=$GATE_BASE bash .claude/skills/cloud-dev/run-affected-tests.sh
+            bash .claude/skills/cloud-dev/run-affected-tests.sh
           fi
 
       # A flake: a failed test `rerun-tests` named a candidate that passed on the rerun. Each one gets a comment
