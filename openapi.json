@@ -20840,6 +20840,17 @@
             "title": "Daily Cost",
             "type": "array"
           },
+          "has_more": {
+            "default": false,
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 0,
+            "format": "int64",
+            "title": "Limit",
+            "type": "integer"
+          },
           "models": {
             "items": {
               "$ref": "#/components/schemas/TelemetryModelUsage"
@@ -20847,11 +20858,29 @@
             "title": "Models",
             "type": "array"
           },
+          "next_offset": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Offset"
+          },
           "object": {
             "const": "usage_telemetry",
             "default": "usage_telemetry",
             "title": "Object",
             "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "format": "int64",
+            "title": "Offset",
+            "type": "integer"
           },
           "scheduled_tasks": {
             "items": {
@@ -20873,6 +20902,12 @@
           "since": {
             "format": "int64",
             "title": "Since",
+            "type": "integer"
+          },
+          "total_sessions": {
+            "default": 0,
+            "format": "int64",
+            "title": "Total Sessions",
             "type": "integer"
           },
           "truncated": {
@@ -37878,7 +37913,7 @@
     },
     "/v1/usage/telemetry": {
       "get": {
-        "description": "Read-only telemetry for the calling user, aggregated in the server.\n\nScoped like `GET /v1/usage`: sessions the caller holds a grant on,\nthe caller's daily-cost rollup and the caller's scheduled tasks. The\nwindow is `[since, until]` (epoch seconds, at most 90 days); a\nsession is in it when its top-level session was last active inside\nit, and its sub-agents come with it. Bounds that cut a section short\nare named in `truncated`.\n\nResponse (`object: \"usage_telemetry\"`)::\n\n    since, until: int                    # the window used\n    daily_cost: [{day: \"YYYY-MM-DD\", cost_usd: float}]\n    models: [{model, input_tokens, output_tokens,\n              cache_read_input_tokens, cost_usd: float|null, sessions}]\n    sessions: [{                         # every session in the trees\n      id, parent_id|null, root_id, title, created_at, updated_at,\n      archived, agent|null, harness|null, host|null, workspace|null,\n      live_status|null (\"idle\"|\"running\"|\"waiting\"|\"failed\"),\n      sub_agent_name|null, labels: {str: str},\n      items, turns, compactions, inherited_items: int,\n      tool_calls: {tool name: count},\n      usage: {cost_usd|null, input_tokens, output_tokens,\n              cache_read_input_tokens, by_model: {model: {...as models}}},\n      subscribes_to: [session id]\n    }]\n    scheduled_tasks: [{id, name, state, workspace|null, runs,\n                       succeeded, failed, skipped, last_error|null}]\n    sidebar: {unarchived, from_scheduled_tasks}\n    truncated: [str]                     # sections a bound cut short\n\n`usage` is each session's own recorded usage, cumulative since it\nbegan; `models` adds those up over the returned sessions.\n`turns` counts user messages; `inherited_items` counts items older\nthan the session (copied from a fork). A scheduled run counts as failed\nwhen it failed or its session's last status was `failed`;\n`from_scheduled_tasks` counts unarchived top-level sessions labelled\nas serving a scheduled run.",
+        "description": "Read-only telemetry for the calling user, aggregated in the server.\n\nScoped like `GET /v1/usage`: sessions the caller holds a grant on,\nthe caller's daily-cost rollup and the caller's scheduled tasks. The\nwindow is `[since, until]` (epoch seconds, at most 90 days); a\nsession is in it when its top-level session was last active inside\nit, and its sub-agents come with it. Bounds that cut a section short\nare named in `truncated`.\n\nSessions are paged, newest first: `limit` (1..1000, default 200; the\nolder `max_sessions` still works) and `offset` (>= 0). While\n`has_more` is true, repeat the call with `offset=next_offset`, the\nsame `since` and the first response's `until`, so the page boundary\ndoes not move. `daily_cost`, `scheduled_tasks` and `sidebar` do not\ndepend on the page; `models` sums the page's sessions. A bad parameter\nis a 422 whose `detail` is `{code: \"invalid_parameter\", param, message}`,\nwith `min`/`max` for a range bound.\n\nResponse (`object: \"usage_telemetry\"`)::\n\n    since, until: int                    # the window used\n    daily_cost: [{day: \"YYYY-MM-DD\", cost_usd: float}]\n    models: [{model, input_tokens, output_tokens,\n              cache_read_input_tokens, cost_usd: float|null, sessions}]\n    sessions: [{                         # every session in the trees\n      id, parent_id|null, root_id, title, created_at, updated_at,\n      archived, agent|null, harness|null, host|null, workspace|null,\n      live_status|null (\"idle\"|\"running\"|\"waiting\"|\"failed\"),\n      sub_agent_name|null, labels: {str: str},\n      items, turns, compactions, inherited_items: int,\n      tool_calls: {tool name: count},\n      usage: {cost_usd|null, input_tokens, output_tokens,\n              cache_read_input_tokens, by_model: {model: {...as models}}},\n      subscribes_to: [session id]\n    }]\n    scheduled_tasks: [{id, name, state, workspace|null, runs,\n                       succeeded, failed, skipped, last_error|null}]\n    sidebar: {unarchived, from_scheduled_tasks}\n    truncated: [str]                     # sections a bound cut short\n    total_sessions: int                  # top-level sessions in the window\n    offset, limit: int                   # the page returned\n    has_more: bool                       # more top-level sessions follow\n    next_offset: int|null                # offset of the next page, if has_more\n\n`usage` is each session's own recorded usage, cumulative since it\nbegan; `models` adds those up over the returned sessions.\n`turns` counts user messages; `inherited_items` counts items older\nthan the session (copied from a fork). A scheduled run counts as failed\nwhen it failed or its session's last status was `failed`;\n`from_scheduled_tasks` counts unarchived top-level sessions labelled\nas serving a scheduled run.",
         "operationId": "get_usage_telemetry_v1_usage_telemetry_get",
         "parameters": [
           {
@@ -37920,16 +37955,50 @@
             }
           },
           {
-            "description": "Most top-level sessions (their sub-agents come with them).",
+            "description": "Page size: most top-level sessions per response (their sub-agents come with them). 1..1000, default 200.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Page size: most top-level sessions per response (their sub-agents come with them). 1..1000, default 200.",
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Older name for `limit`; `limit` wins if both are set.",
             "in": "query",
             "name": "max_sessions",
             "required": false,
             "schema": {
-              "default": 200,
-              "description": "Most top-level sessions (their sub-agents come with them).",
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Max Sessions",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Older name for `limit`; `limit` wins if both are set.",
+              "title": "Max Sessions"
+            }
+          },
+          {
+            "description": "Top-level sessions to skip (newest first). Page with `next_offset`.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Top-level sessions to skip (newest first). Page with `next_offset`.",
+              "title": "Offset",
               "type": "integer"
             }
           }
