@@ -1159,38 +1159,32 @@ _FLOOR_RATES = {
     "cache_creation_input_tokens": 1.25e-6,
 }
 
-# USD per token for models whose rates are known, as (model-id prefix, rates), most
-# specific first. A known model is priced at its own rates, so a Sonnet 5 turn is neither
-# floored at Haiku rates nor over-priced at the older Sonnet 4 rates.
-_MODEL_RATES: tuple[tuple[str, dict[str, float]], ...] = (
-    (
-        "claude-sonnet-5",
-        {
-            "input_tokens": 2e-6,
-            "output_tokens": 1e-5,
-            "cache_read_input_tokens": 2e-7,
-            "cache_creation_input_tokens": 2.5e-6,
-        },
-    ),
-    (
-        "claude-sonnet-4",
-        {
-            "input_tokens": 3e-6,
-            "output_tokens": 1.5e-5,
-            "cache_read_input_tokens": 3e-7,
-            "cache_creation_input_tokens": 3.75e-6,
-        },
-    ),
-)
+# USD per token by (model family, major version) for the models whose rates are known. A
+# known model is priced at its own rates, so a Sonnet 5 turn is neither floored at Haiku
+# rates nor over-priced at the older Sonnet 4 rates.
+_FAMILY_RATES: dict[tuple[str, int], dict[str, float]] = {
+    ("sonnet", 5): {
+        "input_tokens": 2e-6,
+        "output_tokens": 1e-5,
+        "cache_read_input_tokens": 2e-7,
+        "cache_creation_input_tokens": 2.5e-6,
+    },
+    ("sonnet", 4): {
+        "input_tokens": 3e-6,
+        "output_tokens": 1.5e-5,
+        "cache_read_input_tokens": 3e-7,
+        "cache_creation_input_tokens": 3.75e-6,
+    },
+}
+_FAMILY_RE = re.compile(r"(sonnet)-(\d+)")
 
 
 def _rates_for(model: str | None) -> dict[str, float]:
     """Per-token rates for ``model``, or the Haiku floor when they are not known."""
-    bare = (model or "").lower().rsplit("/", 1)[-1].removeprefix("databricks-")
-    for prefix, rates in _MODEL_RATES:
-        if bare.startswith(prefix):
-            return rates
-    return _FLOOR_RATES
+    match = _FAMILY_RE.search((model or "").lower())
+    if match is None:
+        return _FLOOR_RATES
+    return _FAMILY_RATES.get((match.group(1), int(match.group(2))), _FLOOR_RATES)
 
 
 class UsageTracker:
