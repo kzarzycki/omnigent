@@ -4678,6 +4678,11 @@ class UsageTelemetry(BaseModel):
     scheduled_tasks: list[TelemetryScheduledTask] = Field(default_factory=list)
     sidebar: TelemetrySidebar = Field(default_factory=TelemetrySidebar)
     truncated: list[str] = Field(default_factory=list)
+    total_sessions: int = 0
+    offset: int = 0
+    limit: int = 0
+    has_more: bool = False
+    next_offset: int | None = None
 
 
 # ── Permissions ────────────────────────────────────────────────────

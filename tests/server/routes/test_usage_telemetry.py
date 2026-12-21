@@ -48,9 +48,17 @@ def _build(
     tasks: SqlAlchemyScheduledTaskStore | None = None,
     since: int = _NOW - 7 * _DAY,
     max_sessions: int = 200,
+    offset: int = 0,
 ):
     return _build_telemetry(
-        store, tasks, None, user_id, since=since, until=_NOW, max_sessions=max_sessions
+        store,
+        tasks,
+        None,
+        user_id,
+        since=since,
+        until=_NOW,
+        max_sessions=max_sessions,
+        offset=offset,
     )
 
 
@@ -226,3 +234,88 @@ def test_endpoint_window_bounds(store: SqlAlchemyConversationStore) -> None:
     assert client.get(f"/v1/usage/telemetry?since={_NOW}&until={_NOW - 1}").status_code == 422
     assert client.get(f"/v1/usage/telemetry?since=0&until={_NOW}").status_code == 422
     assert client.get("/v1/usage/telemetry?max_sessions=0").status_code == 422
+
+
+def test_pagination_covers_more_than_the_page_cap(store: SqlAlchemyConversationStore) -> None:
+    ids = {_session(store, f"s{index}") for index in range(7)}
+    seen: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        page = _build(store, max_sessions=3, offset=offset)
+        pages += 1
+        assert page.total_sessions == 7
+        assert page.offset == offset
+        assert page.limit == 3
+        seen.extend(s.id for s in page.sessions)
+        if not page.has_more:
+            assert page.next_offset is None
+            assert "sessions" not in page.truncated
+            break
+        assert page.next_offset == offset + 3
+        assert "sessions" in page.truncated
+        offset = page.next_offset
+    assert pages == 3
+    assert len(seen) == 7
+    assert set(seen) == ids
+
+
+def test_offset_past_the_end_is_an_empty_last_page(store: SqlAlchemyConversationStore) -> None:
+    _session(store, "only")
+    page = _build(store, offset=5)
+    assert page.sessions == []
+    assert page.total_sessions == 1
+    assert page.has_more is False
+
+
+def _client(store: SqlAlchemyConversationStore) -> TestClient:
+    app = FastAPI()
+    app.include_router(create_usage_telemetry_router(store), prefix="/v1")
+    return TestClient(app)
+
+
+def test_endpoint_paginates_with_limit_and_offset(store: SqlAlchemyConversationStore) -> None:
+    for index in range(3):
+        _session(store, f"s{index}")
+    client = _client(store)
+    first = client.get(f"/v1/usage/telemetry?limit=2&until={_NOW}").json()
+    assert (first["total_sessions"], first["has_more"], first["next_offset"]) == (3, True, 2)
+    second = client.get(f"/v1/usage/telemetry?limit=2&offset=2&until={_NOW}").json()
+    assert (second["has_more"], second["next_offset"], len(second["sessions"])) == (False, None, 1)
+
+
+def test_endpoint_errors_are_structured(store: SqlAlchemyConversationStore) -> None:
+    client = _client(store)
+    too_big = client.get("/v1/usage/telemetry?limit=1001")
+    assert too_big.status_code == 422
+    assert too_big.json()["detail"] == {
+        "code": "invalid_parameter",
+        "param": "limit",
+        "message": "limit must be between 1 and 1000",
+        "min": 1,
+        "max": 1000,
+    }
+    legacy = client.get("/v1/usage/telemetry?max_sessions=5000").json()["detail"]
+    assert legacy["param"] == "max_sessions"
+    assert client.get("/v1/usage/telemetry?offset=-1").json()["detail"]["param"] == "offset"
+    both = client.get("/v1/usage/telemetry?limit=5&max_sessions=6")
+    assert both.json()["detail"]["param"] == "limit"
+    window = client.get(f"/v1/usage/telemetry?since=0&until={_NOW}").json()["detail"]
+    assert window["code"] == "invalid_parameter"
+    assert window["max"] == 90
+
+
+def test_more_than_a_thousand_sessions_page_without_loss(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    ids = {_session(store, f"s{index}") for index in range(1005)}
+    client = _client(store)
+    seen: list[str] = []
+    offset: int | None = 0
+    while offset is not None:
+        body = client.get(f"/v1/usage/telemetry?limit=1000&offset={offset}&until={_NOW}").json()
+        assert body["total_sessions"] == 1005
+        seen.extend(s["id"] for s in body["sessions"])
+        offset = body["next_offset"]
+    assert len(seen) == 1005
+    assert set(seen) == ids

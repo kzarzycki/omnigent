@@ -30,8 +30,8 @@ Labels (OTel key → Prometheus label):
 | OTel key | Prometheus label | Values |
 |---|---|---|
 | `omnigent.harness` | `omnigent_harness` | e.g. `claude-native`, `codex-native`, `antigravity-native` |
-| `omnigent.role` | `omnigent_role` | the session's `omni.role` label, e.g. `verifier`; `other` when none |
-| `omnigent.repo` | `omnigent_repo` | `owner/name`; empty when not a repo workspace |
+| `omnigent.role` | `omnigent_role` | the session's `omni.role` label (`lead`, `worker`, `verifier`, `pm`, `cos`, ...); without one, `cron` for a scheduled run, `subagent` for a child session, else `interactive` |
+| `omnigent.repo` | `omnigent_repo` | `owner/name` from `omni.repo`, else the `omni.pr` prefix, else the sandbox workspace, else the checkout's git `origin` (cached per path); empty when none names one |
 | `omnigent.pr` | `omnigent_pr` | the `omni.pr` label; empty when none |
 | `model` | `model` | model id |
 | `token.type` | `token_type` | `input`, `cache_read`, `cache_creation`, `output`, `reasoning` (tokens only) |
@@ -61,6 +61,11 @@ attributes equals the counters. Claude-native tokens sit on the existing
 | `gen_ai.usage.cache_read_input_tokens` / `gen_ai.usage.cache_creation_input_tokens` | int | Cache split |
 | `omnigent.usage.reasoning_tokens` | int | Reasoning, a subset of output |
 | `omnigent.usage.cost_usd` | double | Priced USD of this update |
+| `omnigent.active_pr` | string | The one PR the session works on (`omni.active_pr`, else a lone `omni.pr`, else the parent's, else the last of a list): not cut like the `omni.pr` list |
+| `omnigent.activity`, `omnigent.subactivity` | string | What the update's cost went to; an update with no tool call is `reasoning` / `synthesis` |
+| `omnigent.turn.llm_ms` | int | Wall-clock ms since the previous update spent on the model |
+| `omnigent.turn.external_wait_ms` | int | Of that, ms spent in tools that finished (capped at the window) |
+| `omnigent.turn.idle_ms` | int | Of that, ms the session waited for its user (a gap over 300 s with no tool seen or running) |
 | `omnigent.usage.tool_output_bytes` | int | Tool-result bytes pulled in since the previous update |
 | `omnigent.usage.context_tokens` | int | Context size at this update |
 | `omnigent.usage.compaction` | bool | Context shrank under half of the previous update's |

@@ -536,6 +536,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -2467,6 +2468,76 @@ def _sane_relay_token_count(value: object) -> int:
     return int(value)
 
 
+# Roles a session can be given by label; any other label value is kept as the session's own.
+_ROLE_INTERACTIVE = "interactive"
+_ROLE_SUBAGENT = "subagent"
+_ROLE_CRON = "cron"
+
+
+def _resolve_role(conv: Conversation) -> str:
+    """
+    The session's telemetry role: its ``omni.role`` label, else what its row shows.
+
+    :returns: The label (e.g. ``"lead"``, ``"worker"``, ``"verifier"``, ``"pm"``, ``"cos"``), else
+        ``"cron"`` for a scheduled run, ``"subagent"`` for a child session, else
+        ``"interactive"``, so the role is never ``"other"`` for a session that exists.
+    """
+    labels = conv.labels or {}
+    label = (labels.get("omni.role") or "").strip()
+    if label:
+        return label
+    if SCHEDULED_TASK_RUN_LABEL_KEY in labels:
+        return _ROLE_CRON
+    if getattr(conv, "parent_conversation_id", None):
+        return _ROLE_SUBAGENT
+    return _ROLE_INTERACTIVE
+
+
+def _resolve_repo(conv: Conversation) -> str:
+    """
+    The session's ``owner/name``: ``omni.repo``, else the ``omni.pr`` prefix, else the managed
+    workspace's repo, else the ``origin`` remote of the session's checkout (cached per path).
+    """
+    labels = conv.labels or {}
+    return (
+        (labels.get("omni.repo") or "").strip()
+        or usage_metrics.repo_from_pr(labels.get("omni.pr"))
+        or usage_metrics.repo_from_workspace(
+            next(iter(read_managed_repo_workspaces(labels)), None)
+        )
+        or usage_metrics.repo_from_git_origin(getattr(conv, "workspace", None))
+    )
+
+
+def _resolve_active_pr(conv: Conversation) -> str:
+    """
+    The one PR the session works on: its ``omni.active_pr`` label, else a lone ``omni.pr``, else
+    the parent's ``omni.active_pr`` (a child inherits it), else the last PR of a list.
+
+    A lead's ``omni.pr`` can list many PRs and be cut at the label limit; this is always one.
+    """
+    from omnigent.runtime import _globals
+
+    labels = conv.labels or {}
+    own = (labels.get("omni.active_pr") or "").strip()
+    if own:
+        return own
+    prs = [p.strip() for p in (labels.get("omni.pr") or "").split(",") if p.strip()]
+    if len(prs) == 1:
+        return prs[0]
+    parent_id = getattr(conv, "parent_conversation_id", None)
+    if parent_id and _globals._conversation_store is not None:
+        try:
+            parent = _globals._conversation_store.get_conversation(parent_id)
+        except Exception:  # noqa: BLE001 - best effort: telemetry never fails on a lookup
+            parent = None
+        if parent is not None:
+            inherited = ((parent.labels or {}).get("omni.active_pr") or "").strip()
+            if inherited:
+                return inherited
+    return prs[-1] if prs else ""
+
+
 def _activity_labels_from_names(names: dict[str, str | None]) -> dict[str, str]:
     return {
         "omnigent.role": names.get("role") or "other",
@@ -2485,6 +2556,9 @@ def _activity_span_attrs(conv: Conversation, names: dict[str, str | None]) -> di
     pr = names.get("pr") or (conv.labels or {}).get("omni.pr")
     if pr:
         attrs["omnigent.pr"] = pr
+    active_pr = names.get("active_pr") or _resolve_active_pr(conv)
+    if active_pr:
+        attrs["omnigent.active_pr"] = active_pr
     return attrs
 
 
@@ -2501,12 +2575,9 @@ def _resolve_activity_session_context(session_id: str) -> None:
         return
     names: dict[str, str | None] = {
         "harness": _resolve_harness(conv),
-        "role": (conv.labels or {}).get("omni.role"),
+        "role": _resolve_role(conv),
         "pr": (conv.labels or {}).get("omni.pr"),
-        "repo": (conv.labels or {}).get("omni.repo")
-        or usage_metrics.repo_from_workspace(
-            next(iter(read_managed_repo_workspaces(conv.labels or {})), None)
-        ),
+        "repo": _resolve_repo(conv),
         "project_name": (
             _globals._project_store.get_name(conv.project_id)
             if conv.project_id and _globals._project_store is not None
@@ -2558,13 +2629,12 @@ def _record_usage_metrics(
     names: dict[str, str | None] = {}
     if conv is not None:
         names["harness"] = _resolve_harness(conv)
-        names["role"] = (conv.labels or {}).get("omni.role")
+        names["role"] = _resolve_role(conv)
         names["pr"] = (conv.labels or {}).get("omni.pr")
-        # The ``omni.repo`` label, else the first workspace repo the sandbox was built
-        # from: both ride on the row already read, so this adds no query.
-        names["repo"] = (conv.labels or {}).get("omni.repo") or usage_metrics.repo_from_workspace(
-            next(iter(read_managed_repo_workspaces(conv.labels or {})), None)
-        )
+        # ``omni.repo``, else the PR's, else the sandbox's workspace repo, else the checkout's
+        # git origin (cached per path): the labels ride on the row already read.
+        names["repo"] = _resolve_repo(conv)
+        names["active_pr"] = _resolve_active_pr(conv)
         if conv.host_id and _globals._host_store is not None:
             host = _globals._host_store.get_host(conv.host_id)
             names["host_name"] = host.name if host else None
@@ -2586,7 +2656,9 @@ def _record_usage_metrics(
                 excluded=True,
             )
             return
-    usage_metrics.record_usage_growth(growth, model=model, **names)
+    usage_metrics.record_usage_growth(
+        growth, model=model, **{k: v for k, v in names.items() if k != "active_pr"}
+    )
     dominant_activity: tuple[str, str] | None = None
     if conv is not None:
         dominant_activity = activity_metrics.record_usage_cost(
@@ -2607,8 +2679,10 @@ def _record_usage_metrics(
             role=names.get("role"),
             repo=names.get("repo"),
             pr=names.get("pr"),
+            active_pr=names.get("active_pr"),
             activity=dominant_activity[0] if dominant_activity else None,
             subactivity=dominant_activity[1] if dominant_activity else None,
+            turn_split=activity_metrics.take_turn_split(conv.id),
         )
 
 

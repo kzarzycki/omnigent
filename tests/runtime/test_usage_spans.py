@@ -137,3 +137,25 @@ def test_usage_span_attaches_activity_attributes_when_present(
     assert with_act["omnigent.subactivity"] == "unit"
     assert "omnigent.activity" not in without_act
     assert "omnigent.subactivity" not in without_act
+
+
+def test_span_carries_active_pr_and_turn_wall_clock_split(spans: InMemorySpanExporter) -> None:
+    _update(
+        {"input_tokens": 10},
+        active_pr="o/r#42",
+        turn_split={"llm_ms": 1200, "external_wait_ms": 3400, "idle_ms": 0},
+    )
+    (attrs,) = _attrs(spans)
+    assert attrs["omnigent.active_pr"] == "o/r#42"
+    assert attrs["omnigent.turn.llm_ms"] == 1200
+    assert attrs["omnigent.turn.external_wait_ms"] == 3400
+    assert attrs["omnigent.turn.idle_ms"] == 0
+
+
+def test_span_leaves_out_missing_or_negative_split_and_empty_active_pr(
+    spans: InMemorySpanExporter,
+) -> None:
+    _update({"input_tokens": 10}, turn_split={"llm_ms": -5, "external_wait_ms": "x"})
+    (attrs,) = _attrs(spans)
+    assert "omnigent.active_pr" not in attrs
+    assert not [k for k in attrs if k.startswith("omnigent.turn.")]

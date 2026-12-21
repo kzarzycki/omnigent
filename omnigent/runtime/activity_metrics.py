@@ -45,7 +45,13 @@ SECONDS_METRIC_NAME = "omnigent.activity.seconds"
 COST_METRIC_NAME = "omnigent.activity.cost"
 TOOL_CALL_SPAN_NAME = "omnigent.activity.tool_call"
 
-_SPAN_ATTR_KEYS = ("omnigent.root_session.id", "omnigent.pr")
+_SPAN_ATTR_KEYS = ("omnigent.root_session.id", "omnigent.pr", "omnigent.active_pr")
+
+# A usage update with no tool call of its own, and none running, is the model answering.
+SYNTHESIS_ACTIVITY = ("reasoning", "synthesis")
+# Time since the previous usage update with no tool running that counts as the session
+# waiting for its user rather than for the model.
+_IDLE_GAP_S = 300.0
 
 # Bounded session and in-flight call caches; oldest entries are evicted past the cap.
 _MAX_TRACKED_SESSIONS = 2048
@@ -62,6 +68,7 @@ ACTIVITIES = frozenset(
         "loop_overhead",
         "research",
         "waiting",
+        "reasoning",
         "other",
     }
 )
@@ -250,6 +257,15 @@ class _SessionState:
     excluded: bool = False
     inflight: OrderedDict[str, _InflightCall] = field(default_factory=OrderedDict)
     pending_weights: dict[tuple[str, str], float] = field(default_factory=dict)
+    # The activity the last usage update was attributed to; kept for updates that land
+    # while a tool is still running.
+    last_activity: tuple[str, str] | None = None
+    # Wall-clock bookkeeping for the split of the time between usage updates.
+    created_mono: float = field(default_factory=time.monotonic)
+    last_usage_mono: float | None = None
+    tool_wait_s: float = 0.0
+    tool_seen: bool = False
+    last_split: dict[str, int] | None = None
 
 
 _sessions: OrderedDict[str, _SessionState] = OrderedDict()
@@ -1243,6 +1259,7 @@ def observe_tool_call(
     # Small floor ensures completion-only harnesses still attribute turn cost and spans.
     floor = 0.1 if act == "waiting" else 1.0
     state.pending_weights[(act, sub)] = state.pending_weights.get((act, sub), 0.0) + floor
+    state.tool_seen = True
     return (act, sub)
 
 
@@ -1288,6 +1305,7 @@ def observe_tool_result(
         ts = time.monotonic() if now is None else now
         elapsed = max(0.0, ts - started.start_mono)
     base = state.labels if state.labels is not None else _normalize_labels(None)
+    state.tool_wait_s += elapsed
     if elapsed > 0:
         _, seconds, _ = _instruments()
         seconds.add(
@@ -1314,6 +1332,44 @@ def observe_tool_result(
     return elapsed
 
 
+def _stamp_turn_split(state: _SessionState, ts: float) -> None:
+    """
+    Split the time since the previous usage update into model, external and idle time.
+
+    External wait is the measured tool time that finished in the window (capped at the window).
+    The rest is model time, except a gap over ``_IDLE_GAP_S`` with no tool seen or running: the
+    session was waiting for its user, so it is idle. Window starts at the session's first sight
+    when there is no previous update.
+    """
+    anchor = state.last_usage_mono if state.last_usage_mono is not None else state.created_mono
+    wall = max(0.0, ts - anchor)
+    external = min(state.tool_wait_s, wall)
+    rest = wall - external
+    idle = rest if rest > _IDLE_GAP_S and not state.tool_seen and not state.inflight else 0.0
+    state.last_split = {
+        "llm_ms": int((rest - idle) * 1000),
+        "external_wait_ms": int(external * 1000),
+        "idle_ms": int(idle * 1000),
+    }
+    state.last_usage_mono = ts
+    state.tool_wait_s = 0.0
+    state.tool_seen = bool(state.inflight)
+
+
+def take_turn_split(session_id: str) -> dict[str, int] | None:
+    """
+    Return, once, the wall-clock split :func:`record_usage_cost` computed for the session.
+
+    :param session_id: Session id, e.g. ``"conv_abc"``.
+    :returns: ``{"llm_ms", "external_wait_ms", "idle_ms"}`` in non-negative ms, or ``None``.
+    """
+    state = _sessions.get(session_id)
+    if state is None:
+        return None
+    split, state.last_split = state.last_split, None
+    return split
+
+
 @telemetry_guarded
 def record_usage_cost(
     session_id: str,
@@ -1322,8 +1378,15 @@ def record_usage_cost(
     labels: Mapping[str, str] | None = None,
     span_attrs: Mapping[str, str] | None = None,
     excluded: bool | None = None,
+    now: float | None = None,
 ) -> tuple[str, str] | None:
-    """Attribute usage-growth cost across pending session activities and return the leader."""
+    """
+    Attribute usage-growth cost across pending session activities and return the leader.
+
+    A tool-less update is the model answering: it is ``reasoning.synthesis``, unless a tool
+    is still running, when it keeps the activity of the update before (``last_activity``).
+    The wall-clock split since the previous update is left for :func:`take_turn_split`.
+    """
     state = _sessions.get(session_id)
     if state is not None:
         _sessions.move_to_end(session_id)
@@ -1346,13 +1409,20 @@ def record_usage_cost(
     elif excluded:
         return None
 
+    if state is not None:
+        _stamp_turn_split(state, time.monotonic() if now is None else now)
+
     # Prefer active categories over blocking waits when attributing LLM cost and spans.
     active_pending = {k: v for k, v in pending.items() if k[0] != "waiting" and v > 0}
     weights = active_pending or {k: v for k, v in pending.items() if v > 0}
     if not weights:
-        return None
+        if state is not None and state.inflight and state.last_activity is not None:
+            return state.last_activity  # mid-tool update: cost stays with the running tool
+        weights = {SYNTHESIS_ACTIVITY: 1.0}
 
     dominant = max(weights.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    if state is not None:
+        state.last_activity = dominant
     if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool) and cost_usd > 0:
         base = (
             _normalize_labels(labels)
