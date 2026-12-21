@@ -828,7 +828,7 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         excluded=False,
     )
     start_ns = 1_700_000_000_000_000_000
-    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"
+    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"  # pragma: allowlist secret
     activity_metrics.observe_tool_call(
         "conv_span_1",
         "Bash",

@@ -22,6 +22,7 @@ from typing import Any
 
 from opentelemetry import metrics as otel_metrics
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime.telemetry import telemetry_guarded
 
 _OTEL_METER_NAME = "omnigent.usage"
@@ -70,7 +71,7 @@ def repo_from_workspace(workspace: str | None) -> str:
 _REPO_FROM_PR = re.compile(rf"^(?P<repo>{_REPO_NAME}/{_REPO_NAME})#\d+")
 _GIT_ORIGIN_TIMEOUT_S = 1.0
 _MAX_ORIGIN_CACHE = 512
-_origin_cache: dict[str, str] = {}
+_origin_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
 
 def repo_from_pr(pr: str | None) -> str:
