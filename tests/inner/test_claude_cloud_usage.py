@@ -151,7 +151,7 @@ def test_partial_cost_falls_back_to_the_haiku_floor_for_an_unknown_model(
     bridge: ModuleType,
 ) -> None:
     assert _partial_cost(bridge, None) == pytest.approx(6.0)
-    assert _partial_cost(bridge, "claude-opus-4-8[1m]") == pytest.approx(6.0)
+    assert _partial_cost(bridge, "claude-haiku-4-5") == pytest.approx(6.0)
 
 
 def test_second_turn_reports_only_its_growth(bridge: ModuleType) -> None:
@@ -281,7 +281,7 @@ _SPENT = {
     "cache_read_input_tokens": 4000,
     "cache_creation_input_tokens": 500,
     "context_tokens": 4510,
-    "cost_usd": 0.001135,
+    "cost_usd": 0.005675,
     "model": _MODEL,
 }
 

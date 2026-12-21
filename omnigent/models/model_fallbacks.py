@@ -24,7 +24,13 @@ class StaticModelFallback:
 
 # The gateway catalog does not yet describe whether thinking can be disabled.
 PI_ANTHROPIC_THINKING_REQUIRED = StaticModelFallback(
-    model_ids=("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"),
+    model_ids=(
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-1",
+    ),
     owner="Pi model compatibility (omnigent.models.pi_model_compatibility)",
     provenance="Measured Databricks Anthropic endpoints rejecting thinking.type.disabled",
     discovery_gap="model listings advertise reasoning but not the supported thinking levels",
@@ -36,6 +42,8 @@ PI_ANTHROPIC_THINKING_REQUIRED = StaticModelFallback(
 # Keep the thinking-required list above limited to gateway-verified restrictions.
 PI_ANTHROPIC_ADAPTIVE_THINKING = StaticModelFallback(
     model_ids=(
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-1",
