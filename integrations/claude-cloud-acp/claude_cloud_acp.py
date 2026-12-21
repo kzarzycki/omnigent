@@ -1163,6 +1163,18 @@ _FLOOR_RATES = {
 # known model is priced at its own rates, so a Sonnet 5 turn is neither floored at Haiku
 # rates nor over-priced at the older Sonnet 4 rates.
 _FAMILY_RATES: dict[tuple[str, int], dict[str, float]] = {
+    ("opus", 5): {
+        "input_tokens": 4e-6,
+        "output_tokens": 2e-5,
+        "cache_read_input_tokens": 2e-7,
+        "cache_creation_input_tokens": 5e-6,
+    },
+    ("opus", 4): {
+        "input_tokens": 5e-6,
+        "output_tokens": 2.5e-5,
+        "cache_read_input_tokens": 5e-7,
+        "cache_creation_input_tokens": 6.25e-6,
+    },
     ("sonnet", 5): {
         "input_tokens": 2e-6,
         "output_tokens": 1e-5,
@@ -1176,7 +1188,7 @@ _FAMILY_RATES: dict[tuple[str, int], dict[str, float]] = {
         "cache_creation_input_tokens": 3.75e-6,
     },
 }
-_FAMILY_RE = re.compile(r"(sonnet)-(\d+)")
+_FAMILY_RE = re.compile(r"(opus|sonnet)-(\d+)")
 
 
 def _rates_for(model: str | None) -> dict[str, float]:
