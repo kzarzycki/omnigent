@@ -31,7 +31,7 @@ Labels (OTel key → Prometheus label):
 |---|---|---|
 | `omnigent.harness` | `omnigent_harness` | e.g. `claude-native`, `codex-native`, `antigravity-native` |
 | `omnigent.role` | `omnigent_role` | the session's `omni.role` label (`lead`, `worker`, `verifier`, `pm`, `cos`, ...); without one, `cron` for a scheduled run, `subagent` for a child session, else `interactive` |
-| `omnigent.repo` | `omnigent_repo` | `owner/name` from `omni.repo`, else the `omni.pr` prefix, else the sandbox workspace, else the checkout's git `origin` (cached per path); empty when none names one |
+| `omnigent.repo` | `omnigent_repo` | `owner/name` from `omni.repo`, else the `omni.pr` prefix, else the sandbox workspace, else the checkout's git `origin` (cached per path), else the session's project: its default workspace's repo, else its normalized name (no `/`); empty only without a project |
 | `omnigent.pr` | `omnigent_pr` | the `omni.pr` label; empty when none |
 | `model` | `model` | model id |
 | `token.type` | `token_type` | `input`, `cache_read`, `cache_creation`, `output`, `reasoning` (tokens only) |
@@ -70,6 +70,11 @@ attributes equals the counters. Claude-native tokens sit on the existing
 | `omnigent.usage.context_tokens` | int | Context size at this update |
 | `omnigent.usage.compaction` | bool | Context shrank under half of the previous update's |
 | `omnigent.usage.compaction_tokens_saved` | int | Tokens the compaction dropped |
+
+One `omnigent.activity.tool_call` span per tool call carries `omnigent.repo`,
+`omnigent.project`, the tool's name and activity, and `omnigent.tool.output_bytes`
+(int): the UTF-8 bytes of the stored result (a native result is capped at 1 MiB), `0`
+for a call with no result.
 
 In ClickHouse's OTel exporter schema (`otel_traces`) span attributes live in the
 `SpanAttributes` map as strings, so the queries cast with `toInt64OrZero` /

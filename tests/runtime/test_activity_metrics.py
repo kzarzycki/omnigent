@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import uuid
 from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +21,7 @@ from opentelemetry.trace import StatusCode
 
 from omnigent.runtime import _globals, activity_metrics, telemetry, usage_metrics, usage_spans
 from omnigent.server.routes._sessions import orchestration
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 
 def _points(reader: InMemoryMetricReader) -> dict[str, list[tuple[dict[str, Any], float]]]:
@@ -906,6 +911,7 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         "omnigent.tool.duration_s": 4.25,
         "omnigent.tool.timed": True,
         "omnigent.tool.is_error": False,
+        "omnigent.tool.output_bytes": 0,
     }
     assert "super_secret_value" not in json.dumps(ok_attrs)
 
@@ -1185,3 +1191,111 @@ def test_turn_split_caps_overlapping_tool_time_at_the_window(
         "external_wait_ms": 10_000,
         "idle_ms": 0,
     }
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"output": "zażółć"}, len("zażółć".encode())),
+        ({"output": {"a": "é"}}, len('{"a": "é"}'.encode())),
+        ({"output": [1, 2]}, len("[1, 2]")),
+        ({"output": ""}, 0),
+        ({"output": None}, 0),
+        ({}, 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tool_call_span_carries_output_bytes(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    result: dict[str, Any],
+    expected: int,
+) -> None:
+    usage_spans._tool_output_bytes.clear()
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    activity_metrics.set_session_context("conv_bytes", labels={}, excluded=False)
+
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_bytes", "function_call", {"name": "Bash", "arguments": "{}", "call_id": "k1"}
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_bytes", "function_call_output", {"call_id": "k1", **result}
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert dict(span.attributes or {})["omnigent.tool.output_bytes"] == expected
+    assert usage_spans._tool_output_bytes.get("conv_bytes", 0) == expected
+
+
+def _git_checkout(path: Path, origin: str) -> str:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", origin], check=True)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("session_workspace", "project_workspace", "expected"),
+    [
+        ("session", "project", "o/session"),
+        ("plain", "project", "o/project"),
+        ("plain", "url", "o/url"),
+        ("plain", "plain", "market-research-eu"),
+        (None, None, "market-research-eu"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_activity_spans_and_usage_spans_repo_falls_back_to_project(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_uri: str,
+    session_workspace: str | None,
+    project_workspace: str | None,
+    expected: str,
+) -> None:
+    (tmp_path / "plain").mkdir()
+    workspaces = {
+        None: None,
+        "plain": str(tmp_path / "plain"),
+        "session": _git_checkout(tmp_path / "session", "https://github.com/o/session.git"),
+        "project": _git_checkout(tmp_path / "project", "git@github.com:o/project.git"),
+        "url": "https://github.com/o/url",
+    }
+    projects = SqlAlchemyProjectStore(db_uri)
+    project_id = uuid.uuid4().hex
+    config = {"workspace": workspaces[project_workspace]} if project_workspace else {}
+    projects.create(project_id, "Market Research / EU", "alice", config=config)
+    conv = SimpleNamespace(
+        id="conv_repo",
+        labels={},
+        workspace=workspaces[session_workspace],
+        host_id=None,
+        agent_id=None,
+        project_id=project_id,
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: None)
+    monkeypatch.setattr(
+        _globals, "_conversation_store", SimpleNamespace(get_conversation=lambda _sid: conv)
+    )
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", projects)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+    usage_metrics._instruments.cache_clear()
+
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_repo", "function_call", {"name": "Read", "arguments": "{}", "call_id": "k1"}
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_repo", "function_call_output", {"call_id": "k1", "output": "ok"}
+    )
+    orchestration._record_usage_metrics(
+        {"input_tokens": 1}, model="gpt-5.5", conv=conv, emit_span=True
+    )
+
+    spans = {s.name: dict(s.attributes or {}) for s in span_exporter.get_finished_spans()}
+    assert spans[activity_metrics.TOOL_CALL_SPAN_NAME]["omnigent.repo"] == expected
+    assert spans[usage_spans.SPAN_NAME]["omnigent.repo"] == expected
+    usage_metrics._instruments.cache_clear()
