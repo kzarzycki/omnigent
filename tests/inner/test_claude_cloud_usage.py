@@ -120,6 +120,40 @@ def test_cloud_turn_usage_reaches_the_record_and_counters(
         )
 
 
+def _partial_cost(bridge: ModuleType, model: str | None) -> float:
+    """Cost the tracker books for 1M input + 1M output tokens seen mid-turn."""
+    tracker = bridge.UsageTracker()
+    tracker.model = model
+    tracker.note(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "m1",
+                "usage": {"input_tokens": 1_000_000, "output_tokens": 1_000_000},
+            },
+        }
+    )
+    live = tracker.take_live_update()
+    assert live is not None
+    partial = tracker.take_partial()
+    assert partial is not None
+    assert partial["costUsd"] == live["costUsd"]
+    return partial["costUsd"]
+
+
+def test_partial_cost_uses_the_models_own_rates(bridge: ModuleType) -> None:
+    """Sonnet 5 is priced at its own 2/10, not the Haiku floor and not Sonnet 4's 3/15."""
+    assert _partial_cost(bridge, "claude-sonnet-5-5") == pytest.approx(12.0)
+    assert _partial_cost(bridge, "claude-sonnet-4-6") == pytest.approx(18.0)
+
+
+def test_partial_cost_falls_back_to_the_haiku_floor_for_an_unknown_model(
+    bridge: ModuleType,
+) -> None:
+    assert _partial_cost(bridge, None) == pytest.approx(6.0)
+    assert _partial_cost(bridge, "claude-opus-4-8[1m]") == pytest.approx(6.0)
+
+
 def test_second_turn_reports_only_its_growth(bridge: ModuleType) -> None:
     """The cloud totals are cumulative, so a turn's share is the growth since the last result."""
     tracker = bridge.UsageTracker()

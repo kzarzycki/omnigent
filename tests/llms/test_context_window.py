@@ -431,6 +431,9 @@ def test_get_model_context_window_encoded_and_offline_fallback(
         ("Gemini 3 Pro (High)", "gemini-3-pro"),
         ("gemini-2.5-flash", None),
         ("Claude Sonnet 4.6", None),
+        ("Gemini Neon", "gemini-4-neon"),
+        ("Gemini Neon (High)", "gemini-4-neon"),
+        ("Gemini 4 Neon", "gemini-4-neon"),
     ],
 )
 def test_gemini_catalog_id(name: str, expected: str | None) -> None:

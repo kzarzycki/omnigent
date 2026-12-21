@@ -1150,13 +1150,47 @@ _TOKEN_FIELDS = (
 )
 
 
-# USD per token at the cheapest Claude rates (Haiku): a floor for what a turn cost.
+# USD per token at the cheapest Claude rates (Haiku): a floor for what a turn cost when the
+# model is unknown or has no rates of its own below.
 _FLOOR_RATES = {
     "input_tokens": 1e-6,
     "output_tokens": 5e-6,
     "cache_read_input_tokens": 1e-7,
     "cache_creation_input_tokens": 1.25e-6,
 }
+
+# USD per token for models whose rates are known, as (model-id prefix, rates), most
+# specific first. A known model is priced at its own rates, so a Sonnet 5 turn is neither
+# floored at Haiku rates nor over-priced at the older Sonnet 4 rates.
+_MODEL_RATES: tuple[tuple[str, dict[str, float]], ...] = (
+    (
+        "claude-sonnet-5",
+        {
+            "input_tokens": 2e-6,
+            "output_tokens": 1e-5,
+            "cache_read_input_tokens": 2e-7,
+            "cache_creation_input_tokens": 2.5e-6,
+        },
+    ),
+    (
+        "claude-sonnet-4",
+        {
+            "input_tokens": 3e-6,
+            "output_tokens": 1.5e-5,
+            "cache_read_input_tokens": 3e-7,
+            "cache_creation_input_tokens": 3.75e-6,
+        },
+    ),
+)
+
+
+def _rates_for(model: str | None) -> dict[str, float]:
+    """Per-token rates for ``model``, or the Haiku floor when they are not known."""
+    bare = (model or "").lower().rsplit("/", 1)[-1].removeprefix("databricks-")
+    for prefix, rates in _MODEL_RATES:
+        if bare.startswith(prefix):
+            return rates
+    return _FLOOR_RATES
 
 
 class UsageTracker:
@@ -1241,6 +1275,7 @@ class UsageTracker:
     def take_live_update(self) -> dict | None:
         """Incremental ACP ``usage_update`` for newly observed mid-turn tokens, or ``None``."""
         partial = self._partial_totals()
+        rates = _rates_for(self.model)
         delta: dict[str, int] = {}
         for key, acp_key in _TOKEN_FIELDS:
             cur = partial.get(key, 0)
@@ -1251,9 +1286,7 @@ class UsageTracker:
                 self._emitted_partial[key] = cur
         if not delta:
             return None
-        total_floor = round(
-            sum(partial.get(key, 0) * _FLOOR_RATES[key] for key, _ in _TOKEN_FIELDS), 6
-        )
+        total_floor = round(sum(partial.get(key, 0) * rates[key] for key, _ in _TOKEN_FIELDS), 6)
         cost_delta = round(max(0.0, total_floor - self._emitted_floor), 6)
         self._emitted_floor = round(self._emitted_floor + cost_delta, 6)
         upd: dict = {"sessionUpdate": "usage_update", **delta}
@@ -1284,11 +1317,12 @@ class UsageTracker:
             return None
         out: dict = {}
         floor = 0.0
+        rates = _rates_for(self.model)
         for key, acp_key in _TOKEN_FIELDS:
             if key in partial:
                 out[acp_key] = partial[key]
                 self.seen[key] = self.seen.get(key, 0) + partial[key]
-                floor += partial[key] * _FLOOR_RATES[key]
+                floor += partial[key] * rates[key]
         out["costUsd"] = round(floor, 6)
         self.seen["booked_estimate"] = self.seen.get("booked_estimate", 0) + out["costUsd"]
         out["totalTokens"] = out.get("inputTokens", 0) + out.get("outputTokens", 0)

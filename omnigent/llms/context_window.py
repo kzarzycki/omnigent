@@ -359,6 +359,11 @@ def compute_llm_cost(usage: dict[str, Any], pricing: ModelPricing) -> float:
 _GEMINI_DISPLAY_TIER = re.compile(r"\s*\([^)]*\)")
 
 
+# Display names the harness reports without the catalog's version segment, mapped to the
+# catalog id, e.g. ``"Gemini Neon"`` is the catalog's ``gemini-4-neon``.
+_GEMINI_DISPLAY_ALIASES = {"gemini-neon": "gemini-4-neon"}
+
+
 def gemini_catalog_id(model: str) -> str | None:
     """
     Map an Antigravity Gemini display name to its catalog model id.
@@ -376,7 +381,8 @@ def gemini_catalog_id(model: str) -> str | None:
     stripped = _GEMINI_DISPLAY_TIER.sub("", model).strip()
     if not stripped.lower().startswith("gemini ") or " " not in stripped:
         return None
-    return "-".join(stripped.lower().split())
+    catalog_id = "-".join(stripped.lower().split())
+    return _GEMINI_DISPLAY_ALIASES.get(catalog_id, catalog_id)
 
 
 def fetch_model_pricing_with_provider(

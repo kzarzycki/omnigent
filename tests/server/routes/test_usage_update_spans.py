@@ -25,6 +25,42 @@ def _run(coro: object) -> None:
     asyncio.run(coro)  # type: ignore[arg-type]
 
 
+def test_relay_usage_delta_emits_a_span_with_the_reported_context(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ACP / claude-cloud usage deltas arrive on the relay path and emit a span too."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(telemetry._make_session_id_processor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(trace, "get_tracer", lambda *_a, **_k: provider.get_tracer("t"))
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _conv: "acp")
+    usage_spans._tool_output_bytes.clear()
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="relay", agent_id=_AGENT_ID, labels={})
+    orchestration._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "total_tokens": 150,
+                "cost_usd": 0.01,
+                "model": "claude-sonnet-5-5",
+                "context_tokens": 4321,
+            }
+        },
+        conv.id,
+        store,
+        is_delta=True,
+    )
+    (span,) = [dict(s.attributes or {}) for s in exporter.get_finished_spans()]
+    assert span["omnigent.harness"] == "acp"
+    assert span["gen_ai.usage.input_tokens"] == 120
+    assert span["gen_ai.usage.output_tokens"] == 30
+    assert span["omnigent.usage.context_tokens"] == 4321
+
+
 @pytest.mark.parametrize("harness", ["codex-native", "antigravity-native"])
 def test_span_tokens_match_counters_for_a_native_session(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, harness: str
