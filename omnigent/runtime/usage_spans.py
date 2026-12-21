@@ -36,6 +36,9 @@ _CACHE_CREATION_TTL_ATTRIBUTES = {
     "cache_creation_5m_tokens": "omnigent.usage.cache_creation_5m_tokens",
 }
 
+# Wall-clock split of the time since the previous usage update, as ``omnigent.turn.<key>``.
+_TURN_SPLIT_KEYS = ("llm_ms", "external_wait_ms", "idle_ms")
+
 _tool_output_bytes: OrderedDict[str, int] = OrderedDict()
 
 
@@ -85,6 +88,8 @@ def record_usage_update(
     pr: str | None = None,
     activity: str | None = None,
     subactivity: str | None = None,
+    active_pr: str | None = None,
+    turn_split: Mapping[str, Any] | None = None,
 ) -> None:
     """
     Emit one ``omnigent.usage.update`` span for a usage write that grew.
@@ -102,6 +107,11 @@ def record_usage_update(
     :param role: The session's ``omni.role``.
     :param repo: The session's repo as ``owner/name``.
     :param pr: The session's ``omni.pr``.
+    :param active_pr: The one PR the session is working on, e.g. ``"o/r#42"``; set as
+        ``omnigent.active_pr`` when known, so a lead with many PRs is not cut at the label length.
+    :param turn_split: Wall-clock since the previous usage update, in ms, as
+        ``{"llm_ms": int, "external_wait_ms": int, "idle_ms": int}``; each value that is a
+        non-negative number is set as ``omnigent.turn.<key>``.
     """
     try:
         if not telemetry.telemetry_enabled():
@@ -120,6 +130,12 @@ def record_usage_update(
             "omnigent.pr": pr or "",
             "omnigent.usage.tool_output_bytes": tool_bytes,
         }
+        if active_pr:
+            attributes["omnigent.active_pr"] = active_pr
+        for key in _TURN_SPLIT_KEYS:
+            ms = _int((turn_split or {}).get(key))
+            if ms is not None:
+                attributes[f"omnigent.turn.{key}"] = ms
         if model:
             attributes["gen_ai.request.model"] = model
         if activity:

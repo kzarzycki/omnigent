@@ -13,13 +13,16 @@ The ``reasoning`` token type is "of which": reasoning tokens are a subset of
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
 
 from opentelemetry import metrics as otel_metrics
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime.telemetry import telemetry_guarded
 
 _OTEL_METER_NAME = "omnigent.usage"
@@ -63,6 +66,60 @@ def repo_from_workspace(workspace: str | None) -> str:
         return ""
     repo = match.group("repo")
     return repo.removesuffix(".git")
+
+
+_REPO_FROM_PR = re.compile(rf"^(?P<repo>{_REPO_NAME}/{_REPO_NAME})#\d+")
+_GIT_ORIGIN_TIMEOUT_S = 1.0
+_MAX_ORIGIN_CACHE = 512
+_origin_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+
+
+def repo_from_pr(pr: str | None) -> str:
+    """
+    Read the repository out of a PR reference that names it.
+
+    :param pr: A session's ``omni.pr`` label, e.g. ``"o/r#42"`` or ``"o/r#42,o/r#43"``.
+    :returns: ``"o/r"``, or ``""`` for a bare number such as ``"42"``.
+    """
+    match = _REPO_FROM_PR.match((pr or "").strip())
+    return match.group("repo") if match else ""
+
+
+def repo_from_git_origin(workspace: str | None) -> str:
+    """
+    Read ``owner/name`` from the ``origin`` remote of a local checkout.
+
+    The answer, including "none", is cached per workspace path, and the lookup is bounded
+    to about a second, so a slow or missing checkout costs the usage write at most once.
+
+    :param workspace: A session's workspace path, e.g. ``"/work/checkout"``.
+    :returns: ``"o/r"``, or ``""`` when the path is not a checkout of a hosted repository.
+    """
+    path = (workspace or "").strip()
+    if not path:
+        return ""
+    cached = _origin_cache.get(path)
+    if cached is not None:
+        return cached
+    repo = ""
+    if os.path.isdir(path):
+        try:
+            out = subprocess.run(
+                ["git", "-C", path, "config", "--get", "remote.origin.url"],
+                capture_output=True,
+                text=True,
+                timeout=_GIT_ORIGIN_TIMEOUT_S,
+                check=False,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            if out.returncode == 0:
+                repo = repo_from_workspace(out.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            repo = ""
+    if len(_origin_cache) >= _MAX_ORIGIN_CACHE:
+        _origin_cache.pop(next(iter(_origin_cache)))
+    _origin_cache[path] = repo
+    return repo
 
 
 @lru_cache(maxsize=1)

@@ -427,14 +427,18 @@ def test_long_tool_duration_not_truncated_and_no_stale_cost_across_usage_updates
     elapsed = activity_metrics.observe_tool_result("s_long", "c1", now=1811.0)
     assert elapsed == pytest.approx(1801.0)
 
-    # First usage update attributes cost to testing.unit; subsequent tool-free updates must not.
+    # First usage update attributes cost to testing.unit; subsequent tool-free updates are the
+    # model answering (reasoning.synthesis) and must not re-bill the finished tool's activity.
     assert activity_metrics.record_usage_cost("s_long", 0.50) == ("testing", "unit")
-    assert activity_metrics.record_usage_cost("s_long", 0.50) is None
-    assert activity_metrics.record_usage_cost("s_long", 0.50) is None
+    assert activity_metrics.record_usage_cost("s_long", 0.50) == ("reasoning", "synthesis")
+    assert activity_metrics.record_usage_cost("s_long", 0.50) == ("reasoning", "synthesis")
 
     pts = _points(metric_reader)
     assert pts[activity_metrics.SECONDS_METRIC_NAME][0][1] == pytest.approx(1801.0)
-    assert pts[activity_metrics.COST_METRIC_NAME][0][1] == pytest.approx(0.50)
+    cost = {
+        (a["activity"], a["subactivity"]): v for a, v in pts[activity_metrics.COST_METRIC_NAME]
+    }
+    assert cost == {("testing", "unit"): pytest.approx(0.50), ("reasoning", "synthesis"): 1.0}
 
 
 @pytest.mark.asyncio
@@ -824,7 +828,7 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         excluded=False,
     )
     start_ns = 1_700_000_000_000_000_000
-    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"
+    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"  # pragma: allowlist secret
     activity_metrics.observe_tool_call(
         "conv_span_1",
         "Bash",
@@ -1110,3 +1114,74 @@ async def test_tool_call_span_orchestration_e2e_and_exclusion_parity(
         {"call_id": "e3", "output": "ok"},
     )
     assert len(span_exporter.get_finished_spans()) == 1
+
+
+def test_tool_less_update_is_reasoning_synthesis(metric_reader: InMemoryMetricReader) -> None:
+    activity_metrics.set_session_context("s_synth", labels=None, excluded=False)
+    assert activity_metrics.record_usage_cost("s_synth", 0.25) == ("reasoning", "synthesis")
+    pts = _points(metric_reader)
+    assert [
+        (a["activity"], a["subactivity"]) for a, _ in pts[activity_metrics.COST_METRIC_NAME]
+    ] == [("reasoning", "synthesis")]
+
+
+def test_update_while_a_tool_runs_keeps_the_last_activity(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    activity_metrics.set_session_context("s_keep", labels=None, excluded=False)
+    activity_metrics.observe_tool_call("s_keep", "Bash", {"command": "pytest -q"}, "c1", now=1.0)
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("testing", "unit")
+    # The tool is still running: a sub-turn update keeps its activity instead of going blank.
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("testing", "unit")
+    activity_metrics.observe_tool_result("s_keep", "c1", now=5.0)
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("testing", "unit")  # its time
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("reasoning", "synthesis")
+
+
+def test_turn_split_separates_model_tool_and_idle_time(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    sid = "s_split"
+    activity_metrics.set_session_context(sid, labels=None, excluded=False)
+    state = activity_metrics._sessions[sid]
+    state.created_mono = 100.0
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "pytest -q"}, "c1", now=110.0)
+    activity_metrics.observe_tool_result(sid, "c1", now=140.0)
+    activity_metrics.record_usage_cost(sid, 0.1, now=150.0)
+    # 50 s since the session was first seen: 30 s of tool, 20 s of model.
+    assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 20_000,
+        "external_wait_ms": 30_000,
+        "idle_ms": 0,
+    }
+    assert activity_metrics.take_turn_split(sid) is None  # read once
+    # Nothing ran for an hour: the session waited for its user, so the gap is idle.
+    activity_metrics.record_usage_cost(sid, 0.1, now=3750.0)
+    assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 0,
+        "external_wait_ms": 0,
+        "idle_ms": 3_600_000,
+    }
+    # A short gap with no tool is the model.
+    activity_metrics.record_usage_cost(sid, 0.1, now=3760.0)
+    split = activity_metrics.take_turn_split(sid)
+    assert split == {"llm_ms": 10_000, "external_wait_ms": 0, "idle_ms": 0}
+    assert all(isinstance(v, int) and v >= 0 for v in split.values())
+
+
+def test_turn_split_caps_overlapping_tool_time_at_the_window(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    sid = "s_overlap"
+    activity_metrics.set_session_context(sid, labels=None, excluded=False)
+    activity_metrics._sessions[sid].created_mono = 0.0
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "sleep 9"}, "a", now=0.0)
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "sleep 9"}, "b", now=0.0)
+    activity_metrics.observe_tool_result(sid, "a", now=9.0)
+    activity_metrics.observe_tool_result(sid, "b", now=9.0)
+    activity_metrics.record_usage_cost(sid, 0.1, now=10.0)
+    assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 0,
+        "external_wait_ms": 10_000,
+        "idle_ms": 0,
+    }

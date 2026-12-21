@@ -1074,7 +1074,7 @@ def test_usage_metrics_for_session_without_host_or_project(
     assert cost[0]["omnigent.host.name"] == "unknown"
     assert cost[0]["omnigent.agent.name"] == "unknown"
     assert cost[0]["omnigent.project.name"] == ""
-    assert cost[0]["omnigent.role"] == "other"
+    assert cost[0]["omnigent.role"] == "interactive"  # no label, no parent, not a scheduled run
     assert cost[0]["omnigent.pr"] == ""
     assert cost[0]["omnigent.user"] == "unknown"
     assert cost[0]["omnigent.repo"] == ""
