@@ -401,9 +401,9 @@ async def test_a_relayed_message_is_delivered_once_the_wedged_pane_is_really_gon
     The retry reaches a fresh terminal only because the reap ended the old process.
 
     The replacement refuses (a prompt timeout) while the old worker is alive, as
-    a relaunch resuming a conversation a live process still holds does. Nothing
-    server-side retries a timed-out relay: the sender's next message is the
-    retry, one injection per turn.
+    a relaunch resuming a conversation a live process still holds does. The
+    executor makes one injection per turn, and reaps only once it has kept the
+    pane for ``CLAUDE_PROMPT_BUSY_KEEPS`` timeouts.
     """
     pane = make_pane("ignore")
     delivered: list[str] = []
@@ -427,6 +427,12 @@ async def test_a_relayed_message_is_delivered_once_the_wedged_pane_is_really_gon
             )
         ]
 
+    for _ in range(bridge.CLAUDE_PROMPT_BUSY_KEEPS):
+        kept = await turn()
+        assert isinstance(kept[0], ExecutorError)
+        assert kept[0].code == bridge.CLAUDE_PROMPT_BUSY_CODE
+        assert _alive(pane.main)
+
     first = await turn()
     second = await turn()
 
@@ -434,7 +440,7 @@ async def test_a_relayed_message_is_delivered_once_the_wedged_pane_is_really_gon
     assert not _alive(pane.main)
     assert not isinstance(second[0], ExecutorError)
     assert delivered == ["hello"]
-    assert attempts == ["hello", "hello"]
+    assert attempts == ["hello"] * (bridge.CLAUDE_PROMPT_BUSY_KEEPS + 2)
 
 
 @pytest.mark.asyncio
@@ -459,16 +465,24 @@ async def test_a_replacement_that_also_times_out_fails_cleanly_without_retrying(
     )
     executor = ClaudeNativeExecutor(first_pane.bridge_dir)
 
-    for expected_pane in (first_pane, second_pane):
-        current[0] = expected_pane
-        events = [
+    async def turn() -> list[object]:
+        return [
             event
             async for event in executor.run_turn(
                 messages=[{"role": "user", "content": "hello"}], tools=[], system_prompt=""
             )
         ]
+
+    for _ in range(bridge.CLAUDE_PROMPT_BUSY_KEEPS):
+        await turn()
+        assert _alive(first_pane.main)
+
+    for expected_pane in (first_pane, second_pane):
+        current[0] = expected_pane
+        events = await turn()
         assert len(events) == 1
         assert isinstance(events[0], ExecutorError) and events[0].undelivered is True
         assert not _alive(expected_pane.main)
 
-    assert attempts == ["hello", "hello"]  # one injection per turn, no inner retry loop
+    # one injection per turn, no inner retry loop
+    assert attempts == ["hello"] * (bridge.CLAUDE_PROMPT_BUSY_KEEPS + 2)
