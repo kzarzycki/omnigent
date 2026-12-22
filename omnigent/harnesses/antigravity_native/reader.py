@@ -832,7 +832,7 @@ def _is_turn_close_step(step: dict[str, object]) -> bool:
     return step.get("status") == _STATUS_ERROR
 
 
-def _status_event(status: str) -> OutboundEvent:
+def _status_event(status: str, turn_id: str | None = None) -> OutboundEvent:
     """
     Build an ``external_session_status`` edge.
 
@@ -842,11 +842,15 @@ def _status_event(status: str) -> OutboundEvent:
     with the transcript path.
 
     :param status: Session status, e.g. ``"running"`` or ``"idle"``.
+    :param turn_id: Identity of the turn a closing edge ends, stable across
+        re-posts. The server dedupes subscriber wakeups on it; without one it
+        guesses from the transcript, and a turn that added no reply reads as the
+        previous turn and wakes nobody.
     :returns: One ``external_session_status`` event.
     """
     return OutboundEvent(
         event_type="external_session_status",
-        data={"status": status},
+        data={"status": status} if turn_id is None else {"status": status, "turn_id": turn_id},
         step_index=0,
     )
 
@@ -1248,7 +1252,9 @@ async def _close_stranded_turn(
         session_id,
         cascade_id,
     )
-    state.turn_active = not await _post_event(client, session_id, _status_event(_STATUS_IDLE))
+    state.turn_active = not await _post_event(
+        client, session_id, _status_event(_STATUS_IDLE, state.turn_id)
+    )
 
 
 async def supervise_reader(
@@ -1560,6 +1566,8 @@ class _ReaderState:
         committed ``message`` is posted (stream path only).
     :param turn_active: Whether a turn is currently considered open (a RUNNING
         edge fired and no closing IDLE edge yet).
+    :param turn_id: Identity of the latest user turn, derived from its
+        USER_INPUT step; sent on the edge that closes it.
     :param posted_model_enum: The last model enum already mirrored via
         ``external_model_change``. ``None`` = none posted yet.  Tracks the raw
         enum (NOT the displayName) so de-dup comparison is enum-stable.
@@ -1606,6 +1614,7 @@ class _ReaderState:
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
+    turn_id: str | None = None
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1778,6 +1787,7 @@ async def _seed_resume_state_from_snapshot(
         _accumulate_step_usage(step, state)
         if _is_user_turn_step(step):
             seeded_turn_active = True
+            state.turn_id = _step_source_id(cascade_id, step, "turn")
             model_enum = _requested_model_enum_from_step(step)
             if model_enum is not None:
                 state.posted_model_enum = model_enum
@@ -2161,12 +2171,15 @@ async def _process_committed_step(
             prefixes=state.prefixes,
             delta_chunks=state.delta_chunks,
         )
+        if _is_user_turn_step(step):
+            state.turn_id = _step_source_id(cascade_id, step, "turn")
         state.turn_active = await _emit_step(
             step,
             client=client,
             session_id=session_id,
             cascade_id=cascade_id,
             turn_active=state.turn_active,
+            turn_id=state.turn_id,
         )
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
@@ -2920,6 +2933,7 @@ async def _emit_step(
     session_id: str,
     cascade_id: str,
     turn_active: bool,
+    turn_id: str | None = None,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2934,6 +2948,7 @@ async def _emit_step(
     :param session_id: Omnigent conversation id to mirror into.
     :param cascade_id: agy cascade id (namespaces response/call ids).
     :param turn_active: Whether a turn is currently considered open on entry.
+    :param turn_id: Identity of the open turn, sent on its closing edge.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
@@ -2956,7 +2971,9 @@ async def _emit_step(
         # for good: the turn is over in agy, so nothing else would post it. Keep
         # the turn open on a failed delivery and the idle backstop
         # (``_close_turn_if_stranded``) re-posts it on the next quiescent tick.
-        turn_active = not await _post_event(client, session_id, _status_event(close_status))
+        turn_active = not await _post_event(
+            client, session_id, _status_event(close_status, turn_id)
+        )
 
     return turn_active
 
