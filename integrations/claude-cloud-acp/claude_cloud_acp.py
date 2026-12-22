@@ -498,6 +498,11 @@ NO_ATTRIBUTION_SETTINGS = json.dumps(
 )
 
 
+# This session's identity, stamped on the bridge's own env by the ACP executor
+# (`clean_agent_env`). The URL is absent when the runner knows no server URL.
+IDENTITY_ENV = ("OMNIGENT_SESSION_ID", "OMNIGENT_SESSION_URL")
+
+
 # Where a session's repo, ref and environment come from, in order: the `session/new`
 # `_meta` (see `source_from_meta`), these variables, then `cwd`'s git checkout.
 SOURCE_ENV = {
@@ -617,6 +622,11 @@ def creation_body(
         context["model"] = model
     if effort or EFFORT:
         context["effort_level"] = effort or EFFORT
+    # The VM's shell variables travel in the context. Not in `apply_flag_settings`,
+    # which rejects `env` (#3417), and not as an `update_environment_variables`
+    # event, which the cloud CLI drops from the session stream.
+    if identity := {key: value for key in IDENTITY_ENV if (value := os.environ.get(key))}:
+        context["environment_variables"] = identity
     branch = src.get("push_existing_branch") or src.get("push_branch")
     if branch and (repo := github_repo(src["remote_url"])):
         context["outcomes"] = [
@@ -755,7 +765,7 @@ class McpProxy:
         if self.proc is not None and self.proc.poll() is None:
             return
         # os.environ already carries this session's OMNIGENT_SESSION_ID / OMNIGENT_SESSION_URL
-        # (the ACP executor's clean_agent_env stamps them), so the local MCP proxy inherits them.
+        # (see IDENTITY_ENV), so the local MCP proxy inherits them.
         env = {**os.environ, **{e["name"]: e["value"] for e in self.spec.get("env") or []}}
         with _spawn_lock:
             if _shutting_down.is_set():
@@ -2675,6 +2685,8 @@ def check_direct_creation(work: Path) -> None:
         with_env = creation_body("x", named, None, None)["events"][1]["payload"]["request"]
         assert with_env["subtype"] == "apply_flag_settings"
         assert with_env["settings"] == json.loads(NO_ATTRIBUTION_SETTINGS)
+        context = creation_body("x", named, None, None)["config"]
+        assert context["environment_variables"]["OMNIGENT_SESSION_ID"] == "c" * 32
         del os.environ["OMNIGENT_SESSION_ID"], os.environ["OMNIGENT_SESSION_URL"]
         # A new branch push does not reuse; an unknown mode sends no mode event.
         body = creation_body(
