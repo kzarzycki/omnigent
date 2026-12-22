@@ -2667,16 +2667,20 @@ async def test_session_subscribe_hears_an_agy_turn_with_no_new_reply_once(
     assert len(runner.notices(watcher["id"])) == 1
     await _finish_turns(client, watcher["id"])
 
-    # The second turn adds no reply, so the idle backstop closes it.
-    await step(second_user)
-    for _ in range(2):
-        state.turn_active = True  # the first post's response was lost
-        await reader._close_stranded_turn(
-            client=client, session_id=worker, cascade_id="cascade", state=state
-        )
-        await _settle()
-
-    assert len(runner.notices(watcher["id"])) == 2
+    # Neither later turn adds a reply, so the idle backstop closes each. Two in a
+    # row: without the turn named, both would dedupe on the first turn's reply.
+    third_user = copy.deepcopy(user)
+    third_user["metadata"]["executionId"] = "third-turn"
+    for notices, next_user in ((2, second_user), (3, third_user)):
+        await step(next_user)
+        for _ in range(2):
+            state.turn_active = True  # the first post's response was lost
+            await reader._close_stranded_turn(
+                client=client, session_id=worker, cascade_id="cascade", state=state
+            )
+            await _settle()
+        assert len(runner.notices(watcher["id"])) == notices
+        await _finish_turns(client, watcher["id"])
 
 
 async def _nothing(*_args: Any, **_kwargs: Any) -> None:

@@ -2452,7 +2452,11 @@ async def _mirror_subagent_cascade(
                         child_cascade_id,
                         child_session_id,
                     )
-                    await _post_event(client, child_session_id, _status_event(_STATUS_IDLE))
+                    await _post_event(
+                        client,
+                        child_session_id,
+                        _status_event(_STATUS_IDLE, child_state.turn_id),
+                    )
                     return
                 # agy says it is still working, so keep mirroring — but a child
                 # that never reports idle would otherwise re-ask every window for
