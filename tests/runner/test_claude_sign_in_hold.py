@@ -89,6 +89,17 @@ def _not_accepted_refusal(*, undelivered: bool = True) -> str:
     return _sse({"type": "response.failed", "response": {"status": "failed"}, "error": error})
 
 
+def _prompt_busy_refusal(*, undelivered: bool = True) -> str:
+    error: dict[str, Any] = {
+        "code": "claude_prompt_busy",
+        "message": "Claude Code terminal did not become ready within 30.0s. "
+        "The message was not delivered.",
+    }
+    if undelivered:
+        error["undelivered"] = True
+    return _sse({"type": "response.failed", "response": {"status": "failed"}, "error": error})
+
+
 def _prompt_timeout_refusal(*, undelivered: bool = True) -> str:
     error: dict[str, Any] = {
         "code": "claude_prompt_timeout",
@@ -104,6 +115,10 @@ _PROMPT_TIMEOUT = [
     _sse({"type": "response.created", "response": {"id": "resp_1"}}),
     _prompt_timeout_refusal(),
 ]
+_PROMPT_BUSY = [
+    _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+    _prompt_busy_refusal(),
+]
 _NOT_ACCEPTED = [
     _sse({"type": "response.created", "response": {"id": "resp_1"}}),
     _not_accepted_refusal(),
@@ -114,6 +129,7 @@ _REFUSAL_CODES = [
     "databricks_sign_in_pending",
     "claude_submit_not_accepted",
     "claude_prompt_timeout",
+    "claude_prompt_busy",
 ]
 
 
@@ -123,6 +139,7 @@ def _refused_frames(code: str, *, undelivered: bool = True) -> list[str]:
         "databricks_sign_in_pending": _sign_in_refusal,
         "claude_submit_not_accepted": _not_accepted_refusal,
         "claude_prompt_timeout": _prompt_timeout_refusal,
+        "claude_prompt_busy": _prompt_busy_refusal,
     }[code](undelivered=undelivered)
     return [_REFUSED[0], refusal]
 
@@ -1240,6 +1257,71 @@ async def test_submit_refused_past_every_wait_fails_once_with_its_code(
 
 
 @pytest.mark.asyncio
+async def test_prompt_timeout_on_a_live_pane_holds_and_delivers_without_failing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pane kept alive mid-tool-call is not failed: the message is retried and delivered."""
+    monkeypatch.setattr(runner_app, "_CLAUDE_PROMPT_BUSY_WAITS_S", (0.01, 0.01, 0.01, 0.01))
+    app, harness, _server = _build_app([_PROMPT_BUSY, _PROMPT_BUSY, _DELIVERED])
+    sid = uuid.uuid4().hex
+    with caplog.at_level(logging.INFO):
+        async with _runner_client(app) as client:
+            await _create_session(client, sid)
+            await client.post(f"/v1/sessions/{sid}/events", json=_message("queued"))
+            await _until(
+                lambda: (
+                    len(harness.posted_bodies) == 3
+                    and not app.state.session_message_buffers.get(sid)
+                    and sid not in app.state.active_turns
+                )
+            )
+
+    assert [_sent_text(body) for body in harness.posted_bodies] == ["queued"] * 3
+    published = _published(app, sid)
+    assert not [e for e in published if e.get("type") == "response.failed"]
+    assert not [
+        e for e in published if e.get("type") == "session.status" and e["status"] == "failed"
+    ]
+    assert sid not in app.state.sign_in_holds
+    assert [
+        r
+        for r in caplog.records
+        if getattr(r, "event_name", "") == "native_input_held_for_busy_pane"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prompt_busy_past_every_wait_fails_once_instead_of_dropping_silently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the pane never frees up, the failure is reported once, with its code."""
+    waits = (0.01, 0.01, 0.01, 0.01)
+    monkeypatch.setattr(runner_app, "_CLAUDE_PROMPT_BUSY_WAITS_S", waits)
+    app, harness, _server = _build_app([_PROMPT_BUSY])
+    sid = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        await _create_session(client, sid)
+        await client.post(f"/v1/sessions/{sid}/events", json=_message("queued"))
+        await _until(
+            lambda: (
+                len(harness.posted_bodies) == len(waits) + 1 and sid not in app.state.active_turns
+            )
+        )
+        await asyncio.sleep(0.1)
+
+    failed = [
+        e
+        for e in _published(app, sid)
+        if e.get("type") == "session.status" and e.get("status") == "failed"
+    ]
+    assert len(failed) == 1
+    assert failed[0]["error"]["code"] == "claude_prompt_busy"
+    assert len(harness.posted_bodies) == len(waits) + 1
+    assert not app.state.session_message_buffers.get(sid)
+    assert sid not in app.state.sign_in_holds
+
+
+@pytest.mark.asyncio
 async def test_prompt_timeout_recycles_the_terminal_once_and_resends(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1337,6 +1419,8 @@ class _LiveExecutorHarness(_ScriptedHarnessClient):
         self.delivered: list[str] = []
         self.attempt_hooks: dict[int, Callable[[], None]] = {}
         self._alive = _pane_alive
+        # These panes are wedged for good, so the recycle path runs without busy keeps.
+        monkeypatch.setattr(executor_module, "CLAUDE_PROMPT_BUSY_KEEPS", 0)
         monkeypatch.setattr(executor_module, "inject_user_message", self._inject)
         monkeypatch.setattr(
             executor_module,
