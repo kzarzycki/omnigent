@@ -1375,7 +1375,6 @@ class _ManagedMintTokenFactory:
             # it is still valid; otherwise report "no token" and let the
             # tunnel's / HTTP client's on-401 retry drive the next mint.
             return self._still_valid_cached_token(now)
-        self.server_unreachable = False
         self._cached_token = token
         self._cached_expires_at = expires_at
         # Promote the minted JWT to proxy bearer so subsequent refreshes
