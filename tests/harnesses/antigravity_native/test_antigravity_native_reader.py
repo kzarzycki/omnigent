@@ -5354,6 +5354,8 @@ async def test_a_child_that_goes_quiet_without_closing_is_closed_from_agy_status
     assert sink.statuses() == ["running", "idle"], (
         f"a stalled child must still be closed out; got {sink.statuses()}"
     )
+    idle = sink.posts[-1][1]
+    assert idle["turn_id"], f"the closing edge must name its turn; got {idle}"
 
 
 async def test_a_quiet_child_agy_still_reports_running_is_not_closed(

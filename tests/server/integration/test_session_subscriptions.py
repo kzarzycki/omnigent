@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import itertools
 import json
 import uuid
@@ -17,6 +18,7 @@ import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.harnesses.antigravity_native import reader
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime import pending_elicitations
 from omnigent.server import idle_queue, session_subscriptions
@@ -2618,3 +2620,68 @@ async def test_atomic_subscribe_tool_text_does_not_limit_subscribe_to_agent_id()
     properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
 
     assert "agent_id only" not in properties["subscribe"]["description"]
+
+
+_AGY = {"type": "omnigent", "config": {"harness": "antigravity-native"}}
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["subscribe", "subscribe_on_create"])
+async def test_session_subscribe_hears_an_agy_turn_with_no_new_reply_once(
+    client: httpx.AsyncClient, runner: _Runner, atomic: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reader's own steps drive the edges, as they do from a runner on any host."""
+    watcher = await create_test_session(client, title="watcher", executor=_AGY)
+    if atomic:
+        created = await _create_child(
+            client, watcher["agent_id"], parent_session_id=watcher["id"], subscribe=True
+        )
+        assert created.status_code in (200, 201), created.text
+        worker = created.json()["id"]
+    else:
+        worker = (await create_test_session(client, executor=_AGY))["id"]
+        await _subscribe(client, watcher["id"], worker)
+    fixtures = Path(__file__).parents[2] / "fixtures" / "antigravity" / "steps"
+    user, reply = (
+        json.loads((fixtures / f"{name}.json").read_text())
+        for name in ("user_input", "stream_planner_text_done")
+    )
+    second_user = copy.deepcopy(user)
+    second_user["metadata"]["executionId"] = "second-turn"
+    # Model lookup calls agy's own RPC port, which no test runs.
+    monkeypatch.setattr(reader, "_maybe_emit_model_change", _nothing)
+    state = reader._ReaderState(seen=set(), interacted=set())
+
+    async def step(raw: dict[str, Any]) -> None:
+        await reader._process_committed_step(
+            raw,
+            client=client,
+            session_id=worker,
+            cascade_id="cascade",
+            state=state,
+            on_pending_interaction=_nothing,
+        )
+        await _settle()
+
+    await step(user)
+    await step(reply)
+    assert len(runner.notices(watcher["id"])) == 1
+    await _finish_turns(client, watcher["id"])
+
+    # Neither later turn adds a reply, so the idle backstop closes each. Two in a
+    # row: without the turn named, both would dedupe on the first turn's reply.
+    third_user = copy.deepcopy(user)
+    third_user["metadata"]["executionId"] = "third-turn"
+    for notices, next_user in ((2, second_user), (3, third_user)):
+        await step(next_user)
+        for _ in range(2):
+            state.turn_active = True  # the first post's response was lost
+            await reader._close_stranded_turn(
+                client=client, session_id=worker, cascade_id="cascade", state=state
+            )
+            await _settle()
+        assert len(runner.notices(watcher["id"])) == notices
+        await _finish_turns(client, watcher["id"])
+
+
+async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+    return None

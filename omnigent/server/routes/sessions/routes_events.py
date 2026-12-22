@@ -3511,10 +3511,14 @@ def register_events_routes(
                                 turn_id=response_id,
                                 status=outcome,
                             )
+                        # A forwarder whose edge closes no response (agy)
+                        # names the turn instead, for the notice's dedupe.
+                        turn_id = data.get("turn_id")
                         await session_subscriptions.record_turn_end(
                             session_id,
                             cast(session_subscriptions.TurnOutcome, outcome),
-                            response_id,
+                            response_id
+                            or (turn_id if isinstance(turn_id, str) and turn_id else None),
                         )
             # Emit a turn-end telemetry event for native harnesses. "idle"
             # means the turn completed normally; "failed" means it errored.
