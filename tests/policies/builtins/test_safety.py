@@ -908,7 +908,7 @@ def test_ask_on_scheduled_task_change_shows_the_saved_workflow_it_runs(
     )
     reason = result["reason"]
     assert result["result"] == "ASK", reason
-    assert "workflow_id=0123456789abcdef0123456789abcdef" in reason
+    assert "workflow_id=0123456789abcdef0123456789abcdef" in reason  # pragma: allowlist secret
     instructions = reason.split("Full automation instructions:\n", 1)[1]
     assert instructions.startswith("Runs the saved workflow 0123456789abcdef0123456789abcdef")
     assert details in instructions
@@ -917,7 +917,10 @@ def test_ask_on_scheduled_task_change_shows_the_saved_workflow_it_runs(
 
 @pytest.mark.parametrize(
     "workflow_id",
-    ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"],
+    [
+        "0123456789abcdef0123456789abcdef",  # pragma: allowlist secret
+        "fedcba9876543210fedcba9876543210",  # pragma: allowlist secret
+    ],
     ids=["unchanged-workflow", "another-workflow"],
 )
 def test_an_update_that_keeps_a_workflows_specifics_shows_them(workflow_id: str) -> None:
@@ -1205,7 +1208,7 @@ def test_ask_on_scheduled_task_change_asks_for_update_naming_fields() -> None:
         }
     )
     assert result["result"] == "ASK"
-    assert "0123456789abcdef0123456789abcdef" in result["reason"]
+    assert "0123456789abcdef0123456789abcdef" in result["reason"]  # pragma: allowlist secret
     assert "state=paused" in result["reason"]
 
 
@@ -1292,7 +1295,7 @@ def test_scheduled_task_approval_denies_invalid_review_values(
         ("update", "permission_mode", "another-agent"),
     ],
 )
-def test_legacy_scheduled_task_approval_identifies_omitted_fields(
+def test_scheduled_task_approval_without_the_stored_task_identifies_omitted_fields(
     action: str, missing_field: str, agent_id: str | None
 ) -> None:
     from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
@@ -1317,7 +1320,7 @@ def test_legacy_scheduled_task_approval_identifies_omitted_fields(
     else:
         assert result["result"] == "ASK"
         if missing_field == "prompt":
-            expected_prompt = "(unchanged; not supplied by legacy caller)"
+            expected_prompt = "(unchanged; not supplied)"
             expected_permission = "auto"
         else:
             expected_prompt = "Review every issue."
@@ -1327,17 +1330,16 @@ def test_legacy_scheduled_task_approval_identifies_omitted_fields(
                 expected_permission = (
                     "existing override retained if agent_id is unchanged; "
                     "cleared to agent default (no task override) if agent_id changes "
-                    "(not supplied by legacy caller)"
+                    "(not supplied)"
                 )
             else:
-                expected_permission = "unchanged (not supplied by legacy caller)"
+                expected_permission = "unchanged (not supplied)"
         assert f"Task permission setting: {expected_permission}" in result["reason"].splitlines()
         assert result["reason"].endswith(
             f"Full automation instructions:\n{expected_prompt}\nApprove?"
         )
         if action == "update":
-            assert "Legacy partial update" in result["reason"]
-            assert "unchanged values were not supplied" not in result["reason"]
+            assert "The current task could not be loaded" in result["reason"]
 
 
 @pytest.mark.parametrize(

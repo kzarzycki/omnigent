@@ -3229,6 +3229,7 @@ def create_app(
 
     runtime_globals._host_store = host_store
     runtime_globals._project_store = project_store
+    runtime_globals._scheduled_task_store = scheduled_task_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry

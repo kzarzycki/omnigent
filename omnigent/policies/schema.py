@@ -241,6 +241,9 @@ class EventContext(TypedDict, total=False):
     permission_mode: str | None
     # Scheduled-task tools an ``allow_scheduled_task_tools`` policy opted in.
     scheduled_task_opt_in: list[str]
+    # The stored task a ``sys_scheduled_task_update`` call changes, as it is before the
+    # update. ``None`` on other events and when there is no task to compare with.
+    scheduled_task: dict[str, object] | None
 
 
 class PolicyEvent(TypedDict, total=False):

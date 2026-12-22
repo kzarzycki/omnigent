@@ -307,8 +307,8 @@ class SysScheduledTaskUpdateTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Update a scheduled task's mutable fields. Only the fields you pass "
-            "change, except prompt and permission_mode: first list the task and "
-            "resend those complete review fields even when they are unchanged. "
+            "change; omit every field you leave as it is, including prompt and "
+            "permission_mode. The user approves the changes shown as a diff. "
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
@@ -334,8 +334,8 @@ class SysScheduledTaskUpdateTool(Tool):
                             "type": "string",
                             "description": (
                                 "New prompt. For a task that runs a saved workflow the "
-                                "server writes the prompt: resend it unchanged, and change "
-                                "the run's specifics with workflow_details."
+                                "server writes the prompt: omit it, and change the run's "
+                                "specifics with workflow_details."
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
@@ -364,8 +364,8 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "or Devin (e.g. 'smart'). Other harnesses, such as "
                                 "claude-sdk, have no automation permission modes. Send JSON "
                                 "null (not the string 'null') for the agent default, and "
-                                "always for a harness without modes. Required for approval "
-                                "review; resend the current value when it is unchanged."
+                                "always for a harness without modes. Omit to keep the "
+                                "current mode."
                             ),
                         },
                         "archive_when_done": {
@@ -466,7 +466,7 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                     },
-                    "required": ["scheduled_task_id", "prompt", "permission_mode"],
+                    "required": ["scheduled_task_id"],
                     "additionalProperties": False,
                 },
             },

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     )
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.policy_store import PolicyStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
     from omnigent.terminals import TerminalRegistry
     from omnigent.tools import ToolManager
 
@@ -154,6 +155,16 @@ def get_policy_store() -> PolicyStore | None:
     :returns: The PolicyStore set during :func:`init`, or ``None``.
     """
     return _globals._policy_store
+
+
+def get_scheduled_task_store() -> ScheduledTaskStore | None:
+    """
+    Return the server's ScheduledTaskStore, or ``None`` where there is none.
+
+    :returns: The store the server app was created with; ``None`` in a runner, or on a
+        server without automations.
+    """
+    return _globals._scheduled_task_store
 
 
 def get_agent_cache() -> AgentCache:

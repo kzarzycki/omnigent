@@ -255,6 +255,9 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
             # caller); lets a policy tell an unattended skip-approval session.
             "permission_mode": ctx.permission_mode,
             "scheduled_task_opt_in": list(ctx.scheduled_task_opt_in),
+            # The stored task a sys_scheduled_task_update call changes, loaded by the
+            # engine. None on other events and when there is no task to compare with.
+            "scheduled_task": dict(ctx.scheduled_task) if ctx.scheduled_task else None,
         },
         # Mutable per-conversation state readable by the callable.
         # Empty dict when no policy has written state yet; the engine
