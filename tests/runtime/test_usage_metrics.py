@@ -101,3 +101,52 @@ def test_usage_growth_carries_harness_host_agent_project_role_pr_and_user(
     }
     assert points[usage_metrics.TOKENS_METRIC_NAME] == [({**split, "token.type": "output"}, 3)]
     assert points[usage_metrics.COST_METRIC_NAME] == [(split, pytest.approx(0.25))]
+
+
+def test_repo_from_pr_reads_only_a_prefix_that_names_the_repo() -> None:
+    assert usage_metrics.repo_from_pr("o/r#42") == "o/r"
+    assert usage_metrics.repo_from_pr("o/r#42,o/r#43") == "o/r"
+    assert usage_metrics.repo_from_pr("42") == ""
+    assert usage_metrics.repo_from_pr(None) == ""
+
+
+def test_repo_from_git_origin_reads_the_checkout_and_caches(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    usage_metrics._origin_cache.clear()
+    checkout = tmp_path / "checkout"  # type: ignore[operator]
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "-C", str(checkout), "remote", "add", "origin", "https://example.com/o/r.git"],
+        check=True,
+    )
+    assert usage_metrics.repo_from_git_origin(str(checkout)) == "o/r"
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("second lookup must come from the cache")
+
+    monkeypatch.setattr(usage_metrics.subprocess, "run", boom)
+    assert usage_metrics.repo_from_git_origin(str(checkout)) == "o/r"
+
+
+def test_repo_from_git_origin_is_empty_when_there_is_nothing_to_read(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    usage_metrics._origin_cache.clear()
+    assert usage_metrics.repo_from_git_origin(None) == ""
+    assert usage_metrics.repo_from_git_origin("/no/such/dir") == ""
+    plain = tmp_path / "plain"  # type: ignore[operator]
+    plain.mkdir()
+    assert usage_metrics.repo_from_git_origin(str(plain)) == ""
+
+    def slow(*_a: object, **_k: object) -> None:
+        raise subprocess.TimeoutExpired("git", 1.0)
+
+    monkeypatch.setattr(usage_metrics.subprocess, "run", slow)
+    usage_metrics._origin_cache.clear()
+    assert usage_metrics.repo_from_git_origin(str(plain)) == ""

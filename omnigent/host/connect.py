@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -205,7 +205,11 @@ from omnigent.host.session_slice import (
 )
 from omnigent.host.text_file import HostTextFileError, read_text_file
 from omnigent.host.voice import HostVoiceManager, probe_codex_voice_availability
-from omnigent.host_capabilities import HostPlacement, load_host_placement
+from omnigent.host_capabilities import (
+    HostPlacement,
+    load_host_agent_wrapper,
+    load_host_placement,
+)
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -1580,6 +1584,7 @@ class HostProcess:
         config_path: Path | None = None,
         default_agent: str | None = None,
         placement: HostPlacement | None = None,
+        agent_wrapper: Sequence[str] = (),
     ) -> None:
         """Initialize the host process.
 
@@ -1600,6 +1605,8 @@ class HostProcess:
             the zygote start in; ``None`` starts them in the daemon's cgroup.
         :param config_path: The host's ``config.yaml``, re-read at each stale
             runner check; ``None`` uses the default path.
+        :param agent_wrapper: ``host.agent_wrapper`` command tokens put in front of
+            every runner this host spawns; empty for none.
         """
         self._identity = identity
         self._config_path = host_config_path(config_path)
@@ -1764,7 +1771,13 @@ class HostProcess:
             _zygote_optout is not None and not env_truthy(_zygote_optout)
         )
         self._session_slice = session_slice
-        self._session_launch_prefix = session_slice.command_prefix if session_slice else ()
+        # ``host.agent_wrapper`` goes first, so its limits apply to the slice
+        # launcher and everything it starts; the zygote shares the prefix, so
+        # forked runners inherit it too.
+        self._session_launch_prefix = (
+            *agent_wrapper,
+            *(session_slice.command_prefix if session_slice else ()),
+        )
         self._zygote: ZygoteManager | None = (
             ZygoteManager(command_prefix=self._session_launch_prefix)
             if self._zygote_enabled
@@ -6627,6 +6640,7 @@ class HostProcess:
             voice_available=self._voice_available,
             placement=placement.placement,
             max_load=placement.max_load,
+            max_running_sessions=placement.max_running_sessions,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7531,6 +7545,7 @@ def _serve_host_until_exit(
         keep_runners_on_restart = load_keep_runners_on_restart(path)
         default_agent = load_default_agent(path)
         placement = load_host_placement(path)
+        agent_wrapper = load_host_agent_wrapper(path)
         session_slice = load_session_slice_config(path)
     except ValueError as exc:
         crash_reporting.report_host_exit(
@@ -7626,6 +7641,7 @@ def _serve_host_until_exit(
         config_path=path,
         default_agent=default_agent,
         placement=placement,
+        agent_wrapper=agent_wrapper,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:

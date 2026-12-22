@@ -384,7 +384,10 @@ def describe_api_error(exc: BaseException, doing: str) -> str:
         with contextlib.suppress(Exception):
             body = json.loads(exc.read() or b"{}")
             err = body.get("error", body) if isinstance(body, dict) else {}
-            detail = str(err.get("message") or "") if isinstance(err, dict) else str(err)
+            if isinstance(err, dict):  # `reason` is often the only specific part
+                detail = ": ".join(str(err[k]) for k in ("reason", "message") if err.get(k))
+            else:
+                detail = str(err)
         cause = {
             401: "the claude.ai login expired; log in again",
             403: "the claude.ai login may not use this cloud session",
@@ -645,6 +648,8 @@ def creation_body(
             }
         }
     )
+    if legacy:  # `/v1/sessions` takes each event's content under `data`, typed `event`
+        events = [{"type": "event", "data": event["payload"]} for event in events]
     body: dict = {"events": events}
     if src.get("environment_id"):
         body["environment_id"] = src["environment_id"]
@@ -675,10 +680,11 @@ def create_cloud_session(
         if exc.code not in FALLBACK_STATUSES:
             raise RuntimeError(message) from exc
         log(f"POST /v1/code/sessions failed ({message}); trying /v1/sessions")
+        both = f"{message}; the /v1/sessions retry also failed: "
         try:
             reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc2:
-            raise RuntimeError(describe_api_error(exc2, doing)) from exc2
+            raise RuntimeError(both + describe_api_error(exc2, "retry")) from exc2
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, doing)) from exc
     session_id = str(reply.get("id") or (reply.get("session") or {}).get("id") or "")
@@ -1150,13 +1156,53 @@ _TOKEN_FIELDS = (
 )
 
 
-# USD per token at the cheapest Claude rates (Haiku): a floor for what a turn cost.
+# USD per token at the cheapest Claude rates (Haiku): a floor for what a turn cost when the
+# model is unknown or has no rates of its own below.
 _FLOOR_RATES = {
     "input_tokens": 1e-6,
     "output_tokens": 5e-6,
     "cache_read_input_tokens": 1e-7,
     "cache_creation_input_tokens": 1.25e-6,
 }
+
+# USD per token by (model family, major version) for the models whose rates are known. A
+# known model is priced at its own rates, so a Sonnet 5 turn is neither floored at Haiku
+# rates nor over-priced at the older Sonnet 4 rates.
+_FAMILY_RATES: dict[tuple[str, int], dict[str, float]] = {
+    ("opus", 5): {
+        "input_tokens": 4e-6,
+        "output_tokens": 2e-5,
+        "cache_read_input_tokens": 2e-7,
+        "cache_creation_input_tokens": 5e-6,
+    },
+    ("opus", 4): {
+        "input_tokens": 5e-6,
+        "output_tokens": 2.5e-5,
+        "cache_read_input_tokens": 5e-7,
+        "cache_creation_input_tokens": 6.25e-6,
+    },
+    ("sonnet", 5): {
+        "input_tokens": 2e-6,
+        "output_tokens": 1e-5,
+        "cache_read_input_tokens": 2e-7,
+        "cache_creation_input_tokens": 2.5e-6,
+    },
+    ("sonnet", 4): {
+        "input_tokens": 3e-6,
+        "output_tokens": 1.5e-5,
+        "cache_read_input_tokens": 3e-7,
+        "cache_creation_input_tokens": 3.75e-6,
+    },
+}
+_FAMILY_RE = re.compile(r"(opus|sonnet)-(\d+)")
+
+
+def _rates_for(model: str | None) -> dict[str, float]:
+    """Per-token rates for ``model``, or the Haiku floor when they are not known."""
+    match = _FAMILY_RE.search((model or "").lower())
+    if match is None:
+        return _FLOOR_RATES
+    return _FAMILY_RATES.get((match.group(1), int(match.group(2))), _FLOOR_RATES)
 
 
 class UsageTracker:
@@ -1241,6 +1287,7 @@ class UsageTracker:
     def take_live_update(self) -> dict | None:
         """Incremental ACP ``usage_update`` for newly observed mid-turn tokens, or ``None``."""
         partial = self._partial_totals()
+        rates = _rates_for(self.model)
         delta: dict[str, int] = {}
         for key, acp_key in _TOKEN_FIELDS:
             cur = partial.get(key, 0)
@@ -1251,9 +1298,7 @@ class UsageTracker:
                 self._emitted_partial[key] = cur
         if not delta:
             return None
-        total_floor = round(
-            sum(partial.get(key, 0) * _FLOOR_RATES[key] for key, _ in _TOKEN_FIELDS), 6
-        )
+        total_floor = round(sum(partial.get(key, 0) * rates[key] for key, _ in _TOKEN_FIELDS), 6)
         cost_delta = round(max(0.0, total_floor - self._emitted_floor), 6)
         self._emitted_floor = round(self._emitted_floor + cost_delta, 6)
         upd: dict = {"sessionUpdate": "usage_update", **delta}
@@ -1284,11 +1329,12 @@ class UsageTracker:
             return None
         out: dict = {}
         floor = 0.0
+        rates = _rates_for(self.model)
         for key, acp_key in _TOKEN_FIELDS:
             if key in partial:
                 out[acp_key] = partial[key]
                 self.seen[key] = self.seen.get(key, 0) + partial[key]
-                floor += partial[key] * _FLOOR_RATES[key]
+                floor += partial[key] * rates[key]
         out["costUsd"] = round(floor, 6)
         self.seen["booked_estimate"] = self.seen.get("booked_estimate", 0) + out["costUsd"]
         out["totalTokens"] = out.get("inputTokens", 0) + out.get("outputTokens", 0)
@@ -2677,6 +2723,10 @@ def check_direct_creation(work: Path) -> None:
             legacy = calls[-1][1]
             assert "config" not in legacy and legacy["session_context"]["model"] == "sonnet"
             assert legacy["session_context"]["sources"][0]["url"] == "https://github.com/o/r"
+            # /v1/sessions takes each event as {"type": "event", "data": ...}, not wrapped.
+            assert all(set(e) == {"type", "data"} for e in legacy["events"]), legacy["events"]
+            assert [e["type"] for e in legacy["events"]] == ["event", "event"]
+            assert legacy["events"][-1]["data"]["message"]["content"] == "hi"
         fail["/v1/code/sessions"] = 500
         try:
             create_cloud_session("hi", str(repo))
@@ -2684,9 +2734,10 @@ def check_direct_creation(work: Path) -> None:
         except RuntimeError as exc:
             assert "HTTP 500" in str(exc), exc
 
-        # The API's own error message reaches the caller, from either endpoint.
+        # The API's own reason and message reach the caller, from both endpoints.
         def api_error(path, _body=None, _method=None):
-            msg = json.dumps({"error": {"message": f"bad {path}"}}).encode()
+            err = {"message": f"bad {path}", "reason": f"why {path}"}
+            msg = json.dumps({"error": err}).encode()
             raise urllib.error.HTTPError(path, 400, "no", {}, io.BytesIO(msg))
 
         globals()["call_api"] = api_error
@@ -2694,7 +2745,8 @@ def check_direct_creation(work: Path) -> None:
             create_cloud_session("hi", str(repo))
             raise AssertionError("a 400 on both endpoints was accepted")
         except RuntimeError as exc:
-            assert "HTTP 400" in str(exc) and "bad /v1/sessions" in str(exc), exc
+            for path in ("/v1/code/sessions", "/v1/sessions"):
+                assert f"why {path}: bad {path}" in str(exc), exc
         globals()["call_api"] = fake_api
         # A reply with no session id is an error naming the reply.
         fail.clear()

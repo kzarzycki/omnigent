@@ -108,13 +108,41 @@ def test_compaction_flag_and_tokens_saved(spans: InMemorySpanExporter) -> None:
     assert normal["omnigent.usage.compaction_tokens_saved"] == 0
 
 
-def test_claude_native_span_has_why_fields_but_no_token_attrs(
+def test_claude_native_span_carries_tokens_context_and_compaction(
     spans: InMemorySpanExporter,
 ) -> None:
-    _update({"input_tokens": 100, "output_tokens": 5}, harness="claude-native", context_tokens=7)
+    _update(
+        {"input_tokens": 100, "output_tokens": 5},
+        harness="claude-native",
+        context_tokens=100,
+        previous_context_tokens=1000,
+    )
     (a,) = _attrs(spans)
-    assert a["omnigent.usage.context_tokens"] == 7
-    assert "gen_ai.usage.input_tokens" not in a
+    assert a["gen_ai.usage.input_tokens"] == 100
+    assert a["gen_ai.usage.output_tokens"] == 5
+    assert a["omnigent.usage.context_tokens"] == 100
+    assert a["omnigent.usage.compaction"] is True
+    assert a["omnigent.usage.compaction_tokens_saved"] == 900
+
+
+def test_cache_creation_ttl_split_is_emitted_only_when_reported(
+    spans: InMemorySpanExporter,
+) -> None:
+    _update(
+        {
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 70,
+            "cache_creation_1h_tokens": 50,
+            "cache_creation_5m_tokens": 20,
+        },
+        harness="claude-native",
+    )
+    _update({"input_tokens": 10, "cache_creation_input_tokens": 70}, harness="claude-native")
+    split, plain = _attrs(spans)
+    assert split["omnigent.usage.cache_creation_1h_tokens"] == 50
+    assert split["omnigent.usage.cache_creation_5m_tokens"] == 20
+    assert "omnigent.usage.cache_creation_1h_tokens" not in plain
+    assert "omnigent.usage.cache_creation_5m_tokens" not in plain
 
 
 def test_telemetry_off_emits_nothing(
@@ -137,3 +165,25 @@ def test_usage_span_attaches_activity_attributes_when_present(
     assert with_act["omnigent.subactivity"] == "unit"
     assert "omnigent.activity" not in without_act
     assert "omnigent.subactivity" not in without_act
+
+
+def test_span_carries_active_pr_and_turn_wall_clock_split(spans: InMemorySpanExporter) -> None:
+    _update(
+        {"input_tokens": 10},
+        active_pr="o/r#42",
+        turn_split={"llm_ms": 1200, "external_wait_ms": 3400, "idle_ms": 0},
+    )
+    (attrs,) = _attrs(spans)
+    assert attrs["omnigent.active_pr"] == "o/r#42"
+    assert attrs["omnigent.turn.llm_ms"] == 1200
+    assert attrs["omnigent.turn.external_wait_ms"] == 3400
+    assert attrs["omnigent.turn.idle_ms"] == 0
+
+
+def test_span_leaves_out_missing_or_negative_split_and_empty_active_pr(
+    spans: InMemorySpanExporter,
+) -> None:
+    _update({"input_tokens": 10}, turn_split={"llm_ms": -5, "external_wait_ms": "x"})
+    (attrs,) = _attrs(spans)
+    assert "omnigent.active_pr" not in attrs
+    assert not [k for k in attrs if k.startswith("omnigent.turn.")]

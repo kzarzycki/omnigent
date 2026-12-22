@@ -13,6 +13,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from itertools import batched, count, groupby
 from pathlib import Path
@@ -3229,6 +3230,7 @@ def create_app(
 
     runtime_globals._host_store = host_store
     runtime_globals._project_store = project_store
+    runtime_globals._scheduled_task_store = scheduled_task_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
@@ -5251,6 +5253,7 @@ def create_app(
                 project_store=project_store,
                 automations=app.state.automations_available,
                 liveness_lookup=_bulk_session_liveness,
+                register_changes=partial(setattr, app.state, "scheduled_task_changes"),
             ),
             prefix="/v1",
             tags=["scheduled_tasks"],

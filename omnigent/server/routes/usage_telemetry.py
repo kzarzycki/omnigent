@@ -37,7 +37,7 @@ _DAY = 86_400
 _DEFAULT_WINDOW_DAYS = 7
 _MAX_WINDOW_DAYS = 90
 _DEFAULT_MAX_SESSIONS = 200
-_MAX_SESSIONS = 1000
+_MAX_SESSIONS = 1000  # page size cap; more sessions are read by paging with ``offset``
 _MAX_TASKS = 200
 _RUN_PAGE = 100
 _MAX_RUN_PAGES = 10  # 1,000 runs per task at most
@@ -95,9 +95,9 @@ def _sum_models(sessions: list[TelemetrySession]) -> list[TelemetryModelUsage]:
 
 
 def _window_roots(
-    store: ConversationStore, user_id: str | None, since: int, until: int, cap: int
-) -> tuple[list[Conversation], bool]:
-    """The caller's top-level sessions last active in the window, newest first, up to *cap*."""
+    store: ConversationStore, user_id: str | None, since: int, until: int
+) -> list[Conversation]:
+    """Every top-level session of the caller last active in the window, newest first."""
     roots: list[Conversation] = []
     after: str | None = None
     while True:
@@ -112,14 +112,12 @@ def _window_roots(
         )
         for conv in page.data:
             if conv.updated_at < since:
-                return roots, False
+                return roots
             if conv.updated_at > until:
                 continue
-            if len(roots) >= cap:
-                return roots, True
             roots.append(conv)
         if not page.has_more or page.last_id is None:
-            return roots, False
+            return roots
         after = page.last_id
 
 
@@ -205,6 +203,7 @@ def _build_telemetry(
     since: int,
     until: int,
     max_sessions: int,
+    offset: int = 0,
 ) -> UsageTelemetry:
     owner = user_id if user_id is not None else RESERVED_USER_LOCAL
     truncated: list[str] = []
@@ -218,8 +217,11 @@ def _build_telemetry(
         if d <= day(until)
     ]
 
-    roots, cut = _window_roots(store, user_id, since, until, max_sessions)
-    if cut:
+    all_roots = _window_roots(store, user_id, since, until)
+    total_sessions = len(all_roots)
+    roots = all_roots[offset : offset + max_sessions]
+    has_more = offset + len(roots) < total_sessions
+    if has_more:
         truncated.append("sessions")
     trees = _load_trees_by_root(store, [r.root_conversation_id for r in roots])
     members = {m.id: m for tree in trees.values() for m in tree}
@@ -272,6 +274,19 @@ def _build_telemetry(
         scheduled_tasks=_scheduled_tasks(task_store, user_id, since, until, failed, truncated),
         sidebar=_sidebar(store, user_id, truncated),
         truncated=truncated,
+        total_sessions=total_sessions,
+        offset=offset,
+        limit=max_sessions,
+        has_more=has_more,
+        next_offset=offset + len(roots) if has_more else None,
+    )
+
+
+def _invalid(param: str, message: str, **extra: Any) -> HTTPException:
+    """A 422 whose ``detail`` names the code and the parameter, never a bare string."""
+    return HTTPException(
+        status_code=422,
+        detail={"code": "invalid_parameter", "param": param, "message": message, **extra},
     )
 
 
@@ -303,11 +318,20 @@ def create_usage_telemetry_router(
         until: int | None = Query(
             default=None, ge=0, description="Window end, epoch seconds. Default: now."
         ),
-        max_sessions: int = Query(
-            default=_DEFAULT_MAX_SESSIONS,
-            ge=1,
-            le=_MAX_SESSIONS,
-            description="Most top-level sessions (their sub-agents come with them).",
+        limit: int | None = Query(
+            default=None,
+            description=(
+                "Page size: most top-level sessions per response (their sub-agents come "
+                f"with them). 1..{_MAX_SESSIONS}, default {_DEFAULT_MAX_SESSIONS}."
+            ),
+        ),
+        max_sessions: int | None = Query(
+            default=None,
+            description="Older name for ``limit``; ``limit`` wins if both are set.",
+        ),
+        offset: int = Query(
+            default=0,
+            description="Top-level sessions to skip (newest first). Page with ``next_offset``.",
         ),
     ) -> UsageTelemetry:
         """
@@ -319,6 +343,15 @@ def create_usage_telemetry_router(
         session is in it when its top-level session was last active inside
         it, and its sub-agents come with it. Bounds that cut a section short
         are named in ``truncated``.
+
+        Sessions are paged, newest first: ``limit`` (1..1000, default 200; the
+        older ``max_sessions`` still works) and ``offset`` (>= 0). While
+        ``has_more`` is true, repeat the call with ``offset=next_offset``, the
+        same ``since`` and the first response's ``until``, so the page boundary
+        does not move. ``daily_cost``, ``scheduled_tasks`` and ``sidebar`` do not
+        depend on the page; ``models`` sums the page's sessions. A bad parameter
+        is a 422 whose ``detail`` is ``{code: "invalid_parameter", param, message}``,
+        with ``min``/``max`` for a range bound.
 
         Response (``object: "usage_telemetry"``)::
 
@@ -341,6 +374,10 @@ def create_usage_telemetry_router(
                                succeeded, failed, skipped, last_error|null}]
             sidebar: {unarchived, from_scheduled_tasks}
             truncated: [str]                     # sections a bound cut short
+            total_sessions: int                  # top-level sessions in the window
+            offset, limit: int                   # the page returned
+            has_more: bool                       # more top-level sessions follow
+            next_offset: int|null                # offset of the next page, if has_more
 
         ``usage`` is each session's own recorded usage, cumulative since it
         began; ``models`` adds those up over the returned sessions.
@@ -351,13 +388,25 @@ def create_usage_telemetry_router(
         as serving a scheduled run.
         """
         user_id = require_user(request, auth_provider)
+        if limit is not None and max_sessions is not None and limit != max_sessions:
+            raise _invalid("limit", "limit and max_sessions disagree; send only limit")
+        page_size = limit if limit is not None else max_sessions
+        param = "limit" if limit is not None else "max_sessions"
+        if page_size is None:
+            page_size = _DEFAULT_MAX_SESSIONS
+        if not 1 <= page_size <= _MAX_SESSIONS:
+            raise _invalid(
+                param, f"{param} must be between 1 and {_MAX_SESSIONS}", min=1, max=_MAX_SESSIONS
+            )
+        if offset < 0:
+            raise _invalid("offset", "offset must be 0 or more", min=0)
         end = until if until is not None else int(datetime.now(UTC).timestamp())
         start = since if since is not None else end - _DEFAULT_WINDOW_DAYS * _DAY
         if start > end:
-            raise HTTPException(status_code=422, detail="since must not be after until")
+            raise _invalid("since", "since must not be after until")
         if end - start > _MAX_WINDOW_DAYS * _DAY:
-            raise HTTPException(
-                status_code=422, detail=f"window is at most {_MAX_WINDOW_DAYS} days"
+            raise _invalid(
+                "since", f"window is at most {_MAX_WINDOW_DAYS} days", max=_MAX_WINDOW_DAYS
             )
         return await asyncio.to_thread(
             _build_telemetry,
@@ -367,7 +416,8 @@ def create_usage_telemetry_router(
             user_id,
             since=start,
             until=end,
-            max_sessions=max_sessions,
+            max_sessions=page_size,
+            offset=offset,
         )
 
     return router

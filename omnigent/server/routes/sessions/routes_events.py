@@ -2911,6 +2911,7 @@ def register_events_routes(
                 ),
                 user_id=user_id,
                 permission_store=permission_store,
+                request=request if isinstance(request, Request) else None,
             )
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.

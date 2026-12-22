@@ -402,6 +402,8 @@ class HostHelloFrame:
         ``None`` from older hosts.
     :param max_load: ``host.max_load``, a positive number. ``None`` when
         unset or from older hosts.
+    :param max_running_sessions: ``host.max_running_sessions``, a positive
+        integer. ``None`` when unset or from older hosts.
     """
 
     version: str
@@ -427,6 +429,7 @@ class HostHelloFrame:
     voice_available: bool | None = None
     placement: str | None = None
     max_load: float | None = None
+    max_running_sessions: int | None = None
 
 
 @dataclass
@@ -2138,6 +2141,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "default_agent": frame.default_agent,
                 "placement": frame.placement,
                 "max_load": frame.max_load,
+                "max_running_sessions": frame.max_running_sessions,
                 **(
                     {"voice_available": frame.voice_available}
                     if frame.voice_available is not None
@@ -3580,6 +3584,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         voice_available=_optional_nullable_bool(msg, "voice_available"),
         placement=_optional_nullable_str(msg, "placement"),
         max_load=_optional_positive_float(msg, "max_load"),
+        max_running_sessions=_optional_positive_int(msg, "max_running_sessions"),
     )
 
 
@@ -4702,6 +4707,20 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
         return None
     if not isinstance(val, str):
         raise ValueError(f"frame field must be a string or null: {key!r}")
+    return val
+
+
+def _optional_positive_int(msg: _JsonObject, key: str) -> int | None:
+    """Return an optional positive integer field.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, e.g. ``"max_running_sessions"``.
+    :returns: The value, or ``None`` when absent or null.
+    :raises ValueError: If the field is present but not a positive integer.
+    """
+    val = _optional_nullable_int(msg, key)
+    if val is not None and val <= 0:
+        raise ValueError(f"frame field must be a positive int: {key!r}")
     return val
 
 

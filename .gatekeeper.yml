@@ -13,10 +13,7 @@ spec:
         - .claude/skills/fork-sync/**
 
 checks:
-  affected: mise run check-fast
-
-loop:
-  session_field_id: 50381584   # the `Session` issue field's REST id
+  changed: mise run check-fast
 
 land:
   queue: mergify

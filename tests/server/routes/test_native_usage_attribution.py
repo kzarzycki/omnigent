@@ -1024,7 +1024,11 @@ def test_usage_metrics_carry_harness_host_agent_project_role_pr_and_user(
         type("A", (), {"get_names": lambda self, ids: {ids[0]: "claude"}})(),
     )
     monkeypatch.setattr(
-        _globals, "_project_store", type("P", (), {"get_name": lambda self, i: "infra"})()
+        _globals,
+        "_project_store",
+        type(
+            "P", (), {"get_name": lambda self, i: "infra", "get_workspace": lambda self, i: None}
+        )(),
     )
     # A sub-agent without a grant of its own is attributed to its root's owner;
     # one with its own grant keeps it.
@@ -1051,7 +1055,7 @@ def test_usage_metrics_carry_harness_host_agent_project_role_pr_and_user(
             "omnigent.role": "verifier",
             "omnigent.pr": "123",
             "omnigent.user": "alice",
-            "omnigent.repo": "",
+            "omnigent.repo": "infra",  # no label, PR or git origin names one: the project
         }
     ]
     assert child.root_conversation_id == conv.id
@@ -1074,7 +1078,7 @@ def test_usage_metrics_for_session_without_host_or_project(
     assert cost[0]["omnigent.host.name"] == "unknown"
     assert cost[0]["omnigent.agent.name"] == "unknown"
     assert cost[0]["omnigent.project.name"] == ""
-    assert cost[0]["omnigent.role"] == "other"
+    assert cost[0]["omnigent.role"] == "interactive"  # no label, no parent, not a scheduled run
     assert cost[0]["omnigent.pr"] == ""
     assert cost[0]["omnigent.user"] == "unknown"
     assert cost[0]["omnigent.repo"] == ""

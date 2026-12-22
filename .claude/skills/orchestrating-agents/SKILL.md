@@ -1,6 +1,6 @@
 ---
 name: orchestrating-agents
-description: Start, message, wait on, watch, list and close agent sessions through one backend (native subagents, Omnigent or herdr-link), with reports as files and questions as files. Use when starting a child agent such as a worker, verifier or lead, waiting on or collecting the agents you started, or choosing which backend runs them. Running or repairing an Omnigent install itself is operating-omnigent's.
+description: Start, message, wait on, watch, list and close agent sessions through one backend (native subagents, Omnigent or herdr-link), with reports as files and questions as files. Use when starting a child agent such as a worker, verifier or lead, waiting on or collecting the agents you started, or choosing which backend runs them. Operating or repairing a runner backend itself belongs to that backend's operations skill.
 ---
 
 # Orchestrating agents

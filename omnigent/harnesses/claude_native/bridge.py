@@ -3101,6 +3101,7 @@ def build_hook_settings(
         (
             "mcp__omnigent__sys_scheduled_task_create",
             "mcp__omnigent__sys_scheduled_task_update",
+            "mcp__omnigent__sys_scheduled_task_propose_batch",
         )
     )
     permissions["allow"] = allow_rules

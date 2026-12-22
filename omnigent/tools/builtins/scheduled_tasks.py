@@ -9,6 +9,8 @@ in-process store.
 * ``sys_scheduled_task_create`` — create a recurring task.
 * ``sys_scheduled_task_list`` — list the caller's tasks.
 * ``sys_scheduled_task_update`` — update a task's mutable fields.
+* ``sys_scheduled_task_propose_batch`` — propose several creates and updates at once. The
+  server handles the call itself, and applies the changes when the user approves them.
 * ``sys_scheduled_task_delete`` — delete a task.
 * ``sys_reminder_set`` — send a message into the calling session once, at a
   given time. It is a scheduled task with a one-time ``COUNT=1`` rule that
@@ -31,6 +33,8 @@ MIN_REMINDER_DELAY = timedelta(minutes=15)
 _WHOLE_MINUTE_OFFSET = re.compile(r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$")
 # Well under a year, so the rule's month, day and time occur only once after creation.
 MAX_REMINDER_DELAY = timedelta(days=90)
+# A batch proposal is one card a person reads before approving it.
+MAX_PROPOSED_CHANGES = 20
 REMINDER_NAME_CHARS = 60
 _TOO_SOON = (
     f"A reminder must be at least {MIN_REMINDER_DELAY.seconds // 60} minutes in the future."
@@ -78,7 +82,8 @@ class SysScheduledTaskCreateTool(Tool):
             "connected_host, optionally pin a host and/or a workspace on it; with no "
             "pinned host it runs on your live host at fire time (the owner must have an online "
             "host then, else the run is recorded as failed). The task fires "
-            "automatically on its schedule until deleted."
+            "automatically on its schedule until deleted. The user approves it first; status "
+            "'pending_approval' means it is waiting for that and does not exist yet."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -307,8 +312,9 @@ class SysScheduledTaskUpdateTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Update a scheduled task's mutable fields. Only the fields you pass "
-            "change, except prompt and permission_mode: first list the task and "
-            "resend those complete review fields even when they are unchanged. "
+            "change; omit every field you leave as it is, including prompt and "
+            "permission_mode. The user approves the changes shown as a diff; status "
+            "'pending_approval' means they are waiting for that and nothing has changed yet. "
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
@@ -334,8 +340,8 @@ class SysScheduledTaskUpdateTool(Tool):
                             "type": "string",
                             "description": (
                                 "New prompt. For a task that runs a saved workflow the "
-                                "server writes the prompt: resend it unchanged, and change "
-                                "the run's specifics with workflow_details."
+                                "server writes the prompt: omit it, and change the run's "
+                                "specifics with workflow_details."
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
@@ -364,8 +370,8 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "or Devin (e.g. 'smart'). Other harnesses, such as "
                                 "claude-sdk, have no automation permission modes. Send JSON "
                                 "null (not the string 'null') for the agent default, and "
-                                "always for a harness without modes. Required for approval "
-                                "review; resend the current value when it is unchanged."
+                                "always for a harness without modes. Omit to keep the "
+                                "current mode."
                             ),
                         },
                         "archive_when_done": {
@@ -466,7 +472,65 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                     },
-                    "required": ["scheduled_task_id", "prompt", "permission_mode"],
+                    "required": ["scheduled_task_id"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class SysScheduledTaskProposeBatchTool(Tool):
+    """Propose several changes on one card. Handled by the server's MCP proxy."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_scheduled_task_propose_batch"``."""
+        return "sys_scheduled_task_propose_batch"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Propose changes to several scheduled tasks at once, for your user to approve on "
+            "one Inbox card that shows only what changes. Prefer it over repeated "
+            "sys_scheduled_task_update or sys_scheduled_task_create calls. It returns "
+            "status 'pending_approval' with a question_id at once, and nothing changes until "
+            "the user approves: the server then applies every change and messages you, and "
+            "sys_read_answer with the question_id confirms the outcome. Nothing is applied if "
+            "any of the tasks changed after you proposed. In a session that skips approval "
+            "prompts, a batch that only edits names, models, reasoning effort or "
+            "archive_when_done, or pauses tasks, is applied at once."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+
+        def items(tool: Tool, description: str) -> dict[str, Any]:
+            return {
+                "type": "array",
+                "description": description,
+                "items": tool.get_schema()["function"]["parameters"],
+            }
+
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "updates": items(
+                            SysScheduledTaskUpdateTool(),
+                            "Updates, each with the arguments of sys_scheduled_task_update. "
+                            "Name each task once, and pass only the fields that change.",
+                        ),
+                        "creates": items(
+                            SysScheduledTaskCreateTool(),
+                            "New tasks, each with the arguments of sys_scheduled_task_create.",
+                        ),
+                    },
+                    "required": [],
                     "additionalProperties": False,
                 },
             },

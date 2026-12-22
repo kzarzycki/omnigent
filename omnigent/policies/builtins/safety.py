@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib as _hashlib
 import json as _json
+import logging as _logging
 import re as _re
 from collections.abc import Collection
 from fnmatch import fnmatchcase as _fnmatchcase
@@ -18,6 +19,12 @@ from typing import Literal
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
+)
+from omnigent.policies.builtins._scheduled_task_diff import (
+    is_non_escalating,
+    is_snapshot_of,
+    render_changes,
+    scheduled_task_changes,
 )
 from omnigent.policies.builtins._tools import (
     READ_TOOLS,
@@ -34,6 +41,8 @@ from omnigent.policies.schema import (
     request_attachments,
     request_user_text,
 )
+
+_logger = _logging.getLogger(__name__)
 
 _ALLOW: PolicyResponse = {"result": "ALLOW"}
 
@@ -450,7 +459,11 @@ def _scheduled_task_settings(args: dict[str, object], *, skip: frozenset[str]) -
 def scheduled_task_review_error(
     args: dict[str, object], *, action: str, require_complete: bool = True
 ) -> str | None:
-    """Validate review values, allowing omitted fields only for legacy callers."""
+    """Validate review values; an update may omit any field it leaves unchanged.
+
+    :param require_complete: Also require a create's review fields, which the server
+        leaves optional for older runners.
+    """
     # The server writes the prompt of a task created to run a saved workflow.
     runs_workflow = action == "create" and args.get("workflow_id") is not None
     required = (
@@ -458,11 +471,9 @@ def scheduled_task_review_error(
         if runs_workflow
         else _SCHEDULED_TASK_REVIEW_FIELDS
     )
-    missing = sorted(required.difference(args))
+    missing = sorted(required.difference(args)) if action == "create" else []
     if require_complete and missing:
-        if action == "update":
-            hint = "List the task and retry with its full prompt and permission_mode."
-        elif runs_workflow:
+        if runs_workflow:
             hint = f"Retry with permission_mode: {_PERMISSION_MODE_VALUES}."
         else:
             hint = f"Retry with prompt and permission_mode: {_PERMISSION_MODE_VALUES}."
@@ -492,9 +503,9 @@ def scheduled_task_review_error(
 
 
 def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str) -> str:
-    """Render supplied instructions in full and identify legacy omissions."""
+    """Render the supplied values, for a create or an update with no stored task to diff."""
     workflow_id = args.get("workflow_id")
-    supplied = args.get("prompt", "(unchanged; not supplied by legacy caller)")
+    supplied = args.get("prompt", "(unchanged; not supplied)")
     if action == "create" and "prompt" not in args and workflow_id is not None:
         prompt: object = f"Runs the saved workflow {workflow_id}"
     elif action == "update" and (workflow_id or "workflow_details" in args):
@@ -549,26 +560,26 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
         APPROVAL_SKIPPING_PERMISSION_MODES
     ):
         permission_mode += " (skips approval prompts, so unattended runs act without asking)"
-    legacy_notice = ""
-    if action == "update" and _SCHEDULED_TASK_REVIEW_FIELDS.difference(args):
-        legacy_notice = (
-            "Legacy partial update: some review values were not supplied. "
-            "Inspect the existing automation before approving.\n"
+    notice = ""
+    if action == "update":
+        notice = (
+            "The current task could not be loaded, so this shows the supplied values, "
+            "not what changes. Inspect the existing automation before approving.\n"
         )
         if "permission_mode" not in args:
             permission_mode = (
                 "existing override retained if agent_id is unchanged; "
                 "cleared to agent default (no task override) if agent_id changes "
-                "(not supplied by legacy caller)"
+                "(not supplied)"
                 if "agent_id" in args
-                else "unchanged (not supplied by legacy caller)"
+                else "unchanged (not supplied)"
             )
     if args.get("session_mode") == "continue":
         permission_mode += "; a continued session keeps its own permission mode"
     settings = _scheduled_task_settings(args, skip=_SCHEDULED_TASK_FULL_TEXT_FIELDS)
     return (
         f"Agent wants to {action} {subject}.\n"
-        f"{legacy_notice}"
+        f"{notice}"
         f"Task permission setting: {permission_mode}\n"
         f"Settings: {settings or '(none)'}\n"
         "Full automation instructions:\n"
@@ -630,9 +641,15 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     In a session whose server-resolved permission mode skips approval prompts
     (e.g. ``bypassPermissions`` or ``skip``), ``sys_reminder_set`` is allowed
     without asking once its arguments validate: a reminder is one-time,
-    self-scoped to the calling session, and bounded in time. Creating or
-    updating a recurring scheduled task still ASKs unless an
+    self-scoped to the calling session, and bounded in time. So is an update
+    whose every change is non-escalating (see ``_scheduled_task_diff``). Creating
+    a recurring scheduled task, or any other update, still ASKs unless an
     ``allow_scheduled_task_tools`` policy explicitly opted the tool in.
+
+    An update is compared with the stored task the engine puts in
+    ``event["context"]["scheduled_task"]``: the approval shows only what changes,
+    and an update that changes nothing is allowed. Without that task nothing is
+    known to be unchanged, so the update always ASKs with the supplied values.
 
     :param event: Policy event dict.
     :returns: ASK if a scheduled task is being created or updated (or a
@@ -648,18 +665,19 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     args = data.get("arguments") if isinstance(data, dict) else None
     if not isinstance(args, dict):
         args = {}
-    context = event.get("context")
-    permission_mode = context.get("permission_mode") if isinstance(context, dict) else None
+    raw_context = event.get("context")
+    context = raw_context if isinstance(raw_context, dict) else {}
+    permission_mode = context.get("permission_mode")
     skip_approval = (
         isinstance(permission_mode, str) and permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
     )
-    raw_opt_in = context.get("scheduled_task_opt_in") if isinstance(context, dict) else None
+    raw_opt_in = context.get("scheduled_task_opt_in")
     opted_in = isinstance(raw_opt_in, (list, tuple, set, frozenset)) and tool in raw_opt_in
     if tool == "sys_reminder_set":
         return _reminder_review(args, skip_approval=skip_approval or opted_in)
     action = "create" if tool == "sys_scheduled_task_create" else "update"
-    # Older runners expose optional review fields. Current runners enforce the
-    # complete contract before dispatch, including when paired with an old server.
+    # Older runners expose a create's review fields as optional. Current runners
+    # enforce them before dispatch, including when paired with an old server.
     error = scheduled_task_review_error(args, action=action, require_complete=False)
     if error:
         return {"result": "DENY", "reason": f"Cannot {action} a scheduled task. {error}"}
@@ -674,11 +692,31 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
         )
     else:
         task_id = _clip(str(args.get("scheduled_task_id") or "(no id)"))
-        review = _scheduled_task_review(
-            args,
-            action="update",
-            subject=f"scheduled task {task_id}",
-        )
+        task = context.get("scheduled_task")
+        if isinstance(task, dict) and is_snapshot_of(task, args.get("scheduled_task_id")):
+            changes = scheduled_task_changes(args, task)
+            if not changes:
+                return _ALLOW
+            if skip_approval and is_non_escalating(changes):
+                _logger.info(
+                    "allowed a non-escalating update of scheduled task %s without asking: %s",
+                    task["id"],
+                    ", ".join(change.field for change in changes),
+                    extra={"session_id": context.get("conversation_id")},
+                )
+                return _ALLOW
+            name = _clip(str(task.get("name") or "(unnamed)"))
+            review = (
+                f"Agent wants to update scheduled task {name!r} ({task_id}). Changes:\n"
+                f"{render_changes(changes, task)}\n"
+                "Approve?"
+            )
+        else:
+            review = _scheduled_task_review(
+                args,
+                action="update",
+                subject=f"scheduled task {task_id}",
+            )
     if skip_approval:
         review += _SKIP_APPROVAL_ASK_HINT
     return {

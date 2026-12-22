@@ -2,6 +2,8 @@
 
 ### Adopting the loop
 
+To start a repo on the ladder, the gatekeeper skill's `scripts/init.py` scaffolds `.gatekeeper.yml` and this skill's `scripts/init_loop.py --rung <2|3>` scaffolds `.agents/loop.yml` and a starter `.agents/loop.md`, both additively (`docs/progressive-adoption.md`, Scaffolding a rung); the files below are what a rung 3 project takes on top.
+
 Every agent reads `.agents/loop.md` on every step, like a system prompt, so it holds only what agents act on, with a reason only where it changes a decision; history and evidence go in the PR or issue that set the line.
 
 kzarzycki/project-templates holds the repo files the loop runs on, so the pack keeps no
@@ -70,7 +72,7 @@ harness hook. A commit runs the `lint:` tasks on the staged files (a cloud sessi
 reversible and a draft can't merge: `loop:approvals build` runs when the branch is cut, and
 `loop:approvals merge` on ready PRs in CI.
 
-A PR stays a draft until SKILL.md, Review trail on the PR's ready condition holds (a satisfied verdict with no core finding open, or the cap's exception), so CI skips its
+A PR stays a draft until SKILL.md, Review trail on the PR's ready condition holds (a satisfied verdict with no core finding open,), so CI skips its
 jobs on draft PRs (`if: ${{ !github.event.pull_request.draft }}` on each job) and lists
 `ready_for_review` in its `pull_request` types, so marking a PR ready starts them.
 Merge-queue (`merge_group`) runs have no draft.

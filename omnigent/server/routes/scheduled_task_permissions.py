@@ -237,7 +237,11 @@ async def require_agent_keeps_shared_target(
 
 
 def agent_shared_target_guard(
-    request: Request, fields: Mapping[str, object], permission_store: PermissionStore | None
+    request: Request,
+    fields: Mapping[str, object],
+    permission_store: PermissionStore | None,
+    *,
+    for_agent: bool = False,
 ) -> Callable[[ScheduledTask], None] | None:
     """The same refusal as a ``ScheduledTaskStore.update`` guard, for an agent's update.
 
@@ -246,9 +250,10 @@ def agent_shared_target_guard(
     is saved. For a permission store outside this database, the guard narrows the race
     but cannot serialize grants.
 
-    :returns: The guard, or ``None`` when a person sent the update.
+    :param for_agent: An agent proposed the update a person's request now applies.
+    :returns: The guard, or ``None`` when the update is a person's own.
     """
-    if not request_from_agent(request):
+    if not for_agent and not request_from_agent(request):
         return None
     # Compared as the route compares it, so a legacy pin the update clears isn't a move.
     return lambda locked: _refuse_shared_retarget(

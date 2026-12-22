@@ -8,6 +8,9 @@ agents:
       XS: {model: sonnet}
       S: {model: sonnet}
 
+workflow:
+  session_field_id: 50381584   # the `Session` issue field's REST id
+
 cloud:
   worker: claude-cloud
   gate: check:all

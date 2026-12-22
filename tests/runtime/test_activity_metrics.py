@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import uuid
 from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +21,7 @@ from opentelemetry.trace import StatusCode
 
 from omnigent.runtime import _globals, activity_metrics, telemetry, usage_metrics, usage_spans
 from omnigent.server.routes._sessions import orchestration
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 
 def _points(reader: InMemoryMetricReader) -> dict[str, list[tuple[dict[str, Any], float]]]:
@@ -427,14 +432,18 @@ def test_long_tool_duration_not_truncated_and_no_stale_cost_across_usage_updates
     elapsed = activity_metrics.observe_tool_result("s_long", "c1", now=1811.0)
     assert elapsed == pytest.approx(1801.0)
 
-    # First usage update attributes cost to testing.unit; subsequent tool-free updates must not.
+    # First usage update attributes cost to testing.unit; subsequent tool-free updates are the
+    # model answering (reasoning.synthesis) and must not re-bill the finished tool's activity.
     assert activity_metrics.record_usage_cost("s_long", 0.50) == ("testing", "unit")
-    assert activity_metrics.record_usage_cost("s_long", 0.50) is None
-    assert activity_metrics.record_usage_cost("s_long", 0.50) is None
+    assert activity_metrics.record_usage_cost("s_long", 0.50) == ("reasoning", "synthesis")
+    assert activity_metrics.record_usage_cost("s_long", 0.50) == ("reasoning", "synthesis")
 
     pts = _points(metric_reader)
     assert pts[activity_metrics.SECONDS_METRIC_NAME][0][1] == pytest.approx(1801.0)
-    assert pts[activity_metrics.COST_METRIC_NAME][0][1] == pytest.approx(0.50)
+    cost = {
+        (a["activity"], a["subactivity"]): v for a, v in pts[activity_metrics.COST_METRIC_NAME]
+    }
+    assert cost == {("testing", "unit"): pytest.approx(0.50), ("reasoning", "synthesis"): 1.0}
 
 
 @pytest.mark.asyncio
@@ -824,7 +833,7 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         excluded=False,
     )
     start_ns = 1_700_000_000_000_000_000
-    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"
+    secret_cmd = "TOKEN=super_secret_value pytest tests/unit -q"  # pragma: allowlist secret
     activity_metrics.observe_tool_call(
         "conv_span_1",
         "Bash",
@@ -902,6 +911,7 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         "omnigent.tool.duration_s": 4.25,
         "omnigent.tool.timed": True,
         "omnigent.tool.is_error": False,
+        "omnigent.tool.output_bytes": 0,
     }
     assert "super_secret_value" not in json.dumps(ok_attrs)
 
@@ -1110,3 +1120,182 @@ async def test_tool_call_span_orchestration_e2e_and_exclusion_parity(
         {"call_id": "e3", "output": "ok"},
     )
     assert len(span_exporter.get_finished_spans()) == 1
+
+
+def test_tool_less_update_is_reasoning_synthesis(metric_reader: InMemoryMetricReader) -> None:
+    activity_metrics.set_session_context("s_synth", labels=None, excluded=False)
+    assert activity_metrics.record_usage_cost("s_synth", 0.25) == ("reasoning", "synthesis")
+    pts = _points(metric_reader)
+    assert [
+        (a["activity"], a["subactivity"]) for a, _ in pts[activity_metrics.COST_METRIC_NAME]
+    ] == [("reasoning", "synthesis")]
+
+
+def test_update_while_a_tool_runs_keeps_the_last_activity(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    activity_metrics.set_session_context("s_keep", labels=None, excluded=False)
+    activity_metrics.observe_tool_call("s_keep", "Bash", {"command": "pytest -q"}, "c1", now=1.0)
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("testing", "unit")
+    # The tool is still running: a sub-turn update keeps its activity instead of going blank.
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("testing", "unit")
+    activity_metrics.observe_tool_result("s_keep", "c1", now=5.0)
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("testing", "unit")  # its time
+    assert activity_metrics.record_usage_cost("s_keep", 0.1) == ("reasoning", "synthesis")
+
+
+def test_turn_split_separates_model_tool_and_idle_time(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    sid = "s_split"
+    activity_metrics.set_session_context(sid, labels=None, excluded=False)
+    state = activity_metrics._sessions[sid]
+    state.created_mono = 100.0
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "pytest -q"}, "c1", now=110.0)
+    activity_metrics.observe_tool_result(sid, "c1", now=140.0)
+    activity_metrics.record_usage_cost(sid, 0.1, now=150.0)
+    # 50 s since the session was first seen: 30 s of tool, 20 s of model.
+    assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 20_000,
+        "external_wait_ms": 30_000,
+        "idle_ms": 0,
+    }
+    assert activity_metrics.take_turn_split(sid) is None  # read once
+    # Nothing ran for an hour: the session waited for its user, so the gap is idle.
+    activity_metrics.record_usage_cost(sid, 0.1, now=3750.0)
+    assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 0,
+        "external_wait_ms": 0,
+        "idle_ms": 3_600_000,
+    }
+    # A short gap with no tool is the model.
+    activity_metrics.record_usage_cost(sid, 0.1, now=3760.0)
+    split = activity_metrics.take_turn_split(sid)
+    assert split == {"llm_ms": 10_000, "external_wait_ms": 0, "idle_ms": 0}
+    assert all(isinstance(v, int) and v >= 0 for v in split.values())
+
+
+def test_turn_split_caps_overlapping_tool_time_at_the_window(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    sid = "s_overlap"
+    activity_metrics.set_session_context(sid, labels=None, excluded=False)
+    activity_metrics._sessions[sid].created_mono = 0.0
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "sleep 9"}, "a", now=0.0)
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "sleep 9"}, "b", now=0.0)
+    activity_metrics.observe_tool_result(sid, "a", now=9.0)
+    activity_metrics.observe_tool_result(sid, "b", now=9.0)
+    activity_metrics.record_usage_cost(sid, 0.1, now=10.0)
+    assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 0,
+        "external_wait_ms": 10_000,
+        "idle_ms": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"output": "zażółć"}, len("zażółć".encode())),
+        ({"output": {"a": "é"}}, len('{"a": "é"}'.encode())),
+        ({"output": [1, 2]}, len("[1, 2]")),
+        ({"output": ""}, 0),
+        ({"output": None}, 0),
+        ({}, 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tool_call_span_carries_output_bytes(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    result: dict[str, Any],
+    expected: int,
+) -> None:
+    usage_spans._tool_output_bytes.clear()
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    activity_metrics.set_session_context("conv_bytes", labels={}, excluded=False)
+
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_bytes", "function_call", {"name": "Bash", "arguments": "{}", "call_id": "k1"}
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_bytes", "function_call_output", {"call_id": "k1", **result}
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert dict(span.attributes or {})["omnigent.tool.output_bytes"] == expected
+    assert usage_spans._tool_output_bytes.get("conv_bytes", 0) == expected
+
+
+def _git_checkout(path: Path, origin: str) -> str:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", origin], check=True)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("session_workspace", "project_workspace", "expected"),
+    [
+        ("session", "project", "o/session"),
+        ("plain", "project", "o/project"),
+        ("plain", "url", "o/url"),
+        ("plain", "plain", "market-research-eu"),
+        (None, None, "market-research-eu"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_activity_spans_and_usage_spans_repo_falls_back_to_project(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_uri: str,
+    session_workspace: str | None,
+    project_workspace: str | None,
+    expected: str,
+) -> None:
+    (tmp_path / "plain").mkdir()
+    workspaces = {
+        None: None,
+        "plain": str(tmp_path / "plain"),
+        "session": _git_checkout(tmp_path / "session", "https://github.com/o/session.git"),
+        "project": _git_checkout(tmp_path / "project", "git@github.com:o/project.git"),
+        "url": "https://github.com/o/url",
+    }
+    projects = SqlAlchemyProjectStore(db_uri)
+    project_id = uuid.uuid4().hex
+    config = {"workspace": workspaces[project_workspace]} if project_workspace else {}
+    projects.create(project_id, "Market Research / EU", "alice", config=config)
+    conv = SimpleNamespace(
+        id="conv_repo",
+        labels={},
+        workspace=workspaces[session_workspace],
+        host_id=None,
+        agent_id=None,
+        project_id=project_id,
+    )
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    monkeypatch.setattr(orchestration, "harness_telemetry_setting", lambda: None)
+    monkeypatch.setattr(
+        _globals, "_conversation_store", SimpleNamespace(get_conversation=lambda _sid: conv)
+    )
+    monkeypatch.setattr(_globals, "_host_store", None)
+    monkeypatch.setattr(_globals, "_agent_store", None)
+    monkeypatch.setattr(_globals, "_project_store", projects)
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda _c, **_kw: "codex-native")
+    monkeypatch.setattr(orchestration, "session_owner", lambda _c, _s: "alice")
+    usage_metrics._instruments.cache_clear()
+
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_repo", "function_call", {"name": "Read", "arguments": "{}", "call_id": "k1"}
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        "conv_repo", "function_call_output", {"call_id": "k1", "output": "ok"}
+    )
+    orchestration._record_usage_metrics(
+        {"input_tokens": 1}, model="gpt-5.5", conv=conv, emit_span=True
+    )
+
+    spans = {s.name: dict(s.attributes or {}) for s in span_exporter.get_finished_spans()}
+    assert spans[activity_metrics.TOOL_CALL_SPAN_NAME]["omnigent.repo"] == expected
+    assert spans[usage_spans.SPAN_NAME]["omnigent.repo"] == expected
+    usage_metrics._instruments.cache_clear()

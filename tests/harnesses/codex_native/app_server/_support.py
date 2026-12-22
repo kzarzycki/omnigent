@@ -24,6 +24,7 @@ _PLAIN_TOOL_APPROVALS = {
     "sys_read_answer": {"approval_mode": "approve"},
     "sys_resolve_question": {"approval_mode": "approve"},
     "sys_scheduled_task_create": {"approval_mode": "approve"},
+    "sys_scheduled_task_propose_batch": {"approval_mode": "approve"},
     "sys_scheduled_task_update": {"approval_mode": "approve"},
     "sys_session_get_history": {"approval_mode": "approve"},
     "sys_session_get_info": {"approval_mode": "approve"},

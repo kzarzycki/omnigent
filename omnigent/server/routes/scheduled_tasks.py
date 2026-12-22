@@ -22,10 +22,10 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -76,6 +76,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     scheduled_task_viewer_role,
     without_legacy_sandbox_workspace,
 )
+from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.scheduled.harness_settings import (
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
@@ -107,6 +108,7 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_session_reuse_error,
     workflow_skill_prefix,
 )
+from omnigent.server.schemas import CreateProjectRequest
 from omnigent.server.session_mcp_selection import (
     MAX_SESSION_MCP_SERVICES,
     SessionMcpSelection,
@@ -663,6 +665,30 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
     )
 
 
+# Tool arguments that are no field of the request body.
+_TOOL_ONLY_ARGUMENTS = frozenset({"scheduled_task_id", "project_name"})
+_ProposedBody = TypeVar("_ProposedBody", CreateScheduledTaskRequest, UpdateScheduledTaskRequest)
+
+
+@dataclass(frozen=True)
+class ScheduledTaskChanges:
+    """An agent's proposed changes, checked and saved as this router's own requests are.
+
+    :param check: Refuses arguments no request could carry, before anyone reviews them; the
+        task id is ``None`` for a create.
+    :param create: Creates a task for the request's user from the tool arguments.
+    :param update: Updates the user's task; the last argument is run on the locked row and
+        raises to refuse one that changed since it was reviewed.
+    """
+
+    check: Callable[[Request, str | None, dict[str, Any]], Awaitable[None]]
+    create: Callable[[Request, dict[str, Any]], Awaitable[dict[str, Any]]]
+    update: Callable[
+        [Request, str, dict[str, Any], Callable[[ScheduledTask], None]],
+        Awaitable[dict[str, Any]],
+    ]
+
+
 def create_scheduled_tasks_router(
     store: ScheduledTaskStore,
     *,
@@ -676,6 +702,7 @@ def create_scheduled_tasks_router(
     project_store: ProjectStore | None = None,
     automations: DeploymentGate = True,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    register_changes: Callable[[ScheduledTaskChanges], None] | None = None,
 ) -> APIRouter:
     """Build the scheduled-tasks router.
 
@@ -691,6 +718,8 @@ def create_scheduled_tasks_router(
     :param liveness_lookup: Shared bulk session liveness; masks stale approval counts.
     :param auth_provider: Auth provider used to identify the requesting user.
         ``None`` disables auth (owner resolves to ``"local"``).
+    :param register_changes: Receives the :class:`ScheduledTaskChanges` that apply an
+        agent's approved proposal.
     :returns: A configured :class:`APIRouter`.
     """
 
@@ -1442,8 +1471,12 @@ def create_scheduled_tasks_router(
         body: CreateScheduledTaskRequest,
         *,
         cloned_from: ScheduledTask | None = None,
+        for_agent: bool = False,
     ) -> dict[str, Any]:
-        """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
+        """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause.
+
+        :param for_agent: An agent proposed the task that a person's request now creates.
+        """
         owner = _owner(request)
         require_agent_origin(
             request,
@@ -1634,7 +1667,7 @@ def create_scheduled_tasks_router(
         log_task_created(
             task,
             owner=owner,
-            source=request.headers.get("x-omnigent-automation-source"),
+            source=("agent" if for_agent else request.headers.get("x-omnigent-automation-source")),
             template=request.headers.get("x-omnigent-automation-template"),
         )
         scheduler = _scheduler(request)
@@ -2147,6 +2180,21 @@ def create_scheduled_tasks_router(
         body: UpdateScheduledTaskRequest,
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
+        return await _update_task(request, scheduled_task_id, body)
+
+    async def _update_task(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+        *,
+        review_guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> dict[str, Any]:
+        """Update the caller's task.
+
+        :param review_guard: Set when an agent proposed the update; it runs on the locked
+            row and raises when the task is no longer the one that was reviewed.
+        """
+        for_agent = review_guard is not None
         owner = _owner(request)
         require_agent_origin(
             request,
@@ -2381,9 +2429,13 @@ def create_scheduled_tasks_router(
         project_owner = _project_owner(owner)
         cancellation: asyncio.CancelledError | None = None
         # Rechecked under the task's lock, so a grant made meanwhile counts.
-        shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
+        shared_target_guard = agent_shared_target_guard(
+            request, fields, permission_store, for_agent=for_agent
+        )
 
         def guard(locked: ScheduledTask) -> None:
+            if review_guard is not None:
+                review_guard(locked)
             if shared_target_guard is not None:
                 shared_target_guard(locked)
             # Checked on the snapshot: if the prompt or workflow changed since, refuse what
@@ -2666,6 +2718,94 @@ def create_scheduled_tasks_router(
         ):
             raise OmnigentError("Timer not found", code=ErrorCode.NOT_FOUND)
         return {"timer_id": task.id, "status": "cancelled"}
+
+    def _proposed_body(
+        scheduled_task_id: str | None, arguments: dict[str, Any]
+    ) -> CreateScheduledTaskRequest | UpdateScheduledTaskRequest:
+        """The request body the tool arguments stand for, or a 400 naming what is wrong."""
+        fields = {k: v for k, v in arguments.items() if k not in _TOOL_ONLY_ARGUMENTS}
+        try:
+            if scheduled_task_id is not None:
+                return UpdateScheduledTaskRequest.model_validate(fields)
+            # Null asks for the owner's recorded zone, as the create tool does by default.
+            return CreateScheduledTaskRequest.model_validate({"timezone": None, **fields})
+        except ValidationError as exc:
+            problem = exc.errors()[0]
+            where = ".".join(str(part) for part in problem["loc"])
+            message = f"{where}: {problem['msg']}" if where else str(problem["msg"])
+            raise OmnigentError(message, code=ErrorCode.INVALID_INPUT) from exc
+
+    async def _check_proposed(
+        request: Request, scheduled_task_id: str | None, arguments: dict[str, Any]
+    ) -> None:
+        require_automations()
+        body = _proposed_body(scheduled_task_id, arguments)
+        if body.rrule is not None:
+            await _validate_rrule_or_400(
+                body.rrule, allow_single_fire=one_time_schedules_supported(request)
+            )
+        if body.timezone is not None:
+            _validate_timezone_or_400(body.timezone)
+
+    async def _file_into_named_project(
+        request: Request, body: _ProposedBody, arguments: dict[str, Any]
+    ) -> _ProposedBody:
+        """Resolve ``project_name`` to the owner's project, creating it when there is none."""
+        name = arguments.get("project_name")
+        if name is None:
+            return body
+        if project_store is None:
+            raise OmnigentError(
+                "projects are not available on this server", code=ErrorCode.NOT_FOUND
+            )
+        name = CreateProjectRequest(name=name).name
+        project_owner = _project_owner(_owner(request))
+
+        async def find() -> str | None:
+            projects = await asyncio.to_thread(project_store.list, user_id=project_owner)
+            return next((project.id for project in projects if project.name == name), None)
+
+        project_id = await find()
+        if project_id is None:
+            try:
+                project = await asyncio.to_thread(
+                    project_store.create, uuid.uuid4().hex, name, project_owner
+                )
+            except OmnigentError:
+                # Another request may have created it since the lookup.
+                project_id = await find()
+                if project_id is None:
+                    raise
+            else:
+                project_id = project.id
+                announce_projects_changed(project_owner)
+        return body.model_copy(update={"project_id": project_id})
+
+    async def _create_proposed(request: Request, arguments: dict[str, Any]) -> dict[str, Any]:
+        require_automations()
+        body = _proposed_body(None, arguments)
+        assert isinstance(body, CreateScheduledTaskRequest)
+        body = await _file_into_named_project(request, body, arguments)
+        return await _create_task(request, body, for_agent=True)
+
+    async def _update_proposed(
+        request: Request,
+        scheduled_task_id: str,
+        arguments: dict[str, Any],
+        review_guard: Callable[[ScheduledTask], None],
+    ) -> dict[str, Any]:
+        require_automations()
+        body = _proposed_body(scheduled_task_id, arguments)
+        assert isinstance(body, UpdateScheduledTaskRequest)
+        body = await _file_into_named_project(request, body, arguments)
+        return await _update_task(request, scheduled_task_id, body, review_guard=review_guard)
+
+    if register_changes is not None:
+        register_changes(
+            ScheduledTaskChanges(
+                check=_check_proposed, create=_create_proposed, update=_update_proposed
+            )
+        )
 
     combined = APIRouter()
     combined.include_router(router)

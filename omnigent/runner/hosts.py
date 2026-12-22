@@ -31,6 +31,7 @@ _HOST_LIST_FIELDS = (
     "capabilities",
     "placement",
     "max_load",
+    "max_running_sessions",
     "version",
     "commit",
     "resources",

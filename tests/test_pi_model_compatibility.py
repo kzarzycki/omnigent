@@ -250,6 +250,8 @@ def test_generic_model_ambiguous_catalog_does_not_guess_capability(monkeypatch, 
 @pytest.mark.parametrize(
     ("model", "requires_thinking", "adaptive"),
     [
+        ("system.ai.claude-opus-5-6", True, True),
+        ("databricks-claude-sonnet-5-6", True, True),
         ("system.ai.claude-opus-5-5", True, True),
         ("databricks-claude-sonnet-5-5", True, True),
         ("claude-fable-5-1", True, True),
@@ -282,7 +284,7 @@ def test_native_and_sdk_agree_on_anthropic_thinking(
         provider_id="omnigent",
         api="anthropic-messages",
         base_url="https://gateway.example/anthropic",
-        api_key="synthetic",
+        api_key="synthetic",  # pragma: allowlist secret
         auth_header=True,
         model=model,
         extra_models=[pi_model_json_entry(catalog)] if catalog_available else [],
@@ -320,7 +322,7 @@ def test_openai_compatible_claude_keeps_off_available(wire_api, provider_name):
         provider_id="omnigent",
         api="openai-completions",
         base_url="https://gateway.example/v1",
-        api_key="synthetic",
+        api_key="synthetic",  # pragma: allowlist secret
         auth_header=True,
         model=model,
         extra_models=[pi_generic_model_json_entry(model)],

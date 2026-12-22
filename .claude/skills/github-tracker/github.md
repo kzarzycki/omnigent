@@ -92,7 +92,7 @@ owner's own (an issue, a comment, a PR body, a reply) opens with the line `> ðŸ¤
 readers can tell the agent's words from the person's own; words the person dictated
 verbatim go after the block, outside it. On the owner's own repo every word is an agent's,
 so the line is dropped; `approvals.py` still skips it in old comments. The records
-`approvals.py` posts (`Approved:`, `Assigned:`, `Local check passed`, the verifier's review)
+`approvals.py` and `loop.py` post (`Approved:`, `Assigned:`, `Local check passed`, the verifier's review)
 keep their format, since their first lines already say who wrote them and the gate parses
 them. A `## Spec` or `## Plan` comment may open with the marker: `approvals.py` skips that
 leading line when it reads the heading.
@@ -101,7 +101,9 @@ leading line when it reads the heading.
 
 `uv run <this skill's folder>/scripts/labels.py` syncs the repo's labels with issues.md, Labels; `--dry-run`
 prints the same plan and writes nothing. The project's `mise run setup:github` runs it; run
-it by hand, `--dry-run` first, only to resync between setups. Its docstring says what it does, in order. The calls it makes:
+it by hand, `--dry-run` first, only to resync between setups. Its docstring says what it does, in order. `--create-only`
+creates and updates the listed labels and never renames, folds or deletes: a repo's workflow can run it when `.gatekeeper.yml`
+changes (this repo's `labels-create-only.yml` does), leaving folds to a manual run. The calls it makes:
 
 - Rename in place, so every open and closed issue and PR keeps the label and its timeline
   shows no remove and add: `gh api -X PATCH 'repos/{owner}/{repo}/labels/<old>' -f new_name=<new>`
@@ -134,11 +136,11 @@ reads another checkout. Run `--sync` after changing the tracker's `components` o
 ## Assignee
 
 The calls behind issues.md, Assignee. `uv run <this skill's folder>/scripts/approvals.py check build <pr>` (a number no PR has is read as the issue, like `--issue`) refuses
-an issue assigned to anyone but the account it runs as, and, once every build proof holds,
+an issue assigned to anyone but the account it runs as. Once it passes, `uv run <engineering-loop>/scripts/loop.py claim --pr <pr>`
 assigns the approver (who added `approved:spec`, read from the issue's timeline) where no
 one is and the PR its issue's assignees. Before assigning it comments `Assigned: @<login>`
 on the issue as the record that the loop made the assignment; when that comment is refused
-it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (the gatekeeper's SKILL.md). When you park an issue (`needs-owner`) or drop
+it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (engineering-loop's references/agent-tracking.md). When you park an issue (`needs-owner`) or drop
 it, run `uv run <engineering-loop>/scripts/loop.py release <issue>`: it removes an assignee that record
 names, unless someone assigned them again after the loop did, and keeps any other. Assign by hand
 only a person: `gh issue edit <number> --add-assignee <login>`.

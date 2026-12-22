@@ -87,6 +87,19 @@ def test_get_name_stays_inside_its_workspace(store: SqlAlchemyProjectStore) -> N
         assert store.get_name(_uid("p1")) is None
 
 
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [({"workspace": "/w"}, "/w"), ({"workspace": 3}, None), ({}, None)],
+)
+def test_get_workspace_reads_config_regardless_of_owner(
+    store: SqlAlchemyProjectStore, config: dict[str, object], expected: str | None
+) -> None:
+    """``get_workspace`` is a by-id lookup of a string ``config.workspace``."""
+    store.create(_uid("p1"), "Alice Project", "alice@example.com", config=config)
+    assert store.get_workspace(_uid("p1")) == expected
+    assert store.get_workspace(_uid("nope")) is None
+
+
 # ── list ──────────────────────────────────────────────────────────────────
 
 
@@ -451,7 +464,7 @@ def test_order_preserves_authentication_fields(
                 workspace_id=0,
                 id=preference_user_id,
                 is_admin=True,
-                password_hash="test-hash",
+                password_hash="test-hash",  # pragma: allowlist secret
                 created_at=123,
                 last_login_at=456,
             )
@@ -464,7 +477,7 @@ def test_order_preserves_authentication_fields(
             user = session.get(SqlUser, (0, preference_user_id))
             assert user is not None
             assert user.is_admin is True
-            assert user.password_hash == "test-hash"
+            assert user.password_hash == "test-hash"  # pragma: allowlist secret
             assert user.created_at == 123
             assert user.last_login_at == 456
 

@@ -6,7 +6,11 @@ import pytest
 from sqlalchemy import update
 
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.stores.conversation_store import MAX_OPEN_QUESTIONS, OpenQuestionLimitError
+from omnigent.stores.conversation_store import (
+    MAX_OPEN_QUESTIONS,
+    MAX_QUESTION_ANSWERS,
+    OpenQuestionLimitError,
+)
 from omnigent.stores.conversation_store import sqlalchemy_store as store_module
 
 TODOS = [{"content": "Verify the example", "status": "in_progress", "activeForm": "Verifying"}]
@@ -108,6 +112,28 @@ def test_open_questions_outlive_policy_and_plan_writes(tmp_path):
     assert cleared and cleared.open_questions == {}
     assert cleared.session_state == {"policy_counter": 2}
     assert not store.add_open_question("0" * 32, "question_b", card)
+
+
+def test_question_answers_are_kept_per_session_and_bounded(tmp_path):
+    store = store_module.SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'answers.db'}")
+    conv = store.create_conversation(title="Answered question fixture")
+    other = store.create_conversation(title="Another session")
+    for index in range(MAX_QUESTION_ANSWERS + 1):
+        assert store.add_question_answer(conv.id, f"question_{index}", {"action": "accept"})
+    store.set_session_state(conv.id, {"policy_counter": 2})
+
+    assert store.get_question_answer(conv.id, "question_0") is None
+    assert store.get_question_answer(conv.id, "question_1") == {"action": "accept"}
+    newest = f"question_{MAX_QUESTION_ANSWERS}"
+    assert store.get_question_answer(conv.id, newest) == {"action": "accept"}
+    assert store.get_question_answer(other.id, newest) is None
+    loaded = store.get_conversation(conv.id)
+    assert loaded and loaded.session_state == {"policy_counter": 2}
+
+    assert store.remove_question_answer(conv.id, newest)
+    assert store.get_question_answer(conv.id, newest) is None
+    assert not store.add_question_answer("0" * 32, "question_a", {"action": "accept"})
+    assert store.get_question_answer("0" * 32, "question_a") is None
 
 
 def test_open_questions_are_bounded_per_session(tmp_path):

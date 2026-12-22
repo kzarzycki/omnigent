@@ -19,6 +19,7 @@ from omnigent.llms.context_window import (
     _encoded_context_window,
     compute_llm_cost,
     fetch_model_pricing,
+    fetch_model_pricing_with_provider,
     find_model_context_window,
     get_model_context_window,
     resolve_effective_context_window,
@@ -431,9 +432,40 @@ def test_get_model_context_window_encoded_and_offline_fallback(
         ("Gemini 3 Pro (High)", "gemini-3-pro"),
         ("gemini-2.5-flash", None),
         ("Claude Sonnet 4.6", None),
+        ("Gemini Neon (High)", "gemini-neon"),
     ],
 )
 def test_gemini_catalog_id(name: str, expected: str | None) -> None:
     from omnigent.llms.context_window import gemini_catalog_id
 
     assert gemini_catalog_id(name) == expected
+
+
+def test_gemini_name_without_a_version_prices_at_the_newest_catalog_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``Gemini Neon`` (no version) resolves to the highest ``gemini-<n>-neon`` catalog entry."""
+    entries = {
+        "gemini-3-neon": ModelInfo(
+            name="gemini-3-neon", provider="gemini", input_price=1.0, output_price=2.0
+        ),
+        "gemini-4-neon": ModelInfo(
+            name="gemini-4-neon", provider="gemini", input_price=3.0, output_price=15.0
+        ),
+        "gemini-4-other": ModelInfo(
+            name="gemini-4-other", provider="gemini", input_price=9.0, output_price=9.0
+        ),
+    }
+    monkeypatch.setattr(
+        context_window,
+        "find_catalog_models",
+        lambda model: [entries[model]] if model in entries else [],
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.providers.get_models", lambda provider: list(entries.values())
+    )
+    pricing = fetch_model_pricing_with_provider("Gemini Neon (High)")
+    assert pricing is not None
+    assert pricing.input_per_token == pytest.approx(3e-6)
+    assert pricing.output_per_token == pytest.approx(15e-6)
+    assert fetch_model_pricing_with_provider("Gemini Unlisted") is None

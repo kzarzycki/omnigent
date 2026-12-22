@@ -524,7 +524,7 @@ ones too, so a sibling's own release moves even when the direct pin is current) 
 link for each pin that moved, and relays an `ACTION NEEDED:` line to `cos_session`; a run where nothing
 moves commits nothing. It skips, changing nothing, when `apm.yml`, the lock or a deployed file has
 uncommitted edits, rolls back a failed install, update or audit and an install that removes a deployed
-file, and refuses the pack's own checkout. `--dry-run` only reports. How often it runs is the scheduler's
+file, and refuses the pack's own checkout. It opens no PR: on a move by a major, or by a minor under 1.0, it prints `LABEL: risk:critical`, adds a `Label: risk:critical` commit trailer and ends the relay with "Label the PR `risk:critical`", so whoever opens the PR sets the label. `--dry-run` only reports. How often it runs is the scheduler's
 business. Read it when setting up or debugging a repo's pin updates.
 
 ## Start gate

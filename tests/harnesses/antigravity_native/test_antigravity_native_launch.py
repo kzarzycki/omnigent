@@ -562,6 +562,31 @@ class TestAntigravityModelOptions:
             "gemini-4-neon-medium"
         )
 
+    @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+    def test_helium_family_without_generation_segment(
+        self, effort: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        options = parse_antigravity_cli_model_options(
+            "gemini-helium-xhigh\tGemini Helium (XHigh)\n"
+            "gemini-helium-high\tGemini Helium (High)\n"
+            "gemini-helium-medium\tGemini Helium (Medium)\n"
+            "gemini-helium-low\tGemini Helium (Low)\n"
+        )
+        expected = f"gemini-helium-{effort}"
+        # Family + effort composes to the concrete rung.
+        assert _mod.compose_antigravity_model("gemini-helium", effort, options=options) == expected
+        # Already-suffixed id passes through, and recomposes without double-suffixing.
+        assert _mod.compose_antigravity_model(expected, None, options=options) == expected
+        assert _mod.compose_antigravity_model("gemini-helium-low", effort, options=options) == (
+            expected
+        )
+
+        def _fail_probe() -> list[dict[str, object]]:
+            raise AssertionError("should not probe agy models for already-suffixed id")
+
+        monkeypatch.setattr(_mod, "list_antigravity_cli_model_options", _fail_probe)
+        assert _mod.resolve_antigravity_launch_model(expected, None) == expected
+
 
 class TestAntigravityCatalogCaching:
     """Tests for the antigravity model catalog caching via model_catalog_store."""
@@ -639,7 +664,7 @@ class TestAntigravityCatalogCaching:
 
         # 2. API key + base_url + profile -> probe 2; repeat hits cache
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-alpha",
+            api_key="secret-key-alpha",  # pragma: allowlist secret
             base_url="https://api-a.example.com",
             profile="profile-a",
         )
@@ -647,7 +672,7 @@ class TestAntigravityCatalogCaching:
         assert rows is not None and rows[0]["id"] == "model-2"
         assert len(seen_envs) == 2
         assert seen_envs[-1] is not None
-        assert seen_envs[-1]["GEMINI_API_KEY"] == "secret-key-alpha"
+        assert seen_envs[-1]["GEMINI_API_KEY"] == "secret-key-alpha"  # pragma: allowlist secret
         assert seen_envs[-1]["GOOGLE_GEMINI_BASE_URL"] == "https://api-a.example.com"
         assert seen_envs[-1]["OMNIGENT_AGY_DATABRICKS_PROFILE"] == "profile-a"
         await antigravity_launch_catalog()
@@ -655,7 +680,7 @@ class TestAntigravityCatalogCaching:
 
         # 3. Change only api_key -> probe 3
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-beta",
+            api_key="secret-key-beta",  # pragma: allowlist secret
             base_url="https://api-a.example.com",
             profile="profile-a",
         )
@@ -665,7 +690,7 @@ class TestAntigravityCatalogCaching:
 
         # 4. Change only base_url -> probe 4
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-beta",
+            api_key="secret-key-beta",  # pragma: allowlist secret
             base_url="https://api-b.example.com",
             profile="profile-a",
         )
@@ -675,7 +700,7 @@ class TestAntigravityCatalogCaching:
 
         # 5. Change only profile -> probe 5
         current_creds[0] = AntigravityCredentials(
-            api_key="secret-key-beta",
+            api_key="secret-key-beta",  # pragma: allowlist secret
             base_url="https://api-b.example.com",
             profile="profile-b",
         )

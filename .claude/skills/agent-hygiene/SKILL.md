@@ -56,8 +56,8 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   changed for more than 3 days (24 hours for scratch a test run made, by prefix: `agent-task-bin-`,
   `project-template-test-`, `gate-slot-test-`, `agent-sync-home-`, `engineering-fixture-`,
   `code-mode-check-`, `playwright-artifacts-`, `cloud-verifier-`, `terraform-task-bin-`, `tmp.`,
-  `TemporaryDirectory.`), each removed with its size reported. macOS's own `com.apple.*` folders are
-  skipped without a line. A directory a live
+  `TemporaryDirectory.`), each removed with its size reported. macOS's own folders (`com.apple.*`, or any carrying the `restricted` flag that
+  System Integrity Protection guards) are skipped without a line. A directory a live
   process holds, or one another user owns, is kept and named in the report; files and symlinks
   there are left alone. Scratch homes and proof directories belong under `$TMPDIR`, made with
   `T=$(mktemp -d)` and removed on exit (`trap 'rm -rf "$T"' EXIT`), never left under `/var/tmp`
@@ -106,6 +106,20 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   the zombies. A wrapper with no `--bridge-dir`, or whose directory exists, is left alone.
   The log shows ptys and zombies before and after, and `WARN` lines when zombies stay
   above 20 or ptys exceed 80% of the limit.
+
+- **Strays it only asks about** (`ASK:` lines, each once; nothing is stopped, since only the owner
+  knows whether it is wanted, and the script never runs `sudo`):
+  - a running Docker container up over 24 hours whose `com.docker.compose.project.working_dir`
+    label is under `$TMPDIR`, `/tmp` or `/private/var/folders`, which a test that skipped its
+    teardown leaves holding the Docker VM's memory. The log names its compose dir and uptime, the
+    question its start time (the uptime changes every run, so the question would never dedupe).
+    Skipped quietly when no Docker daemon answers;
+  - an empty Omnigent tmux server: a `tmux -S .../omnigent-terminal-*/tmux.sock` process of this
+    user with ppid 1 and no child process, so no pane is left. It stays a question, since nothing
+    in the pack shows Omnigent never reattaches to one; the answer is `tmux -S <sock> kill-server`;
+  - an `fseventsd` (macOS) whose memory footprint is over `--fseventsd-gb` (default 4), read with
+    `top -l 1 -pid <pid> -stats mem` because it counts compressed memory, which `ps` RSS leaves out.
+    The question advises `sudo killall fseventsd` or a reboot.
 
 - **Idle sessions**, at most once a day (`~/.local/state/agent-hygiene/swept`; the other
   rounds of the day skip it): every unarchived Omnigent session idle (not updated) for over a
@@ -170,7 +184,7 @@ log line naming the server) instead. It
 posts in five cases, each question or finding once (`~/.local/state/agent-hygiene/asked`),
 at most 30 per message:
 
-- **Questions:** what it kept but may not be wanted (above). Nothing is deleted on a
+- **Questions:** what it kept but may not be wanted (above), the strays included. Nothing is deleted on a
   question; a yes means a manual removal, or a wider disposable rule in the script.
   `--hold-asks` prints them as `ASK:` lines instead.
 - **Low disk:** when `/` still has under 20 GB free (`--floor-gb`), a warning at most once

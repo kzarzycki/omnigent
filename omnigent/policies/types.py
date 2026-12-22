@@ -190,6 +190,10 @@ class EvaluationContext:
         ``allow_scheduled_task_tools`` policy has opted in, e.g.
         ``("sys_scheduled_task_create",)``. Surfaced as
         ``event["context"]["scheduled_task_opt_in"]``.
+    :param scheduled_task: On a ``sys_scheduled_task_update`` tool call, the stored
+        task's settings before the update. Loaded by the engine, never taken from
+        the event. ``None`` on every other event, and when the session's owner has
+        no such task. Surfaced as ``event["context"]["scheduled_task"]``.
     :param harness: The harness running the session, e.g.
         ``"codex-native"``, stamped by a native tool hook so policies can
         tailor messages to how that harness lets the user switch model
@@ -244,6 +248,7 @@ class EvaluationContext:
     turn_final: bool | None = None
     permission_mode: str | None = None
     scheduled_task_opt_in: tuple[str, ...] = ()
+    scheduled_task: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)

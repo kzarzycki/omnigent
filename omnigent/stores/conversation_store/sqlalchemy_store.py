@@ -143,6 +143,8 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MAX_OPEN_QUESTIONS,
     MAX_PENDING_INPUTS,
+    MAX_QUESTION_ANSWERS,
+    MAX_SCHEDULED_TASK_PROPOSALS,
     MAX_SESSION_FAMILY_MEMBERS,
     MAX_SUBSCRIPTIONS_PER_SESSION,
     MUTED_LABEL_KEY,
@@ -234,7 +236,16 @@ _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 # Open ``sys_ask_user_question`` cards, kept beside policy state so they outlive a restart.
 _SESSION_QUESTIONS_STATE_KEY = "_omnigent_open_questions_v1"
-_RESERVED_SESSION_STATE_KEYS = (_SESSION_TODOS_STATE_KEY, _SESSION_QUESTIONS_STATE_KEY)
+# Answers to those cards, kept for ``sys_read_answer``.
+_SESSION_ANSWERS_STATE_KEY = "_omnigent_question_answers_v1"
+# Scheduled-task changes waiting on, or decided by, one of those cards.
+_SESSION_PROPOSALS_STATE_KEY = "_omnigent_scheduled_task_proposals_v1"
+_RESERVED_SESSION_STATE_KEYS = (
+    _SESSION_TODOS_STATE_KEY,
+    _SESSION_QUESTIONS_STATE_KEY,
+    _SESSION_ANSWERS_STATE_KEY,
+    _SESSION_PROPOSALS_STATE_KEY,
+)
 
 
 _LIVE_CONVERSATION_STORES_LOCK = threading.Lock()
@@ -354,9 +365,9 @@ def _is_ancestor_copy(event: dict[str, Any]) -> bool:
     return isinstance(params, dict) and params.get("target_session_id") is not None
 
 
-def _open_questions(reserved: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Return stored question cards by id, skipping malformed entries."""
-    raw = reserved.get(_SESSION_QUESTIONS_STATE_KEY)
+def _by_question_id(reserved: dict[str, Any], key: str) -> dict[str, dict[str, Any]]:
+    """Return a stored per-question map by id, skipping malformed entries."""
+    raw = reserved.get(key)
     if not isinstance(raw, dict):
         return {}
     return {
@@ -661,7 +672,7 @@ def _to_conversation(
         session_state=session_state,
         session_usage=session_usage,
         session_todos=_session_todos(reserved_state),
-        open_questions=_open_questions(reserved_state),
+        open_questions=_by_question_id(reserved_state, _SESSION_QUESTIONS_STATE_KEY),
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
         inference_snapshot=(
@@ -3580,23 +3591,118 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             questions[question_id] = event
 
-        return self._update_open_questions(conversation_id, "add_open_question", add)
+        return self._update_question_map(
+            conversation_id, _SESSION_QUESTIONS_STATE_KEY, "add_open_question", add
+        )
 
     def remove_open_question(self, conversation_id: str, question_id: str) -> bool:
         """Forget an answered question card; see :meth:`ConversationStore.remove_open_question`."""
-        return self._update_open_questions(
+        return self._update_question_map(
             conversation_id,
+            _SESSION_QUESTIONS_STATE_KEY,
             "remove_open_question",
             lambda questions: questions.pop(question_id, None),
         )
 
-    def _update_open_questions(
+    def add_question_answer(
         self,
         conversation_id: str,
+        question_id: str,
+        answer: dict[str, Any],
+    ) -> bool:
+        """Store a card's answer; see :meth:`ConversationStore.add_question_answer`."""
+
+        def add(answers: dict[str, Any]) -> None:
+            # JSON keeps insertion order, so the first entry is the oldest.
+            answers[question_id] = answer
+            while len(answers) > MAX_QUESTION_ANSWERS:
+                del answers[next(iter(answers))]
+
+        return self._update_question_map(
+            conversation_id, _SESSION_ANSWERS_STATE_KEY, "add_question_answer", add
+        )
+
+    def remove_question_answer(self, conversation_id: str, question_id: str) -> bool:
+        """Forget a stored answer; see :meth:`ConversationStore.remove_question_answer`."""
+        return self._update_question_map(
+            conversation_id,
+            _SESSION_ANSWERS_STATE_KEY,
+            "remove_question_answer",
+            lambda answers: answers.pop(question_id, None),
+        )
+
+    def get_question_answer(self, conversation_id: str, question_id: str) -> dict[str, Any] | None:
+        """Read a stored answer; see :meth:`ConversationStore.get_question_answer`."""
+        return self._read_question_entry(
+            conversation_id, _SESSION_ANSWERS_STATE_KEY, "select_question_answer", question_id
+        )
+
+    def save_scheduled_task_proposal(
+        self,
+        conversation_id: str,
+        question_id: str,
+        proposal: dict[str, Any] | None,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
+        """See :meth:`ConversationStore.save_scheduled_task_proposal`."""
+        written = False
+
+        def save(proposals: dict[str, Any]) -> None:
+            # Reset here: a retried transaction runs this again.
+            nonlocal written
+            stored = proposals.get(question_id)
+            written = expected_status is None or (
+                stored is not None and stored.get("status") == expected_status
+            )
+            if not written:
+                return
+            if proposal is None:
+                proposals.pop(question_id, None)
+                return
+            proposals[question_id] = proposal
+            settled = [key for key, held in proposals.items() if held.get("status") != "pending"]
+            for key in settled[: max(0, len(proposals) - MAX_SCHEDULED_TASK_PROPOSALS)]:
+                del proposals[key]
+
+        updated = self._update_question_map(
+            conversation_id, _SESSION_PROPOSALS_STATE_KEY, "save_scheduled_task_proposal", save
+        )
+        return updated and written
+
+    def get_scheduled_task_proposal(
+        self, conversation_id: str, question_id: str
+    ) -> dict[str, Any] | None:
+        """See :meth:`ConversationStore.get_scheduled_task_proposal`."""
+        return self._read_question_entry(
+            conversation_id,
+            _SESSION_PROPOSALS_STATE_KEY,
+            "select_scheduled_task_proposal",
+            question_id,
+        )
+
+    def _read_question_entry(
+        self, conversation_id: str, key: str, operation: str, question_id: str
+    ) -> dict[str, Any] | None:
+        """Read one entry of the per-question map at ``key``."""
+        with self._session(operation) as session:
+            raw = session.scalar(
+                select(SqlConversationMetadata.session_state).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+            )
+        _, reserved = _decode_session_state(raw)
+        return _by_question_id(reserved, key).get(question_id)
+
+    def _update_question_map(
+        self,
+        conversation_id: str,
+        key: str,
         operation: str,
         mutate: Callable[[dict[str, Any]], object],
     ) -> bool:
-        """Apply ``mutate`` to the stored question cards under a row lock.
+        """Apply ``mutate`` to the per-question map at ``key`` under a row lock.
 
         :returns: ``False`` when the metadata row no longer exists, else ``True``.
         """
@@ -3612,9 +3718,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if meta is None:
                 return False
             state, reserved = _decode_session_state(meta.session_state)
-            questions = _open_questions(reserved)
-            mutate(questions)
-            reserved[_SESSION_QUESTIONS_STATE_KEY] = questions
+            entries = _by_question_id(reserved, key)
+            mutate(entries)
+            reserved[key] = entries
             meta.session_state = _encode_session_state(state, reserved)
             return True
 

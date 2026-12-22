@@ -13,13 +13,31 @@ from typing import Any
 from fastapi import HTTPException
 
 from omnigent.host_capabilities import missing_needs
+from omnigent.server.routes._host_admission import (
+    capacity_refusal,
+    count_running_sessions,
+    host_load_1m,
+)
 from omnigent.stores.host_store import host_is_live
 
+_host_load = host_load_1m
 
-def _host_load(conn: Any) -> float | None:
-    """The host's last reported 1-minute load average, or ``None`` if it sent none."""
-    resources = getattr(conn, "resources", None)
-    return None if resources is None else float(resources.load_1m)
+
+def _capacity_refusal_for(
+    host: Any, conn: Any, host_registry: Any, conversation_store: Any | None
+) -> str | None:
+    """Why *host* takes no new session (``max_load`` / ``max_running_sessions``), or ``None``."""
+    placement = host_registry.host_placement(host.host_id)
+    running = 0
+    if placement.max_running_sessions is not None and conversation_store is not None:
+        running = count_running_sessions(conversation_store, host.host_id)
+    return capacity_refusal(
+        host_name=host.name or host.host_id,
+        load=host_load_1m(conn),
+        running_sessions=running,
+        max_load=placement.max_load,
+        max_running_sessions=placement.max_running_sessions,
+    )
 
 
 async def resolve_capability_host(
@@ -29,6 +47,7 @@ async def resolve_capability_host(
     user_id: str | None,
     host_store: Any | None,
     host_registry: Any | None,
+    conversation_store: Any | None = None,
     machine_access: Any | None = None,
     host_check: Callable[[Any], None] | None = None,
 ) -> str:
@@ -36,7 +55,8 @@ async def resolve_capability_host(
 
     With *host_id*, the caller must own that host (404/403 first, so another
     user's host never reveals what it has), offer every tag and be below its
-    ``max_load`` and be online; a ``placement: manual`` host qualifies when named.
+    ``max_load`` and ``max_running_sessions`` and be online; a ``placement: manual`` host
+    qualifies when named.
     Without it, the owned host that is online, ``placement: auto``, a real machine (not a
     server-managed sandbox), below its ``max_load`` and offers every tag with the lowest
     reported 1-minute load wins; a host that reported no load ranks after every
@@ -89,15 +109,17 @@ async def resolve_capability_host(
                 status_code=422,
                 detail=f"host {host.name or host.host_id!r} is offline and offers: {needed}",
             )
-        load = _host_load(host_registry.get(host.host_id))
-        ceiling = host_registry.host_placement(host.host_id).max_load
-        if ceiling is not None and load is not None and load >= ceiling:
+        refusal_reason = await asyncio.to_thread(
+            _capacity_refusal_for,
+            host,
+            host_registry.get(host.host_id),
+            host_registry,
+            conversation_store,
+        )
+        if refusal_reason is not None:
             raise HTTPException(
                 status_code=422,
-                detail=(
-                    f"host {host.name or host.host_id!r} is at its max_load "
-                    f"(load {load:g}, max_load {ceiling:g}) and offers: {needed}"
-                ),
+                detail=f"{refusal_reason} and offers: {needed}",
             )
         return host_id
 
@@ -118,12 +140,15 @@ async def resolve_capability_host(
         if placement.placement != "auto":
             continue
         load = _host_load(conn)
-        if placement.max_load is not None and load is not None and load >= placement.max_load:
+        refusal_reason = await asyncio.to_thread(
+            _capacity_refusal_for, host, conn, host_registry, conversation_store
+        )
+        if refusal_reason is not None:
             continue
         candidates.append((0 if load is not None else 1, load or 0.0, host.host_id, host))
     if not candidates:
         reason = (
-            "every host offering them is manual or at its max_load"
+            "every host offering them is manual or at its max_load or max_running_sessions"
             if offering
             else "no online host you own offers them"
         )

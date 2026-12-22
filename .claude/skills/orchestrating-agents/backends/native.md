@@ -35,7 +35,7 @@ child to start.
 ## A heavy run in the Claude cloud, with no Omnigent
 
 A native subagent's Bash has no terminal, so a bare `claude --cloud "<task>"` exits 1 at once with
-`--cloud requires an interactive terminal`. `scripts/claude_cloud.py` (this skill's folder) is the route that needs
+`--cloud requires an interactive terminal`. `scripts/claude_cloud.py` (the cloud-run skill's, which this skill's forwarder runs; `run -- <command>` returns a command's exit code) is the route that needs
 only the host's Claude Code login, `git` and `gh`:
 
 - **`start <task file> [--branch <b>]`** pushes the branch, runs `claude --cloud` under a pseudo-terminal

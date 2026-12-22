@@ -5814,6 +5814,23 @@ async def _handle_compact_summary_item(
     return True
 
 
+def _is_assistant_progress_item(item: ClaudeTranscriptItem) -> bool:
+    """
+    Return whether a transcript item is assistant output (text or a tool call/result).
+
+    Such an item written after a ``PreCompact`` means Claude is running turns
+    again, so no compaction is in flight.
+
+    :param item: Parsed transcript item.
+    :returns: ``True`` for assistant messages and tool call / result items.
+    """
+    if item.is_compact_summary or item.is_compact_noop:
+        return False
+    if item.item_type == "message":
+        return item.data.get("role") == "assistant"
+    return item.item_type in {"function_call", "function_call_output"}
+
+
 async def _forward_available_items(
     *,
     client: httpx.AsyncClient,
@@ -5967,6 +5984,10 @@ async def _forward_available_items(
                 # Remember the token so a same-poll Stop does not dismiss it.
                 held = _read_compaction_state(bridge_dir).pending
                 dedupe.compaction_held_seq = held.seq if held is not None else None
+                if held is not None and dedupe.pending_compaction_dismiss_seq == held.seq:
+                    # An earlier item of this batch queued a progress dismissal;
+                    # this token's boundary is still retrying, so keep it.
+                    dedupe.pending_compaction_dismiss_seq = None
                 return updated
             # Post-compaction output continues the SAME turn (the
             # compaction card is the boundary) — drop any settle so the
@@ -6006,6 +6027,27 @@ async def _forward_available_items(
             refused = _read_compaction_state(bridge_dir).pending
             if refused is not None:
                 dedupe.pending_compaction_dismiss_seq = refused.seq
+        # Mid-turn progress after a ``PreCompact`` proves the compaction is
+        # not running: Claude writes no assistant message or tool call while it
+        # compacts, so a later one means it declined or aborted (e.g. an auto
+        # compaction that never ran). Without this the spinner would tick
+        # beside live tool calls until the turn's ``Stop``. Deferred like the
+        # refusal dismissal so a same-poll ``PreCompact`` hook is not
+        # forwarded after it, and a summary later in this batch consumes the
+        # token first (the dismissal is then a no-op).
+        if (
+            dedupe.pending_compaction_dismiss_seq is None
+            and _is_assistant_progress_item(item)
+            and item.timestamp is not None
+        ):
+            progress_pending = _read_compaction_state(bridge_dir).pending
+            if (
+                progress_pending is not None
+                and progress_pending.seen_at is not None
+                and item.timestamp > progress_pending.seen_at
+                and dedupe.compaction_held_seq != progress_pending.seq
+            ):
+                dedupe.pending_compaction_dismiss_seq = progress_pending.seq
         if skip_user_messages and item.item_type == "message" and item.data.get("role") == "user":
             seen_source_ids.append(item.source_id)
             seen.add(item.source_id)
