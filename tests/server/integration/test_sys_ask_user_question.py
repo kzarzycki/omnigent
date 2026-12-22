@@ -765,6 +765,49 @@ async def test_an_answer_that_was_not_delivered_is_not_kept(
     assert (await _read_answer(client, session, question_id))["status"] == "waiting"
 
 
+async def test_a_failed_answer_write_still_delivers_and_reads_back(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object) -> bool:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "add_question_answer", fail)
+    session = (await create_test_session(client))["id"]
+    question_id = await _ask(client, session, _question("Ship it?", "Yes", "No"))
+
+    answered = await client.post(
+        f"/v1/sessions/{session}/elicitations/{question_id}/resolve",
+        json={"action": "accept", "content": {"Ship it?": "Yes"}},
+    )
+
+    assert answered.status_code == 202, answered.text
+    assert runner.notices(session) == [f"[answer to {question_id}] Ship it?: Yes"]
+    assert (await _read_answer(client, session, question_id))["status"] == "answered"
+
+
+async def test_a_failed_removal_keeps_the_delivery_error(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_removal(*_args: object) -> bool:
+        raise OSError("database is down")
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "remove_question_answer", fail_removal)
+    session = (await create_test_session(client))["id"]
+    question_id = await _ask(client, session, _question("Ship it?", "Yes", "No"))
+
+    async def fail_delivery(_text: str) -> None:
+        raise RuntimeError("runner gone")
+
+    with pytest.raises(RuntimeError, match="runner gone"):
+        await orchestration._answer_question(
+            session,
+            question_id,
+            {"action": "accept", "content": {"Ship it?": "Yes"}},
+            SqlAlchemyConversationStore(db_uri),
+            fail_delivery,
+        )
+
+
 async def test_a_card_restored_after_a_restart_reads_back_as_waiting(
     client: httpx.AsyncClient, db_uri: str, tmp_path: Path
 ) -> None:

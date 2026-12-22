@@ -3610,7 +3610,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def add(answers: dict[str, Any]) -> None:
             # JSON keeps insertion order, so the first entry is the oldest.
-            answers.pop(question_id, None)
             answers[question_id] = answer
             while len(answers) > MAX_QUESTION_ANSWERS:
                 del answers[next(iter(answers))]
