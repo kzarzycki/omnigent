@@ -512,7 +512,9 @@ def register_elicitations_routes(
                     "Reading another session's question requires owning that session",
                     code=ErrorCode.FORBIDDEN,
                 ) from exc
-        answer = question_answers.lookup(question_id, session_id=session_id)
+        answer = await question_answers.read(
+            conversation_store, question_id, session_id=session_id
+        )
         if answer is not None and answer.resolved_by:
             # Another session resolved it: never ``answered``, which means the user did.
             return {

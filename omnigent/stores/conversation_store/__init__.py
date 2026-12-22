@@ -32,6 +32,8 @@ MAX_PENDING_INPUTS = 100
 # Open ``sys_ask_user_question`` cards one session may ask at once; ancestor
 # copies of its sub-agents' cards do not count.
 MAX_OPEN_QUESTIONS = 10
+# Recorded card answers a session keeps for ``sys_read_answer``; the oldest goes first.
+MAX_QUESTION_ANSWERS = 256
 # Items one find-in-chat request scans, newest first; a longer chat pages by cursor.
 FIND_WINDOW_ITEMS = 2000
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
@@ -2128,6 +2130,44 @@ class ConversationStore(ABC):
         :param conversation_id: Session that asked, e.g. ``"conv_abc123"``.
         :param question_id: The card's id, e.g. ``"question_0f3a..."``.
         :returns: ``False`` when the session's metadata row no longer exists.
+        """
+        raise NotImplementedError
+
+    def add_question_answer(
+        self,
+        conversation_id: str,
+        question_id: str,
+        answer: dict[str, Any],
+    ) -> bool:
+        """
+        Store a question card's answer so ``sys_read_answer`` outlives a server restart.
+
+        Past :data:`MAX_QUESTION_ANSWERS` the session's oldest answer is dropped.
+
+        :param conversation_id: Session that asked, e.g. ``"conv_abc123"``.
+        :param question_id: The card's id, e.g. ``"question_0f3a..."``.
+        :param answer: JSON fields of the answer, e.g. ``{"action": "accept"}``.
+        :returns: ``False`` when the session's metadata row no longer exists.
+        """
+        raise NotImplementedError
+
+    def remove_question_answer(self, conversation_id: str, question_id: str) -> bool:
+        """
+        Forget a stored answer that never reached the session; unknown ids are a no-op.
+
+        :param conversation_id: Session that asked, e.g. ``"conv_abc123"``.
+        :param question_id: The card's id, e.g. ``"question_0f3a..."``.
+        :returns: ``False`` when the session's metadata row no longer exists.
+        """
+        raise NotImplementedError
+
+    def get_question_answer(self, conversation_id: str, question_id: str) -> dict[str, Any] | None:
+        """
+        Read the stored answer to a card that ``conversation_id`` asked.
+
+        :param conversation_id: Session that asked, e.g. ``"conv_abc123"``.
+        :param question_id: The card's id, e.g. ``"question_0f3a..."``.
+        :returns: The fields given to :meth:`add_question_answer`, or ``None``.
         """
         raise NotImplementedError
 

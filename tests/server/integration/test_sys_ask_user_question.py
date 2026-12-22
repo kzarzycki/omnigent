@@ -16,6 +16,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import open_questions, question_answers
 from omnigent.server.app import create_app
+from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import MAX_OPEN_QUESTIONS
@@ -43,6 +44,7 @@ def _clean_pending_index() -> Any:
 async def _restarted_server(db_uri: str, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
     """Serve a new app on the same database, with the old process's memory gone."""
     pending_elicitations.reset_for_tests()
+    question_answers.reset_for_tests()
     open_questions.reset_for_tests()
     artifact_store = LocalArtifactStore(str(tmp_path / "restarted-artifacts"))
     app = create_app(
@@ -684,6 +686,83 @@ async def test_the_users_own_answer_is_not_marked_as_another_sessions(
         "action": "accept",
         "choices": {"Ship it?": "Yes"},
     }
+
+
+async def test_an_answer_reads_back_after_a_restart(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str, tmp_path: Path
+) -> None:
+    session = (await create_test_session(client))["id"]
+    other = (await create_test_session(client))["id"]
+    question_id = await _ask(client, session, _question("Ship it?", "Yes", "No"))
+    answered = await client.post(
+        f"/v1/sessions/{session}/elicitations/{question_id}/resolve",
+        json={"action": "accept", "content": {"Ship it?": "Yes"}},
+    )
+    assert answered.status_code == 202, answered.text
+
+    async with _restarted_server(db_uri, tmp_path) as restarted:
+        own = await _read_answer(restarted, session, question_id)
+        others = await _read_answer(restarted, other, question_id)
+
+    assert own == {
+        "question_id": question_id,
+        "status": "answered",
+        "action": "accept",
+        "choices": {"Ship it?": "Yes"},
+    }
+    assert others == {"question_id": question_id, "status": "unknown"}
+
+
+async def test_an_ancestors_resolution_reads_back_after_a_restart(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str, tmp_path: Path
+) -> None:
+    parent = await create_test_session(client)
+    asking = _child_of(db_uri, parent)
+    question_id = await _ask(client, asking, _question("Ship it?", "Yes", "No"))
+    response = await _resolve(
+        client, parent["id"], asking, question_id, action="dismiss", note="Not now"
+    )
+    assert response.status_code == 202, response.text
+
+    async with _restarted_server(db_uri, tmp_path) as restarted:
+        status = await _read_answer(restarted, asking, question_id)
+
+    assert status == {
+        "question_id": question_id,
+        "status": "resolved_by_session",
+        "resolved_by": parent["id"],
+        "action": "cancel",
+        "choices": {"Ship it?": "(dismissed without an answer)"},
+        "note": "Not now",
+    }
+
+
+async def test_an_answer_that_was_not_delivered_is_not_kept(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session = (await create_test_session(client))["id"]
+    question_id = await _ask(client, session, _question("Ship it?", "Yes", "No"))
+    store = SqlAlchemyConversationStore(db_uri)
+    stored_while_posting: list[dict[str, Any] | None] = []
+
+    async def fail(_text: str) -> None:
+        stored_while_posting.append(store.get_question_answer(session, question_id))
+        raise RuntimeError("runner gone")
+
+    with pytest.raises(RuntimeError):
+        await orchestration._answer_question(
+            session,
+            question_id,
+            {"action": "accept", "content": {"Ship it?": "Yes"}},
+            store,
+            fail,
+        )
+
+    assert stored_while_posting == [
+        {"action": "accept", "choices": {"Ship it?": "Yes"}, "resolved_by": None, "note": None}
+    ]
+    assert store.get_question_answer(session, question_id) is None
+    assert (await _read_answer(client, session, question_id))["status"] == "waiting"
 
 
 async def test_a_card_restored_after_a_restart_reads_back_as_waiting(
