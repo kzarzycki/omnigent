@@ -80,6 +80,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     SysScheduledTaskCreateTool,
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
+    SysScheduledTaskProposeBatchTool,
     SysScheduledTaskUpdateTool,
 )
 from omnigent.tools.builtins.session_keep import SysSessionKeepTool
@@ -152,6 +153,7 @@ __all__ = [
     "SysScheduledTaskCreateTool",
     "SysScheduledTaskDeleteTool",
     "SysScheduledTaskListTool",
+    "SysScheduledTaskProposeBatchTool",
     "SysScheduledTaskUpdateTool",
     "SysSessionCloseTool",
     "SysSessionCreateTool",

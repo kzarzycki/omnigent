@@ -6264,7 +6264,7 @@ async def test_a_grant_made_during_an_agents_retarget_still_refuses_it(
     permissions.ensure_user("bob@example.com")
 
     async def share_after_the_early_check(
-        request: object, fields: object, task: Any, permission_store: Any
+        request: object, fields: object, task: Any, permission_store: Any, **_: object
     ) -> None:
         # The early check finds no grant; the owner shares the automation right after.
         assert not has_scheduled_task_grants(permission_store, task.id)

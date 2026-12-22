@@ -34,6 +34,8 @@ MAX_PENDING_INPUTS = 100
 MAX_OPEN_QUESTIONS = 10
 # Recorded card answers a session keeps for ``sys_read_answer``; the oldest goes first.
 MAX_QUESTION_ANSWERS = 256
+# Scheduled-task proposals a session keeps; settled ones go first, oldest first.
+MAX_SCHEDULED_TASK_PROPOSALS = 64
 # Items one find-in-chat request scans, newest first; a longer chat pages by cursor.
 FIND_WINDOW_ITEMS = 2000
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
@@ -2168,6 +2170,38 @@ class ConversationStore(ABC):
         :param conversation_id: Session that asked, e.g. ``"conv_abc123"``.
         :param question_id: The card's id, e.g. ``"question_0f3a..."``.
         :returns: The fields given to :meth:`add_question_answer`, or ``None``.
+        """
+        raise NotImplementedError
+
+    def save_scheduled_task_proposal(
+        self,
+        conversation_id: str,
+        question_id: str,
+        proposal: dict[str, Any] | None,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
+        """
+        Store, replace or drop the scheduled-task proposal a question card asks about.
+
+        :param conversation_id: Session that proposed it, e.g. ``"conv_abc123"``.
+        :param question_id: The card's id, e.g. ``"question_0f3a..."``.
+        :param proposal: JSON fields with a ``status``, or ``None`` to drop it.
+        :param expected_status: Write only while the stored proposal has this status, so
+            of two concurrent decisions one wins.
+        :returns: ``False`` when nothing was written.
+        """
+        raise NotImplementedError
+
+    def get_scheduled_task_proposal(
+        self, conversation_id: str, question_id: str
+    ) -> dict[str, Any] | None:
+        """
+        Read the proposal behind a question card that ``conversation_id`` posted.
+
+        :param conversation_id: Session that proposed it, e.g. ``"conv_abc123"``.
+        :param question_id: The card's id, e.g. ``"question_0f3a..."``.
+        :returns: The stored fields, or ``None``.
         """
         raise NotImplementedError
 

@@ -220,6 +220,8 @@ async def require_agent_keeps_shared_target(
     fields: Mapping[str, object],
     task: ScheduledTask,
     permission_store: PermissionStore | None,
+    *,
+    for_agent: bool = False,
 ) -> None:
     """Refuse an agent's update that moves a shared automation's runs somewhere else.
 
@@ -230,14 +232,19 @@ async def require_agent_keeps_shared_target(
     :param fields: The fields the update writes, after the route derives them, so a
         session cleared by a mode, agent or service change counts.
     :param task: The automation before the update.
+    :param for_agent: An agent proposed the update a person's request now applies.
     :raises OmnigentError: ``FORBIDDEN`` for such an update.
     """
-    if request_from_agent(request):
+    if for_agent or request_from_agent(request):
         await asyncio.to_thread(_refuse_shared_retarget, fields, task, permission_store)
 
 
 def agent_shared_target_guard(
-    request: Request, fields: Mapping[str, object], permission_store: PermissionStore | None
+    request: Request,
+    fields: Mapping[str, object],
+    permission_store: PermissionStore | None,
+    *,
+    for_agent: bool = False,
 ) -> Callable[[ScheduledTask], None] | None:
     """The same refusal as a ``ScheduledTaskStore.update`` guard, for an agent's update.
 
@@ -246,9 +253,10 @@ def agent_shared_target_guard(
     is saved. For a permission store outside this database, the guard narrows the race
     but cannot serialize grants.
 
-    :returns: The guard, or ``None`` when a person sent the update.
+    :param for_agent: An agent proposed the update a person's request now applies.
+    :returns: The guard, or ``None`` when the update is a person's own.
     """
-    if not request_from_agent(request):
+    if not for_agent and not request_from_agent(request):
         return None
     # Compared as the route compares it, so a legacy pin the update clears isn't a move.
     return lambda locked: _refuse_shared_retarget(

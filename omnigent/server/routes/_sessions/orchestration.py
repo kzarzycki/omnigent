@@ -112,12 +112,14 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
     check_permission_mode_not_looser,
     launch_args_for_mode,
     mode_for_launch_args,
     permission_mode_exceeds_default,
 )
 from omnigent.onboarding.provider_config import harness_owns_its_credential
+from omnigent.policies.builtins.safety import SCHEDULED_TASK_GUARD_POLICY_NAME
 from omnigent.policies.types import (
     ElicitationRequest,
     EvaluationContext,
@@ -176,6 +178,7 @@ from omnigent.server import (
     orphaned_background_work,
     pr_watches,
     question_answers,
+    scheduled_task_proposals,
     session_live_state,
     session_revival,
     session_subscriptions,
@@ -387,6 +390,7 @@ from omnigent.server.routes._sessions.helpers import (
     _mcp_error_response,
     _mcp_input_required_response,
     _mcp_ok_response,
+    _mcp_tool_result,
     _merge_pending_file_blocks,
     _message_text,
     _model_usage_bucket,
@@ -452,6 +456,7 @@ from omnigent.server.routes._sessions.helpers import (
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
     _stop_session_via_runner,
+    _targeted_elicitation_event,
     _usage_by_model_for_display,
     _validate_session_workspace,
     _validate_terminal_launch_args,
@@ -541,6 +546,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    OpenQuestionLimitError,
     SessionActivity,
     SpawnTreeUsage,
     SubscriptionLimitError,
@@ -562,6 +568,11 @@ from omnigent.telemetry.events import TurnEndEvent as _TelTurnEndEvent
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX, SysAskUserQuestionTool
+from omnigent.tools.builtins.scheduled_tasks import (
+    SysScheduledTaskCreateTool,
+    SysScheduledTaskProposeBatchTool,
+    SysScheduledTaskUpdateTool,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -4241,6 +4252,55 @@ def _own_pending_question(question_id: str, session_id: str) -> dict[str, Any] |
     return entry[1] if target in (None, session_id) else None
 
 
+async def _post_question_card(
+    question_id: str,
+    session_id: str,
+    ask_payload: dict[str, Any],
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Store and publish a question card whose answer nothing parks for.
+
+    :param question_id: The card's new id, e.g. ``"question_0f3a..."``.
+    :param session_id: Session that asks, e.g. ``"conv_abc123"``.
+    :param ask_payload: The structured ``ask_user_question`` payload.
+    :param conversation_store: The store that keeps the card.
+    :raises OmnigentError: 400 when the session holds too many open questions.
+    """
+    event_payload = ElicitationRequestEvent(
+        type="response.elicitation_request",
+        elicitation_id=question_id,
+        params=ElicitationRequestParams(
+            mode="form",
+            message="\n".join(question["question"] for question in ask_payload["questions"]),
+            policy_name=SysAskUserQuestionTool.name(),
+            ask_user_question=ask_payload,
+        ),
+    ).model_dump()
+    ancestor_ids = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
+    try:
+        await open_questions.store(
+            conversation_store,
+            session_id,
+            question_id,
+            event_payload,
+            ancestor_ids=ancestor_ids,
+            mirror=_targeted_elicitation_event(event_payload, target_session_id=session_id),
+        )
+    except OpenQuestionLimitError as exc:
+        raise OmnigentError(
+            f"{exc}; wait for an answer before asking more",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    session_stream.publish(session_id, event_payload)
+    await asyncio.to_thread(
+        _publish_elicitation_request_to_ancestors,
+        conversation_store,
+        session_id,
+        event_payload,
+    )
+
+
 # Questions whose answer is being posted, so a concurrent second verdict posts nothing.
 # custom-lint: disable-next=workspace-scoped-cache -- ids are globally unique and short-lived
 _answering_questions: set[str] = set()
@@ -4254,6 +4314,8 @@ async def _answer_question(
     post_answer: Callable[[str], Awaitable[object]] | None,
     resolved_by: str | None = None,
     note: str | None = None,
+    request: Request | None = None,
+    user_id: str | None = None,
 ) -> None:
     """
     Deliver a ``sys_ask_user_question`` verdict as one user message, then clear its card.
@@ -4273,7 +4335,11 @@ async def _answer_question(
     :param resolved_by: Ancestor session resolving the card instead of the user,
         e.g. ``"conv_parent1"``; the answer is then recorded and worded as not the user's.
     :param note: That session's short note for the asking session.
-    :raises OmnigentError: When this server cannot post the answer.
+    :param request: The answering user's request. A card that asks about scheduled-task
+        changes applies them with it, before the answer is posted.
+    :param user_id: That user.
+    :raises OmnigentError: When this server cannot post the answer, or the user may not
+        decide about the scheduled-task changes; the card then stays open.
     """
     card = _own_pending_question(question_id, session_id)
     if card is None and conversation_store is not None:
@@ -4288,9 +4354,23 @@ async def _answer_question(
         )
     ask = card.get("params", {}).get("ask_user_question") or {}
     choices = _question_choices(ask.get("questions") or [], data)
-    text = _question_answer_text(question_id, choices, resolved_by, note)
     _answering_questions.add(question_id)
     try:
+        decided = await scheduled_task_proposals.decide(
+            request,
+            user_id,
+            conversation_store,
+            session_id=session_id,
+            question_id=question_id,
+            choices=choices,
+            resolved_by=resolved_by,
+            accepted=data.get("action") == "accept",
+        )
+        if decided is not None:
+            choices = decided.choices
+        text = _question_answer_text(question_id, choices, resolved_by, note)
+        if decided is not None:
+            text += f"\n{ANSWER_LINE_PREFIX}{question_id}] {json.dumps(decided.result)}"
         # Recorded first: the session may call sys_read_answer as soon as the message lands.
         await question_answers.save(
             conversation_store,
@@ -4305,8 +4385,14 @@ async def _answer_question(
         )
         try:
             await post_answer(text)
-        except BaseException:
+        except BaseException as exc:
             await question_answers.discard(conversation_store, question_id, session_id=session_id)
+            if decided is not None and isinstance(exc, Exception):
+                raise OmnigentError(
+                    f"The scheduled-task changes are {decided.result['status']}, but the session "
+                    f"could not be told: {exc} Answer the card again to retry.",
+                    code=getattr(exc, "code", ErrorCode.INTERNAL_ERROR),
+                ) from exc
             raise
         if conversation_store is not None:
             await open_questions.forget(
@@ -4398,6 +4484,7 @@ async def _resolve_elicitation(
     post_answer: Callable[[str], Awaitable[object]] | None = None,
     user_id: str | None = None,
     permission_store: PermissionStore | None = None,
+    request: Request | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -4448,6 +4535,8 @@ async def _resolve_elicitation(
     :param user_id: The resolving user, used to check they own a child a mirrored
         card is forwarded to; ``None`` in an unauthenticated local server.
     :param permission_store: Store for that ownership check; ``None`` skips it.
+    :param request: That user's request, which a decision on proposed scheduled-task
+        changes needs; without it such a decision is refused.
     """
     # Empty-string default is intentional, NOT a fail-loud miss: the
     # resolve-URL caller always supplies the id (it comes from the URL
@@ -4457,7 +4546,15 @@ async def _resolve_elicitation(
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
     if isinstance(elicitation_id, str) and elicitation_id.startswith(QUESTION_ID_PREFIX):
-        await _answer_question(session_id, elicitation_id, data, conversation_store, post_answer)
+        await _answer_question(
+            session_id,
+            elicitation_id,
+            data,
+            conversation_store,
+            post_answer,
+            request=request,
+            user_id=user_id,
+        )
         return
     # A card mirrored into an ancestor names the child that parked it; a verdict sent
     # to the ancestor would reach no waiter and leave the child's prompt pending.
@@ -16840,6 +16937,65 @@ async def _child_session_summaries_from_conversations(
     ]
 
 
+# The gated calls a session that skips approval turns into a proposal.
+_PROPOSED_TASK_TOOLS = frozenset(
+    {SysScheduledTaskCreateTool.name(), SysScheduledTaskUpdateTool.name()}
+)
+
+
+async def _propose_scheduled_task_changes(
+    rpc_id: int | str | None,
+    request: Request | None,
+    conv: Conversation,
+    tool_name: str,
+    arguments: dict[str, Any],
+    conversation_store: ConversationStore,
+    engine: PolicyEngine,
+    asked: PolicyResult | None,
+    user_id: str | None,
+) -> Response:
+    """
+    Answer a scheduled-task tool call with a proposal its user decides later.
+
+    :param rpc_id: The JSON-RPC request id.
+    :param request: The tool call's request.
+    :param conv: The calling session.
+    :param tool_name: The create, update or batch tool.
+    :param arguments: The call's arguments, after any policy rewrote them.
+    :param conversation_store: The store that keeps the proposal and its card.
+    :param engine: The engine that evaluated the call.
+    :param asked: The ASK this replaces, whose withheld writes land once the proposal is
+        saved; ``None`` when the call was allowed.
+    :param user_id: The call's authenticated user.
+    :returns: The tool result; a refusal is an ``{"error": ...}`` result.
+    """
+    if request is None:
+        return _mcp_error_response(rpc_id, -32000, "Proposing changes needs a request context")
+
+    async def post_card(question_id: str, ask_payload: dict[str, Any]) -> None:
+        await _post_question_card(question_id, conv.id, ask_payload, conversation_store)
+
+    try:
+        output = await scheduled_task_proposals.propose(
+            request,
+            conversation_store,
+            conv,
+            tool_name,
+            arguments,
+            user_id=user_id,
+            skip_approval=engine.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES,
+            post_card=post_card,
+        )
+    except OmnigentError as exc:
+        return _mcp_tool_result(rpc_id, json.dumps({"error": f"{tool_name}: {exc}"}))
+    if asked is not None:
+        if asked.set_labels:
+            await asyncio.to_thread(engine.apply_label_writes, asked.set_labels)
+        if asked.state_updates:
+            await asyncio.to_thread(engine.apply_state_updates, asked.state_updates)
+    return _mcp_tool_result(rpc_id, json.dumps(output))
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -17072,6 +17228,30 @@ async def _handle_mcp_tools_call(
                 f"Denied by policy: {call_result.reason or 'no reason given'}",
             )
 
+        if (
+            call_result.action == PolicyAction.ASK
+            and not broker_governs_ask
+            and namespaced_name in _PROPOSED_TASK_TOOLS
+            and call_result.deciding_policies == [SCHEDULED_TASK_GUARD_POLICY_NAME]
+            and engine.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+            and scheduled_task_proposals.changes_service(request) is not None
+        ):
+            # Such a session's call dies long before a person may answer, so the change
+            # waits as a proposal. The call itself went through, so its writes land now.
+            return await _propose_scheduled_task_changes(
+                rpc_id,
+                request,
+                conv,
+                namespaced_name,
+                arguments
+                if call_result.data is None
+                else cast("dict[str, Any]", call_result.data),
+                conversation_store,
+                engine,
+                call_result,
+                credential_user,
+            )
+
         if call_result.action == PolicyAction.ASK:
             ask_timeout = resolve_ask_timeout(engine, call_result)
             if broker_governs_ask:
@@ -17171,6 +17351,19 @@ async def _handle_mcp_tools_call(
             agent_store,
             session_id=session_id,
             runner_router=runner_router,
+        )
+
+    if namespaced_name == SysScheduledTaskProposeBatchTool.name():
+        return await _propose_scheduled_task_changes(
+            rpc_id,
+            request,
+            conv,
+            namespaced_name,
+            arguments,
+            conversation_store,
+            engine,
+            None,
+            credential_user,
         )
 
     from omnigent.runner.tool_dispatch import MCP_PROXY_FORWARD_TIMEOUT_S
@@ -18586,6 +18779,7 @@ __all__ = [
     "_persist_native_cumulative_usage",
     "_persist_native_terminal_failure",
     "_persist_session_event",
+    "_post_question_card",
     "_publish_and_wait_for_harness_elicitation",
     "_publish_runner_recovered_status",
     "_publish_subtree_cost_to_ancestors",

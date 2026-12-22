@@ -47,6 +47,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskCreateTool,
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
+    SysScheduledTaskProposeBatchTool,
     SysScheduledTaskUpdateTool,
     SysSessionCloseTool,
     SysSessionCreateTool,
@@ -245,7 +246,7 @@ class ToolManager:
         Registered without spec opt-in so an agent can create, list,
         update, and delete recurring scheduled tasks, and set one-time
         reminders, at runtime; ``tool_groups.scheduled_tasks: false`` drops
-        all five. The runner dispatches them via the Omnigent server's
+        all six. The runner dispatches them via the Omnigent server's
         ``/v1/scheduled-tasks`` REST endpoints.
         """
         if not self._spec.tool_groups.scheduled_tasks:
@@ -254,6 +255,7 @@ class ToolManager:
             SysScheduledTaskCreateTool(),
             SysScheduledTaskListTool(),
             SysScheduledTaskUpdateTool(),
+            SysScheduledTaskProposeBatchTool(),
             SysScheduledTaskDeleteTool(),
             SysReminderSetTool(),
         ):

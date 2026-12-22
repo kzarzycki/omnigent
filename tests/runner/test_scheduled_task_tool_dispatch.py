@@ -41,6 +41,7 @@ _ALL_NAMES = {
     "sys_scheduled_task_create",
     "sys_scheduled_task_list",
     "sys_scheduled_task_update",
+    "sys_scheduled_task_propose_batch",
     "sys_scheduled_task_delete",
     "sys_reminder_set",
 }
@@ -924,6 +925,20 @@ def test_tools_in_dispatch_and_relay_sets() -> None:
     assert _SCHEDULED_TASK_TOOLS == _ALL_NAMES
     assert _ALL_NAMES <= _ALL_LOCAL_TOOLS
     assert _ALL_NAMES <= _NATIVE_RELAY_BUILTIN_TOOLS
+
+
+@pytest.mark.asyncio
+async def test_a_batch_the_server_passed_on_is_refused_without_a_request() -> None:
+    """An older server doesn't review the batch, so the runner must not apply it."""
+    client = _RecordingClient(_Resp(body={"id": "t1"}))
+    update = {"scheduled_task_id": _TASK_ID, "name": "renamed"}
+    output = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_propose_batch",
+        json.dumps({"updates": [update]}),
+        server_client=client,
+    )
+    assert "does not support it" in json.loads(output)["error"]
+    assert client.calls == []
 
 
 @pytest.mark.asyncio

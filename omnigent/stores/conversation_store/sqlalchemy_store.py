@@ -144,6 +144,7 @@ from omnigent.stores.conversation_store import (
     MAX_OPEN_QUESTIONS,
     MAX_PENDING_INPUTS,
     MAX_QUESTION_ANSWERS,
+    MAX_SCHEDULED_TASK_PROPOSALS,
     MAX_SESSION_FAMILY_MEMBERS,
     MAX_SUBSCRIPTIONS_PER_SESSION,
     MUTED_LABEL_KEY,
@@ -237,10 +238,13 @@ _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 _SESSION_QUESTIONS_STATE_KEY = "_omnigent_open_questions_v1"
 # Answers to those cards, kept for ``sys_read_answer``.
 _SESSION_ANSWERS_STATE_KEY = "_omnigent_question_answers_v1"
+# Scheduled-task changes waiting on, or decided by, one of those cards.
+_SESSION_PROPOSALS_STATE_KEY = "_omnigent_scheduled_task_proposals_v1"
 _RESERVED_SESSION_STATE_KEYS = (
     _SESSION_TODOS_STATE_KEY,
     _SESSION_QUESTIONS_STATE_KEY,
     _SESSION_ANSWERS_STATE_KEY,
+    _SESSION_PROPOSALS_STATE_KEY,
 )
 
 
@@ -3629,7 +3633,59 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def get_question_answer(self, conversation_id: str, question_id: str) -> dict[str, Any] | None:
         """Read a stored answer; see :meth:`ConversationStore.get_question_answer`."""
-        with self._session("select_question_answer") as session:
+        return self._read_question_entry(
+            conversation_id, _SESSION_ANSWERS_STATE_KEY, "select_question_answer", question_id
+        )
+
+    def save_scheduled_task_proposal(
+        self,
+        conversation_id: str,
+        question_id: str,
+        proposal: dict[str, Any] | None,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
+        """See :meth:`ConversationStore.save_scheduled_task_proposal`."""
+        written = False
+
+        def save(proposals: dict[str, Any]) -> None:
+            # Reset here: a retried transaction runs this again.
+            nonlocal written
+            stored = proposals.get(question_id)
+            written = expected_status is None or (
+                stored is not None and stored.get("status") == expected_status
+            )
+            if not written:
+                return
+            if proposal is None:
+                proposals.pop(question_id, None)
+                return
+            proposals[question_id] = proposal
+            settled = [key for key, held in proposals.items() if held.get("status") != "pending"]
+            for key in settled[: max(0, len(proposals) - MAX_SCHEDULED_TASK_PROPOSALS)]:
+                del proposals[key]
+
+        updated = self._update_question_map(
+            conversation_id, _SESSION_PROPOSALS_STATE_KEY, "save_scheduled_task_proposal", save
+        )
+        return updated and written
+
+    def get_scheduled_task_proposal(
+        self, conversation_id: str, question_id: str
+    ) -> dict[str, Any] | None:
+        """See :meth:`ConversationStore.get_scheduled_task_proposal`."""
+        return self._read_question_entry(
+            conversation_id,
+            _SESSION_PROPOSALS_STATE_KEY,
+            "select_scheduled_task_proposal",
+            question_id,
+        )
+
+    def _read_question_entry(
+        self, conversation_id: str, key: str, operation: str, question_id: str
+    ) -> dict[str, Any] | None:
+        """Read one entry of the per-question map at ``key``."""
+        with self._session(operation) as session:
             raw = session.scalar(
                 select(SqlConversationMetadata.session_state).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -3637,7 +3693,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
         _, reserved = _decode_session_state(raw)
-        return _by_question_id(reserved, _SESSION_ANSWERS_STATE_KEY).get(question_id)
+        return _by_question_id(reserved, key).get(question_id)
 
     def _update_question_map(
         self,

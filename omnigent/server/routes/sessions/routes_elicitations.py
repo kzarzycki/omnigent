@@ -20,7 +20,7 @@ from omnigent.runtime import (
     pending_elicitations,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import open_questions, question_answers
+from omnigent.server import open_questions, question_answers, scheduled_task_proposals
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -49,13 +49,12 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _apply_pending_policy_ask_writes,
-    _publish_elicitation_request_to_ancestors,
     _structured_ask_user_question,
-    _targeted_elicitation_event,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _answer_question,
     _own_pending_question,
+    _post_question_card,
     _resolve_elicitation,
 )
 from omnigent.server.schemas import (
@@ -68,7 +67,6 @@ from omnigent.server.session_orchestration import (
     require_owned_session,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import OpenQuestionLimitError
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX, SysAskUserQuestionTool
 from omnigent.util.uuid import normalize_uuid
@@ -235,6 +233,7 @@ def register_elicitations_routes(
             ),
             user_id=user_id,
             permission_store=permission_store,
+            request=request,
         )
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
@@ -286,41 +285,7 @@ def register_elicitations_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         question_id = f"{QUESTION_ID_PREFIX}{secrets.token_hex(16)}"
-        params = ElicitationRequestParams(
-            mode="form",
-            message="\n".join(question["question"] for question in ask_payload["questions"]),
-            policy_name=SysAskUserQuestionTool.name(),
-            ask_user_question=ask_payload,
-        )
-        event_payload = ElicitationRequestEvent(
-            type="response.elicitation_request",
-            elicitation_id=question_id,
-            params=params,
-        ).model_dump()
-        ancestor_ids = await asyncio.to_thread(
-            _ancestor_session_ids, conversation_store, session_id
-        )
-        try:
-            await open_questions.store(
-                conversation_store,
-                session_id,
-                question_id,
-                event_payload,
-                ancestor_ids=ancestor_ids,
-                mirror=_targeted_elicitation_event(event_payload, target_session_id=session_id),
-            )
-        except OpenQuestionLimitError as exc:
-            raise OmnigentError(
-                f"{exc}; wait for an answer before asking more",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
-        session_stream.publish(session_id, event_payload)
-        await asyncio.to_thread(
-            _publish_elicitation_request_to_ancestors,
-            conversation_store,
-            session_id,
-            event_payload,
-        )
+        await _post_question_card(question_id, session_id, ask_payload, conversation_store)
         return {"question_id": question_id, "status": "waiting"}
 
     @router.post(
@@ -515,9 +480,15 @@ def register_elicitations_routes(
         answer = await question_answers.read(
             conversation_store, question_id, session_id=session_id
         )
+        # What became of the scheduled-task changes the card asked about, if it did.
+        result = await scheduled_task_proposals.read_result(
+            conversation_store, session_id=session_id, question_id=question_id
+        )
+        proposal = {} if result is None else {"proposal": result}
         if answer is not None and answer.resolved_by:
             # Another session resolved it: never ``answered``, which means the user did.
             return {
+                **proposal,
                 "question_id": question_id,
                 "status": "resolved_by_session",
                 "resolved_by": answer.resolved_by,
@@ -527,6 +498,7 @@ def register_elicitations_routes(
             }
         if answer is not None:
             return {
+                **proposal,
                 "question_id": question_id,
                 "status": "answered",
                 "action": answer.action,
@@ -536,7 +508,11 @@ def register_elicitations_routes(
             # Asked before a server restart: the card is only in the store.
             await open_questions.restore_session(conversation_store, session_id)
         waiting = _own_pending_question(question_id, session_id) is not None
-        return {"question_id": question_id, "status": "waiting" if waiting else "unknown"}
+        return {
+            **(proposal if waiting else {}),
+            "question_id": question_id,
+            "status": "waiting" if waiting else "unknown",
+        }
 
     @router.get(
         "/sessions/{session_id}/elicitations/{elicitation_id}",
