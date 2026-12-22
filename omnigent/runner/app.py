@@ -279,6 +279,10 @@ _CLAUDE_RESUBMIT_WAITS_S = (5.0, 15.0, 45.0, 120.0)
 # closed it. The terminal is recycled and the message resent once after this wait; the
 # replacement timing out too fails the message. Mirrors the bridge's code.
 _CLAUDE_PROMPT_TIMEOUT_CODE = "claude_prompt_timeout"
+# Code of the same timeout when the pane was left alive (likely mid-tool-call): the message
+# is resent after each wait below; once they are spent the bridge reaps and recycles.
+_CLAUDE_PROMPT_BUSY_CODE = "claude_prompt_busy"
+_CLAUDE_PROMPT_BUSY_WAITS_S = (15.0, 30.0, 60.0, 120.0)
 _CLAUDE_PROMPT_TIMEOUT_RECYCLES = 1
 _CLAUDE_PROMPT_TIMEOUT_RECYCLE_WAIT_S = 3.0
 # Every refusal code a main-session Claude message is held for.
@@ -286,6 +290,7 @@ _HELD_REFUSAL_CODES = (
     "databricks_sign_in_pending",
     _CLAUDE_RESUBMIT_CODE,
     _CLAUDE_PROMPT_TIMEOUT_CODE,
+    _CLAUDE_PROMPT_BUSY_CODE,
 )
 
 
@@ -307,6 +312,8 @@ class _SignInHold:
         while the wait is for a sign-in.
     :param prompt_timeout_recycles: Terminals recycled for a message whose pane never
         rendered its prompt; bounded by :data:`_CLAUDE_PROMPT_TIMEOUT_RECYCLES`.
+    :param prompt_busy_waits: Timed waits spent on a message whose pane was kept alive
+        without a prompt; bounded by :data:`_CLAUDE_PROMPT_BUSY_WAITS_S`.
     """
 
     deadline: float
@@ -317,6 +324,7 @@ class _SignInHold:
     resubmits: int = 0
     resume_at: float | None = None
     prompt_timeout_recycles: int = 0
+    prompt_busy_waits: int = 0
 
 
 def _sign_in_hold_deadline(body: Mapping[str, Any]) -> float:
@@ -5926,7 +5934,9 @@ def create_runner_app(
         if hold is None:
             # A message the server queued too long ago fails while it can still be recorded.
             return time.monotonic() < _sign_in_hold_deadline(_turn_message_bodies[conv_id])
-        if error.get("code") == _CLAUDE_PROMPT_TIMEOUT_CODE:
+        if error.get("code") == _CLAUDE_PROMPT_BUSY_CODE:
+            exhausted = hold.prompt_busy_waits >= len(_CLAUDE_PROMPT_BUSY_WAITS_S)
+        elif error.get("code") == _CLAUDE_PROMPT_TIMEOUT_CODE:
             exhausted = hold.prompt_timeout_recycles >= _CLAUDE_PROMPT_TIMEOUT_RECYCLES
         elif error.get("code") == _CLAUDE_RESUBMIT_CODE:
             exhausted = hold.resubmits >= len(_CLAUDE_RESUBMIT_WAITS_S)
@@ -5964,6 +5974,20 @@ def create_runner_app(
         hold = _sign_in_holds.get(conv_id)
         if hold is None:
             hold = _sign_in_holds[conv_id] = _SignInHold(deadline=_sign_in_hold_deadline(body))
+        if error.get("code") == _CLAUDE_PROMPT_BUSY_CODE:
+            wait_s = _CLAUDE_PROMPT_BUSY_WAITS_S[hold.prompt_busy_waits]
+            hold.prompt_busy_waits += 1
+            hold.waiting = True
+            hold.resume_at = time.monotonic() + wait_s
+            _logger.info(
+                "Holding a message for %s to resend in %.0fs: its terminal is alive but "
+                "showed no prompt (wait %d)",
+                conv_id,
+                wait_s,
+                hold.prompt_busy_waits,
+                extra={"session_id": conv_id, "event_name": "native_input_held_for_busy_pane"},
+            )
+            return
         if error.get("code") == _CLAUDE_PROMPT_TIMEOUT_CODE:
             # The turn's own reap closed the pane; the resend finds it gone and the
             # terminal self-heals. One wait, one recycle: a replacement that also
