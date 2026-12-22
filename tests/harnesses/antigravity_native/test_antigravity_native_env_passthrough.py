@@ -25,7 +25,7 @@ async def test_agy_terminal_env_passthrough(
         "EXAMPLE_SPAN_NAME": "example.verdict",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp.example.test",
         "OTEL_EXPORTER_OTLP_HEADERS": "authorization=example",
-        "EXAMPLE_UNLISTED_SECRET": "not-for-agy",
+        "EXAMPLE_UNLISTED_VAR": "not-for-agy",
     }
     runner_env = _build_runner_env(
         host_env,
@@ -59,4 +59,4 @@ async def test_agy_terminal_env_passthrough(
         "OTEL_EXPORTER_OTLP_HEADERS",
     ):
         assert pane_env[name] == host_env[name]
-    assert "EXAMPLE_UNLISTED_SECRET" not in pane_env
+    assert "EXAMPLE_UNLISTED_VAR" not in pane_env
