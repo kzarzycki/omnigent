@@ -542,6 +542,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_create",
         "sys_scheduled_task_list",
         "sys_scheduled_task_update",
+        "sys_scheduled_task_propose_batch",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
     }
@@ -6204,6 +6205,14 @@ async def _execute_scheduled_task_tool(
     if tool_name == "sys_reminder_set":
         return await _execute_reminder_set(
             args, server_client=server_client, conversation_id=conversation_id
+        )
+    if tool_name == "sys_scheduled_task_propose_batch":
+        # The server answers this call itself; one that reaches the runner was not reviewed.
+        return json.dumps(
+            {
+                "error": f"{tool_name}: this Omnigent server does not support it; use "
+                "sys_scheduled_task_create and sys_scheduled_task_update"
+            }
         )
     if tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
         action = "create" if tool_name == "sys_scheduled_task_create" else "update"

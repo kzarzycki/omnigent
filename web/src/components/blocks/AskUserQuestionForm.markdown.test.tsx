@@ -78,6 +78,27 @@ describe("AskUserQuestionForm markdown", () => {
     expect(container.querySelector("legend")?.textContent).toContain("<b>bold</b>");
   });
 
+  it("renders a table and a diff, with values that hold markup shown as text", () => {
+    const { container } = renderForm(
+      [
+        "| Task | Setting | Before | After |",
+        "| --- | --- | --- | --- |",
+        "| `` a`b `` | workspace | ` /a\\|b ` | ` <b>x</b> [y](https://example.com) ` |",
+        "",
+        "```diff",
+        "-triage the queue",
+        "+close every issue",
+        "```",
+      ].join("\n"),
+      "Plain text.",
+    );
+    const legend = container.querySelector("legend") as HTMLElement;
+    const cells = [...legend.querySelectorAll("tbody td")].map((cell) => cell.textContent?.trim());
+    expect(cells).toEqual(["a`b", "workspace", "/a|b", "<b>x</b> [y](https://example.com)"]);
+    expect(legend.querySelector("a")).toBeNull();
+    expect(legend.textContent).toContain("+close every issue");
+  });
+
   it("keeps option labels as plain text", () => {
     renderForm("Which?", "desc");
     expect(screen.getByText("Ship it")).toBeDefined();

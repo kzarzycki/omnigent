@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import difflib
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -86,6 +87,14 @@ class FieldChange(NamedTuple):
     new: object
 
 
+class TaskReview(NamedTuple):
+    """One task on a proposal card: ``task`` is its stored settings, ``None`` for a create."""
+
+    name: str
+    changes: list[FieldChange]
+    task: Mapping[str, object] | None
+
+
 def is_snapshot_of(task: object, scheduled_task_id: object) -> bool:
     """Whether *task* is the stored task the call names, so its values can be compared."""
     return (
@@ -145,6 +154,17 @@ def scheduled_task_changes(
     return [FieldChange(name, task.get(name), given[name]) for name in (*known, *unknown)]
 
 
+def scheduled_task_create_changes(args: Mapping[str, object]) -> list[FieldChange]:
+    """Every setting a create supplies, in display order, as a change from nothing.
+
+    ``permission_mode`` is always listed, since it decides what unattended runs may do.
+    """
+    given = {"permission_mode": None, **args}
+    known = [name for name in (*_FIELD_ORDER, *_TEXT_FIELDS) if name in given and name != "name"]
+    unknown = sorted(name for name in given if name not in (*_FIELD_ORDER, *_TEXT_FIELDS))
+    return [FieldChange(name, None, given[name]) for name in (*known, *unknown)]
+
+
 def is_non_escalating(changes: list[FieldChange]) -> bool:
     """Whether every change is one an unattended run gains nothing from."""
     return all(
@@ -170,23 +190,41 @@ def _value(field: str, value: object) -> str:
     return json.dumps(value, default=str)
 
 
+def _diff_lines(old: object, new: object) -> list[str]:
+    """The unified diff of two texts, without its file header."""
+    before = old if isinstance(old, str) else ""
+    after = new if isinstance(new, str) else json.dumps(new, default=str)
+    return list(
+        difflib.unified_diff(
+            before.splitlines(), after.splitlines(), lineterm="", n=_DIFF_CONTEXT_LINES
+        )
+    )[2:]
+
+
 def _text_diff(field: str, old: object, new: object) -> str:
     """A unified diff of two texts.
 
     Unchanged lines start with "|" rather than a space: the card collapses leading
     spaces, so an unchanged "- item" would otherwise read as a removed line.
     """
-    before = old if isinstance(old, str) else ""
-    after = new if isinstance(new, str) else json.dumps(new, default=str)
-    lines = list(
-        difflib.unified_diff(
-            before.splitlines(), after.splitlines(), lineterm="", n=_DIFF_CONTEXT_LINES
-        )
-    )[2:]  # Without the ---/+++ file header.
+    lines = _diff_lines(old, new)
     if not lines:
         return f"{field}: only line endings change"
     body = "\n".join(f"| {line[1:]}" if line.startswith(" ") else line for line in lines)
     return f"{field} (unified diff):\n{body}"
+
+
+def _note(change: FieldChange, changes: list[FieldChange], task: Mapping[str, object]) -> str:
+    """What a reviewer must know about a change beyond its two values, or ``""``."""
+    note = ""
+    if change.field == "permission_mode":
+        if change.new in APPROVAL_SKIPPING_PERMISSION_MODES:
+            note += " (skips approval prompts, so unattended runs act without asking)"
+        if _after("session_mode", changes, task) == "continue":
+            note += "; a continued session keeps its own permission mode"
+    elif change.field == "workflow_id" and change.new is not None and change.old is None:
+        note += " (the server replaces the current prompt with one that runs it)"
+    return note
 
 
 def render_changes(changes: list[FieldChange], task: Mapping[str, object]) -> str:
@@ -194,7 +232,8 @@ def render_changes(changes: list[FieldChange], task: Mapping[str, object]) -> st
     lines: list[str] = []
     texts: list[str] = []
     unknown: list[str] = []
-    for field, old, new in changes:
+    for change in changes:
+        field, old, new = change
         if field in _TEXT_FIELDS:
             texts.append(_text_diff(field, old, new))
         elif field == "project_name":
@@ -207,15 +246,8 @@ def render_changes(changes: list[FieldChange], task: Mapping[str, object]) -> st
                 pair = pair[: _UNKNOWN_VALUE_CHARS - 3] + "..."
             unknown.append(f"{pair} (not a known setting)")
         else:
-            line = f"{field}: {_value(field, old)} → {_value(field, new)}"
-            if field == "permission_mode":
-                if new in APPROVAL_SKIPPING_PERMISSION_MODES:
-                    line += " (skips approval prompts, so unattended runs act without asking)"
-                if _after("session_mode", changes, task) == "continue":
-                    line += "; a continued session keeps its own permission mode"
-            elif field == "workflow_id" and new is not None and old is None:
-                line += " (the server replaces the current prompt with one that runs it)"
-            lines.append(line)
+            pair = f"{field}: {_value(field, old)} → {_value(field, new)}"
+            lines.append(pair + _note(change, changes, task))
     if len(unknown) > _MAX_UNKNOWN_FIELDS:
         hidden = len(unknown) - _MAX_UNKNOWN_FIELDS
         unknown = [*unknown[:_MAX_UNKNOWN_FIELDS], f"... and {hidden} more unknown settings"]
@@ -225,3 +257,57 @@ def render_changes(changes: list[FieldChange], task: Mapping[str, object]) -> st
 def _after(field: str, changes: list[FieldChange], task: Mapping[str, object]) -> object:
     """*field*'s value once the update is saved."""
     return next((change.new for change in changes if change.field == field), task.get(field))
+
+
+def _longest_backtick_run(text: str) -> int:
+    return max((len(run) for run in re.findall("`+", text)), default=0)
+
+
+def _code_cell(text: str) -> str:
+    """*text* as a Markdown code span in a table cell, so no value can add markup or cells."""
+    ticks = "`" * (_longest_backtick_run(text) + 1)
+    return f"{ticks} {text} {ticks}".replace("|", "\\|")
+
+
+def _fenced(lines: Sequence[str]) -> str:
+    """*lines* as a Markdown diff block that no line in it can close."""
+    fence = "`" * max(3, *(_longest_backtick_run(line) + 1 for line in lines))
+    return "\n".join([f"{fence}diff", *lines, fence])
+
+
+def render_proposal(reviews: Sequence[TaskReview]) -> str:
+    """One Markdown card for a proposal: a table of changed settings, then text diffs.
+
+    :param reviews: The tasks that change, each with at least one change.
+    :returns: Markdown in which every value the agent supplied is inside a code span or block.
+    """
+    count = len(reviews)
+    rows = ["| Task | Setting | Before | After |", "| --- | --- | --- | --- |"]
+    blocks: list[str] = []
+    for name, changes, task in reviews:
+        label = _code_cell(_value("", name))
+        title = label if task is not None else f"{label} (new)"
+        settings: Mapping[str, object] = task or {}
+        for change in changes:
+            field, old, new = change
+            # The project a name refers to is looked up, or created, on approval.
+            if field == "project_name":
+                old = settings.get("project_id")
+            before = _code_cell(_value(field, old)) if task is not None else "-"
+            if field in _TEXT_FIELDS:
+                lines = _diff_lines(old, new)
+                before = "-" if task is None else "see below"
+                rows.append(f"| {title} | {field} | {before} | see below |")
+                blocks.append(
+                    f"{title} {field}:\n\n{_fenced(lines)}"
+                    if lines
+                    else f"{title} {field}: only line endings change, or it stays empty"
+                )
+                continue
+            setting = field if field in _FIELD_ORDER else f"{_code_cell(field)} (unknown)"
+            after = _code_cell(_value(field, new)) + _note(change, changes, settings)
+            rows.append(f"| {title} | {setting} | {before} | {after} |")
+    heading = (
+        f"Apply {'this change' if count == 1 else f'these changes to {count} scheduled tasks'}?"
+    )
+    return "\n\n".join([heading, "\n".join(rows), *blocks])
