@@ -1468,7 +1468,12 @@ _OPEN_PR_TTL_SECONDS = 60.0
 # Background refreshes of one wave share a read; the server refreshes a PR every 300 s.
 _BACKGROUND_PR_TTL_SECONDS = 120.0
 _FINISHED_PR_TTL_SECONDS = 6 * 3600.0
-_ACCOUNTS_TTL_SECONDS = 30.0
+# ``gh auth status`` spends one REST call per account, so a signed-in answer is kept long;
+# a changed ``hosts.yml`` or a rejected token still drops it at once.
+_ACCOUNTS_TTL_SECONDS = 15 * 60.0
+_FAILED_ACCOUNTS_TTL_SECONDS = 60.0
+# A host with no ``gh auth token`` is asked again this soon (a local lookup, no API call).
+_MISSING_TOKEN_TTL_SECONDS = 30.0
 # A failed read is remembered briefly so waiters on one lock don't each retry ``gh``.
 _FAILED_READ_TTL_SECONDS = 5.0
 # How often a waiter on a cross-process read lock checks whether the holder went stale.
@@ -1566,8 +1571,10 @@ def _cached_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
         if (answer := cached()) is not None:
             return answer
         authenticated, accounts = _list_accounts(root)
-        # A failed lookup (offline, timeout) is retried soon; only a real answer is kept long.
-        ttl = _ACCOUNTS_TTL_SECONDS if accounts or authenticated else _FAILED_READ_TTL_SECONDS
+        # Signed out, offline, or an account whose check timed out: retried soon. An account
+        # with a dead token next to a working one is a real answer and is kept long.
+        failed = not authenticated or any(a.get("state") == "timeout" for a in accounts)
+        ttl = _FAILED_ACCOUNTS_TTL_SECONDS if failed else _ACCOUNTS_TTL_SECONDS
         _cache_put(
             key,
             {"authenticated": authenticated, "accounts": accounts, "stat": stat},
@@ -1641,7 +1648,10 @@ def _active_gh_token(root: str, host: str) -> str | None:
     token = cached_gh_token(host, None, fetch)
     if token is None and answered:
         with _missing_active_tokens_lock:
-            _missing_active_tokens[miss_key] = (stat, time.monotonic() + _ACCOUNTS_TTL_SECONDS)
+            _missing_active_tokens[miss_key] = (
+                stat,
+                time.monotonic() + _MISSING_TOKEN_TTL_SECONDS,
+            )
     return token
 
 
