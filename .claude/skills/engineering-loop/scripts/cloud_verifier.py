@@ -107,7 +107,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -131,19 +130,34 @@ import verifier_pass
 from folding import fold
 
 VAR = "CODEX_AUTH_JSON"
-# agy's login (the Antigravity CLI): the base64 of a tar holding its two login files, put in the cloud environment by
-# the owner. Not seeded by this script: the owner's Google login is theirs to place.
-AGY_VAR = "AGY_OAUTH_JSON"
-# The two files, relative to the home directory; a tar member under any other path is refused.
+# agy's login (the Antigravity CLI) in a cloud VM is proxy auth: the environment opts in with this key in its definition
+# (`.claude/claude-cloud-environment.json`), the VM holds a placeholder login with no Google token, and the cloud proxy
+# puts the real bearer on agy's requests from the environment's network secrets, which a host refresher keeps fresh
+# (omnigent-agents' `agy_cloud_token.py`).
+AGY_OPT_IN = "agy_proxy_auth"
+DEFINITION = ".claude/claude-cloud-environment.json"
+# The login files, relative to the home directory: agy reads the first and also looks for the second.
 AGY_FILES = (
     ".gemini/antigravity-cli/antigravity-oauth-token",
     ".config/antigravity/credential-user-scope",
 )
+# The placeholder login, in the shape agy writes (a `token` object of Go's oauth2 shape) and a live probe with agy
+# 1.6.0 got a model reply with: an access token that authorises nothing, no `refresh_token` key (a placeholder one
+# makes agy refresh first and fail with `invalid_grant`) and an expiry far enough out that agy never refreshes it.
+AGY_PLACEHOLDER = {
+    "auth_method": "consumer",
+    "id_token_email": "proxy-auth@example.com",
+    "token": {
+        "access_token": "proxy-auth-placeholder",
+        "token_type": "Bearer",
+        "expiry": "2099-01-01T00:00:00Z",
+    },
+}
+# the second login file's placeholder, as the probe had it (no newline)
+AGY_PLACEHOLDER_SCOPE = "00000000000000000"
 AGY_INSTALL = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
 # `agy -p` with no login runs until killed, so every run is bounded, under an hour's pass.
 AGY_PRINT_TIMEOUT = "3300s"
-# A login file is a few hundred bytes; a bigger tar or member is not one.
-AGY_MAX_BYTES = 64 * 1024
 HOSTS = ["chatgpt.com", "*.chatgpt.com", "auth.openai.com", "api.openai.com"]
 # ponytail: the refresh call mirrors the Codex CLI's own (codex-rs/login/src/auth/manager.rs: the endpoint, the
 # CLI's public client id, a JSON body), because the CLI only refreshes a token within 5 minutes of expiry and a
@@ -200,17 +214,12 @@ class Redactor:
         walk(auth)
 
     def seed(self, value: str) -> None:
-        """The seeded variable and the tokens it decodes to, whatever state it is in."""
+        """The seeded Codex variable and the tokens it decodes to, whatever state it is in."""
         self.add(value)
         try:
             decoded = json.loads(base64.b64decode(value))
             self.login(decoded)
         except ValueError:
-            pass
-        try:
-            for content in agy_login(value).values():
-                self.agy(content.decode("utf-8", "replace"))
-        except Refused:
             pass
 
     def __call__(self, text: str) -> str:
@@ -343,11 +352,11 @@ def refreshed(
 
 
 def environments_client():
-    """the omnigent-agents skill's claude.ai environment client (`claude_environments.py`), the one client of that API,
+    """the cloud-run skill's claude.ai environment client (`claude_environments.py`), the one client of that API,
     loaded by path from the skill beside this one, which the loop's package installs with it."""
-    path = installed("omnigent-agents") / "claude_environments.py"
+    path = installed("cloud-run") / "claude_environments.py"
     if not path.is_file():
-        raise Refused(f"{path} is missing: install the omnigent-agents skill beside this one")
+        raise Refused(f"{path} is missing: install the cloud-run skill beside this one")
     spec = importlib.util.spec_from_file_location(f"{__name__}_claude_environments", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -522,8 +531,7 @@ def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
     )
 
 
-# the cloud environment's setup script, where the repo's .agents/loop.yml names none in `cloud.setup_script`;
-# gatekeeper.py's active_setup_script makes the same choice
+# the cloud environment's setup script, where the repo's .agents/loop.yml names none in `cloud.setup_script`
 SETUP_SCRIPT = ".agents/scripts/cloud-setup.sh"
 LOOP_YML = ".agents/loop.yml"
 INCUBATING_SCRIPT_RE = re.compile(r"\(incubating\b|\bincubating:", re.IGNORECASE)
@@ -609,6 +617,8 @@ def env_sync(
     base: str | None = None,
     diff: bool = False,
     force: bool = False,
+    landed: list[str] | None = None,
+    landed_incomplete: bool = False,
 ) -> int:
     """Compare the environment's `init_script` with the base branch's setup script; 0 in sync (or applied, or opted
     out via `cloud.setup_script: null|none`), 1 stale (or an apply that did not read back), the Refused of a missing
@@ -621,10 +631,30 @@ def env_sync(
     script prints the diff without suggesting `--apply`, and `--apply` refuses it unless `--force` is passed. `apply`
     posts the base's file as `init_script` with every other config key as it was (as `store` does), reads it back and
     confirms. `land` runs this after a landing whose diff touches the script and never fails the landing on it. Only
-    trailing newlines are ignored."""
+    trailing newlines are ignored.
+
+    `landed` (`--landed`, the files a landing changed, which `gatekeeper.py land` passes, since it reads no loop config,
+    #4755) checks only a landing that touched the active script, or whose file list the forge cut short
+    (`landed_incomplete`), and says nothing otherwise: an opted-out script, one the landing left alone or one the base
+    lacks exits 0 silently, and an incubating template is skipped with one line, before any environment call."""
     if diff and apply:
         raise Refused("--diff and --apply cannot be used together")
-    path, wanted = setup_script(script, base)
+    if landed is not None:
+        try:
+            path, wanted = setup_script(script, base)
+        except Refused:
+            return 0  # no setup script on the base: nothing the landing could have changed
+        if path is None or wanted is None or (path not in landed and not landed_incomplete):
+            return 0
+        if is_incubating_script(wanted):
+            print(
+                f"skipped env-sync ({path} is marked incubating; customize it or set cloud.setup_script: null in"
+                f" {LOOP_YML})"
+            )
+            return 0
+        print(f"{path} changed:")
+    else:
+        path, wanted = setup_script(script, base)
     if path is None or wanted is None:
         if apply:
             raise Refused(
@@ -729,77 +759,68 @@ def ensure_codex() -> None:
         )
 
 
-def agy_login(seeded: str) -> dict[str, bytes]:
-    """The two login files in `$AGY_OAUTH_JSON` (a base64 tar), by path under the home directory. A member that is
-    not a plain file at one of those paths (absolute, `..`, a link, anything else) refuses the whole login."""
-    bad = (
-        f"${AGY_VAR} is not a base64 tar of the two agy login files ({describe(AGY_VAR, seeded)}): "
-        "put it in again"
-    )
-    files: dict[str, bytes] = {}
-    try:
-        if len(seeded) > AGY_MAX_BYTES * 4:
-            raise Refused(f"${AGY_VAR} is larger than two login files can be: put it in again")
-        blob = base64.b64decode(seeded, validate=True)
-        with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
-            for member in tar.getmembers():
-                name = member.name.removeprefix("./")
-                if not member.isreg() or name not in AGY_FILES or name in files:
-                    raise Refused(
-                        f"${AGY_VAR} holds a tar member `{name[:80]}` that is not one of the two agy login files"
-                    )
-                if member.size > AGY_MAX_BYTES:
-                    raise Refused(
-                        f"${AGY_VAR} holds `{name}` of {member.size} bytes, over {AGY_MAX_BYTES}"
-                    )
-                files[name] = tar.extractfile(member).read()  # type: ignore[union-attr]
-    except (ValueError, tarfile.TarError):
-        raise Refused(bad) from None
-    if not files:
-        raise Refused(bad)
-    return files
-
-
 def agy_home(env: Mapping[str, str]) -> Path:
     return Path(env.get("HOME") or Path.home())
 
 
-def agy_route(env: Mapping[str, str]) -> tuple[str, str]:
-    """Where an agy verifier pass runs, the one choice every caller reads: `("same machine", "")` in a cloud VM that
-    holds an `agy` login (`$AGY_OAUTH_JSON`, or the token file), `("host", <one line>)` in a cloud VM without
-    one, and `("host", "")` outside the cloud, where a worker's own host runs the pass
+def agy_proxy_auth(root: Path | None = None) -> bool:
+    """Whether the checkout's environment definition opts in to agy proxy auth (`"agy_proxy_auth": true`). A
+    definition that is missing or unreadable opts in to nothing."""
+    if root is None:
+        found = run("git", "rev-parse", "--show-toplevel", check=False)
+        if found.returncode:
+            return False
+        root = Path(found.stdout.strip())
+    try:
+        definition = json.loads((root / DEFINITION).read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(definition, dict) and definition.get(AGY_OPT_IN) is True
+
+
+def agy_route(env: Mapping[str, str], root: Path | None = None) -> tuple[str, str]:
+    """Where an agy verifier pass runs, the one choice every caller reads: `("same machine", "")` in a cloud VM whose
+    environment opts in to proxy auth, or that already holds an agy login file; `("host", <one line>)` in a cloud VM
+    with neither; and `("host", "")` outside the cloud, where a worker's own host runs the pass
     (`omnigent_agent.py start --harness agy --host`)."""
     if env.get("CLAUDE_CODE_REMOTE") != "true":
         return "host", ""
-    if env.get(AGY_VAR) or (agy_home(env) / AGY_FILES[0]).is_file():
+    if agy_proxy_auth(root) or (agy_home(env) / AGY_FILES[0]).is_file():
         return "same machine", ""
     return "host", (
-        f"cloud_verifier: no agy login in this environment (${AGY_VAR} is not set): "
-        "falling back to a host verifier (`omnigent_agent.py start --harness agy --host <name>`)"
+        f"cloud_verifier: no agy login in this environment ({DEFINITION} has no `{AGY_OPT_IN}: true`"
+        " and no login file is here): falling back to a host verifier"
+        " (`omnigent_agent.py start --harness agy --host <name>`)"
     )
 
 
-def ensure_agy() -> None:
-    """Install `agy` when the VM lacks it and write the seeded login files where it reads them (never printed)."""
+def ensure_agy(root: Path | None = None) -> None:
+    """Install `agy` when the VM lacks it. With proxy auth, write the placeholder login where agy reads it (the
+    proxy adds the real token outside the VM); otherwise a login file already here is used and redacted."""
     home = agy_home(os.environ)
     os.environ["PATH"] = f"{home / '.local/bin'}{os.pathsep}{os.environ.get('PATH', '')}"
     if not shutil.which("agy"):
         run("bash", "-c", f"set -o pipefail; {AGY_INSTALL}")
-    if seeded := os.environ.get(AGY_VAR):
-        files = agy_login(seeded)
-        REDACT.add(seeded)
-        for name, content in files.items():
-            path = home / name
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path.unlink(missing_ok=True)
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+    path = home / AGY_FILES[0]
+    if agy_proxy_auth(root):
+        for name, content in zip(AGY_FILES, (json.dumps(AGY_PLACEHOLDER), AGY_PLACEHOLDER_SCOPE)):
+            for part in reversed((home / name).relative_to(home).parents[:-1]):
+                (home / part).mkdir(mode=0o700, exist_ok=True)  # a directory made here is 0700
+            (home / name).parent.chmod(0o700)
+            (home / name).unlink(missing_ok=True)
+            with os.fdopen(
+                os.open(home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+            ) as out:
                 out.write(content)
-            REDACT.agy(content.decode("utf-8", "replace"))
-    for name in AGY_FILES:  # a login already in the VM is as secret as a seeded one
+        return
+    for name in AGY_FILES:  # a login already in the VM is a secret
         if (home / name).is_file():
             REDACT.agy((home / name).read_text(errors="replace"))
-    if not (home / AGY_FILES[0]).is_file():
-        raise Refused(f"no {AGY_FILES[0]} in this VM: put the login in ${AGY_VAR} again")
+    if not path.is_file():
+        raise Refused(
+            f"no {AGY_FILES[0]} in this VM and {DEFINITION} has no `{AGY_OPT_IN}: true`: opt the environment"
+            " in to agy proxy auth (references/cloud-worker.md), or run the pass on a host"
+        )
 
 
 def report_path(brief: str) -> Path | None:
@@ -1016,7 +1037,7 @@ def repeat_ask(brief: str, ask: str) -> str:
     """The reason a question is not handed to the lead, else "". A brief carrying the lead's marked answer section
     (`## Answer to your question`, lead.md) says this pass already had a question answered, so a new one must name
     what the answer made necessary on a `New in the answer:` line (verifier.md): without it the verifier left runs
-    out of its first question, and each repeat costs another cloud run and heavy-slot hold."""
+    out of its first question, and each repeat costs another cloud run and wait in the host queue."""
     if ANSWERED.search(brief) and not NEW_IN_ANSWER.search(ask):
         return (
             "the brief carries the lead's answer to an earlier question, and the new question has no "
@@ -1123,7 +1144,7 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
     Claude its own login), its output relayed line by line through this process's redacted stdout and stderr, so a
     verifier can neither read the variable nor print a token. With `keep`, what it prints on stdout (`claude -p`'s
     final message) is also written there, and its stderr is relayed apart, so a warning never joins the report."""
-    env = {k: v for k, v in os.environ.items() if k not in (VAR, AGY_VAR)}
+    env = {k: v for k, v in os.environ.items() if k != VAR}
     if cmd[0] == "agy":
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"  # read the login files, no keyring
     child = subprocess.Popen(
@@ -1758,10 +1779,13 @@ def thread_checkout(rpc: Rpc, thread: str, env: str, pr: int, repo: str, sha: st
     run = shlex.quote(f"{{ {script}; }} >{log} 2>&1; echo $? >{own}.tmp && mv {own}.tmp {done}")
     # an earlier attempt is stopped first, and only while its pid still runs a checkout of this PR: a finished one's
     # pid may since belong to another process. If it won't stop, this one doesn't start, so two never write at once.
+    # It has stopped once no process of its group, or the pid itself, is left but a zombie: `kill -0` counts a zombie,
+    # and a VM whose PID 1 never reaps orphans (a claude-cloud VM's) keeps one for good (#4204).
     stop = (
         f'p=$(cat {pid} 2>/dev/null); if test -n "$p" && ps -o args= -p "$p" 2>/dev/null | grep -q "\\.{d}\\.checkout\\."; '
         f'then kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; i=0; '
-        f'while kill -0 -- -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; do i=$((i+1)); '
+        f"while ps -A -o pgid= -o pid= -o stat= 2>/dev/null | "
+        f"awk -v p=\"$p\" '($1==p||$2==p)&&$3!~/^Z/{{f=1}}END{{exit !f}}'; do i=$((i+1)); "
         f'test $i -gt {int(CHECKOUT_STOP * 10)} && {{ echo "an earlier checkout (pid $p) did not stop"; exit 1; }}; '
         f"sleep 0.1; done; fi; "
     )
@@ -2021,7 +2045,6 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command with stdout and stderr redacted: a secret's value never reaches the output, even in a
     traceback, which is printed here (exit 1, as Python gives an uncaught one) rather than raised past the writer."""
     REDACT.seed(os.environ.get(VAR, ""))
-    REDACT.seed(os.environ.get(AGY_VAR, ""))
     out, err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = wrapped = Redacting(out), Redacting(err)
     try:
@@ -2213,6 +2236,17 @@ def command(argv: list[str] | None) -> int:
         action="store_true",
         help="allow --apply even when the base branch's script is marked incubating",
     )
+    y.add_argument(
+        "--landed",
+        nargs="*",
+        metavar="PATH",
+        help="the files a landing changed: check only when they hold the active setup script, silently otherwise",
+    )
+    y.add_argument(
+        "--landed-incomplete",
+        action="store_true",
+        help="with --landed: the forge listed only part of the landing's files, so check whatever they hold",
+    )
     v = sub.add_parser(
         "verify", help="run a Codex or Claude verifier pass on the PR and post its report (VM)"
     )
@@ -2277,6 +2311,8 @@ def command(argv: list[str] | None) -> int:
                 args.base,
                 diff=args.diff,
                 force=args.force,
+                landed=args.landed,
+                landed_incomplete=args.landed_incomplete,
             )
         if args.command == "thread-exec":
             code, said = thread_exec(

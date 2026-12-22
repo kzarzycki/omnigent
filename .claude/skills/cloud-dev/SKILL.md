@@ -76,19 +76,19 @@ overlay `~/.config/omnigent/fork-dev.conf`, and fails naming the overlay when ne
   branch. A cloud child session would clone the host workspace's branch instead.
 - **Loop role files.** `apm.yml` pins the engineering pack and the checkout carries what
   `apm install` deployed: read the role files in `.claude/skills/engineering-loop/` and run the
-  scripts from there and from `.agents/plugins/gatekeeper/skills/gatekeeper/scripts/`. Bump the
-  pin with `uvx --from apm-cli apm install` after editing the tag in `apm.yml`.
+  scripts from there and from `.claude/skills/gatekeeper/scripts/`. Bump the
+  pin with `mise run agent:sync` after editing the tag in `apm.yml`.
 
 ## On the host
 
 The engineering loop's scripts on the landing host are the ones deployed in the checkout the
 helper works in (`.claude/skills/engineering-loop/scripts/`; `approvals.py` is
-`.agents/plugins/gatekeeper/skills/gatekeeper/scripts/approvals.py`), at the tag `apm.yml` pins.
+`.claude/skills/gatekeeper/scripts/approvals.py`), at the tag `apm.yml` pins.
 
 Checked in a VM against pack `engineering-v0.35.10` (`approvals.py check merge <pr>`, `record verdict --help`,
 `record checks --help`): the pack reads GitHub through REST where GraphQL answers 403, so the gatekeeper steps run in
 the VM. Run them from the deployed copy (Loop role files above), as
-`.agents/plugins/gatekeeper/skills/gatekeeper/scripts/approvals.py`.
+`.claude/skills/gatekeeper/scripts/approvals.py`.
 
 **Runs in the VM:** `check build`, `check merge`, `record verdict` and `land`. `land` merges nothing: it posts the
 `land` status on the gated head and adds `loop:queued`, and Mergify merges (a squash, or a merge commit for a `sync/*`

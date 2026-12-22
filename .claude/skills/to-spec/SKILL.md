@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Turn what the conversation and the codebase already establish into a spec. Don't interview the user; the one thing you check with them is the test seams.
 
-`.gatekeeper.yml`'s `adapters.tracker` names the tracker, GitHub by default, whose realization file is that tracker's skill's (for GitHub, the `github-tracker` skill's `github.md`), and the repo's agent instructions map the triage labels (default names otherwise).
+`.gatekeeper.yml`'s `adapters.tracker` names the tracker, GitHub by default, whose realization file is the configured tracker adapter's, and the repo's agent instructions map the triage labels (default names otherwise).
 
 1. Explore the code as far as the spec needs. Use the `GLOSSARY.md` vocabulary and respect the ADRs in the area. Before the spec proposes a new table, migration, route, config setting, storage mechanism or abstraction, or tells the owner an option "would need" one, search the existing models and schemas, preferences and config stores, routes and sibling features: an assumed absence makes a false trade-off. Name the mechanism the spec reuses, or the search that found none, in the spec and in any trade-off question put to the owner.
 2. Choose the test seams: existing before new, as high as possible, as few as possible (one is ideal). Confirm them with the user.

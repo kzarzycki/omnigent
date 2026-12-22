@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # queue-skip.sh against the pack's real `queue-select` in a scratch repo: a Mergify-shaped draft of one PR skips the
 # tests only when origin holds a pass record of that PR's head tree and narrowed command. No record, a record of
-# another tree (a pushed fix), or a record of another command runs them. A PR that edits its own `checks.affected`
+# another tree (a pushed fix), or a record of another command runs them. A PR that edits its own `checks.changed`
 # is read with the base's policy, so its record of the edited command skips nothing; a missing worktree runs the tests.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$here/../../.." && pwd)
-scripts="$repo_root/.agents/plugins/gatekeeper/skills/gatekeeper/scripts"
+scripts="$repo_root/.claude/skills/gatekeeper/scripts"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail() { echo "!! queue-skip: $*"; exit 1; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
@@ -51,16 +51,16 @@ git checkout -q --detach "$draft"
 [ "$(skipped)" = skip=false ] || fail "a record of an older head's tree skipped: $(cat "$tmp/log")"
 record "$fixed" || fail "could not push the fixed head's record"
 [ "$(skipped)" = skip=true ] || fail "the fixed head's record did not skip: $(cat "$tmp/log")"
-# R2: a PR that edits its own `checks.affected` and records a pass of that command: the draft is read with the
+# R2: a PR that edits its own `checks.changed` and records a pass of that command: the draft is read with the
 # base's policy, so the record names another command and the tests run
 git checkout -q -b own-policy "$base"
-sed 's/^  affected:.*/  affected: echo own-policy/' .gatekeeper.yml > .gatekeeper.yml.new && mv .gatekeeper.yml.new .gatekeeper.yml; echo own > o.txt
+sed 's/^  changed:.*/  changed: echo own-policy/' .gatekeeper.yml > .gatekeeper.yml.new && mv .gatekeeper.yml.new .gatekeeper.yml; echo own > o.txt
 git add -A; git commit -q -m "own policy"; own_head=$(git rev-parse HEAD)
 git checkout -q mine; git reset -q --hard "$base"; git merge -q --no-ff own-policy -m "Merge of PR 8"; draft=$(git rev-parse HEAD)
 git checkout -q --detach "$own_head"
 GATEKEEPER_POLICY_FROM_WORKING_TREE=1 record "$own_head" || fail "could not push the own-policy record"
 git checkout -q --detach "$draft"
-[ "$(skipped)" = skip=false ] || fail "a PR that edits its own checks.affected skipped: $(cat "$tmp/log")"
+[ "$(skipped)" = skip=false ] || fail "a PR that edits its own checks.changed skipped: $(cat "$tmp/log")"
 # F4: a draft head with no worktree fails closed
 : > "$tmp/out3"
 GITHUB_OUTPUT="$tmp/out3" bash "$here/queue-skip.sh" 0123456789abcdef0123456789abcdef01234567 "$base" > "$tmp/log3" 2>&1

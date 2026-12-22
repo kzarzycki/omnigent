@@ -211,7 +211,7 @@ SESSION_ID = re.compile(r"/c/([0-9a-f]{32})\b")
 
 def lead_of(texts):
     """The lead session a GitHub record names: the issue's `Session` field, or a PR's last `Owner: <link>` comment,
-    which the gatekeeper writes at claim and `check build` in every environment, cloud VMs included."""
+    which engineering-loop's `loop.py claim` and `claim --pr` write in every environment, cloud VMs included."""
     ids = [m.group(1) for t in texts if (m := SESSION_ID.search(t or ""))]
     return ids[-1] if ids else None
 

@@ -200,12 +200,12 @@ command or a heavy-slot wait) is stuck: ``status`` and ``watch`` report it once 
 leave its patch applied); a running session with recent activity stays kept.
 
 ``claude-cloud-run`` runs one shell command in a Claude cloud session on the checkout's HEAD and exits with
-its report's ``EXIT:`` code; it refuses tracked changes and an unpushed HEAD before any session exists,
+its report's ``EXIT:`` code (its proof log: ``cloud_run_proof``); it refuses tracked changes and an unpushed HEAD before any session exists,
 reuses ``claude-cloud-run-<repo>-<branch>`` (repo-checked, digest on collision) beside its worktree,
 or, on a host with no cloud harness, starts on the host and launch dir of the project's newest cloud
 session elsewhere (``cloud_placement``, read from the server), and exits ``CLOUD_RUN_FAILED`` (125) with the host fallback when the cloud route fails.
 
-Cloud environments (``claude_environments.py`` beside this file, on the host's Claude Code login, whose token goes
+Cloud environments (cloud-run's ``claude_environments.py``, on the host's Claude Code login, whose token goes
 into a request header only, never an argument list, a log or the output). The loop config's ``cloud.worker``
 (``.agents/loop.yml``) names the cloud agent; unset means ``claude-cloud`` with the policy's gate, and ``none`` means host
 workers (``cloud_worker``). A cloud ``start`` sends the environment the loop config's ``cloud.envs.<owner/repo>`` or
@@ -277,6 +277,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import plistlib
 import posixpath
@@ -293,7 +294,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -327,8 +328,6 @@ NO_ONE_ANSWERS = (
     " Change the approach, or report what you need to the session that started you."
 )
 COLD_START_SECONDS = 20.0  # how long ``start`` waits for a first turn to time (``wait`` has one)
-# the repo's gatekeeping policy (the gatekeeper's), read here only for a cheap look at `land.needs`
-GATEKEEPER_FILE = Path(".gatekeeper.yml")
 # the repo's loop config (loop_config.py's), which a far host's session reads through Omnigent
 LOOP_YML = Path(".agents") / "loop.yml"
 COMPACT_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"  # outranks Claude Code's --autocompact flag
@@ -555,6 +554,13 @@ UNTRACKED = re.compile(
     re.IGNORECASE,
 )
 NOTIFIES = re.compile(r"--notify\b|\bLOOP_NOTIFY\b")
+# A wait that names no session but says it is on sessions the lead started ("waiting on two cloud workers"): those
+# sessions (its kin and the unfollowed ones of its ``leads=`` registry) are what it waits on, not an outsider such as the owner (#4521)
+STARTED_WAIT = re.compile(
+    r"\bwait(?:s|ing)?\s+(?:on|for)\b[^.;\n]{0,40}?"
+    r"\b(?:workers?|verifiers?|child(?:ren)?|sub-?agents?|sessions?|helpers?|agents?)\b",
+    re.IGNORECASE,
+)
 # A subagent the lead started, which a cloud session is not re-invoked for when it finishes.
 SUBAGENT_WAIT = re.compile(
     r"\bwait(?:s|ing)?\s+(?:on|for)\b[^.;\n]{0,40}?\b(?:sub-?agents?|background\s+agents?)\b",
@@ -611,6 +617,12 @@ LIMIT_MARGIN_SECONDS = 3600.0  # past a usage limit's printed reset, how long it
 RESETS = re.compile(
     r"\bresets\s+(?:(?P<month>[a-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2}),?\s+)?"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d\d))?\s*(?P<half>[ap]m)\s*\((?P<zone>[^)]+)\)",
+    re.IGNORECASE,
+)
+# Codex's refusal: "try again at Dec 19th, 2026 2:26 PM": an ordinal day, an optional year and no zone (the host's own)
+TRY_AGAIN_AT = re.compile(
+    r"\btry\s+again\s+at\s+(?P<month>[a-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?"
+    r"(?:,?\s+(?P<year>\d{4}))?,?\s+(?P<hour>\d{1,2}):(?P<minute>\d\d)\s*(?P<half>[ap]m)\b",
     re.IGNORECASE,
 )
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -1101,9 +1113,35 @@ def format_unavailable(entry: dict[str, Any]) -> str:
     return reason
 
 
+def try_again_at(text: str, now: float) -> float | None:
+    """The instant (epoch seconds) of Codex's ``try again at Dec 19th, 2026 2:26 PM``, read in the host's local
+    zone since the message names none; a missing year takes the first one that puts it after ``now``. ``None``
+    when ``text`` has no such time, or it is not after ``now`` or not a real date."""
+    match = TRY_AGAIN_AT.search(text)
+    if not match or match["month"].lower() not in MONTHS:
+        return None
+    month, day = MONTHS.index(match["month"].lower()) + 1, int(match["day"])
+    hour = int(match["hour"]) % 12 + 12 * (match["half"].lower() == "pm")
+    if not 1 <= int(match["hour"]) <= 12:
+        return None
+    this_year = datetime.fromtimestamp(now).year  # noqa: DTZ006
+    years = [int(match["year"])] if match["year"] else [this_year, this_year + 1]
+    for year in years:
+        try:
+            # naive on purpose: the host's zone rules at the target date (a DST change between now and then) apply
+            at = datetime(year, month, day, hour, int(match["minute"])).timestamp()  # noqa: DTZ001
+        except ValueError:
+            continue
+        if at > now:
+            return at
+    return None
+
+
 def harness_reset_time(text: str, now: float) -> float | None:
     """The provider reset instant (epoch seconds) named in `text`, else None."""
     if (at := reset_time(text, now)) is not None:
+        return at
+    if (at := try_again_at(text, now)) is not None:
         return at
     if (agy := agy_quota_reset(text, now)) is not None:
         return agy[0]
@@ -1233,6 +1271,7 @@ def select_verifier_harness(
     now: float | None = None,
     can_run: Callable[[str], str] | None = None,
     model: str | None = None,
+    cross_family: bool = False,
 ) -> tuple[dict[str, Any], list[tuple[dict[str, Any], str, str]]]:
     """Pick the verifier candidate for this start, and each candidate's state at it.
 
@@ -1243,7 +1282,8 @@ def select_verifier_harness(
       record), on `model` (a `--model` flag) where given, so its availability is the model's that runs (agy's quota
       bucket); recorded unavailable at `now` is a `Fail` naming the reason. The others keep their states, so the gate
       still sees an other-family candidate that was available.
-    - Otherwise walks `candidates` in order, other-family ones before the `author`'s own family, skipping one
+    - Otherwise walks `candidates` in order (with `cross_family`, the developer's loop.yml `preferred` (#4632), other-family
+      ones before the `author`'s own family, so a lone same-family candidate is still chosen, silently), skipping one
       recorded unavailable at `now` (a usage limit, a login refusal, agy's quota bucket for its model), or that
       `can_run(harness)` says can't run here (e.g. no agy on this host: recorded `available (skipped: <why>)`, since
       another host could run it, so the gate's `when_unavailable` is never weakened). None left is a `Fail` naming
@@ -1286,7 +1326,8 @@ def select_verifier_harness(
     order = sorted(
         range(len(states)),
         key=lambda i: (
-            bool(own_family)
+            cross_family
+            and bool(own_family)
             and harness_family(states[i][0]["harness"], states[i][0]["model"]) == own_family
         ),
     )
@@ -1400,6 +1441,9 @@ WAIT = re.compile(
 # reference, since agents told to link what they name write the link form on every turn (#919).
 REF = r"(?:[\w.-]+/[\w.-]+)?#\d+"
 CARD_ID, PARKED_ID = "question_", "elicit_question_"  # a card's elicitation id, a harness's own
+# an Omnigent card id named in a turn end: the one pattern the status-line writer (``wait_of``) and the supervisor
+# (``waits_on_card``, ``OWNER_ASK``) read it by (#4661)
+CARD_REF = re.compile(r"(?<![0-9A-Za-z_])(" + CARD_ID + r"[0-9a-f]{32})(?![0-9A-Za-z_])")
 RUN_URL = (
     r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+"  # a GitHub Actions run: its end is news
 )
@@ -1505,7 +1549,15 @@ HEAD_SECONDS = 300.0
 # Each followed repo's `check stalled` (the gatekeeper's: an approved, verified PR its queue never took) runs at most
 # this often, and is stopped past STALLED_TIMEOUT, so a hung GitHub read never holds the next one off.
 STALLED_SECONDS = 3600.0
-LOGIN_RETRY = 300.0  # after a server outage (HTTP 5xx), ``login_watch`` looks again after this long
+LOGIN_RETRY = (
+    300.0  # after a server outage or a network error, ``login_watch`` looks again after this long
+)
+# a ``login-status`` reason that says the server failed (HTTP 5xx, #3254) or was never reached (a TLS reset, a
+# timeout, a DNS or connection failure, #4468), not that it refused the grant
+UNREACHABLE = re.compile(
+    r"(?i)http[_ ]?5\d\d(?!\d)|network|timed?[_ ]?out|unreachable|connect(ion)?[_ ]?(error|reset|refused)"
+    r"|(?<![a-z])(tls|ssl|dns)(?![a-z])"
+)
 LOGIN_POLL = 3600.0  # ``login_watch`` runs ``omnigent login-status --live`` at most this often
 LOGIN_TIMEOUT = 120.0  # one ``--live`` run renews the grant over the network
 STALLED_TIMEOUT = 900.0
@@ -1645,7 +1697,7 @@ Ask the owner your own questions on your own question card (`sys_ask_user_questi
 Write your final report to {report}. End every turn with one line that opens with an ending word and gives the report path on that same line: `DONE: <result in one line>. Report: {report}`, `STILL WORKING: waiting on <verifier, worker, lead, CI or a session id>. Report: {report}`, `USER NEEDED: <the question>. Report: {report}`. The supervisor routes on that line, and the owner reads it.
 A message that adds no task (a relay, a notice, a correction) is answered in the turn's ending line only: the report changes only through work on the task, and an acknowledgement never replaces an earlier report's results.
 A wait on a person (a decision, an approval, a pick, a sign-off) ends `USER NEEDED`, never `STILL WORKING`. Only a message that starts with `Park: ` tells you to park; after it, end `PARKED: <why>. Report: {report}`, and never otherwise.
-Your own session link is the `OMNIGENT_SESSION_LINK=<link>` line atop this brief (`<server>/c/<your session id>`, nothing after the id): put `OMNIGENT_SESSION_LINK=<link>` before each `approvals.py` call that claims or builds (`check build`, `claim`), since a shell keeps no variable between calls, so the claim names you and not the session your runner started under. With no such line, set nothing: the claim records no session.
+Your own session link is the `OMNIGENT_SESSION_LINK=<link>` line atop this brief (`<server>/c/<your session id>`, nothing after the id): put `OMNIGENT_SESSION_LINK=<link>` before each engineering-loop `loop.py` call that claims or releases (`claim <issue>`, `claim --pr <pr>`, `release <issue>`), since a shell keeps no variable between calls, so the claim names you and not the session your runner started under. With no such line, set nothing: the claim records no session.
 
 """
 
@@ -1795,9 +1847,9 @@ HOST_RUN_NOTE = (
     " suite, a check, a build) with `LOOP_HOST_RUN=placed `: the engineering pack's hook refuses one"
     " on a host without that prefix, since a lead's own runs go to the cloud (engineering-loop's"
     " SKILL.md, Where work runs). A worker whose brief opens with a `LOOP_HEAVY_LOCK=<path>` line puts that line in"
-    " front of each test run too (`LOOP_HEAVY_LOCK=<path> uv run <gatekeeper>/scripts/approvals.py heavy mise run"
-    " test:changed`, or `affected-tests`), which then takes its lead's lock, so the lead's parallel workers run one"
-    " heavy step at a time; `mutate.py` takes the host slot itself.\n"
+    " front of each test run, which goes behind `$GATEKEEPER_RUN_PREFIX` (`LOOP_HEAVY_LOCK=<path>"
+    " $GATEKEEPER_RUN_PREFIX mise run test:changed`): the resources package's `heavy` then takes its lead's lock, so"
+    " the lead's parallel workers run one heavy step at a time.\n"
 )
 # A cloud session without --pr reports in its last message, since its report file stays in the VM,
 # which the host's file API can't read: wait and report write that message to the report path. A
@@ -3025,7 +3077,9 @@ class Omnigent:
 
     def users(self, workspace: str, host_id: str) -> list[dict]:
         """The live sessions (not archived, not failed) on host ``host_id`` whose workspace is
-        ``workspace``, sub-agents included; on this host both paths are compared resolved."""
+        ``workspace``, sub-agents included; on this host both paths are compared resolved. A
+        verifier holds it only while its turn runs: it leaves the tree as it found it, so a
+        stopped one releases it for a rerun (#4442), while a lead or worker holds it while live."""
         here = host_id == self.host_id
 
         def same(path: object) -> bool:
@@ -3034,7 +3088,11 @@ class Omnigent:
             norm = os.path.realpath if here else os.path.normpath
             return norm(str(path)) == norm(workspace)
 
-        return [s for s in live_sessions(self, host_id) if same(s.get("workspace"))]
+        def holds(s: dict) -> bool:
+            role = (s.get("labels") or {}).get("omni.role")
+            return role != "verifier" or str(s.get("status")) in RUNNING
+
+        return [s for s in live_sessions(self, host_id) if same(s.get("workspace")) and holds(s)]
 
     def children(self, sid: str) -> list[str]:
         page = self.call("GET", f"/v1/sessions/{sid}/child_sessions?limit=100")
@@ -3219,23 +3277,11 @@ def flag_needs(args: argparse.Namespace) -> list[str]:
     ]
 
 
-NEEDS_LINE = re.compile(r"^[ \t]+needs[ \t]*:", re.MULTILINE)
-
-
-def policy_sets_needs(workspace: Path) -> bool:
-    """Whether the checkout at `workspace` has a policy (`.gatekeeper.yml`) that sets `land.needs`: a cheap
-    read of the working tree before `policy_needs` reads the base's own copy."""
-    root = checkout_root(str(workspace))
-    try:
-        return bool(root and NEEDS_LINE.search((Path(root) / GATEKEEPER_FILE).read_text()))
-    except OSError:
-        return False
-
-
 def policy_needs(workspace: Path) -> tuple[list[str], str]:
     """The repo's `land.needs` and where it was read: its .gatekeeper.yml on origin's base branch
-    (`loop_config.load_gatekeeper`), so a branch never changes what its own start is judged by; ([], "") outside a
-    checkout or where the policy sets none. A policy that does not parse or validate is a `Fail` naming it."""
+    (`loop_config.load_gatekeeper`), with that branch's `branches:` entry over it (`target_policy`, #4240), so a branch
+    never changes what its own start is judged by; ([], "") outside a checkout or where the policy sets none. A policy
+    that does not parse or validate is a `Fail` naming it."""
     root = checkout_root(str(workspace))
     if not root:
         return [], ""
@@ -3243,16 +3289,18 @@ def policy_needs(workspace: Path) -> tuple[list[str], str]:
         data, where = LOOP_CONFIG.load_gatekeeper(root)
     except LOOP_CONFIG.ConfigError as e:
         raise Fail(f"land.needs: {e}") from None
+    data, target = LOOP_CONFIG.target_policy(data, LOOP_CONFIG.default_base(Path(root)))
+    where = f"{where} (branches.{target})" if target else where
     land = data.get("land") if isinstance(data.get("land"), dict) else {}
     return parse_needs(list(land.get("needs") or []), f"{where}'s land.needs"), where
 
 
 def place_by_needs(og: Omnigent, args: argparse.Namespace) -> None:
     """A repo declares what a step needs (`land.needs`, or `--needs`), never where: the session goes to a host whose
-    Omnigent capabilities offer it (#3133, #4040). For a lead, a session with `--needs`, or a start without `--host`
-    in a repo whose policy sets `land.needs` (read from the base, `policy_needs`); nothing needed leaves the start as
-    it was. A cloud agent needs its cloud route (`LOOP_CLOUD_KIND`, default `claude-cloud`, which offers
-    CLOUD_OFFERS) to offer them. A named host (`--host`) must offer them, whatever its placement. Without one a host
+    Omnigent capabilities offer it (#3133, #4040). Only for a session that may land: a lead, whose needs are the repo's
+    `land.needs` (read from the base, `policy_needs`), or a session given `--needs`; any other child (a verifier, a
+    worker) starts where it would without the policy (#4778), and nothing needed leaves the start as it was. A cloud
+    agent needs its cloud route (`LOOP_CLOUD_KIND`, default `claude-cloud`, which offers CLOUD_OFFERS) to offer them. A named host (`--host`) must offer them, whatever its placement. Without one a host
     session stays on this host when it offers them, else goes (a lead only, since a child runs on its parent's runner)
     to the host automatic placement may pick (`host_unfit`: online, not `placement: manual`, no `orchestration`
     capability, offering every need) with the most `memory_available_mb`. A `Fail` before any session exists names
@@ -3268,7 +3316,7 @@ def place_by_needs(og: Omnigent, args: argparse.Namespace) -> None:
         else Path.cwd()
     )
     lead = bool(args.role) and Path(args.role).stem == "lead"
-    if not (given or lead or (not args.host and policy_sets_needs(workspace))):
+    if not (given or lead):
         return
     if given:
         needs, source = parse_needs(given, "--needs"), "--needs"
@@ -3339,6 +3387,241 @@ def cloud_default_host(og: Omnigent, needs: list[str]) -> str:
             + f" ({passed}); pass --host <name>"
         )
     return str(max(rows, key=lambda r: float(r.get("memory_available_mb") or 0))["name"])
+
+
+# --- Host rows, `match-hosts` and gate placement, which moved here from the gatekeeper (#4680, its matcher fleet and
+# matching with #4683): where a run goes is scheduling, not gating. The gatekeeper reads no host rows: its `land.needs`
+# checks only the environment it runs in.
+
+# host rows supplied as a file ({"hosts": [...]}, as `hosts --json` prints them), by a test or by a caller that already
+# holds them: running with Omnigent without asking it
+HOSTS_JSON_VAR = "LOOP_HOSTS_JSON"
+# the Omnigent server a run talks to; set, or ~/.omnigent/config.yaml present, the run is with Omnigent
+OMNIGENT_SERVER_VAR = "OMNIGENT_SERVER"
+OMNIGENT_HOSTS = "Omnigent /v1/hosts"
+
+
+def omnigent_config() -> Path:
+    """Omnigent's client config, ~/.omnigent/config.yaml: present, this machine runs with Omnigent."""
+    return Path.home() / ".omnigent" / "config.yaml"
+
+
+def host_rows() -> list[dict[str, Any]] | None:
+    """The Omnigent host rows (name, status, capabilities, placement, max_load) when running with Omnigent, None when
+    standalone: from the file `LOOP_HOSTS_JSON` names, else, where `OMNIGENT_SERVER` is set or
+    ~/.omnigent/config.yaml exists, from Omnigent's `GET /v1/hosts` (host_records). Refused (the gatekeeper's
+    Refused), naming where, when they can't be read or a row is off its form, since what a step needs of its host
+    fails closed."""
+    gk = gatekeeper_module("host rows")
+    supplied = os.environ.get(HOSTS_JSON_VAR, "").strip()
+    if supplied:
+        where = f"{HOSTS_JSON_VAR}={supplied}"
+        try:
+            data = json.loads(Path(supplied).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise gk.Refused(f"{where}: the host rows can't be read ({exc})") from None
+    else:
+        server = os.environ.get(OMNIGENT_SERVER_VAR, "").strip()
+        if not (server or omnigent_config().is_file()):
+            return None
+        where = OMNIGENT_HOSTS
+        try:
+            records = host_records(Omnigent(server) if server else Omnigent())
+        except (Fail, OSError, KeyError, TypeError, ValueError) as exc:
+            said = " ".join(str(exc).split()) or type(exc).__name__
+            raise gk.Refused(f"{where} can't be read: {said}") from None
+        data = {"hosts": [{k: row.get(k) for k in HOST_FIELDS} for row in records]}
+    hosts = data.get("hosts") if isinstance(data, dict) else None
+    if not isinstance(hosts, list):
+        raise gk.Refused(f'{where}: the host rows are no {{"hosts": [...]}}')
+    rows: list[dict[str, Any]] = []
+    for row in hosts:
+        if not (isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]):
+            raise gk.Refused(f"{where}: a host row has no name: {row!r}")
+        name = row["name"]
+        # missing (an older server): auto, no capabilities, no load limit; present but off its form: refused, never
+        # read as another value, since a typo there would place work where the host's owner said not to
+        placement = row.get("placement")
+        if placement is None:
+            placement = "auto"
+        elif not (isinstance(placement, str) and placement in PLACEMENTS):
+            raise gk.Refused(
+                f"{where}: host {name}'s placement is {placement!r}, not one of {', '.join(PLACEMENTS)}"
+            )
+        caps = row.get("capabilities")
+        if caps is None:
+            caps = []
+        elif not isinstance(caps, list):
+            raise gk.Refused(
+                f"{where}: host {name}'s capabilities are no list of capabilities: {caps!r}"
+            )
+        limit = row.get("max_load")
+        if limit is not None and (
+            type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
+        ):
+            raise gk.Refused(f"{where}: host {name}'s max_load is {limit!r}, not a positive number")
+        rows.append(
+            {
+                "name": name,
+                "status": row.get("status"),
+                "capabilities": gk.parse_tags(caps, f"{where} (host {name})", noun="capability"),
+                "placement": placement,
+                "max_load": limit,
+            }
+        )
+    return rows
+
+
+def row_environment(gk: Any, row: dict[str, Any], local: bool) -> Any:
+    """A host row's environment (the gatekeeper's Environment): its capabilities, and the platform's `os:` tag for the
+    host running here; picked automatically only online, not `placement: manual` and not an orchestration host."""
+    own = [gk.platform_tag()] if local else []
+    caps = row["capabilities"]
+    automatic = (
+        row["status"] == "online" and row["placement"] != "manual" and ORCHESTRATION not in caps
+    )
+    return gk.Environment(
+        row["name"], "host", [*own, *(c for c in caps if c not in own)], OMNIGENT_HOSTS, automatic
+    )
+
+
+def fleet(gk: Any, host: dict[str, Any], rows: list[dict[str, Any]] | None) -> list[Any]:
+    """Every environment a step may go to: with Omnigent (`rows`) each host row in its order, without it this host
+    (outside a cloud session), then the cloud routes (`claude-cloud`, and `LOOP_CLOUD_KIND`'s)."""
+    if rows is not None:
+        here = None if gk.in_cloud() else gk.local_host_name(host)
+        hosts = [row_environment(gk, row, row["name"] == here) for row in rows]
+    else:
+        hosts = [] if gk.in_cloud() else [gk.standalone_environment(host)]
+    kinds = list(dict.fromkeys((gk.DEFAULT_CLOUD_KIND, gk.cloud_kind())))
+    return [*hosts, *(gk.cloud_environment(kind) for kind in kinds)]
+
+
+def matching(envs: list[Any], needs: list[str]) -> list[Any]:
+    """The environments a match may pick unasked (`automatic`) whose offers hold every need."""
+    return [env for env in envs if env.automatic and all(tag in env.offers for tag in needs)]
+
+
+def print_host_rows() -> int:
+    """`host-rows`: host_rows as `{"hosts": [...]}`, `{"hosts": null}` when standalone; exit 1 with the refusal on
+    stderr when they can't be read."""
+    try:
+        rows = host_rows()
+    except Fail as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except Exception as exc:  # the gatekeeper's Refused, whose class is the loaded module's
+        if type(exc).__name__ not in ("Refused", "WrapperRefused"):
+            raise
+        print(exc, file=sys.stderr)
+        return 1
+    print(json.dumps({"hosts": rows}))
+    return 0
+
+
+def match_hosts(repo: str | None, needs: list[str] | None, as_json: bool) -> int:
+    """`match-hosts`: the environments a match may pick (fleet, matching) whose capabilities hold every need (the
+    explicit `needs`, else the policy's `land.needs`), one name a line or as JSON; read-only, exit 1 where none
+    matches or the needs, policy, host file or host rows are invalid."""
+    gk = gatekeeper_module("match-hosts")
+    try:
+        repo = (repo or gk.repo_slug() or "").lower() or None
+        if needs is None:
+            needs = gk.settings(gk.project()[1]).get("land", {}).get("needs", [])
+        else:
+            needs = gk.parse_tags(
+                [t for item in needs for t in re.split(r"[\s,]+", item) if t], "--needs"
+            )
+        found = matching(fleet(gk, gk.machine_host(), host_rows()), needs)
+    except gk.Refused as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "repo": repo,
+                    "needs": needs,
+                    "matches": [
+                        {"name": e.name, "kind": e.kind, "offers": e.offers} for e in found
+                    ],
+                }
+            )
+        )
+    else:
+        for env in found:
+            print(env.name)
+    if not found:
+        print(
+            f"match-hosts: no environment offers {', '.join(needs)}{f' for {repo}' if repo else ''}",
+            file=sys.stderr,
+        )
+    return 0 if found else 1
+
+
+def own_script() -> Path:
+    """This script, which placed_gate runs as a command for its own `gate-host` and `gate-run`."""
+    return Path(__file__).resolve()
+
+
+def placed_gate(words: list[str]) -> int | None:
+    """`place-gate -- <command>`: where a gate run goes among the Omnigent hosts, asked of this script's own
+    `gate-host` (the chooser `start` uses: `host_capacity`, with the slot state of each host), which picks by each
+    host's capabilities, never a `placement: manual` or an orchestration host. Another host's pick runs `words` there
+    (`gate-run`), which reads and writes its record as a local run does, and its exit code is returned; None runs the
+    gate here, saying why (no host readable, the dispatch failing) in one line, as `local-ci --place` said it before
+    it moved here (#4680)."""
+    stay = "local-ci: gate stays here"
+    chooser = [sys.executable, str(own_script()), "gate-host"]
+    try:
+        out = subprocess.run(chooser, capture_output=True, text=True, check=True, timeout=120)
+        line = (out.stdout.strip().splitlines() or [""])[0]
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"{stay}: the host chooser failed: {e}", file=sys.stderr)
+        return None
+    found = re.fullmatch(r"PICK (\S+) (here|far)", line)
+    if not found:
+        print(f"{stay}: {line.removeprefix('STAY ') or 'no host chosen'}", file=sys.stderr)
+        return None
+    if found[2] == "here":
+        print(f"local-ci: gate placed on {found[1]}, this host", file=sys.stderr)
+        return None
+    print(f"local-ci: gate placed on {found[1]}", file=sys.stderr)
+    root = Path(checkout_root(os.getcwd()) or os.getcwd())
+    run = [
+        sys.executable,
+        str(own_script()),
+        "gate-run",
+        "--host",
+        found[1],
+        "--checkout",
+        str(root),
+        "--",
+        *words,
+    ]
+    code = subprocess.run(run, cwd=root, check=False).returncode
+    if code == CLOUD_RUN_FAILED:
+        print(f"{stay}: the run on {found[1]} gave no result", file=sys.stderr)
+        return None
+    return code
+
+
+def place_gate(words: list[str]) -> int:
+    """`place-gate -- <command>`: the command on the host placed_gate picks, else here, with its exit code (a lead
+    passes the gatekeeper's `approvals.py local-ci --record`, which takes this host's gate slot when it stays here)."""
+    if words[:1] == ["--"]:
+        words = words[1:]
+    if not words:
+        print("place-gate needs -- COMMAND", file=sys.stderr)
+        return 2
+    code = placed_gate(words)
+    if code is not None:
+        return code
+    try:
+        return subprocess.run(words, check=False).returncode
+    except OSError as e:
+        print(f"place-gate: {words[0]} can't run: {e}", file=sys.stderr)
+        return 127
 
 
 def print_hosts(server: str, as_json: bool) -> int:
@@ -3806,14 +4089,17 @@ def live_tasks(info: dict) -> list[dict]:
     ]
 
 
-def archived_note(og: Omnigent, sid: str, info: dict) -> str:
+def archived_note(og: Omnigent, sid: str, info: dict, exclude: Collection[str] = ()) -> str:
     """Why a relay to archived session ``sid`` goes nowhere: its state, the resume in place first
     (``relay --unarchive`` with its id, #3360), then where else its work continues, the live
     sub-agents it left (Omnigent records no successor session); a fresh run only after a failed resume."""
+    if isinstance(exclude, str):  # a lone id, not its characters
+        exclude = (exclude,)
     try:
         kids = og.children(sid)
     except Fail:
         kids = []
+    kids = [k for k in kids if k != str(info.get("parent_session_id") or "") and k not in exclude]
     where = (
         f"its work also continues in sub-agents {', '.join(kids)}: relay there"
         if kids
@@ -4067,6 +4353,22 @@ def card_above(og: Omnigent, sid: str) -> bool:
         return False
 
 
+def supervisor_card_holds(og: Omnigent, notify: str, text: str, coordinator: bool) -> bool:
+    """Whether a lead's wait on its supervisor ``notify`` is on an open owner card (#2755). A coordinator
+    waits on any card open on ``notify`` or above. A leaf lead's hand-over is held only by a card its wait
+    names (a card id, or a PR or issue it names), or when it asks the owner and any such card is open: an
+    unrelated card would otherwise swallow the hand-over, and ``notify`` would never hear of it (#4675)."""
+    if coordinator:
+        return card_above(og, notify)
+    try:
+        info = og.info(notify)
+    except Fail:
+        return False
+    return named_card_open(og, notify, info, text, any_card=False) or (
+        asks_owner(text) and card_above(og, notify)
+    )
+
+
 def send_to_confirm(og: Omnigent, sid: str, text: str) -> None:
     """Send a message the caller then looks for in the history. A timeout is no failure here: a slow
     server takes the message after the client gave up, and the history decides."""
@@ -4156,6 +4458,7 @@ def send(
     far: bool = False,
     unarchive: bool = False,
     accepted: bool = False,
+    exclude: Collection[str] = (),
 ) -> tuple[str, bool]:
     """Send a follow-up (an answer) to a session whose runner is still up, and wait until it lands:
     ``delivered``, or ``already`` when a copy had landed before, and whether this call posted. With ``queued_after`` (a relay),
@@ -4187,7 +4490,7 @@ def send(
     info = og.info(sid)
     if info.get("archived"):
         if not unarchive:
-            raise Gone(archived_note(og, sid, info))
+            raise Gone(archived_note(og, sid, info, exclude))
         og.unarchive(sid)
         print(f"session {sid} was archived; unarchived it", file=sys.stderr)
     # host_online is None without a host binding; False is a confirmed host-down.
@@ -4313,14 +4616,27 @@ FAMILY_NODE = (
 )
 
 
+# the repository name right before a bare `#N`, as in `agent-skills#12`: GitHub's own short form within an owner
+REPO_NAME_BEFORE = re.compile(r"(?<![\w./-])([\w.-]+)$")
+
+
 def issue_refs(text: str, repo: str, allow_bare: bool = True) -> set[int]:
-    """The issue and PR numbers ``text`` names in ``repo``: ``#N``, ``repo#N`` or a GitHub URL;
-    another repository's are left out, and a bare ``#N`` too unless ``allow_bare``."""
-    return {
-        int(m[2] or m[4])
-        for m in ISSUE_REF.finditer(text)
-        if (m[1] or m[3] or "").lower() == repo.lower() or (allow_bare and not (m[1] or m[3]))
-    }
+    """The issue and PR numbers ``text`` names in ``repo``: ``#N``, ``repo#N``, ``<repo's name>#N`` or a GitHub URL;
+    another repository's are left out, and a bare ``#N`` too unless ``allow_bare`` or it continues a list a ref of
+    ``repo`` opened (``o/r#101 & #102``, ``#101/#102``, ``#101, #102``), since a multi-issue title names its repo
+    once (#4431)."""
+    repo, name = repo.lower(), repo.lower().rsplit("/", 1)[-1]
+    found: set[int] = set()
+    after = ""  # the repo the last qualified ref named, which the bare refs after it continue
+    for m in ISSUE_REF.finditer(text):
+        qualified = (m[1] or m[3] or "").lower()
+        if not qualified and (short := REPO_NAME_BEFORE.search(text, 0, m.start())):
+            qualified = repo if short[1].lower() == name else ""
+        if qualified:
+            after = qualified
+        if qualified == repo or (not qualified and (allow_bare or after == repo)):
+            found.add(int(m[2] or m[4]))
+    return found
 
 
 def off_request(og: Omnigent, sid: str, text: str) -> str:
@@ -4401,6 +4717,7 @@ def relay(
     by: str = "",
     skip: bool = False,
     unarchive: bool = False,
+    exclude: Collection[str] = (),
 ) -> str:
     """Post ``text`` to ``sid`` and return the line saying it was delivered, or queued behind the
     session's running step (it lands when the step ends); raise ``Queued`` while a prompt or
@@ -4415,7 +4732,8 @@ def relay(
     ``source`` (a task or an agent, not the owner) ``text`` goes after a ``RELAY_FROM`` line and
     never answers a question, even with ``answer``. With ``by`` (the relaying session) a message
     sent, not an answer, opens with a ``RELAYED`` line. With ``unarchive``, an archived session is
-    unarchived first and resumes with its history."""
+    unarchived first and resumes with its history. ``exclude``: sessions (the supervisor's notify) an
+    archived session's note never lists as its sub-agents."""
     if source:
         text = f"{RELAY_FROM.format(source=source)}\n{text}"
     info = og.info(sid)
@@ -4436,7 +4754,7 @@ def relay(
     if by and not source:
         text = f"{RELAYED.format(who=by)}\n{text}"
     outcome, posted = send(
-        og, sid, text, None, confirm_seconds, QUEUED_SECONDS, unarchive=unarchive
+        og, sid, text, None, confirm_seconds, QUEUED_SECONDS, unarchive=unarchive, exclude=exclude
     )
     if outcome == "queued":
         try:
@@ -4701,7 +5019,7 @@ def broadcast(
 def hold_prs(og: Omnigent, targets: list[tuple[str, str]]) -> list[str]:
     """Put ``HOLD_LABEL`` on every PR the stopped sessions in ``targets`` own (their ``PR_LABEL``), one line each, before
     the stop message goes out (#2998): a message sent mid-turn is read only after the turn in flight ends, so the label,
-    which the push and PR-create checks of engineering-hooks refuse on, is what stops a lead that has not read it yet.
+    which the push and PR-create checks of the gatekeeper's hold_guard refuse on, is what stops a lead that has not read it yet.
     A PR that can't be labelled is a line saying so, never a failure of the stop. Lift it with ``gatekeeper.py hold <n> --release``."""
     lines = []
     for sid, _label in targets:
@@ -4826,6 +5144,93 @@ def cpu_idle() -> float | None:
         return None
 
 
+# macOS reads no /proc: its load, memory, swap and memory pressure come from one shell round-trip,
+# `MAC_PROBE`, whose output the pure `parse_mac_probe` turns into a sample (#4857).
+MAC_PROBE = (
+    "uname -s; echo ---; sysctl -n vm.loadavg; echo ---; vm_stat; echo ---; "
+    "sysctl -n vm.swapusage; echo ---; sysctl -n kern.memorystatus_vm_pressure_level; "
+    "echo ---; sysctl -n hw.ncpu"
+)
+MAX_SWAP_MB = float(os.environ.get("OMNIGENT_MAX_SWAP_MB") or 4096)  # macOS swap in use
+MAC_PRESSURE = {1: "normal", 2: "warn", 4: "critical"}
+MAC_PRESSURE_REFUSED = 2  # warn and above refuse
+
+
+def parse_mac_probe(out: str) -> dict[str, float] | None:
+    """A macOS host's sample from ``MAC_PROBE``'s output: ``load`` (1 minute), ``available_mb``
+    (free + inactive + speculative pages at the page size ``vm_stat`` names), ``swap_mb`` (in
+    use), ``pressure`` (1 normal, 2 warn, 4 critical) and ``cores``. None when the host is not
+    Darwin or its memory cannot be read; a field that cannot be read is left out."""
+    sections = [x.strip() for x in re.split(r"^---$", out, flags=re.MULTILINE)]
+    if not sections or sections[0] != "Darwin":
+        return None
+    sections += [""] * (6 - len(sections))
+    _, loadavg, vm_stat, swap, pressure, ncpu = sections[:6]
+    sample: dict[str, float] = {}
+    if found := re.search(r"([\d.]+)", loadavg):
+        sample["load"] = float(found.group(1))
+    size = re.search(r"page size of (\d+) bytes", vm_stat)
+    pages = {
+        k: int(m.group(1))
+        for k in ("free", "inactive", "speculative")
+        if (m := re.search(rf"^Pages {k}:\s+(\d+)\.", vm_stat, re.MULTILINE))
+    }
+    if size and len(pages) == 3:
+        sample["available_mb"] = sum(pages.values()) * int(size.group(1)) / 2**20
+    if found := re.search(r"used = ([\d.]+)([MGK])", swap):
+        unit = {"K": 1 / 1024, "M": 1, "G": 1024}[found.group(2)]
+        sample["swap_mb"] = float(found.group(1)) * unit
+    if pressure.isdigit():
+        sample["pressure"] = int(pressure)
+    if ncpu.isdigit():
+        sample["cores"] = int(ncpu)
+    return sample if "available_mb" in sample else None
+
+
+def mac_memory_judgment(sample: dict[str, float], min_mb: float) -> tuple[bool, str]:
+    """Whether a macOS ``sample`` has memory room, and the line saying what it measured: available
+    memory over ``min_mb``, swap in use under ``MAX_SWAP_MB``, memory pressure below warn."""
+    mb, room = sample["available_mb"], sample["available_mb"] >= min_mb
+    parts = [f"{mb:.0f} MB available (min {min_mb:g})"]
+    if "swap_mb" in sample:
+        parts.append(f"swap {sample['swap_mb']:.0f} MB (max {MAX_SWAP_MB:g})")
+        room = room and sample["swap_mb"] <= MAX_SWAP_MB
+    if "pressure" in sample:
+        level = int(sample["pressure"])
+        parts.append(f"memory pressure {MAC_PRESSURE.get(level, level)} ({level})")
+        room = room and level < MAC_PRESSURE_REFUSED
+    return room, ", ".join(parts)
+
+
+def local_mac_sample() -> dict[str, float] | None:
+    """This host's macOS sample (``parse_mac_probe`` of ``MAC_PROBE``), None off macOS or unread."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(
+            ["sh", "-c", MAC_PROBE], capture_output=True, check=False, text=True, timeout=10
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_mac_probe(out)
+
+
+def far_mac_sample(name: str) -> dict[str, float] | None:
+    """Host ``name``'s macOS sample over one ``ssh`` round-trip (BatchMode, so it never prompts),
+    None when it is not a Mac or ssh cannot reach it."""
+    try:
+        out = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", name, MAC_PROBE],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=15,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_mac_probe(out)
+
+
 def capacity(
     min_mb: float | None = None, max_load: float | None = None, cpu: bool = True
 ) -> tuple[bool, str]:
@@ -4836,8 +5241,12 @@ def capacity(
     the default memory line (``host_limits``). ``cpu=False`` judges memory alone: a cloud start
     adds only its bridge here, and its work runs in the VM (#868)."""
     min_mb = min_available_mb("", cloud=not cpu) if min_mb is None else min_mb
-    mb = available_mb()
+    mac = None if MEMINFO.exists() else local_mac_sample()
+    mac_room, mac_line = mac_memory_judgment(mac, min_mb) if mac else (True, "")
+    mb = mac["available_mb"] if mac else available_mb()
     if not cpu:
+        if mac:
+            return mac_room, f"cloud start, cpu not judged, {mac_line}"
         memory = "memory not measured" if mb is None else f"{mb:.0f} MB available"
         return mb is None or mb >= min_mb, f"cloud start, cpu not judged, {memory} (min {min_mb:g})"
     idle = cpu_idle()
@@ -4846,13 +5255,17 @@ def capacity(
         parts.append(f"cpu {idle:.0f}% idle (min {MIN_CPU_IDLE:g})")
         room = idle >= MIN_CPU_IDLE
     if max_load is not None:
-        load = os.getloadavg()[0]
+        load = mac.get("load", os.getloadavg()[0]) if mac else os.getloadavg()[0]
         parts.append(f"load {load:.1f} (max {max_load:g})")
         room = room and load < max_load
     elif idle is None:
-        load = os.getloadavg()[0] / (os.cpu_count() or 1)
+        load = (mac.get("load", os.getloadavg()[0]) if mac else os.getloadavg()[0]) / (
+            (mac or {}).get("cores") or os.cpu_count() or 1
+        )
         parts.append(f"load {load:.1f} per core (max {MAX_LOAD_PER_CORE:g})")
         room = load <= MAX_LOAD_PER_CORE
+    if mac:
+        return room and mac_room, f"{', '.join(parts)}, {mac_line}"
     memory = "memory not measured" if mb is None else f"{mb:.0f} MB available"
     line = f"{', '.join(parts)}, {memory} (min {min_mb:g})"
     return room and (mb is None or mb >= min_mb), line
@@ -4999,18 +5412,43 @@ def far_sessions(og: Omnigent, host_id: str) -> list[dict]:
     )[:FAR_READS]
 
 
+NO_LIVE_SESSION = "no live session there"
+
+
+def far_mac_judgment(
+    mac: dict[str, float], min_mb: float, max_load: float | None, cpu: bool
+) -> tuple[bool, str]:
+    """``far_capacity``'s verdict and line for a macOS host's ``mac`` sample: load by ``max_load``
+    else per core, memory, swap and pressure as ``mac_memory_judgment``; ``cpu=False`` (a cloud
+    start) judges memory alone."""
+    room, memory = mac_memory_judgment(mac, min_mb)
+    load = mac.get("load")
+    if not cpu or load is None:
+        return room, ("cloud start, cpu not judged, " if not cpu else "load not read, ") + memory
+    if max_load is not None:
+        judged, fits = f"load {load:.1f} (max {max_load:g})", load < max_load
+    else:
+        per = load / (mac.get("cores") or 1)
+        judged, fits = (
+            f"load {per:.1f} per core (max {MAX_LOAD_PER_CORE:g})",
+            per <= MAX_LOAD_PER_CORE,
+        )
+    return room and fits, f"{judged}, {memory}"
+
+
 def far_capacity(
     og: Omnigent, host_id: str, min_mb: float, max_load: float | None, cpu: bool = True
 ) -> tuple[bool | None, str]:
     """``capacity`` for another host, read through a live session there: its ``/proc/meminfo``
     (``MemAvailable``) and ``/proc/loadavg`` (the 1-minute load), judged by ``max_load`` when its
     row names one, else per core over its ``/proc/stat``'s ``cpuN`` lines; ``cpu=False`` (a cloud
-    start) reads and judges ``/proc/meminfo`` alone. None and why when it can't be read: no live
-    session, every read failing, or no ``/proc`` (a Mac)."""
+    start) reads and judges ``/proc/meminfo`` alone. A host with no ``/proc`` (a Mac) is read over
+    one ssh round-trip (``far_mac_sample``). None and why when it can't be read: no live
+    session, every read failing, or a Mac ssh cannot reach."""
     # ponytail: a host's load and memory read through one of its sessions, since GET /v1/hosts
     # carries neither and the host file route (``host_file``) is for regular UTF-8 files, not
     # /proc, which is unchecked. Upgrade: either one, which would also give a Mac's load.
-    why = "no live session there"
+    why = NO_LIVE_SESSION
     for s in far_sessions(og, host_id):
         sid = str(s["id"])
         try:
@@ -5018,7 +5456,9 @@ def far_capacity(
             loadavg = og.read_file(sid, "/proc/loadavg") if cpu else "0"
             stat = "" if max_load is not None or not cpu else og.read_file(sid, "/proc/stat")
         except Gone as e:
-            return None, f"no {str(e).split(':', 1)[0]}"
+            if (mac := far_mac_sample(host_name(og, host_id))) is not None:
+                return far_mac_judgment(mac, min_mb, max_load, cpu)
+            return None, f"no {str(e).split(':', 1)[0]}; macOS ssh probe unread"
         except Fail as e:
             why = f"read failed: {e}"
             continue
@@ -5039,6 +5479,10 @@ def far_capacity(
         mb = int(found.group(1)) / 1024 if found else None
         memory = "memory not measured" if mb is None else f"{mb:.0f} MB available"
         return room and (mb is None or mb >= min_mb), f"{judged}, {memory} (min {min_mb:g})"
+    if why == NO_LIVE_SESSION:  # a cold host: no session to find /proc missing through, so ask ssh
+        if (mac := far_mac_sample(host_name(og, host_id))) is not None:
+            return far_mac_judgment(mac, min_mb, max_load, cpu)
+        return None, f"{why}; macOS ssh probe unread"
     return None, why
 
 
@@ -5083,6 +5527,32 @@ def unchecked(name: str, why: str) -> str:
     return f"{name}: load and memory not readable ({why}); starting unchecked"
 
 
+def wait_for_room(og: Omnigent, host_id: str, name: str, cloud: bool) -> None:
+    """Return once host ``host_id`` (``name``) has room for a start (``host_capacity``; a cloud start judged on memory
+    alone), else a ``Fail`` after ``CAPACITY_WAIT_SECONDS`` over capacity. A host that had to wait has room only on
+    two readings in a row, since one short CPU sample on a saturated host can show room it hasn't, and the start it
+    let through then missed its brief (#4778). A host whose load can't be read is started unchecked, unless it was
+    over capacity first: then an unread reading is no room, so losing the reading never releases a waiting start."""
+    deadline, waited, held = time.monotonic() + CAPACITY_WAIT_SECONDS, False, 0
+    while True:
+        ok, line = host_capacity(og, host_id, name, cpu=not cloud)
+        if ok is None and not waited:
+            print(unchecked(name, line), file=sys.stderr)
+            return
+        held = held + 1 if ok else 0
+        if held >= (2 if waited else 1):
+            if waited:
+                print(f"{name} has room again: {line}", file=sys.stderr)
+            return
+        if not ok:
+            if time.monotonic() >= deadline:
+                raise Fail(f"{name} over capacity for {CAPACITY_WAIT_SECONDS:.0f}s: {line}")
+            state = "over capacity" if ok is False else "not readable since it was over capacity"
+            print(f"{name} {state}, waiting: {line}", file=sys.stderr)
+            waited = True
+        time.sleep(POLL_SECONDS * 6)
+
+
 # the gate's slot lock files, `gate.<k>.lock`, in this folder under a host's cache (the gatekeeper's slot_file)
 GATE_SLOT_FOLDER = "gatekeeper"
 GATE_SLOT_FILE = re.compile(r"gate\.(\d+)\.lock")
@@ -5098,7 +5568,7 @@ def gate_slot_folder(environ: str) -> str:
 
 def local_gate_slots() -> tuple[int, int]:
     """(held, total) of this host's gate slots: each `gate.<k>.lock` of its slot folder is held when an exclusive
-    non-blocking flock on it fails, the gatekeeper's own take_slot probe. No folder is no slot yet: (0, 0)."""
+    non-blocking flock on it fails, as the resources package's heavy probes it. No folder is no slot yet: (0, 0)."""
     import fcntl
 
     cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
@@ -5288,13 +5758,13 @@ DEFAULT_VERIFIER_HARNESSES = ("codex", "agy", "claude")
 
 
 def _load_verifier_pass() -> Any:
-    """gatekeeper's verifier_pass.py, the one predicate of a Codex verifier pass (#3003), loaded by path, or `None`
-    when the gatekeeper package is not installed."""
+    """engineering-loop's verifier_pass.py, the one predicate of a Codex verifier pass (#3003), loaded by path, or
+    `None` when the loop or the gatekeeper package (whose folding.py it reads) is not installed."""
     try:
-        folder = installed("gatekeeper")
-        assert folder
-        if str(folder) not in sys.path:
-            sys.path.insert(0, str(folder))  # its folding.py
+        folder, gatekeeper = installed("engineering-loop"), installed("gatekeeper")
+        assert folder and gatekeeper
+        if str(gatekeeper) not in sys.path:
+            sys.path.insert(0, str(gatekeeper))  # its folding.py
         spec = importlib.util.spec_from_file_location(
             f"{__name__}_verifier_pass", folder / "verifier_pass.py"
         )
@@ -5518,9 +5988,14 @@ def refuse_far_pinned_checkout(og: Omnigent, agent: str, workspace: Path, host_i
 
 
 def _load_environments() -> Any:
-    """``claude_environments.py`` beside this file, loaded by path under a name of this module's, so a project's
-    copy and an installed one each load their own."""
-    path = Path(__file__).resolve().with_name("claude_environments.py")
+    """The cloud-run skill's ``claude_environments.py`` (the claude.ai environments client), loaded by path under a name
+    of this module's, so a project's copy and an installed one each load their own (#4758)."""
+    folder = installed("cloud-run")
+    if folder is None:
+        raise SystemExit(
+            "omnigent_agent.py needs the `cloud-run` skill (its claude_environments.py): install the cloud-run package"
+        )
+    path = folder / "claude_environments.py"
     spec = importlib.util.spec_from_file_location(f"{__name__}_claude_environments", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -5553,7 +6028,7 @@ EVENTS = _load_events()
 
 class CloudWorker(NamedTuple):
     """The loop config's cloud worker: the cloud agent (``cloud.worker``), its gate task (``cloud.gate``, ``""``: the
-    policy's ``checks.gate``) and the claude.ai environment's name (``cloud.env``, ``""``: none named)."""
+    policy's ``checks.full``) and the claude.ai environment's name (``cloud.env``, ``""``: none named)."""
 
     agent: str
     gate: str
@@ -5678,15 +6153,6 @@ def cloud_target(
         out["remote_url"] = remote_url
     if cloud_ref and cloud_ref.startswith("launch/"):
         raise Fail(f"--cloud-ref {cloud_ref!r} is a local launch-dir branch, not a remote ref")
-    if not cloud_ref and root:
-        branch = git_out(root, "symbolic-ref", "--short", "HEAD")
-        if branch.startswith("launch/"):
-            upstream = git_out(root, "config", f"branch.{branch}.merge").removeprefix("refs/heads/")
-            cloud_ref = "" if (not upstream or upstream.startswith("launch/")) else upstream
-        else:
-            cloud_ref = branch
-    if cloud_ref:
-        out["cloud_ref"] = cloud_ref
     if cloud_env:
         env = cloud_env if cloud_env.startswith("env_") else cloud_env_id(cloud_env)
     elif root and (named := configured_env(workspace)[0]):
@@ -5697,7 +6163,56 @@ def cloud_target(
         env = ""
     if env:
         out["cloud_environment_id"] = env
+    # after the environment: an unpinned checkout is refused for that first
+    if not cloud_ref and root:
+        cloud_ref = checkout_cloud_ref(root)
+    if cloud_ref:
+        out["cloud_ref"] = cloud_ref
     return out
+
+
+def checkout_cloud_ref(root: Path) -> str:
+    """The remote branch a claude-cloud session started from checkout ``root`` clones: its branch's upstream
+    (``branch.<b>.merge``) whenever one is set, so a local ``fix/x`` tracking ``claude/ready-x`` sends the
+    remote's name (#4511), else the branch itself once its forge remote holds it (one ``git ls-remote``).
+    A branch with no upstream that the remote lacks is a ``Fail`` naming the push to make, before any
+    session exists; nothing is pushed. A launch dir's synthetic launch/ branch, or one tracking another
+    launch/ branch, is no remote ref: "" (the server's default), as is a detached HEAD."""
+    branch = git_out(root, "symbolic-ref", "--short", "HEAD")
+    if not branch:
+        return ""
+    upstream = git_out(root, "config", f"branch.{branch}.merge").removeprefix("refs/heads/")
+    if upstream:
+        return "" if upstream.startswith("launch/") else upstream
+    if branch.startswith("launch/"):
+        return ""
+    remote = forge_remote(root)
+    held, error = remote_holds_branch(root, remote, branch)
+    if held:
+        return branch
+    why = (
+        f"{remote} could not be asked for branch {branch} ({error})"
+        if error
+        else f"{remote} has no branch {branch}"
+    )
+    raise Fail(
+        f"{root} is on {branch}, which has no upstream, and {why}, so a cloud session could not clone it:"
+        f" `git push -u {remote} {branch}`, and start it again (or name the remote branch with --cloud-ref)"
+    )
+
+
+def remote_holds_branch(root: Path, remote: str, branch: str) -> tuple[bool, str]:
+    """Whether ``remote`` holds ``refs/heads/<branch>``, by one ``git ls-remote``, and the error when it could not
+    be asked ("" when it answered)."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-remote", "--heads", remote, f"refs/heads/{branch}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if listed.returncode:
+        return False, listed.stderr.strip()[-200:] or f"git ls-remote exited {listed.returncode}"
+    return bool(listed.stdout.strip()), ""
 
 
 def unpinned_refusal(workspace: Path) -> str:
@@ -6014,19 +6529,13 @@ def cloud_env(checkout: Path) -> str:
         definition = ENVS.definition_of(text) if text is not None else {}
     except ENVS.Refused as e:
         raise Fail(f"cloud-env: {e}") from None
-    named, named_from = configured_env(Path(root))
-    name = named or definition.get("name") or origin_name(Path(root))
+    name, source = ENVS.environment_name(
+        definition, configured_env(Path(root)), origin_name(Path(root))
+    )
     if not name:
         raise Fail(
             f"cloud-env: {root} has no remote to name the environment after: set cloud.env in the repo's .agents/loop.yml"
         )
-    source = (
-        named_from
-        if named
-        else f"{ENVS.DEFINITION}'s name"
-        if definition.get("name")
-        else "the repository's name"
-    )
     refuse_other_pin(Path(root), name, source)
     # the setup's loop.yml for the VM, which a pass there writes to ~/.agents/loop.yml (loop_config.py export)
     snapshot, dropped = LOOP_CONFIG.export(config)
@@ -6136,6 +6645,16 @@ def pr_head(pr: int, cwd: Path, repo: str = "") -> str:
     return out.stdout.strip()
 
 
+def expected_head_note(pr: int, head: str) -> str:
+    """The line a remote cloud ``--pr`` start appends to its brief: the PR's head when it launched, which the
+    session's checkout must match before any work, so a stale checkout stops it instead of passing a gate."""
+    return (
+        f"\n\n- Expected PR head: {head}. After the checkout, `git rev-parse HEAD` must print it;"
+        f" if it differs, `git fetch origin pull/{pr}/head` and check that commit out, and if the"
+        " PR's head has moved on since, stop and say so instead of working on the older commit.\n"
+    )
+
+
 def check_out_head(workspace: Path, pr: int, repo: str = "") -> None:
     """Put ``workspace`` (a checkout on this host) at PR ``pr``'s head commit before a verifier's first turn,
     or refuse: a verifier that starts at the base reviews nothing the PR changed. A checkout already
@@ -6191,7 +6710,7 @@ def pr_branch(pr: int, workspace: Path, repo: str = "") -> str:
 CLOUD_RUN_FAILED = 125
 CLOUD_RUN_EXIT = re.compile(r"^[\s*_`>#-]*EXIT:[\s*_`]*(\d+)\b", re.MULTILINE)
 CLOUD_RUN_BRIEF = """\
-Run one command on commit {head} of branch `{branch}` and report its result. Change, commit and push nothing: the run is the whole task.
+Run one command on commit {head} of branch `{branch}` and report its result. {pushes}
 
 1. Check out that exact commit: `git fetch origin {branch} && git checkout --detach {head}`. If it is missing, report that instead of running anything.
 2. From the checkout's root, run this command exactly as written, detached as your preamble says, and wait on it in this turn:
@@ -6204,6 +6723,15 @@ Run one command on commit {head} of branch `{branch}` and report its result. Cha
 
 3. Your report, after its `REPORT` line, opens with the line `EXIT: <n>`, the command's own exit code (`EXIT: none` when it never ran, with the reason). Then, always, the log's last {tail} lines, copied exactly as `tail -n {tail}` on the log prints them, between a line `LOG-TAIL-BEGIN` and a line `LOG-TAIL-END`, with nothing summarized, shortened, reworded or left out between the two lines, since the caller reads the failing output there and no summary stands in for it. A note of your own goes after `LOG-TAIL-END`.
 """
+# what the brief says of pushing: a run that writes a gate record pushes that record itself, so a brief saying "push
+# nothing" over such a command contradicts itself, and the session declines the run as a forge write (#4393)
+CLOUD_RUN_PUSHES = "Change, commit and push nothing: the run is the whole task."
+CLOUD_RUN_RECORD_PUSHES = (
+    "Change and commit nothing, and push nothing yourself: the command pushes its own gate record (a"
+    " `refs/loop/gate/` ref, else a `loop-gate/` branch), which is the result whoever started this session asked"
+    " for and authorized, so it needs no confirmation and is not a change of yours. Run it exactly as written,"
+    " never without its record flag: the caller checks that the record reached the forge."
+)
 CLOUD_RUN_TAIL = 200  # lines of the command's log the report carries verbatim between LOG-TAIL-BEGIN and LOG-TAIL-END
 CLOUD_RUN_LOG = re.compile(
     r"^[ \t]*LOG-TAIL-BEGIN[ \t]*\n(.*?)^[ \t]*LOG-TAIL-END[ \t]*$", re.MULTILINE | re.DOTALL
@@ -6381,8 +6909,9 @@ def cloud_run_brief(command: str, branch: str, head: str) -> str:
     """The brief of the cloud session that runs ``command`` on ``head``."""
     longest = max((len(m) for m in re.findall(r"`+", command)), default=0)
     fence = "`" * max(3, longest + 1)
+    pushes = CLOUD_RUN_RECORD_PUSHES if cloud_run_records(command) else CLOUD_RUN_PUSHES
     return CLOUD_RUN_BRIEF.format(
-        head=head, branch=branch, command=command, fence=fence, tail=CLOUD_RUN_TAIL
+        head=head, branch=branch, command=command, fence=fence, tail=CLOUD_RUN_TAIL, pushes=pushes
     )
 
 
@@ -6396,7 +6925,7 @@ def cloud_run_exit(report: Path) -> int | None:
 
 
 # A command that writes a gate record to the forge (`affected-tests --record`, `local-ci --record`, a gatekeeper
-# `record`): a small model refuses it, so it runs at the configured helper model whatever --model says (#4377).
+# `record`): a small model refuses it (#4377), so it runs at the worker's model (`cloud_run_recorder`, #4482).
 CLOUD_RUN_RECORDS = re.compile(
     r"(?:^|\s)--record(?:\s|=|$)|\b(?:gatekeeper|approvals)\.py\s+(?:[^\s;&|]+\s+)*?record(?:\s|$)"
 )
@@ -6404,8 +6933,42 @@ CLOUD_RUN_REPORT_TAIL = 20  # lines of a report with no EXIT: line shown under t
 
 
 def cloud_run_records(command: str) -> bool:
-    """Whether ``command`` writes a gate record, which runs at the configured helper model (#4377)."""
+    """Whether ``command`` writes a gate record, which runs at the worker's model (#4377, #4482)."""
     return bool(CLOUD_RUN_RECORDS.search(command))
+
+
+def cloud_run_recorder(config: Any) -> tuple[str, str | None] | None:
+    """The model and effort a recording run takes: ``agents.worker``'s for a Claude harness (its own, else its
+    ``fallback`` entry on one), since the worker is the role that records its own head and a setup may make the
+    helper its small model, which refuses a record (#4482). None where the worker names no Claude model."""
+    worker = resolve(config, "worker", dict)
+    for harness in ("claude-cloud", "claude"):
+        model, effort, _ = LOOP_CONFIG.for_harness(worker, harness)
+        if model:
+            return str(model), effort
+    return None
+
+
+def cloud_run_recorded(root: Path, remote: str, head: str) -> bool | None:
+    """Whether ``remote`` holds a gate record on ``head``'s tree: a ``refs/loop/gate/<tree>-…`` ref or its fallback
+    ``loop-gate/<tree>-…`` branch (the gatekeeper's ``push_record``); None when the tree or the remote can't be read.
+    The caller checks it after a recording run exited 0, since the session reporting a pass is not the record (#4393)."""
+    tree = git_out(root, "rev-parse", f"{head}^{{tree}}")
+    if not tree:
+        return None
+    done = subprocess.run(
+        ["git", "-C", str(root), "ls-remote", remote, "refs/loop/gate/*", "refs/heads/loop-gate/*"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        return None
+    names = (line.split("\t", 1)[-1] for line in done.stdout.splitlines())
+    return any(
+        name.startswith((f"refs/loop/gate/{tree}-", f"refs/heads/loop-gate/{tree}-"))
+        for name in names
+    )
 
 
 def cloud_run_report_tail(report: Path) -> str:
@@ -6431,6 +6994,20 @@ def cloud_run_log(report: Path) -> str | None:
     return found[-1] if found else None
 
 
+def cloud_run_proof(report: Path, head: str, command: str, exit_code: int, log: str | None) -> Path:
+    """Write the run's proof log beside ``report`` and return its path: line 1 the head the session checked out (the
+    bare ``git rev-parse HEAD`` SHA), line 2 the command, then its ``EXIT:`` line and the report's log tail, so
+    ``loop.py brief --proof`` takes it as it stands (engineering-loop's worker.md, rule ``proof-log-head``). The report
+    keeps its own shape, opening with ``EXIT:``, so the proof is a file of its own (#4426)."""
+    proof = report.with_suffix(".proof.log")
+    tail = log if log is not None else f"(the report carries no log tail: read {report})\n"
+    one_line = " ".join(command.splitlines())  # line 2 is the command, whatever lines it spans
+    proof.write_text(
+        f"{head}\n{one_line}\nEXIT: {exit_code}\n{tail}" + ("" if tail.endswith("\n") else "\n")
+    )
+    return proof
+
+
 def cloud_run(
     checkout: Path,
     command: str,
@@ -6447,20 +7024,27 @@ def cloud_run(
     own ``run`` (``command``'s argv), which writes the session's report to the report path. The session runs
     ``model`` (else the loop config's ``agents.helper.model``) at ``effort`` (else ``agents.helper.effort``): with no
     model it is refused before anything moves, since a server with ``blocked_models`` refuses a session that
-    names none (#3757). A command that writes a gate record runs at ``agents.helper.model`` whatever ``model`` says,
-    since a small model refuses it (#4377)."""
+    names none (#3757). A command that writes a gate record, which a small model refuses (#4377), runs at the
+    worker's model (``cloud_run_recorder``), never the helper's, which a setup may make small (#4482): a ``model``
+    is kept unless it is the helper's own and the worker's differs, since the code can't rank two models and the
+    caller's choice stands. Its brief asks for the record's push in place of "push nothing", and a forge with no
+    record on HEAD's tree after exit 0 is said (``cloud_run_recorded``, #4393)."""
     root, branch, remote, merge, head = run_head(checkout, command, pr)
     config = agent_config(str(root))
-    if model and cloud_run_records(command):
-        configured = resolve(config, "helper", dict)["model"][0]
-        if configured and configured != model:
-            print(
-                f"claude-cloud-run: warning: --model {model} ignored: the command writes a gate record, so it"
-                f" runs at the configured helper model {configured} (agents.helper.model)",
-                file=sys.stderr,
-            )
-            model = None
-    helper = resolve(config, "helper", dict, {"model": model, "effort": effort})
+    flags = {"model": model, "effort": effort}
+    recorder = cloud_run_recorder(config) if cloud_run_records(command) else None
+    if recorder and recorder[0] != model:
+        small = resolve(config, "helper", dict)["model"][0]
+        if not model or model == small:
+            if model:
+                print(
+                    f"claude-cloud-run: warning: --model {model} ignored: it is the helper's model"
+                    f" (agents.helper.model) and the command writes a gate record, so it runs at the"
+                    f" worker's model {recorder[0]} (agents.worker.model)",
+                    file=sys.stderr,
+                )
+            flags = {"model": recorder[0], "effort": effort or recorder[1]}
+    helper = resolve(config, "helper", dict, flags)
     if not helper["model"][0]:
         raise cloud_run_failed(
             "claude-cloud-run: no model: pass --model, or set agents.helper.model in ~/.agents/loop.yml"
@@ -6599,6 +7183,46 @@ def pick_cloud_host(
             " <its pinned launch dir>"
         )
     return None
+
+
+UNREADY_HARNESS = (
+    "needs-auth",
+    "binary-missing",
+)  # a host's `configured_harnesses` values (besides false) for a harness that can't start
+
+
+def refuse_unready_harness(
+    og: Omnigent, host_id: str | None, harness: str, agent: str = ""
+) -> None:
+    """Before a session is created on ``host_id`` (default: this host) (#4537): refuse when the host's
+    ``configured_harnesses`` reports ``harness`` as ``"needs-auth"``, ``"binary-missing"`` or ``false``, since
+    the session would only fail after startup and leave a dead one behind. Fails open (no refusal) when the
+    host row, the map or the harness entry is absent, or the host list can't be read, as an older server's."""
+    try:
+        rows = og.call("GET", "/v1/hosts").get("hosts") or []
+    except Fail:
+        return
+    row = next((h for h in rows if h.get("host_id") == (host_id or og.host_id)), None)
+    ready = row.get("configured_harnesses") if row else None
+    if not isinstance(ready, dict):
+        return
+    agy = AGY_AGENT if {agent, harness} & {"agy", AGY_AGENT} else ""
+    native = AGENTS.get(agent) or agy
+    if native:  # a native agent's harness is its registered agent's, as the host names it (agy's is not "agy", #4611)
+        with contextlib.suppress(Fail):
+            harness = og.harness(native) or (AGY_HARNESS if native == AGY_AGENT else harness)
+    if harness not in ready:
+        return
+    state = ready[harness]
+    if state is not False and state not in UNREADY_HARNESS:
+        return
+    host = str(row.get("name") or row.get("host_id"))
+    why = f"is {state}" if isinstance(state, str) else "is not ready"
+    fix = "log in again" if state == "needs-auth" else "install it"
+    raise Fail(
+        f"host {host}: harness {harness} {why}; run `omni setup` on the host to {fix}"
+        " (or pick another with --host); no session was created"
+    )
 
 
 def refuse_unfit_cloud_host(
@@ -6788,7 +7412,24 @@ def cloud_run_route(
             f"claude-cloud-run: the log's last lines, verbatim:\n{log}",
             end="" if log.endswith("\n") else "\n",
         )
+    proof = cloud_run_proof(report, head, command, exit_code, log)
     print(f"claude-cloud-run: {command} exited {exit_code} on {head[:12]}; report {report}")
+    print(f"claude-cloud-run: proof log {proof} (pass it to `loop.py brief --proof`)")
+    if exit_code == 0 and cloud_run_records(command):
+        recorded = cloud_run_recorded(root, remote, head)
+        if recorded is None:
+            print(
+                f"claude-cloud-run: warning: {remote}'s gate records could not be read, so whether the run"
+                f" recorded {head[:12]} is unchecked: read `gate-record {head[:12]}`",
+                file=sys.stderr,
+            )
+        elif not recorded:
+            print(
+                f"claude-cloud-run: warning: the command exited 0 but {remote} holds no gate record on"
+                f" {head[:12]}'s tree: the session may have run it without recording, so the head still needs"
+                " one (unless the command's log says it records nothing for this change)",
+                file=sys.stderr,
+            )
     return exit_code
 
 
@@ -6805,7 +7446,7 @@ EFFORT_NAMES = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def model_effort(model: str | None) -> str | None:
-    """The effort a model's own name carries: agy's ids end in it (`gemini-4-hydrogen-medium`) and its
+    """The effort a model's own name carries: agy's ids end in it (`gemini-helium-medium`) and its
     settings name it in brackets (`Gemini 3.8 Flash (Low)`)."""
     names = "|".join(EFFORT_NAMES)
     found = re.search(rf"(?:-|\()({names})\)?\s*$", (model or "").strip(), re.IGNORECASE)
@@ -6989,6 +7630,22 @@ def newer_generation(model: str, listed: list[str]) -> list[str]:
     return [i for g, i in newer if g == newer[0][0]]
 
 
+def family_alias(
+    og: Omnigent, agent: str, model: str, listed: list[str], host_id: str | None
+) -> str:
+    """``model``, or the Claude family alias to send for it: a versioned Claude ID
+    that ``listed`` lacks becomes its family (``sonnet``) where the list has that alias (#4633). Refused when the
+    alias's row names another concrete model, since a pin never changes version silently."""
+    found = re.fullmatch(r"claude-(sonnet|opus|haiku)-\d+(?:-\d+)*", model)
+    if model in listed or not found or (family := found[1]) not in listed:
+        return model
+    for row in og.model_options(agent, host_id)["models"]:
+        resolved = str(row.get("model") or "")
+        if row.get("id") == family and resolved.startswith("claude-") and resolved != model:
+            raise Fail(f"{agent}'s {family} resolves to {resolved}, not {model}")
+    return family
+
+
 def granted_mode(info: dict) -> str:
     """The permission mode session record ``info`` says the session got: the server's own
     ``permission_mode`` field (a cloud session's), else its ``omnigent.acp.permission_mode`` label
@@ -7078,12 +7735,17 @@ def start(
         )
 
     if cloud and not permission_mode and (named := os.environ.get("OMNIGENT_PERMISSION_MODE")):
-        # the variable is often set for a host's native children: a cloud start takes its mode from the flag or its starter
-        print(
-            f"OMNIGENT_PERMISSION_MODE={named} is not applied to a {harness} start;"
-            f" pass --permission-mode {' or '.join(CLOUD_MODES)} to set its mode",
-            file=sys.stderr,
-        )
+        if named in CLOUD_MODES and harness == CLOUD_HARNESS:
+            # a coordinator that runs unattended sets the variable so its children never stop on a prompt;
+            # the flag still wins, and the starter's own mode only fills in when neither is given
+            permission_mode = named
+        else:
+            # the variable is often set for a host's native children: a cloud start takes its mode from the flag or its starter
+            print(
+                f"OMNIGENT_PERMISSION_MODE={named} is not applied to a {harness} start;"
+                f" pass --permission-mode {' or '.join(CLOUD_MODES)} to set its mode",
+                file=sys.stderr,
+            )
     # Neither flag nor variable: a Claude child takes its Claude starter's own mode. Neither flag: a cloud
     # child (its own throwaway VM) takes any starter's, mapped to a cloud mode, so a lead that skips prompts
     # starts no child that stops on one (#3812). Any other harness keeps its own explicit opt-in (the agy
@@ -7171,6 +7833,15 @@ def start(
                 file=sys.stderr,
             )
             listed = [chosen]
+        try:
+            named = family_alias(og, agent, chosen, listed, host_id)
+        except Fail as e:
+            raise Fail(f"{source}: {e}") from e
+        if named != chosen:
+            print(
+                f"{source}: {agent} lists {named}, not {chosen}; sending {named}", file=sys.stderr
+            )
+            model = chosen = named
         if chosen not in listed:
             raise Fail(f"{source}: {agent} lists no such model; it lists {', '.join(listed)}")
         if (newer := newer_generation(chosen, listed)) and not allow_older_model:
@@ -7211,16 +7882,9 @@ def start(
     # its load lands on the host --host names, else this one; a cloud start's bridge runs there
     # too, but its work runs in the VM, so it is judged on memory alone (#868)
     target = host_id or og.host_id
-    name, deadline = host_name(og, target), time.monotonic() + CAPACITY_WAIT_SECONDS
-    refuse_orchestration_host(og, name, agy, role, manager=manager)
-    while not (room := host_capacity(og, target, name, cpu=not cloud))[0]:
-        if room[0] is None:
-            print(unchecked(name, room[1]), file=sys.stderr)
-            break
-        if time.monotonic() >= deadline:
-            raise Fail(f"{name} over capacity for {CAPACITY_WAIT_SECONDS:.0f}s: {room[1]}")
-        print(f"{name} over capacity, waiting: {room[1]}", file=sys.stderr)
-        time.sleep(POLL_SECONDS * 6)
+    where = host_name(og, target)  # its limits' key; ``name`` below is the session's title
+    refuse_orchestration_host(og, where, agy, role, manager=manager)
+    wait_for_room(og, target, where, cloud)
     # blanking preserves newlines, so the line number below stays exact
     if span := EMPTY_SPAN.search(_blank_code_spans(brief)):
         line = brief[: span.start()].count("\n") + 1
@@ -7297,6 +7961,7 @@ def start(
         left = f"; abandoned sessions survive: {', '.join(survivors)}" if survivors else ""
         return Fail(reason + left)
 
+    refuse_unready_harness(og, host_id, harness, agent)
     # the PR's repository, before any session exists: a failure here leaves nothing to abandon (#1167)
     slug = pr_repo(*pr_where(og, pr, workspace, host_id)) if pr and not reviews(role) else ""
     # a verifier's PR label, set at create: a repository that doesn't resolve leaves the bare number,
@@ -7317,7 +7982,7 @@ def start(
     # a Codex verifier on a PR head an earlier verifier session already took (running or not): the same pass
     # again, refused with that session's link before the running-twin refusal, which names no link (#2987)
     again = bool(head and label and reviews(role) and "codex" in harness)
-    if again and (first := earlier_verifier_session(og, label, head)):
+    if again and (first := earlier_verifier_session(og, label, head, harness=harness)):
         raise Fail(second_pass_refusal(og, label, head, first))
     if kind in TWIN_ROLES and held and (twin := running_twin(og, held, kind)):
         raise Fail(
@@ -7327,7 +7992,12 @@ def start(
     # Omnigent refuses a sibling with a title an earlier child holds, archived or not, abandoned
     # here or left by an earlier run: each refusal and each abandon moves to the next <title>-r<n>.
     n = 0
-    for _ in range(attempts):
+    for attempt in range(attempts):
+        if attempt:  # the host that just missed a brief takes no second session while it is over capacity (#4778)
+            try:
+                wait_for_room(og, target, where, cloud)
+            except Fail as e:
+                raise failed("start failed: " + "; ".join([*reasons, str(e)])) from e
         # ponytail: whole seconds of the server's clock against this host's; a skewed server
         # misses the match and fails as before. Upgrade: an idempotency key, once Omnigent has one.
         began, found = int(time.time()), None
@@ -7386,7 +8056,7 @@ def start(
             print(f"session {sid} is titled {name}", file=sys.stderr)
         # two starts within one second both passed the check above: the earlier-created session keeps the head,
         # the other is abandoned (#2987)
-        if again and (first := earlier_verifier_session(og, label, head, own=sid)):
+        if again and (first := earlier_verifier_session(og, label, head, own=sid, harness=harness)):
             abandon(sid)
             raise failed(second_pass_refusal(og, label, head, first))
         try:
@@ -7425,7 +8095,7 @@ def start(
                     "no harness config (it runs in the cloud or on another host, not readable from here)"
                 )
             how = (
-                "Pass --model with an id that carries its effort (gemini-4-hydrogen-medium)"
+                "Pass --model with an id that carries its effort (gemini-helium-medium)"
                 if harness in (AGY_HARNESS, AGY_CLOUD_HARNESS)
                 else "Pass --effort"
             )
@@ -7438,7 +8108,7 @@ def start(
         # of its tree, which is not the lead when the lead was started under another session
         link = f"OMNIGENT_SESSION_LINK={og.base}/c/{sid}\n" if top_level and not pr else ""
         # a lead's signature carries its session (`Impl: <signature> · Session: <link>`), so the one line it copies into
-        # its PR body names the session behind the PR (#2825); `gatekeeper check session` fails a PR that lacks it
+        # its PR body names the session behind the PR (#2825), a convention nothing gates on (#4679)
         named = f" · Session: {og.base}/c/{sid}" if link else ""
         full = f"AGENT_SIGNATURE={sig}{named}\n" + link + body
         text = message(full)
@@ -7846,7 +8516,59 @@ def wait(
                 + " (its own mutation, or another edit in that tree since it started)"
                 + f"\nreport: {report}"
             )
+    # the repository is read only for a session that names a claude/ branch: one with none has no side branch
+    if (
+        pr
+        and str(info.get("git_branch") or "").startswith("claude/")
+        and (line := side_branch(info, pr, repo_of(info)))
+    ):
+        print(f"session {sid}: {line}", file=sys.stderr)
     return str(report)
+
+
+def side_branch(info: dict, pr: int, repo: str) -> str:
+    """The warning a cloud worker's report on PR ``pr`` of ``repo`` gets when the ``claude/…`` branch its session pushed
+    (its record's ``git_branch``) is not the PR's head branch and holds commits the head lacks: a cloud session pushes
+    only to ``claude/*``, so on a PR whose head is ``loop/…`` or ``fix/…`` its fix round lands beside the PR and the
+    head never moves, and a lead waiting on the head waits for nothing (#4392). It names the branch, its tip, the head
+    and the fast-forward (or, where they diverged, the merge). ``""`` when the session names no ``claude/`` branch, the
+    branch is the head, it pushed nothing new or is gone; a read that fails is said, never an error."""
+    branch = str(info.get("git_branch") or "")
+    if not branch.startswith("claude/"):
+        return ""
+    try:
+        pull = json.loads(gh("api", f"repos/{repo}/pulls/{pr}"))
+        head_ref, head_sha = str(pull["head"]["ref"]), str(pull["head"]["sha"])
+        if head_ref == branch:
+            return ""
+        try:
+            tip = str(json.loads(gh("api", f"repos/{repo}/branches/{branch}"))["commit"]["sha"])
+        except Fail as e:
+            if "404" in str(e) or "Not Found" in str(e) or "Branch not found" in str(e):
+                return ""  # never pushed, or already deleted
+            raise
+        if tip == head_sha:
+            return ""
+        status = json.loads(gh("api", f"repos/{repo}/compare/{head_sha}...{tip}")).get("status")
+    except (Fail, ValueError, KeyError, TypeError) as e:
+        return (
+            f"warning: whether its branch {branch} moved PR #{pr}'s head was not read"
+            f" ({' '.join(str(e).split())[:200]}): check that the PR's head holds its commits"
+        )
+    if status in ("identical", "behind"):
+        return ""  # the head already holds every commit of the branch
+    said = (
+        f"WARNING: it pushed {branch} at {tip[:12]}, but PR #{pr}'s head branch is {head_ref}, still at"
+        f" {head_sha[:12]}: the PR did not move, since a cloud session pushes only to claude/* branches."
+    )
+    fix = (
+        f" It fast-forwards: `gh api -X PATCH repos/{repo}/git/refs/heads/{head_ref} -f sha={tip}`."
+        if status == "ahead"
+        else f" It does not fast-forward ({status}): merge origin/{branch} into {head_ref} and push."
+    )
+    return (
+        said + fix + " A PR whose fix rounds run in the cloud does best on a claude/… head branch."
+    )
 
 
 def recovery(error: str, items: list[dict], code: str = "") -> str | None:
@@ -9037,6 +9759,46 @@ def pr_linked_issues(pr: dict, repo: str) -> set[int]:
     return found
 
 
+# a closing keyword GitHub honours, and `Implements`, the loop's link for an issue left open for its sign-off
+CLOSING_WORD = r"(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|implements)"
+
+
+def pr_builds(events: list[dict], repo: str, n: int) -> bool:
+    """Whether issue ``n``'s REST timeline ``events`` show a PR of ``repo`` building it (#4431): an open PR, a draft
+    too, that references it (as an open PR's `#n` anywhere counts for the listing, ``pr_linked_issues``), a merged PR
+    whose title or body closes it with a closing keyword or `Implements` (the issue stays open for its sign-off after
+    the build merged), or a PR linked by hand in GitHub's Development panel (`connected`, until `disconnected`), which
+    no text names. A merged PR that only mentions it (`Found while #n`) or a closed unmerged one builds nothing."""
+    closes = re.compile(
+        rf"\b{CLOSING_WORD}:?\s+(?:(?:{re.escape(repo)}|{re.escape(repo.rsplit('/', 1)[-1])})?#|"
+        rf"https://github\.com/{re.escape(repo)}/issues/){n}\b",
+        re.IGNORECASE,
+    )
+    connected = 0
+    for event in events:
+        kind = event.get("event")
+        if kind == "connected":
+            connected += 1
+        elif kind == "disconnected":
+            connected = max(0, connected - 1)
+        if kind != "cross-referenced":
+            continue
+        source = (event.get("source") or {}).get("issue") or {}
+        pull = source.get("pull_request")
+        if not pull:
+            continue
+        home = str((source.get("repository") or {}).get("full_name") or repo)
+        if home.lower() != repo.lower():
+            continue
+        if source.get("state") == "open":
+            return True
+        if pull.get("merged_at") and closes.search(
+            f"{source.get('title') or ''}\n{source.get('body') or ''}"
+        ):
+            return True
+    return connected > 0
+
+
 def nightly_reds(
     repo: str, memo: dict, *, issues: list[dict] | None = None
 ) -> list[tuple[str, str]]:
@@ -9075,13 +9837,17 @@ def reaches(sid: str, ids: set[str], by_id: dict[str, dict]) -> bool:
 
 
 # the session a gatekeeper record names, in its folded details: `Session: <server>/c/<32-hex id>`
-RECORD_SESSION = re.compile(r"^Session:[ \t]*\S*/c/([0-9a-f]{32})(?![0-9A-Za-z_-])", re.MULTILINE)
+RECORD_SESSION = re.compile(
+    r"^Session:[ \t]*(\S*?)/c/([0-9a-f]{32})(?![0-9A-Za-z_-])", re.MULTILINE
+)
 
 
-def record_sessions(comments: list[dict]) -> set[str]:
-    """The session ids an issue's REST ``comments`` name as its owner's mark (#3970): the newest `Approved: spec`
-    record's, and the standing claim's (the last `Assigned:` or `Handover:` record, which a later `Released:` ends).
-    A record written outside Omnigent names no session, so it marks no one."""
+def record_marks(comments: list[dict]) -> tuple[bool, list[tuple[str, str]]]:
+    """What an issue's REST ``comments`` say of who owns it (#3970, #4721): whether a standing claim is active (the
+    last `Assigned:` or `Handover:` record, which a later `Released:` ends), and the ``(server origin, session id)``
+    each of the newest `Approved: spec` record and the standing claim names, the origin without a trailing slash
+    (empty when the link has none). A record written outside Omnigent names no session, so it marks no one, but an
+    active claim still holds the issue."""
     approval = claim = ""
     for comment in comments:
         body = str(comment.get("body") or "")
@@ -9092,7 +9858,15 @@ def record_sessions(comments: list[dict]) -> set[str]:
             claim = body
         elif first.startswith("Released: @"):
             claim = ""
-    return {m[1] for m in (RECORD_SESSION.search(b) for b in (approval, claim)) if m}
+    marks = [
+        (m[1].rstrip("/"), m[2]) for m in (RECORD_SESSION.search(b) for b in (approval, claim)) if m
+    ]
+    return bool(claim), marks
+
+
+def record_sessions(comments: list[dict]) -> set[str]:
+    """The session ids an issue's REST ``comments`` name as its owner's mark (``record_marks``), on any server."""
+    return {sid for _, sid in record_marks(comments)[1]}
 
 
 def approved_specs(
@@ -9104,11 +9878,13 @@ def approved_specs(
     active_issues: set[int] | frozenset[int] = frozenset(),
     builds: Callable[[dict], bool] = lambda row: True,
     owned: Callable[[int], bool] = lambda n: False,
+    built: Callable[[int], bool] = lambda n: False,
 ) -> list[tuple[str, str]]:
     """``(id, line)`` for each open issue of ``repo`` carrying ``APPROVED_SPEC_LABEL`` that the loop may build
     (``builds``, given the issue's REST row) with no open PR that closes or names it and no active lead on it, once
     per issue (#3195, #3824), and none whose spec approval or claim a registered lead's session recorded (``owned``,
-    asked only of an issue about to be raised, #3970). ``memo['told']`` keeps the issue numbers already raised while they stay open, approved and
+    asked only of an issue about to be raised, #3970), nor one a PR builds that the open listing misses (``built``: a
+    merged PR that closes it, an open draft linked by hand, asked last, #4431). ``memo['told']`` keeps the issue numbers already raised while they stay open, approved and
     unworked; an issue that closes, loses the label or goes in progress leaves it, so it is raised again only once its
     state changes. ``memo['others']`` is the approved issues ``builds`` refused, for the caller's digest line, and ``memo['raises']``
     counts the repo's raises, for fresh event ids. The line
@@ -9120,6 +9896,7 @@ def approved_specs(
         if not row.get("pull_request")
         and APPROVED_SPEC_LABEL in issue_labels(row)
         and not is_epic_container(row)
+        and HOLD_LABEL not in {lbl.lower() for lbl in issue_labels(row)}
     ]
     mine = sorted(row["number"] for row in approved if builds(row))
     memo["others"] = sorted({row["number"] for row in approved} - set(mine))
@@ -9139,7 +9916,7 @@ def approved_specs(
     told -= linked
     events: list[tuple[str, str]] = []
     for n in mine:
-        if n in told or n in linked or n in active_issues or owned(n):
+        if n in told or n in linked or n in active_issues or owned(n) or built(n):
             continue
         told.add(n)
         # a raise after the issue's state changed (a build stopped, a label put back, a close and reopen) needs an id no
@@ -9206,7 +9983,7 @@ def wait_note(memo: dict, comment: dict) -> None:
         waits[pr[1]] = {"what": found["what"], "deadline": found["deadline"]}
 
 
-# a claim record's `Session: <link>` details line, which gatekeeper's `check build` writes (#2324)
+# a claim record's `Session: <link>` details line, which engineering-loop's `loop.py claim` writes (#2324, #4679)
 SESSION_LINE = re.compile(r"^Session: (\S+)[ \t]*$", re.MULTILINE)
 SESSION_FIELD = "Session"  # the account's issue field naming the session that holds an issue
 SESSION_FIELD_TRIES = 3  # reads and writes of one issue's field before the supervisor leaves it
@@ -9228,8 +10005,8 @@ def session_note(memo: dict, comment: dict) -> None:
 
 def session_field_round(repo: str, memo: dict) -> str | None:
     """Set each issue's ``Session`` field to the link its claim record names (``session_note``) when the field is empty
-    or differs, through gatekeeper's own ``issue_field`` and ``set_issue_field`` (GraphQL), which a cloud session's
-    claim cannot call: the host is where this runs, and the field is the account's, so no repo states anything. One
+    or differs, through the gatekeeper's GitHub adapter's ``issue_field`` and ``set_issue_field`` (GraphQL), which a
+    cloud session's claim cannot call: the host is where this runs, and the field is the account's, so no repo states anything. One
     REST read of the issue first, which skips a field already equal and a pull request (no field). An account without
     the field is said once and asked no more this run; a failed read or write is tried ``SESSION_FIELD_TRIES`` times
     over the next polls. Returns the one note to log, else None; a rate limit raises with every record kept."""
@@ -9247,11 +10024,11 @@ def session_field_round(repo: str, memo: dict) -> str | None:
             ]
             if "pull_request" not in data and item["link"] not in have:
                 with environ_set(GH_REPO=repo):  # gatekeeper's calls fill {owner}/{repo} from it
-                    field, node = gk.issue_field(int(number), SESSION_FIELD)
+                    field, node = gk.github.issue_field(int(number), SESSION_FIELD)
                     if field is None:
                         memo["fieldless"] = True
                         return f"{repo}: the account has no `{SESSION_FIELD}` issue field, so none is set"
-                    gk.set_issue_field(node, field, item["link"])
+                    gk.github.set_issue_field(node, field, item["link"])
         except RateLimited:
             raise
         except Exception as e:  # noqa: BLE001 - tried again at the next poll, up to SESSION_FIELD_TRIES
@@ -9411,7 +10188,7 @@ def queue_alarms(repo: str, memo: dict, now: float | None = None) -> list[tuple[
     return said
 
 
-# a PR's `Waiting on: <what>` record (gatekeeper's `record waiting`, #2501), its `Deadline:` and `Cleared:` lines folded under it
+# a PR's `Waiting on: <what>` record (engineering-loop's `loop.py record waiting`, #2501), its `Deadline:` and `Cleared:` lines folded under it
 WAIT_DEADLINE = re.compile(r"^Deadline: (\S+)[ \t]*$", re.MULTILINE)
 WAIT_CLEARED = re.compile(r"^Cleared: \S+", re.MULTILINE)
 
@@ -9445,7 +10222,7 @@ def wait_last(comments: list) -> dict | None:
     return None
 
 
-# a PR's `Owner: <the lead's session link>` record, which gatekeeper's `check build` writes (#2494)
+# a PR's `Owner: <the lead's session link>` record, which engineering-loop's `loop.py claim --pr` writes (#2494)
 OWNER_LINK = re.compile(r"^Owner: \S*/c/([\w-]+)[ \t]*$")
 
 
@@ -9810,8 +10587,33 @@ def require_budget(brief: str) -> None:
         )
 
 
+SELF_WORKTREE_NOTE = """Self-worktree (zero-SSH start): this session starts in the main checkout at {workspace}, whose HEAD may
+differ from `Reviewed head:` {head}. Do not review or run anything there, and leave it as you found it. First run
+`git -C {workspace} fetch -q origin` if {head} is missing, then `git -C {workspace} worktree add --detach
+"$(mktemp -d)/verify" {head}`, and run every check inside that worktree. When done, remove it with
+`git -C {workspace} worktree remove --force <that path>`.
+
+"""
+
+
+def self_worktree_brief(brief: str, workspace: Path) -> str:
+    """``brief`` with SELF_WORKTREE_NOTE before it, naming its `Reviewed head:`; unchanged when it names none or
+    already carries the note (a resent start), since the note is the verifier's only way to a clean tree."""
+    if not (m := re.search(r"^- Reviewed head: ([0-9a-f]{7,40})\s*$", brief, re.MULTILINE)):
+        return brief
+    if "Self-worktree (zero-SSH start)" in brief:
+        return brief
+    return SELF_WORKTREE_NOTE.format(workspace=workspace, head=m[1]) + brief
+
+
 def refuse_stale_workspace(
-    og: Omnigent, brief: str, workspace: Path, remote: bool, host_id: str, pr: int | None = None
+    og: Omnigent,
+    brief: str,
+    workspace: Path,
+    remote: bool,
+    host_id: str,
+    pr: int | None = None,
+    self_worktree: bool = False,
 ) -> None:
     """A verifier's brief names the head it reviews (``- Reviewed head: <sha>``): refuse, before any
     session exists, a ``workspace`` whose HEAD is another commit, since the verifier would review
@@ -9821,6 +10623,10 @@ def refuse_stale_workspace(
     if not (m := re.search(r"^- Reviewed head: ([0-9a-f]{7,40})\s*$", brief, re.MULTILINE)):
         return
     if re.search(r"^- Worktree: ", brief, re.MULTILINE):
+        return
+    if (
+        self_worktree
+    ):  # the verifier makes its own detached worktree at the head (SELF_WORKTREE_NOTE)
         return
     want, have, why = m[1], "", ""
     if remote:
@@ -10114,25 +10920,43 @@ def pr_head_sha(ref: str) -> str:
     return out if re.fullmatch(r"[0-9a-f]{40}", out) else ""
 
 
-def second_pass_refusal(og: Omnigent, label: str, head: str, first: str) -> str:
-    """Why a Codex verifier start on PR ``label`` at ``head`` is refused: session ``first`` already took that head."""
+def second_pass_refusal(og: Omnigent, label: str, head: str, first: dict) -> str:
+    """Why a Codex verifier start on PR ``label`` at ``head`` is refused: session ``first`` already took that head,
+    named with the harness it ran."""
+    ran = harness_of_session(first)
+    again = f"a second {ran} pass" if ran else "a second pass (its harness unknown)"
     return (
-        f"PR {label} head {head[:12]} already has a verifier session, {og.base}/c/{first}: a second Codex"
-        " pass on an unchanged head repeats it. Read that session's report, push a fix and verify the new"
+        f"PR {label} head {head[:12]} already has a verifier session, {og.base}/c/{first.get('id')}: {again}"
+        " on an unchanged head repeats it. Read that session's report, push a fix and verify the new"
         " head, or start the verifier on another harness (--harness)"
     )
 
 
-def earlier_verifier_session(og: Omnigent, label: str, head: str, own: str = "") -> str:
-    """The id of the first verifier session, archived or not, labelled ``PR_LABEL`` ``label`` and ``HEAD_LABEL``
-    ``head``, else empty (#2987). A second Codex pass on an unchanged head repeats the first, and the review comment
-    the other guard reads may not be posted yet, or ever. Sessions that can't be listed are none known."""
+def briefed(og: Omnigent, sid: str) -> bool:
+    """Whether session ``sid`` started: its history holds an item past the opening ``resource_event`` (an ``error``
+    item, a runner that failed to launch, is no start), as ``started_late`` judges it. A history that can't be read
+    counts as started, so the guard that asks fails closed."""
+    try:
+        return any(i.get("type") not in ("resource_event", "error") for i in og.first_items(sid, 5))
+    except Exception:  # noqa: BLE001 - unread: counted as a pass
+        return True
+
+
+def earlier_verifier_session(
+    og: Omnigent, label: str, head: str, own: str = "", harness: str = ""
+) -> dict:
+    """The first verifier session, archived or not, labelled ``PR_LABEL`` ``label`` and ``HEAD_LABEL`` ``head``, else
+    {} (#2987). A second Codex pass on an unchanged head repeats the first, and the review comment the other guard
+    reads may not be posted yet, or ever. With ``harness``, a session known to run on another harness is no earlier
+    pass: a cross-family pass may follow a same-family fallback on one head (#4566); a session whose harness can't be
+    read still counts. An archived session that never got its brief (``briefed``) ran no pass (#4778); a live one
+    still counts, since its start may be briefing it now. Sessions that can't be listed are none known."""
     try:
         page = og.call(
             "GET", "/v1/sessions?kind=any&include_archived=true&include_side_chats=true&limit=1000"
         )
     except Exception:  # noqa: BLE001 - unread: no earlier session known
-        return ""
+        return {}
     found = [
         s
         for s in page.get("data", [])
@@ -10140,10 +10964,18 @@ def earlier_verifier_session(og: Omnigent, label: str, head: str, own: str = "")
         and label in label_refs(labels.get(PR_LABEL, ""))
         and labels.get(HEAD_LABEL) == head
         and str(s.get("status")) not in FAILED_STATUSES
+        and (not harness or harness_of_session(s) in ("", harness_for(harness)))
     ]
     found.sort(key=lambda s: (str(s.get("created_at") or ""), str(s.get("id"))))
-    # with ``own`` (a session this start just made): the first one named is another only when it came before it
-    return str(found[0].get("id")) if found and found[0].get("id") != own else ""
+    for s in found:
+        # with ``own`` (a session this start just made, not briefed yet): one named is another only when it came first
+        if s.get("id") == own:
+            return {}
+        # ponytail: an unbriefed live session is a start in flight, so creation order arbitrates two starts as before;
+        # one whose archive failed blocks the head until reaped. Upgrade: a server-side claim on the head.
+        if not s.get("archived") or briefed(og, str(s.get("id"))):
+            return s
+    return {}
 
 
 def running_twin(og: Omnigent, label: str, role: str) -> str:
@@ -10169,8 +11001,9 @@ def running_twin(og: Omnigent, label: str, role: str) -> str:
 # a line that is itself an owner question or a wait on the owner's card: the line's own words, never a quoted (``>``) or
 # bullet (``-``) line, and never a bare mention (``USER NEEDED`` takes its colon, as the others do)
 OWNER_ASK = re.compile(
-    r"[\s*_#]*(?:(?:USER NEEDED|needs?[ -]owner|question for the owner)\s*:|"
-    r"waiting on (?:a|the|an|its|your) (?:owner )?card\b)",
+    r"[\s*_#]*(?:STILL WORKING\s*:\s*)?(?:(?:USER NEEDED|needs?[ -]owner|question for the owner)\s*:|"
+    r"waiting on (?:a|the|an|its|your) (?:owner )?card\b|"
+    r"waiting on (?:the )?owner'?s card\b|waits on card\s+" + CARD_ID + r")",
     re.IGNORECASE,
 )
 
@@ -10181,14 +11014,30 @@ def asks_owner(text: str) -> bool:
 
 
 def waits_on_card(og: Omnigent, sid: str, text: str) -> bool:
-    """Whether a turn end ``text`` of ``sid`` waits on an open owner card: ``og`` (the supervisor's ``Uncarded``, which
-    takes cards out of ``info``) kept one it read, and the end asks the owner. A message whose first line opens ``DONE`` is
-    no wait, though it mentions the owner."""
+    """Whether a turn end ``text`` of ``sid`` waits on an open owner card (a first line opening ``DONE`` is no wait,
+    though it mentions the owner). ``og`` is the supervisor's ``Uncarded``, which takes cards out of ``info``. It
+    waits when the text names a ``question_<id>`` open on any session ``og`` has read or up ``sid``'s parent and
+    creator chain (``named_card_open``), with or without owner wording, or when the end asks the owner (``OWNER_ASK``)
+    and ``sid`` or any session above it holds an open card: a lead parked on the card its manager posted for it has
+    none of its own (#4661)."""
     first = next((x for x in text.splitlines() if x.strip()), "")
-    return (
-        bool(getattr(og, "cards", {}).get(sid))
-        and not ENDING_DONE.match(first)
-        and asks_owner(text)
+    if ENDING_DONE.match(first):
+        return False
+    named = set(re.findall(rf"\b{CARD_ID}[A-Za-z0-9_-]+", text))
+    asks = asks_owner(text)
+    if not named and not asks:
+        return False
+    kept = [e for held in getattr(og, "cards", {}).values() for e in held]
+    if named and any(str(e.get("elicitation_id") or "") in named for e in kept):
+        return True
+    try:
+        info = og.info(sid)
+        if named and named_card_open(og, sid, info, text):
+            return True
+    except Fail:
+        return False
+    return asks and (
+        bool(getattr(og, "cards", {}).get(sid)) or named_card_open(og, sid, info, "", any_card=True)
     )
 
 
@@ -11483,8 +12332,9 @@ def apply_verifier_harness(
             if cloud_agy_route(os.environ) != "same machine":
                 raise Fail(
                     "--harness agy cannot start from a cloud VM without an agy login: it has no Omnigent"
-                    " server route to drive agy. Put the login in the environment ($AGY_OAUTH_JSON) to run"
-                    " cloud_verifier.py's agy pass in this VM, or have the coordinator start the verifier on a host"
+                    " server route to drive agy. Opt the environment in to agy proxy auth (`agy_proxy_auth: true` in"
+                    " .claude/claude-cloud-environment.json, #4655) to run cloud_verifier.py's agy pass in this VM,"
+                    " or have the coordinator start the verifier on a host"
                     " with an Omnigent server route (--harness agy --host <name>); use"
                     " --harness claude only if it says agy can't run (#2572)"
                 )
@@ -12183,12 +13033,13 @@ def login_watch(
                     why = str(json.loads(done.stdout).get("reason") or "")
                 except (ValueError, AttributeError):
                     why = ""
-                if done.returncode == 2 and re.search(r"(?i)http[_ ]?5\d\d(?!\d)", why):
-                    # a 5xx is the server or its proxy failing, not the login refused (#3254): no
-                    # alert, keep the last state, look again soon
+                if done.returncode == 2 and UNREACHABLE.search(why):
+                    # a 5xx is the server or its proxy failing (#3254), and a network error is a refresh
+                    # that never reached it (#4468): neither is the login refused, so no alert, keep the
+                    # last state, look again soon
                     note(
                         "login-cli",
-                        f"the Omnigent server of {server} is unavailable ({why[:80]}); retrying",
+                        f"the Omnigent server of {server} is unavailable or unreachable ({why[:80]}); retrying",
                     )
                     memo["checked_at"] = now - LOGIN_POLL + LOGIN_RETRY
                 else:
@@ -12628,6 +13479,10 @@ def wait_of(text: str, at: float | None = None) -> str:
     text = text[start:]  # what the turn's own STILL WORKING says, not an earlier quote
     if len(ids := named_of(text)) == 1:  # a child's id anywhere in the wait, not only after "on"
         return ids[0]
+    if m := CARD_REF.search(text):
+        return (
+            f"card {m.group(1)}"  # an Omnigent card id: the lead waits on the owner, not a session
+        )
     if m := WAIT.search(text):
         return m.group(1) if m.group(1) == "CI" else m.group(1).lower()
     if m := NAMED.search(text):
@@ -12642,7 +13497,7 @@ def named_of(text: str) -> list[str]:
     if start < 0:
         return []
     para = re.split(r"\n\s*\n", text[start:], maxsplit=1)[0]
-    return list(dict.fromkeys(re.findall(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", para)))
+    return list(dict.fromkeys(re.findall(r"(?<![0-9A-Za-z_])[0-9a-f]{32}(?![0-9A-Za-z_])", para)))
 
 
 def report_head(text: str) -> str:
@@ -13294,6 +14149,54 @@ def write_heartbeat(
     os.replace(tmp, path)
 
 
+HEARTBEAT_REFRESH_SECONDS = 60.0  # how often a tick in progress rewrites the heartbeat (#4410)
+HEARTBEAT_TICK_CAP_SECONDS = 1800.0  # a tick past this is wedged: its beat goes stale (#4410)
+
+
+class Pulse:
+    """Keeps ``registry``'s heartbeat fresh through a slow poll (#4410): a sweep such as ``queue-rejects`` reading a
+    week of job logs can run 6-20 minutes in one tick, past the stale limit, though the supervisor works. The loop
+    calls ``beat`` at the top of each tick and ``rest`` before its sleep; a daemon thread rewrites the heartbeat every
+    ``HEARTBEAT_REFRESH_SECONDS`` while a tick runs and is under ``HEARTBEAT_TICK_CAP_SECONDS`` old, so a wedged tick
+    still reads stale; it ends at a wake that finds the loop resting and the next ``beat`` starts another, so a loop
+    that stopped polling (a test's, or one that raised) leaves no thread behind.
+    It waits on an Event, never ``time.sleep``, which is the loop's own. One lock serializes every write, since the
+    thread and the loop share the temp file's name."""
+
+    def __init__(self, registry: Path, poll_seconds: float = POLL_SECONDS) -> None:
+        self.registry, self.poll_seconds = registry, poll_seconds
+        self.lock = threading.Lock()
+        self.sha: str | None = None
+        self.ticking: float | None = None  # monotonic start of the tick in progress
+        self.thread: threading.Thread | None = None
+
+    def beat(self, script_sha: str | None) -> None:
+        """A tick starts: write the heartbeat (an OSError is the caller's to log) and let the thread refresh it."""
+        with self.lock:
+            self.sha, self.ticking = script_sha, time.monotonic()
+            # the thread that ends clears it under this lock, so a dying one is never kept
+            if self.thread is None:
+                self.thread = threading.Thread(target=self.run, name="heartbeat", daemon=True)
+                self.thread.start()
+            write_heartbeat(self.registry, script_sha, self.poll_seconds)
+
+    def rest(self) -> None:
+        """The tick ended: the next one beats within a poll, so the thread refreshes nothing meanwhile."""
+        with self.lock:
+            self.ticking = None
+
+    def run(self) -> None:
+        while not threading.Event().wait(HEARTBEAT_REFRESH_SECONDS):
+            with self.lock:
+                if self.ticking is None:
+                    self.thread = None
+                    return
+                if time.monotonic() - self.ticking > HEARTBEAT_TICK_CAP_SECONDS:
+                    continue
+                with contextlib.suppress(OSError):  # the loop's next beat logs a write that fails
+                    write_heartbeat(self.registry, self.sha, self.poll_seconds)
+
+
 def heartbeat_problem(registry: Path, now: float | None = None) -> str | None:
     """Why no live supervisor polls ``registry`` (None when one does): the heartbeat file is missing or unreadable, or
     it is stale: its ``written_at`` is older than
@@ -13373,6 +14276,19 @@ def loop_config_loads(_: Path) -> None:
         raise Fail(f"loop config: {e}") from None
 
 
+def stalled_limit(workspace: str) -> list[str]:
+    """The `--stalled-after-hours` flag for `check stalled` in ``workspace``: the loop config's
+    ``workflow.stalled_after_hours`` (#4755), which the gatekeeper never reads itself; none where it is unset or the
+    config does not load, so the gatekeeper keeps its own default."""
+    try:
+        hours, _ = LOOP_CONFIG.load_config(checkout_root(workspace) or None).value(
+            "workflow", "stalled_after_hours"
+        )
+    except LOOP_CONFIG.ConfigError:
+        return []
+    return ["--stalled-after-hours", str(hours)] if isinstance(hours, int) else []
+
+
 class Sweep:
     """One `check stalled` run in the checkout at ``workspace``, through the installed gatekeeper (``installed``,
     outside the checkout, so it judges by the base's code and policy), started detached so the supervisor's poll goes
@@ -13386,7 +14302,8 @@ class Sweep:
         self.out = tempfile.TemporaryFile()  # noqa: SIM115 - outlives this call: closed by output or stop
         try:
             self.proc = subprocess.Popen(
-                ["uv", "run", "-q", "--script", str(folder / "gatekeeper.py"), "check", "stalled"],
+                ["uv", "run", "-q", "--script", str(folder / "gatekeeper.py"), "check", "stalled"]
+                + stalled_limit(workspace),
                 cwd=workspace,
                 stdin=subprocess.DEVNULL,
                 stdout=self.out,
@@ -13736,13 +14653,20 @@ def supervise_registry(
             {"id": eid, "session": sid, "route": to, "line": line, "why": why, "at": at}
         )
 
+    def archived_since(sid: str) -> bool:
+        try:
+            return bool(og.info(sid).get("archived"))
+        except Exception:  # noqa: BLE001 - unreadable: report the failure as before
+            return False
+
     def act_on(eid: str, sends: list[tuple[str, str, str]]) -> list[str]:
         """Relay each ``(session, action, text)`` of ``sends`` as an intent: all of them in the
         state before the first send (the caller has counted their budgets), so a crash between
         two sends leaves each unsent one for ``recover``; each marked done after its send. Once a
         send fails, the chief of staff is told, and nothing sends it again. Returns each intent's
         status after its send: ``done`` (accepted), ``offline`` (not made: nothing queued, nobody
-        told) or ``failed`` (the chief of staff was told)."""
+        told), ``skipped`` (the session is archived: nothing sent, nobody told, #4519) or ``failed``
+        (the chief of staff was told)."""
         intents = []
         for sid, action, text in sends:
             intent = {"id": f"{action}:{sid}:{eid}", "session": sid, "action": action}
@@ -13755,10 +14679,24 @@ def supervise_registry(
         for intent in intents:
             sid, action, text = intent["session"], intent["action"], intent["text"]
             try:
-                if prompts_of(og.info(sid)):  # the text would wait unread behind it
+                sinfo = og.info(sid)
+                if action != "dequeued" and sinfo.get("archived"):
+                    # a manager closed it on purpose: no tell, no [act] alert inviting a reopen (#4519)
+                    intent["status"] = "skipped"
+                    print(stamp(f"{intent['id']}: not sent, session is archived"), flush=True)
+                    save(strict=False)
+                    continue
+                if prompts_of(sinfo):  # the text would wait unread behind it
                     raise Fail("it waits on a prompt, which the supervisor never answers")
                 # a dequeue reaches an archived lead too: unarchived, it resumes with its history
-                relay(og, sid, text, ACTION_SECONDS, unarchive=action == "dequeued")
+                relay(
+                    og,
+                    sid,
+                    text,
+                    ACTION_SECONDS,
+                    unarchive=action == "dequeued",
+                    exclude=(notify,) if notify else (),
+                )
             except (Queued, SentUnconfirmed):
                 pass  # held behind a prompt or question, or out and unconfirmed: it lands or landed
             except HostOffline as e:  # nothing sent: whoever raised the event sends it again
@@ -13768,6 +14706,11 @@ def supervise_registry(
                     flush=True,
                 )
             except Exception as e:  # noqa: BLE001 - never fatal; the chief of staff is told
+                if action != "dequeued" and isinstance(e, Gone) and archived_since(sid):
+                    intent["status"] = "skipped"  # archived between the check and the send
+                    print(stamp(f"{intent['id']}: not sent, session is archived"), flush=True)
+                    save(strict=False)
+                    continue
                 intent["status"] = "failed"
                 head = f"{sid} {state['leads'].get(sid, {}).get('title') or ''}".rstrip()
                 line = f"{head}: the supervisor's {action} was not delivered: {reason(e)}"
@@ -14038,7 +14981,9 @@ def supervise_registry(
             "supervisor": notify if waits_on(parsed, lead, notify, bool(lead_ev)) else "",
             # the owner's open card on the supervisor or above it: the wait is on that answer (#2755)
             "supervisor_carded": bool(
-                notify and waits_on(parsed, lead, notify, bool(lead_ev)) and card_above(og, notify)
+                notify
+                and waits_on(parsed, lead, notify, bool(lead_ev))
+                and supervisor_card_holds(og, notify, parsed or "", bool(lead.get("leads")))
             ),
             # a subagent's end re-invokes no cloud session (#1753): read only for a wait that names one
             "cloud": bool(SUBAGENT_WAIT.search(parsed or "")) and cloud_session(og, info),
@@ -14917,6 +15862,7 @@ def supervise_registry(
                         active_issues=active_lead_issues(repo),
                         builds=loop_builds(),
                         owned=lead_owned(repo),
+                        built=pr_built(repo),
                     ):
                         say(line, sid, eid, "approved-spec")
                     others = memo.get("others") or []
@@ -14983,23 +15929,29 @@ def supervise_registry(
         return found
 
     def lead_owned(repo: str) -> Callable[[int], bool]:
-        """Whether issue ``n`` of ``repo`` is an active lead's by its records (#3970): the session its newest spec
-        approval or its standing claim names (``record_sessions``) is a lead of ``active_leads`` or in one's tree. A
-        lead can approve an issue it queued before its report names it, so the report alone misses it. Asked only of
-        an issue about to be raised, its comments read with their ETag; the session listing is read once a poll,
-        only for a session that is not itself a lead. With no active lead nothing is read, since no record can name
-        one. An issue whose records or listing can't be read waits for a later poll, logged, so the watch still raises
-        the rest and never raises an issue its lead may hold."""
+        """Whether issue ``n`` of ``repo`` is owned by its records (#3970, #4721), so it is not raised: a standing claim
+        (`Assigned:` or `Handover:` not ended by a `Released:`) holds it, even naming no session or a foreign
+        server's, with no local lead; so does a `Session:` link of the newest spec approval or the claim on another
+        Omnigent server than this one's, which this supervisor can't read. A session on this server holds it when it
+        is a lead of ``active_leads`` or in one's tree. A lead can approve an issue it queued before its report names
+        it, so the report alone misses it. Asked only of an issue about to be raised, its comments read with their
+        ETag; the session listing is read once a poll, only for a local session that is not itself a lead. An issue
+        whose records or listing can't be read waits for a later poll, logged, so the watch still raises the rest
+        and never raises an issue its owner may hold."""
         leads = set(active_leads())
-        if not leads:
-            return lambda n: False
+        here = og.base.rstrip("/")
         listing: list[dict[str, dict] | Exception] = []  # once per poll, a failure too
 
         def owned(n: int) -> bool:
             try:
-                named = record_sessions(rest_pages(f"repos/{repo}/issues/{n}/comments"))
-                if not named or named & leads:
-                    return bool(named)
+                claimed, marks = record_marks(rest_pages(f"repos/{repo}/issues/{n}/comments"))
+                if claimed or any(origin and origin != here for origin, _ in marks):
+                    return True
+                named = {sid for _, sid in marks}
+                if not leads or not named:
+                    return False
+                if named & leads:
+                    return True
                 if not listing:
                     try:
                         listing.append({str(s.get("id")): s for s in every_session()})
@@ -15014,7 +15966,7 @@ def supervise_registry(
             except Exception as e:  # noqa: BLE001 - read again at the next PR_STALL_POLL
                 log(
                     ("approved-spec-owner", repo),
-                    f"{repo}: #{n} not raised yet, its lead not read: {reason(e)}",
+                    f"{repo}: #{n} not raised yet, its owner not read: {reason(e)}",
                 )
                 return True
             sessions = listing[0]
@@ -15022,6 +15974,27 @@ def supervise_registry(
             return any(reaches(sid, leads, sessions) for sid in named)
 
         return owned
+
+    def pr_built(repo: str) -> Callable[[int], bool]:
+        """Whether a PR builds issue ``n`` of ``repo`` by its timeline (``pr_builds``, #4431): asked only of an issue about
+        to be raised, read with its ETag. A timeline that can't be read waits for a later poll, logged, as ``owned``
+        does, so the watch never raises an issue a merged or draft PR may hold."""
+
+        def built(n: int) -> bool:
+            try:
+                return pr_builds(
+                    rest_pages(f"repos/{repo}/issues/{n}/timeline?per_page=100"), repo, n
+                )
+            except RateLimited:
+                raise
+            except Exception as e:  # noqa: BLE001 - read again at the next PR_STALL_POLL
+                log(
+                    ("approved-spec-pr", repo),
+                    f"{repo}: #{n} not raised yet, its timeline not read: {reason(e)}",
+                )
+                return True
+
+        return built
 
     def active_lead_issues(repo: str) -> set[int]:
         """Issue numbers in ``repo`` that an active (non-direct, non-archived) lead in the
@@ -15290,7 +16263,7 @@ def supervise_registry(
             hours = (now - last["deadline"]) / 3600
             say(
                 f"{repo}#{pr} has waited on {last['what']} past its deadline ({hours:.0f} h): ask for the go,"
-                f" or clear the record (`record waiting {pr} --clear`)",
+                f" or clear the record (`loop.py record waiting {pr} --clear`)",
                 lead,
                 f"wait-due:{repo}:{pr}:{last['deadline']:.0f}",
                 "wait-due",
@@ -15753,6 +16726,73 @@ def supervise_registry(
                 say(f"{head}: {n['kind']} {n['state']} on {n['branch']}{url}", sid, eid, "news")
             n["pending"] = False
 
+    def land_duties() -> None:
+        """The session housekeeping a ``land`` event asks for, which ``land`` itself no longer starts (#4682): on a
+        ``waiting`` one (the PR is in land's queue) ``own_pr`` adds the PR to its lead's ``PR_LABEL`` list, so a
+        dequeue reaches that lead (``pr_lead``; a PR no lead owns is said and labelled nowhere); on an ``ok`` one (it
+        merged) ``reap --merged --pr`` finishes the PR's kept worker sessions. The PR is the one the event's ``url``
+        names. Each runs once per event ref and state (``state["land_done"]``, on disk with the state, dropped once
+        the ref is gone), however often the ref is read or beats; one that raises, a reap with a finish that failed
+        and one that kept a worker because its PR could not be read are logged once and tried next poll."""
+        done = state.setdefault("land_done", {})
+        live = set(state["events"])
+        for key in [k for k in done if k.rpartition("\0")[0] not in live]:
+            del done[key]
+        sessions: list[list[dict]] = []
+        for at, n in sorted(state["events"].items()):
+            if n["kind"] != "land" or n["state"] not in ("waiting", "ok"):
+                continue
+            key = f"{at}\0{n['state']}"
+            m = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", n.get("url") or "")
+            if key in done or not m:
+                continue
+            repo, pr = m[1], int(m[2])
+            try:
+                if n["state"] == "ok":
+                    lines, failed = reap(
+                        og, [], registry=registry, merged=True, pr=pr_ref(f"{repo}#{pr}")
+                    )
+                    if failed or any(" not read (" in line for line in lines):
+                        # a finish that failed, or a PR whose state was not read, is retried: not done yet
+                        raise Fail("; ".join(lines))
+                    said = f"{repo}#{pr} landed: " + (
+                        "; ".join(lines) or "no worker sessions to finish"
+                    )
+                else:
+                    if not sessions:
+                        sessions.append(every_session())
+                    lead = pr_lead(repo, pr, sessions[0])
+                    said = (
+                        own_pr(og, lead, [f"{repo}#{pr}"])
+                        if lead
+                        else f"{repo}#{pr} queued to land: no lead owns it, labelled nowhere"
+                    )
+            except Exception as e:  # noqa: BLE001 - never fatal; tried again next poll
+                log(key, f"{repo}#{pr}: land event not acted on: {reason(e)}")
+                continue
+            log(key, None)
+            done[key] = time.time()
+            print(stamp(said), flush=True)
+
+    def waiting_on_something(lead: dict) -> bool:
+        """Whether the wait ``lead``'s last turn ended on still holds: ``parked``, an ``until`` time not yet
+        reached, or a ``Waits:`` naming a session that still shows life (``alive``). A wait whose time has
+        passed or whose session ended, or none, holds nothing off."""
+        wait = str(lead.get("wait") or "")
+        if wait == "parked":
+            return True
+        if wait.startswith("until "):
+            try:
+                return time.time() < datetime.fromisoformat(wait.removeprefix("until ")).timestamp()
+            except ValueError:
+                return False
+        for part in wait.split(", "):
+            if re.fullmatch(r"[0-9a-f]{32}", part):
+                with contextlib.suppress(Exception):  # gone or unread: not known to be alive
+                    if alive(part, og.info(part)):
+                        return True
+        return False
+
     def direct_idle(sid: str, lead: dict) -> None:
         """Tell the manager once per idle stretch when a session the supervisor leaves to the owner (``direct``,
         an unspent ``owner_turn``, or one whose last turn end was recorded for the owner) has had no turn and no owner message for ``direct_idle_after`` seconds
@@ -15769,6 +16809,10 @@ def supervise_registry(
             return
         if lead.get("state") not in ("idle", "failed", "blocked"):
             return  # a failure or an approval prompt the owner left is recorded too: the manager hears of it
+        if lead.get("state") == "idle" and waiting_on_something(lead):
+            return  # it ended on a wait that holds (#4303); a failure or prompt after it is still told
+        if lead.get("state") == "idle" and parked_on_card(sid):
+            return  # it ended on its owner's open card: the answer is the next step (#4802)
         msg_at = max(
             (float(i.get("created_at") or 0) for i in items if i.get("type") == "message"),
             default=0.0,
@@ -15829,6 +16873,25 @@ def supervise_registry(
             parts.append(f"{other[:8]}{' ' + title if title else ''}: {state}, last item {at}")
         return f"kin: {'; '.join(parts)}" if parts else ""
 
+    def registry_started(lead: dict) -> list[str]:
+        """The sessions a lead's own ``leads=`` registry lists that it does not follow as leads (a worker or
+        verifier owing a report): sessions it started, whose ends and stalls no follow of their own tracks.
+        Empty when it has no registry or it is unread."""
+        if not lead.get("leads"):
+            return []
+        try:
+            owed = registered(Path(lead["leads"]))[0]
+        except Exception as e:  # noqa: BLE001 - unread: only its kin count
+            log(("leads", lead["leads"]), f"{lead['leads']}: leads registry not read: {reason(e)}")
+            return []
+        return [s for s, owes in owed.items() if not owes[3]]
+
+    def parked_on_card(sid: str) -> bool:
+        """Whether ``sid``'s last turn end waits on an open owner card (``waits_on_card``), which its owner's answer
+        ends: no nudge, revive, no-progress or wedged event is raised for it meanwhile (#4661)."""
+        last = last_message(looks.get(sid, ({}, []))[1])
+        return bool(last and last.get("role") != "user" and waits_on_card(og, sid, text_of(last)))
+
     def overdue(sid: str, lead: dict) -> None:
         """Raise a followed lead's ``deadline`` events: ``DEADLINE_SECONDS`` with no progress, and
         for a lead whose wait is unknown and that was nudged, ``NUDGED_SECONDS`` more. A timed
@@ -15838,7 +16901,11 @@ def supervise_registry(
         and once more after 4x ``DEADLINE_SECONDS``, when it names some), so new progress starts a
         new chain except for those. None while every session it names ended ``PARKED`` (news told
         it), and None while every session its wait names shows life
-        (``moving``), since it is waiting, not stalled. A wait on a question card that is still open
+        (``moving``), since it is waiting, not stalled; a wait that names none is on the sessions it
+        started (its kin and the unfollowed sessions of its ``leads=`` registry) when its words say so
+        (``STARTED_WAIT``), so None while one of them shows life, and once
+        all are quiet one event per wait text and those sessions, repeated late as a named wait's
+        (#4521). A wait on a question card that is still open
         marks its event ``:card``, which ``route`` records."""
         if lead.get("direct") and not lead["wait"].startswith("until "):
             return  # the owner drives it in its own session: they are its follower; a time it set is its own (#3716)
@@ -15853,6 +16920,9 @@ def supervise_registry(
             lead["state"] == "idle" and lead["ending"]
         ):
             return  # its follower was told and it waits on them
+        parked = parked_on_card(sid)
+        if parked:
+            return  # its owner's answer wakes it, a dropped runner included (#4661)
         try:
             lost = not og.info(sid).get("runner_online", True)
         except Exception:  # noqa: BLE001 - unread: the deadline decides
@@ -15880,6 +16950,36 @@ def supervise_registry(
         names = None if due is not None else moving(sid, lead)
         if names:
             return  # what it waits on all shows life: no stall of its own
+        kids: list[str] = []
+        said = [
+            text_of(i)
+            for i in looks.get(sid, ({}, []))[1]
+            if i.get("type") == "message" and i.get("role") == "assistant"
+        ]
+        own = said[-1][max(still_start(said[-1]), 0) :] if said else ""
+        if names is None and due is None and not lead.get("named") and STARTED_WAIT.search(own):
+            # a wait that names no session ("waiting on two cloud workers"): the sessions it started are what
+            # it waits on (#4521). One that shows life holds the deadline off without spending its one event;
+            # once all are quiet the quiet counts from the last of them, and the event is keyed on them and
+            # repeats late, as a named wait's does
+            try:
+                kin = [*og.kin(sid)]
+            except Exception as e:  # noqa: BLE001 - unread: its registry's sessions alone
+                log(("kin", sid), f"{sid}: children not read: {reason(e)}")
+                kin = []
+            started_ = [*kin, *registry_started(lead)]
+            kids = [k for k in dict.fromkeys(started_) if k not in (sid, notify)]
+            for other in kids:
+                try:
+                    info = og.info(other)
+                except Exception as e:  # noqa: BLE001 - gone or unread: quiet
+                    log(("kin", other), f"{other}: info not read: {reason(e)}")
+                    continue
+                if alive(other, info):
+                    return
+                lead["progress_at"] = max(lead["progress_at"], float(info.get("updated_at") or 0))
+            if time.time() - lead["progress_at"] < DEADLINE_SECONDS:
+                return
         # a session its STILL WORKING line names that shows life is progress, one that is archived,
         # unknown or unread is quiet
         quiet_named, mutual = [], ""
@@ -15984,8 +17084,8 @@ def supervise_registry(
                 chain, late = lead["wait"], ""
                 if due is not None or lead["wait"] == "unknown":
                     chain = f"{lead['progress_at']:.0f}"
-                elif names is not None:
-                    chain += "|" + ",".join(sorted(lead.get("named") or []))
+                elif names is not None or kids:
+                    chain += "|" + ",".join(sorted(lead.get("named") or kids))
                     if not nudged:
                         if lead.get("deadline_chain") != chain:
                             lead.update(deadline_chain=chain, deadline_first=time.time())
@@ -16281,8 +17381,12 @@ def supervise_registry(
             key = hashlib.sha1("|".join(ends).encode()).hexdigest()[:16]
             say(line, sid, f"wait:{sid}:{kind}:{key}", "news")
         try:
+            # its registry's workers too: a claude-cloud worker started through it is no child, and it can
+            # message no one, so its end reaches the waiting lead only here (#4521)
             kin = [
-                k for k in og.kin(sid) if k != notify and k not in items and k not in extra_failed
+                k
+                for k in dict.fromkeys([*og.kin(sid), *registry_started(lead)])
+                if k not in (notify, sid) and k not in items and k not in extra_failed
             ]
         except Exception as e:  # noqa: BLE001 - unread: only what the wait names is told
             log(("kin", sid), f"{sid}: children not read: {reason(e)}")
@@ -16478,6 +17582,9 @@ def supervise_registry(
             labels = info.get("labels") or {}
             is_coord = bool(lead.get("leads")) or labels.get("omni.role") in MANAGER_ROLES
             if not is_coord:
+                if parked_on_card(sid):
+                    dr_state.pop(sid, None)
+                    continue  # its owner's answer wakes it (#4661)
                 if lead.get("direct") or lead.get("wait") == "parked":
                     dr_state.pop(sid, None)
                     continue
@@ -16605,6 +17712,8 @@ def supervise_registry(
             lead.pop("pending_since", None)
             lead.pop("pending_progress", None)
             return
+        if parked_on_card(sid):
+            return  # parked on an open owner card: the owner's answer wakes it (#4661)
         now = time.time()
         last_progress = (
             agent_progress_at(items)
@@ -16635,6 +17744,14 @@ def supervise_registry(
         )
         if idle_s < WEDGED_TURN_SECONDS or not confirmed_wait:
             return
+        try:  # post only from a fresh read: the poll's snapshot is minutes old by now (#4773)
+            fresh_info = og.info(sid)
+            if not fresh_info.get("pending_inputs"):
+                return  # the queued input was taken since the poll
+            if (agent_progress_at(og.items(sid)) or 0.0) > last_progress:
+                return  # a foreground call returned since the poll: not wedged
+        except (Fail, OSError):
+            return  # an unreadable session is judged on the next poll, never from a stale snapshot
         idle_m = int(idle_s // 60)
         head = f"{sid} {lead.get('title') or ''}".rstrip()
         line = (
@@ -16957,6 +18074,7 @@ def supervise_registry(
         retry_storm_watch(sessions)
         start_failure_watch(sessions)
 
+    pulse = Pulse(registry, POLL_SECONDS)
     while True:
         overdue_offline.clear()
         flush()
@@ -16965,7 +18083,7 @@ def supervise_registry(
         # it never holds up new code; only an event whose settling failed does
         waits = [w for w, n in (("events to settle", retry),) if n]
         try:
-            write_heartbeat(registry, watched[script][1].get("sha"), POLL_SECONDS)
+            pulse.beat(watched[script][1].get("sha"))
         except OSError as e:
             log("heartbeat", f"{heartbeat_path(registry)}: {reason(e)}")
         else:
@@ -17109,6 +18227,7 @@ def supervise_registry(
                 event_news()
             except Exception as e:  # noqa: BLE001 - never fatal; told again next poll
                 log("events-news", f"loop events not told: {reason(e)}")
+            land_duties()
         landings()
         try:
             stalled_sweep()
@@ -17166,6 +18285,7 @@ def supervise_registry(
                     flush=True,
                 )
             window = time.monotonic()
+        pulse.rest()
         time.sleep(POLL_SECONDS)
 
 
@@ -17604,8 +18724,8 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             "--permission-mode",
             help="a claude session's mode, as claude --permission-mode takes it (default: $OMNIGENT_PERMISSION_MODE,"
             " else the harness default); claude-cloud takes auto or bypassPermissions from this flag, else from"
-            " its starter (bypassPermissions stays, any other named mode gives auto; none named: the host's agent"
-            " default), never from the variable, codex takes bypassPermissions (its default) or"
+            " $OMNIGENT_PERMISSION_MODE when that is one of them, else from its starter (bypassPermissions stays,"
+            " any other named mode gives auto; none named: the host's agent default), codex takes bypassPermissions (its default) or"
             " default (codex's own stance)",
         )
         p.add_argument(
@@ -17621,6 +18741,12 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             "--same-family",
             action="store_true",
             help="verify with the author's own family when the other is unavailable; the PR body says so",
+        )
+        p.add_argument(
+            "--self-worktree",
+            action="store_true",
+            help="a verifier starts in the workspace as it is (a remote --host does so always): its brief tells it"
+            " to make a detached worktree at `Reviewed head:` and verify there, so no pre-made worktree is needed",
         )
         p.add_argument(
             "--top-level",
@@ -17920,6 +19046,30 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
     p.add_argument(
         "--json", action="store_true", help='print {"hosts": [...]} instead, one object a host'
     )
+    p = sub.add_parser(
+        "host-rows",
+        description='print the Omnigent host rows, checked, as {"hosts": [...]} (null when standalone): the file'
+        " LOOP_HOSTS_JSON names, else GET /v1/hosts where OMNIGENT_SERVER is set or ~/.omnigent/config.yaml exists;"
+        " exit 1 naming where when they can't be read or a row is off its form",
+    )
+    p = sub.add_parser(
+        "match-hosts",
+        description="read-only: print the environments whose capabilities hold every need, one name a line (--json:"
+        " {repo, needs, matches}): with Omnigent (host-rows) its online hosts that are neither `placement: manual`"
+        " nor orchestration hosts, else this host as ~/.agents/loop.local.yml's `host:` says, then the built-in"
+        " claude-cloud route. Needs are --needs capabilities, else the repo policy's `land.needs`. Exit 0 when at"
+        " least one matches, 1 when none does or the policy, a capability, the host file or the host rows are"
+        " invalid",
+    )
+    p.add_argument("--repo", metavar="OWNER/REPO")
+    p.add_argument("--needs", nargs="+", action="append", metavar="TAG")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser(
+        "place-gate",
+        description="run a gate command on the Omnigent host with a free gate slot and the lowest load (gate-host,"
+        " then gate-run there), else here; one line says where, or why it stays here; exit with its code",
+    )
+    p.add_argument("run", nargs=argparse.REMAINDER, metavar="-- COMMAND")
     p = sub.add_parser(
         "gate-run",
         description="run one gate command on --host, in --checkout's path there; exit with its code",
@@ -18274,6 +19424,16 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "hosts":  # read by other skills' scripts: its output is the JSON alone
         return print_hosts(args.server, args.json)
+    if args.cmd == "host-rows":  # its output is the JSON alone, for a caller that reads it
+        return print_host_rows()
+    if (
+        args.cmd == "match-hosts"
+    ):  # the host file, the host rows and the policy's needs only: no forge, no lock
+        return match_hosts(
+            args.repo, [t for group in args.needs for t in group] if args.needs else None, args.json
+        )
+    if args.cmd == "place-gate":
+        return place_gate(list(args.run))
     # one setup file for every config read of this run (agent_config); a relative path is the caller's
     SETUP_FLAG[0] = (
         str(Path(args.setup).expanduser().resolve()) if getattr(args, "setup", None) else ""
@@ -18768,8 +19928,9 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             workspace_here = str(args.workspace or os.getcwd())
             host_here = og.host(args.host) if args.host else None
             brief_text = text_or_file(args.brief)[0]
+            loop_cfg = agent_config(workspace_here, og, host_here)
             got = resolve(
-                agent_config(workspace_here, og, host_here),
+                loop_cfg,
                 "verifier",
                 lambda: job_attributes(
                     "verifier",
@@ -18786,6 +19947,7 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
                 requested,
                 author=args.author,
                 model=args.model,
+                cross_family=bool(got["harness"][0]) and LOOP_CONFIG.prefers_cross_family(loop_cfg),
                 can_run=lambda h: (
                     "no agy on this host: needs --host"
                     if h == "agy" and not args.host and not local_offers_agy(og)
@@ -19072,8 +20234,16 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
                 refuse_unfit_cloud_host(og, host, workspace, agent_harness)
         if remote and args.agent not in AGENTS and og.harness(args.agent) == CLOUD_HARNESS:
             # the workspace is on another host: only the flags are known here, and the server forwards them
+            cloud_ref = args.cloud_ref
+            if args.pr:
+                # the bridge dir's own branch may sit on an older tip: send the PR's current branch
+                # (an explicit --cloud-ref still wins) and have the session check the head (#4623)
+                pr_slug = pr_repo(*pr_where(og, args.pr, workspace, host))
+                pr_tip = pr_head(args.pr, Path.cwd(), pr_slug)
+                cloud_ref = cloud_ref or pr_branch(args.pr, Path.cwd(), pr_slug)
+                brief += expected_head_note(args.pr, pr_tip)
             cloud_args = cloud_target(
-                workspace, args.remote_url, args.cloud_ref, args.cloud_env, infer=False
+                workspace, args.remote_url, cloud_ref, args.cloud_env, infer=False
             )
         # The aliases are native harnesses.
         if not remote and args.agent not in AGENTS and og.harness(args.agent) == CLOUD_HARNESS:
@@ -19081,6 +20251,10 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             if args.pr:
                 named = getattr(args.pr, "repo", "")
                 move_head(workspace, args.pr, named) if named else move_head(workspace, args.pr)
+            if args.pr:  # the session checks the head the PR had at launch (#4623)
+                named = getattr(args.pr, "repo", "")
+                tip = pr_head(args.pr, workspace, named) if named else pr_head(args.pr, workspace)
+                brief += expected_head_note(args.pr, tip)
             # after the move: a --pr start's ref is the PR's branch
             cloud_args = cloud_target(workspace, args.remote_url, args.cloud_ref, args.cloud_env)
         elif not remote and args.agent not in AGENTS and og.harness(args.agent) in CLOUD_HARNESSES:
@@ -19105,7 +20279,13 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
                     " verifier on another host starts at that clone's base without it"
                     " (`approvals.py brief --far` writes it)"
                 )
-        elif args.pr and args.agent not in AGENTS and og.harness(args.agent) in CLOUD_HARNESSES:
+        elif (
+            args.pr
+            and args.agent not in AGENTS
+            and og.harness(args.agent) in CLOUD_HARNESSES
+            and og.harness(args.agent)
+            != CLOUD_HARNESS  # claude-cloud sends the PR's branch (#4623)
+        ):
             print(
                 f"--pr {args.pr}: the launch dir is on another host, so its HEAD is not moved here:"
                 " the session starts on the branch that dir holds; name the PR's branch in the brief",
@@ -19113,7 +20293,10 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             )
         if verifier:
             require_budget(brief)
-            refuse_stale_workspace(og, brief, workspace, remote, host, verifies)
+            self_worktree = args.self_worktree or remote  # a remote start always gets the note
+            refuse_stale_workspace(og, brief, workspace, remote, host, verifies, self_worktree)
+            if self_worktree and not re.search(r"^- Worktree: ", brief, re.MULTILINE):
+                brief = self_worktree_brief(brief, workspace)
         if here:  # a remote lead's report is written on its host, never read here
             if (
                 placed

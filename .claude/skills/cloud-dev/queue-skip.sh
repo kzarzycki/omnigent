@@ -8,7 +8,7 @@
 set -u
 head=${1:?draft head} base=${2:?base}
 here=$(cd "$(dirname "$0")" && pwd)
-approvals=${QUEUE_SKIP_APPROVALS:-$here/../../../.agents/plugins/gatekeeper/skills/gatekeeper/scripts/approvals.py}
+approvals=${QUEUE_SKIP_APPROVALS:-$here/../../../.claude/skills/gatekeeper/scripts/approvals.py}
 work=$(mktemp -d)
 trap 'git worktree remove --force "$work/draft" >/dev/null 2>&1; rm -rf "$work"' EXIT
 skip=false

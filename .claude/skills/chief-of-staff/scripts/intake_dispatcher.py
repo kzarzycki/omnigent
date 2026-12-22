@@ -747,7 +747,7 @@ def extract_issue_session(issue: dict[str, Any]) -> str | None:
     """Active ``Session`` claim id for ``issue``, from its ``Session`` field or claim records.
 
     Reads ``Assigned: @...`` / ``Handover: @...`` / ``Released: @...`` comments in chronological
-    order (matching ``gatekeeper.claim_holder``), plus an explicit ``session_field`` if set.
+    order (matching engineering-loop's ``loop.claim_holder``), plus an explicit ``session_field`` if set.
     A session-less ``Assigned:``/``Handover:`` comment does not erase an earlier session claim.
     """
     claim_sid: str | None = None
