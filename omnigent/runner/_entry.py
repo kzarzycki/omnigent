@@ -37,7 +37,7 @@ from omnigent.inner import _proc
 from omnigent.process_logging import env_truthy
 from omnigent.runner.busy_check import RunnerBusyCheck
 from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE, RUNNER_SLICE_KEY_ENV_VAR
-from omnigent.runner.server_restart_retry import ServerRestartRetryClient
+from omnigent.runner.server_restart_retry import GATEWAY_STATUSES, ServerRestartRetryClient
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.transports.ws_tunnel.serve import (
     RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX,
@@ -695,7 +695,13 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                 if _retry_auth_discovery_now(self._factory):
                     token = self._factory()
                 if not token:
-                    raise httpx.RequestError("Databricks token refresh returned no token")
+                    message = "Databricks token refresh returned no token"
+                    if getattr(self._factory, "server_unreachable", False):
+                        # The mint never reached a restarting server, and neither
+                        # did this request: a ConnectError lets callers wait and
+                        # resend it, as for any other refused connection.
+                        raise httpx.ConnectError(f"{message}: server unreachable", request=request)
+                    raise httpx.RequestError(message)
             request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
         if self._factory is None:
@@ -939,6 +945,11 @@ class _InitialAuthTokenFactory:
             reset = getattr(self._fallback_factory, "reset_decline", None)
             if callable(reset):
                 reset()
+
+    @property
+    def server_unreachable(self) -> bool:
+        """Whether the renewal source's last mint found the server down."""
+        return bool(getattr(self._fallback_factory, "server_unreachable", False))
 
     def retry_discovery_now(self) -> None:
         """Clear the discovery back-off so the next call re-probes for a credential."""
@@ -1284,6 +1295,9 @@ class _ManagedMintTokenFactory:
         # True when ``declined`` was latched by a 401/403 sent without a proxy
         # bearer; recoverable via :meth:`reset_decline` like a 5xx decline.
         self.declined_without_proxy_bearer = False
+        # True while the latest mint attempt failed because the server is down
+        # (connection failure or gateway status), e.g. during a restart.
+        self.server_unreachable = False
 
     def __call__(self) -> str | None:
         """Return a fresh owner JWT, or ``None``.
@@ -1320,6 +1334,7 @@ class _ManagedMintTokenFactory:
             )
         except httpx.HTTPStatusError as exc:
             response = exc.response
+            self.server_unreachable = response.status_code in GATEWAY_STATUSES
             if (
                 response.status_code in (400, 404)
                 or response.is_server_error
@@ -1354,11 +1369,13 @@ class _ManagedMintTokenFactory:
                     self.proxy_auth_failed = True
                 return cached
             return self._still_valid_cached_token(now)
-        except (httpx.HTTPError, ValueError, KeyError, OSError):
+        except (httpx.HTTPError, ValueError, KeyError, OSError) as exc:
+            self.server_unreachable = isinstance(exc, httpx.TransportError)
             # Transient mint failure: keep serving the cached token while
             # it is still valid; otherwise report "no token" and let the
             # tunnel's / HTTP client's on-401 retry drive the next mint.
             return self._still_valid_cached_token(now)
+        self.server_unreachable = False
         self._cached_token = token
         self._cached_expires_at = expires_at
         # Promote the minted JWT to proxy bearer so subsequent refreshes

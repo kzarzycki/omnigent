@@ -26,7 +26,7 @@ _MAX_DELAY_S = 5.0
 # Request extension that opts one call out of the window (a caller with its own retry).
 FAIL_FAST_EXTENSION = "omnigent_fail_fast"
 # What a proxy answers while the server behind it is down.
-_GATEWAY_STATUSES = frozenset({502, 503, 504})
+GATEWAY_STATUSES = frozenset({502, 503, 504})
 # Retrying these after a gateway answer cannot repeat a side effect.
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
@@ -49,7 +49,7 @@ def _server_unavailable(request: httpx.Request, outcome: httpx.Response | Except
         return True
     return (
         isinstance(outcome, httpx.Response)
-        and outcome.status_code in _GATEWAY_STATUSES
+        and outcome.status_code in GATEWAY_STATUSES
         and request.method in _IDEMPOTENT_METHODS
     )
 
