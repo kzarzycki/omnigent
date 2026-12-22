@@ -2709,6 +2709,7 @@ async def _run_antigravity_auto_create(
     build_agy_launch_calls: list[dict[str, Any]] | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
     items: list[dict[str, Any]] | None = None,
+    launched_specs: list[Any] | None = None,
 ) -> tuple[Any, list[tuple[int, str]], list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
     """
     Drive ``_auto_create_antigravity_terminal`` with every live collaborator faked.
@@ -2743,6 +2744,7 @@ async def _run_antigravity_auto_create(
         the auto-create path forwards (e.g. snapshot ``terminal_launch_args`` →
         ``extra_args``).
     :param auth_token_factory: Optional runner credential source for the launch.
+    :param launched_specs: When provided, the launched terminal spec is appended here.
     :returns: ``(bridge_state_after, start_cascade_calls, reader_calls,
         external_session_id_patch_calls)``.
     """
@@ -2873,6 +2875,8 @@ async def _run_antigravity_auto_create(
             assert terminal_name == "antigravity"
             assert session_key == "main"
             assert resource_role == ANTIGRAVITY_NATIVE_TERMINAL_ROLE
+            if launched_specs is not None:
+                launched_specs.append(spec)
             return SessionResourceView(
                 id="terminal_antigravity_main",
                 type="terminal",
