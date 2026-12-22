@@ -13,6 +13,7 @@ The orchestration here handles composition.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import Any
 
@@ -21,6 +22,7 @@ from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
 from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runtime.policies.scheduled_task_snapshot import load_owned_task_snapshot
 from omnigent.runtime.policies.session_fence import FENCE_POLICY_NAME, session_fence_reason
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
@@ -391,6 +393,7 @@ class PolicyEngine:
             ctx,
             permission_mode=self.permission_mode,
             scheduled_task_opt_in=self._scheduled_task_opt_in_for(ctx),
+            scheduled_task=await self._scheduled_task_under_update(ctx),
         )
 
         for policy in self.policies:
@@ -504,6 +507,23 @@ class PolicyEngine:
             state_updates=list(accumulated_state) if accumulated_state else None,
             deciding_policies=[deciding_policy],
             deciding_policy_workspace_id=deciding_policy_workspace_id,
+        )
+
+    async def _scheduled_task_under_update(
+        self, ctx: EvaluationContext
+    ) -> dict[str, object] | None:
+        """The stored task a ``sys_scheduled_task_update`` call changes, else ``None``."""
+        if ctx.phase != Phase.TOOL_CALL or ctx.tool_name != "sys_scheduled_task_update":
+            return None
+        args = ctx.content.get("arguments") if isinstance(ctx.content, dict) else None
+        if not isinstance(args, dict):
+            return None
+        return await asyncio.to_thread(
+            load_owned_task_snapshot,
+            args.get("scheduled_task_id"),
+            conversation_id=self._conversation_id,
+            root_conversation_id=self._root_conversation_id,
+            conversation_store=self._store,
         )
 
     def _scheduled_task_opt_in_for(self, ctx: EvaluationContext) -> tuple[str, ...]:

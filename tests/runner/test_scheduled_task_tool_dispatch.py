@@ -160,19 +160,15 @@ async def test_create_posts_payload() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["sys_scheduled_task_create", "sys_scheduled_task_update"])
 @pytest.mark.parametrize("missing_field", ["prompt", "permission_mode"])
-async def test_current_runner_refuses_incomplete_review_before_dispatch(
-    tool_name: str, missing_field: str
+async def test_current_runner_refuses_incomplete_create_before_dispatch(
+    missing_field: str,
 ) -> None:
     client = _RecordingClient()
-    arguments: dict[str, object] = {
-        **_REVIEW_FIELDS,
-        "scheduled_task_id": _TASK_ID,
-    }
+    arguments: dict[str, object] = {**_REVIEW_FIELDS}
     arguments.pop(missing_field)
     result = await _execute_scheduled_task_tool(
-        tool_name,
+        "sys_scheduled_task_create",
         json.dumps(arguments),
         server_client=client,
         conversation_id="conv_source",
@@ -180,10 +176,20 @@ async def test_current_runner_refuses_incomplete_review_before_dispatch(
 
     error = json.loads(result)["error"]
     assert missing_field in error
-    assert ("List the task" in error) == (tool_name == "sys_scheduled_task_update")
-    if tool_name == "sys_scheduled_task_create":
-        assert "JSON null (not the string 'null')" in error
+    assert "JSON null (not the string 'null')" in error
     assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_update_sends_only_the_fields_it_is_given() -> None:
+    """An omitted prompt or permission mode is left to the server, which keeps it."""
+    client = _RecordingClient()
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_update",
+        json.dumps({"scheduled_task_id": _TASK_ID, "model_override": "model-b"}),
+        server_client=client,
+    )
+    assert client.calls[-1][2] == {"model_override": "model-b"}
 
 
 @pytest.mark.asyncio
@@ -910,7 +916,8 @@ def test_update_tool_schema_allows_connected_host_changes() -> None:
     assert "host_id" in properties
     # Switching which agent/harness a task runs is part of the update surface.
     assert "agent_id" in properties
-    assert set(schema["required"]) == {"scheduled_task_id", "prompt", "permission_mode"}
+    # The server keeps whatever an update leaves out.
+    assert schema["required"] == ["scheduled_task_id"]
 
 
 def test_tools_in_dispatch_and_relay_sets() -> None:

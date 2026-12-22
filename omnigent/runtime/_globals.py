@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from omnigent.stores.host_store import HostStore
     from omnigent.stores.policy_store import PolicyStore
     from omnigent.stores.project_store import ProjectStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
     from omnigent.terminals import TerminalRegistry
     from omnigent.tools import ToolManager
     from omnigent.tools.base import ToolContext
@@ -42,6 +43,8 @@ _policy_store: PolicyStore | None = None
 # Set by the server app; read for usage-metric attribution names.
 _host_store: HostStore | None = None
 _project_store: ProjectStore | None = None
+# Set by the server app; read to show an approval what a scheduled-task update changes.
+_scheduled_task_store: ScheduledTaskStore | None = None
 # Hosts import runtime helpers but do not need server routing configuration.
 _caps: RuntimeCaps | None = None
 _caps_lock = Lock()
