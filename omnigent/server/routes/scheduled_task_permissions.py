@@ -220,8 +220,6 @@ async def require_agent_keeps_shared_target(
     fields: Mapping[str, object],
     task: ScheduledTask,
     permission_store: PermissionStore | None,
-    *,
-    for_agent: bool = False,
 ) -> None:
     """Refuse an agent's update that moves a shared automation's runs somewhere else.
 
@@ -232,10 +230,9 @@ async def require_agent_keeps_shared_target(
     :param fields: The fields the update writes, after the route derives them, so a
         session cleared by a mode, agent or service change counts.
     :param task: The automation before the update.
-    :param for_agent: An agent proposed the update a person's request now applies.
     :raises OmnigentError: ``FORBIDDEN`` for such an update.
     """
-    if for_agent or request_from_agent(request):
+    if request_from_agent(request):
         await asyncio.to_thread(_refuse_shared_retarget, fields, task, permission_store)
 
 

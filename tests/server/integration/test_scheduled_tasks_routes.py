@@ -173,7 +173,11 @@ def auth_app(
         timers=param in (True, "one_time"),
     )
     _make_user(db_uri)
-    _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
+    _register_host(
+        app,
+        "4b653f6031f35d168cc0b37caa1306d1",  # pragma: allowlist secret
+        "alice@example.com",
+    )
     return app
 
 
@@ -424,7 +428,11 @@ async def test_automations_gate_is_checked_per_request(
 
     app = _build_app(db_uri, tmp_path, automations=automations)
     _make_user(db_uri)
-    _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
+    _register_host(
+        app,
+        "4b653f6031f35d168cc0b37caa1306d1",  # pragma: allowlist secret
+        "alice@example.com",
+    )
 
     session_id = _owned_session(db_uri)
 
@@ -1438,7 +1446,11 @@ async def test_create_pinned_host_without_workspace_persists_null_workspace(
     workspace to host HOME. Ownership is still authorized at create (local read),
     so an owned/existing host is required — see the rejection tests below."""
     _make_user(db_uri)
-    _register_host(auth_app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
+    _register_host(
+        auth_app,
+        "4b653f6031f35d168cc0b37caa1306d1",  # pragma: allowlist secret  # gitleaks:allow
+        "alice@example.com",
+    )
     body = _create_body()
     del body["workspace"]
     resp = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
@@ -1693,7 +1705,11 @@ async def test_task_projects_are_refused_without_a_project_store(
 ) -> None:
     app = _build_app(db_uri, tmp_path, projects=False)
     _make_user(db_uri)
-    _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
+    _register_host(
+        app,
+        "4b653f6031f35d168cc0b37caa1306d1",  # pragma: allowlist secret
+        "alice@example.com",
+    )
     async with _serve(app, mock_llm, tmp_path) as client:
         info = (await client.get("/v1/info", headers=_headers())).json()
         assert info["scheduled_task_projects"] is False
@@ -3779,7 +3795,7 @@ async def test_legacy_retry_keeps_tasks_created_and_edited_during_load(
 
     store = SqlAlchemyScheduledTaskStore(db_uri)
     existing = store.create(
-        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef",  # pragma: allowlist secret
         "existing",
         "prompt",
         "FREQ=DAILY;BYHOUR=9",
@@ -5592,7 +5608,10 @@ async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
 @pytest.mark.parametrize(
     ("cursor_id", "store_id"),
     [
-        ("01234567-89AB-CDEF-0123-456789ABCDEF", "0123456789abcdef0123456789abcdef"),
+        (
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            "0123456789abcdef0123456789abcdef",  # pragma: allowlist secret
+        ),
         # An ID a deployment allocates in another form.
         ("4611686018427387904", "4611686018427387904"),
     ],
@@ -6223,7 +6242,7 @@ async def test_agents_cannot_retarget_a_shared_automation(
 ) -> None:
     # Each change must otherwise be valid: the check runs on what the update would save.
     auth_app.state.sandbox_config = _sandbox_deployment()
-    other_host = "5d0f8c6a1b2e4f3a9c7d6e5f4a3b2c1d"
+    other_host = "5d0f8c6a1b2e4f3a9c7d6e5f4a3b2c1d"  # pragma: allowlist secret
     auth_app.state.host_store.upsert_on_connect(other_host, "alice-desktop", "alice@example.com")
     task_id = await _create_task(
         auth_client, session_mode="continue", session_id=_owned_session(db_uri)
@@ -6264,7 +6283,7 @@ async def test_a_grant_made_during_an_agents_retarget_still_refuses_it(
     permissions.ensure_user("bob@example.com")
 
     async def share_after_the_early_check(
-        request: object, fields: object, task: Any, permission_store: Any, **_: object
+        request: object, fields: object, task: Any, permission_store: Any
     ) -> None:
         # The early check finds no grant; the owner shares the automation right after.
         assert not has_scheduled_task_grants(permission_store, task.id)

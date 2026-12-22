@@ -2453,9 +2453,7 @@ def create_scheduled_tasks_router(
 
         try:
             # On the derived fields, so a session the update clears counts as a change.
-            await require_agent_keeps_shared_target(
-                request, fields, existing, permission_store, for_agent=for_agent
-            )
+            await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
             # Off the event loop: a deployment's store may call out while it writes.
