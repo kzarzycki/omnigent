@@ -384,7 +384,10 @@ def describe_api_error(exc: BaseException, doing: str) -> str:
         with contextlib.suppress(Exception):
             body = json.loads(exc.read() or b"{}")
             err = body.get("error", body) if isinstance(body, dict) else {}
-            detail = str(err.get("message") or "") if isinstance(err, dict) else str(err)
+            if isinstance(err, dict):  # `reason` is often the only specific part
+                detail = ": ".join(str(err[k]) for k in ("reason", "message") if err.get(k))
+            else:
+                detail = str(err)
         cause = {
             401: "the claude.ai login expired; log in again",
             403: "the claude.ai login may not use this cloud session",
@@ -645,6 +648,8 @@ def creation_body(
             }
         }
     )
+    if legacy:  # `/v1/sessions` takes each event's content under `data`, typed `event`
+        events = [{"type": "event", "data": event["payload"]} for event in events]
     body: dict = {"events": events}
     if src.get("environment_id"):
         body["environment_id"] = src["environment_id"]
@@ -675,10 +680,11 @@ def create_cloud_session(
         if exc.code not in FALLBACK_STATUSES:
             raise RuntimeError(message) from exc
         log(f"POST /v1/code/sessions failed ({message}); trying /v1/sessions")
+        both = f"{message}; the /v1/sessions retry also failed: "
         try:
             reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc2:
-            raise RuntimeError(describe_api_error(exc2, doing)) from exc2
+            raise RuntimeError(both + describe_api_error(exc2, "retry")) from exc2
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, doing)) from exc
     session_id = str(reply.get("id") or (reply.get("session") or {}).get("id") or "")
@@ -2717,6 +2723,10 @@ def check_direct_creation(work: Path) -> None:
             legacy = calls[-1][1]
             assert "config" not in legacy and legacy["session_context"]["model"] == "sonnet"
             assert legacy["session_context"]["sources"][0]["url"] == "https://github.com/o/r"
+            # /v1/sessions takes each event as {"type": "event", "data": ...}, not wrapped.
+            assert all(set(e) == {"type", "data"} for e in legacy["events"]), legacy["events"]
+            assert [e["type"] for e in legacy["events"]] == ["event", "event"]
+            assert legacy["events"][-1]["data"]["message"]["content"] == "hi"
         fail["/v1/code/sessions"] = 500
         try:
             create_cloud_session("hi", str(repo))
@@ -2724,9 +2734,10 @@ def check_direct_creation(work: Path) -> None:
         except RuntimeError as exc:
             assert "HTTP 500" in str(exc), exc
 
-        # The API's own error message reaches the caller, from either endpoint.
+        # The API's own reason and message reach the caller, from both endpoints.
         def api_error(path, _body=None, _method=None):
-            msg = json.dumps({"error": {"message": f"bad {path}"}}).encode()
+            err = {"message": f"bad {path}", "reason": f"why {path}"}
+            msg = json.dumps({"error": err}).encode()
             raise urllib.error.HTTPError(path, 400, "no", {}, io.BytesIO(msg))
 
         globals()["call_api"] = api_error
@@ -2734,7 +2745,8 @@ def check_direct_creation(work: Path) -> None:
             create_cloud_session("hi", str(repo))
             raise AssertionError("a 400 on both endpoints was accepted")
         except RuntimeError as exc:
-            assert "HTTP 400" in str(exc) and "bad /v1/sessions" in str(exc), exc
+            for path in ("/v1/code/sessions", "/v1/sessions"):
+                assert f"why {path}: bad {path}" in str(exc), exc
         globals()["call_api"] = fake_api
         # A reply with no session id is an error naming the reply.
         fail.clear()
