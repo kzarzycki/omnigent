@@ -198,6 +198,35 @@ def test_concurrent_account_list_readers_make_one_auth_status_per_window(
         start.reset()
 
 
+@pytest.mark.parametrize(
+    ("states", "kept_seconds"),
+    [
+        (["success"], 15 * 60),
+        (["success", "error"], 15 * 60),  # a dead second account is a real answer
+        (["success", "timeout"], 60),
+        (["error"], 60),
+        ([], 60),
+    ],
+)
+def test_gh_auth_status_is_cached_longer_on_success_than_on_failure(
+    fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, states: list[str], kept_seconds: int
+) -> None:
+    fake_gh.accounts = [
+        {"login": f"user{n}", "active": not n, "state": state, "host": "github.com"}
+        for n, state in enumerate(states)
+    ]
+    clock = [1_000_000.0]
+    monkeypatch.setattr(github.time, "time", lambda: clock[0])
+    monkeypatch.setattr(github.time, "monotonic", lambda: clock[0])
+    first = github._cached_accounts("/work")
+    clock[0] += kept_seconds - 1
+    assert github._cached_accounts("/work") == first
+    assert fake_gh.calls["auth status"] == 1
+    clock[0] += 2
+    github._cached_accounts("/work")
+    assert fake_gh.calls["auth status"] == 2
+
+
 def _read_accounts_in_a_runner(start: Any, log: str) -> None:
     """One runner process: ``gh auth status`` appends a line to ``log`` and takes a while."""
 
