@@ -1,4 +1,4 @@
-"""E2E: open sys_ask_user_question cards survive a real server process restart.
+"""E2E: sys_ask_user_question cards and answers survive a real server process restart.
 
 The in-process tests rebuild the app on one database; this one stops the server
 process and starts a new one, so nothing in memory carries over. The runner is
@@ -121,6 +121,14 @@ def test_open_questions_survive_a_server_process_restart(tmp_path: Path) -> None
         stack.start_server()
         assert stack.server is not first_server
 
+        # The answer given to the old process still reads back as the user's.
+        read = _client.get(f"{base_url}/v1/sessions/{parent}/questions/{answered_question}")
+        assert read.json() == {
+            "question_id": answered_question,
+            "status": "answered",
+            "action": "accept",
+            "choices": {"Tag it?": "No"},
+        }
         # The parent is the first session the new process reads.
         assert _visible_cards(base_url, parent) == {
             (open_question, None),

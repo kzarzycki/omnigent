@@ -4292,7 +4292,8 @@ async def _answer_question(
     _answering_questions.add(question_id)
     try:
         # Recorded first: the session may call sys_read_answer as soon as the message lands.
-        question_answers.record(
+        await question_answers.save(
+            conversation_store,
             question_id,
             question_answers.QuestionAnswer(
                 session_id=session_id,
@@ -4305,7 +4306,7 @@ async def _answer_question(
         try:
             await post_answer(text)
         except BaseException:
-            question_answers.forget(question_id)
+            await question_answers.discard(conversation_store, question_id, session_id=session_id)
             raise
         if conversation_store is not None:
             await open_questions.forget(
