@@ -83,7 +83,7 @@ describe("AskUserQuestionForm markdown", () => {
       [
         "| Task | Setting | Before | After |",
         "| --- | --- | --- | --- |",
-        "| `` a\`b `` | workspace | ` /a\\|b ` | ` <b>x</b> [y](https://example.com) ` |",
+        "| `` a`b `` | workspace | ` /a\\|b ` | ` <b>x</b> [y](https://example.com) ` |",
         "",
         "```diff",
         "-triage the queue",
