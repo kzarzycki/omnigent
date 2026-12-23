@@ -10,7 +10,8 @@ while the conversation appears in Omnigent as a standard ``acp:<slug>`` agent:
   installing the loopback MCP broker via ``ProjectConfig.setupScript``), creates the
   remote conversation via ``agy --remote-agent --project=<id> --model=<m> -i <prompt>``
   on a short-lived pseudo-terminal under a host create lock, discovers its ``cascadeId``
-  via ``GET remote:listConversations``, and closes the local CLI view;
+  as the new ``GET remote:listConversations`` entry holding this launch's prompt tag,
+  and closes the local CLI view;
 * subsequent turns post directly to ``POST remote:sendUserCascadeMessage`` with per-turn
   ``configOverrides.model`` (enabling mid-session model/effort switching);
 * before sending, a re-attached bridge inspects ``GET remote:getConversation`` to mirror
@@ -101,6 +102,7 @@ GITHUB_CONNECT_URI = "https://antigravity.google.com/remote/customizations/plugi
 SESSION_ENDED_METHOD = "_omnigent/session_ended"
 MARKER = "cloud session: antigravity-remote://"
 MARKER_RE = re.compile(re.escape(MARKER) + r"([^\s]+)")
+LAUNCH_TAG_RE = re.compile(r"\s*\[omnigent-launch:[0-9a-f]{32}\]")
 REPLAY_HEAD = "Conversation so far:\nuser: "
 REPLAY_TAIL = (
     "Respond to the latest user message, using the conversation above as context.\n\nuser: "
@@ -621,9 +623,11 @@ def create_remote_conversation(
 ) -> str:
     """Start a remote conversation via ``agy --remote-agent -i`` and return its ``cascadeId``.
 
-    Serialized by a host lock so concurrent session creations unambiguously identify
-    their own new conversation in ``remote:listConversations``.
+    ``remote:listConversations`` is account-wide, so "new since the launch" can be
+    another launch's conversation (another host, state dir or client, which the host
+    lock does not cover). Only the conversation holding this launch's tag is ours.
     """
+    launch_tag = f"[omnigent-launch:{uuid.uuid4().hex}]"
     CREATE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     with CREATE_LOCK_FILE.open("w") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -635,7 +639,7 @@ def create_remote_conversation(
         cmd = [AGY_CLI, "--remote-agent", f"--project={project_id}"]
         if cli_model := resolve_cli_model(model):
             cmd.extend(["--model", cli_model])
-        cmd.extend(["-i", prompt])
+        cmd.extend(["-i", f"{prompt}\n\n{launch_tag}"])
 
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
@@ -661,9 +665,15 @@ def create_remote_conversation(
             convs = call_api("remote:listConversations").get("conversations") or []
             for conv in convs:
                 tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
-                if tid and tid not in before:
+                if tid and tid not in before and _holds_tag(str(tid)):
                     return str(tid)
             return None
+
+        def _holds_tag(tid: str) -> bool:
+            try:
+                return launch_tag in json.dumps(get_conversation(tid))
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException):
+                return False  # not readable yet; the next poll asks again
 
         try:
             deadline = time.monotonic() + CREATE_TIMEOUT_S
@@ -1369,7 +1379,14 @@ def remember(key: str, value: str | None) -> None:
 
 
 def first_prompt_key(cwd: str, prompt: str) -> str:
-    digest = hashlib.sha256(f"{cwd}\0{prompt.strip()}".encode()).hexdigest()[:24]
+    """Resume key for a replay that carries no conversation marker.
+
+    Two sessions can share a workspace and a first message, so the key includes the
+    parent: Omnigent's harness process, one per session, which outlives bridge respawns.
+    """
+    # ponytail: after a harness restart this starts a new conversation from the replay.
+    scope = f"{os.getppid()}\0{cwd}\0{prompt.strip()}"
+    digest = hashlib.sha256(scope.encode()).hexdigest()[:24]
     return f"first:{digest}"
 
 
@@ -1438,7 +1455,7 @@ def inspect_backlog(cascade_id: str, prompt: str) -> tuple[int, bool, bool]:
         stype = str(step.get("type") or "")
         if stype == "CORTEX_STEP_TYPE_USER_INPUT":
             last_user_idx = idx
-            last_user_text = _user_input_text(step).strip()
+            last_user_text = LAUNCH_TAG_RE.sub("", _user_input_text(step)).strip()
         if idx >= seen and stype not in ("", "CORTEX_STEP_TYPE_CHECKPOINT"):
             has_unseen_steps = True
 
