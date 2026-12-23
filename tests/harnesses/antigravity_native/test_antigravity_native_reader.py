@@ -5623,6 +5623,171 @@ async def test_undelivered_idle_edge_keeps_the_turn_open_until_the_backstop_repo
 
 
 # ---------------------------------------------------------------------------
+# Work resumed after a turn close, with no new USER_INPUT (#3611)
+# ---------------------------------------------------------------------------
+
+
+def _at_index(name: str, step_index: int) -> dict[str, Any]:
+    """Load a fixture step and place it at ``step_index``."""
+    step = _load(name)
+    step["metadata"].setdefault("sourceTrajectoryStepInfo", {})["stepIndex"] = step_index
+    return step
+
+
+async def _feed(
+    sink: _PostSink,
+    monkeypatch: pytest.MonkeyPatch,
+    state: reader._ReaderState,
+    *steps: dict[str, Any],
+    stream: bool = False,
+) -> None:
+    """Drive steps through the reader's committed (or stream) path."""
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+
+    async def _nothing(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(reader, "_maybe_emit_model_change", _nothing)
+    process = reader._process_stream_step if stream else reader._process_committed_step
+    async with httpx.AsyncClient(base_url="http://test") as client:
+        for step in steps:
+            await process(
+                step,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=_nothing,
+            )
+
+
+def _edges(sink: _PostSink) -> list[tuple[object, object]]:
+    """Return ``(status, response_id)`` of every status edge."""
+    return [
+        (data["status"], data.get("response_id"))
+        for event_type, data in sink.posts
+        if event_type == "external_session_status"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resumed",
+    [
+        "stream_run_command_done",
+        "stream_planner_tool_call",
+        "system_message",
+        "final_planner_only",
+    ],
+)
+async def test_turn_active_reopens_and_final_idle_names_its_step(
+    monkeypatch: pytest.MonkeyPatch, resumed: str
+) -> None:
+    """Resumed work re-opens the turn and the final IDLE carries its own response id."""
+    if resumed == "final_planner_only":
+        work = []
+    elif resumed == "system_message":
+        work = [{**_at_index("checkpoint", 3), "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"}]
+    else:
+        work = [_at_index(resumed, 3)]
+    sink = _PostSink()
+
+    await _feed(
+        sink,
+        monkeypatch,
+        reader._ReaderState(seen=set(), interacted=set()),
+        _load("user_input"),
+        _done_planner("Waiting on a background task.", step_index=2),
+        *work,
+        _done_planner("All done.", step_index=4),
+    )
+
+    assert _edges(sink) == [
+        ("running", None),
+        ("idle", f"agy_{_CASCADE_ID}_2"),
+        ("running", None),
+        ("idle", f"agy_{_CASCADE_ID}_4"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_turn_active_stays_closed_for_bookkeeping_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CHECKPOINT / CONVERSATION_HISTORY after the answer are not resumed work."""
+    sink = _PostSink()
+
+    await _feed(
+        sink,
+        monkeypatch,
+        reader._ReaderState(seen=set(), interacted=set()),
+        _load("user_input"),
+        _done_planner("All done.", step_index=2),
+        _at_index("checkpoint", 3),
+        _at_index("conversation_history", 4),
+    )
+
+    assert sink.statuses() == ["running", "idle"]
+
+
+@pytest.mark.asyncio
+async def test_turn_close_backstop_fires_after_resumed_work_once_per_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A generating planner re-opens; a re-read of it after the backstop does not."""
+    generating = _done_planner("Working", step_index=3)
+    generating["status"] = "CORTEX_STEP_STATUS_GENERATING"
+    state = reader._ReaderState(seen=set(), interacted=set())
+    sink = _PostSink()
+    await _feed(
+        sink,
+        monkeypatch,
+        state,
+        _load("user_input"),
+        _done_planner("Waiting.", step_index=2),
+        generating,
+        stream=True,
+    )
+    async with httpx.AsyncClient(base_url="http://test") as client:
+        await reader._close_stranded_turn(
+            client=client, session_id=_SESSION_ID, cascade_id=_CASCADE_ID, state=state
+        )
+    await _feed(sink, monkeypatch, state, generating, stream=True)
+
+    assert sink.statuses() == ["running", "idle", "running", "idle"]
+    # The backstop edge is named by the resumed step, not by the user turn.
+    turn_ids = [data.get("turn_id") for _type, data in sink.posts if data.get("status") == "idle"]
+    assert len(set(turn_ids)) == 2
+
+
+@pytest.mark.asyncio
+async def test_undelivered_idle_edge_is_reposted_with_the_same_response_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The backstop re-posts a lost close under the identity the server dedupes on."""
+    sink = _FlakyStatusSink()
+    state = reader._ReaderState(seen=set(), interacted=set())
+    await _feed(
+        sink, monkeypatch, state, _load("user_input"), _done_planner("Done.", step_index=2)
+    )
+    sink.fail_idle = False
+    async with httpx.AsyncClient(base_url="http://test") as client:
+        await reader._close_stranded_turn(
+            client=client, session_id=_SESSION_ID, cascade_id=_CASCADE_ID, state=state
+        )
+
+    assert _edges(sink)[-1] == ("idle", f"agy_{_CASCADE_ID}_2")
+
+
+def test_turn_close_false_for_planner_with_progress_text_and_tool_calls() -> None:
+    """Progress text beside ``toolCalls`` is not a close."""
+    step = _load("planner_response_tool_call_run_command")
+    step["plannerResponse"]["modifiedResponse"] = "Running it now."
+
+    assert reader._is_turn_close_step(step) is False
+
+
+# ---------------------------------------------------------------------------
 # Resumed long-running cascades: watermark seeding & sparse stepsUpdate indices
 # ---------------------------------------------------------------------------
 
