@@ -10,7 +10,10 @@ Served from ``localhost``, the one plain-HTTP host browsers allow WebAuthn on.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import re
+import secrets
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -87,6 +90,21 @@ def _post(page: Page, path: str, body: dict[str, object] | None = None) -> tuple
     return status, payload
 
 
+def _pkce_pair() -> tuple[str, str]:
+    """A fresh PKCE verifier and its S256 challenge, made as the app would (RFC 7636)."""
+    verifier = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _handoff_login_url(server: AccountsServer, code_challenge: str, method: str = "S256") -> str:
+    return (
+        f"{server.public_url}/login?mobile_handoff=1"
+        "&redirect_uri=omnigent%3A%2F%2Fauth%2Fcallback%3Fstate%3De2e-state"
+        f"&code_challenge={code_challenge}&code_challenge_method={method}"
+    )
+
+
 def _signed_in_as(page: Page) -> str | None:
     return page.evaluate(
         """async () => {
@@ -152,10 +170,8 @@ def test_mobile_handoff_moves_the_sign_in_to_the_app(
     app_opens: list[str] = []
     cdp.on("Page.frameRequestedNavigation", lambda event: app_opens.append(event["url"]))
     cdp.send("Page.enable")
-    page.goto(
-        f"{accounts_server.public_url}/login?mobile_handoff=1"
-        "&redirect_uri=omnigent%3A%2F%2Fauth%2Fcallback%3Fstate%3De2e-state"
-    )
+    verifier, challenge = _pkce_pair()
+    page.goto(_handoff_login_url(accounts_server, challenge))
     page.get_by_role("button", name="Sign in with passkey").click()
 
     open_app = page.get_by_role("link", name="Open the app")
@@ -173,7 +189,9 @@ def test_mobile_handoff_moves_the_sign_in_to_the_app(
         app = webview.new_page()
         app.goto(f"{accounts_server.public_url}/health")
         assert _signed_in_as(app) is None
-        status, session = _post(app, "/auth/mobile-handoff/exchange", {"code": code})
+        status, session = _post(
+            app, "/auth/mobile-handoff/exchange", {"code": code, "code_verifier": verifier}
+        )
         assert (status, session["user"]["id"]) == (200, ADMIN_USERNAME)
         assert _signed_in_as(app) == ADMIN_USERNAME
         app.goto(accounts_server.public_url)
@@ -181,17 +199,43 @@ def test_mobile_handoff_moves_the_sign_in_to_the_app(
     finally:
         webview.close()
 
-    # Whoever else saw the link can't use the code again.
-    assert _post(page, "/auth/mobile-handoff/exchange", {"code": code})[0] == 401
+    # The code is spent, even for whoever knows the verifier too.
+    replay = {"code": code, "code_verifier": verifier}
+    assert _post(page, "/auth/mobile-handoff/exchange", replay)[0] == 401
     assert _signed_in_as(page) is None
 
+    # An app that catches the link before the real one has the code but not the verifier.
+    # The form is skipped: Chromium ignores clicks in a tab that has just followed an app link.
+    login = {
+        "username": ADMIN_USERNAME,
+        "password": ADMIN_PASSWORD,
+        "mobile_handoff": True,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    for guess in ({}, {"code_verifier": _pkce_pair()[0]}):
+        status, issued = _post(page, "/auth/login", login)
+        assert status == 200
+        caught = {"code": issued["handoff_code"], **guess}
+        assert _post(page, "/auth/mobile-handoff/exchange", caught)[0] == 401
+        assert _signed_in_as(page) is None
 
-def test_foreign_handoff_redirect_is_refused(accounts_server: AccountsServer, page: Page) -> None:
+
+@pytest.mark.parametrize("problem", ["foreign redirect", "no challenge", "plain challenge"])
+def test_unsafe_handoff_link_is_refused(
+    accounts_server: AccountsServer, page: Page, problem: str
+) -> None:
     page.context.add_init_script(_NO_AUTOFILL)
     _add_authenticator(page)
+    _verifier, challenge = _pkce_pair()
     page.goto(
-        f"{accounts_server.public_url}/login?mobile_handoff=1"
-        "&redirect_uri=https%3A%2F%2Fevil.example%2Fcallback"
+        {
+            "foreign redirect": _handoff_login_url(accounts_server, challenge).replace(
+                "omnigent%3A%2F%2Fauth", "https%3A%2F%2Fevil.example"
+            ),
+            "no challenge": _handoff_login_url(accounts_server, ""),
+            "plain challenge": _handoff_login_url(accounts_server, challenge, "plain"),
+        }[problem]
     )
     expect(page.get_by_role("alert")).to_contain_text("isn't valid")
     page.locator("#login-username").fill(ADMIN_USERNAME)

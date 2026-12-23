@@ -18,6 +18,7 @@
 
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
+import type { HandoffLoginFields } from "./mobileHandoff";
 import type { SerializedAuthenticationCredential, ServerAuthenticationOptions } from "./webauthn";
 
 // Standalone accounts endpoints skip the embed transport, so they add the routing key here.
@@ -26,11 +27,9 @@ function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
 }
 
 /** Body of POST /auth/login. */
-export interface LoginRequest {
+export interface LoginRequest extends Partial<HandoffLoginFields> {
   username: string;
   password: string;
-  /** Ask for a one-time code for the mobile app instead of a session. */
-  mobile_handoff?: true;
 }
 
 /** Successful login response — token is also set as a cookie. */
@@ -68,10 +67,9 @@ export interface PasskeyLoginChallenge {
 }
 
 /** Body of POST /auth/passkey/finish. */
-export interface PasskeyLoginRequest {
+export interface PasskeyLoginRequest extends Partial<HandoffLoginFields> {
   challenge_id: string;
   credential: SerializedAuthenticationCredential;
-  mobile_handoff?: true;
 }
 
 /** Shape of GET /auth/me when authenticated. */

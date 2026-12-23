@@ -24,7 +24,7 @@
  * unauth endpoint would leak the admin's username to anyone who can
  * reach the deploy.
  *
- * With ``?mobile_handoff=1&redirect_uri=omnigent://...`` a mobile app opened
+ * With ``?mobile_handoff=1&redirect_uri=omnigent://...`` and a PKCE challenge a mobile app opened
  * this tab to sign in: the login sends the app a one-time code instead of
  * signing this browser in (see mobileHandoff.ts).
  */
@@ -91,8 +91,9 @@ export function LoginPage() {
   // again (a loop). The user must re-enter their password; a successful submit
   // mints a new session whose iat clears the consent page's freshness check.
   const forceReauth = params.get("reauth") === "1";
-  const handoff = readMobileHandoff(params);
-  const handoffRefused = handoff !== null && handoff.redirectUri === null;
+  const requestedHandoff = readMobileHandoff(params);
+  const handoffRefused = requestedHandoff === "invalid";
+  const handoff = requestedHandoff === "invalid" ? null : requestedHandoff;
 
   const [username, setUsername] = useState(readLastUsername);
   const [password, setPassword] = useState("");
@@ -118,7 +119,7 @@ export function LoginPage() {
   // NOT short-circuit — show the form and require a fresh submit. Likewise for a
   // mobile handoff: the app is waiting for a code only a login produces.
   useEffect(() => {
-    if (forceReauth || handoff !== null) return;
+    if (forceReauth || requestedHandoff !== null) return;
     void (async () => {
       const account = await getMe();
       if (account !== null) {
@@ -189,7 +190,7 @@ export function LoginPage() {
     return {
       challenge_id: challengeId,
       credential,
-      ...(handoff ? { mobile_handoff: true as const } : {}),
+      ...handoff?.loginFields,
     };
   }
 
@@ -201,8 +202,8 @@ export function LoginPage() {
       return;
     }
     if (result.handoff_code !== undefined) {
-      // redirectUri is set: a refused one disables every way to sign in.
-      const link = handoffUrl(handoff!.redirectUri!, result.handoff_code);
+      // Set: only a login made for a handoff returns a code.
+      const link = handoffUrl(handoff!.redirectUri, result.handoff_code);
       setAppLink(link);
       window.location.href = link;
       return;
@@ -239,9 +240,7 @@ export function LoginPage() {
     setSubmitting(true);
     setError(null);
 
-    completeSignIn(
-      await loginRequest({ username, password, ...(handoff ? { mobile_handoff: true } : {}) }),
-    );
+    completeSignIn(await loginRequest({ username, password, ...handoff?.loginFields }));
   }
 
   const heading = (

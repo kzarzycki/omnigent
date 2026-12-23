@@ -4499,8 +4499,10 @@ def create_app(
         7. ``passkey_login`` (bool) is true when ``accounts`` users can sign in
            with a passkey (``POST /auth/passkey/begin`` and ``/finish``), and
            a mobile app can run that sign-in in a browser tab:
-           ``/login?mobile_handoff=1&redirect_uri=omnigent://...`` returns a
-           one-time ``code`` for ``POST /auth/mobile-handoff/exchange``.
+           ``/login?mobile_handoff=1&redirect_uri=omnigent://...`` plus a PKCE
+           ``code_challenge`` (``code_challenge_method=S256``) returns a one-time
+           ``code`` for ``POST /auth/mobile-handoff/exchange``, which takes the
+           ``code_verifier`` with it.
            Missing means false.
 
         Unknown fields MUST be ignored, and a missing manifest (404 — every

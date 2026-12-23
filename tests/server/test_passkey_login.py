@@ -6,6 +6,7 @@ WebAuthn code; nothing between the route and the database is stubbed.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -33,6 +34,14 @@ _PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
 _FINGERPRINT = ":".join(["AB"] * 32)
 _APK_ORIGIN = "android:apk-key-hash:" + b64u_encode(b"\xab" * 32)
 _SESSION_COOKIE = "__Host-ap_session"
+# The worked example of RFC 7636, Appendix B, so the server is checked against the standard.
+_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"  # pragma: allowlist secret
+_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"  # pragma: allowlist secret
+_HANDOFF = {
+    "mobile_handoff": True,
+    "code_challenge": _CHALLENGE,
+    "code_challenge_method": "S256",
+}
 
 
 @dataclass
@@ -69,7 +78,7 @@ class _Login:
         )
 
     async def handoff_code(self) -> str:
-        resp = await self.finish(await self.begin(), mobile_handoff=True)
+        resp = await self.finish(await self.begin(), **_HANDOFF)
         assert resp.status_code == 200, resp.text
         return resp.json()["handoff_code"]
 
@@ -114,6 +123,13 @@ async def login(tmp_path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Log
         transport=transport, base_url=_ORIGIN, headers={"Origin": _ORIGIN}
     ) as browser:
         yield _Login(app, broker, accounts, passkey, browser)
+
+
+async def _exchange(
+    client: httpx.AsyncClient, code: str, code_verifier: str | None = _VERIFIER
+) -> httpx.Response:
+    body = {"code": code} | ({} if code_verifier is None else {"code_verifier": code_verifier})
+    return await client.post("/auth/mobile-handoff/exchange", json=body)
 
 
 async def _signed_in_as(client: httpx.AsyncClient) -> str | None:
@@ -308,7 +324,7 @@ async def test_deleted_accounts_passkey_never_opens_its_successor(login: _Login)
 
 
 async def test_handoff_code_signs_in_the_webview_exactly_once(login: _Login) -> None:
-    resp = await login.finish(await login.begin(), mobile_handoff=True)
+    resp = await login.finish(await login.begin(), **_HANDOFF)
     assert resp.status_code == 200, resp.text
     # The browser tab gets a code and nothing that could act as the user.
     assert set(resp.json()) == {"handoff_code", "expires_in"}
@@ -319,13 +335,14 @@ async def test_handoff_code_signs_in_the_webview_exactly_once(login: _Login) -> 
 
     code = resp.json()["handoff_code"]
     async with login.new_client() as webview:
-        exchanged = await webview.post("/auth/mobile-handoff/exchange", json={"code": code})
+        exchanged = await _exchange(webview, code)
         assert exchanged.status_code == 200, exchanged.text
         assert exchanged.json()["user"]["id"] == "alice"
         assert await _signed_in_as(webview) == "alice"
     async with login.new_client() as thief:
-        replayed = await thief.post("/auth/mobile-handoff/exchange", json={"code": code})
+        replayed = await _exchange(thief, code)
         assert replayed.status_code == 401
+        assert "set-cookie" not in replayed.headers
         assert await _signed_in_as(thief) is None
 
 
@@ -336,17 +353,86 @@ async def test_password_login_can_hand_off_too(login: _Login) -> None:
         json={
             **credentials,
             "password": "nope",  # pragma: allowlist secret
-            "mobile_handoff": True,
+            **_HANDOFF,
         },
     )
     assert wrong.status_code == 401
-    issued = await login.browser.post("/auth/login", json={**credentials, "mobile_handoff": True})
+    issued = await login.browser.post("/auth/login", json={**credentials, **_HANDOFF})
     assert set(issued.json()) == {"handoff_code", "expires_in"}
-    exchanged = await login.browser.post(
-        "/auth/mobile-handoff/exchange", json={"code": issued.json()["handoff_code"]}
-    )
+    exchanged = await _exchange(login.browser, issued.json()["handoff_code"])
     assert exchanged.status_code == 200
     assert await _signed_in_as(login.browser) == "alice"
+
+
+@pytest.mark.parametrize(
+    "pkce",
+    [
+        {},
+        {"code_challenge_method": "S256"},
+        {"code_challenge": _CHALLENGE},
+        {"code_challenge": _CHALLENGE, "code_challenge_method": "plain"},
+        {"code_challenge": _CHALLENGE, "code_challenge_method": "s256"},
+        {"code_challenge": "", "code_challenge_method": "S256"},
+        {"code_challenge": _CHALLENGE[:-1], "code_challenge_method": "S256"},
+        {"code_challenge": _CHALLENGE + "=", "code_challenge_method": "S256"},
+        {"code_challenge": _CHALLENGE + "\n", "code_challenge_method": "S256"},
+        {"code_challenge": _CHALLENGE[:-1] + "+", "code_challenge_method": "S256"},
+    ],
+)
+async def test_handoff_without_an_s256_challenge_is_refused(
+    login: _Login, pkce: dict[str, str]
+) -> None:
+    begun = await login.begin()
+    passkey = await login.finish(begun, mobile_handoff=True, **pkce)
+    password = await login.browser.post(
+        "/auth/login",
+        json={"username": "alice", "password": _PASSWORD, "mobile_handoff": True, **pkce},
+    )
+    for refused in (passkey, password):
+        assert refused.status_code == 400, refused.text
+        assert set(refused.json()) == {"error"}
+        assert "set-cookie" not in refused.headers
+    assert await _signed_in_as(login.browser) is None
+    # Refused before the credential was looked at: the same challenge still signs in.
+    assert (await login.finish(begun, **_HANDOFF)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "code_verifier",
+    [
+        None,
+        "",
+        _CHALLENGE,
+        _VERIFIER[:-1] + "l",
+        _VERIFIER[:-1],
+        _VERIFIER + "=",
+        _VERIFIER[:-1] + "é",
+        "a" * 129,
+    ],
+)
+async def test_intercepted_code_is_useless_without_the_verifier(
+    login: _Login, code_verifier: str | None
+) -> None:
+    code = await login.handoff_code()
+    async with login.new_client() as thief:
+        refused = await _exchange(thief, code, code_verifier)
+        assert refused.status_code == 401, refused.text
+        assert refused.json() == {"error": "sign-in code invalid or expired"}
+        assert "set-cookie" not in refused.headers
+        assert await _signed_in_as(thief) is None
+    # One attempt per code: the thief gets no second guess, whatever it learns later.
+    assert (await _exchange(login.browser, code)).status_code == 401
+
+
+async def test_verifier_must_have_the_length_the_standard_asks_for(login: _Login) -> None:
+    for length, status in ((42, 401), (43, 200), (128, 200), (129, 401)):
+        verifier = "~" * length
+        challenge = b64u_encode(hashlib.sha256(verifier.encode()).digest())
+        issued = await login.finish(
+            await login.begin(), **{**_HANDOFF, "code_challenge": challenge}
+        )
+        exchanged = await _exchange(login.browser, issued.json()["handoff_code"], verifier)
+        assert exchanged.status_code == status, length
 
 
 async def test_handoff_code_expires_after_a_minute(
@@ -355,19 +441,19 @@ async def test_handoff_code_expires_after_a_minute(
     fresh, stale = await login.handoff_code(), await login.handoff_code()
     issued_by = time.monotonic()
     monkeypatch.setattr(mobile_handoff.time, "monotonic", lambda: issued_by + 55)
-    ok = await login.browser.post("/auth/mobile-handoff/exchange", json={"code": fresh})
+    ok = await _exchange(login.browser, fresh)
     assert ok.status_code == 200
     monkeypatch.setattr(mobile_handoff.time, "monotonic", lambda: issued_by + 60)
-    late = await login.browser.post("/auth/mobile-handoff/exchange", json={"code": stale})
+    late = await _exchange(login.browser, stale)
     assert late.status_code == 401
 
 
 async def test_handoff_code_dies_with_the_accounts_sessions(login: _Login) -> None:
     code = await login.handoff_code()
     login.accounts.update_password("alice", hash_password(_PASSWORD), revoke_sessions=True)
-    resp = await login.browser.post("/auth/mobile-handoff/exchange", json={"code": code})
+    resp = await _exchange(login.browser, code)
     assert resp.status_code == 401
-    unknown = await login.browser.post("/auth/mobile-handoff/exchange", json={"code": "nope"})
+    unknown = await _exchange(login.browser, "nope")
     assert unknown.status_code == 401
     assert unknown.json() == resp.json()
 

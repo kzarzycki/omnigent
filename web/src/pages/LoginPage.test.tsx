@@ -403,7 +403,14 @@ describe("LoginPage passkey sign-in", () => {
 });
 
 describe("LoginPage mobile handoff", () => {
+  const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"; // pragma: allowlist secret
+  const PKCE = `&code_challenge=${CHALLENGE}&code_challenge_method=S256`;
   const HANDOFF = "?mobile_handoff=1&redirect_uri=";
+  const HANDOFF_FIELDS = {
+    mobile_handoff: true,
+    code_challenge: CHALLENGE,
+    code_challenge_method: "S256",
+  };
   const APP_LINK = encodeURIComponent("omnigent://auth/callback?state=xyz");
 
   beforeEach(() => {
@@ -424,13 +431,13 @@ describe("LoginPage mobile handoff", () => {
       expires_in: 60,
     });
     // getMe resolves to a signed-in account here, and must not bounce the tab away.
-    renderLogin(HANDOFF + APP_LINK);
+    renderLogin(HANDOFF + APP_LINK + PKCE);
     fireEvent.click(await screen.findByRole("button", { name: "Sign in with passkey" }));
 
     const link = "omnigent://auth/callback?state=xyz&code=one-time";
     await waitFor(() => expect(hrefWrites).toEqual([link]));
     expect(accountsApi.finishPasskeyLogin).toHaveBeenCalledWith(
-      expect.objectContaining({ mobile_handoff: true }),
+      expect.objectContaining(HANDOFF_FIELDS),
     );
     expect(accountsApi.getMe).not.toHaveBeenCalled();
     expect(await screen.findByRole("link", { name: "Open the app" })).toHaveAttribute("href", link);
@@ -442,7 +449,7 @@ describe("LoginPage mobile handoff", () => {
       handoff_code: "one-time",
       expires_in: 60,
     });
-    renderLogin(HANDOFF + encodeURIComponent("omnigent://auth/callback"));
+    renderLogin(HANDOFF + encodeURIComponent("omnigent://auth/callback") + PKCE);
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
     fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "pw" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
@@ -450,23 +457,31 @@ describe("LoginPage mobile handoff", () => {
     expect(accountsApi.login).toHaveBeenCalledWith({
       username: "alice",
       password: "pw", // pragma: allowlist secret
-      mobile_handoff: true,
+      ...HANDOFF_FIELDS,
     });
   });
 
-  it.each(["", "https://evil.example/cb", "javascript:alert(1)", "omnigent-evil://auth/callback"])(
-    "refuses to sign in for the redirect %j",
-    async (redirect) => {
-      stubPasskeys(() => Promise.resolve(ASSERTION));
-      renderLogin(HANDOFF + encodeURIComponent(redirect));
-      expect(await screen.findByRole("alert")).toHaveTextContent(/isn't valid/);
-      fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
-      fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "pw" } });
-      const signIn = screen.getByRole("button", { name: /sign in/i });
-      expect(signIn).toBeDisabled();
-      fireEvent.submit(signIn.closest("form")!);
-      expect(accountsApi.login).not.toHaveBeenCalled();
-      expect(hrefWrites).toHaveLength(0);
-    },
-  );
+  it.each([
+    PKCE,
+    encodeURIComponent("https://evil.example/cb") + PKCE,
+    encodeURIComponent("javascript:alert(1)") + PKCE,
+    encodeURIComponent("omnigent-evil://auth/callback") + PKCE,
+    APP_LINK,
+    `${APP_LINK}&code_challenge=${CHALLENGE}`,
+    `${APP_LINK}&code_challenge=${CHALLENGE}&code_challenge_method=plain`,
+    `${APP_LINK}&code_challenge=short&code_challenge_method=S256`,
+  ])("refuses to sign in for the link %j", async (link) => {
+    stubPasskeys(() => Promise.resolve(ASSERTION));
+    renderLogin(HANDOFF + link);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/isn't valid/);
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
+    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "pw" } });
+    const signIn = screen.getByRole("button", { name: /sign in/i });
+    expect(signIn).toBeDisabled();
+    fireEvent.submit(signIn.closest("form")!);
+    expect(screen.queryByRole("button", { name: "Sign in with passkey" })).toBeNull();
+    expect(accountsApi.login).not.toHaveBeenCalled();
+    expect(accountsApi.beginPasskeyLogin).not.toHaveBeenCalled();
+    expect(hrefWrites).toHaveLength(0);
+  });
 });

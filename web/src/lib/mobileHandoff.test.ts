@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { handoffUrl, readMobileHandoff } from "./mobileHandoff";
 
-function redirectFor(redirect: string): string | null | undefined {
-  return readMobileHandoff(new URLSearchParams({ mobile_handoff: "1", redirect_uri: redirect }))
-    ?.redirectUri;
+const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"; // pragma: allowlist secret
+const LINK = {
+  mobile_handoff: "1",
+  redirect_uri: "omnigent://auth/callback",
+  code_challenge: CHALLENGE,
+  code_challenge_method: "S256",
+};
+
+function handoffFor(link: Partial<typeof LINK>) {
+  return readMobileHandoff(new URLSearchParams(link));
 }
 
 describe("readMobileHandoff", () => {
@@ -19,7 +26,14 @@ describe("readMobileHandoff", () => {
     "omnigent://auth",
     "omnigent://host.example:6767/auth/callback?state=a.b-c_d%20e&x=1",
   ])("accepts the app link %s", (redirect) => {
-    expect(redirectFor(redirect)).toBe(redirect);
+    expect(handoffFor({ ...LINK, redirect_uri: redirect })).toEqual({
+      redirectUri: redirect,
+      loginFields: {
+        mobile_handoff: true,
+        code_challenge: CHALLENGE,
+        code_challenge_method: "S256",
+      },
+    });
   });
 
   it.each([
@@ -40,8 +54,26 @@ describe("readMobileHandoff", () => {
     "omnigent://auth/callback#fragment",
     "omnigent://auth/callback?code=planted",
     "omnigent://auth/callback?a=1&%63ode=planted",
-  ])("refuses %j", (redirect) => {
-    expect(redirectFor(redirect)).toBe(null);
+  ])("refuses the redirect %j", (redirect) => {
+    expect(handoffFor({ ...LINK, redirect_uri: redirect })).toBe("invalid");
+  });
+
+  it.each(["", CHALLENGE.slice(1), `${CHALLENGE}=`, `${CHALLENGE}\n`, `+${CHALLENGE.slice(1)}`])(
+    "refuses the challenge %j",
+    (challenge) => {
+      expect(handoffFor({ ...LINK, code_challenge: challenge })).toBe("invalid");
+    },
+  );
+
+  it.each(["", "plain", "s256"])("refuses the challenge method %j", (method) => {
+    expect(handoffFor({ ...LINK, code_challenge_method: method })).toBe("invalid");
+  });
+
+  it("refuses a link that leaves out any part", () => {
+    for (const part of ["redirect_uri", "code_challenge", "code_challenge_method"] as const) {
+      const { [part]: _omitted, ...rest } = LINK;
+      expect(handoffFor(rest)).toBe("invalid");
+    }
   });
 });
 

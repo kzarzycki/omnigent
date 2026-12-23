@@ -122,12 +122,15 @@ them, so remove a passkey you no longer trust in Settings.
   WebAuthn `options`; `POST /auth/passkey/finish` (`{"challenge_id",
   "credential"}`) answers like `POST /auth/login`.
 - A mobile app whose WebView can't use the passkey opens
-  `/login?mobile_handoff=1&redirect_uri=omnigent://...` in a system browser
-  tab. After the sign-in the tab opens that link with `code` added, and the
-  WebView posts it to `POST /auth/mobile-handoff/exchange` (`{"code"}`) for
-  its session cookie. A code works once, within 60 seconds. The redirect must
-  be an `omnigent://` link; put a random `state` in its query and check it on
-  return. Another app can claim the same scheme and receive the code.
+  `/login?mobile_handoff=1&redirect_uri=omnigent://...&code_challenge=...&code_challenge_method=S256`
+  in a system browser tab. After the sign-in the tab opens that link with
+  `code` added, and the WebView posts it to `POST /auth/mobile-handoff/exchange`
+  (`{"code", "code_verifier"}`) for its session cookie. A code works for one
+  attempt, within 60 seconds. The redirect must be an `omnigent://` link; put a
+  random `state` in its query and check it on return. PKCE (RFC 7636) is
+  required, `S256` only: another app can claim the same scheme and receive the
+  code, but can't redeem it without the verifier. The app makes a fresh random
+  `code_verifier` (43 to 128 characters) for each sign-in and keeps it to itself.
 - `OMNIGENT_ANDROID_ASSET_LINKS_SHA256` (see `web/android/README.md`) also lets
   the apps signed with those certificates run the ceremony themselves: their
   `android:apk-key-hash:...` origin is accepted beside the server's own.

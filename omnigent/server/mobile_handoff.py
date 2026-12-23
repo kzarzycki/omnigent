@@ -5,6 +5,10 @@ passkeys work for any origin. The login answers with a code instead of a session
 the tab hands the code to the app through its ``omnigent://`` link, and the app's
 WebView trades it for its own session cookie.
 
+Any app can claim ``omnigent://`` and receive the code, so each one is bound to a
+PKCE challenge (RFC 7636, S256 only): only the app that opened the tab holds the
+verifier that redeems it.
+
 Codes live in process memory, like the WebAuthn challenges they follow, and only
 their digests are kept.
 """
@@ -12,9 +16,12 @@ their digests are kept.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
 import time
 from dataclasses import dataclass
+
+from omnigent.server.oidc import CODE_VERIFIER_RE, S256_CHALLENGE_RE, derive_code_challenge
 
 MOBILE_HANDOFF_TTL_SECONDS = 60
 
@@ -23,11 +30,21 @@ MOBILE_HANDOFF_TTL_SECONDS = 60
 class _PendingHandoff:
     user_id: str
     account_generation: str
+    code_challenge: str
     expires_at: float
 
 
 def _digest(code: str) -> bytes:
     return hashlib.sha256(code.encode("utf-8")).digest()
+
+
+def is_s256_challenge(code_challenge: str | None, code_challenge_method: str | None) -> bool:
+    """Whether a login carries the PKCE challenge a handoff needs; ``plain`` never counts."""
+    return (
+        code_challenge_method == "S256"
+        and code_challenge is not None
+        and S256_CHALLENGE_RE.fullmatch(code_challenge) is not None
+    )
 
 
 class MobileHandoffCodes:
@@ -36,8 +53,8 @@ class MobileHandoffCodes:
     def __init__(self) -> None:
         self._pending: dict[bytes, _PendingHandoff] = {}
 
-    def issue(self, user_id: str, account_generation: str) -> str:
-        """Return a new code for a user who has just signed in."""
+    def issue(self, user_id: str, account_generation: str, code_challenge: str) -> str:
+        """Return a new code for a user who has just signed in, bound to *code_challenge*."""
         now = time.monotonic()
         for digest in [k for k, v in self._pending.items() if v.expires_at <= now]:
             self._pending.pop(digest, None)
@@ -45,16 +62,22 @@ class MobileHandoffCodes:
         self._pending[_digest(code)] = _PendingHandoff(
             user_id=user_id,
             account_generation=account_generation,
+            code_challenge=code_challenge,
             expires_at=now + MOBILE_HANDOFF_TTL_SECONDS,
         )
         return code
 
-    def redeem(self, code: str) -> tuple[str, str] | None:
+    def redeem(self, code: str, code_verifier: str | None) -> tuple[str, str] | None:
         """Consume *code*, returning ``(user_id, account_generation)`` or ``None``.
 
-        The pop is atomic, so of two concurrent redemptions only one succeeds.
+        The pop is atomic, so of two concurrent redemptions only one succeeds. It comes
+        first, so a wrong or missing verifier burns the code instead of allowing a retry.
         """
         pending = self._pending.pop(_digest(code), None)
         if pending is None or pending.expires_at <= time.monotonic():
+            return None
+        if code_verifier is None or CODE_VERIFIER_RE.fullmatch(code_verifier) is None:
+            return None
+        if not hmac.compare_digest(derive_code_challenge(code_verifier), pending.code_challenge):
             return None
         return pending.user_id, pending.account_generation

@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -66,6 +67,11 @@ def _parse_strict_flag(name: str) -> bool:
 
 
 # ── PKCE helpers (RFC 7636) ──────────────────────────────────────
+
+# An S256 challenge is a 43-char base64url SHA-256 digest, and a
+# verifier is 43-128 unreserved characters.
+S256_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+CODE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 
 
 def generate_code_verifier() -> str:

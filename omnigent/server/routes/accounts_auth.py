@@ -48,7 +48,11 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
     effective_admin,
 )
-from omnigent.server.mobile_handoff import MOBILE_HANDOFF_TTL_SECONDS, MobileHandoffCodes
+from omnigent.server.mobile_handoff import (
+    MOBILE_HANDOFF_TTL_SECONDS,
+    MobileHandoffCodes,
+    is_s256_challenge,
+)
 from omnigent.server.oidc import mint_session_cookie
 from omnigent.server.passwords import (
     InvalidPasswordError,
@@ -84,6 +88,7 @@ _USERNAME_RE = r"^[a-z0-9][a-z0-9._-]{0,63}(@[a-z0-9.-]+\.[a-z]{2,})?$"
 
 _PASSKEY_LOGIN_FAILED = "passkey sign-in failed"
 _HANDOFF_FAILED = "sign-in code invalid or expired"
+_HANDOFF_NEEDS_PKCE = "mobile_handoff requires an S256 code_challenge"
 
 
 class LoginRequest(BaseModel):
@@ -103,12 +108,18 @@ class LoginRequest(BaseModel):
     :param mobile_handoff: When ``True``, answer with a one-time
         ``handoff_code`` for ``POST /auth/mobile-handoff/exchange`` instead of
         a session: a mobile app opened this browser tab and signs in with it.
+        Needs the two PKCE fields below, else 400.
+    :param code_challenge: The app's PKCE challenge (RFC 7636): the unpadded
+        base64url SHA-256 of a verifier only the app holds.
+    :param code_challenge_method: ``"S256"``, the only method accepted.
     """
 
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
     issue_refresh: bool = False
     mobile_handoff: bool = False
+    code_challenge: str | None = None
+    code_challenge_method: str | None = None
 
 
 class PasskeyLoginBeginRequest(BaseModel):
@@ -129,21 +140,29 @@ class PasskeyLoginFinishRequest(BaseModel):
     :param credential: The browser's WebAuthn assertion as JSON.
     :param issue_refresh: As on :class:`LoginRequest`.
     :param mobile_handoff: As on :class:`LoginRequest`.
+    :param code_challenge: As on :class:`LoginRequest`.
+    :param code_challenge_method: As on :class:`LoginRequest`.
     """
 
     challenge_id: str = Field(min_length=1, max_length=128)
     credential: dict[str, Any]
     issue_refresh: bool = False
     mobile_handoff: bool = False
+    code_challenge: str | None = None
+    code_challenge_method: str | None = None
 
 
 class MobileHandoffExchangeRequest(BaseModel):
     """Body of ``POST /auth/mobile-handoff/exchange``.
 
     :param code: The ``code`` the browser tab delivered to the app.
+    :param code_verifier: The PKCE verifier behind the login's
+        ``code_challenge``. Required: a missing one is refused with the same
+        401 as a wrong one.
     """
 
     code: str = Field(min_length=1, max_length=128)
+    code_verifier: str | None = None
 
 
 class RegisterRequest(BaseModel):
@@ -431,15 +450,17 @@ def create_accounts_auth_router(
         *,
         failure: str,
         issue_refresh: bool,
-        mobile_handoff: bool,
+        handoff_challenge: str | None,
         route: str,
     ) -> Response:
         """Finish a login here, or hand it to the mobile app that opened this browser tab.
 
         A handed-off login gives the tab a code only, no token or cookie: the
         session is minted when the app exchanges the code.
+
+        :param handoff_challenge: The app's PKCE challenge; ``None`` signs in here.
         """
-        if not mobile_handoff:
+        if handoff_challenge is None:
             return _complete_login(
                 user_id, generation, failure=failure, issue_refresh=issue_refresh, route=route
             )
@@ -449,11 +470,24 @@ def create_accounts_auth_router(
         return JSONResponse(
             status_code=200,
             content={
-                "handoff_code": handoff_codes.issue(user_id, generation),
+                "handoff_code": handoff_codes.issue(user_id, generation, handoff_challenge),
                 "expires_in": MOBILE_HANDOFF_TTL_SECONDS,
             },
             headers=NO_STORE_HEADERS,
         )
+
+    def _refuse_handoff_without_pkce(
+        body: LoginRequest | PasskeyLoginFinishRequest,
+    ) -> Response | None:
+        """400 for a handoff without a usable PKCE challenge, else ``None``.
+
+        Checked before the credential, so a bad app link costs no passkey challenge.
+        """
+        if not body.mobile_handoff or is_s256_challenge(
+            body.code_challenge, body.code_challenge_method
+        ):
+            return None
+        return JSONResponse(status_code=400, content={"error": _HANDOFF_NEEDS_PKCE})
 
     # ── Login / logout / me ───────────────────────────────────────
 
@@ -469,6 +503,9 @@ def create_accounts_auth_router(
         missing so timing comparison is constant). This matches
         OWASP authentication cheat-sheet guidance.
         """
+        refused = _refuse_handoff_without_pkce(body)
+        if refused is not None:
+            return refused
         username = body.username.strip().lower()
         password_hash, generation = account_store.login_snapshot(username)
         if generation is not None:
@@ -509,7 +546,7 @@ def create_accounts_auth_router(
             generation,
             failure="invalid username or password",
             issue_refresh=body.issue_refresh,
-            mobile_handoff=body.mobile_handoff,
+            handoff_challenge=body.code_challenge if body.mobile_handoff else None,
             route="auth/login",
         )
 
@@ -557,6 +594,9 @@ def create_accounts_auth_router(
         401 on any failure, always with the same message; the reason is only logged.
         """
         broker = _login_broker()
+        refused = _refuse_handoff_without_pkce(body)
+        if refused is not None:
+            return refused
         try:
             passkey, verified = broker.webauthn.finish_login(
                 challenge_id=body.challenge_id,
@@ -584,7 +624,7 @@ def create_accounts_auth_router(
             generation,
             failure=_PASSKEY_LOGIN_FAILED,
             issue_refresh=body.issue_refresh,
-            mobile_handoff=body.mobile_handoff,
+            handoff_challenge=body.code_challenge if body.mobile_handoff else None,
             route="auth/passkey/finish",
         )
 
@@ -592,10 +632,11 @@ def create_accounts_auth_router(
     async def mobile_handoff_exchange(body: MobileHandoffExchangeRequest) -> Response:
         """Trade a browser tab's one-time code for a session cookie in the app's WebView.
 
-        401 when the code is unknown, already used, expired, or its account was
-        revoked meanwhile. Works for password and passkey logins alike.
+        401 when the code is unknown, already used, expired, its verifier is missing
+        or wrong, or its account was revoked meanwhile. Any attempt uses the code up.
+        Works for password and passkey logins alike.
         """
-        redeemed = handoff_codes.redeem(body.code)
+        redeemed = handoff_codes.redeem(body.code, body.code_verifier)
         if redeemed is None or not account_store.accepts_generation(*redeemed):
             _logger.info("auth/mobile-handoff/exchange: refused")
             return JSONResponse(status_code=401, content={"error": _HANDOFF_FAILED})
