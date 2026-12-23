@@ -74,7 +74,9 @@ attributes equals the counters. Claude-native tokens sit on the existing
 One `omnigent.activity.tool_call` span per tool call carries `omnigent.repo`,
 `omnigent.project`, the tool's name and activity, and `omnigent.tool.output_bytes`
 (int): the UTF-8 bytes of the stored result (a native result is capped at 1 MiB), `0`
-for a call with no result.
+for a call with no result. A lazy MCP wrapper call (`call_mcp_tool`) also carries
+`omnigent.tool.mcp_server`, `omnigent.tool.mcp_tool` and `omnigent.tool.input_preview`
+(`<server>/<tool>`), so group MCP latency by those.
 
 In ClickHouse's OTel exporter schema (`otel_traces`) span attributes live in the
 `SpanAttributes` map as strings, so the queries cast with `toInt64OrZero` /
