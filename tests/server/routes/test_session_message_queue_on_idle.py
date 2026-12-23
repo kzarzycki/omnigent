@@ -184,6 +184,81 @@ async def test_a_quiet_native_pane_does_not_release_a_held_message(
     assert runner.texts(worker) == ["wake", "later"]
 
 
+def _age_quiet_pane(session_id: str) -> None:
+    """Make the session's pane look quiet for longer than a silent turn is believed."""
+    idle_queue._quiet[session_id] -= idle_queue._QUIET_TTL_S
+
+
+async def test_a_message_to_a_long_quiet_native_session_is_delivered_at_once(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _status(client, worker, "idle", "t1", confirmed=False)  # e.g. a slash command
+    _age_quiet_pane(worker)
+
+    response = await _send(client, worker, "wake", delivery="queue_on_idle")
+    await _settle()
+
+    assert "held" not in response.json()
+    assert runner.texts(worker) == ["wake"]
+
+
+async def test_a_held_message_goes_out_once_a_quiet_pane_expires_without_another_edge(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(idle_queue, "_QUIET_TTL_S", 0.5)
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "wake", delivery="queue_on_idle")
+    await _status(client, worker, "idle", "t1", confirmed=False)  # interrupted: no Stop hook
+
+    await poll_until_async(lambda: runner.texts(worker) == ["wake"])
+
+
+async def test_a_held_message_stays_in_the_snapshot_until_it_is_delivered(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _status(client, worker, "idle", "t1", confirmed=False)
+    held = (await _send(client, worker, "wake", delivery="queue_on_idle")).json()
+    await _settle()
+
+    snapshot = (await client.get(f"/v1/sessions/{worker}")).json()
+
+    assert held["held"] is True
+    assert [item["pending_id"] for item in snapshot["pending_inputs"]] == [held["pending_id"]]
+    assert snapshot["pending_inputs_count"] == 1
+    assert runner.texts(worker) == []
+
+
+async def test_an_adopted_idle_session_with_a_stored_quiet_pane_runs_the_turn(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(idle_queue, "_QUIET_TTL_S", 0.5)
+    worker = await _worker(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    # The labels a server without quiet expiry left behind: quiet, with no time.
+    store.set_labels(
+        worker,
+        {
+            idle_queue.QUEUE_LABEL: "1",
+            idle_queue.STATE_LABEL: json.dumps({"quiet": True, "consumed": "t0"}),
+        },
+    )
+    _restart()
+    await idle_queue.resume_after_restart()
+
+    held = await _send(client, worker, "wake", delivery="queue_on_idle")
+
+    await poll_until_async(lambda: runner.texts(worker) == ["wake"])
+    assert held.status_code == 202, held.text
+
+
 async def test_the_first_completion_after_a_restart_delivers_held_messages(
     client: httpx.AsyncClient, runner: _Runner
 ) -> None:
