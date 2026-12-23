@@ -16,6 +16,9 @@ import secrets
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
+from cachetools import LRUCache
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
     HostCreateWorktreeFrame,
@@ -44,6 +47,48 @@ WORKTREE_ROOT_LABEL_KEY = "omnigent.git.worktree_root_sha256"
 
 #: The ``owner/name`` of the ``origin`` the session's host reported for its workspace.
 WORKSPACE_REPO_LABEL_KEY = "omnigent.git.repo"
+
+# The ``owner/name`` last learned from an ``origin``, so a session whose own lookup hasn't
+# answered yet is attributed from its first span. Lost on restart, refilled by the next lookup.
+_MAX_LEARNED_REPOS = 1024
+_workspace_repos: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=_MAX_LEARNED_REPOS), reset_on_error=True
+)
+# ``""`` marks a project seen with two repositories.
+_project_repos: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=_MAX_LEARNED_REPOS), reset_on_error=True
+)
+
+
+def learn_repo(
+    *, host_id: str | None, workspace: str | None, project_id: str | None, repo: str
+) -> None:
+    """
+    Remember the repo an ``origin`` named for a host workspace and its project.
+
+    :param repo: ``"owner/name"``; ``""`` when the workspace has no hosted ``origin``, which
+        forgets the workspace's earlier answer.
+    """
+    if workspace:
+        if repo:
+            _workspace_repos[(host_id or "", workspace)] = repo
+        else:
+            _workspace_repos.pop((host_id or "", workspace), None)
+    if project_id and repo:
+        # ponytail: a project with two repos names neither until restart, rather than a wrong one.
+        known = _project_repos.get(project_id)
+        _project_repos[project_id] = repo if known in (None, repo) else ""
+
+
+def learned_workspace_repo(host_id: str | None, workspace: str | None) -> str:
+    """The repo learned for a host's workspace, or ``""``."""
+    return _workspace_repos.get((host_id or "", workspace), "") if workspace else ""
+
+
+def learned_project_repo(project_id: str) -> str:
+    """The one repo learned for a project's sessions, or ``""`` when none or several."""
+    return _project_repos.get(project_id, "")
+
 
 # Held so the loop doesn't collect a lookup before it ends.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
@@ -85,6 +130,13 @@ async def _record_workspace_repo(
         )
         repo = repo_from_workspace(listed.origin_url)
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is not None:
+            learn_repo(
+                host_id=getattr(conv, "host_id", None),
+                workspace=workspace,
+                project_id=getattr(conv, "project_id", None),
+                repo=repo,
+            )
         # An empty answer clears an earlier repo: the session may have moved workspace.
         if conv is None or (conv.labels or {}).get(WORKSPACE_REPO_LABEL_KEY, "") == repo:
             return
