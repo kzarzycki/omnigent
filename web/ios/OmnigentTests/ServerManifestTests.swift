@@ -73,6 +73,22 @@ final class ServerManifestTests: XCTestCase {
     XCTAssertEqual(https.auth?.sessionCookie, "__Host-ap_session")
   }
 
+  func testPasskeyLoginIsReadOnlyFromTheLiteralTrue() async throws {
+    let server = try Self.server(
+      #"{"manifest_version": 1, "auth": {"mode": "accounts"}, "passkey_login": true}"#)
+    let manifest = try await ServerManifest.fetch(for: server.url)
+    XCTAssertTrue(manifest.passkeyLogin)
+
+    for value in ["false", "null", "1", #""true""#, "[]"] {
+      let other = ServerManifest.parse(
+        Data(#"{"manifest_version": 1, "passkey_login": \#(value)}"#.utf8), serverURL: server.url)
+      XCTAssertEqual(other, ServerManifest(manifestVersion: 1, auth: nil), value)
+    }
+    let missing = ServerManifest.parse(
+      Data(#"{"manifest_version": 1}"#.utf8), serverURL: server.url)
+    XCTAssertFalse(missing.passkeyLogin, "An older server doesn't name it")
+  }
+
   func testNotFoundIsBaseline() async throws {
     let server = try MockHTTPServer { _, _ in
       (404, Self.json, Data(#"{"manifest_version": 1}"#.utf8))

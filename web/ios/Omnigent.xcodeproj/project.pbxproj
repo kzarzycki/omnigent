@@ -71,6 +71,7 @@
 		B10000000000000000000027 /* OidcCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* OidcCredentialStore.swift */; };
 		B10000000000000000000028 /* OidcCredentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000028 /* OidcCredentials.swift */; };
 		B10000000000000000000029 /* OidcWebSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000029 /* OidcWebSession.swift */; };
+		B1000000000000000000002B /* AccountsPasskeyLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002B /* AccountsPasskeyLogin.swift */; };
 		B20000000000000000000010 /* DatabricksWebContextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010 /* DatabricksWebContextTests.swift */; };
 		B20000000000000000000011 /* DatabricksSessionClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* DatabricksSessionClientTests.swift */; };
 		B20000000000000000000012 /* DatabricksWorkspaceBootstrapTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* DatabricksWorkspaceBootstrapTests.swift */; };
@@ -79,6 +80,7 @@
 		B20000000000000000000015 /* OidcCredentialsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* OidcCredentialsTests.swift */; };
 		B20000000000000000000016 /* OidcCredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000016 /* OidcCredentialStoreTests.swift */; };
 		B20000000000000000000017 /* OidcWebSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000017 /* OidcWebSessionTests.swift */; };
+		B20000000000000000000018 /* AccountsPasskeyLoginTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000018 /* AccountsPasskeyLoginTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -168,6 +170,7 @@
 		A10000000000000000000027 /* OidcCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcCredentialStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000028 /* OidcCredentials.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcCredentials.swift; sourceTree = "<group>"; };
 		A10000000000000000000029 /* OidcWebSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcWebSession.swift; sourceTree = "<group>"; };
+		A1000000000000000000002B /* AccountsPasskeyLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountsPasskeyLogin.swift; sourceTree = "<group>"; };
 		A20000000000000000000010 /* DatabricksWebContextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabricksWebContextTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000011 /* DatabricksSessionClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabricksSessionClientTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000012 /* DatabricksWorkspaceBootstrapTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabricksWorkspaceBootstrapTests.swift; sourceTree = "<group>"; };
@@ -176,6 +179,7 @@
 		A20000000000000000000015 /* OidcCredentialsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcCredentialsTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000016 /* OidcCredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcCredentialStoreTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000017 /* OidcWebSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OidcWebSessionTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000018 /* AccountsPasskeyLoginTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountsPasskeyLoginTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -263,6 +267,7 @@
 				A10000000000000000000027 /* OidcCredentialStore.swift */,
 				A10000000000000000000028 /* OidcCredentials.swift */,
 				A10000000000000000000029 /* OidcWebSession.swift */,
+				A1000000000000000000002B /* AccountsPasskeyLogin.swift */,
 				A1000000000000000000001D /* Omnigent.entitlements */,
 				A1000000000000000000000D /* Assets.xcassets */,
 				A10000000000000000000013 /* PrivacyInfo.xcprivacy */,
@@ -303,6 +308,7 @@
 				A20000000000000000000015 /* OidcCredentialsTests.swift */,
 				A20000000000000000000016 /* OidcCredentialStoreTests.swift */,
 				A20000000000000000000017 /* OidcWebSessionTests.swift */,
+				A20000000000000000000018 /* AccountsPasskeyLoginTests.swift */,
 			);
 			path = OmnigentTests;
 			sourceTree = "<group>";
@@ -493,6 +499,7 @@
 				B10000000000000000000027 /* OidcCredentialStore.swift in Sources */,
 				B10000000000000000000028 /* OidcCredentials.swift in Sources */,
 				B10000000000000000000029 /* OidcWebSession.swift in Sources */,
+				B1000000000000000000002B /* AccountsPasskeyLogin.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -528,6 +535,7 @@
 				B20000000000000000000015 /* OidcCredentialsTests.swift in Sources */,
 				B20000000000000000000016 /* OidcCredentialStoreTests.swift in Sources */,
 				B20000000000000000000017 /* OidcWebSessionTests.swift in Sources */,
+				B20000000000000000000018 /* AccountsPasskeyLoginTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
