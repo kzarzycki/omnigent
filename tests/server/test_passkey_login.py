@@ -332,7 +332,12 @@ async def test_handoff_code_signs_in_the_webview_exactly_once(login: _Login) -> 
 async def test_password_login_can_hand_off_too(login: _Login) -> None:
     credentials = {"username": "alice", "password": _PASSWORD}
     wrong = await login.browser.post(
-        "/auth/login", json={**credentials, "password": "nope", "mobile_handoff": True}
+        "/auth/login",
+        json={
+            **credentials,
+            "password": "nope",  # pragma: allowlist secret
+            "mobile_handoff": True,
+        },
     )
     assert wrong.status_code == 401
     issued = await login.browser.post("/auth/login", json={**credentials, "mobile_handoff": True})

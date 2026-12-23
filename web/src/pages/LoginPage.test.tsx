@@ -187,7 +187,10 @@ describe("LoginPage v2 (?login-v2=1) flow", () => {
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
     await waitFor(() =>
-      expect(accountsApi.login).toHaveBeenCalledWith({ username: "alice", password: "hunter2!" }),
+      expect(accountsApi.login).toHaveBeenCalledWith({
+        username: "alice",
+        password: "hunter2!", // pragma: allowlist secret
+      }),
     );
     await waitFor(() => expect(hrefWrites[0]).toBe("/"));
   });
@@ -446,7 +449,7 @@ describe("LoginPage mobile handoff", () => {
     await waitFor(() => expect(hrefWrites).toEqual(["omnigent://auth/callback?code=one-time"]));
     expect(accountsApi.login).toHaveBeenCalledWith({
       username: "alice",
-      password: "pw",
+      password: "pw", // pragma: allowlist secret
       mobile_handoff: true,
     });
   });

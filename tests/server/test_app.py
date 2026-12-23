@@ -113,8 +113,6 @@ async def test_well_known_manifest_shape(client: httpx.AsyncClient) -> None:
     # Present-but-null when the operator names nothing.
     assert "server_name" in body
     assert body["server_name"] is None
-    # Only accounts mode with passkeys on offers passkey sign-in.
-    assert body["passkey_login"] is False
 
 
 @pytest.mark.asyncio

@@ -46,7 +46,7 @@ from tests.e2e_ui.conftest import (
 # Seeded admin the browser signs in as. Bootstrapped on first boot from the
 # INIT_ADMIN env vars below (no store poking needed).
 ADMIN_USERNAME = "admin"
-ADMIN_PASSWORD = "e2e-admin-pw-123456"
+ADMIN_PASSWORD = "e2e-admin-pw-123456"  # pragma: allowlist secret
 
 
 @dataclass
@@ -184,7 +184,7 @@ def spawn_accounts_server(
         # Mount the /oauth/* device routes (opt-in, default-off).
         "OMNIGENT_DEVICE_GRANT_ENABLED": "1",
         "OPENAI_BASE_URL": f"{mock_llm_server_url}/v1",
-        "OPENAI_API_KEY": "mock-key",
+        "OPENAI_API_KEY": "mock-key",  # pragma: allowlist secret
         "ANTHROPIC_API_KEY": "",
     }
 
