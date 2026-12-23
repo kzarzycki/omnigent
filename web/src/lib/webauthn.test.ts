@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildCreationOptions,
   buildRequestOptions,
+  getPasskeyAssertion,
+  isPasskeyAutofillSupported,
   passkeyRecoveryHint,
   type ServerRegistrationOptions,
 } from "./webauthn";
@@ -48,6 +50,57 @@ describe("webauthn option building", () => {
     vi.stubGlobal("PublicKeyCredential", {});
     const opts = buildRequestOptions({ challenge: "Y2hhbGw" });
     expect(Object.keys(opts).sort()).toEqual(["challenge", "userVerification"]);
+  });
+});
+
+describe("passkey autofill", () => {
+  function stubBrowser(isConditionalMediationAvailable?: () => Promise<boolean>) {
+    const get = vi.fn().mockResolvedValue({
+      id: "cred",
+      rawId: new Uint8Array([1]).buffer,
+      type: "public-key",
+      response: {
+        clientDataJSON: new Uint8Array([2]).buffer,
+        authenticatorData: new Uint8Array([3]).buffer,
+        signature: new Uint8Array([4]).buffer,
+        userHandle: null,
+      },
+    });
+    vi.stubGlobal("navigator", { credentials: { create: vi.fn(), get } });
+    vi.stubGlobal("PublicKeyCredential", { isConditionalMediationAvailable });
+    return get;
+  }
+
+  it("follows the browser's answer, and is off when it has none", async () => {
+    stubBrowser(() => Promise.resolve(true));
+    expect(await isPasskeyAutofillSupported()).toBe(true);
+    stubBrowser(() => Promise.resolve(false));
+    expect(await isPasskeyAutofillSupported()).toBe(false);
+    stubBrowser(() => Promise.reject(new Error("blocked")));
+    expect(await isPasskeyAutofillSupported()).toBe(false);
+    stubBrowser(undefined);
+    expect(await isPasskeyAutofillSupported()).toBe(false);
+    vi.unstubAllGlobals();
+    expect(await isPasskeyAutofillSupported()).toBe(false);
+  });
+
+  it("passes mediation and the abort signal to the browser beside the options", async () => {
+    const get = stubBrowser();
+    const { signal } = new AbortController();
+    const assertion = await getPasskeyAssertion(
+      { challenge: "Y2hhbGw" },
+      { mediation: "conditional", signal },
+    );
+    expect(get).toHaveBeenCalledWith({
+      mediation: "conditional",
+      signal,
+      publicKey: expect.objectContaining({ userVerification: "required" }),
+    });
+    expect(assertion.response).toEqual({
+      clientDataJSON: "Ag",
+      authenticatorData: "Aw",
+      signature: "BA",
+    });
   });
 });
 

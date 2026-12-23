@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getMe, login, logout, signOutOfBrowserSession } from "./accountsApi";
+import {
+  beginPasskeyLogin,
+  finishPasskeyLogin,
+  getMe,
+  isPasskeyLoginAvailable,
+  login,
+  logout,
+  signOutOfBrowserSession,
+} from "./accountsApi";
 
 const fetchMock = vi.fn();
 
@@ -38,6 +46,53 @@ describe("accountsApi base path", () => {
     fetchMock.mockResolvedValue(jsonResponse({ id: "u1", is_admin: false }));
     await getMe();
     expect(fetchMock.mock.calls[0][0]).toBe("/proxy/6767/auth/me");
+  });
+});
+
+describe("passkey login", () => {
+  const credential = {
+    id: "cred",
+    rawId: "cred",
+    type: "public-key",
+    response: { clientDataJSON: "a", authenticatorData: "b", signature: "c" },
+  };
+
+  it("reads availability from the server manifest, and assumes none when unsure", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ passkey_login: true }));
+    expect(await isPasskeyLoginAvailable()).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toBe("/proxy/6767/.well-known/omnigent.json");
+    fetchMock.mockResolvedValueOnce(jsonResponse({ manifest_version: 1 }));
+    expect(await isPasskeyLoginAvailable()).toBe(false);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ passkey_login: true }, false));
+    expect(await isPasskeyLoginAvailable()).toBe(false);
+    fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    expect(await isPasskeyLoginAvailable()).toBe(false);
+  });
+
+  it("begins with or without a username and finishes with the credential", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ challenge_id: "c1", options: {} }));
+    await beginPasskeyLogin();
+    expect(await beginPasskeyLogin("alice")).toEqual({
+      ok: true,
+      challenge_id: "c1",
+      options: {},
+    });
+    await finishPasskeyLogin({ challenge_id: "c1", credential });
+    const calls = fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)]);
+    expect(calls).toEqual([
+      ["/proxy/6767/auth/passkey/begin", {}],
+      ["/proxy/6767/auth/passkey/begin", { username: "alice" }],
+      ["/proxy/6767/auth/passkey/finish", { challenge_id: "c1", credential }],
+    ]);
+  });
+
+  it("reports a refusal with the server's message", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: "passkey sign-in failed" }, false));
+    expect(await finishPasskeyLogin({ challenge_id: "c1", credential })).toEqual({
+      ok: false,
+      error: "passkey sign-in failed",
+      status: 401,
+    });
   });
 });
 

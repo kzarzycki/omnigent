@@ -46,7 +46,7 @@ from tests.e2e_ui.conftest import (
 # Seeded admin the browser signs in as. Bootstrapped on first boot from the
 # INIT_ADMIN env vars below (no store poking needed).
 ADMIN_USERNAME = "admin"
-ADMIN_PASSWORD = "e2e-admin-pw-123456"
+ADMIN_PASSWORD = "e2e-admin-pw-123456"  # pragma: allowlist secret
 
 
 @dataclass
@@ -105,7 +105,8 @@ def sign_in_as_admin(page: Page, server: AccountsServer) -> None:
     page.goto(f"{server.public_url}/login")
     page.locator("#login-username").fill(ADMIN_USERNAME)
     page.locator("#login-password").fill(ADMIN_PASSWORD)
-    page.get_by_role("button", name="Sign in").click()
+    # Exact: a server with passkeys on also offers "Sign in with passkey".
+    page.get_by_role("button", name="Sign in", exact=True).click()
     # A successful login hard-navigates away from /login.
     expect(page).not_to_have_url(re.compile(r"/login"), timeout=10_000)
 
@@ -117,12 +118,12 @@ def _swap_host(url: str, public_url: str) -> str:
     return urlunsplit((pub.scheme, pub.netloc, orig.path, orig.query, orig.fragment))
 
 
-def public_loopback_url(base_url: str) -> str:
-    """Return *base_url* through the browser's public-looking loopback alias."""
+def public_loopback_url(base_url: str, host: str = _PUBLIC_LOOPBACK_HOST) -> str:
+    """Return *base_url* through *host*, by default the browser's public-looking loopback alias."""
     parsed = urlsplit(base_url)
     if parsed.port is None:
         raise AssertionError(f"e2e base URL missing port: {base_url!r}")
-    return urlunsplit((parsed.scheme, f"{_PUBLIC_LOOPBACK_HOST}:{parsed.port}", "", "", ""))
+    return urlunsplit((parsed.scheme, f"{host}:{parsed.port}", "", "", ""))
 
 
 def _terminate(proc: subprocess.Popen[bytes]) -> None:
@@ -136,7 +137,9 @@ def _terminate(proc: subprocess.Popen[bytes]) -> None:
             proc.wait(timeout=5)
 
 
-def spawn_accounts_server(mock_llm_server_url: str, server_tmp) -> Iterator[AccountsServer]:
+def spawn_accounts_server(
+    mock_llm_server_url: str, server_tmp, *, browser_host: str = _PUBLIC_LOOPBACK_HOST
+) -> Iterator[AccountsServer]:
     """Spawn an accounts-mode server with the device grant; yield a handle.
 
     Mirrors the shared ``live_server`` spawn but in accounts mode with a
@@ -145,6 +148,8 @@ def spawn_accounts_server(mock_llm_server_url: str, server_tmp) -> Iterator[Acco
 
     :param mock_llm_server_url: Session-scoped mock LLM base (no real creds).
     :param server_tmp: A per-test temp dir (``tmp_path_factory.mktemp(...)``).
+    :param browser_host: Host name the browser uses. WebAuthn needs
+        ``"localhost"``, the only plain-HTTP name browsers treat as secure.
     :yields: An :class:`AccountsServer` handle.
     """
     import secrets
@@ -158,7 +163,7 @@ def spawn_accounts_server(mock_llm_server_url: str, server_tmp) -> Iterator[Acco
     agent_yaml_path.write_text(_TEST_AGENT_YAML)
 
     base_url = f"http://127.0.0.1:{port}"
-    public_url = public_loopback_url(base_url)
+    public_url = public_loopback_url(base_url, browser_host)
     pythonpath = f"{_REPO_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
 
     server_env = {
@@ -179,7 +184,7 @@ def spawn_accounts_server(mock_llm_server_url: str, server_tmp) -> Iterator[Acco
         # Mount the /oauth/* device routes (opt-in, default-off).
         "OMNIGENT_DEVICE_GRANT_ENABLED": "1",
         "OPENAI_BASE_URL": f"{mock_llm_server_url}/v1",
-        "OPENAI_API_KEY": "mock-key",
+        "OPENAI_API_KEY": "mock-key",  # pragma: allowlist secret
         "ANTHROPIC_API_KEY": "",
     }
 

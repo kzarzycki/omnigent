@@ -23,9 +23,14 @@
  * (``getpass.getuser()``), not a fixed string. Surfacing it via an
  * unauth endpoint would leak the admin's username to anyone who can
  * reach the deploy.
+ *
+ * With ``?mobile_handoff=1&redirect_uri=omnigent://...`` and a PKCE challenge a mobile app opened
+ * this tab to sign in: the login sends the app a one-time code instead of
+ * signing this browser in (see mobileHandoff.ts).
  */
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { KeyRoundIcon } from "lucide-react";
 import { useSearchParams } from "@/lib/routing";
 import { useAppName } from "@/lib/branding";
 import { withBasePath } from "@/lib/basePath";
@@ -33,7 +38,21 @@ import { useLoginV2 } from "@/lib/useLoginV2";
 import { AuthCardShell } from "@/pages/onboarding/AuthCardShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getMe, login as loginRequest } from "@/lib/accountsApi";
+import {
+  beginPasskeyLogin,
+  finishPasskeyLogin,
+  getMe,
+  isPasskeyLoginAvailable,
+  login as loginRequest,
+  type LoginResult,
+} from "@/lib/accountsApi";
+import { handoffUrl, readMobileHandoff } from "@/lib/mobileHandoff";
+import {
+  getPasskeyAssertion,
+  isPasskeyAutofillSupported,
+  isWebAuthnSupported,
+  passkeyRecoveryHint,
+} from "@/lib/webauthn";
 
 const DEFAULT_RETURN_TO = "/";
 const LAST_USERNAME_KEY = "omnigent.lastLoginUsername";
@@ -72,10 +91,16 @@ export function LoginPage() {
   // again (a loop). The user must re-enter their password; a successful submit
   // mints a new session whose iat clears the consent page's freshness check.
   const forceReauth = params.get("reauth") === "1";
+  const requestedHandoff = readMobileHandoff(params);
+  const handoffRefused = requestedHandoff === "invalid";
+  const handoff = requestedHandoff === "invalid" ? null : requestedHandoff;
 
   const [username, setUsername] = useState(readLastUsername);
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  // The app link carrying the one-time code, once a handoff login succeeded.
+  const [appLink, setAppLink] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(
     magicError === "expired"
       ? "That sign-in link has expired. Enter your password to sign in."
@@ -91,9 +116,10 @@ export function LoginPage() {
   //
   // EXCEPT under forced re-auth (?reauth=1, from device-grant consent): there
   // the whole point is to re-prove the password, so an existing session must
-  // NOT short-circuit — show the form and require a fresh submit.
+  // NOT short-circuit — show the form and require a fresh submit. Likewise for a
+  // mobile handoff: the app is waiting for a code only a login produces.
   useEffect(() => {
-    if (forceReauth) return;
+    if (forceReauth || requestedHandoff !== null) return;
     void (async () => {
       const account = await getMe();
       if (account !== null) {
@@ -118,22 +144,103 @@ export function LoginPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function onSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  useEffect(() => {
+    if (!isWebAuthnSupported() || handoffRefused) return;
+    let mounted = true;
+    void isPasskeyLoginAvailable().then((available) => {
+      if (mounted) setPasskeyAvailable(available);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [handoffRefused]);
+
+  // Offer passkeys in the username field's autofill while the form is idle. A
+  // browser runs one passkey request at a time, so a submit withdraws the offer.
+  const offerAutofill = passkeyAvailable && !submitting && appLink === null;
+  useEffect(() => {
+    if (!offerAutofill) return;
+    const offer = new AbortController();
+    void (async () => {
+      if (!(await isPasskeyAutofillSupported()) || offer.signal.aborted) return;
+      const begun = await beginPasskeyLogin();
+      if (!begun.ok || offer.signal.aborted) return;
+      let credential;
+      try {
+        credential = await getPasskeyAssertion(begun.options, {
+          mediation: "conditional",
+          signal: offer.signal,
+        });
+      } catch {
+        return; // Withdrawn, or dismissed: the user never picked a passkey.
+      }
+      setSubmitting(true);
+      setError(null);
+      completeSignIn(await finishPasskeyLogin(passkeyRequest(begun.challenge_id, credential)));
+    })();
+    return () => offer.abort();
+    // The callbacks only read values derived from the URL, which don't change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offerAutofill]);
+
+  function passkeyRequest(
+    challengeId: string,
+    credential: Awaited<ReturnType<typeof getPasskeyAssertion>>,
+  ) {
+    return {
+      challenge_id: challengeId,
+      credential,
+      ...handoff?.loginFields,
+    };
+  }
+
+  /** Leave the page after a login, or show why it failed. */
+  function completeSignIn(result: LoginResult) {
+    if (!result.ok) {
+      setSubmitting(false);
+      setError(result.error);
+      return;
+    }
+    if (result.handoff_code !== undefined) {
+      // Set: only a login made for a handoff returns a code.
+      const link = handoffUrl(handoff!.redirectUri, result.handoff_code);
+      setAppLink(link);
+      window.location.href = link;
+      return;
+    }
+    rememberUsername(result.user.id);
+    // Hard-navigate so identity.ts re-runs and every cached
+    // query is rebuilt against the new session.
+    window.location.href = returnTo;
+  }
+
+  async function onPasskey() {
     if (submitting) return;
     setSubmitting(true);
     setError(null);
-
-    const result = await loginRequest({ username, password });
-    if (result.ok) {
-      rememberUsername(username);
-      // Hard-navigate so identity.ts re-runs and every cached
-      // query is rebuilt against the new session.
-      window.location.href = returnTo;
+    const begun = await beginPasskeyLogin(username.trim() || undefined);
+    if (!begun.ok) {
+      completeSignIn(begun);
       return;
     }
-    setSubmitting(false);
-    setError(result.error);
+    let credential;
+    try {
+      credential = await getPasskeyAssertion(begun.options);
+    } catch (cause) {
+      setSubmitting(false);
+      setError(passkeyRecoveryHint("proof", cause) ?? "Passkey sign-in failed. Try again.");
+      return;
+    }
+    completeSignIn(await finishPasskeyLogin(passkeyRequest(begun.challenge_id, credential)));
+  }
+
+  async function onSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (submitting || handoffRefused) return;
+    setSubmitting(true);
+    setError(null);
+
+    completeSignIn(await loginRequest({ username, password, ...handoff?.loginFields }));
   }
 
   const heading = (
@@ -143,7 +250,18 @@ export function LoginPage() {
     </div>
   );
 
-  const body: ReactNode = (
+  const body: ReactNode = appLink ? (
+    <div className="space-y-4 text-center">
+      <h1 className="text-2xl font-semibold tracking-tight">Signed in</h1>
+      <p className="text-ui text-muted-foreground">
+        Return to the {appName} app. If it didn't open by itself, open it here within a minute.
+      </p>
+      {/* Browsers may block an app link the page follows by itself; a tap always works. */}
+      <Button asChild className="w-full">
+        <a href={appLink}>Open the app</a>
+      </Button>
+    </div>
+  ) : (
     <>
       {heading}
 
@@ -155,7 +273,7 @@ export function LoginPage() {
           <Input
             id="login-username"
             type="text"
-            autoComplete="username"
+            autoComplete={passkeyAvailable ? "username webauthn" : "username"}
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             disabled={submitting}
@@ -182,6 +300,15 @@ export function LoginPage() {
           />
         </div>
 
+        {handoffRefused && (
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
+          >
+            This app sign-in link isn't valid. Go back to the app and try again.
+          </div>
+        )}
+
         {error !== null && (
           <div
             role="alert"
@@ -194,11 +321,24 @@ export function LoginPage() {
         <Button
           type="submit"
           className="w-full"
-          disabled={submitting || password.length === 0}
+          disabled={submitting || handoffRefused || password.length === 0}
           componentId="login.sign_in"
         >
           {submitting ? "Signing in…" : "Sign in"}
         </Button>
+        {passkeyAvailable && (
+          <Button
+            type="button"
+            variant="outline"
+            className="w-full"
+            disabled={submitting}
+            onClick={() => void onPasskey()}
+            componentId="login.sign_in_with_passkey"
+          >
+            <KeyRoundIcon className="mr-1.5 size-4" />
+            Sign in with passkey
+          </Button>
+        )}
       </form>
 
       <p className="text-center text-sm text-muted-foreground">

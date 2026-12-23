@@ -39,6 +39,7 @@ from omnigent.db.db_models import (
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
+    SqlUserPasskey,
     SqlWorkflow,
     current_workspace_id,
 )
@@ -107,6 +108,16 @@ def _to_account(row: SqlUser) -> Account:
     )
 
 
+def _delete_passkeys(session: Session, user_id: str) -> None:
+    """Remove every passkey enrolled under *user_id*, since each one can sign in as that name."""
+    session.execute(
+        delete(SqlUserPasskey).where(
+            SqlUserPasskey.workspace_id == current_workspace_id(),
+            SqlUserPasskey.user_id == user_id,
+        )
+    )
+
+
 def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> None:
     """Disable everything *user_id* owns that could act without them present.
 
@@ -116,6 +127,7 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     as tombstones instead of being dropped.
     """
     workspace_id = current_workspace_id()
+    _delete_passkeys(session, user_id)
     session.execute(
         delete(SqlUserDailyCost).where(
             SqlUserDailyCost.workspace_id == workspace_id,
@@ -344,6 +356,8 @@ class SqlAlchemyAccountStore:
                     "A deleted account's Inbox items are still being removed. Try again.",
                     code=ErrorCode.CONFLICT,
                 )
+            # A passkey left by an earlier holder of this name must not sign in to the new account.
+            _delete_passkeys(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = is_admin
             row.password_hash = password_hash

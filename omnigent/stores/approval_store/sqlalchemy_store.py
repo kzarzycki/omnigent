@@ -168,6 +168,18 @@ class SqlAlchemyApprovalStore:
             )
             return _passkey_from_row(row) if row is not None else None
 
+    def find_passkey_by_credential_id(self, credential_id_b64: str) -> UserPasskey | None:
+        """Find whose passkey *credential_id_b64* is; credential ids are unique across users."""
+        ws = current_workspace_id()
+        with self._managed_session("passkeys.find_by_credential_id") as session:
+            row = session.scalar(
+                select(SqlUserPasskey).where(
+                    SqlUserPasskey.workspace_id == ws,
+                    SqlUserPasskey.credential_id_b64 == credential_id_b64,
+                )
+            )
+            return _passkey_from_row(row) if row is not None else None
+
     def create_passkey(
         self,
         *,
