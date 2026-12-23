@@ -1016,20 +1016,17 @@ def test_native_ask_gate_lock_keys_by_session_and_policy() -> None:
     """
     from omnigent.server.routes.sessions import _native_ask_gate_lock
 
-    lock_a = _native_ask_gate_lock("8e32600337d08f59ad381caf96a90659", "session_cost_guard")
+    session_a = "8e32600337d08f59ad381caf96a90659"  # pragma: allowlist secret
+    lock_a = _native_ask_gate_lock(session_a, "session_cost_guard")
     # Same key → same lock: this is what makes parallel tool calls that
     # all trip one checkpoint share a single gate.
-    assert (
-        _native_ask_gate_lock("8e32600337d08f59ad381caf96a90659", "session_cost_guard") is lock_a
-    )
+    assert _native_ask_gate_lock(session_a, "session_cost_guard") is lock_a
     # Different policy on the same session → different lock, so a cost ask
     # and (say) a destructive-file ask can prompt concurrently.
-    assert _native_ask_gate_lock("8e32600337d08f59ad381caf96a90659", "other_policy") is not lock_a
+    assert _native_ask_gate_lock(session_a, "other_policy") is not lock_a
     # Different session → different lock, so sessions stay independent.
-    assert (
-        _native_ask_gate_lock("19b2d8e5c4e1733f25034907cb7d05ed", "session_cost_guard")
-        is not lock_a
-    )
+    session_b = "19b2d8e5c4e1733f25034907cb7d05ed"  # pragma: allowlist secret
+    assert _native_ask_gate_lock(session_b, "session_cost_guard") is not lock_a
 
 
 async def test_concurrent_cost_asks_serialize_and_collapse_sibling(
@@ -1607,29 +1604,47 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 #
 # Measured (both dialects) for the seed below: one owner grant, one agent
 # declaring one tool_call policy, one conversation, no declared labels, no
-# children. Composition: spawn-tree scan 3.
+# children.
 #
-# ACL resolution (3), the handler's conversation load (3), session-policy
-# lookup (1), and agent row (1) are all served from write-invalidated hot-read
-# caches once warmed by the warm-up request below, leaving only the fresh
-# 3-statement spawn-tree scan in steady state. A cold process still pays them.
-_EVALUATE_ROUTE_SQL_BUDGET = 3
+# Steady state, 4: the spawn-tree usage scan (1) and the builder's fresh read of
+# the session and root rows (3: conversations + labels + metadata). That read
+# follows the scan so a switch or delete during it is refused; a preloaded or
+# cached row cannot stand in for it. ACL resolution (3), the handler's
+# conversation load (3), session-policy lookup (1) and agent row (1) come from
+# write-invalidated hot-read caches warmed by the request below.
+#
+# Without the conversation cache, 7: the handler's load (3) is added. The
+# builder reuses that row; reading it again would make 10. Only this case can
+# see the preload, since the cache serves a second read with no SQL.
+_EVALUATE_ROUTE_SQL_BUDGET = 4
+_EVALUATE_ROUTE_SQL_BUDGET_NO_CONVERSATION_CACHE = 7
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conversation_cache", "budget"),
+    [
+        (True, _EVALUATE_ROUTE_SQL_BUDGET),
+        (False, _EVALUATE_ROUTE_SQL_BUDGET_NO_CONVERSATION_CACHE),
+    ],
+    ids=["cached", "no-conversation-cache"],
+)
 async def test_authenticated_evaluate_route_sql_budget(
     auth_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    conversation_cache: bool,
+    budget: int,
 ) -> None:
     """
     Pin the route's SQL count so the description cannot drift from the code,
     and so removing the preload is detectable.
 
-    This is the oracle for the preload optimisation: dropping the
-    ``conversation=`` argument in ``_build_engine`` makes the builder read
-    the conversation again, which changes this count. A behavioural
-    assertion alone cannot see that, because both variants return the same
-    verdict.
+    The ``no-conversation-cache`` case is the oracle for the preload
+    optimisation: dropping the ``conversation=`` argument in
+    ``_build_engine`` makes the builder read the conversation again, which
+    changes its count. A behavioural assertion alone cannot see that, because
+    both variants return the same verdict.
     """
     from sqlalchemy import event as sa_event
 
@@ -1648,6 +1663,11 @@ async def test_authenticated_evaluate_route_sql_budget(
         f"/v1/sessions/{session_id}/policies/evaluate", json=payload, headers=headers
     )
 
+    if not conversation_cache:
+        monkeypatch.setattr(
+            SqlAlchemyConversationStore, "try_get_conversation_cached", lambda self, _id: None
+        )
+
     engine = _engine_cache[db_uri]
     statements: list[str] = []
 
@@ -1664,6 +1684,4 @@ async def test_authenticated_evaluate_route_sql_budget(
         sa_event.remove(engine, "before_cursor_execute", _on_exec)
 
     assert resp.status_code == 200, resp.text
-    assert len(statements) == _EVALUATE_ROUTE_SQL_BUDGET, [
-        s.split("\n")[0][:80] for s in statements
-    ]
+    assert len(statements) == budget, [s.split("\n")[0][:80] for s in statements]
