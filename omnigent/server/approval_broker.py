@@ -189,9 +189,13 @@ class PendingApprovalRequest:
             available_scopes.append("everywhere")
             default_scope = "session" if self.session_id else "everywhere"
             available_durations = ["once", "1h", "until_revoked"]
-        # One `pip install` or `git fetch` makes dozens of requests, so a network card
-        # preselects a one-hour grant instead of asking again at every request.
-        default_duration: DurationKind = "1h" if self.action_kind == EGRESS_ACTION_KIND else "once"
+        # One `pip install` or `git fetch` makes dozens of requests, and a `sudo` command is
+        # often rerun, so those cards preselect a one-hour grant where it is offered.
+        default_duration: DurationKind = (
+            "1h"
+            if self.action_kind in (EGRESS_ACTION_KIND, "sudo") and "1h" in available_durations
+            else "once"
+        )
         payload: dict[str, Any] = {
             "id": self.id,
             "action_kind": self.action_kind,
