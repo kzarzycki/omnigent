@@ -178,6 +178,7 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
+from omnigent.server.routes._host_worktree import spawn_workspace_repo_record
 from omnigent.server.routes._machine_start import (
     machine_access_for,
     require_machine_agent_allowed,
@@ -1661,6 +1662,14 @@ def register_core_routes(
             # No runner will ever relay this session's end, so its subscribers (a JSON or a
             # bundled create alike) hear the failed launch from here.
             session_subscriptions.notify_turn_end(session_id, "failed", None)
+        else:
+            spawn_workspace_repo_record(
+                host_registry=host_registry,
+                host_conn=conn,
+                conversation_store=conversation_store,
+                session_id=session_id,
+                workspace=workspace,
+            )
         return runner_id, launch_failed
 
     def _side_chat_allowed_sync(

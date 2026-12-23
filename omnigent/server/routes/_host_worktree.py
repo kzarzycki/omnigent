@@ -24,7 +24,9 @@ from omnigent.host.frames import (
     encode_host_frame,
 )
 from omnigent.host.git_worktree import WORKTREE_CREATE_BUDGET_S
+from omnigent.runtime.usage_metrics import repo_from_workspace
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -38,6 +40,58 @@ _WORKTREE_CREATE_TIMEOUT_S: float = WORKTREE_CREATE_BUDGET_S + _WORKTREE_TIMEOUT
 
 
 WORKTREE_ROOT_LABEL_KEY = "omnigent.git.worktree_root_sha256"
+
+
+#: The ``owner/name`` of the ``origin`` the session's host reported for its workspace.
+WORKSPACE_REPO_LABEL_KEY = "omnigent.git.repo"
+
+# Held so the loop doesn't collect a lookup before it ends.
+_repo_records: set[asyncio.Task[None]] = set()
+
+
+def spawn_workspace_repo_record(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    conversation_store: ConversationStore,
+    session_id: str,
+    workspace: str,
+) -> None:
+    """
+    Record the workspace's repo on the session, in the background and best-effort.
+
+    The server can't read a checkout on a remote host, so it asks the host, which
+    telemetry attribution (``omnigent.repo``) then reads off the row.
+    """
+    task = asyncio.create_task(
+        _record_workspace_repo(host_registry, host_conn, conversation_store, session_id, workspace)
+    )
+    _repo_records.add(task)
+    task.add_done_callback(_repo_records.discard)
+
+
+async def _record_workspace_repo(
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    conversation_store: ConversationStore,
+    session_id: str,
+    workspace: str,
+) -> None:
+    """Ask the host for *workspace*'s ``origin`` and store its ``owner/name`` when changed."""
+    try:
+        listed = await list_worktrees_with_metadata_on_host(
+            host_registry=host_registry, host_conn=host_conn, repo_path=workspace
+        )
+        repo = repo_from_workspace(listed.origin_url)
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        # An empty answer clears an earlier repo: the session may have moved workspace.
+        if conv is None or (conv.labels or {}).get(WORKSPACE_REPO_LABEL_KEY, "") == repo:
+            return
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {WORKSPACE_REPO_LABEL_KEY: repo}
+        )
+    except Exception:
+        _logger.debug("No workspace repo for session %s", session_id, exc_info=True)
 
 
 def worktree_root_fingerprint(path: str) -> str:
