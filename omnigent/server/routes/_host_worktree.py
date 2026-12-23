@@ -46,6 +46,7 @@ WORKTREE_ROOT_LABEL_KEY = "omnigent.git.worktree_root_sha256"
 WORKSPACE_REPO_LABEL_KEY = "omnigent.git.repo"
 
 # Held so the loop doesn't collect a lookup before it ends.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _repo_records: set[asyncio.Task[None]] = set()
 
 
