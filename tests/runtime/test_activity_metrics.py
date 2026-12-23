@@ -949,6 +949,63 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
             assert set(attrs) == allowed_counter_keys
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        (
+            "call_mcp_tool",
+            json.dumps(
+                {
+                    "ServerName": "github",
+                    "ToolName": "list_issues",
+                    "Arguments": {"token": "super_secret_value"},
+                }
+            ),
+            ("github", "list_issues", "github/list_issues"),
+        ),
+        (
+            "call_mcp_tool",
+            {"server_name": " docs ", "tool_name": "x" * 500},
+            ("docs", "x" * 128, "docs/" + "x" * 128),
+        ),
+        (
+            "lazy_mcp",
+            {"ServerName": "github", "ToolName": "get_me"},
+            ("github", "get_me", "github/get_me"),
+        ),
+        ("call_mcp_tool", {"ToolName": "get_me"}, (None, "get_me", None)),
+        ("lazy_mcp", {"tool_name": "get_me"}, (None, None, None)),
+        ("call_mcp_tool", {"ServerName": {"token": "super_secret_value"}}, (None, None, None)),
+        ("call_mcp_tool", {"ServerName": "a\nb", "ToolName": "  "}, (None, None, None)),
+        ("call_mcp_tool", '{"ServerName": "github", "super_secret_value', (None, None, None)),
+        ("call_mcp_tool", None, (None, None, None)),
+    ],
+)
+def test_tool_call_span_names_inner_mcp_server_and_tool(
+    span_exporter: InMemorySpanExporter,
+    name: str,
+    arguments: Any,
+    expected: tuple[str | None, str | None, str | None],
+) -> None:
+    """Wrapper calls are attributed by server and tool name only, on timed and untimed spans."""
+    activity_metrics.set_session_context("s_mcp", labels=None, excluded=False)
+    activity_metrics.observe_tool_call("s_mcp", name, arguments, "m1", now=1.0)
+    activity_metrics.observe_tool_result("s_mcp", "m1", now=2.0)
+    activity_metrics.observe_tool_call("s_mcp", name, arguments, None, now=3.0)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for span in spans:
+        attrs = dict(span.attributes or {})
+        assert attrs["omnigent.tool.name"] == name
+        assert (
+            attrs.get("omnigent.tool.mcp_server"),
+            attrs.get("omnigent.tool.mcp_tool"),
+            attrs.get("omnigent.tool.input_preview"),
+        ) == expected
+        assert "super_secret_value" not in json.dumps(attrs)
+
+
 def test_tool_call_span_untimed_no_call_id_and_eviction_fail_closed(
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,

@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from opentelemetry import metrics as otel_metrics
@@ -56,6 +57,8 @@ _IDLE_GAP_S = 300.0
 # Bounded session and in-flight call caches; oldest entries are evicted past the cap.
 _MAX_TRACKED_SESSIONS = 2048
 _MAX_INFLIGHT_PER_SESSION = 256
+# Longest inner MCP server or tool name recorded on a span.
+_MAX_MCP_NAME_CHARS = 128
 
 ACTIVITIES = frozenset(
     {
@@ -248,6 +251,8 @@ class _InflightCall(NamedTuple):
     subactivity: str
     start_mono: float
     start_ns: int
+    # Inner MCP server and tool names of a wrapper call, as span attributes.
+    mcp_attrs: Mapping[str, str] = MappingProxyType({})
 
 
 @dataclass
@@ -313,6 +318,7 @@ def _emit_tool_call_span(
     labels: Mapping[str, str],
     span_attrs: Mapping[str, str] | None,
     output_bytes: int = 0,
+    mcp_attrs: Mapping[str, str] | None = None,
 ) -> None:
     """Emit one ``omnigent.activity.tool_call`` OTel span with bounded tool metadata."""
     if not telemetry.telemetry_enabled():
@@ -327,6 +333,7 @@ def _emit_tool_call_span(
         "omnigent.tool.timed": bool(timed),
         "omnigent.tool.is_error": bool(is_error),
         "omnigent.tool.output_bytes": int(output_bytes),
+        **(mcp_attrs or {}),
     }
     if span_attrs:
         for key in _SPAN_ATTR_KEYS:
@@ -356,6 +363,7 @@ def _emit_untimed_tool_call_span(
     start_ns: int,
     labels: Mapping[str, str],
     span_attrs: Mapping[str, str] | None,
+    mcp_attrs: Mapping[str, str] | None = None,
 ) -> None:
     """Emit one zero-duration untimed ``omnigent.activity.tool_call`` span."""
     _emit_tool_call_span(
@@ -371,6 +379,7 @@ def _emit_untimed_tool_call_span(
         is_error=False,
         labels=labels,
         span_attrs=span_attrs,
+        mcp_attrs=mcp_attrs,
     )
 
 
@@ -395,6 +404,7 @@ def _get_or_create_session(session_id: str) -> _SessionState:
                     start_ns=entry.start_ns,
                     labels=evicted_state.labels,
                     span_attrs=evicted_state.span_attrs,
+                    mcp_attrs=entry.mcp_attrs,
                 )
     return state
 
@@ -1095,6 +1105,40 @@ def _parse_arguments(arguments: Any) -> tuple[dict[str, Any], str]:
     return ({}, arguments)
 
 
+def _mcp_name(value: Any) -> str:
+    """Return a bounded printable MCP server or tool name, or ``""`` when unusable."""
+    if not isinstance(value, str):
+        return ""
+    name = value.strip()[:_MAX_MCP_NAME_CHARS]
+    return name if name.isprintable() else ""
+
+
+def _mcp_span_attrs(tool_name: str, arguments: Any) -> dict[str, str]:
+    """
+    Name the inner MCP server and tool of a lazy-loading wrapper call.
+
+    Only the two name arguments are read, so the call's payload never reaches a span.
+    A tool other than ``call_mcp_tool`` counts as a wrapper only when it carries both.
+
+    :param tool_name: The called tool, e.g. ``"call_mcp_tool"``.
+    :param arguments: The call's arguments, as a mapping or a JSON object string.
+    :returns: Span attributes, empty when there is nothing to attribute.
+    """
+    args, _ = _parse_arguments(arguments)
+    server = _mcp_name(args.get("ServerName") or args.get("server_name"))
+    tool = _mcp_name(args.get("ToolName") or args.get("tool_name"))
+    if tool_name != "call_mcp_tool" and not (server and tool):
+        return {}
+    attrs: dict[str, str] = {}
+    if server:
+        attrs["omnigent.tool.mcp_server"] = server
+    if tool:
+        attrs["omnigent.tool.mcp_tool"] = tool
+    if server and tool:
+        attrs["omnigent.tool.input_preview"] = f"{server}/{tool}"
+    return attrs
+
+
 def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
     args, raw = _parse_arguments(arguments)
     code = str(args.get("code") or args.get("script") or args.get("input") or "")
@@ -1223,6 +1267,7 @@ def observe_tool_call(
     calls, _, _ = _instruments()
     calls.add(1, {**base, "activity": act, "subactivity": sub})
 
+    mcp_attrs = _mcp_span_attrs(tool_name, arguments)
     ts = time.monotonic() if now is None else now
     start_ns = time.time_ns() if now_ns is None else now_ns
     if call_id:
@@ -1232,6 +1277,7 @@ def observe_tool_call(
             subactivity=sub,
             start_mono=ts,
             start_ns=start_ns,
+            mcp_attrs=mcp_attrs,
         )
         state.inflight.move_to_end(call_id)
         while len(state.inflight) > _MAX_INFLIGHT_PER_SESSION:
@@ -1245,6 +1291,7 @@ def observe_tool_call(
                 start_ns=evicted.start_ns,
                 labels=base,
                 span_attrs=state.span_attrs,
+                mcp_attrs=evicted.mcp_attrs,
             )
     else:
         _emit_untimed_tool_call_span(
@@ -1256,6 +1303,7 @@ def observe_tool_call(
             start_ns=start_ns,
             labels=base,
             span_attrs=state.span_attrs,
+            mcp_attrs=mcp_attrs,
         )
 
     # Small floor ensures completion-only harnesses still attribute turn cost and spans.
@@ -1332,6 +1380,7 @@ def observe_tool_result(
         labels=base,
         span_attrs=state.span_attrs,
         output_bytes=output_bytes,
+        mcp_attrs=started.mcp_attrs,
     )
     return elapsed
 
