@@ -3513,7 +3513,7 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
         (
             _continued_session(host_id=None, workspace=None),
             {
-                "id": "5a1d0c9e8b7f4a3d2c1b0a9f8e7d6c5b",
+                "id": "5a1d0c9e8b7f4a3d2c1b0a9f8e7d6c5b",  # pragma: allowlist secret
                 "execution_target": "managed_sandbox",
                 "host_id": None,
                 "workspace": None,
