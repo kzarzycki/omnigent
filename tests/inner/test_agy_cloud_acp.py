@@ -852,8 +852,9 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
 
 def test_execute_once_and_remember_preserve_0600_permissions(bridge: ModuleType) -> None:
     """Completed answer files and ``sessions.json`` keep owner-only ``0o600`` permissions."""
-    res = bridge.execute_once("req-perm-check", lambda: {"secret": "ok"})
-    assert res == {"secret": "ok"}
+    payload = {"secret": "ok"}  # pragma: allowlist secret
+    res = bridge.execute_once("req-perm-check", lambda: payload)
+    assert res == payload
     answer_path = bridge._answer_file("req-perm-check")
     assert stat.S_IMODE(answer_path.stat().st_mode) == 0o600
 
