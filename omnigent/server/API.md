@@ -1348,7 +1348,8 @@ POST /v1/sessions/{resolver_id}/questions/{question_id}/resolve
 {"queued": false}
 
 400 Bad Request — malformed body; session_id is not a descendant of the
-                  resolver, is the resolver itself, or has no open card with that id
+                  resolver, is the resolver itself, or has no open card with that id;
+                  an answers key matches no question (the card stays open)
 404 Not Found — no such session
 ```
 

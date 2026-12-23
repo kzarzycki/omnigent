@@ -244,3 +244,68 @@ async def test_read_answer_reads_an_owned_peer_card_and_refuses_another_users(
     assert (await _read_answer(auth_client, bob_session["id"], bob_question))["status"] == (
         "waiting"
     )
+
+
+@pytest.mark.parametrize("key", ["id", "question", "header"])
+async def test_resolve_question_matches_answers_by_id_text_or_header(
+    auth_client: httpx.AsyncClient, peer_sessions, key: str
+) -> None:
+    source, target, _ = peer_sessions
+    question = {
+        "id": "rollout",
+        "question": "Which rollout should we use?",
+        "header": "Rollout plan",
+        "options": [{"label": "Canary (Recommended)"}, {"label": "All at once"}],
+    }
+    asked = await auth_client.post(
+        f"/v1/sessions/{target['id']}/questions", json={"questions": [question]}
+    )
+    assert asked.status_code == 200, asked.text
+    question_id = asked.json()["question_id"]
+
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_resolve_question",
+            arguments=json.dumps(
+                {
+                    "session_id": target["id"],
+                    "question_id": question_id,
+                    "action": "answer",
+                    "answers": {question[key]: "Canary (Recommended)"},
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+
+    assert result == {"status": "resolved", "question_id": question_id}
+    read_back = await _read_answer(auth_client, target["id"], question_id)
+    assert read_back["choices"] == {"Rollout plan": "Canary (Recommended)"}
+
+
+@pytest.mark.parametrize("answers", [{"Rollout": "Yes"}, {"Proceed?": "Yes", "Rollout": "Yes"}])
+async def test_resolve_question_refuses_an_unknown_answer_key_and_keeps_the_card(
+    auth_client: httpx.AsyncClient, peer_sessions, answers: dict[str, str]
+) -> None:
+    source, target, _ = peer_sessions
+    question_id = await _ask(auth_client, target["id"])
+
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_resolve_question",
+            arguments=json.dumps(
+                {
+                    "session_id": target["id"],
+                    "question_id": question_id,
+                    "action": "answer",
+                    "answers": answers,
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+
+    assert "match no question" in result["error"]
+    assert (await _read_answer(auth_client, target["id"], question_id))["status"] == "waiting"
