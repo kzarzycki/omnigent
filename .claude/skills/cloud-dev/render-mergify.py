@@ -25,11 +25,12 @@ HEADER = """\
 # mergify.yml (read its header for what each key does); edit that script, never this file, and
 # rerun it after the pack moves. This fork's changes to the template: base `mine`; the
 # queue-only variant, so `merge_conditions` is `check-success = gate` (`gate` runs on Mergify's
-# draft PRs alone, `.github/workflows/gate.yml`); `batch_size` 5; `checks_timeout` from the
-# policy's `timeouts.run` (`approvals.py timeouts --mergify`); the `default` queue leaves
-# `sync/*` heads to the `sync` queue, which merges them with a merge commit so `mine` keeps
-# upstream's parent (`land.merge_commit_heads`, .gatekeeper.yml); and
-# `commands_restrictions` limits `@mergifyio queue` to write access.
+# draft PRs alone, `.github/workflows/gate.yml`); `batch_size` 5; `batch_max_wait_time` 30s, so a
+# PR waits little for a batch to fill; `checks_timeout` from the policy's `timeouts.run`
+# (`approvals.py timeouts --mergify`); the `default` queue leaves `sync/*` heads to the `sync`
+# queue, which merges them with a merge commit so `mine` keeps upstream's parent
+# (`land.merge_commit_heads`, .gatekeeper.yml); and `commands_restrictions` limits
+# `@mergifyio queue` to write access.
 
 """
 
@@ -37,6 +38,7 @@ HEADER = """\
 EDITS = [
     ("base = main", "base = mine", 4),
     ("batch_size: 3", "batch_size: 5", 1),
+    ("batch_max_wait_time: 5 minutes", "batch_max_wait_time: 30s", 1),
     (
         "      - -conflict\n      - check-success = queue-run\n",
         "      - check-success = gate\n",
