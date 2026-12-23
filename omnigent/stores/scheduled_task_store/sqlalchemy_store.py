@@ -106,6 +106,9 @@ _FINISHED_RUN_STATUSES = {
     encode_scheduled_task_run_status(status) for status in ("succeeded", "failed", "skipped")
 }
 _TIMER_KIND = encode_scheduled_task_kind("timer")
+# Run error codes that mean the task's connected host was not there to run it.
+_OFFLINE_ERROR_CODES = frozenset({"host_offline", "no_online_host"})
+_OFFLINE_FAILURE_LIMIT = 3
 # Runs a timer's claim reads and cleans up; one firing at a time leaves at most one.
 _TIMER_HISTORY_READ_LIMIT = 2
 # Run now requests awaiting a claim; ordered like the expired-claims index.
@@ -701,6 +704,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 changed = True
             if host_id is not _UNSET and row.host_id != host_id:
                 row.host_id = host_id
+                # A different host starts with a clean record.
+                row.offline_failures = 0
                 changed = True
             if project_id is not _UNSET and row.project_id != project_id:
                 row.project_id = project_id
@@ -713,6 +718,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if state is not None:
                 encoded_state = encode_scheduled_task_state(state)
                 if row.state != encoded_state:
+                    if state == "active":
+                        row.offline_failures = 0
                     row.state = encoded_state
                     changed = True
             if last_run_at is not None and row.last_run_at != last_run_at:
@@ -1021,6 +1028,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Insert a new scheduled-task-run row."""
 
         def write(session: Session) -> ScheduledTaskRun:
+            # Lock the task before its run, as the other run writers do.
+            task = (
+                session.get(
+                    SqlScheduledTask,
+                    (current_workspace_id(), scheduled_task_id),
+                    with_for_update=True,
+                )
+                if status in {"failed", "succeeded"}
+                else None
+            )
             row = SqlScheduledTaskRun(
                 id=run_id,
                 scheduled_task_id=scheduled_task_id,
@@ -1033,6 +1050,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 error_code=error_code,
             )
             session.add(row)
+            self._count_offline_failure(task, row)
             session.flush()
             return _run_to_entity(row)
 
@@ -1224,6 +1242,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.finished_at = finished_at
             row.error = error
             row.error_code = error_code
+            self._count_offline_failure(task, row)
             result = _run_to_entity(row)
             _purge_finished_deleted_task(session, task, row)
             return result
@@ -1373,6 +1392,41 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             inclusive=inclusive,
             descending=descending,
         )
+
+    def _count_offline_failure(
+        self, task: SqlScheduledTask | None, run: SqlScheduledTaskRun
+    ) -> None:
+        """Count a finished run against the offline-host breaker, pausing at the limit.
+
+        A success or any other failure ends the streak; unfinished and skipped runs
+        leave it. Timers are exempt, since nobody can resume one.
+        """
+        if task is None or task.kind == _TIMER_KIND:
+            return
+        status = decode_scheduled_task_run_status(run.status)
+        if status == "succeeded":
+            task.offline_failures = 0
+        if status != "failed":
+            return
+        if run.error_code not in _OFFLINE_ERROR_CODES:
+            task.offline_failures = 0
+            return
+        # A paused task's Run now can fail past the limit; the count stays there.
+        task.offline_failures = min((task.offline_failures or 0) + 1, _OFFLINE_FAILURE_LIMIT)
+        if (
+            task.offline_failures < _OFFLINE_FAILURE_LIMIT
+            or task.state != encode_scheduled_task_state("active")
+        ):
+            return
+        task.state = encode_scheduled_task_state("paused")
+        paused_at = now_epoch()
+        task.updated_at = paused_at
+        self._refresh_schedule(task, paused_at)
+        # First, so a long error cut short in a notice still says why it stopped.
+        run.error = (
+            f"Paused after {_OFFLINE_FAILURE_LIMIT} runs in a row found the host offline. "
+            f"Resume it once the host is back. {run.error or ''}"
+        ).rstrip()
 
     def _refresh_schedule(self, row: SqlScheduledTask, after: int) -> None:
         """Recompute the saved next run; persistent mode completes exhausted schedules."""
@@ -1900,6 +1954,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.finished_at = timestamp if status in {"succeeded", "failed", "skipped"} else None
             row.error = error
             row.error_code = error_code
+            self._count_offline_failure(task, row)
             result = _run_to_entity(row)
             if (
                 task is not None

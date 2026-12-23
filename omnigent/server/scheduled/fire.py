@@ -1332,11 +1332,21 @@ async def _continue_session(
             session_id,
             task.id,
         )
+        # An offline host is named, so the store's breaker counts it.
+        host_id = conv.host_id or task.host_id
+        offline = (
+            task.execution_target == "connected_host"
+            and host_id is not None
+            and deps.host_registry is not None
+            and deps.host_registry.get(host_id) is None
+        )
         await recorder.finish(
             "failed",
             conversation_id=session_id,
-            error="runner launch/dispatch failed",
-            error_code="launch_failed",
+            error=f"connected host {host_id!r} is not online on this server"
+            if offline
+            else "runner launch/dispatch failed",
+            error_code="host_offline" if offline else "launch_failed",
         )
         return
     else:
