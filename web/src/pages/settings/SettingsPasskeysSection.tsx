@@ -5,29 +5,30 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   beginPasskeyEnrolment,
-  beginPasskeyOidcStepUp,
-  clearStepUpFromUrl,
-  createAddPasskeyProofChallenge,
-  currentReturnPath,
-  currentStepUpId,
   deletePasskey,
   finishPasskeyEnrolment,
-  forgetPendingStepUp,
-  goToSignIn,
   listPasskeys,
-  readPendingStepUp,
-  rememberPendingStepUp,
   type EnrolledPasskey,
 } from "@/lib/approvalsApi";
+import {
+  forgetReturnedReauth,
+  goToSignIn,
+  proveWithPasskey,
+  proveWithPassword,
+  proveWithSignIn,
+  returnedReauth,
+  startSignIn,
+} from "@/lib/reauth";
 import { Link } from "@/lib/routing";
 import {
   createPasskeyCredential,
-  getPasskeyAssertion,
   isWebAuthnSupported,
   passkeyRecoveryHint,
   PasskeyStepError,
   type PasskeyStep,
 } from "@/lib/webauthn";
+
+const ENROL = { purpose: "passkey_enrol" } as const;
 
 async function runStep<T>(step: PasskeyStep, fn: () => Promise<T>): Promise<T> {
   try {
@@ -49,12 +50,11 @@ export function SettingsPasskeysSection() {
   const [addMethod, setAddMethod] = useState<"password" | "passkey" | "oidc">("password");
   const [oidcStepUp, setOidcStepUp] = useState(false);
   const [firstViaOidc, setFirstViaOidc] = useState(true);
-  // Back from an SSO re-authentication: the step-up to enrol with, and the label chosen.
-  const [resumed, setResumed] = useState<{ stepUpId: string; name: string } | null>(() => {
-    const stepUpId = currentStepUpId();
-    if (!stepUpId) return null;
-    const pending = readPendingStepUp(stepUpId);
-    return pending?.purpose === "passkey_enrol" ? { stepUpId, name: pending.name } : null;
+  // Back from an SSO re-authentication: the challenge it answered, and the label chosen.
+  const [resumed, setResumed] = useState<{ challengeId: string; name: string } | null>(() => {
+    const returned = returnedReauth();
+    if (returned?.pending.purpose !== "passkey_enrol") return null;
+    return { challengeId: returned.challengeId, name: returned.pending.name ?? "Passkey" };
   });
   const [loading, setLoading] = useState(true);
   const [name, setName] = useState("");
@@ -87,7 +87,7 @@ export function SettingsPasskeysSection() {
   }, [refresh]);
 
   useEffect(() => {
-    if (resumed) clearStepUpFromUrl();
+    if (resumed) forgetReturnedReauth(resumed.challengeId);
   }, [resumed]);
 
   const reportEnrolError = (err: unknown) => {
@@ -118,24 +118,18 @@ export function SettingsPasskeysSection() {
     setNotice(`Enrolled passkey "${finished.passkey.name}".`);
   };
 
-  const startOidcStepUp = async (label: string) => {
-    const started = await runStep("begin", () =>
-      beginPasskeyOidcStepUp({ return_to: currentReturnPath() }),
-    );
-    rememberPendingStepUp(started.step_up_id, { purpose: "passkey_enrol", name: label });
-    goToSignIn(started.login_url);
-  };
-
   // A button press, so the browser lets the page create the passkey.
   const handleFinishAfterSignIn = async () => {
     if (!resumed) return;
     setEnrolling(true);
     setError(null);
     setNotice(null);
-    forgetPendingStepUp(resumed.stepUpId);
     try {
-      const beginResp = await runStep("begin", () =>
-        beginPasskeyEnrolment({ name: resumed.name, step_up_id: resumed.stepUpId }),
+      const beginResp = await runStep("begin", async () =>
+        beginPasskeyEnrolment({
+          name: resumed.name,
+          reauth_proof: await proveWithSignIn(resumed.challengeId),
+        }),
       );
       await registerAndFinish(beginResp, resumed.name);
     } catch (err) {
@@ -159,34 +153,22 @@ export function SettingsPasskeysSection() {
           ? firstMethod === "enrolment_code" && firstViaOidc
           : effectiveAddMethod === "oidc");
       if (viaOidc) {
-        await startOidcStepUp(label);
+        goToSignIn(await runStep("begin", () => startSignIn({ ...ENROL, name: label })));
         return;
       }
-      let beginResp;
-      if (passkeys.length === 0) {
-        beginResp = await runStep("begin", () =>
-          beginPasskeyEnrolment({
-            name: label,
-            ...(firstMethod === "password"
-              ? { password }
-              : { enrolment_code: enrolmentCode.trim() }),
-          }),
-        );
-      } else if (effectiveAddMethod === "password") {
-        beginResp = await runStep("begin", () => beginPasskeyEnrolment({ name: label, password }));
+      let approvedBy: { reauth_proof: string } | { enrolment_code: string };
+      if (passkeys.length === 0 && firstMethod === "enrolment_code") {
+        approvedBy = { enrolment_code: enrolmentCode.trim() };
+      } else if (passkeys.length === 0 || effectiveAddMethod === "password") {
+        approvedBy = {
+          reauth_proof: await runStep("begin", () => proveWithPassword(ENROL, password)),
+        };
       } else {
-        const proofChallenge = await runStep("begin", () => createAddPasskeyProofChallenge());
-        const proofCredential = await runStep("proof", () =>
-          getPasskeyAssertion(proofChallenge.options),
-        );
-        beginResp = await runStep("begin", () =>
-          beginPasskeyEnrolment({
-            name: label,
-            proof_challenge_id: proofChallenge.challenge_id,
-            proof_credential: proofCredential,
-          }),
-        );
+        approvedBy = { reauth_proof: await runStep("proof", () => proveWithPasskey(ENROL)) };
       }
+      const beginResp = await runStep("begin", () =>
+        beginPasskeyEnrolment({ name: label, ...approvedBy }),
+      );
       await registerAndFinish(beginResp, label);
     } catch (err) {
       reportEnrolError(err);

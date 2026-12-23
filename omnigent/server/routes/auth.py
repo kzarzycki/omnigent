@@ -65,7 +65,12 @@ from omnigent.server.routes.device_auth import (
     issue_login_grant,
     login_grant_lifetime_seconds,
 )
-from omnigent.server.step_up import AUTH_TIME_SKEW_SECONDS
+from omnigent.server.step_up import (
+    AUTH_TIME_SKEW_SECONDS,
+    StepUpError,
+    StepUpService,
+    browser_secret_from,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -323,35 +328,40 @@ def create_auth_router(
         # before the callback redeems it. Only meaningful when invites
         # are enabled; ignored otherwise.
         invite = request.query_params.get("invite") if _invites_enabled else None
-        # Optional step-up ticket (privileged approval or passkey enrolment):
-        # the callback marks it verified after a fresh re-authentication of
-        # the ticket's own user. It always forces re-authentication, so it
-        # needs an IdP that can be asked to (not GitHub OAuth).
-        step_up = request.query_params.get("step_up")
-        if step_up is not None:
-            if not step_up or len(step_up) > 128:
-                return JSONResponse(status_code=400, content={"error": "Invalid step-up id"})
+        # Optional ``/auth/reauth`` challenge (privileged approval or passkey
+        # enrolment): the callback marks it verified after a fresh sign-in of its
+        # own user. It always forces re-authentication, so it needs an IdP that
+        # can be asked to (not GitHub OAuth).
+        challenge = request.query_params.get("reauth_challenge")
+        if challenge is not None:
+            if not challenge or len(challenge) > 128:
+                return JSONResponse(status_code=400, content={"error": "Invalid challenge"})
             if ticket or native is not None:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": "A step-up re-authentication cannot carry another sign-in"},
+                    content={"error": "A re-authentication cannot carry another sign-in"},
                 )
             if config.provider_type == "github" or not config.reauth_prompt:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": "This identity provider cannot re-authenticate for step-up"},
+                    content={"error": "This identity provider cannot re-authenticate"},
                 )
-            # Only the browser that asked for this step-up may sign in for it, so a
-            # ticket an agent started cannot be completed by a lured owner.
-            step_up_refusal = _check_step_up_browser(
-                request, step_up, secure=config.secure_cookies
-            )
-            if step_up_refusal is not None:
-                return JSONResponse(status_code=403, content={"error": step_up_refusal})
+            # Only the browser that holds the challenge may sign in for it, so one an
+            # agent started cannot be completed by a lured owner. Where the browser
+            # comes back to is the challenge's own, never this request's return_to.
+            step_up = _step_up_service(request)
+            try:
+                if step_up is None:
+                    raise StepUpError("Re-authentication is not available on this server")
+                return_to = base_path + step_up.start_sso(
+                    challenge, browser_secret_from(request, secure=config.secure_cookies)
+                )
+            except StepUpError as exc:
+                return JSONResponse(status_code=403, content={"error": str(exc)})
         # CLI tickets require fresh IdP authentication; device consent can
         # also request it. GitHub OAuth has no reauthentication parameter.
         reauth = config.provider_type != "github" and (
-            bool(ticket) or bool(step_up) or request.query_params.get("reauth") == "1"
+            bool(ticket) or bool(challenge) or request.query_params.get("reauth") == "1"
         )
 
         # Store state + code_verifier in a short-lived signed cookie.
@@ -367,8 +377,8 @@ def create_auth_router(
             state_payload["native"] = native
         if invite:
             state_payload["invite"] = invite
-        if step_up:
-            state_payload["step_up"] = step_up
+        if challenge:
+            state_payload["reauth_challenge"] = challenge
         if reauth:
             # Record when we demanded fresh auth so /callback can verify the
             # id_token's auth_time proves the IdP actually re-authenticated
@@ -390,7 +400,9 @@ def create_auth_router(
             # Ask the IdP to force the user to re-enter credentials
             # rather than silently reusing an existing IdP session.
             params["prompt"] = "login"
-            params["max_age"] = str(config.reauth_max_age_seconds)
+            # A privileged step always demands a login made now. The id_token's exp
+            # leeway covers an IdP that caps exp at auth_time + max_age.
+            params["max_age"] = "0" if challenge else str(config.reauth_max_age_seconds)
         endpoint = urlsplit(config.authorization_endpoint)
         query = [
             (name, value)
@@ -603,22 +615,29 @@ def create_auth_router(
         if email in _RESERVED_USERS:
             return fail(403, f"Reserved user name {email!r}")
 
-        # Step-up re-authentication: verify the ticket before minting any session,
-        # so a sign-in as someone else neither satisfies the ticket nor logs in.
-        # The auth_time check here never honours OMNIGENT_OIDC_REQUIRE_REAUTH=0:
-        # a privileged approval needs proof the IdP really re-authenticated.
-        step_up_id = state_payload.get("step_up")
-        if isinstance(step_up_id, str) and step_up_id:
-            step_up_failure = _record_step_up(
+        # A re-authentication (``/auth/reauth``) only proves its challenge: it mints no
+        # session, so a sign-in as someone else neither satisfies it nor logs in. The
+        # auth_time check here never honours OMNIGENT_OIDC_REQUIRE_REAUTH=0: a
+        # privileged step needs proof the IdP really re-authenticated.
+        challenge = state_payload.get("reauth_challenge")
+        if isinstance(challenge, str) and challenge:
+            failure = _record_reauth(
                 request,
-                step_up_id,
+                challenge,
                 identity=email,
                 auth_time=_resolve_oidc_auth_time(claims),
                 reauth_at=reauth_at if isinstance(reauth_at, int) else None,
                 secure=config.secure_cookies,
             )
-            if step_up_failure is not None:
-                return fail(403, step_up_failure)
+            if failure is not None:
+                return fail(403, failure)
+            response = RedirectResponse(
+                url=return_to, status_code=302, headers={"Referrer-Policy": "no-referrer"}
+            )
+            response.delete_cookie(
+                key=_state_cookie, path="/", secure=_secure, httponly=True, samesite="lax"
+            )
+            return response
 
         # Ensure user exists in the permission store, then apply the
         # file-backed admin list. Promotion is additive (never demotes)
@@ -1610,57 +1629,44 @@ def _resolve_oidc_auth_time(claims: dict[str, object] | None) -> int | None:
     return None
 
 
-def _check_step_up_browser(request: Request, step_up_id: str, *, secure: bool) -> str | None:
-    """Refuse a step-up sign-in from a browser other than the one that started it."""
-    from omnigent.server.step_up import StepUpError, browser_secret_from
-
+def _step_up_service(request: Request) -> StepUpService | None:
+    """The service behind ``/auth/reauth``, or ``None`` on a server without the approval broker."""
     broker = getattr(request.app.state, "approval_broker", None)
-    service = getattr(broker, "step_up", None)
-    if service is None:
-        return "Step-up re-authentication is not available on this server"
-    try:
-        service.check_browser(step_up_id, browser_secret_from(request, secure=secure))
-    except StepUpError as exc:
-        return str(exc)
-    return None
+    return getattr(broker, "step_up", None)
 
 
-def _record_step_up(
+def _record_reauth(
     request: Request,
-    step_up_id: str,
+    challenge: str,
     *,
     identity: str,
     auth_time: int | None,
     reauth_at: int | None,
     secure: bool,
 ) -> str | None:
-    """Mark a step-up ticket verified by this callback's fresh login; return a failure message.
+    """Mark a re-authentication challenge verified by this fresh login; return a failure message.
 
-    The ticket lives on the approval broker's :class:`~omnigent.server.step_up.StepUpService`.
     Its user must be the identity that just signed in, and the id_token's
     ``auth_time`` must not predate the re-authentication demand.
     """
-    from omnigent.server.step_up import StepUpError, browser_secret_from
-
-    broker = getattr(request.app.state, "approval_broker", None)
-    service = getattr(broker, "step_up", None)
-    if service is None:
-        return "Step-up re-authentication is not available on this server"
+    step_up = _step_up_service(request)
+    if step_up is None:
+        return "Re-authentication is not available on this server"
     if auth_time is None:
-        _logger.warning("Rejecting step-up: id_token has no auth_time claim")
+        _logger.warning("Rejecting re-authentication: id_token has no auth_time claim")
         return "IdP did not confirm re-authentication"
     if reauth_at is None or auth_time < reauth_at - AUTH_TIME_SKEW_SECONDS:
-        _logger.warning("Rejecting step-up: id_token auth_time predates the re-auth demand")
+        _logger.warning("Rejecting re-authentication: id_token auth_time predates the demand")
         return "IdP did not re-authenticate the user"
     try:
-        service.record_oidc_reauth(
-            step_up_id,
+        step_up.record_sso(
+            challenge,
             identity=identity,
             auth_time=auth_time,
             browser_secret=browser_secret_from(request, secure=secure),
         )
     except StepUpError as exc:
-        _logger.warning("Rejecting step-up: %s", exc)
+        _logger.warning("Rejecting re-authentication: %s", exc)
         return str(exc)
     return None
 

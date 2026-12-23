@@ -426,7 +426,8 @@ export function isLoginRedirectPending(): boolean {
  * an unauthed user landing on ``/login`` would hit /v1/me → 401 →
  * redirect to /login → reload → redirect → infinite loop. Same
  * for ``/register?invite=...`` — invitees redeeming an invite
- * arrive unauthed by design.
+ * arrive unauthed by design, and so does the browser tab a mobile app
+ * opened on ``/auth/reauth``.
  *
  * Matches both the SPA routes (``/login``, ``/register``) and the
  * OIDC server-side path (``/auth/login``) so the guard covers
@@ -437,7 +438,12 @@ function isOnLoginPath(): boolean {
   // login/register pages when served under a subpath proxy (e.g.
   // `/proxy/6767/login`).
   const path = stripBasePath(window.location.pathname);
-  return path === "/login" || path === "/register" || path.startsWith("/auth/login");
+  return (
+    path === "/login" ||
+    path === "/register" ||
+    path === "/auth/reauth" ||
+    path.startsWith("/auth/login")
+  );
 }
 
 /**

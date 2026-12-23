@@ -51,12 +51,13 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.app import create_app
-from omnigent.server.approval_broker import STEP_UP_PASSWORD_PROOF_ID, ApprovalBroker
+from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.approval_signing import GrantSigner
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.oidc import mint_session_cookie
 from omnigent.server.passwords import hash_password
+from omnigent.server.step_up import STEP_UP_PASSWORD_PROOF_ID
 from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.approval_store import SqlAlchemyApprovalStore
@@ -67,6 +68,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.live_server import find_free_port
 from tests._helpers.polling import poll_until
+from tests.server._reauth_test_helper import ENROL, approval
 from tests.server._webauthn_test_helper import VirtualPasskey
 
 pytestmark = pytest.mark.skipif(
@@ -148,25 +150,34 @@ class Stack:
         return f"Stack({self.base_url}, host={self.host_id})"
 
     def approve_with_passkey(self, card: dict[str, Any], *, duration: str = "once") -> dict:
-        assert self.passkey is not None
-        scope = card["default_scope"]
-        chal = self.owner.post(
-            f"/v1/approvals/requests/{card['id']}/challenge",
-            json={"duration": duration, "scope": scope},
-        )
-        assert chal.status_code == 200, chal.text
-        assertion = self.passkey.authenticate(chal.json()["options"], origin=self.base_url)
+        choice = {"duration": duration, "scope": card["default_scope"]}
+        finished = self.reauth(approval(card["id"], **choice), passkey=self.passkey)
+        assert finished.status_code == 200, finished.text
         resp = self.owner.post(
             f"/v1/approvals/requests/{card['id']}/approve",
-            json={
-                "challenge_id": chal.json()["challenge_id"],
-                "duration": duration,
-                "scope": scope,
-                "credential": assertion,
-            },
+            json={**choice, "reauth_proof": finished.json()["proof"]},
         )
         assert resp.status_code == 200, resp.text
         return resp.json()
+
+    def reauth(
+        self,
+        action: dict[str, Any],
+        *,
+        passkey: VirtualPasskey | None = None,
+        password: str | None = None,
+    ) -> httpx.Response:
+        """Re-authenticate the owner for *action*; return the ``finish`` response."""
+        begun = self.owner.post("/auth/reauth/begin", json=action)
+        assert begun.status_code == 200, begun.text
+        body: dict[str, Any] = {"challenge_id": begun.json()["challenge_id"]}
+        if passkey is not None:
+            body["credential"] = passkey.authenticate(
+                begun.json()["options"], origin=self.base_url
+            )
+        else:
+            body["password"] = password
+        return self.owner.post("/auth/reauth/finish", json=body)
 
 
 @pytest.fixture
@@ -263,8 +274,11 @@ def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Stack]:
 
 
 def _enrol_passkey(stack: Stack) -> VirtualPasskey:
+    finished = stack.reauth(ENROL, password=_PASSWORD)
+    assert finished.status_code == 200, finished.text
     begin = stack.owner.post(
-        "/v1/passkeys/enrol/begin", json={"name": "Owner Key", "password": _PASSWORD}
+        "/v1/passkeys/enrol/begin",
+        json={"name": "Owner Key", "reauth_proof": finished.json()["proof"]},
     )
     assert begin.status_code == 200, begin.text
     passkey = VirtualPasskey(name="Owner Key")
@@ -404,11 +418,13 @@ def test_password_step_up_round_trip_without_a_passkey(stack: Stack) -> None:
     body = {"duration": "once", "scope": card["default_scope"]}
     # The ambient owner session alone never approves; a wrong password never approves.
     assert stack.owner.post(url, json=body).status_code == 403
-    assert stack.owner.post(url, json={**body, "password": "nope"}).status_code == 403
+    action = approval(card["id"], **body)
+    assert stack.reauth(action, password="nope").status_code == 403
     assert run.executed == []
     assert len(stack.pending()) == 1
 
-    ok = stack.owner.post(url, json={**body, "password": _PASSWORD})
+    proof = stack.reauth(action, password=_PASSWORD).json()["proof"]
+    ok = stack.owner.post(url, json={**body, "reauth_proof": proof})
     assert ok.status_code == 200, ok.text
     assert ok.json()["grant"]["passkey_id"] == STEP_UP_PASSWORD_PROOF_ID
     assert run.result() == 0, run.stderr.getvalue()

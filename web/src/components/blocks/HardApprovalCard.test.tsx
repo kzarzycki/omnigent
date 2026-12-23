@@ -2,16 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { HardApprovalCard } from "./HardApprovalCard";
-import type * as ApprovalsApi from "@/lib/approvalsApi";
 import type { PendingHardApproval } from "@/lib/approvalsApi";
+import type * as Reauth from "@/lib/reauth";
 
 const mockHostFetch = vi.fn();
 vi.mock("@/lib/host", () => ({
   hostFetch: (...args: unknown[]) => mockHostFetch(...args),
 }));
 const mockGoToSignIn = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/approvalsApi", async (importOriginal) => ({
-  ...(await importOriginal<typeof ApprovalsApi>()),
+vi.mock("@/lib/reauth", async (importOriginal) => ({
+  ...(await importOriginal<typeof Reauth>()),
   goToSignIn: mockGoToSignIn,
 }));
 
@@ -20,6 +20,37 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+const OPTIONS = {
+  challenge: "Y2hhbGxlbmdl",
+  rpId: "omnigent.example.test",
+  allowCredentials: [{ id: "Y3JlZDE", type: "public-key" }],
+  userVerification: "required",
+};
+
+/** Answer the whole flow: begin, finish, approve. */
+function serveApproval() {
+  mockHostFetch.mockImplementation(async (url: string) => {
+    if (url === "/auth/reauth/begin") {
+      return jsonResponse({
+        challenge_id: "reauth_1",
+        methods: ["passkey", "oidc", "password"],
+        options: OPTIONS,
+        login_url: "/auth/login?reauth_challenge=reauth_1",
+      });
+    }
+    if (url === "/auth/reauth/finish") return jsonResponse({ proof: "proof_1", expires_in: 60 });
+    return jsonResponse({ status: "approved", grant: { id: "g" } });
+  });
+}
+
+/** Every request made, as `[url, body]`. */
+function requests(): [string, Record<string, unknown>][] {
+  return mockHostFetch.mock.calls.map(([url, init]) => [
+    url as string,
+    JSON.parse((init as RequestInit).body as string) as Record<string, unknown>,
+  ]);
 }
 
 const SAMPLE_REQUEST: PendingHardApproval = {
@@ -96,31 +127,7 @@ describe("HardApprovalCard", () => {
 
   it("renders request details, defaults to Once / This session, and invokes browser passkey prompt on Approve", async () => {
     const onResolved = vi.fn();
-    mockHostFetch
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            challenge_id: "ach_123",
-            options: {
-              challenge: "Y2hhbGxlbmdl",
-              rpId: "omnigent.example.test",
-              allowCredentials: [{ id: "Y3JlZDE", type: "public-key" }],
-              userVerification: "required",
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            request_id: "apr_test123",
-            status: "approved",
-            grant: { id: "grant_1" },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
+    serveApproval();
 
     mockCredentialsGet.mockResolvedValueOnce({
       id: "Y3JlZDE",
@@ -162,21 +169,19 @@ describe("HardApprovalCard", () => {
       expect(onResolved).toHaveBeenCalledWith("apr_test123", "approved");
     });
 
-    // Verify challenge and approve endpoints received chosen duration/scope.
-    const [challengeUrl, challengeInit] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    expect(challengeUrl).toBe("/v1/approvals/requests/apr_test123/challenge");
-    expect(JSON.parse(challengeInit.body as string)).toEqual({
-      duration: "1h",
-      scope: "host",
-    });
-
-    const [approveUrl, approveInit] = mockHostFetch.mock.calls[1] as [string, RequestInit];
-    expect(approveUrl).toBe("/v1/approvals/requests/apr_test123/approve");
-    const approveBody = JSON.parse(approveInit.body as string);
-    expect(approveBody.challenge_id).toBe("ach_123");
-    expect(approveBody.duration).toBe("1h");
-    expect(approveBody.scope).toBe("host");
-    expect(approveBody.credential.id).toBe("Y3JlZDE");
+    // The proof is asked for, and spent on, exactly the chosen duration and scope.
+    const choice = { duration: "1h", scope: "host" };
+    const [begin, finish, approve] = requests();
+    expect(begin).toEqual([
+      "/auth/reauth/begin",
+      { purpose: "approval", request_id: "apr_test123", ...choice },
+    ]);
+    expect(finish[0]).toBe("/auth/reauth/finish");
+    expect(finish[1]).toMatchObject({ challenge_id: "reauth_1", credential: { id: "Y3JlZDE" } });
+    expect(approve).toEqual([
+      "/v1/approvals/requests/apr_test123/approve",
+      { ...choice, reauth_proof: "proof_1" },
+    ]);
   });
 
   it("denies without calling the browser passkey prompt", async () => {
@@ -274,9 +279,7 @@ describe("HardApprovalCard step-up without a passkey", () => {
   });
 
   it("offers sign-in (not a passkey) and leaves for the IdP with the chosen options remembered", async () => {
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ step_up_id: "stepup_1", login_url: "/auth/login?reauth=1&step_up=stepup_1" }),
-    );
+    serveApproval();
     render(
       <MemoryRouter>
         <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["oidc"] }} />
@@ -287,26 +290,23 @@ describe("HardApprovalCard step-up without a passkey", () => {
     fireEvent.click(screen.getByRole("button", { name: /approve with sign-in/i }));
 
     await waitFor(() =>
-      expect(mockGoToSignIn).toHaveBeenCalledWith("/auth/login?reauth=1&step_up=stepup_1"),
+      expect(mockGoToSignIn).toHaveBeenCalledWith("/auth/login?reauth_challenge=reauth_1"),
     );
-    const [url, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/approvals/requests/apr_test123/step-up/oidc");
-    expect(JSON.parse(init.body as string)).toEqual({
-      duration: "1h",
-      scope: "session",
-      return_to: "/inbox",
-    });
-    expect(JSON.parse(sessionStorage.getItem("omnigent.stepUp.stepup_1") ?? "null")).toEqual({
+    const action = {
       purpose: "approval",
       request_id: "apr_test123",
       duration: "1h",
       scope: "session",
-    });
+    };
+    expect(requests()).toEqual([["/auth/reauth/begin", action]]);
+    expect(JSON.parse(sessionStorage.getItem("omnigent.reauth.reauth_1") ?? "null")).toEqual(
+      action,
+    );
   });
 
   it("finishes the approval with the step-up when the IdP sends the browser back", async () => {
     sessionStorage.setItem(
-      "omnigent.stepUp.stepup_2",
+      "omnigent.reauth.reauth_2",
       JSON.stringify({
         purpose: "approval",
         request_id: "apr_test123",
@@ -314,10 +314,8 @@ describe("HardApprovalCard step-up without a passkey", () => {
         scope: "host",
       }),
     );
-    window.history.replaceState(null, "", "/inbox?step_up=stepup_2");
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ request_id: "apr_test123", status: "approved", grant: { id: "g" } }),
-    );
+    window.history.replaceState(null, "", "/inbox?reauth=reauth_2");
+    serveApproval();
     const onResolved = vi.fn();
     render(
       <MemoryRouter>
@@ -328,20 +326,20 @@ describe("HardApprovalCard step-up without a passkey", () => {
       </MemoryRouter>,
     );
     await waitFor(() => expect(onResolved).toHaveBeenCalledWith("apr_test123", "approved"));
-    const [url, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/approvals/requests/apr_test123/approve");
-    expect(JSON.parse(init.body as string)).toEqual({
-      duration: "1h",
-      scope: "host",
-      step_up_id: "stepup_2",
-    });
+    expect(requests()).toEqual([
+      ["/auth/reauth/finish", { challenge_id: "reauth_2" }],
+      [
+        "/v1/approvals/requests/apr_test123/approve",
+        { duration: "1h", scope: "host", reauth_proof: "proof_1" },
+      ],
+    ]);
     expect(window.location.search).toBe("");
-    expect(sessionStorage.getItem("omnigent.stepUp.stepup_2")).toBeNull();
+    expect(sessionStorage.getItem("omnigent.reauth.reauth_2")).toBeNull();
   });
 
   it("ignores a step-up that belongs to another card", async () => {
     sessionStorage.setItem(
-      "omnigent.stepUp.stepup_3",
+      "omnigent.reauth.reauth_3",
       JSON.stringify({
         purpose: "approval",
         request_id: "apr_other",
@@ -349,7 +347,7 @@ describe("HardApprovalCard step-up without a passkey", () => {
         scope: "session",
       }),
     );
-    window.history.replaceState(null, "", "/inbox?step_up=stepup_3");
+    window.history.replaceState(null, "", "/inbox?reauth=reauth_3");
     render(
       <MemoryRouter>
         <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["oidc"] }} />
@@ -362,9 +360,7 @@ describe("HardApprovalCard step-up without a passkey", () => {
   });
 
   it("approves with the account password", async () => {
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ request_id: "apr_test123", status: "approved", grant: { id: "g" } }),
-    );
+    serveApproval();
     const onResolved = vi.fn();
     render(
       <MemoryRouter>
@@ -378,13 +374,35 @@ describe("HardApprovalCard step-up without a passkey", () => {
     fireEvent.change(screen.getByLabelText("Account password"), { target: { value: "hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(onResolved).toHaveBeenCalledWith("apr_test123", "approved"));
-    const [url, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/approvals/requests/apr_test123/approve");
-    expect(JSON.parse(init.body as string)).toEqual({
-      duration: "once",
-      scope: "session",
-      password: "hunter2",
-    });
+    const choice = { duration: "once", scope: "session" };
+    expect(requests()).toEqual([
+      ["/auth/reauth/begin", { purpose: "approval", request_id: "apr_test123", ...choice }],
+      ["/auth/reauth/finish", { challenge_id: "reauth_1", password: "hunter2" }],
+      ["/v1/approvals/requests/apr_test123/approve", { ...choice, reauth_proof: "proof_1" }],
+    ]);
+  });
+
+  it("shows why the server refused, sends no approval, and lets the user try again", async () => {
+    mockHostFetch.mockImplementation(async (url: string) =>
+      url === "/auth/reauth/begin"
+        ? jsonResponse({ challenge_id: "reauth_1", methods: ["password"] })
+        : jsonResponse({ detail: "Too many attempts. Try again in a few minutes." }, 429),
+    );
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["password"] }} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /approve with password/i }));
+    fireEvent.change(screen.getByLabelText("Account password"), { target: { value: "guess" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Too many attempts");
+    expect(requests().map(([url]) => url)).toEqual(["/auth/reauth/begin", "/auth/reauth/finish"]);
+    await waitFor(() =>
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Confirm" }).disabled).toBe(
+        false,
+      ),
+    );
   });
 });
 
@@ -444,9 +462,7 @@ describe("HardApprovalCard network egress", () => {
   });
 
   it("approves the exact request by default", async () => {
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ request_id: "apr_net1", status: "approved", grant: { id: "g" } }),
-    );
+    serveApproval();
     const onResolved = vi.fn();
     render(
       <MemoryRouter>
@@ -455,19 +471,17 @@ describe("HardApprovalCard network egress", () => {
     );
     await approveWithPassword();
     await waitFor(() => expect(onResolved).toHaveBeenCalledWith("apr_net1", "approved"));
-    const [, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).toEqual({
+    const choice = {
       duration: "1h",
       scope: "session",
       target_pattern: "GET api.github.com/repos/x/y",
-      password: "hunter2",
-    });
+    };
+    expect(requests()[0][1]).toEqual({ purpose: "approval", request_id: "apr_net1", ...choice });
+    expect(requests()[2][1]).toEqual({ ...choice, reauth_proof: "proof_1" });
   });
 
   it("widens to the whole host for the same method only", async () => {
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ request_id: "apr_net1", status: "approved", grant: { id: "g" } }),
-    );
+    serveApproval();
     render(
       <MemoryRouter>
         <HardApprovalCard request={EGRESS_REQUEST} />
@@ -476,18 +490,15 @@ describe("HardApprovalCard network egress", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Any GET to api.github.com" }));
     await approveWithPassword();
     await waitFor(() => expect(screen.getByTestId("hard-approval-resolved")).toBeTruthy());
-    const [, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string) as { target_pattern: string };
-    expect(body.target_pattern).toBe("GET api.github.com/*");
+    expect(requests()[0][1].target_pattern).toBe("GET api.github.com/*");
+    expect(requests()[2][1].target_pattern).toBe("GET api.github.com/*");
     expect(screen.getByTestId("hard-approval-resolved").textContent).toContain(
       "GET api.github.com/*",
     );
   });
 
   it("offers no choice of coverage when the card has a single option, and sends no pattern for other cards", async () => {
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ request_id: "apr_test123", status: "approved", grant: { id: "g" } }),
-    );
+    serveApproval();
     render(
       <MemoryRouter>
         <HardApprovalCard request={{ ...SAMPLE_REQUEST, step_up_methods: ["password"] }} />
@@ -495,15 +506,12 @@ describe("HardApprovalCard network egress", () => {
     );
     expect(screen.queryByRole("radiogroup", { name: "Grant covers" })).toBeNull();
     await approveWithPassword();
-    await waitFor(() => expect(mockHostFetch).toHaveBeenCalled());
-    const [, init] = mockHostFetch.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).not.toHaveProperty("target_pattern");
+    await waitFor(() => expect(mockHostFetch).toHaveBeenCalledTimes(3));
+    for (const [, body] of requests()) expect(body).not.toHaveProperty("target_pattern");
   });
 
   it("remembers the chosen coverage across the sign-in round trip", async () => {
-    mockHostFetch.mockResolvedValueOnce(
-      jsonResponse({ step_up_id: "stepup_n", login_url: "/auth/login?step_up=stepup_n" }),
-    );
+    serveApproval();
     render(
       <MemoryRouter>
         <HardApprovalCard request={{ ...EGRESS_REQUEST, step_up_methods: ["oidc"] }} />
@@ -512,7 +520,7 @@ describe("HardApprovalCard network egress", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Any GET to api.github.com" }));
     fireEvent.click(screen.getByRole("button", { name: /approve with sign-in/i }));
     await waitFor(() => expect(mockGoToSignIn).toHaveBeenCalled());
-    expect(JSON.parse(sessionStorage.getItem("omnigent.stepUp.stepup_n") ?? "null")).toEqual({
+    expect(JSON.parse(sessionStorage.getItem("omnigent.reauth.reauth_1") ?? "null")).toEqual({
       purpose: "approval",
       request_id: "apr_net1",
       duration: "1h",

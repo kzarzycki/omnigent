@@ -90,16 +90,6 @@ class _PendingRegistration:
 
 
 @dataclass(frozen=True)
-class _PendingProofChallenge:
-    user_id: str
-    nonce: bytes
-    challenge: bytes
-    rp_id: str
-    origin: str
-    expires_at: float
-
-
-@dataclass(frozen=True)
 class _PendingLogin:
     username: str | None
     challenge: bytes
@@ -180,7 +170,6 @@ class WebAuthnService:
             else (os.environ.get(WEBAUTHN_RP_NAME_ENV_VAR) or "").strip() or "Omnigent"
         )
         self._pending_registrations: dict[str, _PendingRegistration] = {}
-        self._pending_proofs: dict[str, _PendingProofChallenge] = {}
         self._pending_logins: dict[str, _PendingLogin] = {}
 
     def resolve_origin_and_rp_id(
@@ -209,10 +198,6 @@ class WebAuthnService:
         if len(self._pending_registrations) > _MAX_PENDING_CHALLENGES:
             self._pending_registrations = {
                 k: v for k, v in self._pending_registrations.items() if v.expires_at > now_mono
-            }
-        if len(self._pending_proofs) > _MAX_PENDING_CHALLENGES:
-            self._pending_proofs = {
-                k: v for k, v in self._pending_proofs.items() if v.expires_at > now_mono
             }
 
     # ── Passkey registration ──────────────────────────────────────
@@ -297,76 +282,6 @@ class WebAuthnService:
         )
         final_name = (name_override or pending.name).strip() or "Passkey"
         return result, final_name[:128]
-
-    # ── Existing-passkey proof (for enrolling a 2nd+ passkey) ─────
-
-    def begin_add_passkey_proof(
-        self,
-        *,
-        user_id: str,
-        existing_passkeys: list[UserPasskey],
-        origin: str,
-        rp_id: str,
-    ) -> tuple[str, dict[str, Any]]:
-        """Issue a WebAuthn assertion challenge proving possession of an existing passkey."""
-        from omnigent.server.approval_signing import derive_add_passkey_challenge
-
-        now_mono = time.monotonic()
-        self._prune_expired(now_mono)
-        nonce = secrets.token_bytes(32)
-        challenge = derive_add_passkey_challenge(nonce=nonce, user_id=user_id)
-        options = self.build_authentication_options(
-            rp_id=rp_id,
-            challenge=challenge,
-            passkeys=existing_passkeys,
-        )
-        challenge_id = f"proof_{secrets.token_urlsafe(24)}"
-        self._pending_proofs[challenge_id] = _PendingProofChallenge(
-            user_id=user_id,
-            nonce=nonce,
-            challenge=challenge,
-            rp_id=rp_id,
-            origin=origin,
-            expires_at=now_mono + _CHALLENGE_TTL_SECONDS,
-        )
-        return challenge_id, options
-
-    def verify_add_passkey_proof(
-        self,
-        *,
-        challenge_id: str,
-        user_id: str,
-        credential: dict[str, Any],
-        passkeys: list[UserPasskey],
-    ) -> tuple[UserPasskey, VerifiedPasskeyAssertion]:
-        """Consume *challenge_id* and verify an existing passkey's assertion."""
-        from omnigent.server.approval_signing import derive_add_passkey_challenge
-
-        pending = self._pending_proofs.pop(challenge_id, None)
-        if pending is None or pending.expires_at <= time.monotonic():
-            raise WebAuthnError("Existing-passkey proof challenge is missing or expired")
-        if pending.user_id != user_id:
-            raise WebAuthnError("Proof challenge does not belong to this user")
-
-        expected_challenge = derive_add_passkey_challenge(nonce=pending.nonce, user_id=user_id)
-        if expected_challenge != pending.challenge:
-            raise WebAuthnError("Proof challenge binding mismatch")
-
-        cred_id = credential.get("id") or credential.get("rawId")
-        if not isinstance(cred_id, str) or not cred_id:
-            raise WebAuthnError("Passkey assertion is missing credential id")
-        matched = next((pk for pk in passkeys if pk.credential_id_b64 == cred_id), None)
-        if matched is None:
-            raise WebAuthnError("Passkey does not belong to this user")
-
-        verified = self.verify_authentication(
-            credential=credential,
-            expected_challenge=expected_challenge,
-            expected_rp_id=pending.rp_id,
-            expected_origin=pending.origin,
-            passkey=matched,
-        )
-        return matched, verified
 
     # ── Passkey login (no session yet) ────────────────────────────
 
@@ -453,7 +368,7 @@ class WebAuthnService:
         )
         return passkey, verified
 
-    # ── Generic assertion helpers (used by ApprovalBroker) ────────
+    # ── Generic assertion helpers (login and re-authentication) ──
 
     def build_authentication_options(
         self,

@@ -32,6 +32,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server._reauth_test_helper import approval, reauth_proof
 from tests.server.helpers import create_test_session
 
 _ORIGIN = "https://omnigent.example.test"
@@ -203,14 +204,19 @@ class _Harness:
         return resp.json()["data"]
 
     async def approve(self, request_id, *, pattern, duration="1h", scope="session"):
+        """Approve with the account password; a grant the card can't give is refused at once."""
+        choice = {"duration": duration, "scope": scope, "target_pattern": pattern}
+        begun = await self.owner_client.post(
+            "/auth/reauth/begin", json=approval(request_id, **choice)
+        )
+        if begun.status_code != 200:
+            return begun
+        proof = await reauth_proof(
+            self.owner_client, approval(request_id, **choice), password=_PASSWORD
+        )
         return await self.owner_client.post(
             f"/v1/approvals/requests/{request_id}/approve",
-            json={
-                "duration": duration,
-                "scope": scope,
-                "target_pattern": pattern,
-                "password": _PASSWORD,
-            },
+            json={**choice, "reauth_proof": proof},
         )
 
     async def wait(self, request_id, timeout=1.0):
@@ -345,14 +351,20 @@ async def test_revoking_a_grant_takes_effect_on_the_next_request(harness) -> Non
 
 async def test_runner_token_cannot_approve(harness) -> None:
     request_id = (await harness.submit()).json()["request_id"]
-    for body in (
-        {"duration": "1h", "scope": "session", "password": _PASSWORD},
-        {"duration": "1h", "scope": "session", "step_up_id": "stepup_forged"},
-    ):
+    choice = {"duration": "1h", "scope": "session"}
+    # Not even with a proof the owner really made.
+    owners_proof = await reauth_proof(
+        harness.owner_client, approval(request_id, **choice), password=_PASSWORD
+    )
+    for proof in (None, "proof_forged", owners_proof):
         resp = await harness.runner_client.post(
-            f"/v1/approvals/requests/{request_id}/approve", json=body
+            f"/v1/approvals/requests/{request_id}/approve", json={**choice, "reauth_proof": proof}
         )
         assert resp.status_code == 403
+    begun = await harness.runner_client.post(
+        "/auth/reauth/begin", json=approval(request_id, **choice)
+    )
+    assert begun.status_code == 403
     assert harness.broker.list_live_grants("alice") == []
     # Submitting alone never creates a grant.
     assert (await harness.submit()).status_code == 202
@@ -447,11 +459,12 @@ async def test_broker_timeout_leaves_no_card(tmp_path) -> None:
 async def test_a_grant_never_widens_beyond_the_card(harness, pattern) -> None:
     request_id = (await harness.submit()).json()["request_id"]
     choice = {"duration": "1h", "scope": "session", "target_pattern": pattern}
-    for step, body in (("approve", {**choice, "password": _PASSWORD}), ("challenge", choice)):
-        resp = await harness.owner_client.post(
-            f"/v1/approvals/requests/{request_id}/{step}", json=body
-        )
-        assert resp.status_code == 400, (step, resp.text)
+    for url, body in (
+        ("/auth/reauth/begin", approval(request_id, **choice)),
+        (f"/v1/approvals/requests/{request_id}/approve", {**choice, "reauth_proof": "proof_x"}),
+    ):
+        resp = await harness.owner_client.post(url, json=body)
+        assert resp.status_code == 400, (url, resp.text)
     assert harness.broker.list_live_grants("alice") == []
 
 

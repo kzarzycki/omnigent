@@ -201,6 +201,11 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       headers,
       changeOrigin: true,
       configure,
+      // The one page of this app in the server's /auth namespace.
+      bypass: (req) =>
+        req.method === "GET" && new URL(req.url ?? "/", origin).pathname === "/auth/reauth"
+          ? "/index.html"
+          : undefined,
     },
     "/health": {
       target: origin,

@@ -342,7 +342,8 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
-    handoff_codes = MobileHandoffCodes()
+    # Each code stands for ``(user_id, account_generation)``.
+    handoff_codes: MobileHandoffCodes[tuple[str, str]] = MobileHandoffCodes()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -470,7 +471,7 @@ def create_accounts_auth_router(
         return JSONResponse(
             status_code=200,
             content={
-                "handoff_code": handoff_codes.issue(user_id, generation, handoff_challenge),
+                "handoff_code": handoff_codes.issue((user_id, generation), handoff_challenge),
                 "expires_in": MOBILE_HANDOFF_TTL_SECONDS,
             },
             headers=NO_STORE_HEADERS,
@@ -613,12 +614,14 @@ def create_accounts_auth_router(
             )
             return JSONResponse(status_code=401, content={"error": _PASSKEY_LOGIN_FAILED})
         bind_account_authority(passkey.user_id, generation)
-        broker.store.record_passkey_use(
+        if not broker.store.record_passkey_use(
             passkey.id,
             passkey.user_id,
             new_sign_count=verified.new_sign_count,
             now=broker.now(),
-        )
+        ):
+            _logger.info("auth/passkey/finish: signature counter already used")
+            return JSONResponse(status_code=401, content={"error": _PASSKEY_LOGIN_FAILED})
         return _sign_in_or_hand_off(
             passkey.user_id,
             generation,
