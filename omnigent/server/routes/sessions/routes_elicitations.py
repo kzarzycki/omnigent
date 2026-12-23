@@ -311,11 +311,11 @@ def register_elicitations_routes(
         :param resolver_id: The ancestor session resolving, e.g. ``"conv_parent1"``.
         :param question_id: The card's id, e.g. ``"question_0f3a..."``.
         :param body: ``{"session_id", "action": "dismiss" | "answer", "answers"?, "note"?}``;
-            ``answers`` maps question text or header to a label (or list of labels).
+            ``answers`` maps question id, text or header to a label (or list of labels).
         :returns: ``{"queued": False}``.
         :raises OmnigentError: 404 if a session is missing; 400 when the session is
             not a descendant of the resolver, is the resolver itself, has no open card
-            with that id, or the body is malformed.
+            with that id, an ``answers`` key matches no question, or the body is malformed.
         """
         user_id = _get_user_id(request, auth_provider)
         if not isinstance(body, dict):
@@ -393,10 +393,25 @@ def register_elicitations_routes(
                     )
         if _own_pending_question(question_id, target_conv.id) is None:
             await open_questions.restore_session(conversation_store, target_conv.id)
-        if _own_pending_question(question_id, target_conv.id) is None:
+        card = _own_pending_question(question_id, target_conv.id)
+        if card is None:
             raise OmnigentError(
                 "The session has no open question with that id", code=ErrorCode.INVALID_INPUT
             )
+        if isinstance(answers, dict) and action == "answer":
+            # An unmatched key would close the card with "(no answer)", which cannot be undone.
+            keys = [
+                question[field]
+                for question in card["params"]["ask_user_question"]["questions"]
+                for field in ("id", "header", "question")
+                if question.get(field)
+            ]
+            unknown = [key for key in answers if key not in keys]
+            if unknown:
+                raise OmnigentError(
+                    f"answers keys {unknown} match no question; use one of {keys}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         verdict = (
             {"action": "accept", "content": answers}
             if action == "answer"
