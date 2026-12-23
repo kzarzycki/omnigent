@@ -41,21 +41,21 @@ from omnigent.db.utils import (
 
 _PREVIOUS_HEAD = "9d820f91deef"
 _DISPATCH_PREVIOUS = "nf12ab34cd56"
-_DISPATCH_REVISION = "c8e4f2a6b901"
-_COMPLETED_STATE_REVISION = "9e82957bd115"
-_SESSION_MODE_PREVIOUS = "b2e4f6a8c013"
+_DISPATCH_REVISION = "c8e4f2a6b901"  # pragma: allowlist secret
+_COMPLETED_STATE_REVISION = "9e82957bd115"  # pragma: allowlist secret
+_SESSION_MODE_PREVIOUS = "b2e4f6a8c013"  # pragma: allowlist secret
 _SESSION_MODE_REVISION = "d0a1f879a01d"
 _MCP_SERVICES_PREVIOUS = "1ad1db53f99d"
-_MCP_SERVICES_REVISION = "f2c6a9d1b3e8"
-_COMMENT_ANCHOR_REVISION = "f9b3e6c2a401"
-_MCP_SERVICES_MERGE_REVISION = "a7d4c2e9f610"
-_KIND_PREVIOUS = "b4e2d7a91c35"
-_KIND_REVISION = "27d16059fab9"
-_SHARES_PREVIOUS = "a7d4c2e9f610"
-_SHARES_REVISION = "a8be64286ffc"
+_MCP_SERVICES_REVISION = "f2c6a9d1b3e8"  # pragma: allowlist secret
+_COMMENT_ANCHOR_REVISION = "f9b3e6c2a401"  # pragma: allowlist secret
+_MCP_SERVICES_MERGE_REVISION = "a7d4c2e9f610"  # pragma: allowlist secret
+_KIND_PREVIOUS = "b4e2d7a91c35"  # pragma: allowlist secret
+_KIND_REVISION = "27d16059fab9"  # pragma: allowlist secret
+_SHARES_PREVIOUS = "a7d4c2e9f610"  # pragma: allowlist secret
+_SHARES_REVISION = "a8be64286ffc"  # pragma: allowlist secret
 _SMART_ROUTING_PREVIOUS = "d3bda6dbade3"
 _SMART_ROUTING_REVISION = "5ab01aaca219"
-_TIMER_KIND_REVISION = "bf30d7cbda61"
+_TIMER_KIND_REVISION = "bf30d7cbda61"  # pragma: allowlist secret
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _SCHEMA_PATHS = [
     "migration",
@@ -116,6 +116,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["smart_routing"]["nullable"] is True
     cols = set(columns)
     assert cols == {
+        "offline_failures",
         "workspace_id",
         "id",
         "name",
