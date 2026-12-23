@@ -206,8 +206,8 @@ class SysResolveQuestionTool(Tool):
                         "answers": {
                             "type": "object",
                             "description": (
-                                "For answer: each question's id, text or header to the chosen "
-                                "option label, or a list of labels for multi-select."
+                                "For answer: each question's id, text, header or 0-based index "
+                                "(q0) to its option label, or a list of labels for multi-select."
                             ),
                             "additionalProperties": {
                                 "anyOf": [
