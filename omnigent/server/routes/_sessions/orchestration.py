@@ -254,6 +254,7 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._host_worktree import WORKSPACE_REPO_LABEL_KEY
 from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
@@ -2506,18 +2507,56 @@ def _resolve_role(conv: Conversation) -> str:
 
 def _resolve_repo(conv: Conversation) -> str:
     """
-    The session's ``owner/name``: ``omni.repo``, else the ``omni.pr`` prefix, else the managed
-    workspace's repo, else the ``origin`` remote of the session's checkout (cached per path),
-    else the session's project (:func:`_resolve_project_repo`).
+    The session's ``owner/name``: its own (:func:`_resolve_own_repo`), else the nearest
+    ancestor's, else the root session's, so a child is attributed like the session it works for.
+    """
+    from omnigent.runtime import _globals
+
+    store = _globals._conversation_store
+    seen = {getattr(conv, "id", None)}
+    node: Conversation | None = conv
+    while node is not None:
+        repo = _resolve_own_repo(node)
+        if repo:
+            return repo
+        parent_id = getattr(node, "parent_conversation_id", None)
+        node = None
+        if store is not None and parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            try:
+                node = store.get_conversation(parent_id)
+            except Exception:  # noqa: BLE001 - best effort: telemetry never fails on a lookup
+                node = None
+    # A broken parent chain still leaves the root to ask.
+    root_id = getattr(conv, "root_conversation_id", None)
+    if store is None or not root_id or root_id in seen:
+        return ""
+    try:
+        root = store.get_conversation(root_id)
+    except Exception:  # noqa: BLE001 - best effort, as above
+        return ""
+    return _resolve_own_repo(root) if root is not None else ""
+
+
+def _resolve_own_repo(conv: Conversation) -> str:
+    """
+    The repo the session's own row names: ``omni.repo``, else the ``omni.pr`` or
+    ``omni.active_pr`` prefix, else the workspace when it is a repository URL, else the
+    ``origin`` its host reported (:data:`WORKSPACE_REPO_LABEL_KEY`) or, failing that, the one
+    read from a checkout on this machine, else the project (:func:`_resolve_project_repo`).
     """
     labels = conv.labels or {}
+    workspace = getattr(conv, "workspace", None)
     return (
         (labels.get("omni.repo") or "").strip()
         or usage_metrics.repo_from_pr(labels.get("omni.pr"))
+        or usage_metrics.repo_from_pr(labels.get("omni.active_pr"))
         or usage_metrics.repo_from_workspace(
             next(iter(read_managed_repo_workspaces(labels)), None)
         )
-        or usage_metrics.repo_from_git_origin(getattr(conv, "workspace", None))
+        or usage_metrics.repo_from_workspace(workspace)
+        or (labels.get(WORKSPACE_REPO_LABEL_KEY) or "").strip()
+        or usage_metrics.repo_from_git_origin(workspace)
         or _resolve_project_repo(conv)
     )
 

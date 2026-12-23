@@ -168,7 +168,7 @@ from omnigent.server.model_block_list import current_model_block_list
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
-from omnigent.server.routes._host_worktree import CreatedWorktree
+from omnigent.server.routes._host_worktree import CreatedWorktree, spawn_workspace_repo_record
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_model_metadata,
@@ -7717,6 +7717,13 @@ async def _launch_runner_on_host_locked(
                 ),
             )
             await _note_workspace_recreated_on_host(conv, conversation_store)
+        spawn_workspace_repo_record(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            conversation_store=conversation_store,
+            session_id=conv.id,
+            workspace=conv.workspace,
+        )
         return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
 
 
