@@ -973,6 +973,11 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
             {"ServerName": "github", "ToolName": "get_me"},
             ("github", "get_me", "github/get_me"),
         ),
+        (
+            "call_mcp_tool",
+            {"ServerName": "  ", "server_name": "docs", "ToolName": 7, "tool_name": "search"},
+            ("docs", "search", "docs/search"),
+        ),
         ("call_mcp_tool", {"ToolName": "get_me"}, (None, "get_me", None)),
         ("lazy_mcp", {"tool_name": "get_me"}, (None, None, None)),
         ("call_mcp_tool", {"ServerName": {"token": "super_secret_value"}}, (None, None, None)),
@@ -1004,6 +1009,31 @@ def test_tool_call_span_names_inner_mcp_server_and_tool(
             attrs.get("omnigent.tool.input_preview"),
         ) == expected
         assert "super_secret_value" not in json.dumps(attrs)
+
+
+@pytest.mark.parametrize("cap", ["_MAX_INFLIGHT_PER_SESSION", "_MAX_TRACKED_SESSIONS"])
+def test_evicted_tool_call_span_keeps_inner_mcp_names(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: str,
+) -> None:
+    """A span flushed by in-flight or session eviction is still attributed."""
+    monkeypatch.setattr(activity_metrics, cap, 1)
+    activity_metrics.set_session_context("s_old", labels={}, excluded=False)
+    activity_metrics.observe_tool_call(
+        "s_old", "call_mcp_tool", {"ServerName": "github", "ToolName": "get_me"}, "m1"
+    )
+    if cap == "_MAX_INFLIGHT_PER_SESSION":
+        activity_metrics.observe_tool_call("s_old", "Read", {}, "r1")
+    else:
+        activity_metrics.set_session_context("s_new", labels={}, excluded=False)
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = dict(span.attributes or {})
+    assert attrs["omnigent.tool.timed"] is False
+    assert attrs["omnigent.tool.mcp_server"] == "github"
+    assert attrs["omnigent.tool.mcp_tool"] == "get_me"
+    assert attrs["omnigent.tool.input_preview"] == "github/get_me"
 
 
 def test_tool_call_span_untimed_no_call_id_and_eviction_fail_closed(

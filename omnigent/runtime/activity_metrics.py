@@ -1125,8 +1125,8 @@ def _mcp_span_attrs(tool_name: str, arguments: Any) -> dict[str, str]:
     :returns: Span attributes, empty when there is nothing to attribute.
     """
     args, _ = _parse_arguments(arguments)
-    server = _mcp_name(args.get("ServerName") or args.get("server_name"))
-    tool = _mcp_name(args.get("ToolName") or args.get("tool_name"))
+    server = _mcp_name(args.get("ServerName")) or _mcp_name(args.get("server_name"))
+    tool = _mcp_name(args.get("ToolName")) or _mcp_name(args.get("tool_name"))
     if tool_name != "call_mcp_tool" and not (server and tool):
         return {}
     attrs: dict[str, str] = {}
