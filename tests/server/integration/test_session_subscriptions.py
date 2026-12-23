@@ -2683,5 +2683,44 @@ async def test_session_subscribe_hears_an_agy_turn_with_no_new_reply_once(
         await _finish_turns(client, watcher["id"])
 
 
+async def test_session_subscribe_hears_the_final_idle_after_a_mid_work_close(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two closes in one user turn carry their own response ids, so neither dedupes (#3611)."""
+    watcher = await create_test_session(client, title="watcher", executor=_AGY)
+    worker = (await create_test_session(client, executor=_AGY))["id"]
+    await _subscribe(client, watcher["id"], worker)
+    fixtures = Path(__file__).parents[2] / "fixtures" / "antigravity" / "steps"
+    user, tool, reply = (
+        json.loads((fixtures / f"{name}.json").read_text())
+        for name in ("user_input", "stream_run_command_done", "stream_planner_text_done")
+    )
+    final = copy.deepcopy(reply)
+    for index, raw in ((2, reply), (3, tool), (4, final)):
+        raw["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = index
+    monkeypatch.setattr(reader, "_maybe_emit_model_change", _nothing)
+    state = reader._ReaderState(seen=set(), interacted=set())
+
+    async def step(raw: dict[str, Any]) -> None:
+        await reader._process_committed_step(
+            raw,
+            client=client,
+            session_id=worker,
+            cascade_id="cascade",
+            state=state,
+            on_pending_interaction=_nothing,
+        )
+        await _settle()
+
+    await step(user)
+    await step(reply)
+    assert len(runner.notices(watcher["id"])) == 1
+    await _finish_turns(client, watcher["id"])
+
+    await step(tool)
+    await step(final)
+    assert len(runner.notices(watcher["id"])) == 2
+
+
 async def _nothing(*_args: Any, **_kwargs: Any) -> None:
     return None
