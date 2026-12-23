@@ -174,6 +174,7 @@ from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import (
+    idle_queue,
     open_questions,
     orphaned_background_work,
     pr_watches,
@@ -18684,6 +18685,13 @@ async def _get_session_snapshot(
                 oldest_pending_at=pending_inputs.oldest_enqueued_at_s(conv.id),
                 publish=True,
             )
+    # Held messages are shown but not counted towards a wedged turn: waiting is their job.
+    if idle_queue.QUEUE_LABEL in conv.labels:
+        queued, failed = await idle_queue.snapshot(conv_store, session_id)
+        known = {item["pending_id"] for item in response.pending_inputs}
+        response.pending_inputs.extend(item for item in queued if item["pending_id"] not in known)
+        response.pending_inputs_count = len(response.pending_inputs)
+        response.failed_inputs = [*response.failed_inputs, *failed]
     return response
 
 

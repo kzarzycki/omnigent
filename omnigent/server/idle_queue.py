@@ -33,9 +33,11 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runtime import pending_inputs
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.server.startup_inputs import (
     StartupDispatch,
+    input_content,
     is_idle_queued,
     message_drop_reason,
     message_text,
@@ -58,6 +60,12 @@ QUEUE_LABEL = "omnigent.queue_on_idle"
 STATE_LABEL = "omnigent.queue_on_idle.state"
 # How long a delivery that has not yet shown a running turn keeps followers behind it.
 _RESERVE_TTL_S = 60.0
+# How long a quiet native pane may stay idle before its turn counts as over. An interrupt or
+# a slash command ends a turn without ever confirming it, so waiting for the confirmed idle
+# would hold messages for good.
+# ponytail: a turn that looks idle for longer gets the message into the harness's own input
+# queue; narrow this if a harness can be idle that long mid-turn.
+_QUIET_TTL_S = 60.0
 # A message that could not be sent is retried after 1, 2, 4... seconds, at most this many times.
 _MAX_RETRIES = 6
 _MAX_RETRY_DELAY_S = 30.0
@@ -87,9 +95,10 @@ _admitted: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 # Counts status edges, so an edge that predates a delivery cannot end that delivery's turn.
 _edges = 0
-# Sessions whose last edge was an idle that did not confirm the end of a turn.
+# Sessions whose last edge was an idle that did not confirm the end of a turn, mapped to the
+# wall-clock seconds when the pane first went quiet.
 # custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
-_quiet: set[str] = set()
+_quiet: dict[str, float] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
 _retries: dict[str, int] = {}
 
@@ -141,8 +150,9 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
     Whether a turn may be in flight for *session_id*.
 
     True while its status is running, while a held message has been handed over and its
-    turn has not ended, and, in a native terminal that marks finished turns, after an idle
-    edge that only reports a quiet pane (the turn can still be going).
+    turn has not ended, and, in a native terminal that marks finished turns, for
+    ``_QUIET_TTL_S`` after an idle edge that only reports a quiet pane (the turn can still be
+    going).
     """
     from omnigent.server.routes._sessions.helpers import _session_status_cache
 
@@ -156,10 +166,21 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
     if status == "running":
         return True
     if status == "idle" and session_id in _quiet:
-        if await asyncio.to_thread(_native, conv):
+        if time.time() - _quiet[session_id] < _QUIET_TTL_S and await asyncio.to_thread(
+            _native, conv
+        ):
             return True
-        _quiet.discard(session_id)
+        _quiet.pop(session_id, None)
     return False
+
+
+def _wake_when_quiet_expires(session_id: str) -> None:
+    """Look again once the quiet pane is old enough: no further status edge may come."""
+    since = _quiet.get(session_id)
+    if since is not None:
+        remaining = max(0.0, since + _QUIET_TTL_S - time.time())
+        # Past the expiry, since a timer may fire a clock tick early.
+        _later(remaining + 0.1, lambda: notify_idle(session_id))
 
 
 def _reserve(session_id: str) -> None:
@@ -194,6 +215,7 @@ async def _persist(session_id: str) -> None:
     state: dict[str, Any] = {}
     if session_id in _quiet:
         state["quiet"] = True
+        state["quiet_at"] = _quiet[session_id]
     reservation = _reserved.get(session_id)
     if reservation is not None:
         state["handoff_at"] = reservation[2]
@@ -223,7 +245,10 @@ def _restore(session_id: str, labels: dict[str, str]) -> None:
     if not isinstance(state, dict):
         return
     if state.get("quiet") is True:
-        _quiet.add(session_id)
+        quiet_at = state.get("quiet_at")
+        # Saved without a time: count from now.
+        _quiet[session_id] = quiet_at if isinstance(quiet_at, (int, float)) else time.time()
+        _wake_when_quiet_expires(session_id)
     consumed = state.get("consumed")
     if isinstance(consumed, str):
         _consumed[session_id] = consumed
@@ -257,7 +282,8 @@ def note_status(
 
     Only a confirmed end (a completed turn, a failure, or an idle edge from a harness that
     does not mark finished turns) releases a held message: a quiet pane of a harness that
-    does (claude-native, pi-native) leaves the turn open, and a later confirmed idle ends it.
+    does (claude-native, pi-native) leaves the turn open until a later confirmed idle ends it
+    or the pane has stayed quiet for ``_QUIET_TTL_S``.
     """
     global _edges
     confirmed = turn_completed or status == "failed"
@@ -272,7 +298,7 @@ def note_status(
     edge = _edges
     relevant = session_id in _may_hold or session_id in _reserved
     if status == "running":
-        _quiet.discard(session_id)
+        _quiet.pop(session_id, None)
         if session_id in _reserved:
             _reserved[session_id] = (
                 *_reserved[session_id][:1],
@@ -292,12 +318,12 @@ def note_status(
             or session_id in _quiet
             or (previous is None and _stored_running(session_id))
         ):
-            _quiet.add(session_id)
+            _quiet.setdefault(session_id, time.time())
     elif status == "idle" and response_id is not None and relevant:
         _consumed[session_id] = response_id
     if not relevant:
         if confirmed:
-            _quiet.discard(session_id)
+            _quiet.pop(session_id, None)
         return
     _spawn(_settle_edge(session_id, confirmed, edge))
 
@@ -326,8 +352,9 @@ async def _settle_edge(session_id: str, confirmed: bool, edge: int) -> None:
             conv = await _get_conversation(session_id)
             if conv is not None and await asyncio.to_thread(_native, conv):
                 await _persist(session_id)  # a quiet pane: the turn may still be running
+                _wake_when_quiet_expires(session_id)
                 return
-        _quiet.discard(session_id)
+        _quiet.pop(session_id, None)
         reservation = _reserved.get(session_id)
         if reservation is not None and reservation[0] < edge:
             # The edge came after the delivery was handed over: that turn is over.
@@ -447,7 +474,30 @@ async def enqueue(
     await asyncio.to_thread(store.set_labels, session_id, {QUEUE_LABEL: "1"})
     if session_id in _quiet or session_id in _reserved:
         await _persist(session_id)
+        _wake_when_quiet_expires(session_id)
     return saved[0]
+
+
+async def snapshot(
+    store: ConversationStore, session_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Render the session's held messages for its snapshot, so waiting is never invisible.
+
+    :returns: ``(queued, failed)``, shaped like the saved startup inputs of a snapshot.
+    """
+    queued: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+        if not is_idle_queued(item):
+            continue
+        entry = {
+            "pending_id": pending_inputs.make_pending_id(session_id, item.id),
+            "content": input_content(item),
+            **({"created_by": item.created_by} if item.created_by else {}),
+        }
+        (failed if item.status == "failed" else queued).append(entry)
+    return queued, failed
 
 
 def notify_idle(session_id: str) -> None:
