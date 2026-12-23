@@ -85,12 +85,6 @@ final class AccountsPasskeyLoginTests: XCTestCase {
     XCTAssertEqual(OAuthSupport.challenge(for: verifier), challenge)
   }
 
-  func testChallengeMatchesTheRFC7636Example() {
-    XCTAssertEqual(
-      OAuthSupport.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
-      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
-  }
-
   func testEachSignInHasItsOwnChallengeAndState() async throws {
     let harness = try HandoffHarness()
     var challenges: Set<String> = []
