@@ -52,6 +52,8 @@ from omnigent.server.auth import (
 from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.oidc import (
     _GITHUB_EMAILS_ENDPOINT,
+    CODE_VERIFIER_RE,
+    S256_CHALLENGE_RE,
     derive_code_challenge,
     generate_code_verifier,
     mint_session_cookie,
@@ -105,10 +107,6 @@ NATIVE_APP_REDIRECT_URIS: frozenset[str] = frozenset(
     {"ai.omnigent.android:/oauth/callback", "ai.omnigent.ios:/oauth/callback"}
 )
 _NATIVE_PARAMS = ("native_redirect_uri", "native_state", "code_challenge", "code_challenge_method")
-# RFC 7636: an S256 challenge is a 43-char base64url SHA-256 digest, and a
-# verifier is 43-128 unreserved characters.
-_S256_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
-_CODE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 _NATIVE_STATE_RE = re.compile(r"[A-Za-z0-9._~-]{1,256}")
 # How long an OIDC invite URL stays redeemable. Matches the accounts
 # provider's default invite window (72h) — long enough to share
@@ -833,7 +831,7 @@ def create_auth_router(
         code_challenge_method = body.get("code_challenge_method")
         if (
             not isinstance(code_challenge, str)
-            or _S256_CHALLENGE_RE.fullmatch(code_challenge) is None
+            or S256_CHALLENGE_RE.fullmatch(code_challenge) is None
             or (code_challenge_method is not None and code_challenge_method != "S256")
         ):
             return JSONResponse(
@@ -1073,7 +1071,7 @@ def create_auth_router(
                 content={"error": f"code_verifier is required. {_CLI_UPGRADE_MESSAGE}"},
                 headers=NO_STORE_HEADERS,
             )
-        if _CODE_VERIFIER_RE.fullmatch(code_verifier) is None:
+        if CODE_VERIFIER_RE.fullmatch(code_verifier) is None:
             return JSONResponse(
                 status_code=400,
                 content={"error": "Invalid code_verifier"},
@@ -1151,7 +1149,7 @@ def create_auth_router(
             pending is None
             or time.time() - pending.created_at > _NATIVE_CODE_TTL_SECONDS
             or redirect_uri != pending.redirect_uri
-            or not _CODE_VERIFIER_RE.fullmatch(verifier)
+            or not CODE_VERIFIER_RE.fullmatch(verifier)
             or not hmac.compare_digest(derive_code_challenge(verifier), pending.code_challenge)
         ):
             return oauth_error("invalid_grant")
@@ -1390,7 +1388,7 @@ def _parse_native_sign_in(params: Mapping[str, str]) -> dict[str, str] | None:
             redirect_uri in NATIVE_APP_REDIRECT_URIS or _is_loopback_redirect_uri(redirect_uri)
         )
         or not _NATIVE_STATE_RE.fullmatch(native_state)
-        or not _S256_CHALLENGE_RE.fullmatch(challenge)
+        or not S256_CHALLENGE_RE.fullmatch(challenge)
     ):
         raise ValueError("invalid native sign-in parameters")
     return {"redirect_uri": redirect_uri, "state": native_state, "code_challenge": challenge}

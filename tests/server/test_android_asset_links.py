@@ -8,6 +8,7 @@ import pytest
 from omnigent.server.android_asset_links import (
     ASSET_LINKS_PACKAGE_ENV,
     ASSET_LINKS_SHA256_ENV,
+    android_apk_key_hash_origins,
     build_asset_links,
     normalize_fingerprint,
 )
@@ -41,6 +42,14 @@ def test_custom_and_invalid_package() -> None:
     doc = build_asset_links(env)
     assert doc is not None and doc[0]["target"]["package_name"] == "ai.omnigent.android.debug"  # type: ignore[index]
     assert build_asset_links({**env, ASSET_LINKS_PACKAGE_ENV: "bad package!"}) is None
+
+
+def test_apk_key_hash_origins_are_unpadded_base64url() -> None:
+    assert android_apk_key_hash_origins({}) == []
+    assert android_apk_key_hash_origins({ASSET_LINKS_SHA256_ENV: f"garbage {FP} {'FB' * 32}"}) == [
+        "android:apk-key-hash:q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s",
+        "android:apk-key-hash:-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+    ]
 
 
 @pytest.mark.asyncio

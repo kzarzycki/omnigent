@@ -2,7 +2,7 @@
 
 Wraps Duo Labs ``webauthn`` (py_webauthn) so no cryptographic WebAuthn parsing
 or signature verification is hand-rolled. Enforces user verification (biometric
-or device PIN) on every registration and approval assertion.
+or device PIN) on every registration, approval and login assertion.
 
 Set ``OMNIGENT_WEBAUTHN_ORIGIN`` explicitly in production rather than relying
 on the request ``Origin`` header fallback. Pending challenges are held in
@@ -12,10 +12,13 @@ process memory (single server process in Stage 1); see
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -23,8 +26,8 @@ from urllib.parse import urlparse
 import webauthn
 from webauthn.helpers import base64url_to_bytes, bytes_to_base64url, options_to_json
 from webauthn.helpers.exceptions import (
-    InvalidAuthenticationResponse,
     InvalidRegistrationResponse,
+    WebAuthnException,
 )
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
@@ -34,6 +37,7 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
+from omnigent.server.android_asset_links import android_apk_key_hash_origins
 from omnigent.stores.approval_store import UserPasskey
 
 WEBAUTHN_ORIGIN_ENV_VAR = "OMNIGENT_WEBAUTHN_ORIGIN"
@@ -43,6 +47,13 @@ WEBAUTHN_RP_NAME_ENV_VAR = "OMNIGENT_WEBAUTHN_RP_NAME"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _CHALLENGE_TTL_SECONDS = 120
 _MAX_PENDING_CHALLENGES = 1024
+# A login challenge also backs the browser's passkey autofill, which waits on the
+# sign-in page until the user picks a passkey, so it outlives the other challenges.
+_LOGIN_CHALLENGE_TTL_SECONDS = 600
+# Anyone can start a login, so its pending challenges are capped, oldest dropped first.
+# ponytail: a flood can push out a real login's challenge (the user retries, or uses the
+# password); rate-limit the route if that is ever seen.
+_MAX_PENDING_LOGINS = 10_000
 
 
 class WebAuthnError(ValueError):
@@ -86,6 +97,20 @@ class _PendingProofChallenge:
     rp_id: str
     origin: str
     expires_at: float
+
+
+@dataclass(frozen=True)
+class _PendingLogin:
+    username: str | None
+    challenge: bytes
+    rp_id: str
+    origin: str
+    expires_at: float
+
+
+def _accepted_origins(origin: str) -> list[str]:
+    """The page origin plus the Android apps this server vouches for."""
+    return [origin, *android_apk_key_hash_origins()]
 
 
 def _normalize_origin(raw: str) -> tuple[str, str]:
@@ -156,6 +181,7 @@ class WebAuthnService:
         )
         self._pending_registrations: dict[str, _PendingRegistration] = {}
         self._pending_proofs: dict[str, _PendingProofChallenge] = {}
+        self._pending_logins: dict[str, _PendingLogin] = {}
 
     def resolve_origin_and_rp_id(
         self,
@@ -213,7 +239,8 @@ class WebAuthnService:
             challenge=challenge,
             exclude_credentials=_credential_descriptors(existing_passkeys),
             authenticator_selection=AuthenticatorSelectionCriteria(
-                resident_key=ResidentKeyRequirement.PREFERRED,
+                # Discoverable, so the passkey can sign in without a username.
+                resident_key=ResidentKeyRequirement.REQUIRED,
                 user_verification=UserVerificationRequirement.REQUIRED,
             ),
         )
@@ -247,7 +274,7 @@ class WebAuthnService:
                 credential=credential,
                 expected_challenge=pending.challenge,
                 expected_rp_id=pending.rp_id,
-                expected_origin=pending.origin,
+                expected_origin=_accepted_origins(pending.origin),
                 require_user_presence=True,
                 require_user_verification=True,
             )
@@ -341,6 +368,91 @@ class WebAuthnService:
         )
         return matched, verified
 
+    # ── Passkey login (no session yet) ────────────────────────────
+
+    def begin_login(
+        self,
+        *,
+        username: str | None,
+        passkeys: list[UserPasskey],
+        decoy_secret: bytes,
+        origin: str,
+        rp_id: str,
+    ) -> tuple[str, dict[str, Any]]:
+        """Create a single-use login challenge and return ``(id, options)``.
+
+        :param username: The account signing in, or ``None`` to let the browser
+            offer any discoverable passkey.
+        :param passkeys: That account's passkeys; empty without a username.
+        :param decoy_secret: Keys the made-up credential offered when *username*
+            has no passkey, so the options don't tell a visitor which accounts exist.
+        """
+        now_mono = time.monotonic()
+        while len(self._pending_logins) >= _MAX_PENDING_LOGINS:
+            self._pending_logins.pop(next(iter(self._pending_logins)))
+        challenge = secrets.token_bytes(32)
+        options = self.build_authentication_options(
+            rp_id=rp_id, challenge=challenge, passkeys=passkeys
+        )
+        if username is not None and not passkeys:
+            decoy = hmac.digest(decoy_secret, f"passkey-login:{username}".encode(), hashlib.sha256)
+            options["allowCredentials"] = [
+                {
+                    "id": bytes_to_base64url(decoy),
+                    "type": "public-key",
+                    "transports": ["internal"],
+                }
+            ]
+        challenge_id = f"login_{secrets.token_urlsafe(24)}"
+        self._pending_logins[challenge_id] = _PendingLogin(
+            username=username,
+            challenge=challenge,
+            rp_id=rp_id,
+            origin=origin,
+            expires_at=now_mono + _LOGIN_CHALLENGE_TTL_SECONDS,
+        )
+        return challenge_id, options
+
+    def finish_login(
+        self,
+        *,
+        challenge_id: str,
+        credential: dict[str, Any],
+        find_passkey: Callable[[str], UserPasskey | None],
+    ) -> tuple[UserPasskey, VerifiedPasskeyAssertion]:
+        """Consume *challenge_id* and verify which enrolled passkey signed it.
+
+        :param find_passkey: Looks a passkey up by credential id across all accounts.
+        """
+        pending = self._pending_logins.pop(challenge_id, None)
+        if pending is None or pending.expires_at <= time.monotonic():
+            raise WebAuthnError("Login challenge is missing or expired")
+        cred_id = credential.get("id")
+        response = credential.get("response")
+        if not isinstance(cred_id, str) or not isinstance(response, dict):
+            raise WebAuthnError("Malformed passkey assertion")
+        passkey = find_passkey(cred_id)
+        if passkey is None:
+            raise WebAuthnError("Passkey is not enrolled")
+        if pending.username is not None and passkey.user_id != pending.username:
+            raise WebAuthnError("Passkey does not belong to this user")
+        # WebAuthn §7.2 step 6: the user handle names the account the authenticator
+        # signed for, and must be there when no username was asked for.
+        user_handle = response.get("userHandle")
+        if user_handle is None:
+            if pending.username is None:
+                raise WebAuthnError("Passkey assertion does not name its account")
+        elif user_handle != bytes_to_base64url(passkey.user_id.encode("utf-8")):
+            raise WebAuthnError("Passkey assertion names a different account")
+        verified = self.verify_authentication(
+            credential=credential,
+            expected_challenge=pending.challenge,
+            expected_rp_id=pending.rp_id,
+            expected_origin=pending.origin,
+            passkey=passkey,
+        )
+        return passkey, verified
+
     # ── Generic assertion helpers (used by ApprovalBroker) ────────
 
     def build_authentication_options(
@@ -372,12 +484,12 @@ class WebAuthnService:
                 credential=credential,
                 expected_challenge=expected_challenge,
                 expected_rp_id=expected_rp_id,
-                expected_origin=expected_origin,
+                expected_origin=_accepted_origins(expected_origin),
                 credential_public_key=passkey.public_key,
                 credential_current_sign_count=passkey.sign_count,
                 require_user_verification=True,
             )
-        except (InvalidAuthenticationResponse, ValueError, KeyError, TypeError) as exc:
+        except (WebAuthnException, ValueError, KeyError, TypeError) as exc:
             raise WebAuthnError(f"Invalid passkey assertion: {exc}") from exc
         return VerifiedPasskeyAssertion(
             credential_id_b64=bytes_to_base64url(verified.credential_id),

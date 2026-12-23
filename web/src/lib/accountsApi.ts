@@ -18,6 +18,8 @@
 
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
+import type { HandoffLoginFields } from "./mobileHandoff";
+import type { SerializedAuthenticationCredential, ServerAuthenticationOptions } from "./webauthn";
 
 // Standalone accounts endpoints skip the embed transport, so they add the routing key here.
 function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -25,7 +27,7 @@ function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
 }
 
 /** Body of POST /auth/login. */
-export interface LoginRequest {
+export interface LoginRequest extends Partial<HandoffLoginFields> {
   username: string;
   password: string;
 }
@@ -35,6 +37,14 @@ export interface LoginSuccess {
   ok: true;
   user: { id: string; is_admin: boolean };
   token: string;
+  expires_in: number;
+  handoff_code?: undefined;
+}
+
+/** A login made with ``mobile_handoff``: no session here, only the app's one-time code. */
+export interface HandoffSuccess {
+  ok: true;
+  handoff_code: string;
   expires_in: number;
 }
 
@@ -47,7 +57,20 @@ export interface LoginFailure {
   status: number;
 }
 
-export type LoginResult = LoginSuccess | LoginFailure;
+export type LoginResult = LoginSuccess | HandoffSuccess | LoginFailure;
+
+/** Response of POST /auth/passkey/begin. */
+export interface PasskeyLoginChallenge {
+  ok: true;
+  challenge_id: string;
+  options: ServerAuthenticationOptions;
+}
+
+/** Body of POST /auth/passkey/finish. */
+export interface PasskeyLoginRequest extends Partial<HandoffLoginFields> {
+  challenge_id: string;
+  credential: SerializedAuthenticationCredential;
+}
 
 /** Shape of GET /auth/me when authenticated. */
 export interface CurrentAccount {
@@ -65,10 +88,46 @@ export interface CurrentAccount {
  * :returns: Discriminated union — ``ok: true`` with the user info,
  *     or ``ok: false`` with an error message.
  */
-export async function login(body: LoginRequest): Promise<LoginResult> {
+export function login(body: LoginRequest): Promise<LoginResult> {
+  return postLoginStep<LoginSuccess | HandoffSuccess>("/auth/login", body);
+}
+
+/**
+ * POST /auth/passkey/begin — start a passkey sign-in.
+ *
+ * :param username: Limits the prompt to this account's passkeys; omitted,
+ *     the browser offers any passkey it holds for this server.
+ */
+export function beginPasskeyLogin(
+  username?: string,
+): Promise<PasskeyLoginChallenge | LoginFailure> {
+  return postLoginStep<PasskeyLoginChallenge>("/auth/passkey/begin", username ? { username } : {});
+}
+
+/** POST /auth/passkey/finish — sign in with the passkey's answer; same result as :func:`login`. */
+export function finishPasskeyLogin(body: PasskeyLoginRequest): Promise<LoginResult> {
+  return postLoginStep<LoginSuccess | HandoffSuccess>("/auth/passkey/finish", body);
+}
+
+/** Whether this server offers passkey sign-in, from its public manifest; false if unknown. */
+export async function isPasskeyLoginAvailable(): Promise<boolean> {
+  try {
+    const res = await accountsFetch("/.well-known/omnigent.json");
+    if (!res.ok) return false;
+    return ((await res.json()) as { passkey_login?: boolean }).passkey_login === true;
+  } catch {
+    return false;
+  }
+}
+
+/** POST one unauthenticated login step, mapping every failure to a :class:`LoginFailure`. */
+async function postLoginStep<T extends { ok: true }>(
+  path: string,
+  body: object,
+): Promise<T | LoginFailure> {
   let res: Response;
   try {
-    res = await accountsFetch("/auth/login", {
+    res = await accountsFetch(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -84,11 +143,10 @@ export async function login(body: LoginRequest): Promise<LoginResult> {
   }
 
   if (res.ok) {
-    const data = (await res.json()) as Omit<LoginSuccess, "ok">;
-    return { ok: true, ...data };
+    return { ok: true, ...(await res.json()) } as T;
   }
 
-  // The route returns 401 for both unknown-user and wrong-password.
+  // The login route returns 401 for both unknown-user and wrong-password.
   // Surface the server's message when it's a 4xx, generic for 5xx.
   let message = "Login failed.";
   if (res.status >= 500) {

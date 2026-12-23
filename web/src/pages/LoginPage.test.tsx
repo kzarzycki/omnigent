@@ -11,6 +11,9 @@ import * as accountsApi from "@/lib/accountsApi";
 vi.mock("@/lib/accountsApi", () => ({
   getMe: vi.fn(),
   login: vi.fn(),
+  isPasskeyLoginAvailable: vi.fn(),
+  beginPasskeyLogin: vi.fn(),
+  finishPasskeyLogin: vi.fn(),
 }));
 
 const ORIGIN = "https://app.example.com";
@@ -184,7 +187,10 @@ describe("LoginPage v2 (?login-v2=1) flow", () => {
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
     await waitFor(() =>
-      expect(accountsApi.login).toHaveBeenCalledWith({ username: "alice", password: "hunter2!" }),
+      expect(accountsApi.login).toHaveBeenCalledWith({
+        username: "alice",
+        password: "hunter2!", // pragma: allowlist secret
+      }),
     );
     await waitFor(() => expect(hrefWrites[0]).toBe("/"));
   });
@@ -248,5 +254,234 @@ describe("LoginPage forced re-auth (?reauth=1)", () => {
 
     await waitFor(() => expect(hrefWrites.length).toBeGreaterThan(0));
     expect(hrefWrites[0]).toBe("/oauth/device?user_code=ABCD");
+  });
+});
+
+/** A browser with WebAuthn, whose passkey requests are answered by `get`. */
+function stubPasskeys(
+  get: (request: CredentialRequestOptions) => Promise<unknown>,
+  autofill = false,
+) {
+  const credentials = { create: vi.fn(), get: vi.fn(get) };
+  vi.stubGlobal("navigator", { ...window.navigator, credentials });
+  vi.stubGlobal("PublicKeyCredential", {
+    isConditionalMediationAvailable: () => Promise.resolve(autofill),
+  });
+  return credentials.get;
+}
+
+const ASSERTION = {
+  id: "cred",
+  rawId: new Uint8Array([1]).buffer,
+  type: "public-key",
+  response: {
+    clientDataJSON: new Uint8Array([2]).buffer,
+    authenticatorData: new Uint8Array([3]).buffer,
+    signature: new Uint8Array([4]).buffer,
+    userHandle: new Uint8Array([5]).buffer,
+  },
+};
+
+const SESSION = {
+  ok: true as const,
+  user: { id: "alice", is_admin: false },
+  token: "t",
+  expires_in: 3600,
+};
+
+function renderLogin(query = "") {
+  return render(
+    <MemoryRouter initialEntries={[`/login${query}`]}>
+      <LoginPage />
+    </MemoryRouter>,
+  );
+}
+
+describe("LoginPage passkey sign-in", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.mocked(accountsApi.getMe).mockResolvedValue(null);
+    vi.mocked(accountsApi.isPasskeyLoginAvailable).mockResolvedValue(true);
+    vi.mocked(accountsApi.beginPasskeyLogin).mockResolvedValue({
+      ok: true,
+      challenge_id: "login_1",
+      options: { challenge: "AAAA" },
+    });
+    vi.mocked(accountsApi.finishPasskeyLogin).mockResolvedValue(SESSION);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const passkeyButton = () => screen.findByRole("button", { name: "Sign in with passkey" });
+
+  it("signs in with any passkey when no username is typed", async () => {
+    const get = stubPasskeys(() => Promise.resolve(ASSERTION));
+    renderLogin("?return_to=%2Fsessions%2Fabc");
+    fireEvent.click(await passkeyButton());
+
+    await waitFor(() => expect(hrefWrites).toEqual(["/sessions/abc"]));
+    expect(accountsApi.beginPasskeyLogin).toHaveBeenCalledWith(undefined);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(accountsApi.finishPasskeyLogin).toHaveBeenCalledWith({
+      challenge_id: "login_1",
+      credential: expect.objectContaining({
+        id: "cred",
+        response: expect.objectContaining({ userHandle: "BQ" }),
+      }),
+    });
+  });
+
+  it("limits the prompt to the typed account", async () => {
+    stubPasskeys(() => Promise.resolve(ASSERTION));
+    renderLogin();
+    const button = await passkeyButton();
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: " alice " } });
+    fireEvent.click(button);
+    await waitFor(() => expect(accountsApi.beginPasskeyLogin).toHaveBeenCalledWith("alice"));
+  });
+
+  it("explains a cancelled prompt and lets the user try again", async () => {
+    stubPasskeys(() => Promise.reject(Object.assign(new Error("no"), { name: "NotAllowedError" })));
+    renderLogin();
+    fireEvent.click(await passkeyButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent(/cancelled or timed out/);
+    expect(await passkeyButton()).toBeEnabled();
+    expect(hrefWrites).toHaveLength(0);
+  });
+
+  it("shows the server's refusal", async () => {
+    stubPasskeys(() => Promise.resolve(ASSERTION));
+    vi.mocked(accountsApi.finishPasskeyLogin).mockResolvedValue({
+      ok: false,
+      error: "passkey sign-in failed",
+      status: 401,
+    });
+    renderLogin();
+    fireEvent.click(await passkeyButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("passkey sign-in failed");
+    expect(hrefWrites).toHaveLength(0);
+  });
+
+  it("offers no passkey button where the server or the browser has none", async () => {
+    // jsdom has no WebAuthn: the server isn't even asked.
+    renderLogin();
+    expect(accountsApi.isPasskeyLoginAvailable).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/username/i)).toHaveAttribute("autocomplete", "username");
+    cleanup();
+
+    stubPasskeys(() => Promise.resolve(ASSERTION));
+    vi.mocked(accountsApi.isPasskeyLoginAvailable).mockResolvedValue(false);
+    renderLogin();
+    await waitFor(() => expect(accountsApi.isPasskeyLoginAvailable).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "Sign in with passkey" })).toBeNull();
+  });
+
+  it("signs in with a passkey picked from the username field's autofill", async () => {
+    const get = stubPasskeys(() => Promise.resolve(ASSERTION), true);
+    renderLogin();
+    await waitFor(() => expect(hrefWrites).toEqual(["/"]));
+    expect(screen.getByLabelText(/username/i)).toHaveAttribute("autocomplete", "username webauthn");
+    expect(get.mock.calls[0]![0].mediation).toBe("conditional");
+  });
+
+  it("withdraws the autofill offer before opening the passkey prompt", async () => {
+    let offerWithdrawn: boolean | undefined;
+    let offer: AbortSignal | undefined;
+    const get = stubPasskeys((request) => {
+      if (request.mediation === "conditional") {
+        offer = request.signal!;
+        return new Promise(() => {});
+      }
+      offerWithdrawn = offer?.aborted;
+      return Promise.resolve(ASSERTION);
+    }, true);
+    renderLogin();
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+    fireEvent.click(await passkeyButton());
+    await waitFor(() => expect(hrefWrites).toEqual(["/"]));
+    expect(offerWithdrawn).toBe(true);
+  });
+});
+
+describe("LoginPage mobile handoff", () => {
+  const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"; // pragma: allowlist secret
+  const PKCE = `&code_challenge=${CHALLENGE}&code_challenge_method=S256`;
+  const HANDOFF = "?mobile_handoff=1&redirect_uri=";
+  const HANDOFF_FIELDS = {
+    mobile_handoff: true,
+    code_challenge: CHALLENGE,
+    code_challenge_method: "S256",
+  };
+  const APP_LINK = encodeURIComponent("omnigent://auth/callback?state=xyz");
+
+  beforeEach(() => {
+    vi.mocked(accountsApi.isPasskeyLoginAvailable).mockResolvedValue(true);
+    vi.mocked(accountsApi.beginPasskeyLogin).mockResolvedValue({
+      ok: true,
+      challenge_id: "login_1",
+      options: { challenge: "AAAA" },
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends the app the one-time code of a passkey login", async () => {
+    stubPasskeys(() => Promise.resolve(ASSERTION));
+    vi.mocked(accountsApi.finishPasskeyLogin).mockResolvedValue({
+      ok: true,
+      handoff_code: "one-time",
+      expires_in: 60,
+    });
+    // getMe resolves to a signed-in account here, and must not bounce the tab away.
+    renderLogin(HANDOFF + APP_LINK + PKCE);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in with passkey" }));
+
+    const link = "omnigent://auth/callback?state=xyz&code=one-time";
+    await waitFor(() => expect(hrefWrites).toEqual([link]));
+    expect(accountsApi.finishPasskeyLogin).toHaveBeenCalledWith(
+      expect.objectContaining(HANDOFF_FIELDS),
+    );
+    expect(accountsApi.getMe).not.toHaveBeenCalled();
+    expect(await screen.findByRole("link", { name: "Open the app" })).toHaveAttribute("href", link);
+  });
+
+  it("sends the app the one-time code of a password login", async () => {
+    vi.mocked(accountsApi.login).mockResolvedValue({
+      ok: true,
+      handoff_code: "one-time",
+      expires_in: 60,
+    });
+    renderLogin(HANDOFF + encodeURIComponent("omnigent://auth/callback") + PKCE);
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
+    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(hrefWrites).toEqual(["omnigent://auth/callback?code=one-time"]));
+    expect(accountsApi.login).toHaveBeenCalledWith({
+      username: "alice",
+      password: "pw", // pragma: allowlist secret
+      ...HANDOFF_FIELDS,
+    });
+  });
+
+  it.each([
+    PKCE,
+    encodeURIComponent("https://evil.example/cb") + PKCE,
+    encodeURIComponent("javascript:alert(1)") + PKCE,
+    encodeURIComponent("omnigent-evil://auth/callback") + PKCE,
+    APP_LINK,
+    `${APP_LINK}&code_challenge=${CHALLENGE}`,
+    `${APP_LINK}&code_challenge=${CHALLENGE}&code_challenge_method=plain`,
+    `${APP_LINK}&code_challenge=short&code_challenge_method=S256`,
+  ])("refuses to sign in for the link %j", async (link) => {
+    stubPasskeys(() => Promise.resolve(ASSERTION));
+    renderLogin(HANDOFF + link);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/isn't valid/);
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
+    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "pw" } });
+    const signIn = screen.getByRole("button", { name: /sign in/i });
+    expect(signIn).toBeDisabled();
+    fireEvent.submit(signIn.closest("form")!);
+    expect(screen.queryByRole("button", { name: "Sign in with passkey" })).toBeNull();
+    expect(accountsApi.login).not.toHaveBeenCalled();
+    expect(accountsApi.beginPasskeyLogin).not.toHaveBeenCalled();
+    expect(hrefWrites).toHaveLength(0);
   });
 });
