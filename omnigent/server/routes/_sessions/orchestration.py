@@ -254,7 +254,12 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
-from omnigent.server.routes._host_worktree import WORKSPACE_REPO_LABEL_KEY
+from omnigent.server.routes._host_worktree import (
+    WORKSPACE_REPO_LABEL_KEY,
+    learn_repo,
+    learned_project_repo,
+    learned_workspace_repo,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
@@ -2509,16 +2514,31 @@ def _resolve_repo(conv: Conversation) -> str:
     """
     The session's ``owner/name``: its own (:func:`_resolve_own_repo`), else the nearest
     ancestor's, else the root session's, so a child is attributed like the session it works for.
+
+    A bare name, or a repo only guessed from the project's other sessions, doesn't end the
+    walk: it is returned when no session up the chain knows better, a guessed ``owner/name``
+    before a bare name.
     """
+    fallback = ""
+    for node in _session_lineage(conv):
+        repo, guessed = _resolve_own_repo(node)
+        canonical = "/" in repo
+        if canonical and not guessed:
+            return repo
+        if not fallback or (canonical and "/" not in fallback):
+            fallback = repo
+    return fallback
+
+
+def _session_lineage(conv: Conversation) -> Iterator[Conversation]:
+    """The session, its ancestors nearest first, then its root, each read only when asked for."""
     from omnigent.runtime import _globals
 
     store = _globals._conversation_store
     seen = {getattr(conv, "id", None)}
     node: Conversation | None = conv
     while node is not None:
-        repo = _resolve_own_repo(node)
-        if repo:
-            return repo
+        yield node
         parent_id = getattr(node, "parent_conversation_id", None)
         node = None
         if store is not None and parent_id and parent_id not in seen:
@@ -2530,24 +2550,29 @@ def _resolve_repo(conv: Conversation) -> str:
     # A broken parent chain still leaves the root to ask.
     root_id = getattr(conv, "root_conversation_id", None)
     if store is None or not root_id or root_id in seen:
-        return ""
+        return
     try:
         root = store.get_conversation(root_id)
     except Exception:  # noqa: BLE001 - best effort, as above
-        return ""
-    return _resolve_own_repo(root) if root is not None else ""
+        return
+    if root is not None:
+        yield root
 
 
-def _resolve_own_repo(conv: Conversation) -> str:
+def _resolve_own_repo(conv: Conversation) -> tuple[str, bool]:
     """
     The repo the session's own row names: ``omni.repo``, else the ``omni.pr`` or
     ``omni.active_pr`` prefix, else the workspace when it is a repository URL, else the
     ``origin`` its host reported (:data:`WORKSPACE_REPO_LABEL_KEY`) or, failing that, the one
-    read from a checkout on this machine, else the project (:func:`_resolve_project_repo`).
+    read from a checkout on this machine, else the one learned for its host workspace, else
+    the project (:func:`_resolve_project_repo`).
+
+    :returns: The repo, and whether it is only a guess from the project.
     """
     labels = conv.labels or {}
     workspace = getattr(conv, "workspace", None)
-    return (
+    host_id = getattr(conv, "host_id", None)
+    named = (
         (labels.get("omni.repo") or "").strip()
         or usage_metrics.repo_from_pr(labels.get("omni.pr"))
         or usage_metrics.repo_from_pr(labels.get("omni.active_pr"))
@@ -2555,31 +2580,52 @@ def _resolve_own_repo(conv: Conversation) -> str:
             next(iter(read_managed_repo_workspaces(labels)), None)
         )
         or usage_metrics.repo_from_workspace(workspace)
-        or (labels.get(WORKSPACE_REPO_LABEL_KEY) or "").strip()
-        or usage_metrics.repo_from_git_origin(workspace)
-        or _resolve_project_repo(conv)
     )
+    if named:
+        return named, False
+    origin = (
+        labels.get(WORKSPACE_REPO_LABEL_KEY) or ""
+    ).strip() or usage_metrics.repo_from_git_origin(workspace)
+    if origin:
+        learn_repo(
+            host_id=host_id,
+            workspace=workspace,
+            project_id=getattr(conv, "project_id", None),
+            repo=origin,
+        )
+        return origin, False
+    learned = learned_workspace_repo(host_id, workspace)
+    if learned:
+        return learned, False
+    return _resolve_project_repo(conv)
 
 
-def _resolve_project_repo(conv: Conversation) -> str:
+def _resolve_project_repo(conv: Conversation) -> tuple[str, bool]:
     """
-    The repo of the session's project: its default workspace's, else the project's name.
+    The repo of the session's project: its default workspace's, else the one learned from
+    the project's sessions, else the project's name.
 
     The name is normalized without a ``/``, so it never reads as an ``owner/name``.
     ``""`` for a session with no project.
+
+    :returns: The repo, and whether it is only a guess.
     """
     from omnigent.runtime import _globals
 
     store = _globals._project_store
     project_id = getattr(conv, "project_id", None)
     if not project_id or store is None:
-        return ""
+        return "", True
     workspace = store.get_workspace(project_id)
-    return (
-        usage_metrics.repo_from_workspace(workspace)
-        or usage_metrics.repo_from_git_origin(workspace)
-        or usage_metrics.repo_from_project_name(store.get_name(project_id))
-    )
+    configured = usage_metrics.repo_from_workspace(
+        workspace
+    ) or usage_metrics.repo_from_git_origin(workspace)
+    if configured:
+        return configured, False
+    learned = learned_workspace_repo(
+        getattr(conv, "host_id", None), workspace
+    ) or learned_project_repo(project_id)
+    return learned or usage_metrics.repo_from_project_name(store.get_name(project_id)), True
 
 
 def _resolve_active_pr(conv: Conversation) -> str:
