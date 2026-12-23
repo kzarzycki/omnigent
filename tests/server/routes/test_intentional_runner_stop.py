@@ -29,10 +29,18 @@ _RUNNER = "runner-stopped"
 
 
 @pytest.fixture
+def unrelated_stop_marker() -> None:
+    """A marker some earlier test on the same xdist worker left behind."""
+    sessions._intentional_stop_sessions["unrelated-session"] = "runner-unrelated"
+
+
+@pytest.fixture
 def family(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[SqlAlchemyConversationStore, dict[str, str]]]:
     monkeypatch.setattr(orchestration, "_RUNNER_STOP_STATUS_BATCH_SIZE", 2)
+    # Tests here compare the whole marker dict, including entries left by other suites.
+    sessions._intentional_stop_sessions.clear()
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation()
     ids = {"parent": parent.id}
@@ -59,7 +67,6 @@ def family(
         yield store, ids
     finally:
         for session_id in ids.values():
-            sessions._intentional_stop_sessions.pop(session_id, None)
             sessions._session_status_cache.pop(session_id, None)
             sessions._session_active_response_cache.pop(session_id, None)
             sessions._runner_relay_tasks.pop(session_id, None)
@@ -188,6 +195,7 @@ async def test_stop_marks_only_affected_active_sessions_and_rolls_back(
     assert sessions._session_status_cache[ids["elsewhere"]] == "running"
 
 
+@pytest.mark.usefixtures("unrelated_stop_marker")
 @pytest.mark.parametrize("outcome", ["cancelled", "timeout", "rejected", "replaced", "stopped"])
 async def test_stop_intent_tracks_actual_host_frame_handoff(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
