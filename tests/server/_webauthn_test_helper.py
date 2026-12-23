@@ -27,6 +27,7 @@ class VirtualPasskey:
         self.credential_id = secrets.token_bytes(32)
         self.credential_id_b64 = b64u_encode(self.credential_id)
         self.sign_count = 0
+        self.user_handle: str | None = None
 
     def _cose_public_key(self) -> bytes:
         numbers = self._private_key.public_key().public_numbers()
@@ -51,6 +52,7 @@ class VirtualPasskey:
     ) -> dict[str, Any]:
         """Produce a WebAuthn RegistrationCredential JSON payload for *options*."""
         rp_id = options["rp"]["id"]
+        self.user_handle = options["user"]["id"]
         client_data = json.dumps(
             {
                 "type": "webauthn.create",
@@ -128,5 +130,6 @@ class VirtualPasskey:
                 "clientDataJSON": b64u_encode(client_data),
                 "authenticatorData": b64u_encode(authenticator_data),
                 "signature": b64u_encode(signature),
+                "userHandle": self.user_handle,
             },
         }

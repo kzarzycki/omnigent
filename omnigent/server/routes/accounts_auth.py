@@ -15,6 +15,9 @@ Plausible — see ``designs/oss-cuj/01-research-summary.md`` §2.2.1):
 - A short-TTL magic-link endpoint so the CLI can hand a signed-in
   session to the browser without the user typing their password
   on the laptop a second time.
+- Passkeys enrolled in Settings also sign in, and a mobile app can
+  run any login in a browser tab and take the session over with a
+  one-time code.
 
 Cookie machinery is shared verbatim with the OIDC router (same
 HS256 ``__Host-ap_session`` JWT). The only difference is what
@@ -29,9 +32,10 @@ import logging
 import re
 import secrets
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
@@ -44,6 +48,7 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
     effective_admin,
 )
+from omnigent.server.mobile_handoff import MOBILE_HANDOFF_TTL_SECONDS, MobileHandoffCodes
 from omnigent.server.oidc import mint_session_cookie
 from omnigent.server.passwords import (
     InvalidPasswordError,
@@ -51,9 +56,12 @@ from omnigent.server.passwords import (
     needs_rehash,
     verify_password,
 )
+from omnigent.server.routes._oauth import NO_STORE_HEADERS
+from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores.permission_store import PermissionStore
 
 if TYPE_CHECKING:
+    from omnigent.server.approval_broker import ApprovalBroker
     from omnigent.server.device_grant_store import DeviceGrantStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -74,6 +82,10 @@ _MIN_PASSWORD_LENGTH = 8
 _USERNAME_RE = r"^[a-z0-9][a-z0-9._-]{0,63}(@[a-z0-9.-]+\.[a-z]{2,})?$"
 
 
+_PASSKEY_LOGIN_FAILED = "passkey sign-in failed"
+_HANDOFF_FAILED = "sign-in code invalid or expired"
+
+
 class LoginRequest(BaseModel):
     """Body of ``POST /auth/login``.
 
@@ -88,11 +100,50 @@ class LoginRequest(BaseModel):
         browser sessions never receive long-lived refresh material. Pydantic
         coerces non-bool values to bool, so only the literal JSON booleans
         ``true``/``false`` are accepted.
+    :param mobile_handoff: When ``True``, answer with a one-time
+        ``handoff_code`` for ``POST /auth/mobile-handoff/exchange`` instead of
+        a session: a mobile app opened this browser tab and signs in with it.
     """
 
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
     issue_refresh: bool = False
+    mobile_handoff: bool = False
+
+
+class PasskeyLoginBeginRequest(BaseModel):
+    """Body of ``POST /auth/passkey/begin``.
+
+    :param username: Limits the sign-in to one account's passkeys, which also
+        reaches passkeys the device can't list by itself. Omitted, the browser
+        offers any passkey it holds for this server.
+    """
+
+    username: str | None = Field(default=None, max_length=128)
+
+
+class PasskeyLoginFinishRequest(BaseModel):
+    """Body of ``POST /auth/passkey/finish``.
+
+    :param challenge_id: The id ``/auth/passkey/begin`` returned; single use.
+    :param credential: The browser's WebAuthn assertion as JSON.
+    :param issue_refresh: As on :class:`LoginRequest`.
+    :param mobile_handoff: As on :class:`LoginRequest`.
+    """
+
+    challenge_id: str = Field(min_length=1, max_length=128)
+    credential: dict[str, Any]
+    issue_refresh: bool = False
+    mobile_handoff: bool = False
+
+
+class MobileHandoffExchangeRequest(BaseModel):
+    """Body of ``POST /auth/mobile-handoff/exchange``.
+
+    :param code: The ``code`` the browser tab delivered to the app.
+    """
+
+    code: str = Field(min_length=1, max_length=128)
 
 
 class RegisterRequest(BaseModel):
@@ -227,6 +278,8 @@ def create_accounts_auth_router(
     permission_store: PermissionStore | None = None,
     device_grant_store: DeviceGrantStore | None = None,
     scheduled_task_store: ScheduledTaskStore | None = None,
+    approval_broker: ApprovalBroker | None = None,
+    passkey_login_enabled: Callable[[], bool] = lambda: False,
 ) -> APIRouter:
     """Build the ``/auth/*`` router for the accounts provider.
 
@@ -258,6 +311,10 @@ def create_accounts_auth_router(
     :param scheduled_task_store: When set, ``DELETE /auth/users/{id}``
         disarms the scheduler timers of the deleted user's tasks (the
         rows themselves are disabled by ``AccountStore.delete_user``).
+    :param approval_broker: Holds the WebAuthn service and the passkeys
+        enrolled in Settings, which also sign in here.
+    :param passkey_login_enabled: Read per request; ``/auth/passkey/*``
+        answers 404 while it is false.
     :returns: APIRouter to mount at ``/auth``.
     """
     if auth_provider._source != "accounts":
@@ -266,6 +323,7 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
+    handoff_codes = MobileHandoffCodes()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -287,6 +345,114 @@ def create_accounts_auth_router(
             cookie_name=_session_cookie,
             secure=_secure,
             max_age_seconds=_session_max_age,
+        )
+
+    def _complete_login(
+        user_id: str,
+        generation: str | None,
+        *,
+        failure: str,
+        issue_refresh: bool = False,
+        route: str,
+    ) -> Response:
+        """Sign in a user whose credential was just verified: token, cookie, optional refresh.
+
+        Shared by every login route, so none can mint a session with different
+        checks or attributes.
+
+        :param generation: The account generation read when the credential was
+            checked; the login fails if the account was revoked since.
+        :param failure: Error message of the 401 for a revoked account.
+        :param route: Route name for the log lines, e.g. ``"auth/login"``.
+        """
+        now = int(time.time())
+        account_store.mark_logged_in(user_id, now)
+        # Apply the file-backed admin list (additive — never demotes).
+        # Runs after the row is known to exist so the set_admin UPDATE
+        # matches; before get_user so the response reflects the flag.
+        promote_if_listed(admin_list, account_store, user_id)
+
+        session_jwt = mint_session_cookie(
+            user_id=user_id,
+            cookie_secret=config.cookie_secret,
+            ttl_hours=config.session_ttl_hours,
+            provider="accounts",
+            account_generation=generation,
+        )
+
+        user = account_store.get_user(user_id)
+        if user is None or user.account_generation != generation:
+            return JSONResponse(status_code=401, content={"error": failure})
+        body_payload: dict[str, object] = {
+            "token": session_jwt,
+            "expires_in": _session_max_age,
+            "user": {"id": user.id, "is_admin": user.is_admin},
+        }
+        # Browser login must never receive refresh material — only CLI/device
+        # flows do (via issue_refresh=True or the device-grant callback).
+        # Gated on issue_refresh so the web form, which never sends
+        # the field, cannot obtain long-lived unattended credentials even
+        # under XSS or form-hijack (the browser has no way to set it True).
+        if issue_refresh and device_grant_store is not None:
+            from omnigent.server.routes.device_auth import (
+                issue_login_grant,
+                login_grant_lifetime_seconds,
+            )
+
+            try:
+                body_payload["refresh_token"] = issue_login_grant(
+                    device_grant_store,
+                    user_id=user_id,
+                    cookie_secret=config.cookie_secret,
+                )
+                body_payload["refresh_expires_in"] = login_grant_lifetime_seconds()
+            except Exception:  # grant failure must never break login
+                _logger.exception(
+                    "%s: refresh grant issuance failed for %s",
+                    route,
+                    _redact_for_log(user_id),
+                )
+        if generation is None or not account_store.accepts_generation(user_id, generation):
+            return JSONResponse(status_code=401, content={"error": failure})
+        resp = JSONResponse(status_code=200, content=body_payload)
+        _set_session_cookie(
+            resp,
+            session_jwt,
+            cookie_name=_session_cookie,
+            secure=_secure,
+            max_age_seconds=_session_max_age,
+        )
+        _logger.info("%s: success for %s", route, _redact_for_log(user_id))
+        return resp
+
+    def _sign_in_or_hand_off(
+        user_id: str,
+        generation: str | None,
+        *,
+        failure: str,
+        issue_refresh: bool,
+        mobile_handoff: bool,
+        route: str,
+    ) -> Response:
+        """Finish a login here, or hand it to the mobile app that opened this browser tab.
+
+        A handed-off login gives the tab a code only, no token or cookie: the
+        session is minted when the app exchanges the code.
+        """
+        if not mobile_handoff:
+            return _complete_login(
+                user_id, generation, failure=failure, issue_refresh=issue_refresh, route=route
+            )
+        if generation is None or not account_store.accepts_generation(user_id, generation):
+            return JSONResponse(status_code=401, content={"error": failure})
+        _logger.info("%s: mobile handoff issued for %s", route, _redact_for_log(user_id))
+        return JSONResponse(
+            status_code=200,
+            content={
+                "handoff_code": handoff_codes.issue(user_id, generation),
+                "expires_in": MOBILE_HANDOFF_TTL_SECONDS,
+            },
+            headers=NO_STORE_HEADERS,
         )
 
     # ── Login / logout / me ───────────────────────────────────────
@@ -338,64 +504,106 @@ def create_accounts_auth_router(
                     exc,
                 )
 
-        now = int(time.time())
-        account_store.mark_logged_in(username, now)
-        # Apply the file-backed admin list (additive — never demotes).
-        # Runs after the row is known to exist so the set_admin UPDATE
-        # matches; before get_user so the response reflects the flag.
-        promote_if_listed(admin_list, account_store, username)
-
-        session_jwt = mint_session_cookie(
-            user_id=username,
-            cookie_secret=config.cookie_secret,
-            ttl_hours=config.session_ttl_hours,
-            provider="accounts",
-            account_generation=generation,
+        return _sign_in_or_hand_off(
+            username,
+            generation,
+            failure="invalid username or password",
+            issue_refresh=body.issue_refresh,
+            mobile_handoff=body.mobile_handoff,
+            route="auth/login",
         )
 
-        user = account_store.get_user(username)
-        if user is None or user.account_generation != generation:
-            return JSONResponse(status_code=401, content={"error": "invalid username or password"})
-        body_payload: dict[str, object] = {
-            "token": session_jwt,
-            "expires_in": _session_max_age,
-            "user": {"id": user.id, "is_admin": user.is_admin},
-        }
-        # Browser login must never receive refresh material — only CLI/device
-        # flows do (via issue_refresh=True or the device-grant callback).
-        # Gated on body.issue_refresh so the web form, which never sends
-        # the field, cannot obtain long-lived unattended credentials even
-        # under XSS or form-hijack (the browser has no way to set it True).
-        if body.issue_refresh is True and device_grant_store is not None:
-            from omnigent.server.routes.device_auth import (
-                issue_login_grant,
-                login_grant_lifetime_seconds,
+    # ── Passkey login + mobile handoff ────────────────────────────
+
+    def _login_broker() -> ApprovalBroker:
+        """The broker holding the enrolled passkeys, or 404 when passkey login is off."""
+        if approval_broker is None or not passkey_login_enabled():
+            raise HTTPException(status_code=404, detail="not found")
+        return approval_broker
+
+    @router.post("/passkey/begin")
+    async def passkey_login_begin(request: Request, body: PasskeyLoginBeginRequest) -> Response:
+        """Start a passkey sign-in: a WebAuthn challenge, limited to one account if named.
+
+        Unauthenticated. The answer never says whether *username* exists or has
+        a passkey: an account without one is offered a made-up credential.
+        """
+        broker = _login_broker()
+        try:
+            origin, rp_id = broker.webauthn.resolve_origin_and_rp_id(
+                request_origin=request.headers.get("origin"),
+                request_base_url=str(request.base_url),
             )
-
-            try:
-                body_payload["refresh_token"] = issue_login_grant(
-                    device_grant_store,
-                    user_id=username,
-                    cookie_secret=config.cookie_secret,
-                )
-                body_payload["refresh_expires_in"] = login_grant_lifetime_seconds()
-            except Exception:  # grant failure must never break login
-                _logger.exception(
-                    "auth/login: refresh grant issuance failed for %s",
-                    _redact_for_log(username),
-                )
-        if generation is None or not account_store.accepts_generation(username, generation):
-            return JSONResponse(status_code=401, content={"error": "invalid username or password"})
-        resp = JSONResponse(status_code=200, content=body_payload)
-        _set_session_cookie(
-            resp,
-            session_jwt,
-            cookie_name=_session_cookie,
-            secure=_secure,
-            max_age_seconds=_session_max_age,
+        except WebAuthnError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        username = (body.username or "").strip().lower() or None
+        challenge_id, options = broker.webauthn.begin_login(
+            username=username,
+            passkeys=broker.store.list_passkeys(username) if username is not None else [],
+            decoy_secret=config.cookie_secret,
+            origin=origin,
+            rp_id=rp_id,
         )
-        _logger.info("auth/login: success for %s", _redact_for_log(username))
-        return resp
+        return JSONResponse(
+            status_code=200,
+            content={"challenge_id": challenge_id, "options": options},
+            headers=NO_STORE_HEADERS,
+        )
+
+    @router.post("/passkey/finish")
+    async def passkey_login_finish(body: PasskeyLoginFinishRequest) -> Response:
+        """Verify a passkey assertion and sign its account in, exactly as ``/auth/login`` does.
+
+        401 on any failure, always with the same message; the reason is only logged.
+        """
+        broker = _login_broker()
+        try:
+            passkey, verified = broker.webauthn.finish_login(
+                challenge_id=body.challenge_id,
+                credential=body.credential,
+                find_passkey=broker.store.find_passkey_by_credential_id,
+            )
+        except WebAuthnError as exc:
+            _logger.info("auth/passkey/finish: refused: %s", exc)
+            return JSONResponse(status_code=401, content={"error": _PASSKEY_LOGIN_FAILED})
+        _password_hash, generation = account_store.login_snapshot(passkey.user_id)
+        if generation is None:
+            _logger.info(
+                "auth/passkey/finish: no active account %s", _redact_for_log(passkey.user_id)
+            )
+            return JSONResponse(status_code=401, content={"error": _PASSKEY_LOGIN_FAILED})
+        bind_account_authority(passkey.user_id, generation)
+        broker.store.record_passkey_use(
+            passkey.id,
+            passkey.user_id,
+            new_sign_count=verified.new_sign_count,
+            now=broker.now(),
+        )
+        return _sign_in_or_hand_off(
+            passkey.user_id,
+            generation,
+            failure=_PASSKEY_LOGIN_FAILED,
+            issue_refresh=body.issue_refresh,
+            mobile_handoff=body.mobile_handoff,
+            route="auth/passkey/finish",
+        )
+
+    @router.post("/mobile-handoff/exchange")
+    async def mobile_handoff_exchange(body: MobileHandoffExchangeRequest) -> Response:
+        """Trade a browser tab's one-time code for a session cookie in the app's WebView.
+
+        401 when the code is unknown, already used, expired, or its account was
+        revoked meanwhile. Works for password and passkey logins alike.
+        """
+        redeemed = handoff_codes.redeem(body.code)
+        if redeemed is None or not account_store.accepts_generation(*redeemed):
+            _logger.info("auth/mobile-handoff/exchange: refused")
+            return JSONResponse(status_code=401, content={"error": _HANDOFF_FAILED})
+        user_id, generation = redeemed
+        bind_account_authority(user_id, generation)
+        return _complete_login(
+            user_id, generation, failure=_HANDOFF_FAILED, route="auth/mobile-handoff/exchange"
+        )
 
     @router.post("/logout")
     async def logout() -> Response:

@@ -108,6 +108,30 @@ a passkey on each of its devices. Reusable
 grants can be inspected and revoked from the **Grants** page or
 `/v1/approvals/grants`.
 
+### Passkey sign-in (accounts mode)
+
+On an `accounts` server with the approval broker on, the passkeys enrolled in
+Settings also sign in: `/login` shows **Sign in with passkey** and offers
+passkeys in the username field's autofill. `/.well-known/omnigent.json`
+reports `passkey_login: true`. New passkeys are enrolled as discoverable, so
+they need no username; type the username first for an older one that isn't.
+Deleting an account deletes its passkeys. A password change or reset keeps
+them, so remove a passkey you no longer trust in Settings.
+
+- `POST /auth/passkey/begin` (`{"username"?}`) returns `challenge_id` and the
+  WebAuthn `options`; `POST /auth/passkey/finish` (`{"challenge_id",
+  "credential"}`) answers like `POST /auth/login`.
+- A mobile app whose WebView can't use the passkey opens
+  `/login?mobile_handoff=1&redirect_uri=omnigent://...` in a system browser
+  tab. After the sign-in the tab opens that link with `code` added, and the
+  WebView posts it to `POST /auth/mobile-handoff/exchange` (`{"code"}`) for
+  its session cookie. A code works once, within 60 seconds. The redirect must
+  be an `omnigent://` link; put a random `state` in its query and check it on
+  return. Another app can claim the same scheme and receive the code.
+- `OMNIGENT_ANDROID_ASSET_LINKS_SHA256` (see `web/android/README.md`) also lets
+  the apps signed with those certificates run the ceremony themselves: their
+  `android:apk-key-hash:...` origin is accepted beside the server's own.
+
 ## Trust boundary and Stage 1 deployment assumptions
 
 - **Agent isolation boundary:** Stage 1's hard-enforcement boundary holds only
@@ -119,8 +143,8 @@ grants can be inspected and revoked from the **Grants** page or
   `OMNIGENT_WEBAUTHN_ORIGIN` explicitly in production deployments instead of
   relying on the request `Origin` header.
 - **Single-process in-memory state:** Pending approval requests, WebAuthn
-  challenges and OIDC step-up tickets are stored in server process memory in
-  Stage 1. Multi-replica deployments are not supported for in-flight approval
+  challenges, mobile sign-in codes and OIDC step-up tickets are stored in server
+  process memory in Stage 1. Multi-replica deployments are not supported for in-flight approval
   requests, challenges or step-ups without routing all approval and
   `/auth/callback` traffic to a single server process.
 

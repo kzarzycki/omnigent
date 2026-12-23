@@ -11,10 +11,15 @@ Play-signed builds all differ), so they come from the environment:
   ``AA:BB:...`` fingerprints. Unset or empty disables the route (404).
 * ``OMNIGENT_ANDROID_ASSET_LINKS_PACKAGE`` - Android package name,
   default ``ai.omnigent.android``.
+
+The same fingerprints name the app as a WebAuthn caller: a ceremony the app
+starts itself (rather than a page) reports the origin
+``android:apk-key-hash:<base64url(sha256)>`` instead of an ``https://`` one.
 """
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
@@ -44,6 +49,41 @@ def normalize_fingerprint(raw: str) -> str | None:
     return value if _FINGERPRINT_RE.match(value) else None
 
 
+def configured_fingerprints(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return the valid, distinct fingerprints in :data:`ASSET_LINKS_SHA256_ENV`.
+
+    :param env: Environment mapping; defaults to ``os.environ``.
+    :returns: Normalized ``AA:BB:...`` fingerprints; invalid tokens are logged and skipped.
+    """
+    source = os.environ if env is None else env
+    fingerprints: list[str] = []
+    for token in re.split(r"[,\s]+", source.get(ASSET_LINKS_SHA256_ENV, "")):
+        if not token:
+            continue
+        normalized = normalize_fingerprint(token)
+        if normalized is None:
+            logger.warning("Ignoring invalid fingerprint in %s", ASSET_LINKS_SHA256_ENV)
+        elif normalized not in fingerprints:
+            fingerprints.append(normalized)
+    return fingerprints
+
+
+def android_apk_key_hash_origins(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return the WebAuthn origins of the Android apps this server vouches for.
+
+    :param env: Environment mapping; defaults to ``os.environ``.
+    :returns: One ``android:apk-key-hash:<base64url(sha256)>`` per configured
+        signing certificate, unpadded as Android reports it; empty when none is.
+    """
+    return [
+        "android:apk-key-hash:"
+        + base64.urlsafe_b64encode(bytes.fromhex(fingerprint.replace(":", "")))
+        .rstrip(b"=")
+        .decode("ascii")
+        for fingerprint in configured_fingerprints(env)
+    ]
+
+
 def build_asset_links(env: Mapping[str, str] | None = None) -> list[dict[str, object]] | None:
     """Build the assetlinks.json document from the environment.
 
@@ -56,15 +96,7 @@ def build_asset_links(env: Mapping[str, str] | None = None) -> list[dict[str, ob
     if not _PACKAGE_RE.match(package):
         logger.warning("Ignoring invalid %s=%r", ASSET_LINKS_PACKAGE_ENV, package)
         return None
-    fingerprints: list[str] = []
-    for token in re.split(r"[,\s]+", source.get(ASSET_LINKS_SHA256_ENV, "")):
-        if not token:
-            continue
-        normalized = normalize_fingerprint(token)
-        if normalized is None:
-            logger.warning("Ignoring invalid fingerprint in %s", ASSET_LINKS_SHA256_ENV)
-        elif normalized not in fingerprints:
-            fingerprints.append(normalized)
+    fingerprints = configured_fingerprints(source)
     if not fingerprints:
         return None
     return [

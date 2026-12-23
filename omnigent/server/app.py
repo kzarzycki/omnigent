@@ -3447,6 +3447,15 @@ def create_app(
             approval_broker_gate, "approval_broker"
         )
 
+    def passkey_login_available() -> bool:
+        return (
+            resolved_approval_broker is not None
+            and resolved_approval_broker.passkeys_allowed
+            and account_store is not None
+            and auth_mode(auth_provider) == "accounts"
+            and approval_broker_available()
+        )
+
     def egress_ask_owner_available() -> bool:
         # Asking the owner rides on the broker's step-up and grants, so it needs both.
         return approval_broker_available() and resolved_feature_flags.enabled(
@@ -4487,6 +4496,12 @@ def create_app(
            several servers. Self-asserted by the server, so clients show it
            for display only and keep the host in any trust decision. Null
            when unset; it never falls back to ``branding.app_name``.
+        7. ``passkey_login`` (bool) is true when ``accounts`` users can sign in
+           with a passkey (``POST /auth/passkey/begin`` and ``/finish``), and
+           a mobile app can run that sign-in in a browser tab:
+           ``/login?mobile_handoff=1&redirect_uri=omnigent://...`` returns a
+           one-time ``code`` for ``POST /auth/mobile-handoff/exchange``.
+           Missing means false.
 
         Unknown fields MUST be ignored, and a missing manifest (404 — every
         server older than this route) MUST be treated as the pre-manifest
@@ -4527,6 +4542,7 @@ def create_app(
                 "native_redirect_uris": native_redirect_uris,
             },
             "server_name": branding_snapshot.server_name,
+            "passkey_login": passkey_login_available(),
         }
 
     @app.get("/v1/info", response_model=ServerInfoResponse)
@@ -6641,6 +6657,8 @@ def create_app(
                     permission_store,
                     device_grant_store,
                     scheduled_task_store,
+                    resolved_approval_broker,
+                    passkey_login_available,
                 ),
                 prefix="/auth",
                 tags=["auth"],

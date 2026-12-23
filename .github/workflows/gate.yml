@@ -241,18 +241,76 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # The one check the ruleset and Mergify require: green only if every shard passed. `always()` keeps it
+  # The one browser test of the gate: passkey sign-in and the mobile handoff in real Chromium with a virtual
+  # authenticator (the `tests` shards run no browser suite). Skips its steps when the draft touches nothing it runs.
+  passkey-e2e:
+    name: passkey sign-in (browser)
+    if: startsWith(github.head_ref, 'mergify/merge-queue/') && github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Everything since `mine`, so a batch stacked on another PR also covers that PR's changes.
+      - name: Does the draft touch the sign-in path?
+        id: touched
+        env:
+          DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          files=$(git diff --name-only --no-renames "$BASE_SHA...$DRAFT_HEAD")
+          if grep -E '^(omnigent/(server|stores/approval_store)/|web/|tests/e2e_ui/(conftest\.py|auth/)|(uv|pnpm-lock)\.(lock|yaml)$|pyproject\.toml$|\.github/workflows/gate\.yml$)' <<<"$files"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing the passkey sign-in runs changed."
+          fi
+
+      - name: Set up Python
+        if: steps.touched.outputs.run == 'true'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up uv
+        if: steps.touched.outputs.run == 'true'
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Set up Node and pnpm
+        if: steps.touched.outputs.run == 'true'
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Install dependencies and Chromium
+        if: steps.touched.outputs.run == 'true'
+        env:
+          OMNIGENT_SKIP_WEB_UI: "true"
+        run: |
+          uv sync --locked --extra all --group test
+          uv run --no-sync playwright install --with-deps chromium
+
+      # The `built_spa` fixture builds the web UI first.
+      - name: Run the passkey sign-in test
+        if: steps.touched.outputs.run == 'true'
+        run: uv run --no-sync pytest tests/e2e_ui/auth/test_passkey_login_e2e.py -v
+
+  # The one check the ruleset and Mergify require: green only if every shard and the browser test passed. `always()` keeps it
   # running when a shard failed or was cancelled (a skipped required check would count as passed); the
   # `if` skips it, like the shards, outside Mergify drafts.
   gate:
-    needs: tests
+    needs: [tests, passkey-e2e]
     if: always() && startsWith(github.head_ref, 'mergify/merge-queue/') && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every shard passed
+      - name: Every shard and the browser test passed
         env:
           SHARDS_RESULT: ${{ needs.tests.result }}
+          PASSKEY_RESULT: ${{ needs.passkey-e2e.result }}
         run: |
-          echo "tests shards: $SHARDS_RESULT"
-          [ "$SHARDS_RESULT" = success ]
+          echo "tests shards: $SHARDS_RESULT, passkey sign-in: $PASSKEY_RESULT"
+          [ "$SHARDS_RESULT" = success ] && [ "$PASSKEY_RESULT" = success ]

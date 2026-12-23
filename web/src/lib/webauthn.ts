@@ -206,8 +206,19 @@ export async function createPasskeyCredential(
   };
 }
 
+/** Whether the browser can offer passkeys in a username field's autofill (conditional UI). */
+export async function isPasskeyAutofillSupported(): Promise<boolean> {
+  if (!isWebAuthnSupported() || typeof PublicKeyCredential === "undefined") return false;
+  try {
+    return (await PublicKeyCredential.isConditionalMediationAvailable?.()) ?? false;
+  } catch {
+    return false;
+  }
+}
+
 export async function getPasskeyAssertion(
   serverOptions: ServerAuthenticationOptions,
+  request: Pick<CredentialRequestOptions, "mediation" | "signal"> = {},
 ): Promise<SerializedAuthenticationCredential> {
   if (!isWebAuthnSupported()) {
     throw new Error("Passkeys (WebAuthn) are not supported in this browser");
@@ -215,6 +226,7 @@ export async function getPasskeyAssertion(
   const publicKey = buildRequestOptions(serverOptions);
 
   const credential = (await navigator.credentials.get({
+    ...request,
     publicKey,
   })) as PublicKeyCredential | null;
   if (!credential) {
