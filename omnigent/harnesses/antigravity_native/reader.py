@@ -101,6 +101,8 @@ from omnigent.harnesses.antigravity_native.steps import (
     OutboundEvent,
     PendingInteraction,
     _execution_discriminator,
+    _is_tool_step,
+    _response_id,
     _step_index,
     _tool_call_id,
     _trajectory_id,
@@ -227,6 +229,7 @@ _STATUS_FAILED = "failed"
 # keys turn transitions on.
 _TYPE_USER_INPUT = "CORTEX_STEP_TYPE_USER_INPUT"
 _TYPE_PLANNER_RESPONSE = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+_TYPE_SYSTEM_MESSAGE = "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"
 
 # Cascade trajectory type in ``GetAllCascadeTrajectories`` summaries. This filters
 # non-cascade trajectories out of rotation; it does NOT separate roots from
@@ -832,7 +835,31 @@ def _is_turn_close_step(step: dict[str, object]) -> bool:
     return step.get("status") == _STATUS_ERROR
 
 
-def _status_event(status: str, turn_id: str | None = None) -> OutboundEvent:
+def _is_active_work_step(step: dict[str, object]) -> bool:
+    """
+    Return whether a step shows agy working: a planner, a tool call, or a system message.
+
+    A system message is how agy wakes itself (no USER_INPUT). CHECKPOINT,
+    CONVERSATION_HISTORY and other bookkeeping steps are not work.
+
+    :param step: One RPC step dict.
+    :returns: ``True`` when the step belongs to a running turn.
+    """
+    return step.get("type") in (
+        _TYPE_PLANNER_RESPONSE,
+        _TYPE_SYSTEM_MESSAGE,
+    ) or _is_tool_step(step)
+
+
+def _close_response_id(cascade_id: str, step: dict[str, object]) -> str | None:
+    """Return the closing step's response id, or ``None`` when it has no step index."""
+    idx = _step_index(step)
+    return None if idx is None else _response_id(cascade_id, idx)
+
+
+def _status_event(
+    status: str, turn_id: str | None = None, response_id: str | None = None
+) -> OutboundEvent:
     """
     Build an ``external_session_status`` edge.
 
@@ -846,11 +873,22 @@ def _status_event(status: str, turn_id: str | None = None) -> OutboundEvent:
         re-posts. The server dedupes subscriber wakeups on it; without one it
         guesses from the transcript, and a turn that added no reply reads as the
         previous turn and wakes nobody.
+    :param response_id: The closing step's response id. The server prefers it
+        over ``turn_id``, so a second close within one user turn still wakes
+        subscribers.
     :returns: One ``external_session_status`` event.
     """
     return OutboundEvent(
         event_type="external_session_status",
-        data={"status": status} if turn_id is None else {"status": status, "turn_id": turn_id},
+        data={
+            key: value
+            for key, value in (
+                ("status", status),
+                ("turn_id", turn_id),
+                ("response_id", response_id),
+            )
+            if value is not None
+        },
         step_index=0,
     )
 
@@ -1253,7 +1291,9 @@ async def _close_stranded_turn(
         cascade_id,
     )
     state.turn_active = not await _post_event(
-        client, session_id, _status_event(_STATUS_IDLE, state.turn_id)
+        client,
+        session_id,
+        _status_event(_STATUS_IDLE, state.turn_id, state.close_response_id),
     )
 
 
@@ -1566,8 +1606,13 @@ class _ReaderState:
         committed ``message`` is posted (stream path only).
     :param turn_active: Whether a turn is currently considered open (a RUNNING
         edge fired and no closing IDLE edge yet).
-    :param turn_id: Identity of the latest user turn, derived from its
-        USER_INPUT step; sent on the edge that closes it.
+    :param turn_id: Identity of the latest turn, derived from its USER_INPUT step
+        (or the step that resumed work after a close); sent on the edge that
+        closes it.
+    :param close_response_id: Response id of a closing edge that was not
+        delivered, so the backstop re-posts it under the same identity.
+    :param resumed_by: ``(step key, status)`` of steps that already re-opened a
+        turn, so a step that never settles cannot re-open it on every re-read.
     :param posted_model_enum: The last model enum already mirrored via
         ``external_model_change``. ``None`` = none posted yet.  Tracks the raw
         enum (NOT the displayName) so de-dup comparison is enum-stable.
@@ -1615,6 +1660,8 @@ class _ReaderState:
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
     turn_id: str | None = None
+    close_response_id: str | None = None
+    resumed_by: set[tuple[_StepKey, object]] = field(default_factory=set)
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1793,6 +1840,9 @@ async def _seed_resume_state_from_snapshot(
                 state.posted_model_enum = model_enum
         elif _is_turn_close_step(step):
             seeded_turn_active = False
+        elif not seeded_turn_active and _is_active_work_step(step):
+            seeded_turn_active = True
+            state.turn_id = _step_source_id(cascade_id, step, "turn")
         for _spec, child_cascade_id in _subagent_pairs(step):
             state.seeded_subagents.add(child_cascade_id)
 
@@ -2158,6 +2208,9 @@ async def _process_committed_step(
     if key not in state.seen:
         if _is_settled(step):
             state.seen.add(key)
+        await _reopen_resumed_turn(
+            step, client=client, session_id=session_id, cascade_id=cascade_id, state=state
+        )
         # Close any live block for this step BEFORE its committed item. Done
         # here rather than in the stream handler because the poll loop commits
         # through this same function: closing in only one path leaves every
@@ -2173,6 +2226,7 @@ async def _process_committed_step(
         )
         if _is_user_turn_step(step):
             state.turn_id = _step_source_id(cascade_id, step, "turn")
+            state.close_response_id = None
         state.turn_active = await _emit_step(
             step,
             client=client,
@@ -2181,6 +2235,8 @@ async def _process_committed_step(
             turn_active=state.turn_active,
             turn_id=state.turn_id,
         )
+        if state.turn_active and _is_turn_close_step(step):
+            state.close_response_id = _close_response_id(cascade_id, step)
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -2455,7 +2511,9 @@ async def _mirror_subagent_cascade(
                     await _post_event(
                         client,
                         child_session_id,
-                        _status_event(_STATUS_IDLE, child_state.turn_id),
+                        _status_event(
+                            _STATUS_IDLE, child_state.turn_id, child_state.close_response_id
+                        ),
                     )
                     return
                 # agy says it is still working, so keep mirroring — but a child
@@ -2614,6 +2672,9 @@ async def _process_stream_step(
     :returns: None.
     """
     if _is_generating_planner(step):
+        await _reopen_resumed_turn(
+            step, client=client, session_id=session_id, cascade_id=cascade_id, state=state
+        )
         # Reasoning precedes the response (§10.2), so emit its delta first.
         await _emit_partial_reasoning_delta(
             step,
@@ -2930,6 +2991,40 @@ async def _emit_partial_reasoning_delta(
     reasoning_prefixes[idx] = text
 
 
+async def _reopen_resumed_turn(
+    step: dict[str, object],
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    cascade_id: str,
+    state: _ReaderState,
+) -> None:
+    """
+    Re-open a closed turn when agy goes on working without a new USER_INPUT.
+
+    An assistant-text planner closes the turn, but agy can continue after it
+    (more tools, a background-task or sub-agent wakeup). Without this the final
+    close and the idle backstop both see no open turn and never post.
+
+    :param step: One new or not-yet-settled RPC step dict.
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id to mirror into.
+    :param cascade_id: agy cascade id (namespaces the turn identity).
+    :param state: Per-run shared trackers.
+    :returns: None.
+    """
+    if state.turn_active or not _is_active_work_step(step):
+        return
+    marker = (_step_key(step), step.get("status"))
+    if marker in state.resumed_by:
+        return
+    state.resumed_by.add(marker)
+    state.turn_active = True
+    state.turn_id = _step_source_id(cascade_id, step, "turn")
+    state.close_response_id = None
+    await _post_event(client, session_id, _status_event(_STATUS_RUNNING))
+
+
 async def _emit_step(
     step: dict[str, object],
     *,
@@ -2976,7 +3071,9 @@ async def _emit_step(
         # the turn open on a failed delivery and the idle backstop
         # (``_close_turn_if_stranded``) re-posts it on the next quiescent tick.
         turn_active = not await _post_event(
-            client, session_id, _status_event(close_status, turn_id)
+            client,
+            session_id,
+            _status_event(close_status, turn_id, _close_response_id(cascade_id, step)),
         )
 
     return turn_active
