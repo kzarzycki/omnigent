@@ -158,6 +158,7 @@ from omnigent.server.openapi_request_bodies import (
     register_component_models,
 )
 from omnigent.server.openapi_stream_events import install_stream_event_schemas
+from omnigent.server.otel_http import ServerHttpSpanMiddleware
 from omnigent.server.performance_metrics import (
     ServerMetricsOtelPublisher,
     ServerPerformanceMetrics,
@@ -6858,6 +6859,7 @@ def create_app(
     app.add_middleware(AccountAuthorityMiddleware, auth_provider=auth_provider)
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
     app.add_middleware(SessionIdPathMiddleware)
+    app.add_middleware(ServerHttpSpanMiddleware)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.
