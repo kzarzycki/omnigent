@@ -1768,6 +1768,8 @@ class SqlScheduledTask(OmnigentBase):
     # store converts to/from the string name at the row↔entity boundary.
     state: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     last_run_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Consecutive runs that found the host offline; the store pauses at three.
+    offline_failures: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
     # Relates to conversations.id. No DB foreign key (Rule R032); the
     # application nulls this out when the referenced conversation is deleted.
     last_run_conversation_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
