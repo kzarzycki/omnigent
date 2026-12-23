@@ -1113,8 +1113,7 @@ def _resolve_databricks_connection(profile: str) -> dict[str, str]:
         e.g. ``"my-workspace"``.
     :returns: A connection dict with ``base_url`` (workspace host
         + ``/serving-endpoints``) and ``api_key`` (bearer token),
-        e.g. ``{"base_url": "https://host/serving-endpoints",
-        "api_key": "dapi..."}``.
+        e.g. a ``base_url`` of ``"https://host/serving-endpoints"``.
     :raises OSError: When the profile cannot be resolved.
     """
     creds = resolve_databricks_workspace(profile)

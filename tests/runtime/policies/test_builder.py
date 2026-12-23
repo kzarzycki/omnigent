@@ -295,7 +295,7 @@ llm:
                 "default": True,
                 "anthropic": {
                     "base_url": "http://anthropic.local/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {
                         "input_per_million": 1.0,
                         "output_per_million": 2.0,
@@ -307,7 +307,7 @@ llm:
                 "default": True,
                 "openai": {
                     "base_url": "http://openai.local/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {
                         "input_per_million": 10.0,
                         "output_per_million": 20.0,
@@ -371,7 +371,7 @@ llm:
                 "default": True,
                 "anthropic": {
                     "base_url": "https://cheap.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 1.0, "output_per_million": 2.0},
                 },
             },
@@ -379,7 +379,7 @@ llm:
                 "kind": "local",
                 "anthropic": {
                     "base_url": "https://expensive.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
                 },
             },
@@ -441,7 +441,7 @@ def test_build_subagent_prices_on_its_own_named_provider(
                 "default": True,
                 "anthropic": {
                     "base_url": "https://cheap.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 1.0, "output_per_million": 2.0},
                 },
             },
@@ -449,7 +449,7 @@ def test_build_subagent_prices_on_its_own_named_provider(
                 "kind": "local",
                 "anthropic": {
                     "base_url": "https://expensive.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
                 },
             },
