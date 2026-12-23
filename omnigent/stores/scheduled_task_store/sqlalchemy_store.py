@@ -1419,8 +1419,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ):
             return
         task.state = encode_scheduled_task_state("paused")
-        task.updated_at = now_epoch()
-        self._refresh_schedule(task, task.updated_at)
+        paused_at = now_epoch()
+        task.updated_at = paused_at
+        self._refresh_schedule(task, paused_at)
         # First, so a long error cut short in a notice still says why it stopped.
         run.error = (
             f"Paused after {_OFFLINE_FAILURE_LIMIT} runs in a row found the host offline. "
