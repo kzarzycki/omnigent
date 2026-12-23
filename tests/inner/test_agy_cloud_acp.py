@@ -8,8 +8,11 @@ import json
 import os
 import signal
 import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import IO
 
 import pytest
 
@@ -798,7 +801,11 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
     bridge.CREATE_LOCK_FILE = tmp_path / "create.lock"
     calls = {"n": 0}
 
+    launch: list[str] = []
+
     def _fake_api(path: str, *_a: object, **_kw: object) -> dict:
+        if path.startswith("remote:getConversation"):
+            return {"prompt": launch[0]}
         assert path == "remote:listConversations"
         calls["n"] += 1
         # Call 1: before snapshot; Call 2: initial loop poll; Call 3: final poll after proc exit.
@@ -829,7 +836,12 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
     monkeypatch.setattr(bridge, "call_api", _fake_api)
     monkeypatch.setattr(bridge.pty, "openpty", lambda: (master_r, slave_w))
     monkeypatch.setattr(bridge.fcntl, "ioctl", lambda *_a, **_kw: b"")
-    monkeypatch.setattr(bridge.subprocess, "Popen", lambda *_a, **_kw: FakeProc())
+
+    def _popen(cmd: list[str], **_kw: object) -> FakeProc:
+        launch.append(cmd[-1])
+        return FakeProc()
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", _popen)
     monkeypatch.setattr(bridge.select, "select", lambda *_a, **_kw: ([], [], []))
     monkeypatch.setattr(bridge.os, "killpg", lambda *_a, **_kw: None)
 
@@ -840,8 +852,9 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
 
 def test_execute_once_and_remember_preserve_0600_permissions(bridge: ModuleType) -> None:
     """Completed answer files and ``sessions.json`` keep owner-only ``0o600`` permissions."""
-    res = bridge.execute_once("req-perm-check", lambda: {"secret": "ok"})
-    assert res == {"secret": "ok"}
+    payload = {"secret": "ok"}  # pragma: allowlist secret
+    res = bridge.execute_once("req-perm-check", lambda: payload)
+    assert res == payload
     answer_path = bridge._answer_file("req-perm-check")
     assert stat.S_IMODE(answer_path.stat().st_mode) == 0o600
 
@@ -1062,3 +1075,92 @@ def test_step_projector_extracts_generic_step_args_and_strips_display_keys(
         "startLine": 1,
         "content": "print(1)",
     }
+
+
+def test_concurrent_launches_on_one_workspace_get_their_own_conversations(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Each launch takes the conversation holding its own prompt, not just any new one."""
+    # One lock file per launch: the lock does not reach other hosts or state dirs.
+    locks = threading.local()
+
+    class LockFile:
+        parent = tmp_path
+
+        def open(self, mode: str) -> IO[str]:
+            return (tmp_path / locks.name).open(mode)
+
+    bridge.CREATE_LOCK_FILE = LockFile()
+    conversations: dict[str, str] = {}
+    both_created = threading.Barrier(2)
+
+    class FakeProc:
+        pid = 999999
+        returncode = 0
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _popen(cmd: list[str], **_kw: object) -> FakeProc:
+        # Someone else's conversation appears first in the account-wide list.
+        conversations.setdefault("tid-foreign", "hi")
+        conversations[f"tid-{locks.name}"] = cmd[-1]
+        return FakeProc()
+
+    def _select(*_a: object) -> tuple[list[int], list[int], list[int]]:
+        # Both conversations exist before either launch first polls the list.
+        both_created.wait(timeout=10)
+        return [], [], []
+
+    def _fake_api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            return {"conversations": [{"trajectoryId": tid} for tid in list(conversations)]}
+        return {"prompt": conversations[path.partition("=")[2]]}
+
+    def _pty() -> tuple[int, int]:
+        return os.open(os.devnull, os.O_RDONLY), os.open(os.devnull, os.O_WRONLY)
+
+    monkeypatch.setattr(bridge, "call_api", _fake_api)
+    monkeypatch.setattr(bridge.pty, "openpty", _pty)
+    monkeypatch.setattr(bridge.fcntl, "ioctl", lambda *_a, **_kw: b"")
+    monkeypatch.setattr(bridge.subprocess, "Popen", _popen)
+    monkeypatch.setattr(bridge.select, "select", _select)
+    monkeypatch.setattr(bridge.os, "killpg", lambda *_a, **_kw: None)
+
+    def _launch(name: str) -> str:
+        locks.name = name
+        return bridge.create_remote_conversation("hi", str(tmp_path), project_id="proj-1")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(_launch, ["a", "b"])) == ["tid-a", "tid-b"]
+
+
+def test_markerless_replay_is_adopted_only_by_the_session_that_wrote_it(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same workspace and first message in another session never adopts this conversation."""
+    cid = "v1/default/jetski_remote_agents_3p_devbox/bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+    replay = f"{bridge.REPLAY_HEAD}hi\n\n{bridge.REPLAY_TAIL}retry"
+    monkeypatch.setattr(bridge.os, "getppid", lambda: 101)
+    bridge.remember(bridge.first_prompt_key("/workspace/repo", "hi"), cid)
+    assert bridge.split_replay(replay, "/workspace/repo") == (cid, "retry")
+
+    monkeypatch.setattr(bridge.os, "getppid", lambda: 202)
+    assert bridge.split_replay(replay, "/workspace/repo") == (None, replay)
+
+
+def test_inspect_backlog_matches_a_retried_launch_prompt(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launch tag on the first prompt does not make its retry look like a new message."""
+    text = f"retry me\n\n[omnigent-launch:{'0' * 32}]"
+    step = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": text}]}}
+    monkeypatch.setattr(
+        bridge,
+        "get_conversation",
+        lambda _cid: {"update": {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": [step]}}}},
+    )
+    assert bridge.inspect_backlog("cid-tagged", "retry me")[2] is True
