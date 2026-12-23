@@ -89,6 +89,68 @@ class _ElicitationResolveRequest(ElicitationResult):
     session_id: str | None = None
 
 
+def _normalize_answer_keys(
+    answers: dict[str, Any], questions: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """
+    Rewrite a resolver's ``answers`` keys to ones that name a question on the card.
+
+    An exact id, header or text key is kept. Otherwise one pair of matching outer
+    quotes is stripped (some harnesses deliver ``'"Merge it"'`` for ``'Merge it'``),
+    and ``q<n>`` or ``<n>`` names the question at 0-based position ``n``.
+
+    :param answers: Key to chosen label(s), e.g. ``{"q0": "Yes"}``.
+    :param questions: The card's published questions.
+    :returns: The same values under matching keys.
+    :raises OmnigentError: 400 when a key matches no question, or a rewritten key
+        names a question another key already answers.
+    """
+    owners: dict[str, set[int]] = {}
+    for index, question in enumerate(questions):
+        for field in ("id", "header", "question"):
+            if question.get(field):
+                owners.setdefault(question[field], set()).add(index)
+    indexes = {
+        alias: index for index in range(len(questions)) for alias in (str(index), f"q{index}")
+    }
+
+    normalized: dict[str, Any] = {}
+    rewritten: list[tuple[str, str]] = []
+    unknown: list[str] = []
+    for key, value in answers.items():
+        name = key
+        if name not in owners and len(name) > 1 and name[0] == name[-1] and name[0] in "\"'":
+            name = name[1:-1]
+        if name not in owners and name in indexes:
+            question = questions[indexes[name]]
+            name = question.get("id") or question["question"]
+        if name not in owners:
+            unknown.append(key)
+            continue
+        if name != key:
+            rewritten.append((key, name))
+        normalized[name] = value
+    # An unmatched key would close the card with "(no answer)", which cannot be undone.
+    if unknown:
+        raise OmnigentError(
+            f"answers keys {unknown} match no question; use one of {list(owners)}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Two keys for one question would silently drop one of the answers.
+    for key, name in rewritten:
+        others = (other for other in normalized if other != name)
+        if name in answers or any(owners[other] & owners[name] for other in others):
+            raise OmnigentError(
+                f"answers key {key!r} names a question another key already answers",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    if len({name for _, name in rewritten}) < len(rewritten):
+        raise OmnigentError(
+            "several answers keys name the same question", code=ErrorCode.INVALID_INPUT
+        )
+    return normalized
+
+
 def register_elicitations_routes(
     router: APIRouter,
     *,
@@ -311,7 +373,8 @@ def register_elicitations_routes(
         :param resolver_id: The ancestor session resolving, e.g. ``"conv_parent1"``.
         :param question_id: The card's id, e.g. ``"question_0f3a..."``.
         :param body: ``{"session_id", "action": "dismiss" | "answer", "answers"?, "note"?}``;
-            ``answers`` maps question id, text or header to a label (or list of labels).
+            ``answers`` maps question id, text, header or 0-based index (``q0``/``0``)
+            to a label (or list of labels).
         :returns: ``{"queued": False}``.
         :raises OmnigentError: 404 if a session is missing; 400 when the session is
             not a descendant of the resolver, is the resolver itself, has no open card
@@ -400,18 +463,9 @@ def register_elicitations_routes(
             )
         if isinstance(answers, dict) and action == "answer":
             # An unmatched key would close the card with "(no answer)", which cannot be undone.
-            keys = [
-                question[field]
-                for question in card["params"]["ask_user_question"]["questions"]
-                for field in ("id", "header", "question")
-                if question.get(field)
-            ]
-            unknown = [key for key in answers if key not in keys]
-            if unknown:
-                raise OmnigentError(
-                    f"answers keys {unknown} match no question; use one of {keys}",
-                    code=ErrorCode.INVALID_INPUT,
-                )
+            answers = _normalize_answer_keys(
+                answers, card["params"]["ask_user_question"]["questions"]
+            )
         verdict = (
             {"action": "accept", "content": answers}
             if action == "answer"
