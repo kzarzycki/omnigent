@@ -3633,9 +3633,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def get_question_answer(self, conversation_id: str, question_id: str) -> dict[str, Any] | None:
         """Read a stored answer; see :meth:`ConversationStore.get_question_answer`."""
-        return self._read_question_entry(
-            conversation_id, _SESSION_ANSWERS_STATE_KEY, "select_question_answer", question_id
-        )
+        with self._session("select_question_answer") as session:
+            return self._read_question_entry(
+                session, conversation_id, _SESSION_ANSWERS_STATE_KEY, question_id
+            )
 
     def save_scheduled_task_proposal(
         self,
@@ -3674,24 +3675,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation_id: str, question_id: str
     ) -> dict[str, Any] | None:
         """See :meth:`ConversationStore.get_scheduled_task_proposal`."""
-        return self._read_question_entry(
-            conversation_id,
-            _SESSION_PROPOSALS_STATE_KEY,
-            "select_scheduled_task_proposal",
-            question_id,
-        )
+        with self._session("select_scheduled_task_proposal") as session:
+            return self._read_question_entry(
+                session, conversation_id, _SESSION_PROPOSALS_STATE_KEY, question_id
+            )
 
     def _read_question_entry(
-        self, conversation_id: str, key: str, operation: str, question_id: str
+        self, session: Session, conversation_id: str, key: str, question_id: str
     ) -> dict[str, Any] | None:
         """Read one entry of the per-question map at ``key``."""
-        with self._session(operation) as session:
-            raw = session.scalar(
-                select(SqlConversationMetadata.session_state).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id == conversation_id,
-                )
+        raw = session.scalar(
+            select(SqlConversationMetadata.session_state).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == conversation_id,
             )
+        )
         _, reserved = _decode_session_state(raw)
         return _by_question_id(reserved, key).get(question_id)
 
