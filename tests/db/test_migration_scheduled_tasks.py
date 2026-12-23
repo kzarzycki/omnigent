@@ -116,6 +116,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["smart_routing"]["nullable"] is True
     cols = set(columns)
     assert cols == {
+        "offline_failures",
         "workspace_id",
         "id",
         "name",
