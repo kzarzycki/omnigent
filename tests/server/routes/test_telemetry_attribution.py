@@ -12,6 +12,20 @@ from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 
 
+@pytest.fixture(autouse=True)
+def _forget_learned_repos() -> None:
+    _host_worktree._workspace_repos.clear()
+    _host_worktree._project_repos.clear()
+
+
+def _projects(monkeypatch: pytest.MonkeyPatch, *, workspace: str | None = None) -> None:
+    """Every project is named ``Example Repo``, with *workspace* as its default."""
+    store = SimpleNamespace(
+        get_workspace=lambda _id: workspace, get_name=lambda _id: "Example Repo"
+    )
+    monkeypatch.setattr(_globals, "_project_store", store)
+
+
 def _conv(labels: dict[str, str] | None = None, **kw: object) -> SimpleNamespace:
     base: dict[str, object] = {
         "id": "conv_x",
@@ -180,3 +194,84 @@ def test_active_pr_reaches_the_span_attributes(monkeypatch: pytest.MonkeyPatch) 
     attrs = orchestration._activity_span_attrs(conv, {})  # type: ignore[arg-type]
     assert attrs["omnigent.active_pr"] == "o/r#9"
     assert attrs["omnigent.pr"] == "o/r#1,o/r#9"
+
+
+def test_a_bare_project_name_yields_to_an_ancestors_or_the_roots_owner_and_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _projects(monkeypatch)
+    root = _conv({"omni.repo": "o/root"}, id="root")
+    bare = _conv(id="bare", parent_conversation_id="root", project_id="p")
+    labelled = _conv({"omni.repo": "o/parent"}, id="labelled", parent_conversation_id="root")
+    monkeypatch.setattr(
+        _globals, "_conversation_store", _Store({"root": root, "bare": bare, "l": labelled})
+    )
+    resolve = orchestration._resolve_repo
+    assert resolve(_conv(parent_conversation_id="bare", project_id="p")) == "o/root"  # type: ignore[arg-type]
+    assert resolve(_conv(parent_conversation_id="l", project_id="p")) == "o/parent"  # type: ignore[arg-type]
+    # A guess from the project's other sessions doesn't outrank the parent's own repo.
+    _host_worktree.learn_repo(host_id="h", workspace="/w", project_id="p", repo="o/guess")
+    assert resolve(_conv(parent_conversation_id="l", project_id="p")) == "o/parent"  # type: ignore[arg-type]
+
+
+def test_a_bare_name_stands_when_nothing_knows_owner_and_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _projects(monkeypatch)
+    root = _conv(id="root", project_id="p")
+    monkeypatch.setattr(_globals, "_conversation_store", _Store({"root": root}))
+    child = _conv(parent_conversation_id="root", project_id="p")
+    assert orchestration._resolve_repo(child) == "example-repo"  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("project_workspace", [None, "/remote/checkout"])
+async def test_a_host_lookup_names_the_repo_of_later_sessions_before_their_own(
+    monkeypatch: pytest.MonkeyPatch, project_workspace: str | None
+) -> None:
+    async def listing(**_: object) -> _host_worktree.WorktreeListResult:
+        return _host_worktree.WorktreeListResult(worktrees=[], origin_url="git@github.com:o/r.git")
+
+    monkeypatch.setattr(_host_worktree, "list_worktrees_with_metadata_on_host", listing)
+    _projects(monkeypatch, workspace=project_workspace)
+    first = _conv(host_id="h", workspace="/remote/checkout", project_id="p")
+    monkeypatch.setattr(_globals, "_conversation_store", _Store({"conv_x": first}))
+    await _host_worktree._record_workspace_repo(
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        _Store({"conv_x": first}),  # type: ignore[arg-type]
+        "conv_x",
+        "/remote/checkout",
+    )
+    resolve = orchestration._resolve_repo
+    same_workspace = _conv(host_id="h", workspace="/remote/checkout")
+    same_project = _conv(host_id="other", workspace="/elsewhere", project_id="p")
+    assert resolve(same_workspace) == "o/r"  # type: ignore[arg-type]
+    assert resolve(same_project) == "o/r"  # type: ignore[arg-type]
+    # The same path on another host is another checkout.
+    assert resolve(_conv(host_id="other", workspace="/remote/checkout")) == ""  # type: ignore[arg-type]
+
+
+def test_an_origin_read_off_a_row_is_learned(monkeypatch: pytest.MonkeyPatch) -> None:
+    _projects(monkeypatch)
+    resolve = orchestration._resolve_repo
+    seen = _conv({"omnigent.git.repo": "o/r"}, host_id="h", workspace="/w", project_id="p")
+    assert resolve(seen) == "o/r"  # type: ignore[arg-type]
+    assert resolve(_conv(project_id="p")) == "o/r"  # type: ignore[arg-type]
+
+
+def test_a_project_seen_with_two_repos_is_not_guessed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _projects(monkeypatch)
+    learn = _host_worktree.learn_repo
+    learn(host_id="h", workspace="/a", project_id="p", repo="o/a")
+    learn(host_id="h", workspace="/b", project_id="p", repo="o/b")
+    learn(host_id="h", workspace="/a", project_id="p", repo="o/a")
+    resolve = orchestration._resolve_repo
+    assert resolve(_conv(project_id="p")) == "example-repo"  # type: ignore[arg-type]
+    assert resolve(_conv(host_id="h", workspace="/b", project_id="p")) == "o/b"  # type: ignore[arg-type]
+
+
+def test_a_workspace_that_lost_its_origin_is_forgotten() -> None:
+    learn = _host_worktree.learn_repo
+    learn(host_id="h", workspace="/w", project_id=None, repo="o/r")
+    learn(host_id="h", workspace="/w", project_id=None, repo="")
+    assert _host_worktree.learned_workspace_repo("h", "/w") == ""
