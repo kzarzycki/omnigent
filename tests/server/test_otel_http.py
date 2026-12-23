@@ -18,6 +18,7 @@ from opentelemetry.trace import StatusCode
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from omnigent.runtime import telemetry
 from omnigent.server.app import BasePathMiddleware, SessionIdPathMiddleware
 from omnigent.server.otel_http import ServerHttpSpanMiddleware
 
@@ -151,6 +152,16 @@ def test_probes_and_static_files_are_skipped(
     TestClient(_app(tmp_path)).get(prefix + path)
 
     assert exporter.get_finished_spans() == ()
+
+
+def test_a_session_excluded_from_export_can_be_recognised(
+    exporter: InMemorySpanExporter, tmp_path: Path
+) -> None:
+    trace.get_tracer_provider().add_span_processor(telemetry._make_session_id_processor())
+
+    TestClient(_app(tmp_path)).get(f"/v1/sessions/{_SESSION}")
+
+    assert _attributes(exporter)["session.id"] == _SESSION
 
 
 def test_disabled_telemetry_emits_no_span(

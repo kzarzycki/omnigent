@@ -56,7 +56,12 @@ class ServerHttpSpanMiddleware:
                 status = message["status"]
             await send(message)
 
-        with telemetry.span("omnigent.server.http", attributes=attributes) as span:
+        # Binds ``session.id`` even without FastAPI instrumentation: the export
+        # exclusion of a session is checked against that attribute.
+        with (
+            telemetry.session_scope(attributes.get("omnigent.session.id")),
+            telemetry.span("omnigent.server.http", attributes=attributes) as span,
+        ):
             try:
                 await self.app(scope, receive, send_noting_status)
             except Exception:
