@@ -27,6 +27,7 @@ from typing import Any
 import cachetools
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
@@ -696,23 +697,20 @@ def build_policy_engine(
         if conversation is not None
         else conversation_store.get_conversation(conversation_id)
     )
+    started_agent_id = conv.agent_id if conv is not None else None
     # The row in hand only SUGGESTS a tree root. Loading the tree verifies it
     # and reports the root actually used, so everything downstream — the rows,
-    # the root's own policies, the accounting sums — comes from one snapshot.
+    # the root's own policies, the accounting sums — comes from the same tree.
     # Deriving the root from the pre-refresh row while taking rows from a
     # corrected tree was the defect: a conversation deleted and recreated under
     # another root seeded the OLD tree's spend.
-    verified = (
-        load_verified_session_tree(
-            conversation_id,
-            conversation_store,
-            conv.root_conversation_id if conv is not None else None,
-        )
+    policy_tree = (
+        _load_policy_tree(conv.id, conv.root_conversation_id, conversation_store)
         if conv is not None
-        else VerifiedSessionTree([], conversation_id, False)
+        else _PolicyTree([], conversation_id, None, None)
     )
-    tree = verified.rows
-    root_conversation_id = verified.root_conversation_id
+    tree = policy_tree.usage_rows
+    root_conversation_id = policy_tree.root_conversation_id
     db_default_policy_specs = _load_default_policy_specs(policy_store)
     admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
     all_policy_specs = session_policy_specs + agent_policy_specs + admin_policy_specs
@@ -726,16 +724,14 @@ def build_policy_engine(
     # One conversation read (``conv``, resolved above for policy
     # inheritance) and ONE spawn-tree load feed everything below: labels,
     # session state (own + inherited root keys), both usage seeds, and the
-    # model override — on the single-page happy path, which is nearly every
-    # build; a paged tree pays one further confirming read (see below). The
-    # helpers each re-fetched the same rows before — ~4x conversation reads
-    # plus two identical tree loads per build, the dominant cost of a
-    # policies/evaluate call.
+    # model override. The tree load reads every member's usage but only this
+    # session's and the root's full rows, so a build does not hydrate the
+    # hundreds of sub-agents a long-lived tree collects.
     # Freshness contract, applied to EVERY row this function decides from,
     # regardless of how it arrived: ONLY immutable identity (id,
     # root_conversation_id) survives from the row read above. Every mutable
     # field — labels, session_state, model_override, agent_id — is taken from
-    # the tree load, which happened later and is therefore the newest read.
+    # the full rows, read after the whole usage scan and therefore newest.
     #
     # The provenance of the earlier row does not change the hazard. A caller's
     # preload and this function's own ``get_conversation`` are both snapshots
@@ -743,15 +739,11 @@ def build_policy_engine(
     # is made; gating the refresh on ``conversation is not None`` closed the
     # window on one path and left the identical window open on the other.
     #
-    # The tree load includes archived rows (archived conversations still hold
-    # spend), so a row missing from the tree has genuinely been deleted.
-    # Re-read once to confirm, then fail closed — never fall back to the
-    # earlier copy, which would authorize from state captured before whatever
-    # removed the row.
+    # A row missing from that read has genuinely been deleted. Fail closed —
+    # never fall back to the earlier copy, which would authorize from state
+    # captured before whatever removed the row.
     if conv is not None:
-        fresh_self = next((c for c in tree if c.id == conversation_id), None)
-        if fresh_self is None:
-            fresh_self = conversation_store.get_conversation(conversation_id)
+        fresh_self = policy_tree.conversation
         if fresh_self is None:
             # The row existed moments ago and is now gone (deleted
             # mid-request). Authorizing from the earlier copy would decide
@@ -775,28 +767,14 @@ def build_policy_engine(
                 f"engine would enforce is stale. Re-resolve and retry.",
                 code=ErrorCode.CONFLICT,
             )
-    # A paged tree does not share one read instant: rows on page one were read
-    # before page two, so "the tree read is newer than the caller's row" holds
-    # for the tree but not for any row inside it. Confirm identity once when
-    # that is actually the case — single-page trees, which is nearly all of
-    # them, pay nothing.
-    if conv is not None and verified.paged:
-        try:
-            confirmed = conversation_store.get_conversation(conversation_id, use_cache=False)  # type: ignore[call-arg]
-        except TypeError:
-            confirmed = conversation_store.get_conversation(conversation_id)
-        if (
-            confirmed is None
-            or confirmed.root_conversation_id != root_conversation_id
-            or confirmed.agent_id != conv.agent_id
-        ):
-            raise OmnigentError(
-                f"Conversation {conversation_id!r} moved while its spawn tree was "
-                f"being paged; refusing to authorize against a tree assembled "
-                f"across the change.",
-                code=ErrorCode.CONFLICT,
-            )
-        conv = confirmed
+    # A caller that names no agent still resolved *spec* before this build, so a
+    # switch while the tree was loading would enforce the old agent's policies.
+    if conv is not None and conv.agent_id != started_agent_id:
+        raise OmnigentError(
+            f"Conversation {conversation_id!r} moved while its spawn tree was "
+            f"being loaded; refusing to authorize against the spec it left.",
+            code=ErrorCode.CONFLICT,
+        )
     # A sub-agent conversation runs the CHILD agent's spec, but every
     # engine-build site resolves the session's agent binding to the ROOT
     # bundle spec. Resolve ``conv.sub_agent_name`` to the child spec so the
@@ -842,16 +820,7 @@ def build_policy_engine(
             + admin_policy_specs
             + list(_REQUIRED_APPROVAL_SPECS)
         )
-    root_conv = (
-        conv
-        if root_conversation_id == conversation_id
-        else next((c for c in tree if c.id == root_conversation_id), None)
-    )
-    if root_conv is None and conv is not None and root_conversation_id != conversation_id:
-        # The tree now includes archived rows, so a missing root means the row
-        # is genuinely gone (deleted mid-request). Read once to confirm before
-        # deciding — never silently proceed on an absent root.
-        root_conv = conversation_store.get_conversation(root_conversation_id)
+    root_conv = policy_tree.root
     initial_labels = _seed_and_load_labels(
         conversation_id=conversation_id,
         label_defs=label_defs,
@@ -1144,8 +1113,7 @@ def _resolve_databricks_connection(profile: str) -> dict[str, str]:
         e.g. ``"my-workspace"``.
     :returns: A connection dict with ``base_url`` (workspace host
         + ``/serving-endpoints``) and ``api_key`` (bearer token),
-        e.g. ``{"base_url": "https://host/serving-endpoints",
-        "api_key": "dapi..."}``.
+        e.g. a ``base_url`` of ``"https://host/serving-endpoints"``.
     :raises OSError: When the profile cannot be resolved.
     """
     creds = resolve_databricks_workspace(profile)
@@ -1493,7 +1461,7 @@ def load_session_usage_tree(
     """
     Load the lightweight usage tree for *conversation_id*, verifying the root.
 
-    Mirrors :func:`load_verified_session_tree` root-verification semantics while
+    Mirrors :func:`load_session_tree` root-verification semantics while
     reading only ``(id, parent_conversation_id, session_usage)``.
     """
     if not callable(getattr(conversation_store, "list_spawn_tree_usage", None)):
@@ -1586,69 +1554,80 @@ def load_session_tree(
     :returns: Every conversation in the tree (root plus all descendants,
         archived included). Empty when the conversation does not exist.
     """
-    return load_verified_session_tree(
-        conversation_id, conversation_store, root_conversation_id
-    ).rows
-
-
-@dataclass(frozen=True)
-class VerifiedSessionTree:
-    """A spawn tree together with what is known about how it was loaded.
-
-    :param rows: Every conversation in the tree, archived included. Empty
-        when the conversation does not exist.
-    :param root_conversation_id: The root the rows were actually loaded
-        from, which is not necessarily the one the caller suggested.
-    :param paged: Whether the listing needed more than one page. Rows on an
-        earlier page were read before rows on a later one, so for a paged
-        tree "the tree read is newer than the caller's row" holds for the
-        tree as a whole but not for any individual row in it.
-    """
-
-    rows: list[Conversation]
-    root_conversation_id: str
-    paged: bool
-
-
-def load_verified_session_tree(
-    conversation_id: str,
-    conversation_store: ConversationStore,
-    root_conversation_id: str | None = None,
-) -> VerifiedSessionTree:
-    """
-    Load a spawn tree and report the root it came from.
-
-    Same verification as :func:`load_session_tree`, but callers that derive
-    more than the sums from a tree — the tree root itself, the policies
-    attached to that root — need to know which root was used, because a
-    supplied one may have been discarded. Deriving those from the caller's
-    root while taking the rows from a corrected tree mixes two epochs.
-
-    :param conversation_id: The conversation whose tree is wanted.
-    :param conversation_store: Store to read from.
-    :param root_conversation_id: Caller-supplied root, treated as a hint.
-    :returns: The rows, the root they came from, and whether it paged.
-    """
     if root_conversation_id is None:
         conv = conversation_store.get_conversation(conversation_id)
         if conv is None:
-            return VerifiedSessionTree([], conversation_id, False)
-        root_conversation_id = conv.root_conversation_id
-        rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
+            return []
+        return _load_tree_conversations(conv.root_conversation_id, conversation_store)
 
-    rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
+    rows = _load_tree_conversations(root_conversation_id, conversation_store)
     if any(c.id == conversation_id for c in rows):
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
+        return rows
     # Not in the tree the supplied root produced: either this conversation
     # is gone, or it now lives in a different tree. Resolve it once.
     conv = conversation_store.get_conversation(conversation_id)
     if conv is None:
-        return VerifiedSessionTree([], root_conversation_id, paged)
+        return []
     if conv.root_conversation_id == root_conversation_id:
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
-    rows, paged = _load_tree_pages(conv.root_conversation_id, conversation_store)
-    return VerifiedSessionTree(rows, conv.root_conversation_id, paged)
+        return rows
+    return _load_tree_conversations(conv.root_conversation_id, conversation_store)
+
+
+@dataclass(frozen=True)
+class _PolicyTree:
+    """What one policy decision needs from a session's spawn tree.
+
+    :param usage_rows: Every member's id, parent and usage, archived included.
+    :param root_conversation_id: The root *usage_rows* were loaded from.
+    :param conversation: The evaluated session's full row, read after
+        *usage_rows*; ``None`` when it no longer exists.
+    :param root: The root's full row from the same read, the session's own row
+        when it is the root; ``None`` when the root no longer exists.
+    """
+
+    usage_rows: Sequence[SpawnTreeUsage]
+    root_conversation_id: str
+    conversation: Conversation | None
+    root: Conversation | None
+
+
+def _load_policy_tree(
+    conversation_id: str,
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> _PolicyTree:
+    """
+    Load a spawn tree's usage plus the two full rows a policy decision reads.
+
+    Every gated tool call builds an engine, so hydrating each member's row,
+    labels and state here would make one call cost time proportional to the
+    whole tree. Usage comes straight from the store, never from its short-lived
+    usage cache: a budget gate must see spend another replica just recorded.
+
+    :param conversation_id: The session being evaluated, as its row spells it.
+    :param root_conversation_id: The root the caller's row names. A hint: the
+        row read after the scan decides, and a different root is loaded instead.
+    :param conversation_store: Store to read from.
+    :returns: The usage rows and the two full rows.
+    :raises OmnigentError: ``CONFLICT`` when the session changes trees again
+        during the reload.
+    """
+    for _attempt in range(2):
+        with shared_read_scope():
+            usage_rows = _load_usage_tree_pages(root_conversation_id, conversation_store)
+            rows = conversation_store.get_conversations([conversation_id, root_conversation_id])
+        conversation = rows.get(conversation_id)
+        if conversation is None or conversation.root_conversation_id == root_conversation_id:
+            return _PolicyTree(
+                usage_rows, root_conversation_id, conversation, rows.get(root_conversation_id)
+            )
+        # Deleted and recreated under another root since the caller's read.
+        root_conversation_id = conversation.root_conversation_id
+    raise OmnigentError(
+        f"Conversation {conversation_id!r} moved while its spawn tree was being "
+        f"loaded; refusing to authorize against a tree it may have left.",
+        code=ErrorCode.CONFLICT,
+    )
 
 
 def _sum_subtree_usage(
@@ -1805,44 +1784,6 @@ def _load_tree_conversations(
             break
         after = page.last_id
     return convs
-
-
-@restart_on_stale_cursor
-def _load_tree_pages(
-    root_conversation_id: str,
-    conversation_store: ConversationStore,
-) -> tuple[list[Conversation], bool]:
-    """
-    Page through a spawn tree, reporting whether more than one page was read.
-
-    A delete landing on the page cursor mid-walk restarts the walk (via
-    :func:`restart_on_stale_cursor`) instead of silently dropping the
-    remaining rows — a truncated tree under-counts spend and can move a
-    budget gate.
-
-    :param root_conversation_id: The tree's root conversation id.
-    :param conversation_store: Store to read from.
-    :returns: ``(rows, paged)`` — ``paged`` is ``True`` when the listing
-        needed a second page, which means the rows do not share one read
-        instant.
-    """
-    convs: list[Conversation] = []
-    after: str | None = None
-    pages = 0
-    while True:
-        page = conversation_store.list_conversations(
-            limit=_SUBTREE_USAGE_PAGE_SIZE,
-            after=after,
-            kind=None,
-            root_conversation_id=root_conversation_id,
-            include_archived=True,
-        )
-        pages += 1
-        convs.extend(page.data)
-        if not page.has_more or page.last_id is None:
-            break
-        after = page.last_id
-    return convs, pages > 1
 
 
 @restart_on_stale_cursor

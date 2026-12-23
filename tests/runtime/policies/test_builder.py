@@ -24,6 +24,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -33,7 +34,11 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
-from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.runtime.policies.builder import (
+    _load_policy_tree,
+    build_policy_engine,
+    load_session_tree,
+)
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -290,7 +295,7 @@ llm:
                 "default": True,
                 "anthropic": {
                     "base_url": "http://anthropic.local/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {
                         "input_per_million": 1.0,
                         "output_per_million": 2.0,
@@ -302,7 +307,7 @@ llm:
                 "default": True,
                 "openai": {
                     "base_url": "http://openai.local/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {
                         "input_per_million": 10.0,
                         "output_per_million": 20.0,
@@ -366,7 +371,7 @@ llm:
                 "default": True,
                 "anthropic": {
                     "base_url": "https://cheap.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 1.0, "output_per_million": 2.0},
                 },
             },
@@ -374,7 +379,7 @@ llm:
                 "kind": "local",
                 "anthropic": {
                     "base_url": "https://expensive.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
                 },
             },
@@ -436,7 +441,7 @@ def test_build_subagent_prices_on_its_own_named_provider(
                 "default": True,
                 "anthropic": {
                     "base_url": "https://cheap.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 1.0, "output_per_million": 2.0},
                 },
             },
@@ -444,7 +449,7 @@ def test_build_subagent_prices_on_its_own_named_provider(
                 "kind": "local",
                 "anthropic": {
                     "base_url": "https://expensive.example/v1",
-                    "api_key": "test",
+                    "api_key": "test",  # pragma: allowlist secret
                     "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
                 },
             },
@@ -1351,9 +1356,105 @@ def test_build_issues_one_read_and_one_tree_scan(
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels), and so is the
-    # tree scan; the preload removes one whole triplet.
-    assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
+    # A conversation read is a triplet (row + metadata + labels). The tree costs
+    # one usage scan plus one triplet for the session's and root's full rows;
+    # the preload removes the builder's own read.
+    assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
+
+
+def test_build_hydrates_only_the_session_and_root_however_wide_the_tree(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    One build reads two full rows whether the tree holds 3 sessions or 63.
+
+    Every gated tool call builds an engine (an MCP call builds two). Hydrating
+    each member's row, metadata and labels made one call from a session in a
+    few-hundred-session tree cost ~100 ms of CPU, which pinned the server's
+    single core at a handful of calls per second.
+    """
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    root = conversation_store.create_conversation(title="coordinator")
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    conversation_store.set_session_usage(root.id, {"total_cost_usd": 1.0})
+    conversation_store.set_session_usage(child.id, {"total_cost_usd": 1.0})
+
+    hydrated: list[str] = []
+    to_conversation = sqlalchemy_store._to_conversation
+
+    def _spy(row: SqlConversation, *args: object, **kwargs: object) -> Conversation:
+        hydrated.append(row.id)
+        return to_conversation(row, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlalchemy_store, "_to_conversation", _spy)
+
+    def _build() -> tuple[float, set[str], int]:
+        child_row = conversation_store.get_conversation(child.id)
+        hydrated.clear()
+        with _count_sql(conversation_store) as statements:
+            engine = build_policy_engine(
+                spec=AgentSpec(spec_version=1, name="child"),
+                conversation_id=child.id,
+                conversation_store=conversation_store,
+                conversation=child_row,
+            )
+        executed = [q for q in statements if not q.startswith("PRAGMA")]
+        assert len(hydrated) == 2, "each full row is read once"
+        return engine.usage["total_cost_usd"], set(hydrated), len(executed)
+
+    narrow_cost, narrow_rows, narrow_statements = _build()
+    for index in range(60):
+        sibling = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=f"sibling-{index}"
+        )
+        conversation_store.set_session_usage(sibling.id, {"total_cost_usd": 1.0})
+    wide_cost, wide_rows, wide_statements = _build()
+
+    assert narrow_rows == wide_rows == {root.id, child.id}
+    assert wide_statements == narrow_statements
+    # The gate still sees every sibling's spend.
+    assert (narrow_cost, wide_cost) == (pytest.approx(2.0), pytest.approx(62.0))
+
+
+def test_build_sees_spend_the_usage_cache_has_not(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A budget gate reads usage from the database, not the display cache.
+
+    Another replica's write never reaches this process's usage cache, so a gate
+    seeded from it could allow a call past the budget until the entry expires.
+    """
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    conv = conversation_store.create_conversation(title="replica-spend")
+    conversation_store.set_session_usage(conv.id, {"total_cost_usd": 1.0})
+    # Warm this process's cache, then spend behind its back.
+    load_session_usage(conv.id, conversation_store, root_conversation_id=conv.id)
+    with conversation_store._engine.begin() as conn:
+        conn.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == conv.id,
+            )
+            .values(session_usage=json.dumps({"total_cost_usd": 50.0}))
+        )
+
+    engine = build_policy_engine(
+        spec=AgentSpec(spec_version=1, name="x"),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+
+    assert engine.usage["total_cost_usd"] == pytest.approx(50.0)
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
@@ -1363,8 +1464,7 @@ def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
     A tree wider than a 100-row page still loads in one scan, unpaged.
 
     Every policy check loads its session's spawn tree, so each further page
-    is paid on every tool call, and a paged tree costs the builder one more
-    confirming read.
+    is paid on every tool call.
     """
     root = conversation_store.create_conversation(title="wide-root")
     for index in range(150):
@@ -1373,12 +1473,11 @@ def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
         )
 
     with _count_sql(conversation_store) as statements:
-        verified = load_verified_session_tree(root.id, conversation_store, root.id)
+        policy_tree = _load_policy_tree(root.id, root.id, conversation_store)
 
     tree_scans = [q for q in statements if "root_conversation_id = " in " ".join(q.split())]
-    assert len(verified.rows) == 151
+    assert len(policy_tree.usage_rows) == 151
     assert len(tree_scans) == 1, tree_scans
-    assert verified.paged is False
 
 
 class _InMemorySpawnTree:
@@ -1424,16 +1523,14 @@ def test_tree_load_pages_only_past_one_bounded_tree_read(sub_agents: int, listin
     """
     A tree one bounded tree read covers loads in one listing; one more row pages, in full.
 
-    Only a paged tree triggers the builder's confirming read, so the cutoff is
-    the root plus the sub-agent cap, and nothing past it may be dropped.
+    The cutoff is the root plus the sub-agent cap, and nothing past it may be dropped.
     """
     store = _InMemorySpawnTree(sub_agents)
 
-    verified = load_verified_session_tree("root", store, "root")  # type: ignore[arg-type]
+    rows = load_session_tree("root", store, "root")  # type: ignore[arg-type]
 
-    assert [row.id for row in verified.rows] == [row.id for row in store.rows]
+    assert [row.id for row in rows] == [row.id for row in store.rows]
     assert store.listings == listings
-    assert verified.paged is (listings > 1)
 
 
 def test_build_counts_archived_spend_and_inherits_approval(
@@ -1900,11 +1997,11 @@ class _MutateOnTreeLoad:
         self._hazard = hazard
         self._fired = False
 
-    def list_conversations(self, *args: object, **kwargs: object) -> object:
+    def list_spawn_tree_usage(self, *args: object, **kwargs: object) -> object:
         if not self._fired:
             self._fired = True
             self._hazard()
-        return self._inner.list_conversations(*args, **kwargs)  # type: ignore[attr-defined]
+        return self._inner.list_spawn_tree_usage(*args, **kwargs)  # type: ignore[attr-defined]
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
@@ -2059,10 +2156,8 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     A paged tree does not share one read instant, so it cannot vouch for
     itself.
 
-    Rows on page one are read before page two. The refresh takes the
-    evaluated row from the tree, so for a paged tree that row may predate
-    the last page — "the tree read is newer" is true of the tree, not of any
-    row in it. A switch OR a delete landing during paging must be caught
+    Rows on page one are read before page two, so the evaluated row is read
+    after the last page. A switch OR a delete landing during paging must be caught
     the same way, whether or not the caller preloaded the row — all four
     preload/no-preload x switch/delete combinations previously proceeded.
     """
@@ -2085,8 +2180,8 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             self._pages = 0
             self._fired = False
 
-        def list_conversations(self, *args: object, **kwargs: object):
-            page = self._inner.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+        def list_spawn_tree_usage(self, *args: object, **kwargs: object):
+            page = self._inner.list_spawn_tree_usage(*args, **kwargs)  # type: ignore[arg-type]
             self._pages += 1
             # Fire once the page holding the evaluated row has been read —
             # which page that is depends on listing order, so keying on "page
@@ -2103,7 +2198,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             return getattr(self._inner, name)
 
     # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the paged-tree guard ("moved"). A delete of the
+    # walk and is caught by the agent-binding guard ("moved"). A delete of the
     # evaluated row invalidates the page cursor, so the walk restarts and the
     # clean re-read observes the row is genuinely gone ("disappeared") — a
     # different guard, same fail-closed refusal.
